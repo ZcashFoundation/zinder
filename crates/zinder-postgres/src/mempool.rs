@@ -160,87 +160,121 @@ impl PostgresMempoolReader {
         max_entries: NonZeroU32,
         max_encoded_bytes: usize,
     ) -> Result<PostgresMempoolSnapshotPage, PostgresStoreError> {
-        let schema = self.pool.schema_name().to_owned();
-        let expected_net =
-            zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
+        let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.network);
         let continuation = from_cursor
             .map(|cursor| {
                 cursor.decode_snapshot_page_with_generation(self.network, self.cursor_auth_key)
             })
             .transpose()
             .map_err(snapshot_cursor_error)?;
-        let after_bytes = continuation.map(|(cursor, _)| cursor.after_transaction_id.as_bytes());
-        let limit_i64 = i64::from(max_entries.get().saturating_add(1));
-        let byte_cap = max_encoded_bytes.max(1);
-        let (network, auth_key) = (self.network, self.cursor_auth_key);
+        let after = continuation.map(|(cursor, _)| cursor.after_transaction_id);
+        let generation = continuation.map(|(_, generation)| generation);
+        let limit = i64::from(max_entries.get().saturating_add(1));
+        let rows = self
+            .read_snapshot_rows(after, generation, limit, expected_net)
+            .await?;
+        let (mut entries, mut status): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|row| row.get::<_, Option<&[u8]>>(0).is_some());
+        let status = status.pop().ok_or(PostgresStoreError::MempoolUnavailable)?;
+        let state = decode_live_mempool_state(&status, expected_net, 2)?;
+        state.require_snapshot(generation)?;
+        entries.sort_unstable_by(|a, b| a.get::<_, &[u8]>(0).cmp(b.get::<_, &[u8]>(0)));
+        let (entries, next_after_txid) = collect_bounded_mempool_rows(
+            &entries,
+            max_entries.get() as usize,
+            max_encoded_bytes.max(1),
+        )?;
+        let anchor = if let Some((cursor, _)) = continuation {
+            cursor.events_resume_anchor
+        } else {
+            self.decode_snapshot_resume_anchor(state.latest_sequence, status.get("envelope_bytes"))?
+        };
+        let (events_resume_cursor, next_cursor) = snapshot_cursors(
+            self.network,
+            self.cursor_auth_key,
+            anchor,
+            next_after_txid,
+            generation.unwrap_or_else(|| state.generation()),
+        )?;
+        Ok(PostgresMempoolSnapshotPage {
+            chain_epoch_id: state.visible_epoch_id,
+            events_resume_cursor,
+            entries,
+            next_cursor,
+            snapshot_age_millis: state.age_ms,
+            latest_sequence: state.latest_sequence,
+        })
+    }
 
+    async fn read_snapshot_rows(
+        &self,
+        after: Option<TransactionId>,
+        generation: Option<(u64, u64)>,
+        limit: i64,
+        expected_net: &str,
+    ) -> Result<Vec<tokio_postgres::Row>, PostgresStoreError> {
+        let schema = self.pool.schema_name();
+        let state_sql = live_mempool_state_sql(schema);
+        let after = after.map(TransactionId::as_bytes);
+        let after_bytes = after.as_ref().map(<[u8; 32]>::as_slice);
+        // Out-of-range cursor generations cannot match a valid database generation.
+        let snapshot_epoch = generation.map(|(epoch, _)| i64::try_from(epoch).unwrap_or(-1));
+        let as_of_sequence = generation.map(|(_, sequence)| i64::try_from(sequence).unwrap_or(-1));
+        let sql = format!(
+            "WITH state AS MATERIALIZED ({state_sql})
+             SELECT NULL::BYTEA AS transaction_id, NULL::BYTEA AS entry_bytes,
+                    state.*, event.envelope_bytes
+             FROM (VALUES (1)) anchor(id) LEFT JOIN state ON true
+             LEFT JOIN {schema}.mempool_event event
+                 ON $1 IS NULL AND state.alive AND state.network = $3 AND state.certified
+                 AND event.event_sequence = state.latest_sequence AND state.latest_sequence > 0
+             UNION ALL
+             SELECT pending.transaction_id, pending.entry_bytes,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+             FROM state CROSS JOIN LATERAL (
+                 SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx
+                 WHERE state.alive AND state.network = $3 AND state.certified
+                   AND ($4 IS NULL OR state.snapshot_epoch = $4)
+                   AND ($5 IS NULL OR ($5 BETWEEN 0 AND state.latest_sequence AND added_sequence <= $5))
+                   AND ($1 IS NULL OR transaction_id > $1)
+                 ORDER BY transaction_id LIMIT $2
+             ) pending"
+        );
         self.pool
-            .with_read_transaction("reading postgres mempool snapshot page", move |txn| {
-                Box::pin(async move {
-                    let state = read_live_mempool_state(&txn, &schema, &expected_net).await?;
-                    let continuation_generation = continuation.map(|(_, generation)| generation);
-                    state.require_snapshot(continuation_generation)?;
-                    let generation = continuation_generation.unwrap_or_else(|| state.generation());
-                    let rows = if let Some(after) = after_bytes {
-                        let as_of_sequence = u64_to_i64(generation.1, "snapshot event sequence")?;
-                        let sql = format!(
-                            "SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx \
-                         WHERE transaction_id > $1 AND added_sequence <= $3 \
-                         ORDER BY transaction_id ASC LIMIT $2"
-                        );
-                        txn.query_typed(
-                            &sql,
-                            &[
-                                (&after.as_slice(), Type::BYTEA),
-                                (&limit_i64, Type::INT8),
-                                (&as_of_sequence, Type::INT8),
-                            ],
-                        )
-                        .await
-                        .map_err(|err| PostgresStoreError::sql("querying paged mempool_tx", &err))?
-                    } else {
-                        let sql = format!(
-                            "SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx \
-                         ORDER BY transaction_id ASC LIMIT $1"
-                        );
-                        txn.query_typed(&sql, &[(&limit_i64, Type::INT8)])
-                            .await
-                            .map_err(|err| {
-                                PostgresStoreError::sql("querying initial mempool_tx", &err)
-                            })?
-                    };
+            .read_typed(
+                "reading postgres mempool snapshot page",
+                &sql,
+                &[
+                    (&after_bytes, Type::BYTEA),
+                    (&limit, Type::INT8),
+                    (&expected_net, Type::TEXT),
+                    (&snapshot_epoch, Type::INT8),
+                    (&as_of_sequence, Type::INT8),
+                ],
+            )
+            .await
+    }
 
-                    let (entries, next_after_txid) =
-                        collect_bounded_mempool_rows(&rows, max_entries.get() as usize, byte_cap)?;
-                    let anchor = if let Some((cursor, _)) = continuation {
-                        cursor.events_resume_anchor
-                    } else {
-                        read_mempool_resume_anchor(
-                            &txn,
-                            &schema,
-                            network,
-                            auth_key,
-                            state.latest_sequence,
-                        )
-                        .await?
-                    };
-                    let (events_resume_cursor, next_cursor) =
-                        snapshot_cursors(network, auth_key, anchor, next_after_txid, generation)?;
-
-                    Ok((
-                        txn,
-                        PostgresMempoolSnapshotPage {
-                            chain_epoch_id: state.visible_epoch_id,
-                            events_resume_cursor,
-                            entries,
-                            next_cursor,
-                            snapshot_age_millis: state.age_ms,
-                            latest_sequence: state.latest_sequence,
-                        },
-                    ))
+    fn decode_snapshot_resume_anchor(
+        &self,
+        sequence: u64,
+        envelope_bytes: Option<&[u8]>,
+    ) -> Result<Option<MempoolEventPosition>, PostgresStoreError> {
+        envelope_bytes
+            .map(|raw| {
+                decode_mempool_event_envelope_for_sequence(
+                    sequence,
+                    raw,
+                    self.network,
+                    self.cursor_auth_key,
+                )
+                .map(|env| env.position())
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
                 })
             })
-            .await
+            .transpose()
     }
 
     /// Looks up a transaction under a live lease. A miss requires a complete snapshot at the visible tip.
@@ -413,17 +447,7 @@ async fn read_live_mempool_state(
     schema: &str,
     expected_net: &str,
 ) -> Result<LiveMempoolState, PostgresStoreError> {
-    let sql = format!(
-        "SELECT m.latest_sequence, m.oldest_retained_sequence, m.network, \
-                (m.heartbeat_expires_at > clock_timestamp()), \
-                GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - m.updated_at)) * 1000.0)::FLOAT8, \
-                s.visible_epoch_id, m.snapshot_epoch, \
-                COALESCE(m.certified_tip_height = s.visible_tip_height \
-                    AND m.certified_tip_hash = s.visible_tip_hash, FALSE) \
-         FROM {schema}.mempool_writer_state m \
-         JOIN {schema}.store_metadata s ON s.id = 1 \
-         WHERE m.id = 1"
-    );
+    let sql = live_mempool_state_sql(schema);
     let Some(row) = txn
         .query_typed_opt(&sql, &[])
         .await
@@ -431,34 +455,70 @@ async fn read_live_mempool_state(
     else {
         return Err(PostgresStoreError::MempoolUnavailable);
     };
-    let stored_net: String = row.get(2);
+    decode_live_mempool_state(&row, expected_net, 0)
+}
+
+fn live_mempool_state_sql(schema: &str) -> String {
+    format!(
+        "SELECT m.latest_sequence, m.oldest_retained_sequence, m.network, \
+                (m.heartbeat_expires_at > clock_timestamp()) AS alive, \
+                GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - m.updated_at)) * 1000.0)::FLOAT8, \
+                s.visible_epoch_id, m.snapshot_epoch, \
+                COALESCE(m.certified_tip_height = s.visible_tip_height \
+                    AND m.certified_tip_hash = s.visible_tip_hash, FALSE) AS certified \
+         FROM {schema}.mempool_writer_state m \
+         JOIN {schema}.store_metadata s ON s.id = 1 \
+         WHERE m.id = 1"
+    )
+}
+
+fn decode_live_mempool_state(
+    row: &tokio_postgres::Row,
+    expected_net: &str,
+    offset: usize,
+) -> Result<LiveMempoolState, PostgresStoreError> {
+    let stored_net: &str = row
+        .get::<_, Option<&str>>(offset + 2)
+        .ok_or(PostgresStoreError::MempoolUnavailable)?;
     if stored_net != expected_net {
         return Err(PostgresStoreError::admission(format!(
             "mempool_writer_state network '{stored_net}' != expected '{expected_net}'"
         )));
     }
-    let alive: bool = row.get(3);
+    let alive: bool = row.get(offset + 3);
     if !alive {
         return Err(PostgresStoreError::MempoolUnavailable);
     }
-    let latest_sequence = i64_to_u64(row.get(0), ArtifactFamily::MempoolEvent, "latest_sequence")?;
+    let latest_sequence = i64_to_u64(
+        row.get(offset),
+        ArtifactFamily::MempoolEvent,
+        "latest_sequence",
+    )?;
     let oldest_retained_sequence = i64_to_u64(
-        row.get(1),
+        row.get(offset + 1),
         ArtifactFamily::MempoolEvent,
         "oldest_retained_sequence",
     )?;
-    let age_f64: f64 = row.get(4);
+    let age_f64: f64 = row.get(offset + 4);
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "GREATEST(0.0, ...) ensures non-negative age milliseconds bounded in u64"
     )]
     let age_ms = age_f64.round() as u64;
-    let epoch_raw = i64_to_u64(row.get(5), ArtifactFamily::BlockHeader, "visible_epoch_id")?;
+    let epoch_raw = i64_to_u64(
+        row.get(offset + 5),
+        ArtifactFamily::BlockHeader,
+        "visible_epoch_id",
+    )?;
     Ok(LiveMempoolState {
         visible_epoch_id: ChainEpochId::new(epoch_raw),
-        snapshot_epoch: i64_to_u64(row.get(6), ArtifactFamily::MempoolEvent, "snapshot_epoch")?,
-        certified: row.get(7),
+        snapshot_epoch: i64_to_u64(
+            row.get(offset + 6),
+            ArtifactFamily::MempoolEvent,
+            "snapshot_epoch",
+        )?,
+        certified: row.get(offset + 7),
         latest_sequence,
         oldest_retained_sequence,
         age_ms,
@@ -496,34 +556,6 @@ fn collect_bounded_mempool_rows(
         entries.push(entry);
     }
     Ok((entries, None))
-}
-
-async fn read_mempool_resume_anchor(
-    txn: &tokio_postgres::Transaction<'_>,
-    schema: &str,
-    network: Network,
-    auth_key: [u8; 32],
-    latest_sequence: u64,
-) -> Result<Option<MempoolEventPosition>, PostgresStoreError> {
-    if latest_sequence == 0 {
-        return Ok(None);
-    }
-    let seq_i64 = u64_to_i64(latest_sequence, "latest_sequence")?;
-    let sql =
-        format!("SELECT envelope_bytes FROM {schema}.mempool_event WHERE event_sequence = $1");
-    let Some(row) = txn
-        .query_typed_opt(&sql, &[(&seq_i64, Type::INT8)])
-        .await
-        .map_err(|err| PostgresStoreError::sql("reading latest mempool_event for cursor", &err))?
-    else {
-        return Ok(None);
-    };
-    let raw: &[u8] = row.get(0);
-    let env = decode_mempool_event_envelope_for_sequence(latest_sequence, raw, network, auth_key)
-        .map_err(|err| {
-        PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
-    })?;
-    Ok(Some(env.position()))
 }
 
 fn snapshot_cursors(

@@ -67,6 +67,13 @@ pub enum PostgresStoreError {
         detail: String,
     },
 
+    /// PostgreSQL aborted the statement or transaction with a serialization failure.
+    #[error("retryable postgres serialization failure during {operation}")]
+    SerializationFailure {
+        /// Operation aborted by PostgreSQL.
+        operation: &'static str,
+    },
+
     /// Settled segment object store failure.
     #[error("segment blob store failed during {operation}: {source}")]
     SegmentStore {
@@ -212,6 +219,9 @@ impl PostgresStoreError {
     }
 
     pub(crate) fn sql(operation: &'static str, error: &tokio_postgres::Error) -> Self {
+        if error.code() == Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) {
+            return Self::SerializationFailure { operation };
+        }
         let code = error.code().map(|sqlstate| sqlstate.code().to_owned());
         Self::Sql {
             operation,

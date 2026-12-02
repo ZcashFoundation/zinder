@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -22,7 +23,7 @@ pub const DEFAULT_MAX_CONNECTIONS: u16 = 8;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default PostgreSQL per-transaction `SET LOCAL statement_timeout`.
-pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Boxed future returned by higher-ranked PostgreSQL transaction closures.
 pub(crate) type PgTxnFuture<'a, Output> = std::pin::Pin<
@@ -74,7 +75,7 @@ impl PostgresPoolConfig {
 struct PooledClient {
     client: Client,
     connection_task: JoinHandle<()>,
-    in_transaction: bool,
+    discard_on_drop: bool,
 }
 
 /// Bounded asynchronous connection pool safe behind `PgBouncer` `pool_mode = transaction`.
@@ -94,6 +95,7 @@ struct PoolInner {
     connect_timeout: Duration,
     acquire_timeout: Duration,
     statement_timeout: Duration,
+    use_unnamed_reads: AtomicBool,
     permits: Arc<Semaphore>,
     idle: Mutex<Vec<PooledClient>>,
 }
@@ -126,9 +128,9 @@ impl PooledConnection {
             })
     }
 
-    fn mark_in_transaction(&mut self, active: bool) {
+    fn mark_discard_on_drop(&mut self, active: bool) {
         if let Some(entry) = self.conn.as_mut() {
-            entry.in_transaction = active;
+            entry.discard_on_drop = active;
         }
     }
 }
@@ -136,7 +138,7 @@ impl PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            if !conn.in_transaction
+            if !conn.discard_on_drop
                 && !conn.client.is_closed()
                 && !conn.connection_task.is_finished()
             {
@@ -184,6 +186,7 @@ impl PostgresClientPool {
                 connect_timeout: config.connect_timeout,
                 acquire_timeout: config.acquire_timeout,
                 statement_timeout: config.statement_timeout,
+                use_unnamed_reads: AtomicBool::new(true),
                 permits: Arc::new(Semaphore::new(usize::from(config.max_connections.get()))),
                 idle: Mutex::new(Vec::new()),
             }),
@@ -329,7 +332,7 @@ impl PostgresClientPool {
                 Ok(PooledClient {
                     client,
                     connection_task,
-                    in_transaction: false,
+                    discard_on_drop: false,
                 })
             }
         }
@@ -418,22 +421,9 @@ impl PostgresClientPool {
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
     ) -> Result<Output, PostgresStoreError> {
         let mut conn = self.acquire().await?;
-        conn.mark_in_transaction(true);
-        let txn = conn
-            .client_mut()?
-            .build_transaction()
-            .isolation_level(isolation)
-            .read_only(read_only)
-            .start()
-            .await
-            .map_err(|err| PostgresStoreError::sql(operation, &err))?;
-
-        let timeout_ms = u64::try_from(self.inner.statement_timeout.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        txn.batch_execute(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'"))
-            .await
-            .map_err(|err| PostgresStoreError::sql(operation, &err))?;
+        let txn = self
+            .start_transaction(&mut conn, operation, isolation, read_only)
+            .await?;
 
         let tx_outcome = {
             let outcome = body(txn).await;
@@ -449,10 +439,96 @@ impl PostgresClientPool {
             }
         };
         if tx_outcome.is_ok() {
-            conn.mark_in_transaction(false);
+            conn.mark_discard_on_drop(false);
         }
         drop(conn);
         tx_outcome
+    }
+    async fn start_transaction<'a>(
+        &self,
+        conn: &'a mut PooledConnection,
+        operation: &'static str,
+        isolation: IsolationLevel,
+        read_only: bool,
+    ) -> Result<Transaction<'a>, PostgresStoreError> {
+        conn.mark_discard_on_drop(true);
+        let txn = conn
+            .client_mut()?
+            .build_transaction()
+            .isolation_level(isolation)
+            .read_only(read_only)
+            .start()
+            .await
+            .map_err(|err| PostgresStoreError::sql(operation, &err))?;
+
+        let timeout_ms = self.statement_timeout_ms();
+        txn.batch_execute(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'"))
+            .await
+            .map_err(|err| PostgresStoreError::sql(operation, &err))?;
+        Ok(txn)
+    }
+
+    fn statement_timeout_ms(&self) -> u64 {
+        u64::try_from(self.inner.statement_timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
+    /// Runs a single read under the configured timeout, using the backend's own guard
+    /// when it is already active. The read must return a status row even for an empty result.
+    pub(crate) async fn read_typed(
+        &self,
+        operation: &'static str,
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, PostgresStoreError> {
+        let mut conn = self.acquire().await?;
+        if self.inner.use_unnamed_reads.load(Ordering::Relaxed) {
+            // PgBouncer can select a different backend for every statement. Check the
+            // timeout on the backend executing the read and skip its payload if unguarded.
+            let guarded_sql = format!(
+                "SELECT payload.*, guard.active
+                 FROM (SELECT pg_catalog.current_setting('statement_timeout')::INTERVAL
+                                  BETWEEN INTERVAL '1ms' AND INTERVAL '{}ms' AS active) guard
+                 LEFT JOIN LATERAL (
+                    SELECT read_rows.* FROM ({statement}) read_rows WHERE guard.active OFFSET 0
+                 ) payload ON true",
+                self.statement_timeout_ms()
+            );
+            conn.mark_discard_on_drop(true);
+            let rows = tokio::time::timeout(
+                self.inner.statement_timeout,
+                conn.client()?.query_typed(&guarded_sql, params),
+            )
+            .await
+            .map_err(|_| PostgresStoreError::Connect {
+                operation,
+                detail: "deadline elapsed waiting for PostgreSQL read".to_owned(),
+            })?;
+            conn.mark_discard_on_drop(false);
+            let rows = rows.map_err(|err| PostgresStoreError::sql(operation, &err))?;
+            if rows
+                .first()
+                .is_some_and(|row| row.get::<_, bool>(row.len() - 1))
+            {
+                return Ok(rows);
+            }
+            self.inner.use_unnamed_reads.store(false, Ordering::Relaxed);
+        }
+
+        let txn = self
+            .start_transaction(&mut conn, operation, IsolationLevel::RepeatableRead, true)
+            .await?;
+        let rows = txn
+            .query_typed(statement, params)
+            .await
+            .map_err(|err| PostgresStoreError::sql(operation, &err))?;
+        txn.commit()
+            .await
+            .map_err(|err| PostgresStoreError::sql(operation, &err))?;
+        conn.mark_discard_on_drop(false);
+        drop(conn);
+        Ok(rows)
     }
 }
 
@@ -479,7 +555,7 @@ async fn connect_pg_over_tcp(
         return Ok(PooledClient {
             client,
             connection_task,
-            in_transaction: false,
+            discard_on_drop: false,
         });
     }
 
@@ -507,7 +583,7 @@ async fn connect_pg_over_tcp(
     Ok(PooledClient {
         client,
         connection_task,
-        in_transaction: false,
+        discard_on_drop: false,
     })
 }
 
@@ -525,4 +601,62 @@ where
             );
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn read_uses_backend_timeout_or_transaction_guard() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let mut config = PostgresPoolConfig::new(SecretString::from(url), "public");
+        config.statement_timeout = Duration::from_secs(2);
+        let pool = PostgresClientPool::new(config)?;
+        let sql = "SELECT current_setting('statement_timeout')";
+        for (setup, expected, columns) in [
+            ("SET statement_timeout = '500ms'", "500ms", 2),
+            ("SET statement_timeout = '0'", "2s", 1),
+        ] {
+            pool.batch_execute("setting test backend timeout", setup)
+                .await?;
+            let rows = pool.read_typed("checking read timeout", sql, &[]).await?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].len(), columns);
+            assert_eq!(rows[0].get::<_, &str>(0), expected);
+        }
+        let rows = pool
+            .query_typed("checking transaction timeout was local", sql, &[])
+            .await?;
+        assert_eq!(rows[0].get::<_, &str>(0), "0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn sqlstate_40001_is_retryable_on_reads() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let pool =
+            PostgresClientPool::new(PostgresPoolConfig::new(SecretString::from(url), "public"))?;
+        let error = pool
+            .batch_execute(
+                "test recovery conflict",
+                "DO $$ BEGIN
+                    RAISE EXCEPTION 'canceling statement due to conflict with recovery'
+                        USING ERRCODE = '40001';
+                END $$",
+            )
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("expected SQLSTATE 40001"))?;
+        assert!(matches!(
+            error,
+            PostgresStoreError::SerializationFailure {
+                operation: "test recovery conflict"
+            }
+        ));
+        assert!(!error.is_fatal_for_reader());
+        Ok(())
+    }
 }

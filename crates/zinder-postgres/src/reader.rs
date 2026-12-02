@@ -1,12 +1,13 @@
 //! PostgreSQL canonical store reader (`PostgresCanonicalReader`, `PostgresCanonicalSnapshot`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
-use tokio_postgres::Transaction;
-use tokio_postgres::types::Type;
+use parking_lot::Mutex;
+use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::{Row, Transaction};
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash,
     BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
@@ -203,6 +204,7 @@ struct PostgresCanonicalShared {
     pool: PostgresClientPool,
     blob_store: Arc<dyn SegmentBlobStore>,
     index_cache: Arc<SegmentIndexCache>,
+    tail_cache_store_id: u64,
     network: Network,
     raw_blob_retention: RawBlobRetention,
     require_raw_blobs: bool,
@@ -268,6 +270,7 @@ impl PostgresCanonicalReader {
             pool,
             blob_store: config.blob_store,
             index_cache: Arc::new(SegmentIndexCache::new(config.index_cache_entries.max(1))),
+            tail_cache_store_id: NEXT_TAIL_CACHE_STORE_ID.fetch_add(1, Ordering::Relaxed),
             network: config.expected_network,
             raw_blob_retention: init.raw_blob_retention,
             require_raw_blobs: config.require_raw_blobs,
@@ -393,72 +396,59 @@ impl PostgresCanonicalSnapshot {
         &self,
         epoch_id: ChainEpochId,
     ) -> Result<Option<ChainEpoch>, PostgresStoreError> {
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let schema = self.schema();
         let eid = u64_to_i64(epoch_id.value(), "epoch_id")?;
-        let artifact_schema_version = self.chain_epoch.artifact_schema_version;
-        let network = self.shared.network;
-
-        self.shared
-            .pool
-            .with_read_transaction("reading postgres chain_epoch_at", move |txn| Box::pin(async move {
-                let sql = format!(
-                    "SELECT epoch_id, visible_tip_height, visible_tip_hash, \
-                            settled_tip_height, settled_tip_hash, created_at_ms, visible_tip_frontiers \
-                     FROM {schema}.chain_epoch WHERE epoch_id = $1"
-                );
-                let ((), row_opt) = tokio::try_join!(
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
-                    async {
-                        txn.query_typed_opt(&sql, &[(&eid, Type::INT8)])
-                            .await
-                            .map_err(|err| PostgresStoreError::sql("querying chain_epoch_at", &err))
-                    },
-                )?;
-                let Some(row) = row_opt else {
-                    return Ok((txn, None));
-                };
-                let parsed_id = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "epoch_id")?;
-                let tip_h = BlockHeight::new(i64_to_u32(
-                    row.get(1),
-                    ArtifactFamily::BlockHeader,
-                    "visible_tip_height",
-                )?);
-                let tip_hash = BlockHash::from_bytes(slice_to_array32(
-                    row.get(2),
-                    ArtifactFamily::BlockHeader,
-                    "visible_tip_hash",
-                )?);
-                let settled_h = BlockHeight::new(i64_to_u32(
-                    row.get(3),
-                    ArtifactFamily::BlockHeader,
-                    "settled_tip_height",
-                )?);
-                let settled_hash = BlockHash::from_bytes(slice_to_array32(
-                    row.get(4),
-                    ArtifactFamily::BlockHeader,
-                    "settled_tip_hash",
-                )?);
-                let created_ms = i64_to_u64(row.get(5), ArtifactFamily::BlockHeader, "created_at_ms")?;
-                let frontiers_raw: &[u8] = row.get(6);
-                let frontiers = decode_frontiers_bytes(frontiers_raw, ArtifactFamily::TreeState)?;
-                Ok((
-                    txn,
-                    Some(ChainEpoch {
-                        id: ChainEpochId::new(parsed_id),
-                        network,
-                        visible_tip_height: tip_h,
-                        visible_tip_hash: tip_hash,
-                        settled_tip_height: settled_h,
-                        settled_tip_hash: settled_hash,
-                        artifact_schema_version,
-                        tip_metadata: frontiers.tip_metadata(),
-                        created_at: UnixTimestampMillis::new(created_ms),
-                    }),
-                ))
-            }))
-            .await
+        let sql = format!(
+            "SELECT epoch_id, visible_tip_height, visible_tip_hash,
+                    settled_tip_height, settled_tip_hash, created_at_ms, visible_tip_frontiers
+             FROM {schema}.chain_epoch WHERE epoch_id = $3"
+        );
+        let rows = self
+            .read_pinned(
+                "reading postgres chain_epoch_at",
+                &sql,
+                &[(&eid, Type::INT8)],
+            )
+            .await?;
+        let row = &rows[0];
+        let Some(parsed_id) = row.get::<_, Option<i64>>(0) else {
+            return Ok(None);
+        };
+        let parsed_id = i64_to_u64(parsed_id, ArtifactFamily::BlockHeader, "epoch_id")?;
+        let tip_h = BlockHeight::new(i64_to_u32(
+            row.get(1),
+            ArtifactFamily::BlockHeader,
+            "visible_tip_height",
+        )?);
+        let tip_hash = BlockHash::from_bytes(slice_to_array32(
+            row.get(2),
+            ArtifactFamily::BlockHeader,
+            "visible_tip_hash",
+        )?);
+        let settled_h = BlockHeight::new(i64_to_u32(
+            row.get(3),
+            ArtifactFamily::BlockHeader,
+            "settled_tip_height",
+        )?);
+        let settled_hash = BlockHash::from_bytes(slice_to_array32(
+            row.get(4),
+            ArtifactFamily::BlockHeader,
+            "settled_tip_hash",
+        )?);
+        let created_ms = i64_to_u64(row.get(5), ArtifactFamily::BlockHeader, "created_at_ms")?;
+        let frontiers_raw: &[u8] = row.get(6);
+        let frontiers = decode_frontiers_bytes(frontiers_raw, ArtifactFamily::TreeState)?;
+        Ok(Some(ChainEpoch {
+            id: ChainEpochId::new(parsed_id),
+            network: self.shared.network,
+            visible_tip_height: tip_h,
+            visible_tip_hash: tip_hash,
+            settled_tip_height: settled_h,
+            settled_tip_hash: settled_hash,
+            artifact_schema_version: self.chain_epoch.artifact_schema_version,
+            tip_metadata: frontiers.tip_metadata(),
+            created_at: UnixTimestampMillis::new(created_ms),
+        }))
     }
 
     /// Checks that the pinned tip still belongs to the canonical branch before serving cached data.
@@ -485,58 +475,43 @@ impl PostgresCanonicalSnapshot {
         if heights.is_empty() {
             return Ok(Vec::new());
         }
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let tip_i64 = i64::from(pinned_tip.height.value());
-        let first_h = self.shared.history_bounds.first_available_height().value();
+        if let [height] = heights {
+            let cached = LIVE_TAIL_CACHE.lock().get(self.tail_cache_key(*height));
+            if let Some(cached) = cached {
+                self.check_pin().await?;
+                return Ok(vec![Some(decode_block_header_bytes(&cached.header)?)]);
+            }
+        }
         let query_heights: Vec<i64> = heights
             .iter()
-            .map(|h| h.value())
-            .filter(|&h| h >= first_h && h <= pinned_tip.height.value())
-            .map(i64::from)
+            .copied()
+            .filter(|&height| self.height_in_retained_window(height))
+            .map(|height| i64::from(height.value()))
             .collect();
-
-        let by_h: HashMap<BlockHeight, BlockHeaderArtifact> = if query_heights.is_empty() {
-            HashMap::new()
-        } else {
-            self.shared
-                .pool
-                .with_read_transaction("reading batch block_header rows", move |txn| {
-                    Box::pin(async move {
-                        let sql = format!(
-                            "SELECT height, header_bytes FROM {schema}.block_header \
-                         WHERE height = ANY($1) AND height <= $2"
-                        );
-                        let ((), rows) = tokio::try_join!(
-                            verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
-                            async {
-                                txn.query_typed(
-                                    &sql,
-                                    &[(&query_heights, Type::INT8_ARRAY), (&tip_i64, Type::INT8)],
-                                )
-                                .await
-                                .map_err(|err| {
-                                    PostgresStoreError::sql("querying block_header batch", &err)
-                                })
-                            },
-                        )?;
-                        let mut out = HashMap::with_capacity(rows.len());
-                        for row in rows {
-                            let h = BlockHeight::new(i64_to_u32(
-                                row.get(0),
-                                ArtifactFamily::BlockHeader,
-                                "height",
-                            )?);
-                            let hdr_raw: &[u8] = row.get(1);
-                            let hdr = decode_block_header_bytes(hdr_raw)?;
-                            let _ = out.insert(h, hdr);
-                        }
-                        Ok((txn, out))
-                    })
-                })
-                .await?
-        };
+        let mut by_h = HashMap::new();
+        if !query_heights.is_empty() {
+            let sql = format!(
+                "SELECT height, header_bytes FROM {}.block_header WHERE height = ANY($3)",
+                self.schema()
+            );
+            let rows = self
+                .read_pinned(
+                    "reading block_header rows",
+                    &sql,
+                    &[(&query_heights, Type::INT8_ARRAY)],
+                )
+                .await?;
+            for row in rows {
+                if let Some(height) = row.get::<_, Option<i64>>(0) {
+                    let height = BlockHeight::new(i64_to_u32(
+                        height,
+                        ArtifactFamily::BlockHeader,
+                        "height",
+                    )?);
+                    let _ = by_h.insert(height, decode_block_header_bytes(row.get(1))?);
+                }
+            }
+        }
         Ok(heights.iter().map(|h| by_h.get(h).cloned()).collect())
     }
 
@@ -568,58 +543,35 @@ impl PostgresCanonicalSnapshot {
         &self,
         block_hash: BlockHash,
     ) -> Result<BlockHashLookup, PostgresStoreError> {
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let tip_i64 = i64::from(pinned_tip.height.value());
+        let schema = self.schema();
         let max_seq = u64_to_i64(self.event_fence.chain_event_sequence(), "event_sequence")?;
         let hash_bytes = block_hash.as_bytes();
-
-        self.shared
-            .pool
-            .with_read_transaction("looking up block_hash", move |txn| Box::pin(async move {
-                let hdr_sql = format!(
-                    "SELECT height FROM {schema}.block_header WHERE block_hash = $1 AND height <= $2"
-                );
-                let disp_sql = format!(
-                    "SELECT 1 FROM {schema}.displaced_block \
-                     WHERE block_hash = $1 AND displacement_event_sequence <= $2 LIMIT 1"
-                );
-                let ((), hdr_opt, disp_opt) = tokio::try_join!(
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
-                    async {
-                        txn.query_typed_opt(
-                            &hdr_sql,
-                            &[(&hash_bytes.as_slice(), Type::BYTEA), (&tip_i64, Type::INT8)],
-                        )
-                        .await
-                        .map_err(|err| PostgresStoreError::sql("querying block_header by hash", &err))
-                    },
-                    async {
-                        txn.query_typed_opt(
-                            &disp_sql,
-                            &[(&hash_bytes.as_slice(), Type::BYTEA), (&max_seq, Type::INT8)],
-                        )
-                        .await
-                        .map_err(|err| PostgresStoreError::sql("probing displaced_block for hash", &err))
-                    },
-                )?;
-                if let Some(row) = hdr_opt {
-                    let h = BlockHeight::new(i64_to_u32(
-                        row.get(0),
-                        ArtifactFamily::BlockHeader,
-                        "height",
-                    )?);
-                    return Ok((txn, BlockHashLookup::Resolved(BlockId::new(h, block_hash))));
-                }
-                let outcome = if disp_opt.is_some() {
-                    BlockHashLookup::NotInBestChain
-                } else {
-                    BlockHashLookup::NotIndexed
-                };
-                Ok((txn, outcome))
-            }))
-            .await
+        let sql = format!(
+            "SELECT (SELECT height FROM {schema}.block_header WHERE block_hash = $3 AND height <= $1),
+                    EXISTS (SELECT 1 FROM {schema}.displaced_block
+                            WHERE block_hash = $3 AND displacement_event_sequence <= $4)"
+        );
+        let rows = self
+            .read_pinned(
+                "looking up block_hash",
+                &sql,
+                &[
+                    (&hash_bytes.as_slice(), Type::BYTEA),
+                    (&max_seq, Type::INT8),
+                ],
+            )
+            .await?;
+        let row = &rows[0];
+        if let Some(height) = row.get::<_, Option<i64>>(0) {
+            let height =
+                BlockHeight::new(i64_to_u32(height, ArtifactFamily::BlockHeader, "height")?);
+            return Ok(BlockHashLookup::Resolved(BlockId::new(height, block_hash)));
+        }
+        Ok(if row.get(1) {
+            BlockHashLookup::NotInBestChain
+        } else {
+            BlockHashLookup::NotIndexed
+        })
     }
 
     /// Reads the canonical header for a visible best-chain block hash.
@@ -627,44 +579,21 @@ impl PostgresCanonicalSnapshot {
         &self,
         block_hash: BlockHash,
     ) -> Result<Option<BlockHeaderArtifact>, PostgresStoreError> {
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let tip_i64 = i64::from(pinned_tip.height.value());
-        let hash_bytes = block_hash.as_bytes();
-
-        self.shared
-            .pool
-            .with_read_transaction("reading block_header_by_hash", move |txn| {
-                Box::pin(async move {
-                    let sql = format!(
-                        "SELECT header_bytes FROM {schema}.block_header \
-                     WHERE block_hash = $1 AND height <= $2"
-                    );
-                    let ((), row_opt) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
-                        async {
-                            txn.query_typed_opt(
-                                &sql,
-                                &[
-                                    (&hash_bytes.as_slice(), Type::BYTEA),
-                                    (&tip_i64, Type::INT8),
-                                ],
-                            )
-                            .await
-                            .map_err(|err| {
-                                PostgresStoreError::sql("querying block_header by hash", &err)
-                            })
-                        },
-                    )?;
-                    let Some(row) = row_opt else {
-                        return Ok((txn, None));
-                    };
-                    let raw: &[u8] = row.get(0);
-                    Ok((txn, Some(decode_block_header_bytes(raw)?)))
-                })
-            })
-            .await
+        let sql = format!(
+            "SELECT header_bytes FROM {}.block_header WHERE block_hash = $3 AND height <= $1",
+            self.schema()
+        );
+        let rows = self
+            .read_pinned(
+                "reading block_header_by_hash",
+                &sql,
+                &[(&block_hash.as_bytes().as_slice(), Type::BYTEA)],
+            )
+            .await?;
+        rows[0]
+            .get::<_, Option<&[u8]>>(0)
+            .map(decode_block_header_bytes)
+            .transpose()
     }
 
     /// Reads one lossless `CompactBlockArtifact` at `height`.
@@ -675,9 +604,21 @@ impl PostgresCanonicalSnapshot {
         if !self.height_in_retained_window(height) {
             return Ok(None);
         }
-        let range = BlockHeightRange::inclusive(height, height);
-        let mut blocks = self.compact_blocks_in_range(range).await?;
-        Ok(blocks.pop())
+        self.read_compact_point(CompactReadTarget::Height(height))
+            .await?
+            .into_lossless(&self.shared, false)
+            .await
+    }
+
+    /// Reads one lossless compact block for a visible best-chain hash.
+    pub async fn compact_block_by_hash(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<CompactBlockArtifact>, PostgresStoreError> {
+        self.read_compact_point(CompactReadTarget::Hash(block_hash))
+            .await?
+            .into_lossless(&self.shared, true)
+            .await
     }
 
     /// Reads all lossless `CompactBlockArtifact` rows in `range`.
@@ -705,23 +646,9 @@ impl PostgresCanonicalSnapshot {
                 height: range.start,
             });
         }
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let plan_rows = self
-            .shared
-            .pool
-            .with_read_transaction("planning compact_blocks_in_range", move |txn| {
-                Box::pin(async move {
-                    let plan =
-                        load_compact_read_plan(&txn, &schema, pinned_epoch, pinned_tip, range)
-                            .await?;
-                    Ok((txn, plan))
-                })
-            })
+        let (_, (settled_tip, descriptors, live_rows)) = self
+            .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
-
-        let (settled_tip, descriptors, live_rows) = plan_rows;
         assemble_compact_blocks_up_to(
             &self.shared,
             CompactBlockAssemblyInput {
@@ -745,55 +672,22 @@ impl PostgresCanonicalSnapshot {
         if !self.height_in_retained_window(height) {
             return Ok(None);
         }
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let single_range = BlockHeightRange::inclusive(height, height);
-        let outcome = self
-            .shared
-            .pool
-            .with_read_transaction("planning single encoded compact block read", move |txn| {
-                Box::pin(async move {
-                    let (sealed_tip, descs, live_rows) = load_compact_read_plan(
-                        &txn,
-                        &schema,
-                        pinned_epoch,
-                        pinned_tip,
-                        single_range,
-                    )
-                    .await?;
-                    let src = if height <= sealed_tip {
-                        EitherBlockSource::Settled(descs.into_iter().next().map(Box::new))
-                    } else {
-                        EitherBlockSource::Live(live_rows.into_iter().next())
-                    };
-                    Ok((txn, src))
-                })
-            })
-            .await?;
+        self.read_compact_point(CompactReadTarget::Height(height))
+            .await?
+            .into_encoded(&self.shared, selection)
+            .await
+    }
 
-        let encoded = match outcome {
-            EitherBlockSource::Settled(Some(desc)) => {
-                read_settled_encoded_compact_block(
-                    SegmentReadTarget {
-                        cache: &self.shared.index_cache,
-                        blob_store: self.shared.blob_store.as_ref(),
-                        network: self.shared.network,
-                        desc: &desc,
-                    },
-                    height,
-                    selection,
-                )
-                .await?
-            }
-            EitherBlockSource::Live(Some((_h, cb_bytes, proto_bytes))) => {
-                encode_live_unary_compact_block(&cb_bytes, &proto_bytes, selection)?
-            }
-            EitherBlockSource::Settled(None) | EitherBlockSource::Live(None) => {
-                return Ok(None);
-            }
-        };
-        Ok(Some(encoded))
+    /// Reads one pre-encoded compact block for a visible best-chain hash.
+    pub async fn encoded_compact_block_by_hash(
+        &self,
+        block_hash: BlockHash,
+        selection: CompactBlockSpliceSelection,
+    ) -> Result<Option<EncodedBlock>, PostgresStoreError> {
+        self.read_compact_point(CompactReadTarget::Hash(block_hash))
+            .await?
+            .into_encoded(&self.shared, selection)
+            .await
     }
 
     /// Reads bounded canonical wire-encoded blocks or batched frames across settled segments and live tail.
@@ -817,20 +711,8 @@ impl PostgresCanonicalSnapshot {
                 height: range.start,
             });
         }
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let (settled_tip, descriptors, live_rows) = self
-            .shared
-            .pool
-            .with_read_transaction("planning encoded compact range", move |txn| {
-                Box::pin(async move {
-                    let plan =
-                        load_compact_read_plan(&txn, &schema, pinned_epoch, pinned_tip, range)
-                            .await?;
-                    Ok((txn, plan))
-                })
-            })
+        let (_, (settled_tip, descriptors, live_rows)) = self
+            .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
 
         let plan = EncodedStreamPlan {
@@ -1174,39 +1056,23 @@ impl PostgresCanonicalSnapshot {
         if height < pred_h || height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let h_i64 = i64::from(height.value());
-        let row_opt = self
-            .shared
-            .pool
-            .with_read_transaction("reading exact tree_state_checkpoint", move |txn| {
-                Box::pin(async move {
-                    let sql = format!(
-                        "SELECT block_hash, block_time, frontiers_bytes \
-                     FROM {schema}.tree_state_checkpoint WHERE height = $1"
-                    );
-                    let ((), opt) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
-                        async {
-                            txn.query_typed_opt(&sql, &[(&h_i64, Type::INT8)])
-                                .await
-                                .map_err(|err| {
-                                    PostgresStoreError::sql(
-                                        "querying exact tree_state_checkpoint",
-                                        &err,
-                                    )
-                                })
-                        },
-                    )?;
-                    match opt {
-                        Some(row) => Ok((txn, Some(parse_checkpoint_fields(height, &row)?))),
-                        None => Ok((txn, None)),
-                    }
-                })
-            })
+        let sql = format!(
+            "SELECT block_hash, block_time, frontiers_bytes
+             FROM {}.tree_state_checkpoint WHERE height = $3",
+            self.schema()
+        );
+        let rows = self
+            .read_pinned(
+                "reading exact tree_state_checkpoint",
+                &sql,
+                &[(&i64::from(height.value()), Type::INT8)],
+            )
             .await?;
+        let row_opt = if rows[0].get::<_, Option<&[u8]>>(0).is_some() {
+            Some(parse_checkpoint_fields(height, &rows[0])?)
+        } else {
+            None
+        };
 
         let cp_opt = match row_opt {
             Some(cp) => Some(cp),
@@ -1867,6 +1733,166 @@ impl PostgresCanonicalSnapshot {
             .await
     }
 
+    async fn read_pinned(
+        &self,
+        operation: &'static str,
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, PostgresStoreError> {
+        let schema = self.schema();
+        let tip = self.pinned_tip();
+        let height = i64::from(tip.height.value());
+        let hash = tip.hash.as_bytes();
+        let hash_bytes = hash.as_slice();
+        let mut all_params: Vec<(&(dyn ToSql + Sync), Type)> =
+            vec![(&height, Type::INT8), (&hash_bytes, Type::BYTEA)];
+        all_params.extend_from_slice(params);
+        let sql = format!(
+            "WITH pin AS MATERIALIZED (
+                SELECT (SELECT block_hash FROM {schema}.block_header WHERE height = $1)
+                    AS observed_tip_hash
+             )
+             SELECT payload.*, pin.observed_tip_hash
+             FROM pin
+             LEFT JOIN LATERAL (
+                 SELECT read_rows.* FROM ({statement}) read_rows
+                 WHERE pin.observed_tip_hash = $2 OFFSET 0
+             ) payload ON true"
+        );
+        let rows = self
+            .shared
+            .pool
+            .read_typed(operation, &sql, &all_params)
+            .await?;
+        let observed = rows.first().and_then(|row| row.get("observed_tip_hash"));
+        verify_observed_pin(observed, self.chain_epoch.id.value(), tip)?;
+        Ok(rows)
+    }
+
+    async fn check_pin(&self) -> Result<(), PostgresStoreError> {
+        self.read_pinned("checking cached live tail pin", "SELECT 1", &[])
+            .await?;
+        Ok(())
+    }
+
+    fn tail_cache_key(&self, height: BlockHeight) -> TailCacheKey {
+        TailCacheKey {
+            store_id: self.shared.tail_cache_store_id,
+            epoch: self.chain_epoch.id,
+            tip_hash: self.pinned_tip().hash,
+            height,
+        }
+    }
+
+    async fn read_compact_point(
+        &self,
+        target: CompactReadTarget,
+    ) -> Result<CompactPoint, PostgresStoreError> {
+        if let CompactReadTarget::Height(height) = target {
+            let cached = LIVE_TAIL_CACHE.lock().get(self.tail_cache_key(height));
+            if let Some(cached) = cached {
+                self.check_pin().await?;
+                return Ok(CompactPoint::Live(cached));
+            }
+        }
+        let (height, (sealed_tip, descriptors, live_rows)) =
+            self.load_compact_read_plan(target).await?;
+        let Some(height) = height else {
+            return Ok(CompactPoint::Absent);
+        };
+        if !self.height_in_retained_window(height) {
+            return Ok(CompactPoint::Missing(height));
+        }
+        if height <= sealed_tip {
+            return Ok(descriptors
+                .into_iter()
+                .next()
+                .map_or(CompactPoint::Missing(height), |desc| {
+                    CompactPoint::Settled(height, Box::new(desc))
+                }));
+        }
+        let Some((_, compact, proto, header)) = live_rows.into_iter().next() else {
+            return Ok(CompactPoint::Missing(height));
+        };
+        let row = Arc::new(CachedTailBlock {
+            compact,
+            proto,
+            header: header.unwrap_or_default(),
+        });
+        if !row.header.is_empty() {
+            LIVE_TAIL_CACHE
+                .lock()
+                .insert(self.tail_cache_key(height), Arc::clone(&row));
+        }
+        Ok(CompactPoint::Live(row))
+    }
+
+    async fn load_compact_read_plan(
+        &self,
+        target: CompactReadTarget,
+    ) -> Result<(Option<BlockHeight>, CompactReadPlan), PostgresStoreError> {
+        let schema = self.schema();
+        let (bounds, start, end, hash) = match target {
+            CompactReadTarget::Range(range) => (
+                "SELECT $3 AS lo, $4 AS hi",
+                i64::from(range.start.value()),
+                i64::from(range.end.value()),
+                None,
+            ),
+            CompactReadTarget::Height(height) => (
+                "SELECT $3 AS lo, $4 AS hi",
+                i64::from(height.value()),
+                i64::from(height.value()),
+                None,
+            ),
+            CompactReadTarget::Hash(hash) => (
+                "SELECT height AS lo, height AS hi FROM block_headers
+                 WHERE block_hash = $5 AND height <= $4",
+                i64::from(self.history_bounds().first_available_height().value()),
+                i64::from(self.pinned_tip().height.value()),
+                Some(hash),
+            ),
+        };
+        let sql = format!(
+            "WITH block_headers AS NOT MATERIALIZED (SELECT height, block_hash FROM {schema}.block_header),
+                  bounds AS ({bounds}),
+                  catalog AS MATERIALIZED (
+                      SELECT COALESCE(MAX(end_height), 0)::INT8 AS sealed_tip
+                      FROM {schema}.settled_segment_catalog
+                  ),
+                  tagged AS (
+                      SELECT {SEGMENT_DESCRIPTOR_COLUMNS}, 1 AS tag,
+                             NULL::INT8 AS live_height, NULL::BYTEA AS compact,
+                             NULL::BYTEA AS proto, NULL::BYTEA AS header
+                      FROM {schema}.settled_segment_catalog, bounds
+                      WHERE end_height >= lo AND start_height <= hi AND lo >= $3
+                      UNION ALL
+                      SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                             2, live.height, live.compact_block_bytes, live.compact_block_proto,
+                             header.header_bytes
+                      FROM bounds CROSS JOIN catalog
+                      JOIN {schema}.live_tail_block live ON live.height > catalog.sealed_tip
+                      LEFT JOIN {schema}.block_header header
+                          ON lo = hi AND header.height = live.height
+                      WHERE live.height BETWEEN lo AND hi AND live.height BETWEEN $3 AND $1
+                  )
+             SELECT tagged.*, catalog.sealed_tip, bounds.lo
+             FROM catalog LEFT JOIN bounds ON true LEFT JOIN tagged ON true"
+        );
+        let hash = hash.map(BlockHash::as_bytes);
+        let hash_bytes = hash.as_ref().map(<[u8; 32]>::as_slice);
+        let mut params: Vec<(&(dyn ToSql + Sync), Type)> =
+            vec![(&start, Type::INT8), (&end, Type::INT8)];
+        if hash_bytes.is_some() {
+            params.push((&hash_bytes, Type::BYTEA));
+        }
+        let rows = self
+            .read_pinned("planning compact block read", &sql, &params)
+            .await?;
+        parse_compact_read_plan(&rows)
+    }
+
     fn schema(&self) -> &str {
         self.shared.pool.schema_name()
     }
@@ -1901,47 +1927,27 @@ impl PostgresCanonicalSnapshot {
         if height < pred_cp.block_id.height {
             return Ok(None);
         }
-        let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let clamp_h = height.min(pinned_tip.height);
+        let clamp_h = height.min(self.pinned_tip().height);
         let h_i64 = i64::from(clamp_h.value());
-
-        self.shared
-            .pool
-            .with_read_transaction("reading tree_state_checkpoint at or before", move |txn| {
-                Box::pin(async move {
-                    let sql = format!(
-                        "SELECT height, block_hash, block_time, frontiers_bytes \
-                     FROM {schema}.tree_state_checkpoint \
-                     WHERE height <= $1 ORDER BY height DESC LIMIT 1"
-                    );
-                    let ((), row_opt) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
-                        async {
-                            txn.query_typed_opt(&sql, &[(&h_i64, Type::INT8)])
-                                .await
-                                .map_err(|err| {
-                                    PostgresStoreError::sql(
-                                        "querying checkpoint at or before",
-                                        &err,
-                                    )
-                                })
-                        },
-                    )?;
-                    let Some(row) = row_opt else {
-                        return Ok((txn, Some(pred_cp)));
-                    };
-                    let parsed_h = BlockHeight::new(i64_to_u32(
-                        row.get(0),
-                        ArtifactFamily::TreeState,
-                        "height",
-                    )?);
-                    let cp = parse_checkpoint_at(parsed_h, &row)?;
-                    Ok((txn, Some(cp)))
-                })
-            })
-            .await
+        let sql = format!(
+            "SELECT height, block_hash, block_time, frontiers_bytes
+             FROM {}.tree_state_checkpoint
+             WHERE height <= $3 ORDER BY height DESC LIMIT 1",
+            self.schema()
+        );
+        let rows = self
+            .read_pinned(
+                "reading tree_state_checkpoint at or before",
+                &sql,
+                &[(&h_i64, Type::INT8)],
+            )
+            .await?;
+        let row = &rows[0];
+        let Some(height) = row.get::<_, Option<i64>>(0) else {
+            return Ok(Some(pred_cp));
+        };
+        let height = BlockHeight::new(i64_to_u32(height, ArtifactFamily::TreeState, "height")?);
+        Ok(Some(parse_checkpoint_at(height, row)?))
     }
 }
 
@@ -1956,9 +1962,152 @@ pub struct LocatedMinedTransaction {
     pub transaction_blob: Option<TransactionBlobArtifact>,
 }
 
-enum EitherBlockSource {
-    Settled(Option<Box<SettledSegmentDescriptor>>),
-    Live(Option<(BlockHeight, Vec<u8>, Vec<u8>)>),
+#[derive(Clone, Copy)]
+enum CompactReadTarget {
+    Height(BlockHeight),
+    Hash(BlockHash),
+    Range(BlockHeightRange),
+}
+
+enum CompactPoint {
+    Absent,
+    Missing(BlockHeight),
+    Settled(BlockHeight, Box<SettledSegmentDescriptor>),
+    Live(Arc<CachedTailBlock>),
+}
+
+impl CompactPoint {
+    async fn into_lossless(
+        self,
+        shared: &PostgresCanonicalShared,
+        require_resolved_artifact: bool,
+    ) -> Result<Option<CompactBlockArtifact>, PostgresStoreError> {
+        let (height, block) = match self {
+            Self::Absent => return Ok(None),
+            Self::Missing(height) => (height, None),
+            Self::Live(row) => {
+                return decode_compact_block_artifact(&row.compact)
+                    .map(Some)
+                    .map_err(|err| {
+                        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+                    });
+            }
+            Self::Settled(height, desc) => {
+                let mut blocks = read_settled_compact_blocks_section(
+                    SegmentReadTarget {
+                        cache: &shared.index_cache,
+                        blob_store: shared.blob_store.as_ref(),
+                        network: shared.network,
+                        desc: &desc,
+                    },
+                    BlockHeightRange::inclusive(height, height),
+                )
+                .await?;
+                (height, blocks.pop())
+            }
+        };
+        if block.is_none() && require_resolved_artifact {
+            return Err(PostgresStoreError::ArtifactUnavailable {
+                family: ArtifactFamily::CompactBlock,
+                height,
+            });
+        }
+        Ok(block)
+    }
+
+    async fn into_encoded(
+        self,
+        shared: &PostgresCanonicalShared,
+        selection: CompactBlockSpliceSelection,
+    ) -> Result<Option<EncodedBlock>, PostgresStoreError> {
+        match self {
+            Self::Absent | Self::Missing(_) => Ok(None),
+            Self::Live(row) => {
+                encode_live_unary_compact_block(&row.compact, &row.proto, selection).map(Some)
+            }
+            Self::Settled(height, desc) => read_settled_encoded_compact_block(
+                SegmentReadTarget {
+                    cache: &shared.index_cache,
+                    blob_store: shared.blob_store.as_ref(),
+                    network: shared.network,
+                    desc: &desc,
+                },
+                height,
+                selection,
+            )
+            .await
+            .map(Some),
+        }
+    }
+}
+
+const LIVE_TAIL_CACHE_BYTES: usize = 8 * 1024 * 1024;
+static NEXT_TAIL_CACHE_STORE_ID: AtomicU64 = AtomicU64::new(0);
+static LIVE_TAIL_CACHE: LazyLock<Mutex<LiveTailCache>> =
+    LazyLock::new(|| Mutex::new(LiveTailCache::new(LIVE_TAIL_CACHE_BYTES)));
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct TailCacheKey {
+    store_id: u64,
+    epoch: ChainEpochId,
+    tip_hash: BlockHash,
+    height: BlockHeight,
+}
+
+struct CachedTailBlock {
+    compact: Vec<u8>,
+    proto: Vec<u8>,
+    header: Vec<u8>,
+}
+
+impl CachedTailBlock {
+    fn charge(&self) -> usize {
+        const ENTRY_OVERHEAD_BYTES: usize = 256;
+        ENTRY_OVERHEAD_BYTES
+            + self.compact.capacity()
+            + self.proto.capacity()
+            + self.header.capacity()
+    }
+}
+
+struct LiveTailCache {
+    budget: usize,
+    used: usize,
+    entries: HashMap<TailCacheKey, Arc<CachedTailBlock>>,
+    order: VecDeque<TailCacheKey>,
+}
+
+impl LiveTailCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            used: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: TailCacheKey) -> Option<Arc<CachedTailBlock>> {
+        self.entries.get(&key).map(Arc::clone)
+    }
+
+    fn insert(&mut self, key: TailCacheKey, block: Arc<CachedTailBlock>) {
+        let charge = block.charge();
+        if charge > self.budget || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.used > self.budget - charge {
+            let Some(oldest) = self.order.pop_front() else {
+                return;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.used -= evicted.charge();
+            }
+        }
+        self.used += charge;
+        self.order.push_back(key);
+        let _ = self.entries.insert(key, block);
+    }
 }
 
 fn encode_live_unary_compact_block(
@@ -2334,11 +2483,23 @@ async fn verify_pinned_branch_in_txn(
 ) -> Result<(), PostgresStoreError> {
     let tip_h_i64 = i64::from(pinned_tip.height.value());
     let sql = format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1");
-    let Some(row) = txn
+    let row = txn
         .query_typed_opt(&sql, &[(&tip_h_i64, Type::INT8)])
         .await
-        .map_err(|err| PostgresStoreError::sql("verifying pinned snapshot tip header", &err))?
-    else {
+        .map_err(|err| PostgresStoreError::sql("verifying pinned snapshot tip header", &err))?;
+    verify_observed_pin(
+        row.as_ref().map(|row| row.get(0)),
+        pinned_epoch_id,
+        pinned_tip,
+    )
+}
+
+fn verify_observed_pin(
+    observed: Option<&[u8]>,
+    pinned_epoch_id: u64,
+    pinned_tip: BlockId,
+) -> Result<(), PostgresStoreError> {
+    let Some(observed) = observed else {
         return Err(PostgresStoreError::SnapshotInvalidated {
             epoch_id: pinned_epoch_id,
             reason: format!(
@@ -2348,7 +2509,7 @@ async fn verify_pinned_branch_in_txn(
         });
     };
     let observed_hash = BlockHash::from_bytes(slice_to_array32(
-        row.get(0),
+        observed,
         ArtifactFamily::BlockHeader,
         "block_hash",
     )?);
@@ -2364,28 +2525,54 @@ async fn verify_pinned_branch_in_txn(
     Ok(())
 }
 
-async fn load_compact_read_plan(
-    txn: &Transaction<'_>,
-    schema: &str,
-    pinned_epoch_id: u64,
-    pinned_tip: BlockId,
-    range: BlockHeightRange,
-) -> Result<
-    (
-        BlockHeight,
-        Vec<SettledSegmentDescriptor>,
-        Vec<LiveTailCompactRow>,
-    ),
-    PostgresStoreError,
-> {
-    let ((), sealed_tip, descriptors, mut live_rows) = tokio::try_join!(
-        verify_pinned_branch_in_txn(txn, schema, pinned_epoch_id, pinned_tip),
-        read_sealed_tip_in_txn(txn, schema),
-        load_segment_descriptors(txn, schema, range),
-        load_live_tail_compact_rows_span(txn, schema, range, pinned_tip.height),
-    )?;
-    live_rows.retain(|(h, _, _)| *h > sealed_tip);
-    Ok((sealed_tip, descriptors, live_rows))
+type CompactReadPlan = (
+    BlockHeight,
+    Vec<SettledSegmentDescriptor>,
+    Vec<LiveTailCompactRow>,
+);
+
+const SEGMENT_DESCRIPTOR_COLUMNS: &str =
+    "start_height, end_height, end_hash, modules_mask,
+     shielded_content_sha256, shielded_file_sha256, shielded_index_sha256, shielded_byte_len,
+     supplement_content_sha256, supplement_file_sha256, supplement_index_sha256, supplement_byte_len,
+     raw_block_content_sha256, raw_block_file_sha256, raw_block_index_sha256, raw_block_byte_len";
+
+fn parse_compact_read_plan(
+    rows: &[Row],
+) -> Result<(Option<BlockHeight>, CompactReadPlan), PostgresStoreError> {
+    let family = ArtifactFamily::CompactBlock;
+    let sealed_tip = BlockHeight::new(i64_to_u32(
+        rows[0].get("sealed_tip"),
+        family,
+        "sealed_tip_height",
+    )?);
+    let start = rows[0]
+        .get::<_, Option<i64>>("lo")
+        .map(|height| i64_to_u32(height, family, "height").map(BlockHeight::new))
+        .transpose()?;
+    let mut descriptors = Vec::new();
+    let mut live_rows = Vec::new();
+    for row in rows {
+        match row.get::<_, Option<i32>>("tag") {
+            Some(1) => descriptors.push(parse_segment_descriptor_row(row)?),
+            Some(2) => live_rows.push((
+                BlockHeight::new(i64_to_u32(row.get("live_height"), family, "height")?),
+                row.get("compact"),
+                row.get("proto"),
+                row.get("header"),
+            )),
+            None => (),
+            Some(_) => {
+                return Err(PostgresStoreError::corrupt(
+                    family,
+                    "invalid compact read plan tag",
+                ));
+            }
+        }
+    }
+    descriptors.sort_unstable_by_key(|desc| desc.start_height);
+    live_rows.sort_unstable_by_key(|(height, ..)| *height);
+    Ok((start, (sealed_tip, descriptors, live_rows)))
 }
 
 async fn read_sealed_tip_in_txn(
@@ -2413,10 +2600,7 @@ async fn load_segment_descriptors(
     let start_i64 = i64::from(range.start.value());
     let end_i64 = i64::from(range.end.value());
     let sql = format!(
-        "SELECT start_height, end_height, end_hash, modules_mask, \
-                shielded_content_sha256, shielded_file_sha256, shielded_index_sha256, shielded_byte_len, \
-                supplement_content_sha256, supplement_file_sha256, supplement_index_sha256, supplement_byte_len, \
-                raw_block_content_sha256, raw_block_file_sha256, raw_block_index_sha256, raw_block_byte_len \
+        "SELECT {SEGMENT_DESCRIPTOR_COLUMNS}
          FROM {schema}.settled_segment_catalog \
          WHERE end_height >= $1 AND start_height <= $2 \
          ORDER BY start_height ASC"
@@ -2490,42 +2674,7 @@ fn parse_segment_descriptor_row(
     })
 }
 
-type LiveTailCompactRow = (BlockHeight, Vec<u8>, Vec<u8>);
-
-async fn load_live_tail_compact_rows_span(
-    txn: &Transaction<'_>,
-    schema: &str,
-    range: BlockHeightRange,
-    pinned_tip: BlockHeight,
-) -> Result<Vec<LiveTailCompactRow>, PostgresStoreError> {
-    let tail_start = range.start;
-    let tail_end = range.end.min(pinned_tip);
-    if tail_start > tail_end {
-        return Ok(Vec::new());
-    }
-    let s_i64 = i64::from(tail_start.value());
-    let e_i64 = i64::from(tail_end.value());
-    let sql = format!(
-        "SELECT height, compact_block_bytes, compact_block_proto \
-         FROM {schema}.live_tail_block WHERE height BETWEEN $1 AND $2 ORDER BY height ASC"
-    );
-    let rows = txn
-        .query_typed(&sql, &[(&s_i64, Type::INT8), (&e_i64, Type::INT8)])
-        .await
-        .map_err(|err| PostgresStoreError::sql("loading live_tail_block compact rows", &err))?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let h = BlockHeight::new(i64_to_u32(
-            row.get(0),
-            ArtifactFamily::CompactBlock,
-            "height",
-        )?);
-        let cb: Vec<u8> = row.get(1);
-        let proto: Vec<u8> = row.get(2);
-        out.push((h, cb, proto));
-    }
-    Ok(out)
-}
+type LiveTailCompactRow = (BlockHeight, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
 type BlockBlobSources = (
     Vec<SettledSegmentDescriptor>,
@@ -2546,13 +2695,13 @@ struct CompactBlockAssemblyInput {
     max_bytes: usize,
     settled_tip: BlockHeight,
     descriptors: Vec<SettledSegmentDescriptor>,
-    live_rows: Vec<(BlockHeight, Vec<u8>, Vec<u8>)>,
+    live_rows: Vec<LiveTailCompactRow>,
 }
 
 struct EncodedStreamPlan<'a> {
     settled_tip: BlockHeight,
     descriptors: &'a [SettledSegmentDescriptor],
-    live_rows: &'a [(BlockHeight, Vec<u8>, Vec<u8>)],
+    live_rows: &'a [LiveTailCompactRow],
     cancel: Option<&'a AtomicBool>,
 }
 
@@ -2642,7 +2791,7 @@ async fn assemble_compact_blocks_up_to(
             }
         }
     }
-    for (_, cb_bytes, _) in input.live_rows {
+    for (_, cb_bytes, _, _) in input.live_rows {
         let cb = decode_compact_block_artifact(&cb_bytes).map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
@@ -2675,7 +2824,7 @@ async fn stream_encoded_ascending(
     if !stream_settled_sections(shared, plan, plan.descriptors.iter(), acc).await? {
         return Ok(());
     }
-    for (_, cb_bytes, proto_bytes) in plan.live_rows {
+    for (_, cb_bytes, proto_bytes, _) in plan.live_rows {
         if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
         }
@@ -2691,7 +2840,7 @@ async fn stream_encoded_descending(
     plan: &EncodedStreamPlan<'_>,
     acc: &mut EncodedRangeAccumulator,
 ) -> Result<(), PostgresStoreError> {
-    for (_, cb_bytes, proto_bytes) in plan.live_rows.iter().rev() {
+    for (_, cb_bytes, proto_bytes, _) in plan.live_rows.iter().rev() {
         if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
         }
@@ -3013,4 +3162,60 @@ fn replay_compact_blocks_sync(
         frontiers.ironwood().map(|f| f.final_state_bytes().to_vec()),
     )
     .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_tail_cache_charges_all_representations_and_evicts_by_bytes() {
+        let key = TailCacheKey {
+            store_id: 0,
+            epoch: ChainEpochId::new(1),
+            tip_hash: BlockHash::from_bytes([1; 32]),
+            height: BlockHeight::new(3),
+        };
+        let block = Arc::new(CachedTailBlock {
+            compact: vec![0; 128],
+            proto: vec![1; 96],
+            header: vec![2; 64],
+        });
+        let empty_charge = CachedTailBlock {
+            compact: Vec::new(),
+            proto: Vec::new(),
+            header: Vec::new(),
+        }
+        .charge();
+        let charge = block.charge();
+        assert_eq!(charge - empty_charge, 128 + 96 + 64);
+        let other_store = TailCacheKey { store_id: 1, ..key };
+        let other_epoch = TailCacheKey {
+            epoch: ChainEpochId::new(2),
+            ..key
+        };
+        let other_tip = TailCacheKey {
+            tip_hash: BlockHash::from_bytes([2; 32]),
+            ..key
+        };
+        let mut cache = LiveTailCache::new(charge * 2 - 1);
+        cache.insert(key, Arc::clone(&block));
+        cache.insert(key, Arc::clone(&block));
+        assert_eq!(cache.used, charge);
+        assert!(cache.get(other_store).is_none());
+        assert!(cache.get(other_epoch).is_none());
+        assert!(cache.get(other_tip).is_none());
+
+        cache.insert(other_store, Arc::clone(&block));
+        assert!(cache.get(key).is_none());
+        assert_eq!(cache.used, charge);
+        let oversized = Arc::new(CachedTailBlock {
+            compact: vec![0; cache.budget],
+            proto: Vec::new(),
+            header: Vec::new(),
+        });
+        cache.insert(key, oversized);
+        assert!(cache.get(key).is_none());
+        assert!(cache.get(other_store).is_some());
+    }
 }
