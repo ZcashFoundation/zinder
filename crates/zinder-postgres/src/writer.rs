@@ -8,7 +8,7 @@ use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, ChainEpoch,
     ChainEpochId, ChainTipMetadata, Network, NetworkUpgradeActivations, ShieldedProtocol,
-    UnixTimestampMillis, decode_canonical_block_replay,
+    StandardFee, UnixTimestampMillis, decode_canonical_block_replay,
 };
 use zinder_segment_store::SegmentBlobStore;
 use zinder_store::{
@@ -859,6 +859,16 @@ impl PostgresCanonicalWriter {
             height.min(self.visible_epoch.visible_tip_height),
         )
         .await
+    }
+
+    /// Returns a publisher that shares this writer's pool and fence term.
+    #[must_use]
+    pub fn standard_fee_publisher(&self) -> PostgresStandardFeePublisher {
+        PostgresStandardFeePublisher {
+            pool: self.pool.clone(),
+            owner_id: self.owner_id.clone(),
+            lease_term: self.lease_term,
+        }
     }
 
     /// Renews the fenced lease heartbeat via database `clock_timestamp()`.
@@ -2629,4 +2639,66 @@ async fn read_live_tail_segment_blocks(
         )
         .await?;
     extract_and_decode_live_tail_rows(rows, None).await
+}
+
+/// Publishes upstream fee observations under a canonical writer's lease.
+pub struct PostgresStandardFeePublisher {
+    pool: PostgresClientPool,
+    owner_id: String,
+    lease_term: u64,
+}
+
+impl PostgresStandardFeePublisher {
+    /// Publishes a fee observed at `epoch` if that epoch and this writer's
+    /// lease are still current. Returns whether the observation was accepted.
+    ///
+    /// The caller verifies the upstream tip before and after the fee RPC.
+    pub async fn publish(
+        &self,
+        epoch: ChainEpoch,
+        fee: StandardFee,
+    ) -> Result<bool, PostgresStoreError> {
+        // The reader rechecks the fence after any concurrent canonical commit.
+        // The upsert preserves publications from newer terms and epochs.
+        let schema = self.pool.schema_name();
+        let rows = self
+            .pool
+            .execute_typed(
+                "publishing postgres standard fee",
+                &format!(
+                    "INSERT INTO {schema}.canonical_standard_fee AS previous
+                     (id, standard_fee_zatoshis, estimator_version, epoch_id, tip_height,
+                      tip_hash, lease_term, observed_at)
+                 SELECT 1, $1, $2, $3, $4, $5, f.lease_term, statement_timestamp()
+                   FROM {schema}.store_metadata m
+                   JOIN {schema}.canonical_writer_fence f USING (id)
+                  WHERE m.id = 1 AND m.ready AND m.visible_epoch_id = $3
+                    AND m.visible_tip_height = $4 AND m.visible_tip_hash = $5
+                    AND f.owner_id = $6 AND f.lease_term = $7
+                    AND f.lease_expires_at > statement_timestamp()
+                 ON CONFLICT (id) DO UPDATE SET
+                    standard_fee_zatoshis = EXCLUDED.standard_fee_zatoshis,
+                    estimator_version = EXCLUDED.estimator_version,
+                    epoch_id = EXCLUDED.epoch_id, tip_height = EXCLUDED.tip_height,
+                    tip_hash = EXCLUDED.tip_hash, lease_term = EXCLUDED.lease_term,
+                    observed_at = EXCLUDED.observed_at
+                 WHERE (previous.lease_term, previous.epoch_id, previous.observed_at)
+                    <= (EXCLUDED.lease_term, EXCLUDED.epoch_id, EXCLUDED.observed_at)"
+                ),
+                &[
+                    (
+                        &u64_to_i64(fee.fee_zat(), "standard_fee_zatoshis")?,
+                        Type::INT8,
+                    ),
+                    (&i64::from(fee.estimator_version()), Type::INT8),
+                    (&u64_to_i64(epoch.id.value(), "epoch_id")?, Type::INT8),
+                    (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
+                    (&epoch.visible_tip_hash.as_bytes().as_slice(), Type::BYTEA),
+                    (&self.owner_id, Type::TEXT),
+                    (&u64_to_i64(self.lease_term, "lease_term")?, Type::INT8),
+                ],
+            )
+            .await?;
+        Ok(rows == 1)
+    }
 }

@@ -1,0 +1,6 @@
+kind: added
+body: PostgreSQL wallet readers can serve standard fees from their local database when the canonical writer has published a fresh fee for the served tip. Existing schema version 2 stores can add the fee table in place.
+time: 2026-12-02T22:04:00Z
+custom:
+    Bump: minor
+    Upgrade: additive-schema
