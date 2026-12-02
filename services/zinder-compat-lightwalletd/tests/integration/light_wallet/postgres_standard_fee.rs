@@ -32,7 +32,7 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
     let writer = build_store(config.clone(), &schedule, policy).await?;
     let (adapter, node) =
         fee_adapter(&config, &schedule, writer.event_fence().visible_tip()).await?;
-    let publisher = writer.standard_fee_publisher();
+    let publisher = writer.standard_fee_publisher(Arc::default());
     let epoch = writer.visible_epoch();
     let fee = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
     assert!(publisher.publish(epoch, fee, Instant::now()).await?);
@@ -85,7 +85,7 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
     )
     .await?;
     assert!(!publisher.publish(epoch, fee, Instant::now()).await?);
-    let replacement = reopened.standard_fee_publisher();
+    let replacement = reopened.standard_fee_publisher(Arc::default());
     assert!(replacement.publish(epoch, fee, Instant::now()).await?);
     assert_eq!(read().await?.fee_zat, 2500);
     assert_eq!(node.requests_for("getstandardfee")?.len(), node_calls);

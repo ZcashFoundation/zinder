@@ -863,9 +863,14 @@ impl PostgresCanonicalWriter {
 
     /// Returns a publisher that shares this writer's pool and fence term.
     #[must_use]
-    pub fn standard_fee_publisher(&self) -> PostgresStandardFeePublisher {
+    pub fn standard_fee_publisher(
+        &self,
+        commit_fence: std::sync::Arc<PostgresFeeCommitFence>,
+    ) -> PostgresStandardFeePublisher {
         PostgresStandardFeePublisher {
             pool: self.pool.clone(),
+            recovery_pool: self.pool.isolated_write_pool(),
+            commit_fence,
             owner_id: self.owner_id.clone(),
             lease_term: self.lease_term,
         }
@@ -2641,9 +2646,26 @@ async fn read_live_tail_segment_blocks(
     extract_and_decode_live_tail_rows(rows, None).await
 }
 
+/// Serializes standard fee commits with upstream endpoint activation.
+#[derive(Default)]
+pub struct PostgresFeeCommitFence {
+    unresolved: tokio::sync::Mutex<bool>,
+}
+
+impl PostgresFeeCommitFence {
+    /// Runs an endpoint activation only when no fee commit can still take effect.
+    /// Returns `None` if activation must be retried.
+    pub fn try_activate<T>(&self, activate: impl FnOnce() -> T) -> Option<T> {
+        let unresolved = self.unresolved.try_lock().ok()?;
+        (!*unresolved).then(activate)
+    }
+}
+
 /// Publishes upstream fee observations under a canonical writer's lease.
 pub struct PostgresStandardFeePublisher {
     pool: PostgresClientPool,
+    recovery_pool: PostgresClientPool,
+    commit_fence: std::sync::Arc<PostgresFeeCommitFence>,
     owner_id: String,
     lease_term: u64,
 }
@@ -2660,29 +2682,31 @@ impl PostgresStandardFeePublisher {
         fee: StandardFee,
         observation_started_at: Instant,
     ) -> Result<bool, PostgresStoreError> {
+        let deadline = tokio::time::Instant::now() + crate::DEFAULT_STATEMENT_TIMEOUT;
         self.publish_until(
             epoch,
             fee,
             observation_started_at,
-            (std::future::pending(), std::future::ready(Some(()))),
+            (deadline, std::future::pending(), || true),
         )
         .await
     }
 
-    /// Publishes an observation while its source is current.
+    /// Publishes an observation if its source is current before commit.
     ///
-    /// The first future cancels checkout or SQL preparation. Immediately
-    /// before commit, the second future acquires permission or returns
-    /// `None` to discard the write. A returned permit is held until commit
-    /// completes, so its owner can serialize source changes with commit.
-    pub async fn publish_until<Permit: Send>(
+    /// The deadline covers the server's commit response. The interruption
+    /// future cancels checkout or SQL preparation. The source check runs under
+    /// the same fence as endpoint activation. After an ambiguous commit, call
+    /// [`Self::resolve_unknown_commit`] before publishing again.
+    pub async fn publish_until(
         &self,
         epoch: ChainEpoch,
         fee: StandardFee,
         observation_started_at: Instant,
-        control: (
+        (deadline, interrupted, source_is_current): (
+            tokio::time::Instant,
             impl std::future::Future<Output = ()> + Send,
-            impl std::future::Future<Output = Option<Permit>> + Send,
+            impl FnOnce() -> bool + Send,
         ),
     ) -> Result<bool, PostgresStoreError> {
         const OPERATION: &str = "publishing postgres standard fee";
@@ -2712,9 +2736,25 @@ impl PostgresStandardFeePublisher {
         );
         let owner_id = self.owner_id.clone();
         let lease_term = u64_to_i64(self.lease_term, "lease_term")?;
-        self.pool
+        let cancelled = async {
+            tokio::select! {
+                () = interrupted => {}
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        };
+        let authorize = async {
+            let mut unresolved = self.commit_fence.unresolved.lock().await;
+            if *unresolved || !source_is_current() || tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            *unresolved = true;
+            Some(unresolved)
+        };
+        let committed = self
+            .pool
             .with_write_transaction_until(
                 OPERATION,
+                deadline,
                 move |txn| {
                     Box::pin(async move {
                         let elapsed = observation_started_at.elapsed().as_secs_f64();
@@ -2740,9 +2780,58 @@ impl PostgresStandardFeePublisher {
                         Ok((txn, rows == 1))
                     })
                 },
-                control,
+                (cancelled, authorize),
             )
+            .await?;
+        let Some((published, mut unresolved)) = committed else {
+            return Ok(false);
+        };
+        *unresolved = false;
+        drop(unresolved);
+        Ok(published)
+    }
+
+    /// Invalidates this writer's fee after an unacknowledged commit.
+    ///
+    /// Activation remains fenced until the invalidation is acknowledged.
+    pub async fn resolve_unknown_commit(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), PostgresStoreError> {
+        const OPERATION: &str = "invalidating an unacknowledged postgres standard fee";
+        let expired = || PostgresStoreError::WriteDeadlineElapsed {
+            operation: OPERATION,
+        };
+        let mut unresolved = tokio::time::timeout_at(deadline, self.commit_fence.unresolved.lock())
             .await
-            .map(|published| published.unwrap_or(false))
+            .map_err(|_| expired())?;
+        if !*unresolved {
+            return Ok(());
+        }
+        let schema = self.recovery_pool.schema_name().to_owned();
+        let lease_term = u64_to_i64(self.lease_term, "lease_term")?;
+        let invalidate = self.recovery_pool.with_write_transaction(OPERATION, move |txn| {
+            Box::pin(async move {
+                // A row lock would miss an insertion that is still invisible.
+                txn.batch_execute(&format!(
+                    "LOCK TABLE {schema}.canonical_standard_fee IN SHARE ROW EXCLUSIVE MODE"
+                ))
+                .await
+                .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+                txn.execute_typed(
+                    &format!("UPDATE {schema}.canonical_standard_fee SET observed_at = '-infinity' WHERE id = 1 AND lease_term = $1"),
+                    &[(&lease_term, Type::INT8)],
+                )
+                .await
+                .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+                Ok((txn, ()))
+            })
+        });
+        tokio::time::timeout_at(deadline, invalidate)
+            .await
+            .map_err(|_| expired())??;
+        *unresolved = false;
+        drop(unresolved);
+        Ok(())
     }
 }

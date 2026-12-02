@@ -241,7 +241,13 @@ async fn run_postgres_live_loop(
     params: PostgresRunParams<'_>,
 ) -> Result<(), CanonicalWriterError> {
     let mempool_writer = writer.open_mempool_writer().await?;
-    let fee_publisher = writer.standard_fee_publisher();
+    let commit_fence = params
+        .writer_config
+        .follow
+        .node_failover
+        .as_ref()
+        .map_or_else(Arc::default, |failover| Arc::clone(failover.fee_commit()));
+    let fee_publisher = writer.standard_fee_publisher(commit_fence);
     let (mempool_ready_signal, mempool_ready_gate) = mempool_ready_channel();
     let mempool_ready_signal =
         mempool_ready_signal.following_node_endpoints(params.nodes.subscribe_switches());
@@ -264,13 +270,11 @@ async fn run_postgres_live_loop(
     let _gate = HistoricalWorkGate::new(params.readiness.clone());
     let mut follow_cfg = params.writer_config.follow;
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
-    let fee_failover = follow_cfg.node_failover.clone();
     let fees = refresh_postgres_standard_fees(
         fee_publisher,
         params.nodes,
         epoch_rx,
         follow_cfg.request_timeout,
-        fee_failover.as_ref(),
     );
     let follow = follow_postgres_writer(
         &mut writer,
@@ -307,7 +311,6 @@ async fn refresh_postgres_standard_fees(
     nodes: &NodeSet<IngestNodeEndpoint>,
     mut epochs: watch::Receiver<ChainEpoch>,
     request_timeout: Duration,
-    failover: Option<&crate::NodeFailover>,
 ) {
     let cadence = Duration::from_secs(5);
     let mut refresh = tokio::time::interval_at(TokioInstant::now() + cadence, cadence);
@@ -317,37 +320,17 @@ async fn refresh_postgres_standard_fees(
         let epoch = *epochs.borrow_and_update();
         let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
         let deadline = TokioInstant::now() + request_timeout;
-        let observation = observe_active_standard_fee(nodes, &mut switches, tip);
-        match tokio::time::timeout_at(deadline, observation).await {
-            Ok(Ok(Some((fee, observed_at)))) => {
-                let mut interrupted = switches.clone();
-                let cancelled = async {
-                    tokio::select! {
-                        _ = interrupted.changed() => {}
-                        () = tokio::time::sleep_until(deadline) => {}
-                    }
-                };
-                let authorize = async {
-                    let permit = match failover {
-                        Some(failover) => Some(failover.fee_commit().lock().await),
-                        None => None,
-                    };
-                    matches!(switches.has_changed(), Ok(false)).then_some(permit)
-                };
-                match publisher
-                    .publish_until(epoch, fee, observed_at, (cancelled, authorize))
-                    .await
-                {
-                    Err(error) => tracing::warn!(%error, "could not publish postgres standard fee"),
-                    Ok(false) if TokioInstant::now() >= deadline => {
-                        tracing::warn!("postgres standard fee refresh timed out");
-                    }
-                    Ok(_) => {}
-                }
+        if let Err(error) = publisher.resolve_unknown_commit(deadline).await {
+            tracing::warn!(%error, "could not invalidate an unacknowledged postgres standard fee");
+        } else {
+            refresh_postgres_standard_fee(&publisher, nodes, &mut switches, (tip, epoch), deadline)
+                .await;
+            if let Err(error) = publisher
+                .resolve_unknown_commit(TokioInstant::now() + request_timeout)
+                .await
+            {
+                tracing::warn!(%error, "could not invalidate an unacknowledged postgres standard fee");
             }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "could not observe postgres standard fee"),
-            Err(error) => tracing::warn!(%error, "postgres standard fee refresh timed out"),
         }
         tokio::select! {
             _ = refresh.tick() => {}
@@ -362,6 +345,43 @@ async fn refresh_postgres_standard_fees(
                 }
             }
         }
+    }
+}
+
+async fn refresh_postgres_standard_fee(
+    publisher: &PostgresStandardFeePublisher,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    switches: &mut watch::Receiver<usize>,
+    (tip, epoch): (BlockId, ChainEpoch),
+    deadline: TokioInstant,
+) {
+    let observation = observe_active_standard_fee(nodes, switches, tip);
+    match tokio::time::timeout_at(deadline, observation).await {
+        Ok(Ok(Some((fee, observed_at)))) => {
+            let mut interrupted = switches.clone();
+            let cancelled = async {
+                let _ = interrupted.changed().await;
+            };
+            let source_is_current = || matches!(switches.has_changed(), Ok(false));
+            match publisher
+                .publish_until(
+                    epoch,
+                    fee,
+                    observed_at,
+                    (deadline, cancelled, source_is_current),
+                )
+                .await
+            {
+                Err(error) => tracing::warn!(%error, "could not publish postgres standard fee"),
+                Ok(false) if TokioInstant::now() >= deadline => {
+                    tracing::warn!("postgres standard fee refresh timed out");
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "could not observe postgres standard fee"),
+        Err(error) => tracing::warn!(%error, "postgres standard fee refresh timed out"),
     }
 }
 

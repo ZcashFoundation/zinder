@@ -69,6 +69,7 @@ impl PostgresSslMode {
 }
 
 /// Normalized PostgreSQL DSN settings prepared for `tokio-postgres` + `MakeRustlsConnect`.
+#[derive(Clone)]
 pub(crate) struct PreparedPostgresEndpoint {
     pub(crate) pg_config: tokio_postgres::Config,
     pub(crate) effective_ssl_mode: PostgresSslMode,

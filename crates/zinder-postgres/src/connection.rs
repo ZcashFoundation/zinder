@@ -219,6 +219,22 @@ impl PostgresClientPool {
         })
     }
 
+    pub(crate) fn isolated_write_pool(&self) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                schema_name: self.inner.schema_name.clone(),
+                prepared: self.inner.prepared.clone(),
+                tls: self.inner.tls.clone(),
+                connect_timeout: self.inner.connect_timeout,
+                acquire_timeout: self.inner.acquire_timeout,
+                statement_timeout: self.inner.statement_timeout,
+                use_unnamed_reads: AtomicBool::new(true),
+                permits: Arc::new(Semaphore::new(1)),
+                idle: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
     /// Asynchronous wrapper initializing TLS root certificates off async worker threads.
     pub(crate) async fn new_async(config: PostgresPoolConfig) -> Result<Self, PostgresStoreError> {
         tokio::task::spawn_blocking(move || Self::new(config))
@@ -453,19 +469,20 @@ impl PostgresClientPool {
     pub(crate) async fn with_write_transaction_until<Output, Permit>(
         &self,
         operation: &'static str,
+        deadline: Instant,
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
         (cancelled, authorize_commit): (
             impl std::future::Future<Output = ()>,
             impl std::future::Future<Output = Option<Permit>>,
         ),
-    ) -> Result<Option<Output>, PostgresStoreError> {
+    ) -> Result<Option<(Output, Permit)>, PostgresStoreError> {
         tokio::pin!(cancelled);
         let mut conn = tokio::select! {
             biased;
             () = &mut cancelled => return Ok(None),
             conn = self.acquire() => conn?,
         };
-        let output = {
+        let committed = {
             let prepare = async {
                 let txn = self.start_transaction(&mut conn, operation, None).await?;
                 let (txn, output) = body(txn).await?;
@@ -481,16 +498,18 @@ impl PostgresClientPool {
             let Some((txn, output, permit)) = prepared else {
                 return Ok(None);
             };
-            // Once COMMIT is sent, its outcome can no longer be cancelled.
-            txn.commit()
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::timeout_at(deadline, txn.commit())
                 .await
+                .map_err(|_| PostgresStoreError::WriteDeadlineElapsed { operation })?
                 .map_err(|error| PostgresStoreError::sql(operation, &error))?;
-            drop(permit);
-            output
+            (output, permit)
         };
         conn.mark_discard_on_drop(false);
         drop(conn);
-        Ok(Some(output))
+        Ok(Some(committed))
     }
 
     async fn with_transaction<Output>(

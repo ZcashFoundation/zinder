@@ -25,8 +25,9 @@ use std::{
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt as _, stream::FuturesOrdered};
 use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::watch;
 use zinder_core::{BlockHash, BlockHeight, BlockId, NetworkUpgradeActivations};
+use zinder_postgres::PostgresFeeCommitFence;
 use zinder_runtime::{ActiveNodeEndpoint, ComposedReadiness, ReadinessCause, ReadinessInput};
 use zinder_source::{
     NodeSet, NodeSetSwitch, NodeSource, NodeStorageMode, SourceError, SourceFailureClass,
@@ -282,7 +283,7 @@ impl NodeFailover {
         let shared = Arc::new(FailoverShared {
             nodes,
             switch,
-            fee_commit: AsyncMutex::new(()),
+            fee_commit: Arc::default(),
             policy,
             readiness,
             genesis_hash: admissions.genesis_hash(),
@@ -306,7 +307,7 @@ impl NodeFailover {
         )
     }
 
-    pub(crate) fn fee_commit(&self) -> &AsyncMutex<()> {
+    pub(crate) fn fee_commit(&self) -> &Arc<PostgresFeeCommitFence> {
         self.shared.fee_commit()
     }
 
@@ -407,7 +408,7 @@ pub struct FailoverReadiness {
 /// Erases the endpoint type so the follower's configuration stays concrete.
 #[async_trait]
 trait EndpointSwitching: Send + Sync {
-    fn fee_commit(&self) -> &AsyncMutex<()>;
+    fn fee_commit(&self) -> &Arc<PostgresFeeCommitFence>;
     fn policy(&self) -> NodeFailoverPolicy;
     fn active_position(&self) -> usize;
     fn endpoint_states(&self) -> Vec<NodeEndpointState>;
@@ -468,7 +469,7 @@ struct FailoverShared<Endpoint> {
     nodes: NodeSet<Endpoint>,
     switch: NodeSetSwitch<Endpoint>,
     // A switch and a fee COMMIT have a single order, even at the same tip.
-    fee_commit: AsyncMutex<()>,
+    fee_commit: Arc<PostgresFeeCommitFence>,
     policy: NodeFailoverPolicy,
     readiness: FailoverReadiness,
     genesis_hash: BlockHash,
@@ -746,24 +747,26 @@ where
         &self,
         mut confirmations: impl Stream<Item = (usize, Option<(bool, Evidence)>)> + Unpin,
         failure_class: &'static str,
-    ) -> Option<(NodeEndpointSwitch, Evidence)> {
+    ) -> Result<Option<(NodeEndpointSwitch, Evidence)>, ()> {
         let from_position = self.nodes.active_position();
         while let Some((position, confirmed)) = confirmations.next().await {
             if let Some((diverged, evidence)) = confirmed {
-                let switched = {
-                    let _fee_commit = self.fee_commit.lock().await;
-                    self.switch
-                        .switch_to_with(position, || self.reset_node_source_input())
-                };
+                let switched = self
+                    .fee_commit
+                    .try_activate(|| {
+                        self.switch
+                            .switch_to_with(position, || self.reset_node_source_input())
+                    })
+                    .ok_or(())?;
                 if switched {
-                    return Some((
+                    return Ok(Some((
                         self.complete_switch(from_position, position, failure_class, diverged),
                         evidence,
-                    ));
+                    )));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Resets the gated [`ReadinessInput::NodeSource`] input to `starting`
@@ -818,7 +821,7 @@ impl<Endpoint> EndpointSwitching for FailoverShared<Endpoint>
 where
     Endpoint: NodeSource,
 {
-    fn fee_commit(&self) -> &AsyncMutex<()> {
+    fn fee_commit(&self) -> &Arc<PostgresFeeCommitFence> {
         &self.fee_commit
     }
 
@@ -888,14 +891,17 @@ where
                 (position, confirmed.then_some((evaluation.diverged, ())))
             })
             .collect::<FuturesOrdered<_>>();
-        if let Some((switch, ())) = self
+        match self
             .select_confirmed_candidate(confirmations, failure_class)
             .await
         {
-            return Some(switch);
+            Ok(Some((switch, ()))) => Some(switch),
+            Ok(None) => {
+                self.board.lock().failed_switch_after = Some(evaluations_applied);
+                None
+            }
+            Err(()) => None,
         }
-        self.board.lock().failed_switch_after = Some(evaluations_applied);
-        None
     }
 
     async fn switch_for_build_tip(
@@ -941,7 +947,9 @@ where
             .collect::<FuturesOrdered<_>>();
         let switched = self
             .select_confirmed_candidate(confirmations, failure_class)
-            .await;
+            .await
+            .ok()
+            .flatten();
         if switched.is_none() {
             tracing::warn!(
                 target: "zinder::ingest",
@@ -1077,7 +1085,7 @@ mod tests {
         FailoverShared {
             nodes,
             switch,
-            fee_commit: AsyncMutex::new(()),
+            fee_commit: Arc::default(),
             policy,
             readiness: FailoverReadiness {
                 readiness: ComposedReadiness::new(Readiness::default(), &[]),

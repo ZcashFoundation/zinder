@@ -34,6 +34,8 @@ use zinder_store::{
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
+mod fee_commit_proxy;
+
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
 struct PostgresTestEnv {
@@ -289,6 +291,13 @@ fn build_synthetic_chain(
 }
 
 async fn build_fee_test_writer(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
+    build_fee_test_writer_with_config(env.writer_config("fee-test", 2, Duration::from_secs(60)))
+        .await
+}
+
+async fn build_fee_test_writer_with_config(
+    mut config: PostgresWriterConfig,
+) -> Result<PostgresCanonicalWriter> {
     let activations = sample_regtest_upgrade_activations();
     let blocks = build_synthetic_chain(activations.network(), 2, 1, false);
     let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
@@ -299,7 +308,6 @@ async fn build_fee_test_writer(env: &PostgresTestEnv) -> Result<PostgresCanonica
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
-    let mut config = env.writer_config("fee-test", 2, Duration::from_secs(60));
     config.pool.max_connections = NonZeroU16::MIN;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan, CURSOR_AUTH_KEY).await?;
@@ -337,7 +345,7 @@ async fn cancelling_a_blocked_standard_fee_publication_leaves_the_writer_pool_us
 {
     let env = PostgresTestEnv::setup("fee_cancel").await?;
     let writer = build_fee_test_writer(&env).await?;
-    let publisher = writer.standard_fee_publisher();
+    let publisher = writer.standard_fee_publisher(Arc::default());
     let epoch = writer.visible_epoch();
     let fee = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
     assert!(publisher.publish(epoch, fee, Instant::now()).await?);
@@ -375,7 +383,7 @@ async fn cancelling_a_blocked_standard_fee_publication_leaves_the_writer_pool_us
 async fn endpoint_switch_rolls_back_a_standard_fee_publication_blocked_in_sql() -> Result<()> {
     let env = PostgresTestEnv::setup("fee_switch").await?;
     let writer = build_fee_test_writer(&env).await?;
-    let publisher = writer.standard_fee_publisher();
+    let publisher = writer.standard_fee_publisher(Arc::default());
     let epoch = writer.visible_epoch();
     let original = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
     let superseded = StandardFee::new(1000, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
@@ -402,10 +410,11 @@ async fn endpoint_switch_rolls_back_a_standard_fee_publication_blocked_in_sql() 
         superseded,
         Instant::now(),
         (
+            tokio::time::Instant::now() + Duration::from_secs(10),
             async {
                 let _ = interrupted.changed().await;
             },
-            async { matches!(generation.has_changed(), Ok(false)).then_some(()) },
+            || matches!(generation.has_changed(), Ok(false)),
         ),
     );
     tokio::pin!(publication);
@@ -430,7 +439,7 @@ async fn standard_fee_can_age_out_while_publication_waits_for_pool_checkout() ->
     let env = PostgresTestEnv::setup("fee_age").await?;
     let writer = build_fee_test_writer(&env).await?;
     let epoch = writer.visible_epoch();
-    let publisher = writer.standard_fee_publisher();
+    let publisher = writer.standard_fee_publisher(Arc::default());
     let fee = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
 
     let (mut client, connection) =
