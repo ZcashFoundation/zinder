@@ -475,6 +475,8 @@ one read where it needs several lookups:
 
 - `mined_transaction` returns a transaction's location, its block's header,
   and its bytes, or proves the transaction absent.
+  `mined_transaction_without_body` answers the same without reading the
+  bytes, so a status-only lookup never fails on a body read.
 - `block_header_by_hash` and `compact_block_by_hash` resolve a block hash
   through `block_hash_index` and read the block (`ZSHRNG02` + `ZSTSUP01` or
   `live_tail_block`) it names. A resolved hash whose compact block the store
