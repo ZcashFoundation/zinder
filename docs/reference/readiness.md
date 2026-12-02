@@ -254,9 +254,9 @@ protobuf message, and in the `cause` label of `zinder_readiness_state`. Only
 | `reorg_window_exceeded` | Refused | Ingest refused a reorg deeper than its reorg window and stopped following. Detail: `depth`, `configured`, and `covered`. | Look for a replaced, resynced, or misbehaving node. Confirm the correct chain, then rebuild the stores; see [Recovery](../architecture/service-operations.md#recovery). Restarting ingest parks it again. |
 | `wallet_transition_limit_exceeded` | Refused | The projector parked because its next wallet update needs more memory than `projector.follow.max_transition_logical_bytes` allows. Detail: `required_bytes`, `configured_bytes`. | Restart the projector with a larger limit, as in [Wallet transition exceeds its logical-byte limit](../runbooks/deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit). It resumes without a rebuild. |
 | `replica_lagging` | Refused | A reader's copy of a store is more chain epochs behind the writer than allowed. Detail: `lag_chain_epochs`. | Check the writer and projector, then disk and CPU pressure. |
-| `serving_pair_stale` | Admitted | A wallet-serving reader cannot refresh and keeps serving the last chain view the writer attested. Detail: `lag_chain_epochs`, `staleness_seconds`. | Find why the refresh fails before the ceiling passes. |
-| `writer_status_unavailable` | Refused | A reader cannot reach the writer's private status RPC. | Check that ingest runs and its control endpoint is reachable. |
-| `ingest_control_unavailable` | Degraded only | The private ingest-control channel or one of its health calls failed. Appears only under `degraded`. | Check ingest and its control token. |
+| `serving_pair_stale` | Admitted | A RocksDB reader keeps serving the last attested chain view after a failed refresh, or a PostgreSQL reader is within its writer-lease staleness ceiling. Reports `lag_chain_epochs` and `staleness_seconds`. | Check why refreshes fail or ingest stopped renewing its lease. |
+| `writer_status_unavailable` | Refused for RocksDB readers and PostgreSQL Explorer. Degraded for PostgreSQL light-wallet serving. | A RocksDB reader cannot reach the writer status RPC and has no current attestation allowance. PostgreSQL Explorer has no recent observation of an active writer lease. A PostgreSQL light-wallet reader reports this cause under `degraded` when the writer lease is missing or has been expired for at least the staleness ceiling. | Check that ingest runs. For RocksDB, check the private control endpoint. For PostgreSQL, check lease renewal. |
+| `ingest_control_unavailable` | Degraded only | The private ingest-control channel or a health call failed, or the PostgreSQL mempool heartbeat is unavailable. Appears only under `degraded`. | Check ingest, its control token for RocksDB, or its mempool heartbeat for PostgreSQL. |
 | `canonical_tip_unconfirmed` | Refused | Ingest reopened its store and has not yet confirmed the store's tip against a node. | Get ingest's node reachable. |
 | `cursor_at_risk` | Admitted | A materialized-view cursor has not advanced for `retention.cursor_at_risk_warning_hours`, so canonical event retention may expire it. Detail: `oldest_retained_age_hours` (hours the cursor has stalled), `retention_hours`. | Check the materializer. |
 | `shutting_down` | Refused | The runtime is stopping. | Nothing. |
@@ -431,7 +431,8 @@ The readiness report lists reader dependency failures under `degraded`.
 | --- | --- | --- |
 | `node_source` | Transaction broadcast, `GetStandardFee` in wallet-mode compatibility, and cold transaction bytes in lean wallet serving | No verified node endpoint answers (`node_unavailable`), the node reports it is not synchronized (`upstream_not_ready`), or it lacks a required method (`node_capability_missing`). Lean wallet readiness checks the primary node because it supplies cold bytes. A healthy broadcast fallback can still accept broadcasts during a primary outage. |
 | `node_source` in light-wallet serving | [Forwarded wallet calls](lightwalletd-compatibility.md#runtime-serving-selection) | The configured node fails the dependency probe. The report carries its cause under `degraded`. |
-| `ingest_control` | Mempool snapshots and events, unmined transaction lookups | Ingest control fails (`ingest_control_unavailable`), the writer's mempool waits on its node (`node_unavailable`), or the writer reports `upstream_not_ready`. |
+| `ingest_control` in RocksDB serving | Mempool snapshots and events, unmined transaction lookups | Ingest control fails (`ingest_control_unavailable`), the writer's mempool waits on its node (`node_unavailable`), or the writer reports `upstream_not_ready`. |
+| `ingest_control` in PostgreSQL light-wallet serving | Mempool snapshots and events, transaction lookups that need the mempool | The writer's PostgreSQL lease is missing or has been expired for at least the staleness ceiling (`writer_status_unavailable`), or the mempool heartbeat is unavailable (`ingest_control_unavailable`). |
 | `materialized_view_catchup` | Explorer view-backed methods and capabilities | The latest catch-up of the Explorer's view copy failed, or has run for more than 100 milliseconds: `schema_mismatch` when the store's format or consumer schemas no longer match the binary, otherwise `storage_unavailable`. Listed only once a view store is attached, and cleared when a catch-up succeeds. |
 
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)
@@ -439,11 +440,25 @@ for endpoint verification.
 
 ### Light-wallet compatibility readers
 
-Light-wallet readiness follows the published canonical generation and its
-writer attestation. At admission, it checks both the writer's canonical fence
-and the writer's admitted upgrade schedule, and reports the `node_source` and
-`ingest_control` dependencies under `degraded`. See
-[During a node outage](#during-a-node-outage) for how degradation affects calls.
+With `storage.engine = "rocksdb"`, light-wallet readiness follows the
+published canonical generation and its writer attestation. At admission, the
+reader checks the writer's canonical fence and admitted upgrade schedule.
+
+With `storage.engine = "postgres"`, the light-wallet reader serves an admitted
+committed canonical snapshot. After a known writer lease expires, it reports
+`serving_pair_stale` until `storage.serving_pair_staleness_ceiling_ms` passes
+(5 minutes by default). At the ceiling, or if there is no writer lease, it
+reports `writer_status_unavailable` under `degraded` for `ingest_control`.
+It also reports that dependency cause if a refresh reaches the deadline
+measured from the last observation of an active lease. With a healthy
+canonical store, `/readyz` stays 200 and committed reads remain available.
+Mempool calls and transaction lookups that need the mempool require a live
+mempool heartbeat. If a refresh observes a lower epoch than the one the
+process already published, it reports `replica_lagging` and refuses traffic
+until the canonical view catches up.
+
+See [During a node outage](#during-a-node-outage) for how the `node_source`
+dependency affects calls.
 
 ### Canonical store replacement
 
@@ -511,7 +526,7 @@ unreachable.
 | `zinder-ingest` | `node_unavailable` | Its private control API, including writer status. | Committing blocks. The chain tip stops advancing. |
 | `zinder-projector` | `ready` | Its last wallet state. | Nothing new to apply. |
 | `zinder-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded` | Stored blocks, retained transactions, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
-| Light-wallet compatibility | `ready` while writer attestation holds, with `node_source` under `degraded` after the node probe fails | Local block ranges, tree states, subtree roots, retained transaction bodies, and cached verified transaction bodies. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
+| Light-wallet compatibility | Ready while the canonical view is admitted, with `node_source` under `degraded` after the node probe fails | Local block ranges, tree states, subtree roots, retained transaction bodies, and cached verified transaction bodies. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
 | `zinder-explorer` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
 
 An all-in-one `zinder serve` without `--readers-only` supervises ingest as a
@@ -521,8 +536,8 @@ required role. While ingest reports `node_unavailable`, the supervisor's
 keep serving.
 
 When ingest loses its live mempool because its node is unavailable, wallet
-and light-wallet compatibility refuse new mempool calls through ingest
-control. Losing only the forwarding node does not withdraw ingest's mempool.
+and light-wallet compatibility refuse new mempool calls. Losing only the
+forwarding node does not withdraw ingest's mempool.
 
 In both compatibility modes, `GetLatestBlock` and `GetLightdInfo`
 can fail with `UNAVAILABLE` while `/readyz` returns 200. The
@@ -530,7 +545,7 @@ can fail with `UNAVAILABLE` while `/readyz` returns 200. The
 is too old and the writer's node cannot vouch for it. Watch
 `served_epoch_age_seconds` while the chain stands still.
 
-Readers stop serving in these cases:
+RocksDB readers stop serving in these cases:
 
 - **Ingest stops.** Readers lose the writer's status RPC and keep serving for
   `storage.serving_pair_staleness_ceiling_ms`, 5 minutes by default. Then
@@ -541,6 +556,6 @@ Readers stop serving in these cases:
   to confirm its tip. Readers report `canonical_tip_unconfirmed` until it
   does.
 
-A reader that restarts during a node outage serves local data once its pair
-or canonical generation converges and the writer attests it. Readers can open
-their local stores without contacting their configured node.
+A RocksDB reader that restarts during a node outage serves local data once its
+pair or canonical generation converges and the writer attests it. Readers can
+open their local stores without contacting their configured node.

@@ -179,6 +179,7 @@ async fn next_polled_mempool_event(
     mut state: EventPollState,
 ) -> Result<Option<(MempoolEventEnvelope, EventPollState)>, MempoolSurfaceError> {
     if state.offset == state.batch.len() {
+        state.batch = Arc::default();
         let (reply, batch) = oneshot::channel();
         state
             .requests
@@ -445,6 +446,35 @@ mod tests {
         drop(requests);
         task.await?;
         assert_eq!(*reads.lock(), [Some(2)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exhausted_batch_is_released_while_the_next_poll_waits() -> eyre::Result<()> {
+        let (requests, mut pending) = mpsc::channel(1);
+        let batch: EventBatch = Arc::from([event(3)]);
+        let previous = Arc::downgrade(&batch);
+        let state = EventPollState {
+            requests,
+            after_sequence: Some(2),
+            batch,
+            offset: 0,
+        };
+
+        let (envelope, state) = next_polled_mempool_event(state)
+            .await?
+            .ok_or_else(|| eyre::eyre!("missing last event"))?;
+        assert_eq!(envelope.event_sequence, 3);
+
+        let next = next_polled_mempool_event(state);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        let request = pending.try_recv()?;
+        assert_eq!(request.after, Some(3));
+        assert!(
+            previous.upgrade().is_none(),
+            "exhausted batch is still owned"
+        );
         Ok(())
     }
 

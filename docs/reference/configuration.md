@@ -394,18 +394,26 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 
 ### PostgreSQL statement timeout
 
-`ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` defaults to 15000. Builds
-with single-statement reads require a positive server-side timeout for the
-reader login role at or below the Zinder setting. To use the default, replace
-`<reader>` with your PostgreSQL reader role in the following command.
+`storage.postgres.statement_timeout_ms`
+(`ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS`) defaults to 15,000 ms.
+Explicit PostgreSQL read transactions apply this value with
+`SET LOCAL statement_timeout` at the start of the transaction.
+
+Eligible reads can use a single statement when the executing backend already
+enforces a positive timeout at or below the Zinder setting. If the backend
+fails this check, the pool falls back to explicit transactions with
+`SET LOCAL statement_timeout`.
+
+Set a default for the reader login to provide that guard and to limit SQL
+executed outside explicit Zinder transactions. Replace `<reader>` with
+your PostgreSQL reader role in the following command.
 
 ```sql
 ALTER ROLE <reader> SET statement_timeout = '15s';
 ```
 
-Recycle existing reader connections to pick up the role setting. If a reader
-connection has no timeout or one above the Zinder setting, reads use an
-explicit transaction with `SET LOCAL statement_timeout`.
+Recycle existing reader connections to pick up the role default. The
+transaction-local setting takes precedence during a Zinder transaction.
 
 ### Browser access
 

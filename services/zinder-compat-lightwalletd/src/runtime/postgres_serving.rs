@@ -368,17 +368,13 @@ fn spawn_postgres_refresh_task(
                     if fence.lease_active {
                         params.last_active_lease_at = Some(Instant::now());
                     }
-                    params
-                        .within_attestation(
-                            &serving_readiness,
-                            publish_pg_storage_readiness(
-                                &serving_readiness,
-                                &fence,
-                                staleness_ceiling,
-                                &mempool_reader,
-                            ),
-                        )
-                        .await;
+                    let probe = Box::pin(publish_pg_storage_readiness(
+                        &serving_readiness,
+                        &fence,
+                        staleness_ceiling,
+                        &mempool_reader,
+                    ));
+                    params.within_attestation(&serving_readiness, probe).await;
                 }
                 Err(error) if error.is_fatal_for_reader() => {
                     serving_readiness
