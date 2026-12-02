@@ -238,10 +238,6 @@ pub(crate) async fn mined_transactions_are_found_or_proven_absent<H: ReaderHarne
     );
     assert_eq!(reader.mined_transaction(never_mined()).await?, None);
 
-    let blob = reader.transaction_blob_by_id(mined).await?;
-    assert_eq!(blob.location, transaction.location);
-    assert_eq!(blob.raw_transaction_bytes, MINED_BYTES.to_vec());
-
     let (unretained_chain, mined) = chain_with_mined_transaction(RawBlobRetention::None)?;
     let reader = published::<H>(&CanonicalBaseline::new(&unretained_chain))?;
     let transaction = reader
@@ -257,25 +253,6 @@ pub(crate) async fn mined_transactions_are_found_or_proven_absent<H: ReaderHarne
         vec![None, Some(transaction.clone()), Some(transaction)]
     );
     Ok(())
-}
-
-pub(crate) async fn transaction_bytes_name_the_missing_artifact<H: ReaderHarness>()
--> eyre::Result<()> {
-    let (chain, _) = chain_with_mined_transaction(RawBlobRetention::All)?;
-    let reader = published::<H>(&CanonicalBaseline::new(&chain))?;
-    assert_transaction_unavailable(
-        reader.transaction_blob_by_id(never_mined()).await,
-        ArtifactFamily::TransactionLocation,
-        never_mined(),
-    )?;
-
-    let (unretained_chain, mined) = chain_with_mined_transaction(RawBlobRetention::None)?;
-    let reader = published::<H>(&CanonicalBaseline::new(&unretained_chain))?;
-    assert_transaction_unavailable(
-        reader.transaction_blob_by_id(mined).await,
-        ArtifactFamily::TransactionBlob,
-        mined,
-    )
 }
 
 pub(crate) async fn a_checkpointed_store_cannot_prove_an_absence<H: ReaderHarness>()
@@ -318,26 +295,30 @@ pub(crate) async fn tree_states_are_stored_or_replayed<H: ReaderHarness>() -> ey
         .await?
         .ok_or_else(|| eyre!("the tip must carry a checkpoint"))?;
     assert_eq!(latest.block_id(), tip);
-    let Some(TreeStateLookup::Stored(stored)) = reader.tree_state_lookup(tip.height).await? else {
+    let Some(TreeStateLookup::Stored(stored)) = reader.tree_state_lookup(tip.height, None).await?
+    else {
         return Err(eyre!("the tip's tree state must be stored"));
     };
     assert_eq!(stored, latest);
     assert_eq!(
-        reader.tree_state_lookup(BlockHeight::new(TIP + 1)).await?,
+        reader
+            .tree_state_lookup(BlockHeight::new(TIP + 1), None)
+            .await?,
         None
     );
 
     // Below the tip the baseline stores no checkpoint, so the tree state is
     // rebuilt from the one below it.
     let below_tip = block_id(&chain, TIP - 1)?;
-    let Some(TreeStateLookup::Replay(replay)) = reader.tree_state_lookup(below_tip.height).await?
+    let Some(TreeStateLookup::Replay(replay)) =
+        reader.tree_state_lookup(below_tip.height, None).await?
     else {
         return Err(eyre!("a height without a checkpoint must be replayed"));
     };
     assert_eq!(replay.height(), below_tip.height);
     assert!(replay.seed().block_id.height < below_tip.height);
     let Some(TreeStateReplayOutcome::Replayed { tree_state, .. }) =
-        reader.replay_tree_state(replay).await?
+        reader.replay_tree_state(replay, None).await?
     else {
         return Err(eyre!("the replay must rebuild the tree state"));
     };
@@ -371,7 +352,8 @@ pub(crate) async fn a_replay_reads_its_own_seed_not_one_built_outside_it<H: Read
     )?;
     let reader = harness.canonical_reader()?;
     let height = BlockHeight::new(TIP - 1);
-    let Some(TreeStateLookup::Replay(issued)) = reader.tree_state_lookup(height).await? else {
+    let Some(TreeStateLookup::Replay(issued)) = reader.tree_state_lookup(height, None).await?
+    else {
         return Err(eyre!("a height between checkpoints must be replayed"));
     };
     let seed = issued.seed();
@@ -395,7 +377,7 @@ pub(crate) async fn a_replay_reads_its_own_seed_not_one_built_outside_it<H: Read
         .ok_or_else(|| eyre!("the chain has trees at height {}", height.value()))?;
 
     let outcome = reader
-        .replay_tree_state(forged)
+        .replay_tree_state(forged, None)
         .await?
         .ok_or_else(|| eyre!("the replayed height is retained"))?;
     assert_eq!(outcome.tree_state(), &ServedTreeState::from(&expected));
@@ -1164,24 +1146,6 @@ fn assert_unavailable_height<Output: std::fmt::Debug>(
         }) if unavailable == BlockHeight::new(height) => Ok(()),
         other => Err(eyre!(
             "expected compact block {height} to be unavailable, got {other:?}"
-        )),
-    }
-}
-
-/// Requires `outcome` to fail as an unavailable `family` artifact for
-/// `transaction_id`.
-fn assert_transaction_unavailable<Output: std::fmt::Debug>(
-    outcome: Result<Output, StorageReadError>,
-    family: ArtifactFamily,
-    transaction_id: TransactionId,
-) -> eyre::Result<()> {
-    match outcome {
-        Err(StorageReadError::ArtifactUnavailable {
-            family: unavailable_family,
-            key: ArtifactKey::TransactionId(unavailable),
-        }) if unavailable_family == family && unavailable == transaction_id => Ok(()),
-        other => Err(eyre!(
-            "expected the {family:?} of the transaction to be unavailable, got {other:?}"
         )),
     }
 }

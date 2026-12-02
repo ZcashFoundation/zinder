@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
     CanonicalHistoryBounds, ChainEpoch, CompactBlockArtifact, Network, NetworkUpgradeActivations,
-    SubtreeRootArtifact, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
-    TransparentAddressScriptHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransparentAddressScriptHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -440,26 +440,6 @@ impl CanonicalReader for RocksDbCanonicalReader {
         .await
     }
 
-    async fn transaction_blob_by_id(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<TransactionBlobArtifact, StorageReadError> {
-        let unavailable = move |family| StorageReadError::ArtifactUnavailable {
-            family,
-            key: ArtifactKey::TransactionId(transaction_id),
-        };
-        let blob = self
-            .read(move |secondary| {
-                let Some((_, blob)) = secondary.transaction_location_and_blob(transaction_id)?
-                else {
-                    return Ok(Err(ArtifactFamily::TransactionLocation));
-                };
-                Ok(blob.ok_or(ArtifactFamily::TransactionBlob))
-            })
-            .await?;
-        blob.map_err(unavailable)
-    }
-
     async fn tree_state_checkpoint_at_or_before(
         &self,
         height: BlockHeight,
@@ -480,30 +460,20 @@ impl CanonicalReader for RocksDbCanonicalReader {
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateLookup>, StorageReadError> {
         let secondary = Arc::clone(&self.secondary);
-        off_reactor(move || {
-            secondary
-                .tree_state_lookup(height, admitted_activations(&secondary)?)
-                .map_err(canonical_read_error)
-        })
-        .await
-    }
-
-    async fn tree_state_lookup_until_cancelled(
-        &self,
-        height: BlockHeight,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Option<TreeStateLookup>, StorageReadError> {
-        let secondary = Arc::clone(&self.secondary);
-        off_reactor(move || {
-            secondary
+        off_reactor(move || match cancel {
+            Some(cancelled) => secondary
                 .tree_state_lookup_until_cancelled(
                     height,
                     admitted_activations(&secondary)?,
                     || cancelled.load(std::sync::atomic::Ordering::Relaxed),
                 )
-                .map_err(canonical_read_error)
+                .map_err(canonical_read_error),
+            None => secondary
+                .tree_state_lookup(height, admitted_activations(&secondary)?)
+                .map_err(canonical_read_error),
         })
         .await
     }
@@ -511,30 +481,20 @@ impl CanonicalReader for RocksDbCanonicalReader {
     async fn replay_tree_state(
         &self,
         replay: TreeStateReplay,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
         let secondary = Arc::clone(&self.secondary);
-        off_reactor(move || {
-            secondary
-                .replay_tree_state(&replay, admitted_activations(&secondary)?)
-                .map_err(canonical_read_error)
-        })
-        .await
-    }
-
-    async fn replay_tree_state_until_cancelled(
-        &self,
-        replay: TreeStateReplay,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-        let secondary = Arc::clone(&self.secondary);
-        off_reactor(move || {
-            secondary
+        off_reactor(move || match cancel {
+            Some(cancelled) => secondary
                 .replay_tree_state_until_cancelled(
                     &replay,
                     admitted_activations(&secondary)?,
                     || cancelled.load(std::sync::atomic::Ordering::Relaxed),
                 )
-                .map_err(canonical_read_error)
+                .map_err(canonical_read_error),
+            None => secondary
+                .replay_tree_state(&replay, admitted_activations(&secondary)?)
+                .map_err(canonical_read_error),
         })
         .await
     }

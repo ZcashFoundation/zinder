@@ -589,23 +589,6 @@ impl CanonicalReader for InMemoryCanonicalReader {
             .collect())
     }
 
-    async fn transaction_blob_by_id(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<TransactionBlobArtifact, StorageReadError> {
-        let unavailable = |family| StorageReadError::ArtifactUnavailable {
-            family,
-            key: ArtifactKey::TransactionId(transaction_id),
-        };
-        let transaction = self
-            .snapshot
-            .transactions
-            .get(&transaction_id)
-            .ok_or_else(|| unavailable(ArtifactFamily::TransactionLocation))?;
-        self.retained_blob(transaction)
-            .ok_or_else(|| unavailable(ArtifactFamily::TransactionBlob))
-    }
-
     async fn tree_state_checkpoint_at_or_before(
         &self,
         height: BlockHeight,
@@ -621,14 +604,28 @@ impl CanonicalReader for InMemoryCanonicalReader {
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<TreeStateLookup>, StorageReadError> {
+        if cancel
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Ok(None);
+        }
         Ok(self.snapshot.tree_state_lookup(height))
     }
 
     async fn replay_tree_state(
         &self,
         replay: TreeStateReplay,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
+        if cancel
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Ok(None);
+        }
         // Nothing proves where the seed `replay` names came from, so the
         // engine replays from the seed it holds below the height.
         let replay = match self.snapshot.tree_state_lookup(replay.height()) {

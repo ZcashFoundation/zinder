@@ -2500,14 +2500,16 @@ async fn native_balance_batch_deduplicates_selectors_at_a_retained_epoch() -> ey
     let cancel = CancellationToken::new();
     let (writer_status, writer_endpoint, control_task) =
         serve_balance_writer_status(writer.canonical_primary()?, cancel.clone()).await?;
+    let ingest_control =
+        zinder_query::AdmittedIngestControl::connect(&writer_endpoint, None, Network::ZcashRegtest)
+            .await?;
     let (publisher, slot) =
-        zinder_query::WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
+        zinder_query::WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
             config.clone(),
-            zinder_query::WalletServingReadiness::pair_only(zinder_runtime::Readiness::new(
+            zinder_query::WalletServingReadiness::new(zinder_runtime::Readiness::new(
                 zinder_runtime::ReadinessState::starting(),
             )),
-            &writer_endpoint,
-            None,
+            &ingest_control,
         )
         .await?;
     let drained = CancellationToken::new();
@@ -2728,6 +2730,9 @@ async fn serve_balance_writer_status(
     let server = tokio::spawn(
         Server::builder()
             .add_service(CanonicalControlServer::new(BalanceWriterStatus(current)))
+            .add_service(IngestControlServer::new(
+                zinder_testkit::IngestControlFixtureService::new(Network::ZcashRegtest),
+            ))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 cancel.cancelled_owned(),

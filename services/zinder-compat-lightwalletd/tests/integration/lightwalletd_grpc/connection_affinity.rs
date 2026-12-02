@@ -40,10 +40,7 @@ use zinder_testkit::{
     sample_regtest_upgrade_activations, with_note_commitments,
 };
 
-use super::{
-    three_pool_regtest_activations,
-    tip_wait::{Generation, published_query::PublishedQuery},
-};
+use super::{three_pool_regtest_activations, tip_wait::Generation};
 
 type Wallet = CompactTxStreamerClient<Channel>;
 
@@ -68,15 +65,20 @@ const TREE_STATE_HEIGHT: u32 = 114;
 /// A wallet reader serving `CompactTxStreamer` on its own listener. The test
 /// publishes its generations.
 struct Reader {
-    query: PublishedQuery,
+    updater: zinder_query::WalletServingPairUpdater,
     address: SocketAddr,
     server: JoinHandle<()>,
 }
 
 impl Reader {
     async fn serve(first: &Generation) -> eyre::Result<Self> {
-        let query = PublishedQuery::new(first.wallet_query()?);
-        let adapter = LightwalletdGrpcAdapter::new(query.clone());
+        let (slot, updater) = zinder_query::WalletServingPairSlot::with_updater(
+            first.read_pair()?,
+            zinder_query::EpochPinRetention::default(),
+        );
+        let adapter = LightwalletdGrpcAdapter::new(
+            zinder_query::WalletServingQuery::from_serving_pair_slot(slot),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server =
@@ -87,14 +89,14 @@ impl Reader {
             let _served = server.await;
         });
         Ok(Self {
-            query,
+            updater,
             address,
             server,
         })
     }
 
     fn publish(&self, generation: &Generation) -> eyre::Result<()> {
-        self.query.publish(generation.wallet_query()?);
+        let _released = self.updater.publish(generation.read_pair()?)?;
         Ok(())
     }
 

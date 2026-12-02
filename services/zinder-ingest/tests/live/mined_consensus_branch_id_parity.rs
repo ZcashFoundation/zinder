@@ -55,7 +55,7 @@ async fn mined_details_consensus_branch_id_matches_node_upgrade_activations() ->
 
     let coinbase_transaction_id = coinbase_transaction_id(&wallet_query, tip_height).await?;
     let status = wallet_query
-        .transaction(coinbase_transaction_id, None)
+        .transaction(coinbase_transaction_id, None, None)
         .await?;
     let TransactionStatus {
         status:

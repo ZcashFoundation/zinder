@@ -6,8 +6,6 @@
 //! tip from the leading reader and asks the lagging reader for it, as it does
 //! when a load balancer routes each request on its own.
 
-pub(in crate::integration) mod published_query;
-
 use std::{
     future::Future,
     net::SocketAddr,
@@ -37,9 +35,9 @@ use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::Compa
 use zinder_proto::wire::TransactionAbsence;
 use zinder_query::{
     CanonicalReader as _, DEFAULT_TREE_STATE_REPLAY_WAIT,
-    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadLimit, OrderedBroadcaster,
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
+    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, EpochPinRetention, ForwardedReadLimit,
+    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
+    WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::RawBlobRetention;
@@ -48,8 +46,6 @@ use zinder_testkit::{
     IngestControlFixture, RpcReply, WalletServingStoreFixture, method,
     sample_regtest_upgrade_activations,
 };
-
-use self::published_query::PublishedQuery;
 
 const LAGGING_TIP: u32 = 8;
 const SERVED_TIP: u32 = 9;
@@ -108,11 +104,11 @@ impl Generation {
         })
     }
 
-    pub(super) fn wallet_query(&self) -> eyre::Result<WalletServingQuery<()>> {
-        let pair = WalletServingReadPair::new(self.canonical.clone(), self.wallet.clone())?;
-        Ok(WalletServingQuery::from_serving_pair_slot(
-            WalletServingPairSlot::new(Arc::new(pair)),
-        ))
+    pub(super) fn read_pair(&self) -> eyre::Result<Arc<WalletServingReadPair>> {
+        Ok(Arc::new(WalletServingReadPair::new(
+            self.canonical.clone(),
+            self.wallet.clone(),
+        )?))
     }
 }
 
@@ -241,25 +237,31 @@ impl Mode for LightWallet {
     }
 }
 
-/// Wallet serving, over a query whose publications the test drives.
+/// Wallet serving, over a serving-pair slot whose publications the test drives.
 struct Wallet;
 
 impl Mode for Wallet {
-    type Server = LightwalletdGrpcAdapter<PublishedQuery>;
-    type Slot = PublishedQuery;
+    type Server = LightwalletdGrpcAdapter<WalletServingQuery<()>>;
+    type Slot = (WalletServingPairSlot, WalletServingPairUpdater);
 
     const CALLS: &'static [Call] = EVERY_CALL;
 
     fn slot(generation: &Generation) -> eyre::Result<Self::Slot> {
-        Ok(PublishedQuery::new(generation.wallet_query()?))
+        Ok(WalletServingPairSlot::with_updater(
+            generation.read_pair()?,
+            EpochPinRetention::default(),
+        ))
     }
 
-    fn server(slot: &Self::Slot, tip_wait: TipWait) -> eyre::Result<Self::Server> {
-        Ok(LightwalletdGrpcAdapter::new(slot.clone()).with_tip_wait(tip_wait))
+    fn server((slot, _): &Self::Slot, tip_wait: TipWait) -> eyre::Result<Self::Server> {
+        Ok(
+            LightwalletdGrpcAdapter::new(WalletServingQuery::from_serving_pair_slot(slot.clone()))
+                .with_tip_wait(tip_wait),
+        )
     }
 
-    fn publish(slot: &Self::Slot, generation: &Generation) -> eyre::Result<()> {
-        slot.publish(generation.wallet_query()?);
+    fn publish((_, updater): &Self::Slot, generation: &Generation) -> eyre::Result<()> {
+        let _released = updater.publish(generation.read_pair()?)?;
         Ok(())
     }
 }
@@ -755,15 +757,13 @@ async fn recover_lean_transaction(mined: bool) -> eyre::Result<[Status; 2]> {
     let mempool = Arc::new(IngestControlMempoolSurface::new(
         control.endpoint().to_owned(),
     ));
-    let wallet_query = |generation: &Generation| -> eyre::Result<_> {
-        Ok(generation
-            .wallet_query()?
-            .with_node_broadcast(Some(OrderedBroadcaster::new(source.clone(), [])))
-            .with_verified_cold_transactions(ForwardedReadLimit::default()))
-    };
-    let publisher = PublishedQuery::new(wallet_query(&lagged)?);
-    let current_wallet = wallet_query(&current)?;
-    let wallet = LightwalletdGrpcAdapter::new(publisher.clone())
+    let (wallet_slot, wallet_updater) =
+        WalletServingPairSlot::with_updater(lagged.read_pair()?, EpochPinRetention::default());
+    let wallet_query = WalletServingQuery::from_serving_pair_slot(wallet_slot)
+        .with_node_broadcast(Some(OrderedBroadcaster::new(source.clone(), [])))
+        .with_verified_cold_transactions(ForwardedReadLimit::default());
+    let current_pair = current.read_pair()?;
+    let wallet = LightwalletdGrpcAdapter::new(wallet_query)
         .with_mempool_surface(mempool.clone())
         .with_tip_wait(transaction_tip_wait());
     let slot = CanonicalReaderSlot::new(lagged.canonical.clone());
@@ -778,8 +778,9 @@ async fn recover_lean_transaction(mined: bool) -> eyre::Result<[Status; 2]> {
     .with_tip_wait(transaction_tip_wait());
 
     let statuses = recover_after_lean_publication(&wallet, &light_wallet, id, || {
-        publisher.publish(current_wallet);
+        let _released = wallet_updater.publish(current_pair)?;
         drop(slot.publish(current.canonical.clone()));
+        Ok(())
     })
     .await?;
     if mined {
@@ -833,7 +834,7 @@ async fn recover_after_lean_publication(
     wallet: &impl CompactTxStreamer,
     light_wallet: &impl CompactTxStreamer,
     id: TransactionId,
-    publish: impl FnOnce() + Send,
+    publish: impl FnOnce() -> eyre::Result<()> + Send,
 ) -> eyre::Result<[Status; 2]> {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let metrics = recorder.handle();
@@ -864,7 +865,7 @@ async fn recover_after_lean_publication(
             }
         }) => seen?,
     }
-    publish();
+    publish()?;
     let (wallet_reply, light_wallet_reply) = lookups.await;
     assert!(
         !metrics

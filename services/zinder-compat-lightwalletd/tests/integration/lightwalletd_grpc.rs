@@ -54,13 +54,14 @@ use zinder_proto::compat::lightwalletd::{
 
 use zinder_query::{
     ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange,
-    DEFAULT_MAX_COMPACT_BLOCK_RANGE, FullBlock, FullBlockStream,
-    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError, RawTransaction,
-    RocksDbCanonicalReader, RocksDbWalletReader, SettledTipBlock, StorageReadError, SubtreeRoots,
-    Transaction, TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
-    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
-    TransparentOutpointSpendStatuses, TreeState, VisibleTipBlock, WalletQueryApi,
-    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention, FullBlock, FullBlockStream,
+    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError,
+    RocksDbCanonicalReader, RocksDbWalletReader, ServedTreeStateHex, SettledTipBlock,
+    StorageReadError, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
+    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
+    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
+    VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 use zinder_store::{
     ArtifactFamily, CanonicalBuildSubtreeRoot, ChainEventStreamFamily, ChainEventStreamResume,
@@ -3929,20 +3930,6 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
             .await
     }
 
-    async fn compact_blocks_in_range(
-        &self,
-        block_range: BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlockRange, QueryError> {
-        self.compact_blocks_in_range_up_to(
-            block_range,
-            HeightOrder::Ascending,
-            usize::MAX,
-            at_epoch_id,
-        )
-        .await
-    }
-
     async fn compact_blocks_in_range_up_to(
         &self,
         block_range: BlockHeightRange,
@@ -4107,9 +4094,12 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         &self,
         transaction_id: TransactionId,
         at_epoch_id: Option<ChainEpochId>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError> {
         self.record(at_epoch_id);
-        self.inner.transaction(transaction_id, at_epoch_id).await
+        self.inner
+            .transaction(transaction_id, at_epoch_id, deadline)
+            .await
     }
 
     async fn transactions_in_order(
@@ -4126,37 +4116,15 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
             .await
     }
 
-    async fn transaction_at_block_index(
+    async fn transparent_addresses_unspent_outputs(
         &self,
-        height: BlockHeight,
-        tx_index: u64,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<Transaction, QueryError> {
-        self.record(at_epoch_id);
-        self.inner
-            .transaction_at_block_index(height, tx_index, at_epoch_id)
-            .await
-    }
-
-    async fn raw_transaction(
-        &self,
-        transaction_id: TransactionId,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<RawTransaction, QueryError> {
-        self.record(at_epoch_id);
-        self.inner
-            .raw_transaction(transaction_id, at_epoch_id)
-            .await
-    }
-
-    async fn transparent_address_unspent_outputs(
-        &self,
-        request: TransparentAddressUnspentOutputsRequest,
+        addresses: Vec<TransparentAddressScriptHash>,
+        start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
         self.record(at_epoch_id);
         self.inner
-            .transparent_address_unspent_outputs(request, at_epoch_id)
+            .transparent_addresses_unspent_outputs(addresses, start_height, at_epoch_id)
             .await
     }
 
@@ -4440,6 +4408,82 @@ async fn checkpointed_tree_state_rejects_genesis_but_preserves_height_lookups() 
     assert_checkpointed_tree_state_selectors(&acceptance_adapter(&store)).await
 }
 
+type UnpinnedTreeStateStep = Box<dyn FnOnce() -> eyre::Result<()> + Send>;
+
+struct UnpinnedTreeStateSteps {
+    before: UnpinnedTreeStateStep,
+    after: UnpinnedTreeStateStep,
+}
+
+#[derive(Clone)]
+struct TreeStateHookQuery {
+    inner: WalletServingQuery<()>,
+    unpinned_steps: Arc<parking_lot::Mutex<Option<UnpinnedTreeStateSteps>>>,
+    hook_errors: Arc<parking_lot::Mutex<Vec<eyre::Report>>>,
+    pinned_calls: Arc<AtomicUsize>,
+}
+
+impl TreeStateHookQuery {
+    fn new(inner: WalletServingQuery<()>) -> Self {
+        Self {
+            inner,
+            unpinned_steps: Arc::new(parking_lot::Mutex::new(None)),
+            hook_errors: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            pinned_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn pinned_tree_state_hex_calls(&self) -> usize {
+        self.pinned_calls.load(Ordering::Acquire)
+    }
+
+    fn on_next_unpinned_tree_state_hex(
+        &self,
+        before: impl FnOnce() -> eyre::Result<()> + Send + 'static,
+        after: impl FnOnce() -> eyre::Result<()> + Send + 'static,
+    ) {
+        *self.unpinned_steps.lock() = Some(UnpinnedTreeStateSteps {
+            before: Box::new(before),
+            after: Box::new(after),
+        });
+    }
+
+    fn check_hook_errors(&self) -> eyre::Result<()> {
+        self.hook_errors.lock().pop().map_or(Ok(()), Err)
+    }
+}
+
+crate::common::delegate_wallet_query_api!(TreeStateHookQuery, inner;
+    fn current_chain_epoch(&self) -> Option<zinder_core::ChainEpoch> {
+        self.inner.current_chain_epoch()
+    }
+
+    async fn tree_state_hex_at(
+        &self,
+        height: BlockHeight,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<ServedTreeStateHex, QueryError> {
+        let after = if at_epoch_id.is_none() {
+            self.unpinned_steps.lock().take().map(|steps| {
+                if let Err(error) = (steps.before)() {
+                    self.hook_errors.lock().push(error);
+                }
+                steps.after
+            })
+        } else {
+            self.pinned_calls.fetch_add(1, Ordering::AcqRel);
+            None
+        };
+        let outcome = self.inner.tree_state_hex_at(height, at_epoch_id).await;
+        if let Some(after) = after
+            && let Err(error) = after()
+        {
+            self.hook_errors.lock().push(error);
+        }
+        outcome
+    }
+);
+
 #[tokio::test]
 async fn checkpointed_tree_state_pruned_height_skips_pinned_reorg_retry() -> eyre::Result<()> {
     let mut fixture = checkpointed_tree_state_store()?;
@@ -4448,10 +4492,10 @@ async fn checkpointed_tree_state_pruned_height_skips_pinned_reorg_retry() -> eyr
         Arc::new(RocksDbCanonicalReader::new(canonical)?),
         Arc::new(RocksDbWalletReader::new(wallet)),
     )?);
-    let published = tip_wait::published_query::PublishedQuery::new(
-        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair)),
-    );
-    let adapter = LightwalletdGrpcAdapter::new(published.clone());
+    let hooked = TreeStateHookQuery::new(WalletServingQuery::from_serving_pair_slot(
+        WalletServingPairSlot::new(pair),
+    ));
+    let adapter = LightwalletdGrpcAdapter::new(hooked.clone());
 
     let pruned = adapter
         .get_tree_state(Request::new(lightwalletd::BlockId {
@@ -4463,7 +4507,7 @@ async fn checkpointed_tree_state_pruned_height_skips_pinned_reorg_retry() -> eyr
         .ok_or_else(|| eyre!("served a pruned height"))?;
     assert_eq!(pruned.code(), Code::NotFound);
     assert_eq!(
-        published.pinned_tree_state_hex_calls(),
+        hooked.pinned_tree_state_hex_calls(),
         0,
         "pruned height below preceding_checkpoint must not enter the pinned reorg retry path"
     );
@@ -6166,6 +6210,18 @@ fn three_pool_regtest_activations() -> eyre::Result<NetworkUpgradeActivations> {
     )?)
 }
 
+fn serving_pair_from_writer(
+    writer: &mut CanonicalWriterFixture,
+) -> eyre::Result<(WalletServingStoreFixture, Arc<WalletServingReadPair>)> {
+    let mut store = writer.serving_store_fixture()?;
+    let (canonical, wallet) = store.take_readers()?;
+    let pair = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?);
+    Ok((store, pair))
+}
+
 fn pair_at(
     chain: &ChainFixture,
     activations: &NetworkUpgradeActivations,
@@ -6175,14 +6231,8 @@ fn pair_at(
     let baseline = CanonicalBaseline::new(chain)
         .through(BlockHeight::new(through))
         .with_settled_tip(BlockHeight::new(settled));
-    let mut store =
-        CanonicalWriterFixture::publish(&baseline, activations)?.into_serving_store_fixture()?;
-    let (canonical, wallet) = store.take_readers()?;
-    let pair = Arc::new(WalletServingReadPair::new(
-        Arc::new(RocksDbCanonicalReader::new(canonical)?),
-        Arc::new(RocksDbWalletReader::new(wallet)),
-    )?);
-    Ok((store, pair))
+    let mut writer = CanonicalWriterFixture::publish(&baseline, activations)?;
+    serving_pair_from_writer(&mut writer)
 }
 
 #[tokio::test]
@@ -6243,53 +6293,43 @@ async fn wallet_cached_hex_tree_states_follow_live_appends_and_reorgs() -> eyre:
         &base.fork_at(BlockHeight::new(110))?.extend_blocks(15),
         &activations,
     )?;
-    let (_s1, initial_pair) = pair_at(&chain, &activations, 125, 105)?;
-    let (_s2, appended_pair) = pair_at(&chain, &activations, 126, 106)?;
-    let (_s3, reorged_pair) = pair_at(&reorg_fork, &activations, 124, 105)?;
-    let published = tip_wait::published_query::PublishedQuery::new(
-        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(initial_pair)),
-    );
-    let adapter = LightwalletdGrpcAdapter::new(published.clone());
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain)
+            .through(BlockHeight::new(125))
+            .with_settled_tip(BlockHeight::new(105)),
+        &activations,
+    )?;
+    let (_s1, initial_pair) = serving_pair_from_writer(&mut writer)?;
+    writer.append_live_block(&chain)?;
+    let (_s2, appended_pair) = serving_pair_from_writer(&mut writer)?;
+    writer.replace_live_blocks(&reorg_fork, BlockHeight::new(110))?;
+    let (_s3, reorged_pair) = serving_pair_from_writer(&mut writer)?;
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(initial_pair, EpochPinRetention::default());
+    let adapter = LightwalletdGrpcAdapter::new(WalletServingQuery::from_serving_pair_slot(slot));
+    let latest = || adapter.get_latest_tree_state(Request::new(lightwalletd::Empty {}));
 
-    assert_eq!(
-        adapter
-            .get_latest_tree_state(Request::new(lightwalletd::Empty {}))
-            .await?
-            .into_inner()
-            .height,
-        125
-    );
-    published.publish(WalletServingQuery::from_serving_pair_slot(
-        WalletServingPairSlot::new(appended_pair),
+    assert_eq!(latest().await?.into_inner().height, 125);
+    let _released = updater.publish(appended_pair)?;
+    assert_eq!(latest().await?.into_inner().height, 126);
+
+    let reorg_query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(
+        Arc::clone(&reorged_pair),
     ));
-    assert_eq!(
-        adapter
-            .get_latest_tree_state(Request::new(lightwalletd::Empty {}))
-            .await?
-            .into_inner()
-            .height,
-        126
-    );
-
-    let reorg_query =
-        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(reorged_pair));
-    published.publish(reorg_query.clone());
-    let reorg_latest = adapter
-        .get_latest_tree_state(Request::new(lightwalletd::Empty {}))
-        .await?
-        .into_inner();
+    let _released = updater.publish(reorged_pair)?;
+    let reorg_latest = latest().await?.into_inner();
     assert_eq!(reorg_latest.height, 124);
     assert_eq!(
         reorg_latest.encode_to_vec(),
         reference_encoded_tree_state(&reorg_query.latest_tree_state_checkpoint(None).await?)
     );
-    let reorg_112 = adapter
-        .get_tree_state(Request::new(lightwalletd::BlockId {
-            height: 112,
+    let block_at = |height| {
+        Request::new(lightwalletd::BlockId {
+            height,
             hash: Vec::new(),
-        }))
-        .await?
-        .into_inner();
+        })
+    };
+    let reorg_112 = adapter.get_tree_state(block_at(112)).await?.into_inner();
     assert_eq!(
         reorg_112.encode_to_vec(),
         reference_encoded_tree_state(
@@ -6299,10 +6339,7 @@ async fn wallet_cached_hex_tree_states_follow_live_appends_and_reorgs() -> eyre:
         )
     );
     let displaced_125 = adapter
-        .get_tree_state(Request::new(lightwalletd::BlockId {
-            height: 125,
-            hash: Vec::new(),
-        }))
+        .get_tree_state(block_at(125))
         .await
         .err()
         .ok_or_else(|| eyre!("height 125 above reorged tip 124 succeeded"))?;
@@ -6319,28 +6356,44 @@ async fn wallet_tree_state_height_handles_mid_flight_reorg_dip_and_recovery() ->
     use prost::Message as _;
 
     let activations = three_pool_regtest_activations()?;
-    let base = ChainFixture::new(Network::ZcashRegtest).extend_blocks(126);
-    let chain = with_note_commitments(&base, &activations)?;
-    let reorg_fork = with_note_commitments(
-        &base.fork_at(BlockHeight::new(110))?.extend_blocks(17),
+    let base_125 = ChainFixture::new(Network::ZcashRegtest).extend_blocks(125);
+    let chain_125 = with_note_commitments(&base_125, &activations)?;
+    let raw_fork_124 = base_125.fork_at(BlockHeight::new(110))?.extend_blocks(15);
+    let reorg_dip = with_note_commitments(&raw_fork_124, &activations)?;
+    let reorg_recovered = with_note_commitments(&raw_fork_124.extend_blocks(2), &activations)?;
+
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain_125).with_settled_tip(BlockHeight::new(105)),
         &activations,
     )?;
-    let (_s1, initial_pair) = pair_at(&chain, &activations, 125, 105)?;
-    let (_s2, dipped_pair) = pair_at(&reorg_fork, &activations, 124, 105)?;
-    let (_s3, recovered_pair) = pair_at(&reorg_fork, &activations, 126, 105)?;
-    let initial_query =
-        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(initial_pair));
-    let dipped_query =
-        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(dipped_pair));
-    let recovered_query =
-        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(recovered_pair));
-    let published = tip_wait::published_query::PublishedQuery::new(initial_query.clone());
-    let adapter = LightwalletdGrpcAdapter::new(published.clone());
+    let (_s1, initial_pair) = serving_pair_from_writer(&mut writer)?;
+    writer.replace_live_blocks(&reorg_dip, BlockHeight::new(110))?;
+    let (_s2, first_dip_pair) = serving_pair_from_writer(&mut writer)?;
+    writer.replace_live_blocks(&chain_125, BlockHeight::new(110))?;
+    let (_s3, second_initial_pair) = serving_pair_from_writer(&mut writer)?;
+    writer.replace_live_blocks(&reorg_dip, BlockHeight::new(110))?;
+    let (_s4, second_dip_pair) = serving_pair_from_writer(&mut writer)?;
+    writer.append_live_block(&reorg_recovered)?;
+    writer.append_live_block(&reorg_recovered)?;
+    let (_s5, recovered_pair) = serving_pair_from_writer(&mut writer)?;
+
+    let recovered_query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(
+        Arc::clone(&recovered_pair),
+    ));
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(initial_pair, EpochPinRetention::default());
+    let hooked = TreeStateHookQuery::new(WalletServingQuery::from_serving_pair_slot(slot));
+    let adapter = LightwalletdGrpcAdapter::new(hooked.clone());
 
     // Case 1: Tip dips from 125 -> 124 after the initial ephemeral check and stays at 124.
-    let dip_pub = published.clone();
-    let dip_target = dipped_query.clone();
-    published.on_next_unpinned_tree_state_hex(move || dip_pub.publish(dip_target), || {});
+    let dip_updater = updater.clone();
+    hooked.on_next_unpinned_tree_state_hex(
+        move || {
+            let _released = dip_updater.publish(first_dip_pair)?;
+            Ok(())
+        },
+        || Ok(()),
+    );
     let dipped_err = adapter
         .get_tree_state(Request::new(lightwalletd::BlockId {
             height: 125,
@@ -6349,6 +6402,7 @@ async fn wallet_tree_state_height_handles_mid_flight_reorg_dip_and_recovery() ->
         .await
         .err()
         .ok_or_else(|| eyre!("height 125 above mid-flight dipped tip 124 succeeded"))?;
+    hooked.check_hook_errors()?;
     assert_eq!(dipped_err.code(), Code::InvalidArgument);
     assert_eq!(
         dipped_err.message(),
@@ -6356,13 +6410,18 @@ async fn wallet_tree_state_height_handles_mid_flight_reorg_dip_and_recovery() ->
     );
 
     // Case 2: Tip dips 125 -> 124 during the unpinned read, then recovers to 126 before fallback.
-    published.publish(initial_query);
-    let before_pub = published.clone();
-    let after_pub = published.clone();
-    let recovered_target = recovered_query.clone();
-    published.on_next_unpinned_tree_state_hex(
-        move || before_pub.publish(dipped_query),
-        move || after_pub.publish(recovered_target),
+    let _released = updater.publish(second_initial_pair)?;
+    let before_updater = updater.clone();
+    let after_updater = updater;
+    hooked.on_next_unpinned_tree_state_hex(
+        move || {
+            let _released = before_updater.publish(second_dip_pair)?;
+            Ok(())
+        },
+        move || {
+            let _released = after_updater.publish(recovered_pair)?;
+            Ok(())
+        },
     );
     let recovered_125 = adapter
         .get_tree_state(Request::new(lightwalletd::BlockId {
@@ -6371,6 +6430,7 @@ async fn wallet_tree_state_height_handles_mid_flight_reorg_dip_and_recovery() ->
         }))
         .await?
         .into_inner();
+    hooked.check_hook_errors()?;
     assert_eq!(
         recovered_125.encode_to_vec(),
         reference_encoded_tree_state(

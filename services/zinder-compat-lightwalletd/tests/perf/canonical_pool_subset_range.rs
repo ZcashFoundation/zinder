@@ -27,14 +27,13 @@ use zinder_proto::compat::lightwalletd::{
     self, PoolType, compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zinder_query::{
-    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange,
-    CompactBlockStream, FullBlock, FullBlockStream, NativeWalletEndpointCapabilities, QueryError,
-    RawTransaction, RocksDbCanonicalReader, RocksDbWalletReader, ServedTipSnapshot,
-    SettledTipBlock, SubtreeRoots, Transaction, TransactionStatus, TransparentAddressTxIds,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
-    UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
+    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange, FullBlock,
+    FullBlockStream, NativeWalletEndpointCapabilities, QueryError, RocksDbCanonicalReader,
+    RocksDbWalletReader, ServedTipSnapshot, SettledTipBlock, SubtreeRoots, TransactionStatus,
+    TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
+    TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
+    WalletQueryApi, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_store::{
     ChainEventStreamFamily, ChainEventStreamResume, EncodedCompactBlockRange,
@@ -145,30 +144,6 @@ impl WalletQueryApi for CanonicalFallbackQuery {
         self.inner.compact_block_at(height, at_epoch_id).await
     }
 
-    async fn compact_blocks_in_range(
-        &self,
-        block_range: BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlockRange, QueryError> {
-        let served = self
-            .inner
-            .compact_blocks_in_range(block_range, at_epoch_id)
-            .await?;
-        self.canonical_blocks_read
-            .fetch_add(served.compact_blocks.len(), Ordering::SeqCst);
-        Ok(served)
-    }
-
-    async fn compact_block_stream(
-        &self,
-        block_range: BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlockStream, QueryError> {
-        self.inner
-            .compact_block_stream(block_range, at_epoch_id)
-            .await
-    }
-
     async fn compact_blocks_in_range_up_to(
         &self,
         block_range: BlockHeightRange,
@@ -216,38 +191,21 @@ impl WalletQueryApi for CanonicalFallbackQuery {
         &self,
         transaction_id: TransactionId,
         at_epoch_id: Option<ChainEpochId>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError> {
-        self.inner.transaction(transaction_id, at_epoch_id).await
-    }
-
-    async fn transaction_at_block_index(
-        &self,
-        height: BlockHeight,
-        tx_index: u64,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<Transaction, QueryError> {
         self.inner
-            .transaction_at_block_index(height, tx_index, at_epoch_id)
+            .transaction(transaction_id, at_epoch_id, deadline)
             .await
     }
 
-    async fn raw_transaction(
+    async fn transparent_addresses_unspent_outputs(
         &self,
-        transaction_id: TransactionId,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<RawTransaction, QueryError> {
-        self.inner
-            .raw_transaction(transaction_id, at_epoch_id)
-            .await
-    }
-
-    async fn transparent_address_unspent_outputs(
-        &self,
-        request: TransparentAddressUnspentOutputsRequest,
+        addresses: Vec<TransparentAddressScriptHash>,
+        start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
         self.inner
-            .transparent_address_unspent_outputs(request, at_epoch_id)
+            .transparent_addresses_unspent_outputs(addresses, start_height, at_epoch_id)
             .await
     }
 

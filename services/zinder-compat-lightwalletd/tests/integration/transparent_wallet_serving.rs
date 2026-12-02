@@ -28,9 +28,9 @@ use zinder_compat_lightwalletd::{
 use zinder_core::{
     BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, CompactBlockArtifact,
     ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    SubtreeRootArtifact, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
-    TransparentAddressScriptHash, TransparentOutPoint, TransparentOutpointSpendStatus,
-    TransparentOutputFact, TransparentUnspentOutput, wire::encode_branch_id_hex,
+    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransparentAddressScriptHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus, TransparentOutputFact,
+    TransparentUnspentOutput, wire::encode_branch_id_hex,
 };
 use zinder_proto::{
     compat::lightwalletd::{
@@ -1092,17 +1092,17 @@ async fn wallet_stream_with_zero_limit_finishes_at_its_epoch_after_publication()
         &config.wallet_primary_path,
         RocksDbWalletBuildOptions::for_local_tests(),
     )?;
-    let cancel = CancellationToken::new();
-    let _cancel_guard = cancel.clone().drop_guard();
-    let drained = CancellationToken::new();
-    let _drained_guard = drained.clone().drop_guard();
+    let (cancel, drained) = (CancellationToken::new(), CancellationToken::new());
+    let _guards = (cancel.clone().drop_guard(), drained.clone().drop_guard());
     let (control, endpoint, control_task) =
         serve_utxo_writer_status(primary, cancel.clone()).await?;
-    let (publisher, slot) = WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
+    let ingest_control =
+        zinder_query::AdmittedIngestControl::connect(&endpoint, None, Network::ZcashRegtest)
+            .await?;
+    let (publisher, slot) = WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
         config.clone(),
-        WalletServingReadiness::pair_only(Readiness::new(ReadinessState::starting())),
-        &endpoint,
-        None,
+        WalletServingReadiness::new(Readiness::new(ReadinessState::starting())),
+        &ingest_control,
     )
     .await?;
     let publisher_task = publisher.spawn(cancel.clone(), drained.clone());
@@ -1198,6 +1198,11 @@ async fn serve_utxo_writer_status(
     let task = tokio::spawn(
         Server::builder()
             .add_service(CanonicalControlServer::new(control.clone()))
+            .add_service(
+                zinder_proto::v1::ingest::ingest_control_server::IngestControlServer::new(
+                    zinder_testkit::IngestControlFixtureService::new(primary.network()),
+                ),
+            )
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 cancel.cancelled_owned(),
@@ -2498,15 +2503,6 @@ impl CanonicalReader for InstrumentedCanonicalReader {
         Ok(transaction)
     }
 
-    async fn transaction_blob_by_id(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<TransactionBlobArtifact, StorageReadError> {
-        self.canonical_reader
-            .transaction_blob_by_id(transaction_id)
-            .await
-    }
-
     async fn tree_state_checkpoint_at_or_before(
         &self,
         height: BlockHeight,
@@ -2519,15 +2515,21 @@ impl CanonicalReader for InstrumentedCanonicalReader {
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<zinder_store::TreeStateLookup>, StorageReadError> {
-        self.canonical_reader.tree_state_lookup(height).await
+        self.canonical_reader
+            .tree_state_lookup(height, cancel)
+            .await
     }
 
     async fn replay_tree_state(
         &self,
         replay: zinder_store::TreeStateReplay,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<zinder_store::TreeStateReplayOutcome>, StorageReadError> {
-        self.canonical_reader.replay_tree_state(replay).await
+        self.canonical_reader
+            .replay_tree_state(replay, cancel)
+            .await
     }
 
     async fn subtree_roots(

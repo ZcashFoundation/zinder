@@ -49,8 +49,10 @@ async fn compact_block_range_reads_from_one_chain_epoch() -> eyre::Result<()> {
     let current_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
     let compact_block_range = wallet_query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2)),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await?;
@@ -74,8 +76,10 @@ async fn compact_block_range_serves_visible_blocks_above_settled_tip() -> eyre::
     assert_eq!(current_epoch.visible_tip_height, BlockHeight::new(2));
 
     let response = wallet_query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(2)),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             Some(current_epoch.id),
         )
         .await?;
@@ -181,7 +185,14 @@ async fn native_compact_range_preserves_stream_items_and_message_size_limit() ->
     )?;
     let (query, _store, _ingest) = crate::common::native_serving_query_from(fixture).await?;
     let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
-    let blocks = query.compact_blocks_in_range(range, None).await?;
+    let blocks = query
+        .compact_blocks_in_range_up_to(
+            range,
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
+            None,
+        )
+        .await?;
     let header = compact_blocks_in_range_header(blocks.chain_epoch);
     let items: Vec<_> = blocks
         .compact_blocks
@@ -279,8 +290,10 @@ async fn compact_block_range_stream_sends_one_header_then_blocks() -> eyre::Resu
     let (wallet_query, _store_fixture) = serving_query_over(&chain)?;
 
     let compact_block_range = wallet_query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(1)),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await?;
@@ -704,8 +717,10 @@ async fn compact_block_range_rejects_inverted_height_range() -> eyre::Result<()>
     let (wallet_query, _store_fixture) = crate::common::serving_query_over(&chain)?;
 
     let error = match wallet_query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(1)),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await
@@ -745,8 +760,10 @@ async fn serving_pair_compact_range_enforces_the_release_limit_before_storage() 
     let maximum_count = usize::try_from(DEFAULT_MAX_COMPACT_BLOCK_RANGE.get())?;
 
     let outcome = query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(requested)),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await;
@@ -809,7 +826,14 @@ async fn serving_pair_compact_range_outside_retained_history_is_artifact_unavail
             BlockHeight::new(start_height),
             BlockHeight::new(end_height),
         );
-        let query_outcome = query.compact_blocks_in_range(block_range, None).await;
+        let query_outcome = query
+            .compact_blocks_in_range_up_to(
+                block_range,
+                zinder_store::HeightOrder::Ascending,
+                usize::MAX,
+                None,
+            )
+            .await;
         let query_matches = matches!(
             &query_outcome,
             Err(QueryError::ArtifactUnavailable {

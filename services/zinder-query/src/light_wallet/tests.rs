@@ -42,7 +42,7 @@ async fn queued_replay_releases_the_generation_and_rejects_a_replaced_block() ->
     let (_old_store, original) = reader(&chain)?;
     let (_new_store, replacement) = reader(&chain.fork_at(height)?.extend_blocks(8))?;
     assert!(matches!(
-        original.tree_state_lookup(height).await?,
+        original.tree_state_lookup(height, None).await?,
         Some(zinder_store::TreeStateLookup::Replay(_))
     ));
     let slot = Arc::new(ArcSwap::from(original));
@@ -158,7 +158,7 @@ async fn tree_state_metrics_count_each_height_read_from_its_served_outcome() -> 
         .await?;
     let height = BlockHeight::new(2);
     let Some(zinder_store::TreeStateLookup::Replay(replay)) =
-        initial.tree_state_lookup(height).await?
+        initial.tree_state_lookup(height, None).await?
     else {
         return Err(eyre!("expected to rebuild the tree state at height 2"));
     };

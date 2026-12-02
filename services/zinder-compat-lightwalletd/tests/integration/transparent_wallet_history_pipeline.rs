@@ -923,7 +923,7 @@ async fn default_transactions_in_order_fallback_starts_futures_on_demand() -> Re
     assert!(!fallback.has_remaining());
     assert!(fallback.next_batch(4).await.is_empty());
 
-    let mut lazy = DefaultOrderedFallback::single(query)
+    let mut lazy = DefaultOrderedFallback(query)
         .transactions_in_order(ids, Some(epoch_id))
         .await?;
     assert_eq!(node.peak_raw_tx.load(Ordering::SeqCst), 0);
@@ -992,7 +992,7 @@ async fn low_budget_zero_wait_cold_history_stream_completes_without_self_refusal
 async fn default_transactions_in_order_without_explicit_pin_locks_one_epoch_across_replacement()
 -> Result<()> {
     let mut fixture_one = build_multi_block_cold_fixture(2, 1, 6, |_, _| Duration::ZERO)?;
-    let (pair_two, query_two, _store_two) = build_live_appended_second_epoch_query()?;
+    let (pair_two, _query_two, _store_two) = build_live_appended_second_epoch_query()?;
     let node_one = AsyncZebraNode::start(
         &fixture_one.schedule,
         fixture_one.tip_hash,
@@ -1003,16 +1003,29 @@ async fn default_transactions_in_order_without_explicit_pin_locks_one_epoch_acro
         },
     )
     .await?;
-    let (pair_one, query_one, _) = build_lean_adapter(
-        &mut fixture_one.store,
+    let (canonical_one, wallet_one) = fixture_one.store.take_readers()?;
+    let pair_one = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical_one)?),
+        Arc::new(RocksDbWalletReader::new(wallet_one)),
+    )?);
+    let source_one = ZebraJsonRpcSource::new(
+        Network::ZcashRegtest,
         node_one.url(),
-        ForwardedReadLimit::default(),
+        NodeAuth::None,
+        Duration::from_secs(10),
     )?;
+    let (slot, updater) = WalletServingPairSlot::with_updater(
+        Arc::clone(&pair_one),
+        zinder_query::EpochPinRetention::default(),
+    );
+    let query_one = WalletServingQuery::from_serving_pair_slot(slot)
+        .with_node_broadcast(Some(OrderedBroadcaster::new(source_one, [])))
+        .with_verified_cold_transactions(ForwardedReadLimit::default());
     let epoch_one = pair_one.chain_epoch().id;
     let epoch_two = pair_two.chain_epoch().id;
     assert_ne!(epoch_one, epoch_two);
 
-    let wrapper = DefaultOrderedFallback::single(query_one.clone());
+    let wrapper = DefaultOrderedFallback(query_one);
     let ids: Vec<TransactionId> = (0..6).map(|seq| sequence_txid(0x40, seq)).collect();
     let mut reader = wrapper.transactions_in_order(ids, None).await?;
 
@@ -1020,7 +1033,7 @@ async fn default_transactions_in_order_without_explicit_pin_locks_one_epoch_acro
         assert_eq!(pending.await?.chain_epoch.id, epoch_one);
     }
 
-    wrapper.replace_retaining_previous(epoch_one, query_two);
+    let _released = updater.publish(pair_two)?;
     for pending in reader.next_batch(2).await {
         assert_eq!(
             pending.await?.chain_epoch.id,
@@ -1029,7 +1042,7 @@ async fn default_transactions_in_order_without_explicit_pin_locks_one_epoch_acro
         );
     }
 
-    wrapper.evict_retained();
+    let _evicted = updater.evict_retained();
     let evicted = reader
         .next_batch(2)
         .await
@@ -1321,235 +1334,9 @@ async fn point_get_transaction_succeeds_for_tx_queued_behind_saturated_history_s
     Ok(())
 }
 
+/// Thin wrapper around `LeanWalletQuery` that leaves
+/// `WalletQueryApi::transactions_in_order` as the default trait implementation.
 #[derive(Clone)]
-struct DefaultOrderedFallback {
-    capabilities: zinder_query::NativeWalletEndpointCapabilities,
-    inner: Arc<parking_lot::Mutex<FallbackQueries>>,
-}
+struct DefaultOrderedFallback(LeanWalletQuery);
 
-struct FallbackQueries {
-    current: LeanWalletQuery,
-    retained: Option<(zinder_core::ChainEpochId, LeanWalletQuery)>,
-}
-
-impl DefaultOrderedFallback {
-    fn single(current: LeanWalletQuery) -> Self {
-        let capabilities = current.native_endpoint_capabilities().clone();
-        Self {
-            capabilities,
-            inner: Arc::new(parking_lot::Mutex::new(FallbackQueries {
-                current,
-                retained: None,
-            })),
-        }
-    }
-
-    fn replace_retaining_previous(
-        &self,
-        previous_epoch: zinder_core::ChainEpochId,
-        next_current: LeanWalletQuery,
-    ) {
-        let mut guard = self.inner.lock();
-        let previous = std::mem::replace(&mut guard.current, next_current);
-        guard.retained = Some((previous_epoch, previous));
-    }
-
-    fn evict_retained(&self) {
-        self.inner.lock().retained = None;
-    }
-
-    fn select_for(&self, ep: Option<zinder_core::ChainEpochId>) -> LeanWalletQuery {
-        let guard = self.inner.lock();
-        if let (Some(pinned), Some((retained_epoch, retained_query))) = (ep, &guard.retained)
-            && pinned == *retained_epoch
-        {
-            return retained_query.clone();
-        }
-        guard.current.clone()
-    }
-}
-
-#[async_trait::async_trait]
-impl zinder_query::WalletQueryApi for DefaultOrderedFallback {
-    fn native_endpoint_capabilities(&self) -> &zinder_query::NativeWalletEndpointCapabilities {
-        &self.capabilities
-    }
-    fn upstream_node_capabilities(&self) -> Option<zinder_query::UpstreamNodeCapabilities> {
-        self.inner.lock().current.upstream_node_capabilities()
-    }
-    async fn network_upgrade_activations(
-        &self,
-    ) -> Result<NetworkUpgradeActivations, zinder_query::QueryError> {
-        self.select_for(None).network_upgrade_activations().await
-    }
-    async fn visible_tip_block(
-        &self,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::VisibleTipBlock, zinder_query::QueryError> {
-        self.select_for(ep).visible_tip_block(ep).await
-    }
-    async fn settled_tip_block(
-        &self,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::SettledTipBlock, zinder_query::QueryError> {
-        self.select_for(ep).settled_tip_block(ep).await
-    }
-    async fn block_id_by_selector(
-        &self,
-        sel: zinder_core::BlockSelector,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::BlockIdAtEpoch, zinder_query::QueryError> {
-        self.select_for(ep).block_id_by_selector(sel, ep).await
-    }
-    async fn block_header_by_selector(
-        &self,
-        sel: zinder_core::BlockSelector,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::BlockHeaderAtEpoch, zinder_query::QueryError> {
-        self.select_for(ep).block_header_by_selector(sel, ep).await
-    }
-    async fn compact_block_at(
-        &self,
-        h: BlockHeight,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::CompactBlock, zinder_query::QueryError> {
-        self.select_for(ep).compact_block_at(h, ep).await
-    }
-    async fn compact_blocks_in_range(
-        &self,
-        r: zinder_core::BlockHeightRange,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::CompactBlockRange, zinder_query::QueryError> {
-        self.select_for(ep).compact_blocks_in_range(r, ep).await
-    }
-    async fn compact_blocks_in_range_up_to(
-        &self,
-        r: zinder_core::BlockHeightRange,
-        ord: zinder_store::HeightOrder,
-        max: usize,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::CompactBlockRange, zinder_query::QueryError> {
-        self.select_for(ep)
-            .compact_blocks_in_range_up_to(r, ord, max, ep)
-            .await
-    }
-    async fn full_block_at(
-        &self,
-        h: BlockHeight,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::FullBlock, zinder_query::QueryError> {
-        self.select_for(ep).full_block_at(h, ep).await
-    }
-    async fn full_blocks_in_range(
-        &self,
-        r: zinder_core::BlockHeightRange,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::FullBlockStream, zinder_query::QueryError> {
-        self.select_for(ep).full_blocks_in_range(r, ep).await
-    }
-    async fn transaction(
-        &self,
-        id: TransactionId,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::TransactionStatus, zinder_query::QueryError> {
-        self.select_for(ep).transaction(id, ep).await
-    }
-    async fn transaction_at_block_index(
-        &self,
-        h: BlockHeight,
-        idx: u64,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::Transaction, zinder_query::QueryError> {
-        self.select_for(ep)
-            .transaction_at_block_index(h, idx, ep)
-            .await
-    }
-    async fn raw_transaction(
-        &self,
-        id: TransactionId,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::RawTransaction, zinder_query::QueryError> {
-        self.select_for(ep).raw_transaction(id, ep).await
-    }
-    async fn transparent_address_unspent_outputs(
-        &self,
-        req: zinder_query::TransparentAddressUnspentOutputsRequest,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::TransparentAddressUnspentOutputs, zinder_query::QueryError> {
-        self.select_for(ep)
-            .transparent_address_unspent_outputs(req, ep)
-            .await
-    }
-    async fn transparent_address_tx_ids_in_range(
-        &self,
-        req: zinder_query::TransparentAddressTxIdsInRangeRequest,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::TransparentAddressTxIds, zinder_query::QueryError> {
-        self.select_for(ep)
-            .transparent_address_tx_ids_in_range(req, ep)
-            .await
-    }
-    async fn transparent_outpoint_spend_status(
-        &self,
-        ops: Vec<TransparentOutPoint>,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::TransparentOutpointSpendStatuses, zinder_query::QueryError> {
-        self.select_for(ep)
-            .transparent_outpoint_spend_status(ops, ep)
-            .await
-    }
-    async fn transparent_address_balance(
-        &self,
-        addrs: Vec<TransparentAddressScriptHash>,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_core::TransparentAddressBalance, zinder_query::QueryError> {
-        self.select_for(ep)
-            .transparent_address_balance(addrs, ep)
-            .await
-    }
-    async fn tree_state_at(
-        &self,
-        h: BlockHeight,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::TreeState, zinder_query::QueryError> {
-        self.select_for(ep).tree_state_at(h, ep).await
-    }
-    async fn latest_tree_state_checkpoint(
-        &self,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::TreeState, zinder_query::QueryError> {
-        self.select_for(ep).latest_tree_state_checkpoint(ep).await
-    }
-    async fn subtree_roots(
-        &self,
-        r: zinder_core::SubtreeRootRange,
-        ep: Option<zinder_core::ChainEpochId>,
-    ) -> Result<zinder_query::SubtreeRoots, zinder_query::QueryError> {
-        self.select_for(ep).subtree_roots(r, ep).await
-    }
-    async fn chain_events(
-        &self,
-        cur: Option<zinder_store::StreamCursorTokenV1>,
-        fam: zinder_store::ChainEventStreamFamily,
-    ) -> Result<zinder_query::ChainEvents, zinder_query::QueryError> {
-        self.select_for(None).chain_events(cur, fam).await
-    }
-    async fn resolve_chain_events_start(
-        &self,
-        st: zinder_store::EventStreamStartPosition,
-        fam: zinder_store::ChainEventStreamFamily,
-    ) -> Result<zinder_store::ChainEventStreamResume, zinder_query::QueryError> {
-        self.select_for(None)
-            .resolve_chain_events_start(st, fam)
-            .await
-    }
-    async fn broadcast_transaction(
-        &self,
-        raw: zinder_core::RawTransactionBytes,
-    ) -> Result<zinder_core::TransactionBroadcastOutcome, zinder_query::QueryError> {
-        self.select_for(None).broadcast_transaction(raw).await
-    }
-    async fn standard_fee(&self) -> Result<zinder_core::StandardFee, zinder_query::QueryError> {
-        self.select_for(None).standard_fee().await
-    }
-}
+crate::common::delegate_wallet_query_api!(DefaultOrderedFallback, 0);

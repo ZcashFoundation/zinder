@@ -152,7 +152,7 @@ where
                 let query_api = self.query_api.clone();
                 PendingTransaction::cold(async move {
                     query_api
-                        .transaction(transaction_id, Some(at_epoch_id))
+                        .transaction(transaction_id, Some(at_epoch_id), None)
                         .await
                 })
             })

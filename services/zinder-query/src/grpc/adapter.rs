@@ -40,7 +40,7 @@ type AuthenticatedIngestControlClient = IngestControlClient<AuthenticatedChannel
 
 use crate::{
     QueryError, TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, WalletQueryApi, WalletServingQuery,
+    WalletQueryApi, WalletServingQuery,
     ingest_control::{
         WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, typed_ingest_control_status,
         wallet_ingest_control_request,
@@ -53,8 +53,7 @@ use super::compact_block_stream_limit::{
 };
 use super::encode::{
     WalletEndpointMetadata, address_lookup_to_script_hash, build_block_header_response,
-    build_block_id_response, build_broadcast_transaction_response,
-    build_chain_value_pools_at_tip_response, build_chain_view_message,
+    build_block_id_response, build_broadcast_transaction_response, build_chain_view_message,
     build_compact_block_response, build_full_block_message, build_full_block_response,
     build_network_upgrade_activations_response, build_node_capabilities_descriptor,
     build_settled_tip_block_response, build_subtree_roots_response,
@@ -557,7 +556,7 @@ where
         let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
         let canonical_lookup = self
             .query_api
-            .transaction(transaction_id, at_epoch_id)
+            .transaction(transaction_id, at_epoch_id, None)
             .await;
 
         let chain_epoch = match canonical_lookup {
@@ -876,12 +875,9 @@ where
         _request: Request<wallet::ChainValuePoolsAtTipRequest>,
     ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)?;
-        unary_response(
-            self.query_api
-                .chain_value_pools_at_tip()
-                .await
-                .map(build_chain_value_pools_at_tip_response),
-        )
+        Err(query_status(QueryError::EndpointCapabilityUnavailable {
+            capability: capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+        }))
     }
 
     async fn transparent_address_unspent_outputs(
@@ -896,13 +892,13 @@ where
         let address_script_hash =
             address_lookup_to_script_hash(request.address, self.server_info_network()?)
                 .map_err(query_status)?;
-        let typed_request = TransparentAddressUnspentOutputsRequest {
-            address_script_hash,
-            start_height: BlockHeight::new(request.start_height),
-        };
         let response = self
             .query_api
-            .transparent_address_unspent_outputs(typed_request, at_epoch_id)
+            .transparent_addresses_unspent_outputs(
+                vec![address_script_hash],
+                BlockHeight::new(request.start_height),
+                at_epoch_id,
+            )
             .await
             .map_err(query_status)?;
         Ok(self.unspent_outputs_stream(response))

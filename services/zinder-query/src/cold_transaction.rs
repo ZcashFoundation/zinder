@@ -359,7 +359,7 @@ mod tests {
         let idle_owners = Arc::strong_count(&pair);
         let mut requests = JoinSet::new();
         let stalled_query = query.clone();
-        requests.spawn(async move { stalled_query.transaction(id, Some(epoch)).await });
+        requests.spawn(async move { stalled_query.transaction(id, Some(epoch), None).await });
         assert_eq!(
             timeout(Duration::from_secs(5), calls.recv()).await?,
             Some(encode_rpc_transaction_id_hex(id)),
@@ -380,7 +380,7 @@ mod tests {
         );
         assert_eq!(Arc::strong_count(&pair), idle_owners);
         assert!(matches!(
-            query.transaction(id, Some(epoch)).await,
+            query.transaction(id, Some(epoch), None).await,
             Err(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if chain_epoch_id == epoch
         ));
         assert_eq!(calls.try_recv(), Err(mpsc::error::TryRecvError::Empty));
@@ -438,7 +438,7 @@ mod tests {
             .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
             .with_verified_cold_transactions(crate::ForwardedReadLimit::default());
 
-        let lookup = query.transaction(id, Some(epoch)).await;
+        let lookup = query.transaction(id, Some(epoch), None).await;
 
         assert!(
             matches!(

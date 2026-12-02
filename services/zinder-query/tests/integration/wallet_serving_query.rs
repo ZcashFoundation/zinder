@@ -78,8 +78,10 @@ async fn compact_block_range_is_capped_before_any_canonical_read() -> eyre::Resu
     )));
 
     let over_cap = query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(1001)),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await;
@@ -95,8 +97,10 @@ async fn compact_block_range_is_capped_before_any_canonical_read() -> eyre::Resu
     );
 
     let inverted = query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(1)),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await;
@@ -106,8 +110,10 @@ async fn compact_block_range_is_capped_before_any_canonical_read() -> eyre::Resu
     );
 
     let served = query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2)),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await?;

@@ -881,13 +881,11 @@ pub(crate) async fn read_missing_height(
         return Ok(None);
     }
     match reader
-        .tree_state_lookup_until_cancelled(height, cancelled.clone())
+        .tree_state_lookup(height, Some(cancelled.clone()))
         .await?
     {
         Some(TreeStateLookup::Replay(replay)) => {
-            reader
-                .replay_tree_state_until_cancelled(replay, cancelled)
-                .await
+            reader.replay_tree_state(replay, Some(cancelled)).await
         }
         Some(TreeStateLookup::Stored(state)) => Ok(Some(TreeStateReplayOutcome::Stored(state))),
         None => Ok(None),

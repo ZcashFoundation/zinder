@@ -34,7 +34,7 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
         native_serving_query_over(&ChainFixture::new(Network::ZcashRegtest).extend_blocks(1))
             .await?;
     let readiness = Readiness::default();
-    let serving_readiness = WalletServingReadiness::pair_only(readiness.clone());
+    let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let runtime = SupervisedRuntime::new(RuntimeService::Query);
     let router = runtime.public_grpc_router(
         WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default())

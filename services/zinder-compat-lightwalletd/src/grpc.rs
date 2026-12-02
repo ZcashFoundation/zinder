@@ -46,8 +46,9 @@ use zinder_query::{
     address_lookup_to_script_hash, status_from_query_error,
 };
 use zinder_runtime::{RepeatedFieldGuard, ResponseCompression, RetryPushback};
-use zinder_source::{NodeCapability, SourceError};
-use zinder_source::{parse_transparent_address, transparent_address_matches_network};
+use zinder_source::{
+    NodeCapability, SourceError, parse_transparent_address, transparent_address_matches_network,
+};
 use zinder_store::{
     ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest, MempoolEvent,
     RawBlobRetention,
@@ -1036,7 +1037,27 @@ where
 }
 
 const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
-const UNRECEIVABLE_ADDRESS: &str = "transparent address does not produce a receivable script";
+
+/// Parses a transparent address on `network` and rejects unreceivable (TEX)
+/// encodings with the exact lightwalletd `INVALID_ARGUMENT` message.
+fn parse_compat_receivable_address(
+    text: &str,
+    network: Network,
+) -> Result<zebra_chain::transparent::Address, Status> {
+    let address = parse_transparent_address(text)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    if !transparent_address_matches_network(address.network_kind(), network) {
+        return Err(Status::invalid_argument(
+            "transparent address network does not match server network",
+        ));
+    }
+    if address.script().as_raw_bytes().is_empty() {
+        return Err(Status::invalid_argument(
+            "transparent address does not produce a receivable script",
+        ));
+    }
+    Ok(address)
+}
 
 /// The distinct script hashes of one balance request, in request order.
 ///
@@ -1094,21 +1115,300 @@ fn lightwalletd_balance_value_zat(
     })
 }
 
-#[tonic::async_trait]
-impl<QueryApi> lightwalletd::EncodedBlockRange for LightwalletdGrpcAdapter<QueryApi>
+/// Backend contract unified under [`LightwalletdGrpcAdapter`]'s single
+/// `CompactTxStreamer` and encoded-block trait implementations.
+trait CompatBackend: SubtreeRootReads + Clone + Send + Sync + 'static {
+    type BlockReads: CompactBlockReads;
+
+    fn block_reads(&self) -> &Self::BlockReads;
+
+    fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool;
+
+    fn get_transaction(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        request: Request<lightwalletd::TxFilter>,
+    ) -> impl Future<Output = Result<lightwalletd::RawTransaction, Status>> + Send;
+
+    fn broadcast_transaction(
+        &self,
+        raw_transaction: RawTransactionBytes,
+    ) -> impl Future<Output = Result<TransactionBroadcastOutcome, QueryError>> + Send;
+
+    fn transparent_transactions(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        filter: lightwalletd::TransparentAddressBlockFilter,
+    ) -> impl Future<Output = Result<GrpcStream<lightwalletd::RawTransaction>, Status>> + Send;
+
+    fn transparent_balance(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        addresses: Vec<String>,
+    ) -> impl Future<Output = Result<lightwalletd::Balance, Status>> + Send;
+
+    fn transparent_balance_stream(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        stream: tonic::Streaming<lightwalletd::Address>,
+    ) -> impl Future<Output = Result<lightwalletd::Balance, Status>> + Send;
+
+    fn tree_state(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        block: RequestedBlock,
+    ) -> impl Future<Output = Result<lightwalletd::TreeState, Status>> + Send;
+
+    fn latest_tree_state(
+        &self,
+    ) -> impl Future<Output = Result<lightwalletd::TreeState, Status>> + Send;
+
+    fn capture_subtree_epoch(&self) -> impl Future<Output = Result<ChainEpoch, Status>> + Send;
+
+    fn address_utxos(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        request: lightwalletd::GetAddressUtxosArg,
+    ) -> impl Future<Output = Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status>> + Send;
+
+    fn address_utxos_stream(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        request: lightwalletd::GetAddressUtxosArg,
+    ) -> impl Future<Output = Result<GrpcStream<lightwalletd::GetAddressUtxosReply>, Status>> + Send;
+
+    fn standard_fee(
+        &self,
+    ) -> impl Future<Output = Result<Response<lightwalletd::StandardFee>, Status>> + Send;
+}
+
+impl<QueryApi> CompatBackend for QueryApi
 where
     QueryApi: WalletQueryApi + Clone + Send + Sync + 'static,
+{
+    type BlockReads = Self;
+
+    fn block_reads(&self) -> &Self::BlockReads {
+        self
+    }
+
+    fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool {
+        adapter_support
+    }
+
+    async fn get_transaction(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        request: Request<lightwalletd::TxFilter>,
+    ) -> Result<lightwalletd::RawTransaction, Status> {
+        let deadline = UnaryResponseDeadline::work_deadline(&request);
+        let at_epoch_id = timeout_at(deadline, adapter.query_api.capture_view())
+            .await
+            .map_err(|_| canonical_transaction_timeout())??
+            .id;
+        let filter = request.into_inner();
+
+        if filter.hash.is_empty() {
+            return Err(Status::invalid_argument("GetTransaction: specify a txid"));
+        }
+        let transaction_id = decode_internal_transaction_id(&filter.hash)
+            .map_err(|error| wire_decode_error_to_status(&error))?;
+        let lookup = match adapter
+            .query_api
+            .transaction(transaction_id, Some(at_epoch_id), Some(deadline))
+            .await
+        {
+            Err(QueryError::CanonicalTransactionReadTimedOut) => {
+                return Err(canonical_transaction_timeout());
+            }
+            other => other,
+        };
+        let canonical_miss = match wallet_canonical_transaction(lookup, at_epoch_id)? {
+            CanonicalTransactionRead::Found(transaction) => return Ok(transaction),
+            CanonicalTransactionRead::Missing(miss) => miss,
+        };
+
+        // A store without transaction bodies verifies its forwarding node
+        // against the captured tip before the mempool answers or an absence
+        // is reported.
+        verify_transaction_miss_before(
+            deadline,
+            adapter.query_api.verify_forwarding_node(Some(at_epoch_id)),
+        )
+        .await?;
+        adapter
+            .pending_transaction(transaction_id, canonical_miss, deadline, |writer_epoch| {
+                adapter.recover_transaction(
+                    &adapter.query_api,
+                    writer_epoch,
+                    deadline,
+                    |deadline| async move {
+                        let Ok(epoch) =
+                            timeout_at(deadline, adapter.query_api.capture_view()).await
+                        else {
+                            return Ok(None);
+                        };
+                        let at_epoch_id = epoch?.id;
+                        let lookup = match adapter
+                            .query_api
+                            .transaction(transaction_id, Some(at_epoch_id), Some(deadline))
+                            .await
+                        {
+                            Err(QueryError::CanonicalTransactionReadTimedOut) => return Ok(None),
+                            other => other,
+                        };
+                        let read = wallet_canonical_transaction(lookup, at_epoch_id)?;
+                        if matches!(
+                            read,
+                            CanonicalTransactionRead::Missing(
+                                CanonicalTransactionMiss::NotInChain { .. }
+                            )
+                        ) {
+                            verify_transaction_miss_before(
+                                deadline,
+                                adapter.query_api.verify_forwarding_node(Some(at_epoch_id)),
+                            )
+                            .await?;
+                        }
+                        Ok(Some(read))
+                    },
+                )
+            })
+            .await
+    }
+
+    async fn broadcast_transaction(
+        &self,
+        raw_transaction: RawTransactionBytes,
+    ) -> Result<TransactionBroadcastOutcome, QueryError> {
+        WalletQueryApi::broadcast_transaction(self, raw_transaction).await
+    }
+
+    async fn transparent_transactions(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        filter: lightwalletd::TransparentAddressBlockFilter,
+    ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
+        let history = adapter.transparent_history(&filter).await?;
+        Ok(history.into_stream())
+    }
+
+    async fn transparent_balance(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        addresses: Vec<String>,
+    ) -> Result<lightwalletd::Balance, Status> {
+        let network = adapter
+            .compat_visible_tip_block()
+            .await?
+            .chain_epoch
+            .network;
+        let mut balance_addresses = DistinctBalanceAddresses::default();
+        for address in addresses {
+            balance_addresses.admit(compat_address_script_hash(address, network)?)?;
+        }
+        adapter
+            .compat_balance_response(balance_addresses.script_hashes)
+            .await
+            .map(Response::into_inner)
+    }
+
+    async fn transparent_balance_stream(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        mut stream: tonic::Streaming<lightwalletd::Address>,
+    ) -> Result<lightwalletd::Balance, Status> {
+        // The network is fixed for the runtime, so reading it here pins no
+        // epoch for the duration of the client's stream.
+        let network = adapter
+            .compat_visible_tip_block()
+            .await?
+            .chain_epoch
+            .network;
+        let mut balance_addresses = DistinctBalanceAddresses::default();
+        while let Some(received) = stream.next().await {
+            balance_addresses.admit(compat_address_script_hash(received?.address, network)?)?;
+        }
+        adapter
+            .compat_balance_response(balance_addresses.script_hashes)
+            .await
+            .map(Response::into_inner)
+    }
+
+    async fn tree_state(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        block: RequestedBlock,
+    ) -> Result<lightwalletd::TreeState, Status> {
+        let tree_state = match block {
+            RequestedBlock::Height(height) => adapter.tree_state_hex_for_height(height).await?,
+            RequestedBlock::Hash(_) => {
+                let view = adapter.query_api.capture_view().await?;
+                reject_genesis_tree_state(block, view.network)?;
+                let height = resolve_block_height(&adapter.query_api, &view, block)
+                    .await
+                    .map_err(|error| tree_state_block_lookup_status(&error))?;
+                reject_future_tree_state_height(height, view.visible_tip_height)?;
+                adapter
+                    .query_api
+                    .tree_state_hex_at(height, Some(view.id))
+                    .await
+                    .map_err(|error| tree_state_status(&error))?
+            }
+        };
+        lightwalletd_tree_state_from_hex(tree_state)
+    }
+
+    async fn latest_tree_state(&self) -> Result<lightwalletd::TreeState, Status> {
+        let tree_state = self
+            .latest_tree_state_checkpoint_hex(None)
+            .await
+            .map_err(|error| status_from_query_error(&error))?;
+        lightwalletd_tree_state_from_hex(tree_state)
+    }
+
+    async fn capture_subtree_epoch(&self) -> Result<ChainEpoch, Status> {
+        self.capture_view().await
+    }
+
+    async fn address_utxos(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        request: lightwalletd::GetAddressUtxosArg,
+    ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
+        let mut merge = adapter
+            .address_utxo_merge(request, Some(adapter.response_limits.max_address_utxos))
+            .await?;
+        let mut replies = Vec::new();
+        while let Some(reply) = merge.next().await {
+            replies.push(reply?);
+        }
+        Ok(Response::new(lightwalletd::GetAddressUtxosReplyList {
+            address_utxos: replies,
+        }))
+    }
+
+    async fn address_utxos_stream(
+        adapter: &LightwalletdGrpcAdapter<Self>,
+        request: lightwalletd::GetAddressUtxosArg,
+    ) -> Result<GrpcStream<lightwalletd::GetAddressUtxosReply>, Status> {
+        let response_limit =
+            (request.max_entries != 0).then_some(adapter.response_limits.max_address_utxos);
+        let merge = adapter.address_utxo_merge(request, response_limit).await?;
+        Ok(spawn_response_stream(
+            merge,
+            ADDRESS_UTXO_STREAM_CHANNEL_CAPACITY,
+        ))
+    }
+
+    async fn standard_fee(&self) -> Result<Response<lightwalletd::StandardFee>, Status> {
+        standard_fee_response(WalletQueryApi::standard_fee(self).await)
+    }
+}
+
+#[tonic::async_trait]
+impl<Backend> lightwalletd::EncodedBlockRange for LightwalletdGrpcAdapter<Backend>
+where
+    Backend: CompatBackend,
 {
     async fn get_encoded_block_range(
         &self,
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<lightwalletd::EncodedBlockRangeStream>, Status> {
         let request = request.into_inner();
+        let reads = self.query_api.block_reads();
         self.block_methods
-            .await_range_tip(&self.query_api, "get_encoded_block_range", &request)
+            .await_range_tip(reads, "get_encoded_block_range", &request)
             .await?;
         self.block_methods
-            .encoded_block_range(&self.query_api, &request, CompactBlockShape::for_range)
+            .encoded_block_range(reads, &request, CompactBlockShape::for_range)
             .await
             .map(Response::new)
     }
@@ -1122,39 +1422,33 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<lightwalletd::EncodedBlockFrameStream>, Status> {
         let request = request.into_inner();
+        let reads = self.query_api.block_reads();
         self.block_methods
-            .await_range_tip(&self.query_api, "get_encoded_block_range", &request)
+            .await_range_tip(reads, "get_encoded_block_range", &request)
             .await?;
         self.block_methods
-            .encoded_block_range_frames(&self.query_api, &request, CompactBlockShape::for_range)
+            .encoded_block_range_frames(reads, &request, CompactBlockShape::for_range)
             .await
             .map(Response::new)
     }
 }
 
 #[tonic::async_trait]
-impl<QueryApi> lightwalletd::EncodedBlockRangeNullifiers for LightwalletdGrpcAdapter<QueryApi>
+impl<Backend> lightwalletd::EncodedBlockRangeNullifiers for LightwalletdGrpcAdapter<Backend>
 where
-    QueryApi: WalletQueryApi + Clone + Send + Sync + 'static,
+    Backend: CompatBackend,
 {
     async fn get_encoded_block_range_nullifiers(
         &self,
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<lightwalletd::EncodedBlockRangeStream>, Status> {
         let request = request.into_inner();
+        let reads = self.query_api.block_reads();
         self.block_methods
-            .await_range_tip(
-                &self.query_api,
-                "get_encoded_block_range_nullifiers",
-                &request,
-            )
+            .await_range_tip(reads, "get_encoded_block_range_nullifiers", &request)
             .await?;
         self.block_methods
-            .encoded_block_range(
-                &self.query_api,
-                &request,
-                CompactBlockShape::for_nullifier_range,
-            )
+            .encoded_block_range(reads, &request, CompactBlockShape::for_nullifier_range)
             .await
             .map(Response::new)
     }
@@ -1168,28 +1462,21 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<lightwalletd::EncodedBlockFrameStream>, Status> {
         let request = request.into_inner();
+        let reads = self.query_api.block_reads();
         self.block_methods
-            .await_range_tip(
-                &self.query_api,
-                "get_encoded_block_range_nullifiers",
-                &request,
-            )
+            .await_range_tip(reads, "get_encoded_block_range_nullifiers", &request)
             .await?;
         self.block_methods
-            .encoded_block_range_frames(
-                &self.query_api,
-                &request,
-                CompactBlockShape::for_nullifier_range,
-            )
+            .encoded_block_range_frames(reads, &request, CompactBlockShape::for_nullifier_range)
             .await
             .map(Response::new)
     }
 }
 
 #[tonic::async_trait]
-impl<QueryApi> lightwalletd::EncodedUnaryBlocks for LightwalletdGrpcAdapter<QueryApi>
+impl<Backend> lightwalletd::EncodedUnaryBlocks for LightwalletdGrpcAdapter<Backend>
 where
-    QueryApi: WalletQueryApi + Clone + Send + Sync + 'static,
+    Backend: CompatBackend,
 {
     async fn get_encoded_block(
         &self,
@@ -1197,7 +1484,7 @@ where
     ) -> Result<Response<EncodedBlock>, Status> {
         self.block_methods
             .unary_block(
-                &self.query_api,
+                self.query_api.block_reads(),
                 "get_block",
                 request.get_ref(),
                 CompactBlockShape::FULL_BLOCK,
@@ -1213,7 +1500,7 @@ where
     ) -> Result<Response<EncodedBlock>, Status> {
         self.block_methods
             .unary_block(
-                &self.query_api,
+                self.query_api.block_reads(),
                 "get_block_nullifiers",
                 request.get_ref(),
                 CompactBlockShape::BLOCK_NULLIFIERS,
@@ -1225,9 +1512,9 @@ where
 }
 
 #[tonic::async_trait]
-impl<QueryApi> compact_tx_streamer_server::CompactTxStreamer for LightwalletdGrpcAdapter<QueryApi>
+impl<Backend> compact_tx_streamer_server::CompactTxStreamer for LightwalletdGrpcAdapter<Backend>
 where
-    QueryApi: WalletQueryApi + Clone + Send + Sync + 'static,
+    Backend: CompatBackend,
 {
     fn encoded_unary_blocks(&self) -> Option<&dyn lightwalletd::EncodedUnaryBlocks> {
         Some(self)
@@ -1248,7 +1535,7 @@ where
         _request: Request<lightwalletd::ChainSpec>,
     ) -> Result<Response<lightwalletd::BlockId>, Status> {
         self.block_methods
-            .latest_block(&self.query_api)
+            .latest_block(self.query_api.block_reads())
             .await
             .map(Response::new)
     }
@@ -1259,7 +1546,7 @@ where
     ) -> Result<Response<lightwalletd::CompactBlock>, Status> {
         self.block_methods
             .unary_block(
-                &self.query_api,
+                self.query_api.block_reads(),
                 "get_block",
                 request.get_ref(),
                 CompactBlockShape::FULL_BLOCK,
@@ -1275,7 +1562,7 @@ where
     ) -> Result<Response<lightwalletd::CompactBlock>, Status> {
         self.block_methods
             .unary_block(
-                &self.query_api,
+                self.query_api.block_reads(),
                 "get_block_nullifiers",
                 request.get_ref(),
                 CompactBlockShape::BLOCK_NULLIFIERS,
@@ -1292,11 +1579,12 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<Self::GetBlockRangeStream>, Status> {
         let request = request.into_inner();
+        let reads = self.query_api.block_reads();
         self.block_methods
-            .await_range_tip(&self.query_api, "get_block_range", &request)
+            .await_range_tip(reads, "get_block_range", &request)
             .await?;
         self.block_methods
-            .block_range(&self.query_api, &request, CompactBlockShape::for_range)
+            .block_range(reads, &request, CompactBlockShape::for_range)
             .await
             .map(Response::new)
     }
@@ -1308,15 +1596,12 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<Self::GetBlockRangeNullifiersStream>, Status> {
         let request = request.into_inner();
+        let reads = self.query_api.block_reads();
         self.block_methods
-            .await_range_tip(&self.query_api, "get_block_range_nullifiers", &request)
+            .await_range_tip(reads, "get_block_range_nullifiers", &request)
             .await?;
         self.block_methods
-            .block_range(
-                &self.query_api,
-                &request,
-                CompactBlockShape::for_nullifier_range,
-            )
+            .block_range(reads, &request, CompactBlockShape::for_nullifier_range)
             .await
             .map(Response::new)
     }
@@ -1325,77 +1610,9 @@ where
         &self,
         request: Request<lightwalletd::TxFilter>,
     ) -> Result<Response<lightwalletd::RawTransaction>, Status> {
-        let deadline = UnaryResponseDeadline::work_deadline(&request);
-        let at_epoch_id = timeout_at(deadline, self.query_api.capture_view())
+        Backend::get_transaction(self, request)
             .await
-            .map_err(|_| canonical_transaction_timeout())??
-            .id;
-        let filter = request.into_inner();
-
-        if filter.hash.is_empty() {
-            return Err(Status::invalid_argument("GetTransaction: specify a txid"));
-        }
-        let transaction_id = decode_internal_transaction_id(&filter.hash)
-            .map_err(|error| wire_decode_error_to_status(&error))?;
-        let lookup = self
-            .query_api
-            .transaction_before(transaction_id, at_epoch_id, deadline)
-            .await
-            .transpose()
-            .ok_or_else(canonical_transaction_timeout)?;
-        let canonical_miss = match wallet_canonical_transaction(lookup, at_epoch_id)? {
-            CanonicalTransactionRead::Found(transaction) => {
-                return Ok(Response::new(transaction));
-            }
-            CanonicalTransactionRead::Missing(miss) => miss,
-        };
-
-        // A store without transaction bodies verifies its forwarding node
-        // against the captured tip before the mempool answers or an absence
-        // is reported.
-        verify_transaction_miss_before(
-            deadline,
-            self.query_api.verify_forwarding_node(Some(at_epoch_id)),
-        )
-        .await?;
-        self.pending_transaction(transaction_id, canonical_miss, deadline, |writer_epoch| {
-            self.recover_transaction(
-                &self.query_api,
-                writer_epoch,
-                deadline,
-                |deadline| async move {
-                    let Ok(epoch) = timeout_at(deadline, self.query_api.capture_view()).await
-                    else {
-                        return Ok(None);
-                    };
-                    let at_epoch_id = epoch?.id;
-                    let Some(lookup) = self
-                        .query_api
-                        .transaction_before(transaction_id, at_epoch_id, deadline)
-                        .await
-                        .transpose()
-                    else {
-                        return Ok(None);
-                    };
-                    let read = wallet_canonical_transaction(lookup, at_epoch_id)?;
-                    if matches!(
-                        read,
-                        CanonicalTransactionRead::Missing(
-                            CanonicalTransactionMiss::NotInChain { .. }
-                        )
-                    ) {
-                        verify_transaction_miss_before(
-                            deadline,
-                            self.query_api.verify_forwarding_node(Some(at_epoch_id)),
-                        )
-                        .await?;
-                    }
-                    Ok(Some(read))
-                },
-            )
-        })
-        .await
-        .map(Response::new)
+            .map(Response::new)
     }
 
     async fn send_transaction(
@@ -1419,8 +1636,9 @@ where
         &self,
         request: Request<lightwalletd::TransparentAddressBlockFilter>,
     ) -> Result<Response<Self::GetTaddressTxidsStream>, Status> {
-        let history = self.transparent_history(&request.into_inner()).await?;
-        Ok(Response::new(history.into_stream()))
+        Backend::transparent_transactions(self, request.into_inner())
+            .await
+            .map(Response::new)
     }
 
     type GetTaddressTransactionsStream = GrpcStream<lightwalletd::RawTransaction>;
@@ -1429,38 +1647,27 @@ where
         &self,
         request: Request<lightwalletd::TransparentAddressBlockFilter>,
     ) -> Result<Response<Self::GetTaddressTransactionsStream>, Status> {
-        let history = self.transparent_history(&request.into_inner()).await?;
-        Ok(Response::new(history.into_stream()))
+        Backend::transparent_transactions(self, request.into_inner())
+            .await
+            .map(Response::new)
     }
 
     async fn get_taddress_balance(
         &self,
         request: Request<lightwalletd::AddressList>,
     ) -> Result<Response<lightwalletd::Balance>, Status> {
-        let addresses = request.into_inner().addresses;
-        let network = self.compat_visible_tip_block().await?.chain_epoch.network;
-        let mut balance_addresses = DistinctBalanceAddresses::default();
-        for address in addresses {
-            balance_addresses.admit(compat_address_script_hash(address, network)?)?;
-        }
-        self.compat_balance_response(balance_addresses.script_hashes)
+        Backend::transparent_balance(self, request.into_inner().addresses)
             .await
+            .map(Response::new)
     }
 
     async fn get_taddress_balance_stream(
         &self,
         request: Request<tonic::Streaming<lightwalletd::Address>>,
     ) -> Result<Response<lightwalletd::Balance>, Status> {
-        let mut stream = request.into_inner();
-        // The network is fixed for the runtime, so reading it here pins no
-        // epoch for the duration of the client's stream.
-        let network = self.compat_visible_tip_block().await?.chain_epoch.network;
-        let mut balance_addresses = DistinctBalanceAddresses::default();
-        while let Some(received) = stream.next().await {
-            balance_addresses.admit(compat_address_script_hash(received?.address, network)?)?;
-        }
-        self.compat_balance_response(balance_addresses.script_hashes)
+        Backend::transparent_balance_stream(self, request.into_inner())
             .await
+            .map(Response::new)
     }
 
     type GetMempoolTxStream = GrpcStream<lightwalletd::CompactTx>;
@@ -1486,36 +1693,14 @@ where
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<lightwalletd::TreeState>, Status> {
         let block = requested_block(&request.into_inner(), decode_rpc_block_hash_bytes)?;
-        let tree_state = match block {
-            RequestedBlock::Height(height) => self.tree_state_hex_for_height(height).await?,
-            RequestedBlock::Hash(_) => {
-                let view = self.query_api.capture_view().await?;
-                reject_genesis_tree_state(block, view.network)?;
-                let height = resolve_block_height(&self.query_api, &view, block)
-                    .await
-                    .map_err(|error| tree_state_block_lookup_status(&error))?;
-                reject_future_tree_state_height(height, view.visible_tip_height)?;
-                self.query_api
-                    .tree_state_hex_at(height, Some(view.id))
-                    .await
-                    .map_err(|error| tree_state_status(&error))?
-            }
-        };
-
-        lightwalletd_tree_state_from_hex(tree_state).map(Response::new)
+        Backend::tree_state(self, block).await.map(Response::new)
     }
 
     async fn get_latest_tree_state(
         &self,
         _request: Request<lightwalletd::Empty>,
     ) -> Result<Response<lightwalletd::TreeState>, Status> {
-        let tree_state = self
-            .query_api
-            .latest_tree_state_checkpoint_hex(None)
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
-
-        lightwalletd_tree_state_from_hex(tree_state).map(Response::new)
+        self.query_api.latest_tree_state().await.map(Response::new)
     }
 
     type GetSubtreeRootsStream = GrpcStream<lightwalletd::SubtreeRoot>;
@@ -1524,7 +1709,7 @@ where
         &self,
         request: Request<lightwalletd::GetSubtreeRootsArg>,
     ) -> Result<Response<Self::GetSubtreeRootsStream>, Status> {
-        let epoch = self.query_api.capture_view().await?;
+        let epoch = self.query_api.capture_subtree_epoch().await?;
         let request = request.into_inner();
         let protocol = shielded_protocol_from_request(request.shielded_protocol)?;
         let source = SubtreeRootsStream::start(
@@ -1546,19 +1731,7 @@ where
         &self,
         request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
-        let mut merge = self
-            .address_utxo_merge(
-                request.into_inner(),
-                Some(self.response_limits.max_address_utxos),
-            )
-            .await?;
-        let mut replies = Vec::new();
-        while let Some(reply) = merge.next().await {
-            replies.push(reply?);
-        }
-        Ok(Response::new(lightwalletd::GetAddressUtxosReplyList {
-            address_utxos: replies,
-        }))
+        Backend::address_utxos(self, request.into_inner()).await
     }
 
     type GetAddressUtxosStreamStream = GrpcStream<lightwalletd::GetAddressUtxosReply>;
@@ -1567,22 +1740,20 @@ where
         &self,
         request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> Result<Response<Self::GetAddressUtxosStreamStream>, Status> {
-        let request = request.into_inner();
-        let response_limit =
-            (request.max_entries != 0).then_some(self.response_limits.max_address_utxos);
-        let merge = self.address_utxo_merge(request, response_limit).await?;
-        Ok(Response::new(spawn_response_stream(
-            merge,
-            ADDRESS_UTXO_STREAM_CHANNEL_CAPACITY,
-        )))
+        Backend::address_utxos_stream(self, request.into_inner())
+            .await
+            .map(Response::new)
     }
 
     async fn get_lightd_info(
         &self,
         _request: Request<lightwalletd::Empty>,
     ) -> Result<Response<lightwalletd::LightdInfo>, Status> {
+        let taddr_support = self
+            .query_api
+            .advertises_transparent_address_support(self.transparent_address_support);
         self.block_methods
-            .lightd_info(&self.query_api, self.transparent_address_support)
+            .lightd_info(self.query_api.block_reads(), taddr_support)
             .await
             .map(Response::new)
     }
@@ -1591,7 +1762,7 @@ where
         &self,
         _request: Request<lightwalletd::Empty>,
     ) -> Result<Response<lightwalletd::StandardFee>, Status> {
-        standard_fee_response(self.query_api.standard_fee().await)
+        self.query_api.standard_fee().await
     }
 
     async fn ping(
@@ -2364,19 +2535,9 @@ fn transparent_address_tx_history_request(
     network: Network,
     visible_tip_height: BlockHeight,
 ) -> Result<TransparentAddressTxIdsInRangeRequest, Status> {
-    let address_text = filter.address.as_str();
-    let zebra_address = parse_transparent_address(address_text)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    if !transparent_address_matches_network(zebra_address.network_kind(), network) {
-        return Err(Status::invalid_argument(
-            "transparent address network does not match server network",
-        ));
-    }
-    let script_pub_key = zebra_address.script().as_raw_bytes().to_vec();
-    if script_pub_key.is_empty() {
-        return Err(Status::invalid_argument(UNRECEIVABLE_ADDRESS));
-    }
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script_pub_key);
+    let zebra_address = parse_compat_receivable_address(filter.address.as_str(), network)?;
+    let address_script_hash =
+        TransparentAddressScriptHash::of_script_pub_key(zebra_address.script().as_raw_bytes());
     let range = filter
         .range
         .as_ref()
@@ -2415,21 +2576,11 @@ fn transparent_address_unspent_outputs_request(
     network: Network,
     start_height: BlockHeight,
 ) -> Result<TransparentAddressUnspentOutputsRequest, Status> {
-    let transparent_address = parse_transparent_address(address)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    if !transparent_address_matches_network(transparent_address.network_kind(), network) {
-        return Err(Status::invalid_argument(
-            "transparent address network does not match server network",
-        ));
-    }
-
-    let script_pub_key = transparent_address.script().as_raw_bytes().to_vec();
-    if script_pub_key.is_empty() {
-        return Err(Status::invalid_argument(UNRECEIVABLE_ADDRESS));
-    }
-
+    let transparent_address = parse_compat_receivable_address(address, network)?;
     Ok(TransparentAddressUnspentOutputsRequest {
-        address_script_hash: TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
+        address_script_hash: TransparentAddressScriptHash::of_script_pub_key(
+            transparent_address.script().as_raw_bytes(),
+        ),
         start_height,
     })
 }
@@ -3751,6 +3902,40 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::DataLoss);
         tokio::time::timeout(Duration::from_secs(2), dropped_rx).await??;
         assert!(tx_stream.next().await.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_compat_receivable_address_preserves_malformed_and_length_error_details()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let malformed = "not-a-valid-zcash-address";
+        let expected_malformed = parse_transparent_address(malformed)
+            .err()
+            .ok_or("malformed address must fail")?
+            .to_string();
+        let malformed_status =
+            super::parse_compat_receivable_address(malformed, Network::ZcashMainnet)
+                .err()
+                .ok_or("malformed address must be rejected")?;
+        assert_eq!(malformed_status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(malformed_status.message(), expected_malformed);
+
+        let overlong = "t".repeat(150);
+        let expected_overlong = parse_transparent_address(&overlong)
+            .err()
+            .ok_or("overlong address must fail")?
+            .to_string();
+        let overlong_status =
+            super::parse_compat_receivable_address(&overlong, Network::ZcashMainnet)
+                .err()
+                .ok_or("overlong address must be rejected")?;
+        assert_eq!(overlong_status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(overlong_status.message(), expected_overlong);
+        assert!(
+            overlong_status.message().contains("150"),
+            "expected byte count in overlong error detail: {}",
+            overlong_status.message()
+        );
         Ok(())
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use eyre::eyre;
 use tonic::Code;
 use zinder_core::{
@@ -7,10 +9,10 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
+use zinder_query::{EpochPinRetention, WalletServingPairSlot, WalletServingQuery};
 use zinder_testkit::{CanonicalBaseline, CanonicalWriterFixture, ChainFixture};
 
 use super::fixture::{CompatListener, scanner_activations, serve_store};
-use crate::integration::lightwalletd_grpc::tip_wait::published_query::PublishedQuery;
 
 const TIP: u32 = 130;
 const FIRST_DISPLACED_HEIGHT: u32 = 110;
@@ -59,8 +61,11 @@ async fn hash_addressed_reads_never_describe_a_different_block_after_a_reorg() -
     let original_served = serve_store(writer.serving_store_fixture()?)?;
     writer.replace_live_blocks(&reorged, BlockHeight::new(FIRST_DISPLACED_HEIGHT))?;
     let reorged_served = serve_store(writer.into_serving_store_fixture()?)?;
-    let published = PublishedQuery::new(original_served.query.clone());
-    let listener = CompatListener::start(published.clone()).await?;
+    let (slot, updater) = WalletServingPairSlot::with_updater(
+        Arc::clone(&original_served.pair),
+        EpochPinRetention::default(),
+    );
+    let listener = CompatListener::start(WalletServingQuery::from_serving_pair_slot(slot)).await?;
     let mut client = listener.client().await?;
 
     // Before the reorg, a read twice over warms any answer cached by hash.
@@ -73,7 +78,7 @@ async fn hash_addressed_reads_never_describe_a_different_block_after_a_reorg() -
         }
     }
 
-    published.publish(reorged_served.query.clone());
+    let _released = updater.publish(Arc::clone(&reorged_served.pair))?;
 
     for _ in 0..2 {
         assert_answers_block(&mut client, replacing_hash, PROBED_HEIGHT).await?;

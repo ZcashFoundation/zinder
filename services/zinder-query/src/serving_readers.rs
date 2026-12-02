@@ -272,17 +272,6 @@ pub trait CanonicalReader: Send + Sync + 'static {
         Ok(transactions)
     }
 
-    /// Reads the raw bytes of the mined transaction `transaction_id` names.
-    ///
-    /// Fails with [`StorageReadError::ArtifactUnavailable`] for
-    /// [`ArtifactFamily::TransactionLocation`] when no canonical location
-    /// names the transaction, and for [`ArtifactFamily::TransactionBlob`]
-    /// when the store does not retain its bytes.
-    async fn transaction_blob_by_id(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<TransactionBlobArtifact, StorageReadError>;
-
     /// Reads the newest tree-state checkpoint stored at or below `height`.
     async fn tree_state_checkpoint_at_or_before(
         &self,
@@ -304,24 +293,14 @@ pub trait CanonicalReader: Send + Sync + 'static {
     /// network-upgrade schedule: by the checkpoint stored there, or by a
     /// reconstruction [`Self::replay_tree_state`] runs.
     ///
-    /// `None` for a height below retained history or above the visible tip.
+    /// When `cancel` is `Some`, storage backends check the flag before a
+    /// queued read starts and before validating the seed. `None` for a height
+    /// below retained history or above the visible tip.
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateLookup>, StorageReadError>;
-
-    /// Looks up a checkpoint while its wallet request still needs it.
-    /// Storage backends check again before a queued read starts and before validating the seed.
-    async fn tree_state_lookup_until_cancelled(
-        &self,
-        height: BlockHeight,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Option<TreeStateLookup>, StorageReadError> {
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(None);
-        }
-        self.tree_state_lookup(height).await
-    }
 
     /// Reconstructs the tree state `replay` names from stored compact
     /// blocks, or answers from a checkpoint this reader stores at its
@@ -332,20 +311,14 @@ pub trait CanonicalReader: Send + Sync + 'static {
     /// the seed's provenance, and reads its own seed at the height for any
     /// other, such as one built with [`TreeStateReplay::new`], which proves
     /// nothing about its seed. The outcome names the seed it replayed.
+    ///
+    /// When `cancel` is `Some`, engines with a block replay loop check the
+    /// flag between blocks.
     async fn replay_tree_state(
         &self,
         replay: TreeStateReplay,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError>;
-
-    /// Replays a frontier while the request group still has a reader.
-    /// Engines with a block replay loop should check the flag between blocks.
-    async fn replay_tree_state_until_cancelled(
-        &self,
-        replay: TreeStateReplay,
-        _cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-        self.replay_tree_state(replay).await
-    }
 
     /// Reads a contiguous range of the subtree roots the visible chain has
     /// completed, which its chain epoch's tip metadata counts.

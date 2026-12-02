@@ -13,17 +13,14 @@ use tracing::Instrument as _;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainValuePoolsAtTip, CompactBlockNullifiers,
-    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
-    MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
-    TransactionId, TransparentAddressBalance, TransparentAddressScriptHash,
-    TransparentAddressTxIndexArtifact, TransparentOutPoint, TransparentOutpointSpendStatus,
-    TxStatus,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlockNullifiers, CompactPool,
+    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction, MinedTransactionChainContext,
+    NetworkUpgradeActivations, RawTransactionBytes, StandardFee, TransactionId,
+    TransparentAddressBalance, TransparentAddressScriptHash, TransparentAddressTxIndexArtifact,
+    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
-    WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
-    WALLET_READ_TRANSACTION_BY_ID_V2,
+    WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
 };
 use zinder_source::TransactionBroadcaster;
 use zinder_store::{
@@ -41,12 +38,11 @@ use crate::{
     CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE, DEFAULT_MAX_FULL_BLOCK_RANGE,
     FULL_BLOCK_STREAM_CHANNEL_CAPACITY, FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock,
     FullBlockStream, NativeWalletEndpointCapabilities, OrderedBroadcaster, QueryError,
-    RawTransaction, ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd,
-    SubtreeRoots, Transaction, TransactionStatus, TransparentAddressTxIds,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
-    TreeStateFrontiers, UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi,
-    WalletServingPairSlot, WalletServingReadPair,
+    ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
+    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
+    TransparentOutpointSpendStatuses, TreeState, TreeStateFrontiers, UpstreamNodeCapabilities,
+    VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingReadPair,
     broadcast_byte_budget::BroadcastByteBudget,
     compact_range_stream::{self, CompactRangeRead, CompactRangeRequest, RangeBinding},
     node_broadcast::EndpointVerifications,
@@ -257,14 +253,17 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
 
         let lookup = query
-            .transaction_before(
+            .transaction(
                 zinder_core::TransactionId::from_bytes([0x89; 32]),
-                epoch,
-                deadline,
+                Some(epoch),
+                Some(deadline),
             )
-            .await?;
+            .await;
 
-        assert!(lookup.is_none());
+        assert!(matches!(
+            lookup,
+            Err(QueryError::CanonicalTransactionReadTimedOut)
+        ));
         assert_eq!(tokio::time::Instant::now(), deadline);
         assert!(pair.has_missing_table_file());
         Ok(())
@@ -1205,11 +1204,6 @@ where
         serving_read::record("network_upgrade_activations", None, ready(Ok(activations))).await
     }
 
-    async fn chain_value_pools_at_tip(&self) -> Result<ChainValuePoolsAtTip, QueryError> {
-        let unserved = Err(unavailable(WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1));
-        serving_read::record("chain_value_pools_at_tip", None, ready(unserved)).await
-    }
-
     async fn visible_tip_block(
         &self,
         at_epoch_id: Option<ChainEpochId>,
@@ -1382,32 +1376,6 @@ where
         .await
     }
 
-    async fn compact_blocks_in_range(
-        &self,
-        block_range: zinder_core::BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlockRange, QueryError> {
-        let requested_blocks = Some(block_range.into_iter().len());
-        serving_read::record("compact_blocks_in_range", requested_blocks, async {
-            validate_block_range(block_range, DEFAULT_MAX_COMPACT_BLOCK_RANGE)?;
-            serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
-                let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                let compact_blocks = pair
-                    .canonical()
-                    .compact_blocks_in_range(block_range)
-                    .await
-                    .map_err(QueryError::canonical_read)?;
-                Ok(CompactBlockRange {
-                    chain_epoch,
-                    block_range,
-                    compact_blocks,
-                })
-            })
-            .await
-        })
-        .await
-    }
-
     async fn compact_blocks_in_range_up_to(
         &self,
         block_range: BlockHeightRange,
@@ -1469,15 +1437,6 @@ where
             .await
         })
         .await
-    }
-
-    async fn compact_block_stream(
-        &self,
-        block_range: BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlockStream, QueryError> {
-        self.ordered_compact_block_stream(block_range, HeightOrder::Ascending, at_epoch_id)
-            .await
     }
 
     async fn ordered_compact_block_stream(
@@ -1592,44 +1551,29 @@ where
         &self,
         transaction_id: TransactionId,
         at_epoch_id: Option<ChainEpochId>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError> {
-        serving_read::run(
-            "transaction_by_id",
-            self.pin(at_epoch_id),
-            move |pair| async move {
-                let mut lookup =
-                    Self::canonical_transaction(&pair, transaction_id, at_epoch_id).await?;
-                Self::fill_transaction_body(&pair, &mut lookup, self.cold_transactions.as_deref())
-                    .await?;
-                Ok(lookup)
-            },
-        )
-        .await
-    }
-
-    async fn transaction_before(
-        &self,
-        transaction_id: TransactionId,
-        at_epoch_id: ChainEpochId,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<TransactionStatus>, QueryError> {
-        let pin = Some(at_epoch_id);
         serving_read::record("transaction_by_id", None, async {
-            let canonical = serving_read::read_at(self.pin(pin), move |pair| async move {
-                let lookup = Self::canonical_transaction(&pair, transaction_id, pin).await?;
+            let canonical = serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
+                let lookup =
+                    Self::canonical_transaction(&pair, transaction_id, at_epoch_id).await?;
                 Ok((pair, lookup))
             });
-            let Ok(lookup) = tokio::time::timeout_at(deadline, canonical).await else {
-                return Ok(None);
+            let (pair, mut lookup) = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, canonical)
+                    .await
+                    .map_err(|_| QueryError::CanonicalTransactionReadTimedOut)??,
+                None => canonical.await?,
             };
-            let (pair, mut lookup) = lookup?;
-            tokio::time::timeout_at(
-                deadline,
-                Self::fill_transaction_body(&pair, &mut lookup, self.cold_transactions.as_deref()),
-            )
-            .await
-            .map_err(|_| QueryError::TransactionBodyReadTimedOut)??;
-            Ok(Some(lookup))
+            let fill =
+                Self::fill_transaction_body(&pair, &mut lookup, self.cold_transactions.as_deref());
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, fill)
+                    .await
+                    .map_err(|_| QueryError::TransactionBodyReadTimedOut)??,
+                None => fill.await?,
+            }
+            Ok(lookup)
         })
         .await
     }
@@ -1683,60 +1627,6 @@ where
                 }
             },
         )
-        .await
-    }
-
-    async fn transaction_at_block_index(
-        &self,
-        _height: BlockHeight,
-        _tx_index: u64,
-        _at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<Transaction, QueryError> {
-        let unserved = Err(QueryError::MaterializedViewUnavailable {
-            capability: WALLET_READ_TRANSACTION_BY_ID_V2,
-        });
-        serving_read::record("transaction_at_block_index", None, ready(unserved)).await
-    }
-
-    async fn raw_transaction(
-        &self,
-        transaction_id: TransactionId,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<RawTransaction, QueryError> {
-        serving_read::run(
-            "raw_transaction",
-            self.pin(at_epoch_id),
-            move |pair| async move {
-                let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                let transaction = pair
-                    .canonical()
-                    .transaction_blob_by_id(transaction_id)
-                    .await
-                    .map_err(QueryError::canonical_read)?;
-                Ok(RawTransaction {
-                    chain_epoch,
-                    transaction,
-                })
-            },
-        )
-        .await
-    }
-
-    async fn transparent_address_unspent_outputs(
-        &self,
-        request: TransparentAddressUnspentOutputsRequest,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
-        serving_read::record("transparent_address_unspent_outputs", None, async {
-            let pair = self.serving_pair_slot.capture_at(at_epoch_id);
-            let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-            Ok(TransparentAddressUnspentOutputs::spawn(
-                self.serving_pair_slot.clone(),
-                pair,
-                &request,
-                chain_epoch,
-            ))
-        })
         .await
     }
 
@@ -2134,13 +2024,9 @@ where
             {
                 return Err(unavailable(WALLET_BROADCAST_TRANSACTION_V1));
             }
-            if raw_transaction.len() > zinder_core::MAX_RAW_TRANSACTION_BYTES {
-                return Err(QueryError::BroadcastTransactionTooLarge {
-                    actual: raw_transaction.len(),
-                    maximum: zinder_core::MAX_RAW_TRANSACTION_BYTES,
-                });
-            }
-            let reservation = self.broadcast_bytes.try_reserve(raw_transaction.len())?;
+            let reservation = self
+                .broadcast_bytes
+                .try_reserve_transaction(raw_transaction.len())?;
             // The pair is released before the node call, so a slow node never
             // keeps a replaced generation alive past its retirement bound.
             self.track_broadcast_height();
@@ -2312,6 +2198,17 @@ fn artifact_unavailable(family: ArtifactFamily, height: BlockHeight) -> QueryErr
         family,
         key: ArtifactKey::BlockHeight(height),
     }
+}
+
+pub(crate) async fn canonical_latest_tree_state_checkpoint(
+    reader: &dyn crate::CanonicalReader,
+    visible_tip_height: BlockHeight,
+) -> Result<ServedTreeState, QueryError> {
+    reader
+        .tree_state_checkpoint_at_or_before(visible_tip_height)
+        .await
+        .map_err(QueryError::canonical_read)?
+        .ok_or_else(|| artifact_unavailable(ArtifactFamily::TreeState, visible_tip_height))
 }
 
 pub(crate) async fn canonical_subtree_roots(
@@ -3597,8 +3494,9 @@ mod compact_block_stream_tests {
         let current_epoch = query.visible_tip_block(None).await?.chain_epoch;
 
         let mut stream = query
-            .compact_block_stream(
+            .ordered_compact_block_stream(
                 BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(5)),
+                zinder_store::HeightOrder::Ascending,
                 Some(current_epoch.id),
             )
             .await?;
@@ -3621,8 +3519,9 @@ mod compact_block_stream_tests {
         let unserved = ChainEpochId::new(u64::MAX);
 
         let outcome = query
-            .compact_block_stream(
+            .ordered_compact_block_stream(
                 BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(3)),
+                zinder_store::HeightOrder::Ascending,
                 Some(unserved),
             )
             .await;

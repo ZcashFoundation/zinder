@@ -158,7 +158,7 @@ async fn read_coinbase_consensus_branch_id<QueryApi: WalletQueryApi>(
 ) -> Result<ConsensusBranchId> {
     let coinbase_transaction_id = coinbase_transaction_id(wallet_query, block_height).await?;
     let status = wallet_query
-        .transaction(coinbase_transaction_id, None)
+        .transaction(coinbase_transaction_id, None, None)
         .await?;
     let TransactionStatus {
         status: TxStatus::Mined(MinedTransaction { chain_context, .. }),

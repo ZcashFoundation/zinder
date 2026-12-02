@@ -45,18 +45,16 @@ use crate::{
     WalletServingAdmissionError, WalletServingReadPair,
     ingest_control::wallet_ingest_control_request,
     node_broadcast::{STALE_VERIFICATION_RETRY, VerificationBasis},
-    wallet_serving_pair::CanonicalAdmission,
+    wallet_serving_pair::{
+        CanonicalAdmission, EpochPinRetention, SlotSignals, WalletServingPairSlot,
+        error_with_sources,
+    },
 };
-use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use thiserror::Error;
-use tokio::{
-    sync::{Notify, watch},
-    task::JoinHandle,
-    time::Instant,
-};
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
-use zinder_core::{ChainEpochId, Network};
+use zinder_core::Network;
 use zinder_proto::{
     v1::{
         ingest::{
@@ -68,12 +66,12 @@ use zinder_proto::{
     wire::canonical_writer_fence_message,
 };
 use zinder_runtime::{
-    AuthenticatedChannel, BearerToken, BearerTokenConnectError, CanonicalFenceConvergence,
-    CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy, CanonicalFenceDivergence,
-    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ComposedReadiness,
-    NodeUnavailableDetail, Readiness, ReadinessCause, ReadinessInput, ReadinessState,
-    UpstreamHealth, UpstreamNotReadyDetail, WriterAttestation, classify_canonical_writer_fence,
-    connect_zinder_grpc, converge_on_canonical_writer_fence, refresh_within_stale_deadline,
+    AuthenticatedChannel, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
+    CanonicalFenceConvergencePolicy, CanonicalFenceDivergence, CanonicalFenceLag,
+    CanonicalFenceProbe, CanonicalFenceRelation, ComposedReadiness, NodeUnavailableDetail,
+    Readiness, ReadinessCause, ReadinessInput, ReadinessState, UpstreamHealth,
+    UpstreamNotReadyDetail, WriterAttestation, classify_canonical_writer_fence,
+    converge_on_canonical_writer_fence, refresh_within_stale_deadline,
     writer_attests_network_upgrade_schedule,
 };
 use zinder_source::{
@@ -91,51 +89,9 @@ use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 /// How long a replaced pair that a request observed keeps answering reads
 /// pinned to its epoch.
-///
-/// The window is a guarantee as well as a bound. Publication never releases
-/// an observed replaced pair before its window ends, so a pin on its epoch is
-/// answered for exactly this long after the pair was replaced, however many
-/// blocks arrive meanwhile. A pair no request observed has no pin to answer,
-/// so publication releases it at once.
 #[cfg(test)]
 const RETAINED_PAIR_WINDOW: Duration = Duration::from_secs(EpochPinRetention::MIN_SECONDS);
 
-/// Duration for which a replaced serving pair remains available to epoch pins.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EpochPinRetention(u64);
-
-impl EpochPinRetention {
-    /// Minimum retention, in seconds.
-    pub const MIN_SECONDS: u64 = 60;
-    /// Maximum retention, in seconds.
-    pub const MAX_SECONDS: u64 = 300;
-
-    /// Accepts an epoch pin window within the supported bounds.
-    #[must_use]
-    pub const fn from_seconds(seconds: u64) -> Option<Self> {
-        if seconds >= Self::MIN_SECONDS && seconds <= Self::MAX_SECONDS {
-            Some(Self(seconds))
-        } else {
-            None
-        }
-    }
-
-    /// Returns the retention window in seconds.
-    #[must_use]
-    pub const fn seconds(self) -> u64 {
-        self.0
-    }
-
-    const fn duration(self) -> Duration {
-        Duration::from_secs(self.0)
-    }
-}
-
-impl Default for EpochPinRetention {
-    fn default() -> Self {
-        Self(Self::MIN_SECONDS)
-    }
-}
 /// Longest a request may keep reading a pair after the publisher released it.
 ///
 /// Past this bound the publisher revokes reads on the pair, so a slow or
@@ -152,13 +108,6 @@ pub(crate) const RELEASED_PAIR_READ_LIMIT: Duration = Duration::from_secs(30);
 /// page read after [`RELEASED_PAIR_READ_LIMIT`]. A publication therefore
 /// follows the previous one within about the window plus the read limit.
 const SECONDARY_GENERATION_COUNT: usize = 4;
-/// Longest a read waits for the publisher to replace a pair whose table file
-/// the writer's compaction deleted, before it fails with its storage error.
-///
-/// A replacement recycled from a drained generation is caught up well within
-/// this bound. One that needs a cold open can take longer on a large store;
-/// the read then fails, retryably, and later reads use the replacement.
-const MISSING_TABLE_FILE_REPLACEMENT_WAIT: Duration = Duration::from_secs(5);
 const CONVERGENCE_RETRY_DELAY_CAP: Duration = Duration::from_millis(100);
 const STORED_SET_RETRY_DELAY: Duration = Duration::from_secs(30);
 const READINESS_REASON_MAX_BYTES: usize = 256;
@@ -204,371 +153,6 @@ pub struct WalletServingPairConfig {
     pub serving_pair_staleness_ceiling: Duration,
     /// Retention after an observed epoch is replaced.
     pub epoch_pin_retention: EpochPinRetention,
-}
-
-/// Read-only handle to the currently published wallet-serving pair.
-///
-/// Consumers can capture one immutable pair for a request, but only
-/// [`WalletServingPairPublisher`] can replace the published pair. This keeps
-/// the storage evidence used to derive endpoint capabilities stable for the
-/// lifetime of a composed query.
-///
-/// Each replaced pair that a request may have exposed to a client keeps
-/// answering reads pinned to its chain epoch for the configured retention
-/// window after replacement, however many pairs are published meanwhile. A replaced pair that
-/// no request exposed is released at once, because no pin can name it.
-#[derive(Clone)]
-pub struct WalletServingPairSlot {
-    published: Arc<ArcSwap<PublishedPairs>>,
-    epoch_pin_retention: EpochPinRetention,
-    signals: Arc<SlotSignals>,
-    /// Orders the first observation of a pair against its replacement.
-    ///
-    /// Held only for the once-per-pair observation and for a publication, so
-    /// a request that finds its pair already observed never takes it.
-    observation: Arc<Mutex<()>>,
-}
-
-/// Wake-ups exchanged between the requests reading a slot and its publisher.
-struct SlotSignals {
-    /// Wakes the publisher when a read first finds a pair missing a table
-    /// file.
-    missing_table_file: Notify,
-    /// Changes on every publication, so a read can wait for a replacement.
-    publication: watch::Sender<()>,
-}
-
-/// The current pair and the replaced pairs that still answer pinned reads.
-struct PublishedPairs {
-    current: Arc<WalletServingReadPair>,
-    /// Newest first. No two entries share an epoch, and none shares the
-    /// current pair's epoch.
-    retained: Vec<RetainedPair>,
-}
-
-#[derive(Clone)]
-struct RetainedPair {
-    pair: Arc<WalletServingReadPair>,
-    replaced_at: Instant,
-}
-
-impl RetainedPair {
-    fn is_within_window(&self, now: Instant, retention: EpochPinRetention) -> bool {
-        now.saturating_duration_since(self.replaced_at) < retention.duration()
-    }
-}
-
-impl PublishedPairs {
-    /// Reports whether the current pair answers `chain_epoch_id`.
-    fn serves(&self, chain_epoch_id: ChainEpochId) -> bool {
-        self.current.canonical_fence().chain_epoch_id() == chain_epoch_id
-    }
-
-    /// Returns the pair that answers a pin on `chain_epoch_id` at `now`: the
-    /// current pair, else a retained pair inside its window without a missing
-    /// table file, else the current pair at another epoch.
-    fn pinned_pair(
-        &self,
-        chain_epoch_id: ChainEpochId,
-        now: Instant,
-        retention: EpochPinRetention,
-    ) -> Arc<WalletServingReadPair> {
-        if self.serves(chain_epoch_id) {
-            return Arc::clone(&self.current);
-        }
-        self.retained
-            .iter()
-            .find(|retained| {
-                retained.is_within_window(now, retention)
-                    && !retained.pair.has_missing_table_file()
-                    && retained.pair.canonical_fence().chain_epoch_id() == chain_epoch_id
-            })
-            .map_or_else(
-                || Arc::clone(&self.current),
-                |retained| Arc::clone(&retained.pair),
-            )
-    }
-}
-
-impl std::fmt::Debug for WalletServingPairSlot {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let published = self.published.load();
-        formatter
-            .debug_struct("WalletServingPairSlot")
-            .field("canonical_fence", &published.current.canonical_fence())
-            .field("retained_pairs", &published.retained.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl WalletServingPairSlot {
-    /// Creates a read-only slot from one admitted immutable pair.
-    ///
-    /// This constructor supports fixed-pair embeddings and contract tests.
-    /// Production replacement is owned exclusively by
-    /// [`WalletServingPairPublisher`].
-    #[must_use]
-    pub fn new(initial_pair: Arc<WalletServingReadPair>) -> Self {
-        Self::with_retention(initial_pair, EpochPinRetention::default())
-    }
-
-    fn with_retention(
-        initial_pair: Arc<WalletServingReadPair>,
-        epoch_pin_retention: EpochPinRetention,
-    ) -> Self {
-        Self {
-            epoch_pin_retention,
-            published: Arc::new(ArcSwap::from_pointee(PublishedPairs {
-                current: initial_pair,
-                retained: Vec::new(),
-            })),
-            signals: Arc::new(SlotSignals {
-                missing_table_file: Notify::new(),
-                publication: watch::Sender::new(()),
-            }),
-            observation: Arc::new(Mutex::new(())),
-        }
-    }
-
-    /// Captures the exact pair to retain for one request, and keeps that pair
-    /// readable for pins after it is replaced.
-    ///
-    /// Use this when the response can expose the pair's chain epoch, or the
-    /// request reads the pair again by that epoch. A request that only needs
-    /// the current pair's data captures it with [`Self::capture_ephemeral`].
-    #[must_use]
-    pub fn capture(&self) -> Arc<WalletServingReadPair> {
-        let published = self.published.load();
-        if published.current.is_observed_for_epoch_pin() {
-            return Arc::clone(&published.current);
-        }
-        drop(published);
-        // Under the lock no publication runs, so the pair marked here is the
-        // current pair at that moment and its replacement sees the mark.
-        let _observation = self.observation.lock();
-        let published = self.published.load();
-        published.current.mark_observed_for_epoch_pin();
-        Arc::clone(&published.current)
-    }
-
-    /// Captures the current pair for a read whose response exposes no chain
-    /// epoch and which no later read continues by epoch.
-    ///
-    /// The pair is not kept readable for pins once it is replaced, unless
-    /// another request captured it with [`Self::capture`], so such reads never
-    /// hold a generation through the retention window. Taking it never waits
-    /// for a publication.
-    #[must_use]
-    pub fn capture_ephemeral(&self) -> Arc<WalletServingReadPair> {
-        Arc::clone(&self.published.load().current)
-    }
-
-    /// Runs a synchronous, non-pinning read against the currently published
-    /// pair without cloning or dropping its `Arc` reference count.
-    pub(crate) fn with_ephemeral<Output>(
-        &self,
-        read: impl FnOnce(&Arc<WalletServingReadPair>) -> Output,
-    ) -> Output {
-        let published = self.published.load();
-        read(&published.current)
-    }
-
-    /// Subscribes to the slot's publications.
-    ///
-    /// The receiver reports a change for every pair published after this
-    /// call, so a caller that subscribes before it reads the current pair
-    /// cannot miss the publication that replaces it. Holding the receiver
-    /// holds no pair.
-    #[must_use]
-    pub fn subscribe_publications(&self) -> watch::Receiver<()> {
-        self.signals.publication.subscribe()
-    }
-
-    /// Reports whether `candidate` still names the currently published pair.
-    #[must_use]
-    pub(crate) fn is_current_weak(&self, candidate: &Weak<WalletServingReadPair>) -> bool {
-        std::ptr::eq(
-            candidate.as_ptr(),
-            Arc::as_ptr(&self.published.load().current),
-        )
-    }
-
-    /// Captures the pair that answers a read pinned to `chain_epoch_id`.
-    ///
-    /// A retained pair answers a pin that names its epoch until its retention
-    /// window ends, even before the publisher releases it, unless a read
-    /// found one of its table files missing. Every other pin captures the
-    /// current pair, so the caller's epoch check still reports a pin that no
-    /// pair serves.
-    ///
-    /// An absent pin captures as [`Self::capture`] does, because the response
-    /// exposes the epoch of the pair it answers. A pin that the current pair
-    /// answers observes that pair too, because the caller holds its epoch
-    /// from some response, perhaps one of another replica, and may pin it
-    /// again after the pair is replaced.
-    #[must_use]
-    pub(crate) fn capture_at(
-        &self,
-        chain_epoch_id: Option<ChainEpochId>,
-    ) -> Arc<WalletServingReadPair> {
-        let Some(chain_epoch_id) = chain_epoch_id else {
-            return self.capture();
-        };
-        let published = self.published.load();
-        if !published.serves(chain_epoch_id) || published.current.is_observed_for_epoch_pin() {
-            return published.pinned_pair(chain_epoch_id, Instant::now(), self.epoch_pin_retention);
-        }
-        drop(published);
-        // A publication may have replaced the pair before the lock was taken,
-        // so the pin is selected again from the pairs published under it.
-        let _observation = self.observation.lock();
-        let published = self.published.load();
-        let pair = published.pinned_pair(chain_epoch_id, Instant::now(), self.epoch_pin_retention);
-        if Arc::ptr_eq(&pair, &published.current) && published.serves(chain_epoch_id) {
-            pair.mark_observed_for_epoch_pin();
-        }
-        pair
-    }
-
-    /// Makes `pair` current as the publisher would, for tests outside this
-    /// module that replace the pair under a running read.
-    #[cfg(test)]
-    pub(crate) fn publish_for_test(&self, pair: Arc<WalletServingReadPair>) {
-        let _released = self.publish(pair, Instant::now());
-    }
-
-    fn retained_pair_count(&self) -> usize {
-        self.published.load().retained.len()
-    }
-
-    /// Makes `pair` current and retains the pair it replaces if a request
-    /// observed it.
-    ///
-    /// Returns the pairs that leave the slot: the replaced pair when no
-    /// request observed it, retained pairs at `pair`'s epoch, which `pair` now
-    /// answers, and pairs missing a table file. A schedule revision or a
-    /// replacement for a pair missing a table file republishes the current
-    /// epoch, so the pair it replaces leaves at once instead of keeping a
-    /// generation that no pin can reach. The republished pair inherits the
-    /// observation of the pairs it replaces, because a client that received
-    /// the epoch may still pin it. Every other observed pair stays until its
-    /// window ends. Only the publisher writes the slot, so the load and store
-    /// below cannot race another publication.
-    fn publish(
-        &self,
-        pair: Arc<WalletServingReadPair>,
-        replaced_at: Instant,
-    ) -> Vec<Arc<WalletServingReadPair>> {
-        let observation = self.observation.lock();
-        let previous = self.published.load_full();
-        let chain_epoch_id = pair.canonical_fence().chain_epoch_id();
-        let (released, retained): (Vec<_>, Vec<_>) = std::iter::once(RetainedPair {
-            pair: Arc::clone(&previous.current),
-            replaced_at,
-        })
-        .chain(previous.retained.iter().cloned())
-        .partition(|retained| {
-            retained.pair.canonical_fence().chain_epoch_id() == chain_epoch_id
-                || retained.pair.has_missing_table_file()
-                || !retained.pair.is_observed_for_epoch_pin()
-        });
-        if released.iter().any(|released| {
-            released.pair.canonical_fence().chain_epoch_id() == chain_epoch_id
-                && released.pair.is_observed_for_epoch_pin()
-        }) {
-            pair.mark_observed_for_epoch_pin();
-        }
-        self.published.store(Arc::new(PublishedPairs {
-            current: pair,
-            retained,
-        }));
-        drop(observation);
-        self.signals.publication.send_replace(());
-        released.into_iter().map(|released| released.pair).collect()
-    }
-
-    /// Releases retained pairs whose window has ended and those missing a table file.
-    fn release_expired(&self, now: Instant) -> Vec<Arc<WalletServingReadPair>> {
-        let previous = self.published.load_full();
-        let (retained, expired): (Vec<_>, Vec<_>) =
-            previous.retained.iter().cloned().partition(|retained| {
-                retained.is_within_window(now, self.epoch_pin_retention)
-                    && !retained.pair.has_missing_table_file()
-            });
-        if expired.is_empty() {
-            return Vec::new();
-        }
-        self.published.store(Arc::new(PublishedPairs {
-            current: Arc::clone(&previous.current),
-            retained,
-        }));
-        expired.into_iter().map(|expired| expired.pair).collect()
-    }
-
-    /// Marks `pair` after a read through it failed with `error` because one
-    /// of its table files was deleted.
-    ///
-    /// The first report for a pair counts and logs it and wakes the publisher
-    /// to replace it. Later reports change nothing: when no replacement can be
-    /// published yet, such as while every inactive generation is taken, the
-    /// publisher's periodic refresh retries, so sustained reads on the marked
-    /// pair cannot drive back-to-back refreshes. The marked pair answers no
-    /// new capture except as the current pair, which it stays until the
-    /// publisher publishes its replacement.
-    pub(crate) fn report_missing_table_file(
-        &self,
-        pair: &WalletServingReadPair,
-        error: &crate::QueryError,
-    ) {
-        if !pair.mark_table_file_missing() {
-            return;
-        }
-        metrics::counter!("zinder_wallet_serving_missing_table_file_pairs_total").increment(1);
-        tracing::warn!(
-            target: "zinder::wallet_serving",
-            event = "wallet_serving_pair_table_file_missing",
-            chain_epoch = pair.canonical_fence().chain_epoch_id().value(),
-            error = %error_with_sources(error),
-            "a read found a table file of the wallet-serving pair deleted by the writer's compaction; replacing the pair"
-        );
-        self.signals.missing_table_file.notify_one();
-    }
-
-    /// Reports `pair` as missing a table file and waits, for at most
-    /// [`MISSING_TABLE_FILE_REPLACEMENT_WAIT`], for `capture` to return a pair
-    /// without that mark.
-    ///
-    /// `capture` selects the replacement the way the read selected `pair`,
-    /// with [`Self::capture_at`] for a read that observes its pair and
-    /// [`Self::capture_ephemeral`] for one that does not, so recovery never
-    /// changes whether the replacement is retained. Returns `None` when no
-    /// unmarked pair is published in time. A pin whose epoch only the marked
-    /// pair served gets the current pair, at another epoch, so the caller's
-    /// epoch check refuses it.
-    pub(crate) async fn replace_missing_table_file_pair(
-        &self,
-        pair: Arc<WalletServingReadPair>,
-        error: &crate::QueryError,
-        capture: impl Fn() -> Arc<WalletServingReadPair>,
-    ) -> Option<Arc<WalletServingReadPair>> {
-        let mut publications = self.signals.publication.subscribe();
-        self.report_missing_table_file(&pair, error);
-        drop(pair);
-        let deadline = Instant::now() + MISSING_TABLE_FILE_REPLACEMENT_WAIT;
-        loop {
-            let replacement = capture();
-            if !replacement.has_missing_table_file() {
-                return Some(replacement);
-            }
-            drop(replacement);
-            if !matches!(
-                tokio::time::timeout_at(deadline, publications.changed()).await,
-                Ok(Ok(()))
-            ) {
-                return None;
-            }
-        }
-    }
 }
 
 /// Readiness owner for one wallet-serving runtime.
@@ -618,13 +202,6 @@ impl WalletServingReadiness {
             runtime,
             &[ReadinessInput::NodeSource, ReadinessInput::IngestControl],
         )
-    }
-
-    /// Starts a composition whose readiness is the serving pair alone.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn pair_only(runtime: Readiness) -> Self {
-        Self::with_dependencies(runtime, &[])
     }
 
     fn with_dependencies(runtime: Readiness, dependency_inputs: &[ReadinessInput]) -> Self {
@@ -838,42 +415,6 @@ impl IngestControlObserver {
 
 /// Starts the verification and liveness probe for the node endpoints a
 /// wallet query broadcasts through.
-///
-/// Each endpoint is verified on its own schedule against the pair
-/// `serving_pair_slot` serves, as [`OrderedBroadcaster::verify`] describes,
-/// so an endpoint that is down or on another chain when the reader starts is
-/// verified once it recovers, and an endpoint that answers only when its
-/// request times out delays neither another endpoint's verification nor the
-/// liveness observation. An endpoint is verified again every
-/// `poll_interval`, every two seconds while it holds only a verification of
-/// an earlier basis, and at once when a publication changes the pair's
-/// schedule revision or the network upgrade at the height after its tip, or
-/// brings that height to one at which the endpoint's table disagrees with the
-/// writer-admitted schedule. The verified endpoints are observed every
-/// `poll_interval`, and as soon as an endpoint's verification outcome
-/// changes, in broadcast preference order through `tip_id` and upstream sync
-/// health, moving past an unreachable one. When an endpoint after an
-/// unreachable one answers, it becomes the preferred endpoint, as a
-/// broadcast that failed over would make it. Every failure degrades the
-/// node-source dependency; it never closes the traffic gate, and each
-/// broadcast fails on its own. Without node endpoints, the dependency
-/// reports ready and the task only waits for cancellation.
-#[must_use]
-pub fn spawn_wallet_node_readiness_probe<Source>(
-    nodes: Option<OrderedBroadcaster<Source>>,
-    serving_pair_slot: WalletServingPairSlot,
-    readiness: WalletServingReadiness,
-    poll_interval: Duration,
-    cancel: CancellationToken,
-) -> JoinHandle<()>
-where
-    Source: NodeSource + BroadcastNodeProbe,
-{
-    let probe =
-        nodes.map(|nodes| WalletNodeProbe::new(nodes, serving_pair_slot, poll_interval, false));
-    spawn_wallet_node_probe(probe, readiness, cancel)
-}
-
 pub(crate) fn spawn_wallet_node_probe<Source>(
     probe: Option<WalletNodeProbe<Source>>,
     readiness: WalletServingReadiness,
@@ -933,7 +474,7 @@ where
     /// Verifies the endpoint at `position` whenever its verification is
     /// due, without waiting on any other endpoint.
     async fn keep_verified(&self, position: usize) {
-        let mut publications = self.serving_pair_slot.signals.publication.subscribe();
+        let mut publications = self.serving_pair_slot.subscribe_publications();
         loop {
             let basis = VerificationBasis::of(&self.serving_pair_slot.capture_ephemeral());
             let outcome = self
@@ -1254,9 +795,6 @@ pub enum WalletServingPairError {
         #[source]
         source: std::io::Error,
     },
-    /// A bare writer-status endpoint could not be connected.
-    #[error(transparent)]
-    WriterStatusConnect(#[from] BearerTokenConnectError),
     /// The private canonical-control RPC failed.
     #[error("canonical writer-status RPC failed: {0}")]
     WriterStatusRpc(tonic::Status),
@@ -1357,23 +895,6 @@ pub struct WalletServingPairPublisher {
 }
 
 impl WalletServingPairPublisher {
-    /// Bootstraps a pair from a bare writer-status endpoint, without
-    /// ingest-control admission.
-    ///
-    /// The release runtimes bootstrap through
-    /// [`Self::bootstrap_with_admitted_ingest_control`]; this entry point
-    /// serves an embedding that reaches only `CanonicalControl`.
-    pub async fn bootstrap_from_writer_status_endpoint(
-        config: WalletServingPairConfig,
-        readiness: WalletServingReadiness,
-        writer_status_endpoint: &str,
-        bearer_token: Option<&BearerToken>,
-    ) -> Result<(Self, WalletServingPairSlot), WalletServingPairError> {
-        let writer_status =
-            CanonicalWriterStatusClient::connect(writer_status_endpoint, bearer_token).await?;
-        Self::bootstrap_with_writer_status(config, readiness, writer_status).await
-    }
-
     /// Bootstraps the pair through the runtime's already-admitted ingest
     /// channel.
     pub async fn bootstrap_with_admitted_ingest_control(
@@ -2368,25 +1889,6 @@ async fn missing_table_file_reported(signals: Option<&SlotSignals>) {
     }
 }
 
-/// Renders `error` followed by each source its message does not already end
-/// with.
-///
-/// The canonical store's `RocksDB` failure leaves the driver status, which
-/// names the missing `.sst` path, to its source.
-fn error_with_sources(error: &dyn std::error::Error) -> String {
-    let mut rendered = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let message = cause.to_string();
-        if !rendered.ends_with(&message) {
-            rendered.push_str(": ");
-            rendered.push_str(&message);
-        }
-        source = cause.source();
-    }
-    rendered
-}
-
 fn record_retained_pair_count(slot: &WalletServingPairSlot) {
     let retained_pairs = u32::try_from(slot.retained_pair_count()).unwrap_or(u32::MAX);
     metrics::gauge!("zinder_wallet_serving_pair_publisher_retained_pairs")
@@ -2570,19 +2072,16 @@ struct CanonicalWriterStatusClient {
 }
 
 impl CanonicalWriterStatusClient {
-    async fn connect(
-        endpoint: &str,
-        bearer_token: Option<&BearerToken>,
-    ) -> Result<Self, WalletServingPairError> {
-        let channel = connect_zinder_grpc(endpoint, bearer_token).await?;
-        Ok(Self {
-            client: CanonicalControlClient::new(channel),
-        })
-    }
-
     fn from_admitted(ingest_control: &AdmittedIngestControl) -> Self {
         Self {
             client: CanonicalControlClient::new(ingest_control.channel()),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_channel(channel: AuthenticatedChannel) -> Self {
+        Self {
+            client: CanonicalControlClient::new(channel),
         }
     }
 
@@ -2785,8 +2284,7 @@ fn record_replica_lag(lag_chain_epochs: u64) {
 fn refresh_failure_retains_attested_pair(error: &WalletServingPairError) -> bool {
     matches!(
         error,
-        WalletServingPairError::WriterStatusConnect(_)
-            | WalletServingPairError::WriterStatusRpc(_)
+        WalletServingPairError::WriterStatusRpc(_)
             | WalletServingPairError::ConvergenceTimedOut {
                 last_outcome: WalletServingConvergence::ReplicaBehind
                     | WalletServingConvergence::ProjectionBehind,
@@ -2825,10 +2323,7 @@ fn refresh_failure_is_routine_lag(
 /// replica lag rather than as a storage failure.
 fn refresh_failure_not_ready_cause(error: &WalletServingPairError) -> Option<ReadinessCause> {
     match error {
-        WalletServingPairError::WriterStatusConnect(_)
-        | WalletServingPairError::WriterStatusRpc(_) => {
-            Some(ReadinessCause::WriterStatusUnavailable)
-        }
+        WalletServingPairError::WriterStatusRpc(_) => Some(ReadinessCause::WriterStatusUnavailable),
         WalletServingPairError::WriterStatusInvalid
         | WalletServingPairError::WriterFenceMismatch
         | WalletServingPairError::ConvergenceTimedOut {
@@ -2857,7 +2352,6 @@ fn wallet_serving_pair_error_class(error: &WalletServingPairError) -> &'static s
         WalletServingPairError::SecondaryGenerationDirectoryCreate { .. } => {
             "generation_directory_create"
         }
-        WalletServingPairError::WriterStatusConnect(_) => "writer_status_connect",
         WalletServingPairError::WriterStatusRpc(_) => "writer_status_rpc",
         WalletServingPairError::WriterStatusInvalid => "writer_status_invalid",
         WalletServingPairError::WriterFenceMismatch => "writer_fence_mismatch",
@@ -2955,14 +2449,15 @@ mod tests {
     };
 
     use super::{
-        CandidatePreparationCounts, CanonicalFenceRelation, IngestControlObserver,
-        RETAINED_PAIR_WINDOW, SECONDARY_GENERATION_COUNT, SecondaryGenerationState,
-        WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
-        WalletServingPairPublisher, WalletServingPairSlot, WalletServingReadiness,
-        candidate_epoch_read_failure, classify_canonical_writer_fence, classify_pair_admission,
-        error_with_sources, missing_table_file_reported, refresh_failure_is_routine_lag,
+        CandidatePreparationCounts, CanonicalFenceRelation, CanonicalWriterStatusClient,
+        IngestControlObserver, RETAINED_PAIR_WINDOW, SECONDARY_GENERATION_COUNT,
+        SecondaryGenerationState, WalletNodeProbe, WalletServingConvergence,
+        WalletServingPairConfig, WalletServingPairError, WalletServingPairPublisher,
+        WalletServingPairSlot, WalletServingReadiness, candidate_epoch_read_failure,
+        classify_canonical_writer_fence, classify_pair_admission, error_with_sources,
+        missing_table_file_reported, refresh_failure_is_routine_lag,
         refresh_failure_not_ready_cause, refresh_failure_retains_attested_pair,
-        spawn_wallet_ingest_control_readiness_probe, spawn_wallet_node_readiness_probe,
+        spawn_wallet_ingest_control_readiness_probe, spawn_wallet_node_probe,
         wallet_ingest_control_request, wallet_source_writer_fence,
     };
     use crate::{
@@ -2975,6 +2470,43 @@ mod tests {
         IngestControlFixtureService, LogCapture, MockNodeFault, MockNodeSource,
         MockTransactionBroadcaster, WalletServingStoreFixture, sample_regtest_upgrade_activations,
     };
+
+    fn pair_only_readiness(runtime: zinder_runtime::Readiness) -> WalletServingReadiness {
+        WalletServingReadiness::with_dependencies(runtime, &[])
+    }
+
+    async fn bootstrap_test_publisher(
+        config: WalletServingPairConfig,
+        readiness: WalletServingReadiness,
+        writer_status_endpoint: &str,
+        bearer_token: Option<&zinder_runtime::BearerToken>,
+    ) -> Result<(WalletServingPairPublisher, WalletServingPairSlot), WalletServingPairError> {
+        let channel = zinder_runtime::connect_zinder_grpc(writer_status_endpoint, bearer_token)
+            .await
+            .map_err(|error| {
+                WalletServingPairError::WriterStatusRpc(tonic::Status::unavailable(
+                    error.to_string(),
+                ))
+            })?;
+        let writer_status = CanonicalWriterStatusClient::from_channel(channel);
+        WalletServingPairPublisher::bootstrap_with_writer_status(config, readiness, writer_status)
+            .await
+    }
+
+    fn spawn_test_node_readiness_probe<Source>(
+        nodes: Option<crate::OrderedBroadcaster<Source>>,
+        serving_pair_slot: WalletServingPairSlot,
+        readiness: WalletServingReadiness,
+        poll_interval: Duration,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        Source: zinder_source::NodeSource + zinder_source::BroadcastNodeProbe,
+    {
+        let probe =
+            nodes.map(|nodes| WalletNodeProbe::new(nodes, serving_pair_slot, poll_interval, false));
+        spawn_wallet_node_probe(probe, readiness, cancel)
+    }
 
     fn degraded_inputs(runtime: &zinder_runtime::Readiness) -> Vec<zinder_runtime::ReadinessInput> {
         runtime
@@ -3131,7 +2663,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(crate::OrderedBroadcaster::new(source.clone(), [])),
             slot,
             readiness,
@@ -3245,7 +2777,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe::<MockNodeSource>(
+        let handle = spawn_test_node_readiness_probe::<MockNodeSource>(
             None,
             slot,
             readiness,
@@ -3293,7 +2825,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(node.clone()),
             slot,
             readiness,
@@ -3349,7 +2881,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(nodes.clone()),
             slot,
             readiness,
@@ -3394,7 +2926,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(nodes.clone()),
             slot,
             readiness,
@@ -3442,7 +2974,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(nodes.clone()),
             slot,
             readiness,
@@ -3484,7 +3016,7 @@ mod tests {
             .with_node_broadcast(Some(nodes.clone()));
         let readiness = WalletServingReadiness::new(zinder_runtime::Readiness::default());
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(nodes.clone()),
             slot.clone(),
             readiness,
@@ -3552,7 +3084,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(nodes.clone()),
             slot.clone(),
             readiness,
@@ -3607,7 +3139,7 @@ mod tests {
         source.set_activations(primaries.activations.clone());
         let readiness = WalletServingReadiness::new(zinder_runtime::Readiness::default());
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(crate::OrderedBroadcaster::new(source.clone(), [])),
             slot,
             readiness,
@@ -3660,7 +3192,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(node.clone()),
             slot,
             readiness,
@@ -3702,7 +3234,7 @@ mod tests {
         let runtime = zinder_runtime::Readiness::default();
         let readiness = WalletServingReadiness::new(runtime);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe(
+        let handle = spawn_test_node_readiness_probe(
             Some(crate::OrderedBroadcaster::new(source.clone(), [])),
             slot,
             readiness,
@@ -4257,7 +3789,7 @@ mod tests {
         let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(visible_height)));
         let cancel = CancellationToken::new();
-        let node_probe = spawn_wallet_node_readiness_probe(
+        let node_probe = spawn_test_node_readiness_probe(
             Some(node),
             slot,
             readiness.clone(),
@@ -4603,9 +4135,9 @@ mod tests {
             )?
         };
         let bootstrap = tokio::spawn(async move {
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
+            bootstrap_test_publisher(
                 config,
-                WalletServingReadiness::pair_only(zinder_runtime::Readiness::default()),
+                pair_only_readiness(zinder_runtime::Readiness::default()),
                 &endpoint,
                 None,
             )
@@ -4693,19 +4225,18 @@ mod tests {
                     .await
             }
         });
-        let (mut publisher, slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path.clone(),
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path.clone(),
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                WalletServingReadiness::pair_only(zinder_runtime::Readiness::default()),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path.clone(),
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path.clone(),
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            pair_only_readiness(zinder_runtime::Readiness::default()),
+            &endpoint,
+            None,
+        )
+        .await?;
         assert_eq!(
             slot.capture()
                 .canonical()
@@ -4785,19 +4316,18 @@ mod tests {
                     .await
             }
         });
-        let (mut publisher, slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path.clone(),
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path.clone(),
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                WalletServingReadiness::pair_only(zinder_runtime::Readiness::default()),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path.clone(),
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path.clone(),
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            pair_only_readiness(zinder_runtime::Readiness::default()),
+            &endpoint,
+            None,
+        )
+        .await?;
         // Each schedule revision makes the next refresh publish a new pair,
         // and every published pair stays captured like a long-running read.
         let mut admit_schedule_revision = |revision: u32| {
@@ -5027,14 +4557,13 @@ mod tests {
                 temporary.path().join("wallet-secondaries"),
             )?
         };
-        let (mut publisher, slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                config,
-                WalletServingReadiness::pair_only(zinder_runtime::Readiness::default()),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            config,
+            pair_only_readiness(zinder_runtime::Readiness::default()),
+            &endpoint,
+            None,
+        )
+        .await?;
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
         let mut revision = 0_u32;
         let mut publish_next = async |publisher: &mut WalletServingPairPublisher| {
@@ -5181,13 +4710,7 @@ mod tests {
         address: TransparentAddressScriptHash,
     ) -> Result<crate::TransparentAddressUnspentOutputs, Box<dyn std::error::Error>> {
         let mut read = query
-            .transparent_address_unspent_outputs(
-                crate::TransparentAddressUnspentOutputsRequest {
-                    address_script_hash: address,
-                    start_height: BlockHeight::new(0),
-                },
-                None,
-            )
+            .transparent_addresses_unspent_outputs(vec![address], BlockHeight::new(0), None)
             .await?;
         read.next()
             .await
@@ -5277,19 +4800,18 @@ mod tests {
                     .await
             }
         });
-        let (mut publisher, slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path.clone(),
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path.clone(),
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                WalletServingReadiness::pair_only(zinder_runtime::Readiness::default()),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path.clone(),
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path.clone(),
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            pair_only_readiness(zinder_runtime::Readiness::default()),
+            &endpoint,
+            None,
+        )
+        .await?;
 
         // The node is upgraded and only the writer restarts: it admits the
         // new table, which activates NU7 at the next block, as revision 2.
@@ -5401,14 +4923,13 @@ mod tests {
             temporary.path().join("wallet-secondaries"),
         )?;
         config.serving_pair_staleness_ceiling = staleness_ceiling;
-        let (mut publisher, slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                config,
-                WalletServingReadiness::pair_only(readiness.clone()),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            config,
+            pair_only_readiness(readiness.clone()),
+            &endpoint,
+            None,
+        )
+        .await?;
 
         let pair = slot.capture();
         let mut lagging_status = writer_status_for_store(&canonical_primary);
@@ -5486,19 +5007,18 @@ mod tests {
         let readiness = zinder_runtime::Readiness::default();
         let serving_readiness = WalletServingReadiness::new(readiness.clone());
         serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
-        let (mut publisher, _slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path.clone(),
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path.clone(),
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                serving_readiness,
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, _slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path.clone(),
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path.clone(),
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            serving_readiness,
+            &endpoint,
+            None,
+        )
+        .await?;
         let unconfirmed = zinder_runtime::ReadinessCause::CanonicalTipUnconfirmed;
         assert_eq!(readiness.report().cause, unconfirmed);
         assert!(!readiness.report().is_ready);
@@ -5575,19 +5095,18 @@ mod tests {
         let control = MutableCanonicalControl::new(writer_status_for_store(&canonical_primary));
         let (endpoint, cancel, server_task) = serve_canonical_control(control.clone()).await?;
         let readiness = zinder_runtime::Readiness::default();
-        let (mut publisher, _slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path.clone(),
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path.clone(),
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                WalletServingReadiness::pair_only(readiness.clone()),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, _slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path.clone(),
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path.clone(),
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            pair_only_readiness(readiness.clone()),
+            &endpoint,
+            None,
+        )
+        .await?;
         assert!(readiness.report().is_ready);
 
         control.set_writer_status(CanonicalWriterStatusResponse {
@@ -5650,19 +5169,18 @@ mod tests {
         let control = MutableCanonicalControl::new(writer_status_for_store(&canonical_primary));
         let (endpoint, cancel, server_task) = serve_canonical_control(control.clone()).await?;
         let readiness = zinder_runtime::Readiness::default();
-        let (mut publisher, _slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path.clone(),
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path.clone(),
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                WalletServingReadiness::pair_only(readiness.clone()),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, _slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path.clone(),
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path.clone(),
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            pair_only_readiness(readiness.clone()),
+            &endpoint,
+            None,
+        )
+        .await?;
         assert!(readiness.report().is_ready);
 
         // The first status shows the writer one epoch ahead, so the refresh
@@ -5748,9 +5266,9 @@ mod tests {
         )?;
         config.catchup_interval = Duration::from_hours(1);
         config.serving_pair_staleness_ceiling = staleness_ceiling;
-        let (publisher, _slot) = WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
+        let (publisher, _slot) = bootstrap_test_publisher(
             config,
-            WalletServingReadiness::pair_only(readiness.clone()),
+            pair_only_readiness(readiness.clone()),
             &endpoint,
             None,
         )
@@ -5943,14 +5461,13 @@ mod tests {
             )?;
             config.catchup_interval = catchup_interval;
             config.serving_pair_staleness_ceiling = staleness_ceiling;
-            let (publisher, slot) =
-                WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                    config,
-                    WalletServingReadiness::pair_only(readiness.clone()),
-                    &endpoint,
-                    None,
-                )
-                .await?;
+            let (publisher, slot) = bootstrap_test_publisher(
+                config,
+                pair_only_readiness(readiness.clone()),
+                &endpoint,
+                None,
+            )
+            .await?;
             if !readiness.report().is_ready {
                 return Err("bootstrap must admit traffic".into());
             }
@@ -6031,19 +5548,18 @@ mod tests {
         let readiness = zinder_runtime::Readiness::default();
         let serving_readiness = WalletServingReadiness::new(readiness.clone());
         serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
-        let (mut publisher, _slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path.clone(),
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path.clone(),
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                serving_readiness,
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, _slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path.clone(),
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path.clone(),
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            serving_readiness,
+            &endpoint,
+            None,
+        )
+        .await?;
         let expected_halt = zinder_runtime::ReadinessCause::ReorgWindowExceeded {
             depth: 1_001,
             configured: 1_000,
@@ -6132,19 +5648,18 @@ mod tests {
             }
         });
         let readiness = zinder_runtime::Readiness::default();
-        let (mut publisher, _slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path,
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path,
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                WalletServingReadiness::pair_only(readiness.clone()),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, _slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path,
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path,
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            pair_only_readiness(readiness.clone()),
+            &endpoint,
+            None,
+        )
+        .await?;
         assert!(readiness.report().is_ready);
 
         control.set_writer_status(parked_mismatched_status);
@@ -6211,19 +5726,18 @@ mod tests {
         });
         let readiness = zinder_runtime::Readiness::default();
         let serving_readiness = WalletServingReadiness::new(readiness.clone());
-        let (mut publisher, slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                wallet_serving_pair_config(
-                    canonical_primary_path,
-                    temporary.path().join("canonical-secondaries"),
-                    wallet_primary_path,
-                    temporary.path().join("wallet-secondaries"),
-                )?,
-                serving_readiness.clone(),
-                &endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            wallet_serving_pair_config(
+                canonical_primary_path,
+                temporary.path().join("canonical-secondaries"),
+                wallet_primary_path,
+                temporary.path().join("wallet-secondaries"),
+            )?,
+            serving_readiness.clone(),
+            &endpoint,
+            None,
+        )
+        .await?;
         serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         serving_readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         assert!(readiness.report().is_ready);
@@ -6326,14 +5840,14 @@ mod tests {
                 .await
         });
 
-        let outcome = WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
+        let outcome = bootstrap_test_publisher(
             wallet_serving_pair_config(
                 canonical_primary_path,
                 temporary.path().join("canonical-secondaries"),
                 wallet_primary_path,
                 temporary.path().join("wallet-secondaries"),
             )?,
-            WalletServingReadiness::pair_only(zinder_runtime::Readiness::default()),
+            pair_only_readiness(zinder_runtime::Readiness::default()),
             &endpoint,
             None,
         )
@@ -7167,14 +6681,13 @@ mod tests {
         // A lag within the normal allowance must not reopen the refused pair.
         config.replica_lag_threshold_chain_epochs = u64::MAX;
         let readiness = zinder_runtime::Readiness::default();
-        let (mut publisher, slot) =
-            WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                config,
-                WalletServingReadiness::pair_only(readiness.clone()),
-                &writer_control.endpoint,
-                None,
-            )
-            .await?;
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            config,
+            pair_only_readiness(readiness.clone()),
+            &writer_control.endpoint,
+            None,
+        )
+        .await?;
         let original = slot.capture();
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
         assert!(
@@ -7299,12 +6812,10 @@ mod tests {
         publisher.refresh_once().await?;
 
         let replaced_at = slot
-            .published
-            .load()
-            .retained
-            .iter()
-            .find(|retained| retained.pair.canonical_fence().chain_epoch_id() == pinned.id)
-            .map(|retained| retained.replaced_at)
+            .retained_replaced_at()
+            .into_iter()
+            .find(|(epoch_id, _)| *epoch_id == pinned.id)
+            .map(|(_, replaced_at)| replaced_at)
             .ok_or("the pinned pair must still be retained")?;
         publisher
             .release_expired_pairs(replaced_at + RETAINED_PAIR_WINDOW - Duration::from_millis(1));
@@ -7859,11 +7370,9 @@ mod tests {
         );
 
         let oldest_replaced_at = slot
-            .published
-            .load()
-            .retained
-            .iter()
-            .map(|retained| retained.replaced_at)
+            .retained_replaced_at()
+            .into_iter()
+            .map(|(_, replaced_at)| replaced_at)
             .min()
             .ok_or("the burst must retain its replaced pairs")?;
         publisher.release_expired_pairs(oldest_replaced_at + RETAINED_PAIR_WINDOW);
@@ -8269,8 +7778,18 @@ mod tests {
         let log_capture = LogCapture::install_for_target("zinder::wallet_serving");
         let range = split_block_range();
         let (first, second) = tokio::join!(
-            query.compact_blocks_in_range(range, None),
-            query.compact_blocks_in_range(range, None),
+            query.compact_blocks_in_range_up_to(
+                range,
+                zinder_store::HeightOrder::Ascending,
+                usize::MAX,
+                None
+            ),
+            query.compact_blocks_in_range_up_to(
+                range,
+                zinder_store::HeightOrder::Ascending,
+                usize::MAX,
+                None
+            ),
         );
         for blocks in [first?, second?] {
             assert_eq!(blocks.chain_epoch.id, stale_epoch);
@@ -8302,7 +7821,12 @@ mod tests {
         );
         drop(log_capture);
         let pinned = query
-            .compact_blocks_in_range(range, Some(stale_epoch))
+            .compact_blocks_in_range_up_to(
+                range,
+                zinder_store::HeightOrder::Ascending,
+                usize::MAX,
+                Some(stale_epoch),
+            )
             .await?;
         assert_eq!(pinned.chain_epoch.id, stale_epoch);
 
@@ -8407,7 +7931,12 @@ mod tests {
         let moved = primaries.append_block()?;
 
         match query
-            .compact_blocks_in_range(split_block_range(), Some(stale_epoch))
+            .compact_blocks_in_range_up_to(
+                split_block_range(),
+                zinder_store::HeightOrder::Ascending,
+                usize::MAX,
+                Some(stale_epoch),
+            )
             .await
         {
             Err(crate::QueryError::ChainEpochPinUnavailable { chain_epoch_id })
@@ -8418,7 +7947,12 @@ mod tests {
         }
         assert_eq!(slot.capture().canonical_fence(), moved);
         let current = query
-            .compact_blocks_in_range(split_block_range(), None)
+            .compact_blocks_in_range_up_to(
+                split_block_range(),
+                zinder_store::HeightOrder::Ascending,
+                usize::MAX,
+                None,
+            )
             .await?;
         assert_eq!(current.chain_epoch.id, moved.chain_epoch_id());
         let next_page = crate::serving_read::read_pair(
@@ -8467,7 +8001,12 @@ mod tests {
         corrupt_first_data_blocks(&split_files)?;
 
         let failure = query
-            .compact_blocks_in_range(split_block_range(), None)
+            .compact_blocks_in_range_up_to(
+                split_block_range(),
+                zinder_store::HeightOrder::Ascending,
+                usize::MAX,
+                None,
+            )
             .await
             .err()
             .ok_or("a corrupt table file must fail the read")?;
@@ -9279,11 +8818,9 @@ mod tests {
     /// a window apart, and keeping none models blocks a whole window apart.
     fn age_out_retained_pairs(publisher: &mut WalletServingPairPublisher, kept: usize) {
         let newest_aged_out = publisher.serving_pair_slot.as_ref().and_then(|slot| {
-            slot.published
-                .load()
-                .retained
+            slot.retained_replaced_at()
                 .get(kept)
-                .map(|retained| retained.replaced_at)
+                .map(|(_, replaced_at)| *replaced_at)
         });
         if let Some(replaced_at) = newest_aged_out {
             publisher.release_expired_pairs(replaced_at + RETAINED_PAIR_WINDOW);
@@ -9421,15 +8958,13 @@ mod tests {
                     self.temporary.path().join("wallet-secondaries"),
                 )?
             };
-            Ok(
-                WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                    config,
-                    WalletServingReadiness::pair_only(readiness),
-                    &self.endpoint,
-                    None,
-                )
-                .await?,
+            Ok(bootstrap_test_publisher(
+                config,
+                pair_only_readiness(readiness),
+                &self.endpoint,
+                None,
             )
+            .await?)
         }
 
         /// Closes the canonical primary so the test can act on its files as
@@ -9628,15 +9163,13 @@ mod tests {
                     self.temporary.path().join("wallet-secondaries"),
                 )?
             };
-            Ok(
-                WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
-                    config,
-                    WalletServingReadiness::pair_only(zinder_runtime::Readiness::default()),
-                    &self.endpoint,
-                    None,
-                )
-                .await?,
+            Ok(bootstrap_test_publisher(
+                config,
+                pair_only_readiness(zinder_runtime::Readiness::default()),
+                &self.endpoint,
+                None,
             )
+            .await?)
         }
 
         /// Streams the address's outputs from the current pair of `slot`,
@@ -9884,9 +9417,8 @@ mod retention_tests {
 
     use super::{RETAINED_PAIR_WINDOW, WalletServingPairSlot};
     use crate::{
-        QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
-        TransparentAddressUnspentOutputsRequest, WalletQueryApi, WalletServingQuery,
-        WalletServingReadPair,
+        QueryError, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi,
+        WalletServingQuery, WalletServingReadPair,
     };
 
     const SCRIPT_PUB_KEY: &[u8] = &[0x51];
@@ -10344,11 +9876,9 @@ mod retention_tests {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<(ChainEpochId, HashSet<TransparentOutPoint>), QueryError> {
         let unspent = query
-            .transparent_address_unspent_outputs(
-                TransparentAddressUnspentOutputsRequest {
-                    address_script_hash: history.address,
-                    start_height: BlockHeight::new(0),
-                },
+            .transparent_addresses_unspent_outputs(
+                vec![history.address],
+                BlockHeight::new(0),
                 at_epoch_id,
             )
             .await?;

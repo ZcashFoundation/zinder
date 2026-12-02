@@ -16,14 +16,13 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-    ChainEpoch, ChainEpochId, ChainValuePoolsAtTip, CompactBlockArtifact, CompactBlockNullifiers,
-    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
+    ChainEpoch, ChainEpochId, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
+    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
     ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionBroadcastOutcome, TransactionId, TransactionLocation,
-    TransparentAddressBalance, TransparentAddressScriptHash, TransparentAddressTxIndexArtifact,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
+    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TxStatus,
 };
-use zinder_proto::capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1;
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_source::SourceError;
 use zinder_store::{
@@ -94,12 +93,14 @@ pub use tree_state_replay_limit::{
     DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
     MAX_TREE_STATE_REPLAY_WAIT, MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ServedTreeStateHex,
 };
-pub use wallet_serving_pair::{WalletServingAdmissionError, WalletServingReadPair};
+pub use wallet_serving_pair::{
+    EpochPinRetention, WalletServingAdmissionError, WalletServingPairSlot,
+    WalletServingPairUpdateError, WalletServingPairUpdater, WalletServingReadPair,
+};
 pub use wallet_serving_pair_publisher::{
-    EpochPinRetention, WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
-    WalletServingPairPublisher, WalletServingPairSlot, WalletServingPairTeardownError,
-    WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
-    spawn_wallet_node_readiness_probe,
+    WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
+    WalletServingPairPublisher, WalletServingPairTeardownError, WalletServingReadiness,
+    spawn_wallet_ingest_control_readiness_probe,
 };
 pub use wallet_serving_query::WalletServingQuery;
 pub use zinder_store::{
@@ -162,14 +163,6 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// Returns the network-upgrade activation table the canonical writer
     /// admitted with the current serving pair.
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
-
-    /// Reads chain-wide value-pool totals from the exact admitted upstream
-    /// source and binds them to the query's current chain epoch.
-    async fn chain_value_pools_at_tip(&self) -> Result<ChainValuePoolsAtTip, QueryError> {
-        Err(QueryError::EndpointCapabilityUnavailable {
-            capability: WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-        })
-    }
 
     /// Reads the visible-tip block identity.
     async fn visible_tip_block(
@@ -236,43 +229,6 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Reads compact block artifacts for an inclusive height range.
-    async fn compact_blocks_in_range(
-        &self,
-        block_range: BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlockRange, QueryError>;
-
-    /// Streams compact block artifacts for an inclusive height range under
-    /// one chain epoch.
-    ///
-    /// Validation and errors are those of [`Self::compact_blocks_in_range`],
-    /// and they surface as the returned error, before any block is
-    /// delivered. Blocks arrive ascending and contiguous; a store failure
-    /// after the first block ends the stream with one terminal `Err`.
-    ///
-    /// The default reads the whole range with
-    /// [`Self::compact_blocks_in_range`] and queues every block.
-    async fn compact_block_stream(
-        &self,
-        block_range: BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlockStream, QueryError> {
-        let compact_block_range = self
-            .compact_blocks_in_range(block_range, at_epoch_id)
-            .await?;
-        let (blocks, receiver) = mpsc::channel(compact_block_range.compact_blocks.len().max(1));
-        for compact_block in compact_block_range.compact_blocks {
-            if blocks.try_send(Ok(compact_block)).is_err() {
-                break;
-            }
-        }
-        Ok(CompactBlockStream {
-            chain_epoch: compact_block_range.chain_epoch,
-            blocks: receiver,
-        })
-    }
-
     /// Streams compact blocks in the requested height order at one epoch.
     async fn ordered_compact_block_stream(
         &self,
@@ -280,9 +236,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         order: HeightOrder,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<CompactBlockStream, QueryError> {
-        if order == HeightOrder::Ascending {
-            return self.compact_block_stream(block_range, at_epoch_id).await;
-        }
+        let _ = (block_range, order, at_epoch_id);
         Err(QueryError::EndpointCapabilityUnavailable {
             capability: zinder_proto::capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3,
         })
@@ -311,10 +265,9 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// `block_range` is the heights kept, and its blocks are in ascending
     /// height order.
     ///
-    /// Validation and errors are those of
-    /// [`Self::compact_blocks_in_range`] for the whole of `block_range`: a
-    /// range that reaches outside retained history fails even where the
-    /// budget would stop the read first.
+    /// Validation checks the whole of `block_range`: a range that reaches
+    /// outside retained history fails even where the budget would stop the
+    /// read first.
     async fn compact_blocks_in_range_up_to(
         &self,
         block_range: BlockHeightRange,
@@ -364,7 +317,8 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<FullBlockStream, QueryError>;
 
-    /// Reads typed transaction status by transaction id.
+    /// Reads typed transaction status by transaction id, optionally bounded by
+    /// `deadline`.
     ///
     /// Returns [`TxStatus::Mined`] for mined transactions, with epoch-bound
     /// [`zinder_core::MinedTransactionChainContext`] enrichment, and
@@ -375,31 +329,17 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// a missing epoch, and a pin this store cannot serve are other
     /// [`QueryError`] values. This method never consults live mempool state;
     /// mempool fall-through is the caller's responsibility on this trait.
+    ///
+    /// When `deadline` is `Some`, exceeding it during canonical lookup returns
+    /// [`QueryError::CanonicalTransactionReadTimedOut`]; exceeding it while
+    /// fetching an omitted mined body from the node returns
+    /// [`QueryError::TransactionBodyReadTimedOut`].
     async fn transaction(
         &self,
         transaction_id: TransactionId,
         at_epoch_id: Option<ChainEpochId>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError>;
-
-    /// Reads a transaction by the deadline, including any forwarded body.
-    ///
-    /// Returns `None` when the deadline ends the canonical lookup. When the
-    /// location is known and a forwarded body does not arrive by the deadline,
-    /// a serving query returns [`QueryError::TransactionBodyReadTimedOut`].
-    async fn transaction_before(
-        &self,
-        transaction_id: TransactionId,
-        at_epoch_id: ChainEpochId,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<TransactionStatus>, QueryError> {
-        tokio::time::timeout_at(
-            deadline,
-            self.transaction(transaction_id, Some(at_epoch_id)),
-        )
-        .await
-        .ok()
-        .transpose()
-    }
 
     /// Opens an ordered reader for `transaction_ids` at `at_epoch_id`.
     ///
@@ -450,54 +390,23 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Reads the indexed transaction at `(height, tx_index)`.
-    ///
-    /// `tx_index` is the transaction's position within the full block, as
-    /// produced by ingestion. The lookup decodes the indexed compact block
-    /// at `height` and matches on the per-transaction index recorded there.
-    async fn transaction_at_block_index(
-        &self,
-        height: BlockHeight,
-        tx_index: u64,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<Transaction, QueryError>;
-
-    /// Reads an optional raw transaction blob by transaction id.
-    async fn raw_transaction(
-        &self,
-        transaction_id: TransactionId,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<RawTransaction, QueryError>;
-
-    /// Streams the complete unspent transparent output set for one
-    /// transparent address script at a single pinned chain epoch.
+    /// Streams unspent transparent outputs at one pinned chain epoch across a
+    /// bounded list of addresses.
     ///
     /// The epoch is resolved before this call returns, so an epoch-pin
     /// failure surfaces as the returned error. Outputs are then read in pages
     /// of at most [`TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE`] as the caller
     /// consumes them.
-    async fn transparent_address_unspent_outputs(
+    async fn transparent_addresses_unspent_outputs(
         &self,
-        request: TransparentAddressUnspentOutputsRequest,
+        addresses: Vec<TransparentAddressScriptHash>,
+        start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError>;
 
-    /// Streams unspent outputs at one epoch across a bounded list of addresses.
-    async fn transparent_addresses_unspent_outputs(
-        &self,
-        _addresses: Vec<TransparentAddressScriptHash>,
-        _start_height: BlockHeight,
-        _at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
-        Err(QueryError::EndpointCapabilityUnavailable {
-            capability:
-                zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
-        })
-    }
-
-    /// Streams the outputs [`Self::transparent_address_unspent_outputs`]
-    /// streams, in the same order and at the same pinned epoch, reading
-    /// storage only on demand.
+    /// Streams the outputs [`Self::transparent_addresses_unspent_outputs`]
+    /// streams for one address, in the same order and at the same pinned epoch,
+    /// reading storage only on demand.
     ///
     /// The stream reads nothing until it is first polled and never reads
     /// ahead: it reads a page only when the caller polls it with no output
@@ -518,8 +427,12 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
         let _ = first_page_size;
-        self.transparent_address_unspent_outputs(request, at_epoch_id)
-            .await
+        self.transparent_addresses_unspent_outputs(
+            vec![request.address_script_hash],
+            request.start_height,
+            at_epoch_id,
+        )
+        .await
     }
 
     /// Reads a bounded page of transparent-address tx-history index
@@ -712,11 +625,10 @@ pub trait WalletQueryApi: Send + Sync + 'static {
 
 /// Maximum compact-block count of one bounded range read.
 ///
-/// It bounds the in-process [`WalletQueryApi::compact_blocks_in_range`] read,
-/// which holds its whole range in memory, and `CompactNullifiersInRange`.
-/// `CompactBlocksInRange` streams wider ranges on a query that advertises
-/// `wallet.read.wide_compact_block_range_v1`. The value is the protocol's
-/// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`].
+/// It bounds [`WalletQueryApi::compact_blocks_in_range_up_to`] and
+/// `CompactNullifiersInRange`. `CompactBlocksInRange` streams wider ranges on
+/// a query that advertises `wallet.read.wide_compact_block_range_v1`. The
+/// value is the protocol's [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`].
 pub const DEFAULT_MAX_COMPACT_BLOCK_RANGE: NonZeroU32 = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
 
 /// Stored compact-block bytes one read of a compact-block stream keeps.
@@ -849,13 +761,15 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         Some(QueryError::UnsupportedWalletEncoding { .. }) => "unsupported_wallet_encoding",
         Some(QueryError::BroadcastTransactionTooLarge { .. }) => "broadcast_transaction_too_large",
         Some(QueryError::BroadcastBudgetExhausted { .. }) => "broadcast_budget_exhausted",
-        Some(QueryError::MaterializedViewUnavailable { .. }) => "materialized_view_unavailable",
         Some(QueryError::EndpointCapabilityUnavailable { .. }) => "endpoint_capability_unavailable",
         Some(QueryError::TreeStateReplayLimitReached { .. }) => "tree_state_replay_limit_reached",
         Some(QueryError::CompactBlockStreamLimitReached { .. }) => {
             "compact_block_stream_limit_reached"
         }
         Some(QueryError::ForwardedReadLimitReached { .. }) => "forwarded_read_limit_reached",
+        Some(QueryError::CanonicalTransactionReadTimedOut) => {
+            "canonical_transaction_read_timed_out"
+        }
         Some(
             QueryError::TransactionBodyUnavailable { .. } | QueryError::TransactionBodyReadTimedOut,
         ) => "transaction_body_unavailable",
@@ -1067,26 +981,6 @@ pub struct CompactBlockStream<Block = CompactBlockArtifact> {
     pub blocks: mpsc::Receiver<Result<Block, QueryError>>,
 }
 
-/// Single mined-transaction response bound to one chain epoch. Used by
-/// [`WalletQueryApi::transaction_at_block_index`], which only resolves
-/// mined transactions.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Transaction {
-    /// Chain epoch used to answer the query.
-    pub chain_epoch: ChainEpoch,
-    /// Transaction location at the requested block-local index.
-    pub transaction: TransactionLocation,
-}
-
-/// Raw transaction blob response bound to one chain epoch.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RawTransaction {
-    /// Chain epoch used to answer the query.
-    pub chain_epoch: ChainEpoch,
-    /// Optional raw transaction blob.
-    pub transaction: TransactionBlobArtifact,
-}
-
 /// Typed transaction-status response bound to one chain epoch.
 ///
 /// Returned by [`WalletQueryApi::transaction`]. Carries the typed
@@ -1245,13 +1139,6 @@ pub enum ArtifactKey {
         /// Requested subtree-root index.
         index: SubtreeRootIndex,
     },
-    /// Transaction lookup keyed by a transaction index inside a block.
-    BlockTransactionIndex {
-        /// Requested block height.
-        height: BlockHeight,
-        /// Requested transaction index within the block.
-        tx_index: u64,
-    },
 }
 
 impl std::fmt::Display for ArtifactKey {
@@ -1264,11 +1151,6 @@ impl std::fmt::Display for ArtifactKey {
             Self::SubtreeRootIndex { protocol, index } => {
                 write!(formatter, "{protocol:?} subtree index {}", index.value())
             }
-            Self::BlockTransactionIndex { height, tx_index } => write!(
-                formatter,
-                "height {} transaction index {tx_index}",
-                height.value()
-            ),
         }
     }
 }
@@ -1481,13 +1363,6 @@ pub enum QueryError {
         budget_bytes: usize,
     },
 
-    /// Materialized-view-owned wallet projection is not configured for this query handle.
-    #[error("materialized view is unavailable for {capability}")]
-    MaterializedViewUnavailable {
-        /// Capability that requires the materialized view.
-        capability: &'static str,
-    },
-
     /// The composed endpoint does not structurally implement a capability.
     #[error("endpoint capability is unavailable: {capability}")]
     EndpointCapabilityUnavailable {
@@ -1542,6 +1417,10 @@ pub enum QueryError {
         /// Height of the block that mines it.
         block_height: BlockHeight,
     },
+
+    /// Canonical transaction lookup exceeded the caller's deadline.
+    #[error("canonical transaction lookup timed out")]
+    CanonicalTransactionReadTimedOut,
 
     /// A canonical location was found, but the node body read exceeded the request deadline.
     #[error("reading the mined transaction body from the node timed out")]
@@ -1664,7 +1543,6 @@ impl zinder_proto::BoundaryError for QueryError {
             Self::UnsupportedShieldedProtocol { .. } => ErrorReason::UnsupportedShieldedProtocol,
             Self::BroadcastTransactionTooLarge { .. } => ErrorReason::BroadcastTransactionTooLarge,
             Self::BroadcastBudgetExhausted { .. } => ErrorReason::BroadcastBudgetExhausted,
-            Self::MaterializedViewUnavailable { .. } => ErrorReason::MaterializedViewUnavailable,
             Self::EndpointCapabilityUnavailable { .. } => {
                 ErrorReason::EndpointCapabilityUnavailable
             }
@@ -1695,9 +1573,10 @@ impl zinder_proto::BoundaryError for QueryError {
             }
             Self::Node(SourceError::NodeRateLimited { .. }) => ErrorReason::NodeRateLimited,
             Self::Node(_) => ErrorReason::NodeUnavailable,
-            Self::WalletProjectionRead { .. } | Self::CanonicalStore(_) | Self::WalletStore(_) => {
-                ErrorReason::StorageUnavailable
-            }
+            Self::WalletProjectionRead { .. }
+            | Self::CanonicalStore(_)
+            | Self::WalletStore(_)
+            | Self::CanonicalTransactionReadTimedOut => ErrorReason::StorageUnavailable,
         }
     }
 }
@@ -1821,9 +1700,6 @@ mod error_reason_tests {
             QueryError::BroadcastBudgetExhausted {
                 budget_bytes: crate::BROADCAST_BYTE_BUDGET,
             },
-            QueryError::MaterializedViewUnavailable {
-                capability: "probe",
-            },
             QueryError::EndpointCapabilityUnavailable {
                 capability: "probe",
             },
@@ -1837,6 +1713,8 @@ mod error_reason_tests {
                 kind: "transaction",
                 max_concurrent: 24,
             },
+            QueryError::CanonicalTransactionReadTimedOut,
+            QueryError::TransactionBodyReadTimedOut,
             QueryError::TransactionBodyUnavailable {
                 transaction_id: TransactionId::from_bytes([7; 32]),
                 block_height: BlockHeight::new(50),

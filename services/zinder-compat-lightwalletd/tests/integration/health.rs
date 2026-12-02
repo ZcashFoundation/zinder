@@ -49,7 +49,7 @@ async fn wallet_mode_listener_health_follows_readyz_through_readiness_and_shutdo
         )?),
     ));
     let readiness = Readiness::default();
-    let serving_readiness = WalletServingReadiness::pair_only(readiness.clone());
+    let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
     let router = runtime.public_grpc_router(
         LightwalletdGrpcAdapter::new(wallet_query).into_server(),

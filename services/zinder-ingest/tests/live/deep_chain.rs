@@ -46,7 +46,7 @@ async fn deep_chain_serves_every_block_and_transactions_by_id() -> Result<()> {
             .first()
             .ok_or_else(|| eyre!("compact block at height {height_value} has no transactions"))?
             .transaction_id;
-        let status = wallet_query.transaction(transaction_id, None).await?;
+        let status = wallet_query.transaction(transaction_id, None, None).await?;
         let TxStatus::Mined(mined) = status.status else {
             return Err(eyre!(
                 "transaction at height {height_value} must be mined, got {:?}",

@@ -414,7 +414,13 @@ async fn full_block_at_serves_tail_sliced_block_and_transaction_blobs() -> eyre:
     assert_eq!(full_block.block_blob, expected);
     assert!(full_block.block_blob.raw_block_bytes.ends_with(&tx_bytes));
 
-    let fetched_tx = wallet_query.raw_transaction(tx_id, None).await?;
-    assert_eq!(fetched_tx.transaction.raw_transaction_bytes, tx_bytes);
+    let fetched_tx = wallet_query.transaction(tx_id, None, None).await?;
+    let zinder_core::TxStatus::Mined(mined) = fetched_tx.status else {
+        return Err(eyre!("expected mined transaction, got {fetched_tx:?}"));
+    };
+    assert_eq!(
+        mined.raw_transaction_bytes.as_deref(),
+        Some(tx_bytes.as_slice())
+    );
     Ok(())
 }
