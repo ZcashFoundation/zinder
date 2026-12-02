@@ -168,18 +168,16 @@ fn request_parameters() -> Vec<RequestParameter> {
         .chain([u64::from(SUBTREE_START_INDEX)])
         .map(RequestParameter::Height)
         .collect();
+    parameters.push(RequestParameter::Text(transparent_address()));
     parameters.extend(
         [
-            transparent_address(),
-            hex::encode(LOOKED_UP_TRANSACTION),
-            hex::encode(ACCEPTED_TRANSACTION),
-            hex::encode(SENT_TRANSACTION),
-            hex::encode(EXCLUDED_SUFFIX),
-            hex::encode(ADDRESS_HASH),
-            format!("{:?}", &SENT_TRANSACTION[..4]),
-            format!("{:?}", &LOOKED_UP_TRANSACTION[..4]),
+            LOOKED_UP_TRANSACTION.to_vec(),
+            ACCEPTED_TRANSACTION.to_vec(),
+            SENT_TRANSACTION.to_vec(),
+            EXCLUDED_SUFFIX.to_vec(),
+            ADDRESS_HASH.to_vec(),
         ]
-        .map(RequestParameter::Text),
+        .map(RequestParameter::Bytes),
     );
     parameters
 }
