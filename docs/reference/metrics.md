@@ -612,8 +612,7 @@ alongside its memtable and compaction integer properties. The `cf` label is
 `__db__` for database-wide write pressure.
 
 In `zinder-ingest`, `rocksdb.live-sst-files-size` is exported under both
-`store_role="canonical_primary"` and `store_role="tree_state_verification_secondary"`
-(as well as `store_role="canonical_secondary"` when Explorer views are enabled),
+`store_role="canonical_primary"` and `store_role="tree_state_verification_secondary"`,
 and those roles report properties from the same canonical SST files on disk.
 Filter canonical disk-size queries and alerts by `store_role="canonical_primary"`
 rather than summing ungrouped across all `store_role` values.
@@ -729,8 +728,8 @@ the full set.
 | `node_endpoint_admitted`, `node_endpoint_excluded`, `node_endpoint_unreachable`, `node_endpoint_skipped`, `node_endpoint_deferred` | ingest | Startup checks of fallback nodes. |
 | `node_endpoint_state_changed`, `node_endpoint_switched`, `node_endpoint_switch_unavailable`, `node_endpoint_skipped` | ingest | Fallback node states, switch outcomes, and refusals. During construction, `build_tip_mismatch` means the standby does not hold the fixed build-tip block at its height. `protocol_mismatch` and `malformed` identify a standby whose response could not be used. |
 | `mempool_source_selected` | ingest | Each endpoint's mempool backend, `streaming` or `polling`. |
-| `materialized_view_replay_volume_space_low`, `materialized_view_replay_volume_space_recovered` | ingest | View replay paused or resumed for disk space. |
-| `materialized_view_replay_ranking_build_stalled` | ingest | Replay stopped waiting for a ranking build that made no progress for 5 minutes. |
+| `materialized_view_replay_volume_space_low`, `materialized_view_replay_volume_space_recovered` | materializer | View replay paused or resumed for disk space. |
+| `materialized_view_replay_ranking_build_stalled` | materializer | Replay stopped waiting for a ranking build that made no progress for 5 minutes. |
 | `tree_state_verification_cycle_completed`, `tree_state_verification_mismatch` | ingest | The verification pass checked every settled tree-state row, or found a damaged one, with its `height`, `pool`, and `reason`. |
 | `tree_state_verification_recorded_damage_reported`, `tree_state_verification_recorded_damage_cleared`, `tree_state_verification_recorded_damage_discarded` | ingest | A start reported damage the pass recorded before, a recheck found that row intact, or the record named another store. |
 | `canonical_secondary_behind_writer` | projector | A convergence attempt timed out. |

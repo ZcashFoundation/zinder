@@ -645,7 +645,7 @@ fn resolve_expected_raw_blob_retention(
             "deployment.profile = \"light-wallet\" runs no wallet projector; the light-wallet deployment serves node-backed reads without a wallet projection",
         ));
     }
-    profile.resolve_raw_blob_retention_with_full_blocks(full_blocks, configured)
+    profile.resolve_raw_blob_retention(full_blocks, configured)
 }
 
 fn resolve_build_config(raw: &ProjectorBuildSection) -> Result<ProjectorBuildConfig, ConfigError> {

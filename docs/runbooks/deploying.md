@@ -161,7 +161,7 @@ In `deploy/docker-compose.yml`, `zinder-index` (`zinder index`) writes the canon
 | --- | --- | --- | --- |
 | `zinder serve` ops | Supervisor `/healthz`, `/readyz`, `/metrics` | `9108` | Default ops listener for `zinder serve` |
 | `zinder index` ops | Writer supervisor `/healthz`, `/readyz`, `/metrics` | `9105` | Default ops listener for `zinder index` (and standalone `zinder-ingest`) |
-| `zinder-compat-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC (and optional gRPC-Web) | `9067` | All presets |
+| `zinder-compat-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
 | `zinder-query` | Native `WalletQuery` gRPC | `9102` | `wallet` and `explorer` presets |
 | `zinder-explorer` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
 | `zinder-compat-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |

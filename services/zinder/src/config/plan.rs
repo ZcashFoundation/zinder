@@ -145,9 +145,7 @@ fn active_roles_for(
     if mode == SupervisorMode::Index {
         return match profile {
             DeploymentProfile::LightWallet => Ok(vec![ServiceRole::Ingest]),
-            DeploymentProfile::Wallet | DeploymentProfile::WalletArchive => {
-                Ok(vec![ServiceRole::Ingest, ServiceRole::Projector])
-            }
+            DeploymentProfile::Wallet => Ok(vec![ServiceRole::Ingest, ServiceRole::Projector]),
             DeploymentProfile::Explorer => Ok(vec![
                 ServiceRole::Ingest,
                 ServiceRole::Materializer,
@@ -167,7 +165,7 @@ fn active_roles_for(
             }
             roles.push(ServiceRole::CompatLightwalletd);
         }
-        DeploymentProfile::Wallet | DeploymentProfile::WalletArchive => {
+        DeploymentProfile::Wallet => {
             if !readers_only {
                 roles.push(ServiceRole::Ingest);
                 roles.push(ServiceRole::Projector);
@@ -207,9 +205,7 @@ fn derive_wiring(
     let ops_listen_addr = resolve_ops_listen_addr(base.ops)?;
     let allow_public_bind = resolve_allow_public_bind(base.security)?;
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
-    let full_blocks = scope.full_blocks
-        || base.storage.full_blocks == Some(true)
-        || profile == DeploymentProfile::WalletArchive;
+    let full_blocks = scope.full_blocks || base.storage.full_blocks == Some(true);
     let has_ingest = active_roles.contains(&ServiceRole::Ingest);
     let has_consumers = active_roles.iter().any(|role| {
         matches!(

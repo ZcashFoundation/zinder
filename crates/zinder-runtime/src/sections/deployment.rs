@@ -21,9 +21,6 @@ pub enum DeploymentProfile {
     /// without raw transaction blobs by default (`storage.full_blocks = true`
     /// retains full blocks).
     Explorer,
-    /// Deprecated compatibility alias for [`Self::Wallet`] paired with
-    /// `storage.full_blocks = true` (`raw_blob_policy = "all"`).
-    WalletArchive,
 }
 
 impl DeploymentProfile {
@@ -34,27 +31,14 @@ impl DeploymentProfile {
             Self::LightWallet => "light-wallet",
             Self::Wallet => "wallet",
             Self::Explorer => "explorer",
-            Self::WalletArchive => "wallet-archive",
         }
     }
 
     /// Returns the retained data policy the canonical writer builds under this profile.
     #[must_use]
     pub const fn canonical_stored_set(self) -> CanonicalStoredSet {
-        CanonicalStoredSet::for_history(
-            self.raw_blob_retention(),
-            CanonicalHistoryBounds::complete(),
-        )
-    }
-
-    /// Returns the default raw-blob retention the writer stores under this preset
-    /// when `storage.full_blocks` is unset or `false`.
-    #[must_use]
-    pub const fn raw_blob_retention(self) -> RawBlobRetention {
-        match self {
-            Self::LightWallet | Self::Wallet | Self::Explorer => RawBlobRetention::None,
-            Self::WalletArchive => RawBlobRetention::All,
-        }
+        let _ = self;
+        CanonicalStoredSet::for_history(RawBlobRetention::None, CanonicalHistoryBounds::complete())
     }
 
     /// Resolves raw-blob retention for this preset with optional
@@ -64,20 +48,15 @@ impl DeploymentProfile {
     /// # Errors
     ///
     /// Returns a configuration error when the requested retention conflicts.
-    pub fn resolve_raw_blob_retention_with_full_blocks(
+    pub fn resolve_raw_blob_retention(
         self,
         full_blocks: Option<bool>,
         configured: Option<RawBlobRetention>,
     ) -> Result<RawBlobRetention, crate::ConfigError> {
-        if self == Self::WalletArchive && full_blocks == Some(false) {
-            return Err(crate::ConfigError::invalid(
-                "deployment.profile = \"wallet-archive\" requires raw_blob_policy = \"all\" and conflicts with storage.full_blocks = false; use deployment.profile = \"wallet\" instead",
-            ));
-        }
         let retention = if full_blocks == Some(true) {
             RawBlobRetention::All
         } else {
-            self.raw_blob_retention()
+            RawBlobRetention::None
         };
         if configured.is_some_and(|policy| policy != retention) {
             let modifier = if full_blocks == Some(true) {
@@ -94,24 +73,12 @@ impl DeploymentProfile {
         Ok(retention)
     }
 
-    /// Resolves retention and checks an explicitly configured value for agreement.
-    ///
-    /// # Errors
-    ///
-    /// Returns a configuration error when the requested retention conflicts.
-    pub fn resolve_raw_blob_retention(
-        self,
-        configured: Option<RawBlobRetention>,
-    ) -> Result<RawBlobRetention, crate::ConfigError> {
-        self.resolve_raw_blob_retention_with_full_blocks(None, configured)
-    }
-
     /// Returns the minimum canonical coverage for this profile's stored set.
     #[must_use]
     pub fn canonical_requirement(self) -> CanonicalStoreRequirements {
         let requirements = CanonicalStoreRequirements::default()
             .from_height(CanonicalHistoryBounds::complete().first_available_height())
-            .with_blob_retention(self.raw_blob_retention());
+            .with_blob_retention(RawBlobRetention::None);
         if self == Self::LightWallet {
             requirements.with_complete_subtree_root_prefix()
         } else {
@@ -185,26 +152,12 @@ mod tests {
             ("light-wallet", DeploymentProfile::LightWallet),
             ("wallet", DeploymentProfile::Wallet),
             ("explorer", DeploymentProfile::Explorer),
-            ("wallet-archive", DeploymentProfile::WalletArchive),
         ] {
             let section: DeploymentSection = toml::from_str(&format!("profile = \"{encoded}\""))?;
             assert_eq!(section.profile, Some(expected));
         }
         assert_eq!(DeploymentProfile::default(), DeploymentProfile::Wallet);
-        assert_eq!(
-            DeploymentProfile::WalletArchive.raw_blob_retention(),
-            zinder_store::RawBlobRetention::All
-        );
-        assert!(
-            DeploymentProfile::WalletArchive
-                .resolve_raw_blob_retention_with_full_blocks(Some(false), None)
-                .is_err()
-        );
-        assert_eq!(
-            DeploymentProfile::WalletArchive
-                .resolve_raw_blob_retention_with_full_blocks(None, None)?,
-            zinder_store::RawBlobRetention::All
-        );
+        assert!(toml::from_str::<DeploymentSection>("profile = \"wallet-archive\"").is_err());
         Ok(())
     }
 
@@ -216,7 +169,6 @@ mod tests {
             DeploymentProfile::Wallet,
             DeploymentProfile::Explorer,
         ] {
-            assert_eq!(profile.raw_blob_retention(), RawBlobRetention::None);
             let stored_set = profile.canonical_stored_set();
             assert_eq!(stored_set.raw_blob_retention(), RawBlobRetention::None);
             assert_eq!(
@@ -224,15 +176,12 @@ mod tests {
                 Some(BlockHeight::new(1))
             );
             assert_eq!(
-                profile.resolve_raw_blob_retention_with_full_blocks(Some(true), None)?,
+                profile.resolve_raw_blob_retention(Some(true), None)?,
                 RawBlobRetention::All
             );
             assert!(
                 profile
-                    .resolve_raw_blob_retention_with_full_blocks(
-                        Some(true),
-                        Some(RawBlobRetention::None)
-                    )
+                    .resolve_raw_blob_retention(Some(true), Some(RawBlobRetention::None))
                     .is_err()
             );
         }

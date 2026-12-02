@@ -613,10 +613,11 @@ fn resolve_serving(config: &mut ZinderConfig) -> Result<CompatServing, ConfigErr
             serving.as_str(),
         )));
     }
-    config.storage.raw_blob_policy = Some(profile.resolve_raw_blob_retention_with_full_blocks(
-        config.storage.full_blocks,
-        config.storage.raw_blob_policy,
-    )?);
+    config.storage.raw_blob_policy =
+        Some(profile.resolve_raw_blob_retention(
+            config.storage.full_blocks,
+            config.storage.raw_blob_policy,
+        )?);
     Ok(serving)
 }
 

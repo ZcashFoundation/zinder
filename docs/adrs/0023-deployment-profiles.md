@@ -36,7 +36,7 @@ A name for a deployment shape must not become a second source of truth. Capabili
    - Current certification reads the full replay history. Omitting settled replay requires authenticated evidence for the settled prefix at cold admission and at restore, and enough retained replay for reorg replacement and for every consumer that reads it, as the wallet projector and Explorer views do.
 
    The encoding of transaction evidence, the construction of prefix evidence, and the length of retained replay belong to the format specification.
-6. **Wallet and Explorer presets retain complete history.** `wallet` runs the projector, native query, and wallet compatibility without raw blobs (`raw_blob_policy = "none"` unless `--full-blocks` / `storage.full_blocks = true` is set, requiring a verified primary node byte source). `explorer` adds `zinder-materializer`, which builds the Explorer views ([ADR-0020](0020-materialized-views.md)), to the full `wallet` stack plus `zinder-explorer` and `zinder-compat-cipherscan`. Combining `--full-blocks` (`storage.full_blocks = true`) with any preset sets `raw_blob_policy = "all"`. The `wallet-archive` profile remains an accepted `deployment.profile` alias for `wallet` with `--full-blocks`; the `--preset` flag does not accept it.
+6. **Wallet and Explorer presets retain complete history.** `wallet` runs the projector, native query, and wallet compatibility without raw blobs (`raw_blob_policy = "none"` unless `--full-blocks` / `storage.full_blocks = true` is set, requiring a verified primary node byte source). `explorer` adds `zinder-materializer`, which builds the Explorer views ([ADR-0020](0020-materialized-views.md)), to the full `wallet` stack plus `zinder-explorer` and `zinder-compat-cipherscan`. Combining `--full-blocks` (`storage.full_blocks = true`) with any preset sets `raw_blob_policy = "all"`.
 
 7. **Upstream retention and the local stored set are independent.** Ingest admits a pruned validator for following an existing, verified `READY` Schema v2 store under any admitted preset or explicit composition, including lean and `--full-blocks`, when the horizon and recovery conditions in [ADR-0006](0006-node-source-boundary.md) hold. Fresh construction still requires archive history. Local full retention supplies historical transaction bodies. A lean store backed solely by pruned validators cannot promise those bodies. Discovery and errors follow [ADR-0015](0015-wallet-runtime-composition.md) and [ADR-0018](0018-transaction-facts-status-and-broadcast.md).
 
@@ -86,6 +86,7 @@ A name for a deployment shape must not become a second source of truth. Capabili
 
 ## Revision history
 
+- 2026-12-01. Retired the deprecated `deployment.profile = "wallet-archive"` alias; full-block wallet deployments use `deployment.profile = "wallet"` with `storage.full_blocks = true` (`--full-blocks`).
 - 2026-11-29. Decision 6 records that `deployment.profile` still accepts `wallet-archive` as an alias for `wallet` with `--full-blocks`, and that `--preset` does not; Decision 3 and the Consequences give Canonical Schema v2 Mainnet sizes.
 - 2026-11-29. Decision 7 describes pruned following as implemented.
 - 2026-11-29. Decisions 1 and 6 move Explorer views from the canonical writer to `zinder-materializer`, which the `explorer` preset runs.

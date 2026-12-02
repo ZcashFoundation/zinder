@@ -295,11 +295,10 @@ fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError
                 "the light-wallet profile has no native wallet query",
             ));
         }
-        config.storage.raw_blob_policy =
-            Some(profile.resolve_raw_blob_retention_with_full_blocks(
-                config.storage.full_blocks,
-                config.storage.raw_blob_policy,
-            )?);
+        config.storage.raw_blob_policy = Some(profile.resolve_raw_blob_retention(
+            config.storage.full_blocks,
+            config.storage.raw_blob_policy,
+        )?);
         if matches!(
             profile,
             DeploymentProfile::Wallet | DeploymentProfile::Explorer

@@ -89,8 +89,8 @@ pub use upstream_health::{
 };
 pub use zebra_indexer_block::{ZebraIndexerBlockSource, ZebraIndexerBlockSourceOptions};
 pub use zebra_indexer_chain_tip::{
-    ChainTipNotification, ChainTipNotificationSource, ChainTipNotificationStream,
-    ZebraIndexerChainTipSource, ZebraIndexerChainTipSourceOptions,
+    ChainTipNotification, ChainTipNotificationStream, ZebraIndexerChainTipSource,
+    ZebraIndexerChainTipSourceOptions,
 };
 pub use zebra_indexer_mempool::{
     ZebraIndexerMempoolSource, ZebraIndexerMempoolSourceOptions, ZebraIndexerSourceTarget,

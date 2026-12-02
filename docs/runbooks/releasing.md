@@ -209,9 +209,7 @@ Single-volume `rocksdb` deployments restart every runtime on each release,
 regardless of class. Keeping old and new store paths side by side during a
 layout change on `rocksdb` is optional (~2x disk until the old path is removed);
 otherwise, rollback requires restoring a matching backup or snapshot or
-rebuilding from empty in a clean path. Any 7-day superseded-schema retention
-policy applies strictly to future hosted `postgres` (planned M3, not yet
-implemented).
+rebuilding from empty in a clean path.
 
 Pull requests that use the exact `- [x] No release note required` waiver count
 as `compatible` and must not alter any persisted store or projection layout. See

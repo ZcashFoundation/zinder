@@ -93,8 +93,7 @@ impl<Source: Sync> SourceBlockStreamState<'_, Source> {
                     .iter()
                     .find_map(|update| match update {
                         SourceChainUpdate::ConnectedBlock { block, .. } => Some(block),
-                        SourceChainUpdate::RevertedBlock { .. }
-                        | SourceChainUpdate::SettledTip { .. } => None,
+                        SourceChainUpdate::RevertedBlock { .. } => None,
                     })
         {
             validate_prefetched_block_link(self.last_connected_block_id, first_block)?;
@@ -631,7 +630,6 @@ where
             SourceChainUpdate::RevertedBlock { block_id, .. } => {
                 return Err(reverted_source_block_error(block_id));
             }
-            SourceChainUpdate::SettledTip { .. } => {}
         }
     }
 

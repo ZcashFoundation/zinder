@@ -22,8 +22,8 @@ use zinder_core::{
 };
 use zinder_source::{
     CookieSource, JsonRpcMempoolSource, MempoolSource, NodeAuth, NodeCapability, NodeHealthConfig,
-    NodeSource, NodeStorageMode, SourceChainCursor, SourceChainUpdate, SourceError,
-    SourceFailureClass, TransactionBroadcaster, UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
+    NodeSource, NodeStorageMode, SourceError, SourceFailureClass, TransactionBroadcaster,
+    UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
     UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR,
     UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK, ZebraJsonRpcSource,
     decode_rpc_block_hash,
@@ -152,86 +152,6 @@ async fn fetch_block_at_uses_expected_json_rpc_methods_and_basic_auth() -> eyre:
             .all(|request| { request.authorization.as_deref() == Some("Basic emVicmE6emVicmE=") })
     );
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn fetch_chain_update_after_start_emits_connected_block() -> eyre::Result<()> {
-    let fixture = fixture_block()?;
-    let server = JsonRpcTestServer::start([
-        method("getbestblockheightandhash").reply(RpcReply::result(zebra_tip_response(&fixture)?)),
-        method("getblock").reply(RpcReply::result(json!(fixture["raw_block_hex"]))),
-    ])?;
-    let source = regtest_source(&server)?;
-
-    let update = source
-        .fetch_chain_update_after(SourceChainCursor::before_first_block())
-        .await?
-        .ok_or_else(|| eyre!("expected connected block update"))?;
-
-    let SourceChainUpdate::ConnectedBlock { cursor, block } = update else {
-        return Err(eyre!("expected connected block update"));
-    };
-    let block_id = BlockId::new(
-        BlockHeight::new(1),
-        decode_rpc_block_hash(string_field(&fixture, "hash")?)?,
-    );
-    assert_eq!(cursor, SourceChainCursor::at_block(block_id));
-    assert_eq!(block.height, BlockHeight::new(1));
-    assert!(
-        server.requests_for("getblockhash")?.is_empty(),
-        "the update adapter should stay on the existing height-keyed block fetch path",
-    );
-    assert!(
-        server.requests_for("z_gettreestate")?.is_empty(),
-        "tree state is fetched separately from connected block updates",
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn fetch_chain_update_after_tip_cursor_returns_none() -> eyre::Result<()> {
-    let fixture = fixture_block()?;
-    let block_id = BlockId::new(
-        BlockHeight::new(1),
-        decode_rpc_block_hash(string_field(&fixture, "hash")?)?,
-    );
-    let server =
-        JsonRpcTestServer::start([method("getbestblockheightandhash")
-            .reply(RpcReply::result(zebra_tip_response(&fixture)?))])?;
-    let source = regtest_source(&server)?;
-
-    let update = source
-        .fetch_chain_update_after(SourceChainCursor::at_block(block_id))
-        .await?;
-
-    assert_eq!(update, None);
-    assert!(
-        server.requests_for("getblock")?.is_empty(),
-        "a cursor already at the observed tip should not fetch block payloads",
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn fetch_chain_update_after_diverged_tip_emits_reverted_block() -> eyre::Result<()> {
-    let fixture = fixture_block()?;
-    let old_block_id = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([7; 32]));
-    let server =
-        JsonRpcTestServer::start([method("getbestblockheightandhash")
-            .reply(RpcReply::result(zebra_tip_response(&fixture)?))])?;
-    let source = regtest_source(&server)?;
-
-    let update = source
-        .fetch_chain_update_after(SourceChainCursor::at_block(old_block_id))
-        .await?
-        .ok_or_else(|| eyre!("expected reverted block update"))?;
-
-    assert_eq!(update, SourceChainUpdate::reverted_block(old_block_id));
-    assert!(
-        server.requests_for("getblock")?.is_empty(),
-        "same-height cursor divergence should emit a revert before fetching replacement payloads",
-    );
     Ok(())
 }
 
@@ -2668,14 +2588,6 @@ fn fixture_block() -> eyre::Result<Value> {
         "../../../../services/zinder-ingest/tests/fixtures/z3-regtest-block-1.json"
     ))
     .map_err(|error| eyre!("failed to parse fixture block: {error}"))
-}
-
-fn zebra_tip_response(fixture: &Value) -> eyre::Result<Value> {
-    let hash = decode_rpc_block_hash(string_field(fixture, "hash")?)?;
-    Ok(json!({
-        "height": fixture["height"],
-        "hash": hash.as_bytes(),
-    }))
 }
 
 fn string_field<'fixture>(

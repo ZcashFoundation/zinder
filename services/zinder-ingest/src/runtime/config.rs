@@ -912,10 +912,7 @@ fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError
         return Ok(());
     };
     let retention = profile
-        .resolve_raw_blob_retention_with_full_blocks(
-            config.storage.full_blocks,
-            config.storage.raw_blob_policy,
-        )
+        .resolve_raw_blob_retention(config.storage.full_blocks, config.storage.raw_blob_policy)
         .map_err(|error| {
             let message = error.to_string();
             if message.contains("remove conflicting overrides") {

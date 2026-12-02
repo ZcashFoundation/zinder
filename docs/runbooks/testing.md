@@ -116,16 +116,6 @@ reader connects through the pooler and to record its settings. CI runs the gate 
 18 directly, against PostgreSQL 18 through `PgBouncer`, and against
 PostgreSQL 17 directly.
 
-#### Containerized stateless-topology testing ground
-
-Run the disposable PostgreSQL 17/18 + `PgBouncer` (`pool_mode = transaction`) + Mock R2 + non-sticky Caddy L7 proxy verification harness (plus optional `--zinder-image` `--readers-only` read-only config validation):
-
-```bash
-scripts/run-postgres-testing-ground.sh --postgres-versions 18,17 --zinder-image zinder:local
-```
-
-Reports are written to `.tmp/postgres-testing-ground-<timestamp>/report.json` and `report.md`. See [deploy/bench/postgres-testing-ground/README.md](../../deploy/bench/postgres-testing-ground/README.md).
-
 ### Heavy probes
 
 Coverage and mutation testing are slow. Scheduled CI runs them weekly. The
@@ -217,23 +207,8 @@ not the gate.
 
 ### Check slow lightwalletd range readers
 
-Run the historical h2 client matrix from the repository root:
-
-```bash
-scripts/test-h2-range-clients.sh
-```
-
-The script builds the tonic client in `scripts/h2-range-client/`, which
-sits outside the Cargo workspace with its own lockfile, once each for h2
-0.4.15, 0.4.16, 0.4.18, and 0.4.20. It pins each version in a copy of that
-lockfile and removes the client builds from `.tmp/` on exit. The test starts its own loopback compatibility
-listener over a 10,000-block fixture. Each client checks identity and gzip
-responses for ordered block delivery, `OK` trailers, and a connection
-that remains open. The output reports total HTTP/2 DATA frames, frames
-under 256 bytes, and one-byte frames for each case.
-
-To run only the workspace h2 client with identity, gzip, zstd, and both
-DATA frame budgets:
+Run the workspace h2 client with identity, gzip, zstd, and both
+DATA frame budgets over a 10,000-block loopback fixture:
 
 ```bash
 cargo nextest run --profile=ci-perf -p zinder-compat-lightwalletd \

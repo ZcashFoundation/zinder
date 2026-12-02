@@ -1,4 +1,4 @@
-//! The slow tonic reader shared by the workspace and standalone h2 clients.
+//! The slow tonic reader used by the lightwalletd range perf test.
 
 use std::{
     net::SocketAddr,

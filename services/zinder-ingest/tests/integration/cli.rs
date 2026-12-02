@@ -1676,7 +1676,7 @@ async fn mounted_toml_wallet_profile_with_full_blocks_preserves_all_retention()
     )
     .await
     .err()
-    .ok_or("wallet profile must reject reopening a wallet-archive store")?;
+    .ok_or("wallet profile must reject reopening a full-blocks store")?;
     assert!(
         matches!(
             &rejected,
@@ -1699,7 +1699,7 @@ fn data_dir_derives_checkpoint_staging_root_and_rejects_sibling_typo() -> Result
     fs::write(
         &shared_toml,
         concat!(
-            "[deployment]\nprofile = \"wallet-archive\"\n",
+            "[deployment]\nprofile = \"wallet\"\n",
             "[storage]\n",
             "secondary_path = \"/unused/by/ingest/secondary\"\n",
             "[wallet]\n",
@@ -1723,7 +1723,7 @@ fn data_dir_derives_checkpoint_staging_root_and_rejects_sibling_typo() -> Result
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("profile = \"wallet-archive\""), "{stdout}");
+    assert!(stdout.contains("profile = \"wallet\""), "{stdout}");
     assert!(
         stdout.contains(&format!(
             "checkpoint_staging_root = \"{}\"",

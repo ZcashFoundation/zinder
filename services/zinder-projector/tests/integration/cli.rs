@@ -694,7 +694,7 @@ fn data_dir_and_inline_bearer_tokens_work() -> eyre::Result<()> {
 }
 
 #[test]
-fn projector_tolerates_shared_storage_and_wallet_archive_profile() -> eyre::Result<()> {
+fn projector_tolerates_shared_storage_and_wallet_profile() -> eyre::Result<()> {
     let scratch = tempdir()?;
     let custom_dir = scratch.path().join("projector-root");
     let shared_toleration = projector_command()
@@ -703,12 +703,12 @@ fn projector_tolerates_shared_storage_and_wallet_archive_profile() -> eyre::Resu
         .env("ZINDER_STORAGE__DATA_DIR", &custom_dir)
         .env("ZINDER_STORAGE__PATH", custom_dir.join("canonical"))
         .env("ZINDER_WALLET__SECONDARY_PATH", custom_dir.join("wsec"))
-        .env("ZINDER_DEPLOYMENT__PROFILE", "wallet-archive")
+        .env("ZINDER_DEPLOYMENT__PROFILE", "wallet")
         .output()?;
     assert!(shared_toleration.status.success(), "{shared_toleration:?}");
     let shared_stdout = String::from_utf8(shared_toleration.stdout)?;
     assert!(
-        shared_stdout.contains("profile = \"wallet-archive\""),
+        shared_stdout.contains("profile = \"wallet\""),
         "{shared_stdout}"
     );
     assert!(

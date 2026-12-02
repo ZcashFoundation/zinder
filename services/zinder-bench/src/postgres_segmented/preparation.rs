@@ -1161,7 +1161,7 @@ async fn fetch_window(
         .iter()
         .filter_map(|update| match update {
             SourceChainUpdate::ConnectedBlock { block, .. } => Some(block.clone()),
-            SourceChainUpdate::RevertedBlock { .. } | SourceChainUpdate::SettledTip { .. } => None,
+            SourceChainUpdate::RevertedBlock { .. } => None,
         })
         .collect())
 }

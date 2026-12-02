@@ -38,9 +38,9 @@ use crate::{
     BroadcastNodeProbe, CookieSource, CookieSourceError, DEFAULT_NODE_MAX_CONCURRENT_REQUESTS,
     JsonRpcMempoolSource, JsonRpcMempoolSourceOptions, MempoolSource, MempoolSourceAdmissionLimits,
     MempoolSourceFactory, NodeAuth, NodeCapabilities, NodeCapability, NodeHealthConfig, NodeSource,
-    NodeStorageMode, NodeTarget, ResilientClient, SourceBlock, SourceChainCursor,
-    SourceChainSegment, SourceChainSegmentLimits, SourceChainSegmentStats, SourceChainUpdate,
-    SourceError, SourceSubtreeRoot, SourceSubtreeRoots, SourceTransparentAddressBalance,
+    NodeStorageMode, NodeTarget, ResilientClient, SourceBlock, SourceChainSegment,
+    SourceChainSegmentLimits, SourceChainSegmentStats, SourceChainUpdate, SourceError,
+    SourceSubtreeRoot, SourceSubtreeRoots, SourceTransparentAddressBalance,
     SourceTransparentUnspentOutput, SourceTransparentUtxoPage, TransactionBroadcaster,
     TransparentAddressLookup, TransparentAddressRowLimit,
     UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
@@ -397,51 +397,6 @@ impl ZebraJsonRpcSource {
         default_zebra_capabilities()
     }
 
-    /// Fetches the next source-chain update after `cursor`.
-    ///
-    /// This keeps JSON-RPC catch-up behind the shared
-    /// [`SourceChainUpdate`] boundary used by source adapters.
-    /// The JSON-RPC adapter can emit connected blocks and cursor-divergence
-    /// reverts; it does not emit [`SourceChainUpdate::SettledTip`] because
-    /// Zebra JSON-RPC does not expose an ordered finality feed.
-    pub async fn fetch_chain_update_after(
-        &self,
-        cursor: SourceChainCursor,
-    ) -> Result<Option<SourceChainUpdate>, SourceError> {
-        let observed_tip_id = self.tip_id().await?;
-
-        match cursor.position() {
-            SourceChainCursorPosition::BeforeHeight(height) => {
-                if observed_tip_id.height < height {
-                    return Ok(None);
-                }
-                self.fetch_connected_block_update(height).await.map(Some)
-            }
-            SourceChainCursorPosition::AtBlock(block_id) => {
-                if observed_tip_id.height < block_id.height
-                    || (observed_tip_id.height == block_id.height
-                        && observed_tip_id.hash != block_id.hash)
-                {
-                    return Ok(Some(SourceChainUpdate::reverted_block(block_id)));
-                }
-
-                if observed_tip_id.height == block_id.height {
-                    return Ok(None);
-                }
-
-                let Some(next_height) = block_id.height.next() else {
-                    return Ok(None);
-                };
-                let next_block = self.fetch_block_at(next_height).await?;
-                if next_block.parent_hash != block_id.hash {
-                    return Ok(Some(SourceChainUpdate::reverted_block(block_id)));
-                }
-
-                Ok(Some(SourceChainUpdate::connected_block(next_block)))
-            }
-        }
-    }
-
     /// Fetches the chain checkpoint identity, block time, and commitment-tree
     /// frontiers at `height` from the node.
     ///
@@ -536,15 +491,6 @@ impl ZebraJsonRpcSource {
             block_time_seconds,
             frontiers,
         ))
-    }
-
-    async fn fetch_connected_block_update(
-        &self,
-        height: BlockHeight,
-    ) -> Result<SourceChainUpdate, SourceError> {
-        self.fetch_block_at(height)
-            .await
-            .map(SourceChainUpdate::connected_block)
     }
 
     /// Fetches the hash of the block the node's best chain holds at `height`.
