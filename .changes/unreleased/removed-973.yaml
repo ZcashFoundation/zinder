@@ -1,0 +1,7 @@
+kind: removed
+body: 'Removed the seven standalone per-role workspace binaries (`zinder-ingest`, `zinder-projector`, `zinder-materializer`, `zinder-query`, `zinder-explorer`, `zinder-compat-lightwalletd`, and `zinder-compat-cipherscan`) in favor of `zinder run <role>` (`ingest`, `projector`, `materializer`, `query`, `explorer`, `compat-lightwalletd`, and `compat-cipherscan`).'
+time: 2026-12-02T17:47:00Z
+custom:
+    Bump: minor
+    PR: "973"
+    Upgrade: compatible

@@ -23,6 +23,7 @@ mod schema;
 mod tree;
 
 use std::{
+    fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -454,6 +455,42 @@ enum LoaderSource {
     Env(Vec<(String, String)>),
 }
 
+/// Configuration sources merged once from TOML files and `ZINDER_*` environment
+/// variables.
+///
+/// Startup tracing installation deserializes `[observability]` from a
+/// [`MergedConfig`] and hands the same merged tree to
+/// [`ConfigLoader::from_merged`] so the role deserializes its [`ZinderConfig`]
+/// without reading the file or process environment a second time.
+pub struct MergedConfig {
+    tree: ConfigTree,
+}
+
+impl fmt::Debug for MergedConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MergedConfig")
+            .finish_non_exhaustive()
+    }
+}
+
+impl MergedConfig {
+    /// Deserializes the merged configuration tree as `T`.
+    pub fn deserialize<T>(&self) -> Result<T, ConfigError>
+    where
+        T: DeserializeOwned,
+    {
+        self.tree.deserialize()
+    }
+
+    /// Starts a [`ConfigLoader`] backed by these already-merged sources so
+    /// role defaults and CLI overrides can be layered without re-reading
+    /// files or environment variables.
+    pub fn into_loader(self) -> ConfigLoader {
+        ConfigLoader::from_merged(self)
+    }
+}
+
 /// Fluent layered configuration loader.
 ///
 /// Encapsulates the canonical Zinder precedence: `defaults -> file ->
@@ -463,6 +500,7 @@ enum LoaderSource {
 /// before calling [`ConfigLoader::load`] to deserialize.
 #[must_use]
 pub struct ConfigLoader {
+    base: Option<ConfigTree>,
     defaults: Vec<(String, PrimitiveValue)>,
     sources: Vec<LoaderSource>,
     overrides: Vec<(String, PrimitiveValue)>,
@@ -472,6 +510,20 @@ impl ConfigLoader {
     /// Starts a new loader with no sources or defaults.
     pub fn new() -> Self {
         Self {
+            base: None,
+            defaults: Vec::new(),
+            sources: Vec::new(),
+            overrides: Vec::new(),
+        }
+    }
+
+    /// Starts a loader backed by already-merged file and environment sources.
+    ///
+    /// Defaults added to this loader fill only keys absent from `merged`;
+    /// overrides still take highest precedence.
+    pub fn from_merged(merged: MergedConfig) -> Self {
+        Self {
+            base: Some(merged.tree),
             defaults: Vec::new(),
             sources: Vec::new(),
             overrides: Vec::new(),
@@ -590,15 +642,24 @@ impl ConfigLoader {
     where
         T: DeserializeOwned,
     {
-        let tree = self.merge_sources()?;
-        tree.deserialize()
+        self.merge_sources()?.deserialize()
     }
 
-    pub(crate) fn merge_sources(self) -> Result<ConfigTree, ConfigError> {
-        let mut tree = ConfigTree::new();
-        for (key, default_primitive) in self.defaults {
-            tree.insert_primitive_path(&key, default_primitive, false)?;
-        }
+    /// Merges the configured defaults, TOML files, environment entries, and
+    /// overrides into a reusable [`MergedConfig`] without deserializing yet.
+    pub fn merge_sources(self) -> Result<MergedConfig, ConfigError> {
+        let mut tree = if let Some(mut existing) = self.base {
+            for (key, default_primitive) in self.defaults.into_iter().rev() {
+                existing.insert_default_path(&key, default_primitive)?;
+            }
+            existing
+        } else {
+            let mut fresh = ConfigTree::new();
+            for (key, default_primitive) in self.defaults {
+                fresh.insert_primitive_path(&key, default_primitive, false)?;
+            }
+            fresh
+        };
         for source in self.sources {
             match source {
                 LoaderSource::File(path) => tree.merge_toml_file(&path)?,
@@ -608,7 +669,7 @@ impl ConfigLoader {
         for (key, override_primitive) in self.overrides {
             tree.insert_primitive_path(&key, override_primitive, true)?;
         }
-        Ok(tree)
+        Ok(MergedConfig { tree })
     }
 }
 
@@ -1202,6 +1263,92 @@ mod tests {
                 }) if original_name == name
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn merged_config_preserves_precedence_and_strict_unknown_field_checks()
+    -> Result<(), ConfigError> {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        let toml_path = dir.path().join("single-pass.toml");
+        std::fs::write(
+            &toml_path,
+            concat!(
+                "[network]\nname = \"zcash-testnet\"\n",
+                "[ops]\nlisten_addr = \"127.0.0.1:9991\"\n",
+                "[observability]\nsampling_rate = 0.5\n",
+            ),
+        )
+        .map_err(|err| ConfigError::invalid(err.to_string()))?;
+
+        let merged = ConfigLoader::new()
+            .with_file(Some(toml_path.clone()))
+            .with_zinder_env_from_map([(
+                "ZINDER_SECURITY__ALLOW_PUBLIC_BIND".to_owned(),
+                "true".to_owned(),
+            )])?
+            .merge_sources()?;
+
+        // File can be removed after merge_sources because the merged tree is reused.
+        std::fs::remove_file(&toml_path).map_err(|err| ConfigError::invalid(err.to_string()))?;
+
+        let loaded: ZinderConfig = merged
+            .into_loader()
+            .with_ops_section(RuntimeService::Query)?
+            .with_security_section()?
+            .with_override_if("network.name", Some("zcash-regtest"))?
+            .load()?;
+        assert_eq!(loaded.network.name.as_deref(), Some("zcash-regtest"));
+        assert_eq!(
+            loaded.ops.listen_addr,
+            Toggle::Enabled(parse_socket_addr("ops.listen_addr", "127.0.0.1:9991")?)
+        );
+        assert_eq!(loaded.security.allow_public_bind, Some(true));
+        assert_eq!(loaded.observability.sampling_rate, Some(0.5));
+
+        let unknown_merged = ConfigLoader::new()
+            .with_zinder_env_from_map([("ZINDER_BOGUS__KEY".to_owned(), "1".to_owned())])?
+            .merge_sources()?;
+        let rejected = unknown_merged
+            .into_loader()
+            .with_ops_section(RuntimeService::Query)?
+            .with_security_section()?
+            .load::<ZinderConfig>();
+        assert!(matches!(
+            rejected,
+            Err(ConfigError::RejectedEnvVar {
+                ref original_name,
+                ..
+            }) if original_name == "ZINDER_BOGUS__KEY"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn merged_config_debug_redacts_all_toml_and_env_values() -> Result<(), ConfigError> {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        let toml_path = dir.path().join("secrets.toml");
+        let toml_secret = "super-secret-toml-password-value";
+        let env_secret = "super-secret-env-token-value";
+        std::fs::write(
+            &toml_path,
+            format!(
+                "[node]\njson_rpc_addr = \"http://127.0.0.1:8232\"\nrpc_password = \"{toml_secret}\"\n"
+            ),
+        )
+        .map_err(|err| ConfigError::invalid(err.to_string()))?;
+
+        let merged = ConfigLoader::new()
+            .with_file(Some(toml_path))
+            .with_zinder_env_from_map([(
+                "ZINDER_NODE__RPC_COOKIE_INLINE".to_owned(),
+                env_secret.to_owned(),
+            )])?
+            .merge_sources()?;
+        let rendered = format!("{merged:?}");
+        assert!(!rendered.contains(toml_secret));
+        assert!(!rendered.contains(env_secret));
+        assert!(rendered.contains("MergedConfig"));
         Ok(())
     }
 }

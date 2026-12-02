@@ -17,7 +17,7 @@ Zinder is a service-oriented Zcash indexer. Architecture, vocabulary, and bounda
 
 ## Unified Binary & Release Packaging
 
-`services/zinder` provides the unified `zinder` CLI (`zinder serve`, `zinder index`, `zinder run <role>`, `zinder snapshot`, `zinder backup`, `zinder config <print|validate>`, and `zinder healthcheck`). Release packaging emits one archive binary (`bin/zinder`) and one distroless OCI image (`ghcr.io/zcashfoundation/zinder`, `USER 10001:10001`). Runtime presets are `light-wallet`, `wallet` (default), and `explorer` (with optional `--full-blocks` / `storage.full_blocks = true`). Individual role crates (`zinder-ingest`, `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-compat-cipherscan`) remain as libraries and thin binary wrappers. Deployment uses zero-TOML `ZINDER_*` environment variables (`[storage].data_dir` path derivation, inline `*_PEM` TLS), with optional `--config` TOML files tolerating sibling service sections.
+`services/zinder` provides the unified `zinder` CLI (`zinder serve`, `zinder index`, `zinder run <role>`, `zinder snapshot`, `zinder backup`, `zinder config <print|validate>`, and `zinder healthcheck`). Release packaging emits one archive binary (`bin/zinder`) and one distroless OCI image (`ghcr.io/zcashfoundation/zinder`, `USER 10001:10001`). Runtime presets are `light-wallet`, `wallet` (default), and `explorer` (with optional `--full-blocks` / `storage.full_blocks = true`). Individual role crates (`zinder-ingest`, `zinder-projector`, `zinder-materializer`, `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-compat-cipherscan`) remain as libraries invoked via `zinder run <role>`. Deployment uses zero-TOML `ZINDER_*` environment variables (`[storage].data_dir` path derivation, inline `*_PEM` TLS), with optional `--config` TOML files tolerating sibling service sections.
 
 Before changing public types, storage layouts, protocol bytes, or service boundaries, read the relevant doc above and amend it in the same change.
 
@@ -254,7 +254,7 @@ Practical effects:
 
 - Always use `?` and typed errors; never `unwrap()`/`expect()`, even in tests.
 - Every public item needs a doc comment. `#[allow(..., reason = "...")]` requires the `reason =` field.
-- Use `eprintln!`/`println!` only in CLI `main`/`run` paths, behind an explicit `#[allow(clippy::print_stderr, clippy::print_stdout, reason = "...")]` block (see `services/zinder-ingest/src/main.rs`).
+- Use `eprintln!`/`println!` only in CLI `main`/`run` paths, behind an explicit `#[allow(clippy::print_stderr, clippy::print_stdout, reason = "...")]` block (see `crates/zinder-runtime/src/role_process.rs` and `services/zinder/src/main.rs`).
 - Library crates use per-boundary `thiserror` enums. Binaries may use `anyhow` only at `main.rs`. Public domain crates must not expose `tonic::Status`, `rocksdb::*`, `jsonrpsee::core::ClientError`, `reqwest::Error`, or transport-specific errors.
 - Use `#[non_exhaustive]` for public enums expected to gain variants.
 - Supported build targets must have a pointer width of at least 32 bits; `zinder-core` enforces this so infallible `u32` to `usize` conversions stay honest.

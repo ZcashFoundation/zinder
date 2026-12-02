@@ -515,7 +515,9 @@ fn node_cli_flag_and_unknown_sections_are_rejected_while_sibling_node_is_tolerat
 }
 
 fn projector_command() -> Command {
-    Command::new(zinder_testkit::bin_exe!("zinder-projector"))
+    let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
+    command.args(["run", "projector"]);
+    command
 }
 
 fn path_str(path: &Path) -> eyre::Result<&str> {

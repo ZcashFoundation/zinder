@@ -33,10 +33,6 @@ zinder-runtime.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true
 
-[[bin]]
-name = "zinder-explorer"
-path = "src/bin/zinder-explorer/main.rs"
-
 [lints]
 workspace = true
 

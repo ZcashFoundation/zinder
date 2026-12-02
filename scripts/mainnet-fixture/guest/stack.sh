@@ -113,9 +113,15 @@ T
   } > "$cfg/$role.toml"
 done
 declare -A exe=([ingest]=zinder-ingest [projector]=zinder-projector [query]=zinder-query [compat]=zinder-compat-lightwalletd)
+declare -A run_role=([ingest]=ingest [projector]=projector [query]=query [compat]=compat-lightwalletd)
 declare -A cpus=([ingest]=${CPU_INGEST:-2-3} [projector]=${CPU_PROJECTOR:-2-3} [query]=${CPU_QUERY:-4-5} [compat]=${CPU_COMPAT:-4-5})
 for role in ingest projector query compat; do
   after=""; [[ $role != ingest ]] && after="zfx-$name-ingest.service"
+  if [[ -x "$bin/zinder" ]]; then
+    exec_start="$bin/zinder run ${run_role[$role]} --config $cfg/$role.toml"
+  else
+    exec_start="$bin/${exe[$role]} --config $cfg/$role.toml"
+  fi
   cat > /etc/systemd/system/zfx-$name-$role.service <<U
 [Unit]
 Description=zfx $name $role
@@ -124,7 +130,7 @@ After=network-online.target $after
 Type=simple
 User=zinder
 Group=zinder
-ExecStart=$bin/${exe[$role]} --config $cfg/$role.toml
+ExecStart=$exec_start
 Restart=no
 LimitNOFILE=65536
 AllowedCPUs=${cpus[$role]}

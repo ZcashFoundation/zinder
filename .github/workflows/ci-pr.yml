@@ -376,7 +376,7 @@ jobs:
       - name: Verify paired wallet reader measurement
         run: |
           python3 -B scripts/test-wallet-reader-comparison.py \
-            --reader "${NEXTEST_EXTRACTED}/target/debug/zinder-compat-lightwalletd" \
+            --reader "${NEXTEST_EXTRACTED}/target/debug/zinder" \
             --bench "${NEXTEST_EXTRACTED}/target/debug/zinder-bench" \
             --writer "${RUNNER_TEMP}/nextest-archive/wallet-reader-fixture"
 

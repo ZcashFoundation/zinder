@@ -18,8 +18,7 @@ use parking_lot::RwLock;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::{
-    Code, Request, Response, Status, codec::CompressionEncoding,
-    service::interceptor::InterceptedService,
+    Request, Response, Status, codec::CompressionEncoding, service::interceptor::InterceptedService,
 };
 use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations, wire::encode_zinder_native_chain_name,
@@ -1997,39 +1996,13 @@ pub fn describe_request_metrics() {
 /// [`record_rpc_request`].
 ///
 /// Explorer handlers return [`tonic::Status`] directly, so the
-/// `error_class` vocabulary is the tonic [`Code`] name. When the explorer
-/// grows a typed domain-error type, swap [`status_error_class`] for a
-/// domain-aware mapper to keep labels aligned with operator dashboards.
+/// `error_class` vocabulary is the tonic [`Code`](tonic::Code) name via
+/// [`zinder_runtime::status_error_class`].
 fn record_explorer_request(operation: &'static str, elapsed: Duration, error: Option<&Status>) {
     let outcome = error.map_or(RpcOutcome::Ok, |status| RpcOutcome::Error {
-        class: status_error_class(status),
+        class: zinder_runtime::status_error_class(status),
     });
     record_rpc_request(EXPLORER_RPC_METRICS, operation, elapsed, outcome);
-}
-
-/// Maps a `tonic::Status::code()` to the short string label operational
-/// dashboards filter on. Mirrors `zinder-query`'s `query_error_class` so the
-/// query boundaries share one vocabulary.
-fn status_error_class(status: &Status) -> &'static str {
-    match status.code() {
-        Code::Ok => "none",
-        Code::Cancelled => "cancelled",
-        Code::InvalidArgument => "invalid_argument",
-        Code::DeadlineExceeded => "deadline_exceeded",
-        Code::NotFound => "not_found",
-        Code::AlreadyExists => "already_exists",
-        Code::PermissionDenied => "permission_denied",
-        Code::ResourceExhausted => "resource_exhausted",
-        Code::FailedPrecondition => "failed_precondition",
-        Code::Aborted => "aborted",
-        Code::OutOfRange => "out_of_range",
-        Code::Unimplemented => "unimplemented",
-        Code::Internal => "internal",
-        Code::Unavailable => "unavailable",
-        Code::DataLoss => "data_loss",
-        Code::Unauthenticated => "unauthenticated",
-        Code::Unknown => "unknown",
-    }
 }
 
 #[cfg(test)]
@@ -2040,6 +2013,7 @@ mod tests {
     )]
 
     use tempfile::{TempDir, tempdir};
+    use tonic::Code;
     use tonic_types::StatusExt as _;
     use zinder_core::{BlockHash, BlockHeight, ChainEpochId};
     use zinder_materialized_views::{

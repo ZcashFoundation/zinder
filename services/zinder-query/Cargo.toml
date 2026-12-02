@@ -40,10 +40,6 @@ zinder-store.workspace = true
 zinder-wallet-projection.workspace = true
 zinder-wallet-rocksdb.workspace = true
 
-[[bin]]
-name = "zinder-query"
-path = "src/bin/zinder-query/main.rs"
-
 [lints]
 workspace = true
 

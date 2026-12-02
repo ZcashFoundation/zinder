@@ -1,7 +1,7 @@
 //! Configuration loading for the `zinder-ingest` runtime.
 //!
 //! [`IngestCommandConfig`] resolves the phase-driven ingest loop's input
-//! (`zinder-ingest --config X` default invocation and `zinder-ingest probe`).
+//! (`zinder run ingest --config X` default invocation and `zinder run ingest probe`).
 
 use std::{
     net::SocketAddr,
@@ -174,12 +174,17 @@ pub fn load_ingest_config(
     load_ingest_config_with_env(config_path, overrides, std::env::vars())
 }
 
+/// Loads and validates the phase-driven ingest configuration from already-merged
+/// file and environment sources without re-reading them.
+pub fn load_ingest_config_from_merged(
+    merged: zinder_runtime::MergedConfig,
+    overrides: IngestConfigOverrides,
+) -> Result<IngestCommandConfig, IngestConfigError> {
+    load_ingest_config_from_loader(merged.into_loader(), overrides)
+}
+
 /// Loads and validates the phase-driven ingest configuration using explicit
 /// `ZINDER_*` environment pairs.
-#[allow(
-    clippy::too_many_lines,
-    reason = "the override chain is one auditable list of TOML keys; splitting it into helpers would scatter the precedence contract across multiple sites."
-)]
 pub fn load_ingest_config_with_env<I>(
     config_path: Option<PathBuf>,
     overrides: IngestConfigOverrides,
@@ -188,11 +193,23 @@ pub fn load_ingest_config_with_env<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let raw_config: ZinderConfig = ConfigLoader::new()
+    let loader = ConfigLoader::new()
+        .with_file(config_path)
+        .with_zinder_env_from_map(environment)?;
+    load_ingest_config_from_loader(loader, overrides)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the override chain is one auditable list of TOML keys; splitting it into helpers would scatter the precedence contract across multiple sites."
+)]
+fn load_ingest_config_from_loader(
+    loader: ConfigLoader,
+    overrides: IngestConfigOverrides,
+) -> Result<IngestCommandConfig, IngestConfigError> {
+    let raw_config: ZinderConfig = loader
         .with_ops_section(RuntimeService::Ingest)?
         .with_security_section()?
-        .with_file(config_path)
-        .with_zinder_env_from_map(environment)?
         .with_override_if("network.name", overrides.network)?
         .with_override_if("ingest.source", overrides.node_source)?
         .with_override_if("node.json_rpc_addr", overrides.json_rpc_addr)?

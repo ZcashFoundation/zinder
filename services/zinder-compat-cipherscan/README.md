@@ -2,7 +2,7 @@
 
 `zinder-compat-cipherscan` serves Cipherscan's REST and WebSocket API from Zinder's `ExplorerQuery` and `WalletQuery` services, so the Cipherscan frontend can use Zinder without changes. It opens no storage and keeps only bounded in-memory caches.
 
-The adapter is optional, and you build it from the workspace. It needs a running `zinder-explorer` (with `zinder-materializer` building its views) and a reachable `zinder-query`. The [coverage matrix](../../docs/architecture/cipherscan-adapter.md#coverage-matrix) lists what each Cipherscan route returns; check it before deploying.
+The adapter is optional; it runs via `zinder serve --preset explorer` or `zinder run compat-cipherscan` from the unified `zinder` binary. It needs a running `zinder-explorer` (with `zinder-materializer` building its views) and a reachable `zinder-query`. The [coverage matrix](../../docs/architecture/cipherscan-adapter.md#coverage-matrix) lists what each Cipherscan route returns; check it before deploying.
 
 ## Run it
 
@@ -27,7 +27,7 @@ The values shown for the listeners and endpoints are the defaults. The price end
 Start the adapter after both gRPC endpoints are up, because it connects to them before it starts listening:
 
 ```bash
-cargo run --release -p zinder-compat-cipherscan -- --config /etc/zinder/cipherscan.toml
+zinder run compat-cipherscan --config /etc/zinder/cipherscan.toml
 ```
 
 The adapter refuses a public listen address unless `security.allow_public_bind = true`. TLS termination, client authentication, rate limits, and quotas belong in your proxy, so put public traffic behind one ([Service operations](../../docs/architecture/service-operations.md#security-boundary)). The optional bearer token is sent to both Zinder gRPC endpoints.

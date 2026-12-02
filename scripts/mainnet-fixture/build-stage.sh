@@ -5,9 +5,9 @@
 # Fixture hosts have no internet egress, so everything they run comes from here.
 #
 # Usage: build-stage.sh --binaries DIR --out FILE.tar.zst [--upload gs://BUCKET/PATH.tar.zst]
-#   DIR holds zinder-ingest, zinder-projector, zinder-query,
-#   zinder-compat-lightwalletd, and zinder-explorer, for example the
-#   `release-binaries` target of deploy/Dockerfile exported with buildx.
+#   DIR holds the unified `zinder` binary (or legacy standalone role binaries
+#   `zinder-ingest`, `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd`,
+#   and `zinder-explorer` when reproducing a historical pinned release).
 set -euo pipefail
 
 # Zebra 7.1.0, the node runtime pinned in CLAUDE.md and the live lanes.
@@ -34,10 +34,14 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 stage=$work/zfx-stage
 mkdir -p "$stage/bin" "$stage/tools" "$stage/guest" "$stage/proto-all"
 
-for b in zinder-ingest zinder-projector zinder-query zinder-compat-lightwalletd zinder-explorer; do
-  install -m 0755 "$binaries/$b" "$stage/bin/$b"
-done
-(cd "$stage/bin" && sha256sum zinder-* > "$stage/binaries.sha256")
+if [[ -x "$binaries/zinder" ]]; then
+  install -m 0755 "$binaries/zinder" "$stage/bin/zinder"
+else
+  for b in zinder-ingest zinder-projector zinder-query zinder-compat-lightwalletd zinder-explorer; do
+    install -m 0755 "$binaries/$b" "$stage/bin/$b"
+  done
+fi
+(cd "$stage/bin" && sha256sum zinder* > "$stage/binaries.sha256")
 
 timeout -k 10 1800 docker pull -q "$ZEBRA_IMAGE" >/dev/null
 cid=$(docker create "$ZEBRA_IMAGE")

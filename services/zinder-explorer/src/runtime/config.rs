@@ -138,6 +138,15 @@ pub fn load_explorer_config(
     load_explorer_config_with_env(config_path, overrides, std::env::vars())
 }
 
+/// Loads and validates explorer configuration from already-merged file and
+/// environment sources without re-reading them.
+pub fn load_explorer_config_from_merged(
+    merged: zinder_runtime::MergedConfig,
+    overrides: ExplorerConfigOverrides,
+) -> Result<ExplorerConfig, ExplorerConfigError> {
+    load_explorer_config_from_loader(merged.into_loader(), overrides)
+}
+
 /// Loads and validates explorer configuration using explicit `ZINDER_*`
 /// environment pairs.
 pub fn load_explorer_config_with_env<I>(
@@ -148,11 +157,19 @@ pub fn load_explorer_config_with_env<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let raw: ZinderConfig = ConfigLoader::new()
+    let loader = ConfigLoader::new()
+        .with_file(config_path)
+        .with_zinder_env_from_map(environment)?;
+    load_explorer_config_from_loader(loader, overrides)
+}
+
+fn load_explorer_config_from_loader(
+    loader: ConfigLoader,
+    overrides: ExplorerConfigOverrides,
+) -> Result<ExplorerConfig, ExplorerConfigError> {
+    let raw: ZinderConfig = loader
         .with_ops_section(RuntimeService::Explorer)?
         .with_security_section()?
-        .with_file(config_path)
-        .with_zinder_env_from_map(environment)?
         .with_override_if("network.name", overrides.network)?
         .with_override_path_if("storage.path", overrides.storage_path)?
         .with_override_path_if("storage.secondary_path", overrides.secondary_path)?

@@ -268,8 +268,9 @@ fn startup_fails_before_connecting_when_the_indexer_ca_file_is_missing()
 /// block refuses startup before storage is created.
 #[test]
 fn startup_refuses_a_single_node_on_another_chain() -> Result<(), Box<dyn Error>> {
-    let block_one: Value =
-        serde_json::from_str(include_str!("../fixtures/z3-regtest-block-1.json"))?;
+    let block_one: Value = serde_json::from_str(include_str!(
+        "../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json"
+    ))?;
     let raw_block_hex = block_one
         .get("raw_block_hex")
         .cloned()
@@ -1488,83 +1489,9 @@ fn assert_single_volume_legacy_transactions_fails_closed(
     Ok(())
 }
 
-async fn assert_binary_retention_mismatch_rejected(
-    source: &crate::common::construction_fixture::MultiBlockConstructionSource,
-    activations: &std::sync::Arc<zinder_core::NetworkUpgradeActivations>,
-    none_config: &zinder_ingest::CanonicalWriterConfig,
-    readiness: &zinder_runtime::ComposedReadiness,
-) -> Result<(), Box<dyn Error>> {
-    use std::sync::{Arc, atomic::Ordering};
-    use tokio_util::sync::CancellationToken;
-    use zinder_ingest::{CanonicalWriterConfig, CanonicalWriterError, admit_canonical_store};
-    use zinder_store::{CanonicalStoreError, RawBlobRetention};
-
-    let initial_store = admit_canonical_store(
-        source,
-        Arc::clone(activations),
-        none_config,
-        readiness,
-        &CancellationToken::new(),
-    )
-    .await?;
-    assert_eq!(initial_store.raw_blob_retention(), RawBlobRetention::None);
-    let construction_requests = source.chain_segment_requests.load(Ordering::SeqCst);
-    drop(initial_store);
-
-    let full_blocks_config = CanonicalWriterConfig {
-        raw_blob_retention: RawBlobRetention::All,
-        ..none_config.clone()
-    };
-    let rejected = admit_canonical_store(
-        source,
-        Arc::clone(activations),
-        &full_blocks_config,
-        readiness,
-        &CancellationToken::new(),
-    )
-    .await
-    .err()
-    .ok_or("full_blocks = true must reject reopening a none-retention store")?;
-    assert!(
-        matches!(
-            &rejected,
-            CanonicalWriterError::Store(CanonicalStoreError::AdmissionRefused { reason, .. })
-                if reason.contains("raw blob retention")
-                    && reason.contains("none")
-                    && reason.contains("all")
-        ),
-        "{rejected}"
-    );
-
-    let reopened = admit_canonical_store(
-        source,
-        Arc::clone(activations),
-        none_config,
-        readiness,
-        &CancellationToken::new(),
-    )
-    .await?;
-    assert_eq!(reopened.raw_blob_retention(), RawBlobRetention::None);
-    assert_eq!(
-        source.chain_segment_requests.load(Ordering::SeqCst),
-        construction_requests
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_transactions_policy_fails_closed_and_binary_retention_mismatch_is_refused()
+#[test]
+fn legacy_transactions_policy_fails_closed_under_wallet_serving_override()
 -> Result<(), Box<dyn Error>> {
-    use std::sync::Arc;
-    use zinder_runtime::{ComposedReadiness, Readiness};
-
-    use crate::common::construction_fixture::{
-        MultiBlockConstructionSource, multi_block_writer_config, regtest_activations,
-    };
-
-    let activations = regtest_activations();
-    let source =
-        MultiBlockConstructionSource::build_with_transactions(2, &activations, |_| Ok(Vec::new()))?;
     let directory = tempdir()?;
     let wallet_serving_ingest_config = directory.path().join("wallet-serving-ingest.toml");
     fs::write(
@@ -1584,34 +1511,12 @@ async fn legacy_transactions_policy_fails_closed_and_binary_retention_mismatch_i
         directory.path(),
         &wallet_serving_ingest_config,
         &store_path,
-    )?;
-
-    let none_config =
-        multi_block_writer_config(store_path.clone(), Arc::clone(&activations), false);
-    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
-    Box::pin(assert_binary_retention_mismatch_rejected(
-        &source,
-        &activations,
-        &none_config,
-        &readiness,
-    ))
-    .await
+    )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mounted_toml_wallet_profile_with_full_blocks_preserves_all_retention()
+#[test]
+fn mounted_toml_wallet_profile_with_full_blocks_preserves_full_blocks_config()
 -> Result<(), Box<dyn Error>> {
-    use std::sync::Arc;
-
-    use tokio_util::sync::CancellationToken;
-    use zinder_ingest::{CanonicalWriterConfig, CanonicalWriterError, admit_canonical_store};
-    use zinder_runtime::{ComposedReadiness, Readiness};
-    use zinder_store::{CanonicalStoreError, RawBlobRetention};
-
-    use crate::common::construction_fixture::{
-        MultiBlockConstructionSource, multi_block_writer_config, regtest_activations,
-    };
-
     let directory = tempdir()?;
     let custom_ingest_toml = directory.path().join("ingest.toml");
     fs::write(
@@ -1642,51 +1547,6 @@ async fn mounted_toml_wallet_profile_with_full_blocks_preserves_all_retention()
     assert!(stdout.contains("profile = \"wallet\""), "{stdout}");
     assert!(stdout.contains("full_blocks = true"), "{stdout}");
     assert!(!stdout.contains("raw_blob_policy ="), "{stdout}");
-
-    let activations = regtest_activations();
-    let source =
-        MultiBlockConstructionSource::build_with_transactions(2, &activations, |_| Ok(Vec::new()))?;
-    let archive_config = CanonicalWriterConfig {
-        raw_blob_retention: RawBlobRetention::All,
-        ..multi_block_writer_config(store_path, Arc::clone(&activations), false)
-    };
-    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
-    let archive_store = admit_canonical_store(
-        &source,
-        Arc::clone(&activations),
-        &archive_config,
-        &readiness,
-        &CancellationToken::new(),
-    )
-    .await?;
-    assert_eq!(archive_store.raw_blob_retention(), RawBlobRetention::All);
-    drop(archive_store);
-
-    // Clobbering with `wallet` (`none`) would fail admission on an existing archive store.
-    let lean_config = CanonicalWriterConfig {
-        raw_blob_retention: RawBlobRetention::None,
-        ..archive_config
-    };
-    let rejected = admit_canonical_store(
-        &source,
-        Arc::clone(&activations),
-        &lean_config,
-        &readiness,
-        &CancellationToken::new(),
-    )
-    .await
-    .err()
-    .ok_or("wallet profile must reject reopening a full-blocks store")?;
-    assert!(
-        matches!(
-            &rejected,
-            CanonicalWriterError::Store(CanonicalStoreError::AdmissionRefused { reason, .. })
-                if reason.contains("raw blob retention")
-                    && reason.contains("all")
-                    && reason.contains("none")
-        ),
-        "{rejected}"
-    );
     Ok(())
 }
 

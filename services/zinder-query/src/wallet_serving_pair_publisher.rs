@@ -43,7 +43,6 @@ use std::{
 use crate::{
     AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
     WalletServingAdmissionError, WalletServingReadPair,
-    ingest_control::wallet_ingest_control_request,
     node_broadcast::{STALE_VERIFICATION_RETRY, VerificationBasis},
     wallet_serving_pair::{
         CanonicalAdmission, EpochPinRetention, SlotSignals, WalletServingPairSlot,
@@ -57,10 +56,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::Network;
 use zinder_proto::{
     v1::{
-        ingest::{
-            CanonicalWriterFence, CanonicalWriterStatusRequest, CanonicalWriterStatusResponse,
-            canonical_control_client::CanonicalControlClient,
-        },
+        ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse},
         ops::ReorgWindowExceededDetail,
     },
     wire::canonical_writer_fence_message,
@@ -2068,20 +2064,18 @@ impl<T: ?Sized> GenerationLease<T> {
 /// Narrow authenticated reader used only to bind a secondary candidate to the
 /// canonical writer at the service boundary immediately before publication.
 struct CanonicalWriterStatusClient {
-    client: CanonicalControlClient<AuthenticatedChannel>,
+    client: zinder_runtime::CanonicalWriterStatusClient,
 }
 
 impl CanonicalWriterStatusClient {
     fn from_admitted(ingest_control: &AdmittedIngestControl) -> Self {
-        Self {
-            client: CanonicalControlClient::new(ingest_control.channel()),
-        }
+        Self::from_channel(ingest_control.channel())
     }
 
-    #[cfg(test)]
     fn from_channel(channel: AuthenticatedChannel) -> Self {
         Self {
-            client: CanonicalControlClient::new(channel),
+            client: zinder_runtime::CanonicalWriterStatusClient::from_channel(channel)
+                .with_request_timeout(crate::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT),
         }
     }
 
@@ -2089,11 +2083,8 @@ impl CanonicalWriterStatusClient {
         let started_at = Instant::now();
         let outcome = self
             .client
-            .writer_status(wallet_ingest_control_request(
-                CanonicalWriterStatusRequest {},
-            ))
+            .fetch()
             .await
-            .map(tonic::Response::into_inner)
             .map_err(WalletServingPairError::WriterStatusRpc);
         metrics::histogram!(
             "zinder_wallet_serving_writer_status_duration_seconds",
@@ -2458,12 +2449,12 @@ mod tests {
         missing_table_file_reported, refresh_failure_is_routine_lag,
         refresh_failure_not_ready_cause, refresh_failure_retains_attested_pair,
         spawn_wallet_ingest_control_readiness_probe, spawn_wallet_node_probe,
-        wallet_ingest_control_request, wallet_source_writer_fence,
+        wallet_source_writer_fence,
     };
     use crate::{
         AdmittedIngestControl, NativeWalletEndpointCapabilities, RocksDbCanonicalReader,
         RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter,
-        WalletServingQuery,
+        WalletServingQuery, ingest_control::wallet_ingest_control_request,
     };
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixture,

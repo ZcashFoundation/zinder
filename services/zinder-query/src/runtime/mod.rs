@@ -3,23 +3,17 @@
 pub mod config;
 mod grpc_healthcheck;
 
-use std::{
-    ffi::OsString,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
-    OpsHealthcheckArgs, OpsServerError, Readiness, RuntimeService, RuntimeSupervisionError,
-    StartupPhase, SupervisedRuntime, SupervisedTasks, TracingSubscriberError,
-    guard_public_grpc_bind, host_cpu_meets_compiled_baseline,
-    host_cpu_meets_pasta_backend_baseline, install_metrics_recorder_for_service,
-    install_tracing_subscriber, section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
+    MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand, RoleProcess,
+    RuntimeService, RuntimeSupervisionError, StartupPhase, SupervisedRuntime, SupervisedTasks,
+    guard_public_grpc_bind, install_metrics_recorder_for_service, load_role_config,
+    run_role_process, spawn_ops_endpoint_for,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
@@ -104,9 +98,43 @@ pub enum Command {
     },
 }
 
-/// Runs the standalone `zinder-query` CLI from process arguments.
-pub async fn main_from_env(binary_name: &str) -> ExitCode {
-    dispatch_cli(binary_name, Cli::try_parse(), true).await
+struct QueryRole;
+
+impl RoleProcess for QueryRole {
+    type Cli = Cli;
+    type Subcommand = SocketAddr;
+    type Error = QueryConfigError;
+
+    const SERVICE: RuntimeService = RuntimeService::Query;
+
+    fn classify(mut cli: Cli) -> RoleCommand<Cli, SocketAddr> {
+        match cli.command.take() {
+            Some(Command::Healthcheck(args)) => RoleCommand::Healthcheck {
+                args,
+                config_path: cli.config_path,
+            },
+            Some(Command::GrpcHealthcheck { addr }) => RoleCommand::CustomNoTracing(addr),
+            None if cli.print_config => RoleCommand::PrintConfig(cli),
+            None => {
+                let config_path = cli.config_path.clone();
+                RoleCommand::Serve { cli, config_path }
+            }
+        }
+    }
+
+    fn render_config(cli: Cli) -> Result<String, QueryConfigError> {
+        let config_path = cli.config_path.clone();
+        config::load_query_config(config_path, cli.into())
+            .and_then(|query_config| config::query_config_toml(&query_config))
+    }
+
+    async fn run_custom_no_tracing(addr: SocketAddr) -> ExitCode {
+        grpc_healthcheck::run(addr).await
+    }
+
+    async fn serve(cli: Cli, merged: MergedConfig) -> Result<(), QueryConfigError> {
+        run_query(cli, merged).await
+    }
 }
 
 /// Runs this role as the process entry point, owning its tracing subscriber.
@@ -115,40 +143,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    dispatch_cli(binary_name, Cli::try_parse_from(args), true).await
-}
-
-/// Runs this role from explicit arguments using the caller's tracing subscriber.
-pub async fn run_from_args<I, T>(binary_name: &str, args: I) -> ExitCode
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    dispatch_cli(binary_name, Cli::try_parse_from(args), false).await
-}
-
-async fn dispatch_cli(
-    binary_name: &str,
-    parsed: Result<Cli, clap::Error>,
-    owns_process_tracing: bool,
-) -> ExitCode {
-    let cli = match parsed {
-        Ok(cli) => cli,
-        Err(error) => return print_clap_error(&error),
-    };
-    if let Some(command) = &cli.command {
-        return match command {
-            Command::Healthcheck(healthcheck) => {
-                run_healthcheck(binary_name, healthcheck, cli.config_path.as_deref())
-            }
-            Command::GrpcHealthcheck { addr } => grpc_healthcheck::run(*addr).await,
-        };
-    }
-    if owns_process_tracing {
-        run_with_process_tracing(binary_name, cli).await
-    } else {
-        run_parsed_cli(cli).await
-    }
+    run_role_process::<QueryRole, _, _>(binary_name, args).await
 }
 
 /// Supervises the native `WalletQuery` server inside a parent runtime such as `zinder serve`.
@@ -184,71 +179,9 @@ pub async fn serve_supervised(
     outcome
 }
 
-async fn run_with_process_tracing(binary_name: &str, cli: Cli) -> ExitCode {
-    if cli.print_config {
-        if let Err(error) = install_tracing_subscriber() {
-            return emit_tracing_subscriber_error(binary_name, &error);
-        }
-        return run_parsed_cli(cli).await;
-    }
-    let tracing = match zinder_runtime::install_runtime_tracing_subscriber(
-        RuntimeService::Query,
-        cli.config_path.as_deref(),
-    ) {
-        Ok(tracing) => tracing,
-        Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
-    };
-    let exit = run_parsed_cli(cli).await;
-    tracing.shutdown().await;
-    exit
-}
-
-async fn run_parsed_cli(cli: Cli) -> ExitCode {
-    if !host_cpu_meets_compiled_baseline() {
-        return ExitCode::FAILURE;
-    }
-    if !host_cpu_meets_pasta_backend_baseline() {
-        return ExitCode::FAILURE;
-    }
-    if cli.print_config {
-        return print_config(cli);
-    }
-    match run_query(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-#[allow(
-    clippy::print_stdout,
-    reason = "--print-config is a structured TOML data dump, not a log event"
-)]
-fn print_config(cli: Cli) -> ExitCode {
-    let config_path = cli.config_path.clone();
-    let rendered = config::load_query_config(config_path, cli.into())
-        .and_then(|query_config| config::query_config_toml(&query_config));
-    match rendered {
-        Ok(rendered) => {
-            println!("{rendered}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-async fn run_query(cli: Cli) -> Result<(), QueryConfigError> {
-    let load_config_phase = StartupPhase::LoadConfig.start();
-    let config_path = cli.config_path.clone();
-    let query_config = match config::load_query_config(config_path, cli.into()) {
-        Ok(query_config) => {
-            load_config_phase.complete();
-            query_config
-        }
-        Err(error) => {
-            load_config_phase.fail(&error);
-            return Err(error);
-        }
-    };
+async fn run_query(cli: Cli, merged: MergedConfig) -> Result<(), QueryConfigError> {
+    let query_config =
+        load_role_config(|| config::load_query_config_from_merged(merged, cli.into()))?;
 
     if let Some(tls) = &query_config.tls {
         tls.prepare_reload_signal()?;
@@ -502,53 +435,6 @@ fn build_node_broadcast(
         "transaction broadcast enabled through each node endpoint once it passes first-contact verification"
     );
     Ok(Some(nodes))
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "the container runtime records the healthcheck's stderr as its failure reason"
-)]
-fn run_healthcheck(
-    binary_name: &str,
-    healthcheck: &OpsHealthcheckArgs,
-    config_path: Option<&Path>,
-) -> ExitCode {
-    match healthcheck.run(config_path, default_ops_listen_addr(RuntimeService::Query)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{binary_name}: healthcheck failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "no tracing subscriber is installed, so stderr is the only channel left"
-)]
-fn emit_tracing_subscriber_error(binary_name: &str, error: &TracingSubscriberError) -> ExitCode {
-    eprintln!("{binary_name}: {error}");
-    ExitCode::FAILURE
-}
-
-fn print_clap_error(error: &clap::Error) -> ExitCode {
-    let exit_code = if error.exit_code() == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
-    };
-    let _ = error.print();
-    exit_code
-}
-
-fn emit_runtime_error(error: &QueryConfigError) -> ExitCode {
-    tracing::error!(
-        target: "zinder::query",
-        event = "query_run_failed",
-        error = %error,
-        "native query run failed"
-    );
-    ExitCode::FAILURE
 }
 
 impl From<Cli> for QueryConfigOverrides {

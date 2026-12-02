@@ -643,10 +643,10 @@ EOF
 
 service_executable() {
   case "$1" in
-    zinder-ingest) printf '%s' "${ROOT_DIR}/target/debug/zinder-ingest" ;;
-    zinder-projector) printf '%s' "${ROOT_DIR}/target/debug/zinder-projector" ;;
-    zinder-query) printf '%s' "${ROOT_DIR}/target/debug/zinder-query" ;;
-    zinder-compat-lightwalletd) printf '%s' "${ROOT_DIR}/target/debug/zinder-compat-lightwalletd" ;;
+    zinder-ingest) printf '%s' "${ROOT_DIR}/target/debug/zinder run ingest" ;;
+    zinder-projector) printf '%s' "${ROOT_DIR}/target/debug/zinder run projector" ;;
+    zinder-query) printf '%s' "${ROOT_DIR}/target/debug/zinder run query" ;;
+    zinder-compat-lightwalletd) printf '%s' "${ROOT_DIR}/target/debug/zinder run compat-lightwalletd" ;;
     *) return 1 ;;
   esac
 }
@@ -791,25 +791,25 @@ start_service() {
   case "$1" in
     zinder-ingest)
       start_process zinder-ingest \
-        "${ROOT_DIR}/target/debug/zinder-ingest" \
+        "${ROOT_DIR}/target/debug/zinder" run ingest \
         --config "$INGEST_CONFIG" \
         --ops-listen-addr "$INGEST_OPS_ADDR"
       ;;
     zinder-projector)
       start_process zinder-projector \
-        "${ROOT_DIR}/target/debug/zinder-projector" \
+        "${ROOT_DIR}/target/debug/zinder" run projector \
         --config "$PROJECTOR_CONFIG" \
         --ops-listen-addr "$PROJECTOR_OPS_ADDR"
       ;;
     zinder-query)
       start_process zinder-query \
-        "${ROOT_DIR}/target/debug/zinder-query" \
+        "${ROOT_DIR}/target/debug/zinder" run query \
         --config "$QUERY_CONFIG" \
         --ops-listen-addr "$QUERY_OPS_ADDR"
       ;;
     zinder-compat-lightwalletd)
       start_process zinder-compat-lightwalletd \
-        "${ROOT_DIR}/target/debug/zinder-compat-lightwalletd" \
+        "${ROOT_DIR}/target/debug/zinder" run compat-lightwalletd \
         --config "$COMPAT_CONFIG" \
         --ops-listen-addr "$COMPAT_OPS_ADDR"
       ;;
@@ -883,7 +883,7 @@ build_binaries() {
   log "building Zinder service binaries; log: ${log_file}"
   if ! (
     cd "$ROOT_DIR"
-    cargo build -p zinder-ingest -p zinder-projector -p zinder-query -p zinder-compat-lightwalletd
+    cargo build -p zinder
   ) >"$log_file" 2>&1; then
     tail -n 160 "$log_file" >&2 || true
     die "service binary build failed"
@@ -905,7 +905,7 @@ PY
   # flag so it continues into FollowingTip after the seed completes.
   if ! (
     cd "$ROOT_DIR"
-    zinder_process_env "${ROOT_DIR}/target/debug/zinder-ingest" \
+    zinder_process_env "${ROOT_DIR}/target/debug/zinder" run ingest \
       --config "$INGEST_CONFIG" --target-height "$BULK_CATCHUP_TO_HEIGHT"
   ) >"$log_file" 2>&1; then
     tail -n 160 "$log_file" >&2 || true

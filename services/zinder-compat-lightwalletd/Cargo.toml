@@ -72,9 +72,5 @@ zinder-store.workspace = true
 zinder-testkit.workspace = true
 zinder-wallet-projection.workspace = true
 
-[[bin]]
-name = "zinder-compat-lightwalletd"
-path = "src/bin/zinder-compat-lightwalletd/main.rs"
-
 [lints]
 workspace = true

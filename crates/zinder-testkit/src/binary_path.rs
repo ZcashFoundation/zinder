@@ -29,7 +29,7 @@ pub fn select_binary_path(runtime_path: Option<OsString>, compiled_path: &str) -
 /// binary target name, hyphens included, and must be a string literal.
 ///
 /// ```ignore
-/// let output = std::process::Command::new(zinder_testkit::bin_exe!("zinder-query"))
+/// let output = std::process::Command::new(zinder_testkit::bin_exe!("zinder"))
 ///     .arg("--version")
 ///     .output()?;
 /// ```

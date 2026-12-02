@@ -209,10 +209,9 @@ fn write_projector_config(
 }
 
 fn projector(root: &Path) -> Command {
-    let mut command = Command::new(zinder_testkit::bin_exe!("zinder-projector"));
+    let mut command = crate::common::zinder_role_tokio_command("projector");
     command
         .current_dir(root)
-        .env_clear()
         .env("TOKIO_WORKER_THREADS", "2")
         .kill_on_drop(true);
     command

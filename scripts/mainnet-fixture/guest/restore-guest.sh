@@ -187,10 +187,12 @@ if [[ $history != null ]]; then
   route_report=$out/route-check/route-check.json
   # Each request inside is bounded; this bounds the whole check as well, so a
   # stall reaches the exit handler, which records it and stops the reader.
+  refusal_binary=/opt/zfx/bin/zinder
+  [[ -x "$refusal_binary" ]] || refusal_binary=/opt/zfx/bin/zinder-compat-lightwalletd
   timeout -k 30 7200 /opt/zfx/route-check.py --grpc 127.0.0.1:9067 --ops 127.0.0.1:9107 \
     --pid "$(systemctl show -p MainPID --value zfx-fixture-compat)" --bounds "$out/history-bounds.json" \
     --tip "$want_height" --out "$out/route-check" "${reference[@]}" \
-    --refusal-binary /opt/zfx/bin/zinder-compat-lightwalletd --refusal-config /etc/zfx/fixture/compat.toml \
+    --refusal-binary "$refusal_binary" --refusal-config /etc/zfx/fixture/compat.toml \
     --run-as zinder >&2 || true
 fi
 

@@ -8,7 +8,7 @@ use eyre::{Result, WrapErr as _, ensure, eyre};
 use parking_lot::Mutex;
 use prost::Message;
 use reqwest::{Client, Method, Response, header};
-use tokio::{net::TcpListener, process::Command};
+use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Server};
 use tonic_health::pb::{
@@ -531,8 +531,7 @@ async fn post_web_request(
 }
 
 async fn start_listener(config: &Path, log: &Path) -> Result<(SocketAddr, tokio::process::Child)> {
-    let mut child = Command::new(zinder_testkit::bin_exe!("zinder-compat-lightwalletd"))
-        .env_clear()
+    let mut child = crate::common::zinder_role_tokio_command("compat-lightwalletd")
         .arg("--config")
         .arg(config)
         .stderr(fs::File::create(log)?)

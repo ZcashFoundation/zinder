@@ -29,7 +29,7 @@ use tracing_subscriber::{
     util::SubscriberInitExt as _,
 };
 
-use crate::{ConfigLoader, ObservabilityConfig, RuntimeService};
+use crate::{ConfigLoader, MergedConfig, ObservabilityConfig, RuntimeService};
 
 const LOG_FILTER_ENV_VAR: &str = "RUST_LOG";
 const DEFAULT_LOG_FILTER: &str = "info";
@@ -95,14 +95,18 @@ pub fn install_tracing_subscriber() -> Result<(), TracingSubscriberError> {
     install_log_subscriber(log_filter()?)
 }
 
-/// Installs process logging and starts OTLP tracing when a collector is configured.
+/// Merges configuration sources once and installs process logging and optional
+/// OTLP tracing from `[observability]`.
 ///
-/// Call once inside the runtime. Await the returned handle's shutdown after serving
-/// tasks have drained to export queued spans.
-pub fn install_runtime_tracing_subscriber(
+/// Returns both the tracing handle and the merged sources for role
+/// configuration deserialization. Call once at role startup so the TOML file
+/// and `ZINDER_*` environment are read only once, while preserving separate
+/// diagnostics for source loading versus `[observability]` validation and
+/// never echoing secret URLs or tokens.
+pub fn install_runtime_tracing_from_sources(
     service: RuntimeService,
     config_path: Option<&Path>,
-) -> Result<RuntimeTracing, TracingSubscriberError> {
+) -> Result<(RuntimeTracing, MergedConfig), TracingSubscriberError> {
     let env_filter = log_filter()?;
     let merged = ConfigLoader::new()
         .with_file(config_path.map(Path::to_path_buf))
@@ -130,7 +134,7 @@ pub fn install_runtime_tracing_subscriber(
     } else {
         install_log_subscriber(env_filter)?;
     }
-    Ok(RuntimeTracing { provider })
+    Ok((RuntimeTracing { provider }, merged))
 }
 
 fn otlp_layer<S>(provider: &SdkTracerProvider) -> impl Layer<S> + use<S>
@@ -603,8 +607,8 @@ mod export_tests {
                 "[observability]\notlp_endpoint = \"http://{collector_addr}\"\nsampling_rate = 1.0\n"
             ),
         )?;
-        let tracing =
-            install_runtime_tracing_subscriber(RuntimeService::Query, Some(config_file.path()))?;
+        let (tracing, _merged) =
+            install_runtime_tracing_from_sources(RuntimeService::Query, Some(config_file.path()))?;
         let control_listener = TcpListener::bind("127.0.0.1:0").await?;
         let control_addr = control_listener.local_addr()?;
         let control = tokio::spawn(

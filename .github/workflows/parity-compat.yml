@@ -98,7 +98,7 @@ jobs:
           tools: cargo-nextest
 
       - name: Build Zinder binaries
-        run: cargo build --locked --release -p zinder-ingest -p zinder-compat-lightwalletd -p zinder-bench
+        run: cargo build --locked --release -p zinder -p zinder-bench
 
       - name: Archive the live test client
         run: |
@@ -106,8 +106,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/parity-binaries"
           cargo nextest archive --locked -p zinder-compat-lightwalletd --test acceptance \
             --archive-file "$RUNNER_TEMP/parity-binaries/compat-acceptance.tar.zst" --zstd-level 1
-          cp target/release/zinder-ingest target/release/zinder-compat-lightwalletd \
-            target/release/zinder-bench "$RUNNER_TEMP/parity-binaries/"
+          cp target/release/zinder target/release/zinder-bench "$RUNNER_TEMP/parity-binaries/"
 
       # CBB generates its bindings at build time. Zinder uses checked-in bindings.
       - name: Install protoc for the CBB client
@@ -173,8 +172,7 @@ jobs:
 
       - name: Install parity binaries
         run: |
-          chmod +x target/release/zinder-ingest target/release/zinder-compat-lightwalletd \
-            target/release/zinder-bench target/release/cbb
+          chmod +x target/release/zinder target/release/zinder-bench target/release/cbb
 
       # Zebra runs as a step rather than a service container because its
       # Regtest activation heights and funding streams come from a mounted
@@ -309,7 +307,7 @@ jobs:
           # Every canonical-store opener must state the same persisted
           # raw-blob retention identity. Scope it to each process so unrelated
           # commands in this step keep their own defaults.
-          ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder-ingest --network zcash-regtest \
+          ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run ingest --network zcash-regtest \
             --storage-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
           echo "ingest=$!" > .tmp/parity.pids
           tip=$(curl -sf -X POST -H 'content-type: application/json' \
@@ -344,7 +342,7 @@ jobs:
             --canonical-store .tmp/parity-store \
             --wallet-store .tmp/parity-wallet-store > .tmp/wallet-rebuild.json
 
-          ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder-ingest --network zcash-regtest \
+          ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run ingest --network zcash-regtest \
             --storage-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
           echo "ingest=$!" > .tmp/parity.pids
           writer_restored=""
@@ -363,7 +361,7 @@ jobs:
 
           # The mined Regtest timestamps predate the outage by years.
           ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 ZINDER_STORAGE__RAW_BLOB_POLICY=all \
-            ./target/release/zinder-compat-lightwalletd --network zcash-regtest \
+            ./target/release/zinder run compat-lightwalletd --network zcash-regtest \
             --canonical-primary-path .tmp/parity-store \
             --canonical-secondary-root .tmp/parity-secondary-compat-canonical \
             --wallet-primary-path .tmp/parity-wallet-store \

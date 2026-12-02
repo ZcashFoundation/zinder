@@ -4,11 +4,15 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+fn zinder_query_command() -> Command {
+    let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
+    command.args(["run", "query"]);
+    command
+}
+
 #[test]
 fn version_reports_the_product_version() -> eyre::Result<()> {
-    let output = Command::new(zinder_testkit::bin_exe!("zinder-query"))
-        .arg("--version")
-        .output()?;
+    let output = zinder_query_command().arg("--version").output()?;
 
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
@@ -20,7 +24,7 @@ fn version_reports_the_product_version() -> eyre::Result<()> {
 }
 
 fn query_command(temporary: &TempDir, canonical_secondary_root: &std::path::Path) -> Command {
-    let mut command = Command::new(zinder_testkit::bin_exe!("zinder-query"));
+    let mut command = zinder_query_command();
     command.args([
         "--print-config",
         "--network",
@@ -74,7 +78,7 @@ fn print_config_uses_native_ports_and_dedicated_secondary_roots() -> eyre::Resul
 #[test]
 fn print_config_accepts_a_query_without_a_node() -> eyre::Result<()> {
     let temporary = TempDir::new()?;
-    let mut command = Command::new(zinder_testkit::bin_exe!("zinder-query"));
+    let mut command = zinder_query_command();
     command
         .args(["--print-config", "--network", "zcash-regtest"])
         .arg("--canonical-primary-path")
@@ -114,9 +118,8 @@ fn node_settings_without_an_address_are_rejected() -> eyre::Result<()> {
         "[node]\nrequest_timeout_secs = 30\nbroadcast_timeout_secs = 7\n",
     )?;
     let base = || {
-        let mut command = Command::new(zinder_testkit::bin_exe!("zinder-query"));
+        let mut command = crate::common::zinder_role_command("query");
         command
-            .env_clear()
             .args(["--print-config", "--network", "zcash-regtest"])
             .arg("--canonical-primary-path")
             .arg(temporary.path().join("canonical-primary"))
@@ -463,8 +466,7 @@ fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
     }
 
     let root = temporary.path().join("derived-root");
-    let derived = Command::new(zinder_testkit::bin_exe!("zinder-query"))
-        .env_clear()
+    let derived = crate::common::zinder_role_command("query")
         .args(["--print-config", "--network", "zcash-regtest"])
         .env("ZINDER_STORAGE__DATA_DIR", &root)
         .env("ZINDER_INGEST_CONTROL__BEARER_TOKEN", "query-inline-token")
@@ -534,9 +536,8 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
             .reorg_policy()
             .reorg_window_blocks();
         let directory = tempfile::tempdir()?;
-        let mut command = tokio::process::Command::new(zinder_testkit::bin_exe!("zinder-query"));
+        let mut command = crate::common::zinder_role_tokio_command("query");
         command
-            .env_clear()
             .env("ZINDER_DEPLOYMENT__PROFILE", profile)
             .env("ZINDER_NETWORK__NAME", "zcash-regtest")
             .env("ZINDER_STORAGE__PATH", writer.canonical_primary_path())
@@ -573,8 +574,7 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
 
 #[test]
 fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_fail() -> eyre::Result<()> {
-    let default_output = Command::new(zinder_testkit::bin_exe!("zinder-query"))
-        .env_clear()
+    let default_output = crate::common::zinder_role_command("query")
         .args(["--print-config", "--network", "zcash-regtest"])
         .output()?;
     assert!(default_output.status.success(), "{default_output:?}");
@@ -597,8 +597,7 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_fail() -> eyre
     );
 
     let temporary = TempDir::new()?;
-    let partial_output = Command::new(zinder_testkit::bin_exe!("zinder-query"))
-        .env_clear()
+    let partial_output = crate::common::zinder_role_command("query")
         .args(["--print-config", "--network", "zcash-regtest"])
         .arg("--canonical-secondary-root")
         .arg(temporary.path().join("canon-sec"))

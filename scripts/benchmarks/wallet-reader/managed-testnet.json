@@ -19,13 +19,13 @@
       "endpoint": "http://127.0.0.1:49367",
       "pid": "BASELINE_PID",
       "metrics": "http://127.0.0.1:49377/metrics",
-      "executable": "/baseline/zinder-compat-lightwalletd"
+      "executable": "/baseline/zinder"
     },
     "candidate": {
       "endpoint": "http://127.0.0.1:49368",
       "pid": "CANDIDATE_PID",
       "metrics": "http://127.0.0.1:49378/metrics",
-      "executable": "/candidate/zinder-compat-lightwalletd"
+      "executable": "/candidate/zinder"
     }
   },
   "cases": {

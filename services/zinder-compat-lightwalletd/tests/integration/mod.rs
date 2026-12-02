@@ -1,7 +1,5 @@
 mod android_sdk_rpc_contract;
-mod browser_transport;
 mod cli;
-mod env_var_contract;
 mod health;
 mod ingest_control_tip_change;
 mod light_wallet;
@@ -11,9 +9,7 @@ mod mempool_compat;
 mod mempool_snapshot_budget;
 mod nu7_scanner_contract;
 mod reflection;
-mod release_image;
 mod repeated_field_limits;
-mod runtime_allocator;
 mod standard_fee_node_replies;
 pub(crate) mod transparent_wallet_history_pipeline;
 mod transparent_wallet_serving;

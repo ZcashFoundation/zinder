@@ -4,12 +4,7 @@ pub mod config;
 mod secondaries;
 
 use std::{
-    ffi::OsString,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    sync::Arc,
-    time::Duration,
+    ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration,
 };
 
 use clap::{Parser, Subcommand};
@@ -19,12 +14,11 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
 use zinder_runtime::{
-    ComposedReadiness, OpsEndpointHandle, OpsHealthcheckArgs, OpsServerError, Readiness,
-    ReadinessInput, ReadinessState, RuntimeService, RuntimeSupervisionError, StartupPhase,
-    SupervisedRuntime, SupervisedTasks, TracingSubscriberError, guard_public_grpc_bind,
-    host_cpu_meets_compiled_baseline, host_cpu_meets_pasta_backend_baseline,
-    install_metrics_recorder_for_service, install_tracing_subscriber,
-    section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
+    ComposedReadiness, MergedConfig, OpsEndpointHandle, OpsHealthcheckArgs, OpsServerError,
+    Readiness, ReadinessInput, ReadinessState, RoleCommand, RoleProcess, RuntimeService,
+    RuntimeSupervisionError, StartupPhase, SupervisedRuntime, SupervisedTasks,
+    guard_public_grpc_bind, install_metrics_recorder_for_service, load_role_config,
+    run_role_process, spawn_ops_endpoint_for,
 };
 use zinder_source::{NodeTarget, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::{
@@ -108,9 +102,38 @@ pub enum Command {
     Healthcheck(OpsHealthcheckArgs),
 }
 
-/// Runs the standalone `zinder-explorer` CLI from process arguments.
-pub async fn main_from_env(binary_name: &str) -> ExitCode {
-    dispatch_cli(binary_name, Cli::try_parse(), true).await
+struct ExplorerRole;
+
+impl RoleProcess for ExplorerRole {
+    type Cli = Cli;
+    type Subcommand = ();
+    type Error = ExplorerConfigError;
+
+    const SERVICE: RuntimeService = RuntimeService::Explorer;
+
+    fn classify(mut cli: Cli) -> RoleCommand<Cli> {
+        if let Some(Command::Healthcheck(args)) = cli.command.take() {
+            return RoleCommand::Healthcheck {
+                args,
+                config_path: cli.config_path,
+            };
+        }
+        if cli.print_config {
+            return RoleCommand::PrintConfig(cli);
+        }
+        let config_path = cli.config_path.clone();
+        RoleCommand::Serve { cli, config_path }
+    }
+
+    fn render_config(cli: Cli) -> Result<String, ExplorerConfigError> {
+        let config_path = cli.config_path.clone();
+        config::load_explorer_config(config_path, cli.into())
+            .and_then(|explorer_config| config::explorer_config_toml(&explorer_config))
+    }
+
+    async fn serve(cli: Cli, merged: MergedConfig) -> Result<(), ExplorerConfigError> {
+        run_explorer(cli, merged).await
+    }
 }
 
 /// Runs this role as the process entry point, owning its tracing subscriber.
@@ -119,36 +142,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    dispatch_cli(binary_name, Cli::try_parse_from(args), true).await
-}
-
-/// Runs this role from explicit arguments using the caller's tracing subscriber.
-pub async fn run_from_args<I, T>(binary_name: &str, args: I) -> ExitCode
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    dispatch_cli(binary_name, Cli::try_parse_from(args), false).await
-}
-
-async fn dispatch_cli(
-    binary_name: &str,
-    parsed: Result<Cli, clap::Error>,
-    owns_process_tracing: bool,
-) -> ExitCode {
-    let cli = match parsed {
-        Ok(cli) => cli,
-        Err(error) => return print_clap_error(&error),
-    };
-    if let Some(Command::Healthcheck(healthcheck)) = &cli.command {
-        return run_healthcheck(binary_name, healthcheck, cli.config_path.as_deref());
-    }
-
-    if owns_process_tracing {
-        run_with_process_tracing(binary_name, cli).await
-    } else {
-        run_parsed_cli(cli).await
-    }
+    run_role_process::<ExplorerRole, _, _>(binary_name, args).await
 }
 
 /// Supervises the explorer server inside a parent runtime such as `zinder serve`.
@@ -183,79 +177,9 @@ pub async fn serve_supervised(
     outcome
 }
 
-async fn run_with_process_tracing(binary_name: &str, cli: Cli) -> ExitCode {
-    if cli.print_config {
-        if let Err(error) = install_tracing_subscriber() {
-            return emit_tracing_subscriber_error(binary_name, &error);
-        }
-        return run_parsed_cli(cli).await;
-    }
-    let tracing = match zinder_runtime::install_runtime_tracing_subscriber(
-        RuntimeService::Explorer,
-        cli.config_path.as_deref(),
-    ) {
-        Ok(tracing) => tracing,
-        Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
-    };
-    let exit = run_parsed_cli(cli).await;
-    tracing.shutdown().await;
-    exit
-}
-
-async fn run_parsed_cli(cli: Cli) -> ExitCode {
-    if !host_cpu_meets_compiled_baseline() {
-        return ExitCode::FAILURE;
-    }
-
-    if !host_cpu_meets_pasta_backend_baseline() {
-        return ExitCode::FAILURE;
-    }
-
-    if cli.print_config {
-        return run_print_config(cli);
-    }
-
-    run_runtime(cli).await
-}
-
-#[allow(
-    clippy::print_stdout,
-    reason = "--print-config is a structured TOML data dump, not a log event"
-)]
-fn run_print_config(cli: Cli) -> ExitCode {
-    let config_path = cli.config_path.clone();
-    let render_result = config::load_explorer_config(config_path, cli.into())
-        .and_then(|explorer_config| config::explorer_config_toml(&explorer_config));
-
-    match render_result {
-        Ok(rendered_toml) => {
-            println!("{rendered_toml}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-async fn run_runtime(cli: Cli) -> ExitCode {
-    match run_explorer(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-async fn run_explorer(cli: Cli) -> Result<(), ExplorerConfigError> {
-    let load_config_phase = StartupPhase::LoadConfig.start();
-    let config_path = cli.config_path.clone();
-    let explorer_config = match config::load_explorer_config(config_path, cli.into()) {
-        Ok(cfg) => {
-            load_config_phase.complete();
-            cfg
-        }
-        Err(error) => {
-            load_config_phase.fail(&error);
-            return Err(error);
-        }
-    };
+async fn run_explorer(cli: Cli, merged: MergedConfig) -> Result<(), ExplorerConfigError> {
+    let explorer_config =
+        load_role_config(|| config::load_explorer_config_from_merged(merged, cli.into()))?;
     let runtime = SupervisedRuntime::new(RuntimeService::Explorer);
     let _signal_handle = runtime.request_shutdown_on_terminating_signal();
     serve_explorer(explorer_config, runtime, Readiness::default(), None).await
@@ -631,56 +555,6 @@ fn build_grpc_adapter(
         grpc_adapter = grpc_adapter.with_bearer_token(token);
     }
     grpc_adapter
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "the container runtime records the healthcheck's stderr as its failure reason"
-)]
-fn run_healthcheck(
-    binary_name: &str,
-    healthcheck: &OpsHealthcheckArgs,
-    config_path: Option<&Path>,
-) -> ExitCode {
-    match healthcheck.run(
-        config_path,
-        default_ops_listen_addr(RuntimeService::Explorer),
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{binary_name}: healthcheck failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "no tracing subscriber is installed, so stderr is the only channel left"
-)]
-fn emit_tracing_subscriber_error(binary_name: &str, error: &TracingSubscriberError) -> ExitCode {
-    eprintln!("{binary_name}: {error}");
-    ExitCode::FAILURE
-}
-
-fn print_clap_error(error: &clap::Error) -> ExitCode {
-    let exit_code = if error.exit_code() == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
-    };
-    let _ = error.print();
-    exit_code
-}
-
-fn emit_runtime_error(error: &ExplorerConfigError) -> ExitCode {
-    tracing::error!(
-        target: "zinder::explorer",
-        event = "explorer_run_failed",
-        error = %error,
-        "explorer run failed"
-    );
-    ExitCode::FAILURE
 }
 
 impl From<Cli> for ExplorerConfigOverrides {

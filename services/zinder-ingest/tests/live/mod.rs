@@ -1,6 +1,5 @@
 mod broadcast_fallback;
 mod canonical_construction;
-mod cli;
 mod deep_chain;
 mod latency;
 mod mempool_broadcast_cycle;
