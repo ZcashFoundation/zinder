@@ -1,7 +1,6 @@
 //! PostgreSQL live mempool reader (`mempool_writer_state`, `mempool_tx`, `mempool_event`).
 
-use std::num::NonZeroU32;
-use std::time::Duration;
+use std::{future::Future, num::NonZeroU32, time::Duration};
 
 use tokio_postgres::types::Type;
 use zinder_core::{ChainEpochId, MempoolEntry, Network, TransactionId};
@@ -13,11 +12,14 @@ use zinder_store::{
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
-use crate::encoding::{i64_to_u64, slice_to_array32, u64_to_i64};
+use crate::encoding::{EVENT_KIND_REVERTED, i64_to_u64, slice_to_array32, u64_to_i64};
 use crate::schema::validate_schema_name;
 
 /// Default bounded snapshot page byte cap (`3.5 MiB`), matching the gRPC mempool wire budget.
 pub const DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES: usize = 3_670_016;
+
+const MEMPOOL_TIP_TRANSITION_READ_WAIT: Duration = Duration::from_secs(5);
+const MEMPOOL_TIP_TRANSITION_POLL_INTERVAL: Duration = Duration::from_millis(75);
 
 /// One bounded page of the live mempool, with an event resume cursor shared by the walk.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -153,7 +155,9 @@ impl PostgresMempoolReader {
     /// the walk after [`PostgresStoreError::SnapshotCursorExpired`].
     ///
     /// Fails closed with [`PostgresStoreError::MempoolUnavailable`] when `mempool_writer_state`
-    /// is missing or its `heartbeat_expires_at` has elapsed (`<= clock_timestamp()`).
+    /// is missing, its heartbeat has expired, or an uncertified tip is a reorg.
+    /// Returns [`PostgresStoreError::MempoolTipCertificationPending`] for an initial page
+    /// when a live writer has yet to certify the visible tip.
     pub async fn snapshot_page(
         &self,
         from_cursor: Option<&StreamCursorTokenV1>,
@@ -178,6 +182,9 @@ impl PostgresMempoolReader {
             .partition(|row| row.get::<_, Option<&[u8]>>(0).is_some());
         let status = status.pop().ok_or(PostgresStoreError::MempoolUnavailable)?;
         let state = decode_live_mempool_state(&status, expected_net, 2)?;
+        if generation.is_none() && !state.certified && !status.get::<_, bool>("tip_reverted") {
+            return Err(PostgresStoreError::MempoolTipCertificationPending);
+        }
         state.require_snapshot(generation)?;
         entries.sort_unstable_by(|a, b| a.get::<_, &[u8]>(0).cmp(b.get::<_, &[u8]>(0)));
         let (entries, next_after_txid) = collect_bounded_mempool_rows(
@@ -207,6 +214,17 @@ impl PostgresMempoolReader {
         })
     }
 
+    /// Reads the first snapshot page, allowing a live writer up to five seconds
+    /// to certify the visible tip. Dropping the future cancels the wait.
+    pub async fn snapshot_page_waiting_for_tip(
+        &self,
+        max_entries: NonZeroU32,
+        max_encoded_bytes: usize,
+    ) -> Result<PostgresMempoolSnapshotPage, PostgresStoreError> {
+        wait_for_tip_certification(|| self.snapshot_page(None, max_entries, max_encoded_bytes))
+            .await
+    }
+
     async fn read_snapshot_rows(
         &self,
         after: Option<TransactionId>,
@@ -224,14 +242,24 @@ impl PostgresMempoolReader {
         let sql = format!(
             "WITH state AS MATERIALIZED ({state_sql})
              SELECT NULL::BYTEA AS transaction_id, NULL::BYTEA AS entry_bytes,
-                    state.*, event.envelope_bytes
+                    state.*, event.envelope_bytes,
+                    CASE WHEN $1 IS NULL AND state.alive AND state.network = $3
+                                   AND NOT state.certified
+                         THEN EXISTS (
+                             SELECT 1 FROM {schema}.chain_event chain
+                             JOIN {schema}.store_metadata meta
+                               ON meta.id = 1 AND chain.event_sequence = meta.visible_event_sequence
+                             WHERE chain.event_kind = {EVENT_KIND_REVERTED}
+                         )
+                         ELSE FALSE
+                    END AS tip_reverted
              FROM (VALUES (1)) anchor(id) LEFT JOIN state ON true
              LEFT JOIN {schema}.mempool_event event
                  ON $1 IS NULL AND state.alive AND state.network = $3 AND state.certified
                  AND event.event_sequence = state.latest_sequence AND state.latest_sequence > 0
              UNION ALL
              SELECT pending.transaction_id, pending.entry_bytes,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
              FROM state CROSS JOIN LATERAL (
                  SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx
                  WHERE state.alive AND state.network = $3 AND state.certified
@@ -411,6 +439,32 @@ impl PostgresMempoolReader {
             Err(err) => Err(err),
         }
     }
+}
+
+async fn wait_for_tip_certification<T, Read>(
+    mut read: impl FnMut() -> Read,
+) -> Result<T, PostgresStoreError>
+where
+    Read: Future<Output = Result<T, PostgresStoreError>>,
+{
+    let first_page = read().await;
+    if !matches!(
+        first_page,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
+    ) {
+        return first_page;
+    }
+    tokio::time::timeout(MEMPOOL_TIP_TRANSITION_READ_WAIT, async {
+        loop {
+            tokio::time::sleep(MEMPOOL_TIP_TRANSITION_POLL_INTERVAL).await;
+            match read().await {
+                Err(PostgresStoreError::MempoolTipCertificationPending) => {}
+                outcome => return outcome,
+            }
+        }
+    })
+    .await
+    .unwrap_or(first_page)
 }
 
 struct LiveMempoolState {
@@ -596,5 +650,60 @@ fn snapshot_cursors(
 const fn snapshot_cursor_error(_: StreamCursorError) -> PostgresStoreError {
     PostgresStoreError::EventCursorInvalid {
         reason: "invalid mempool snapshot cursor token",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn tip_wait_retries_only_pending_certification() {
+        for pending_reads in [0, 1] {
+            let start = Instant::now();
+            let mut reads = 0;
+            let outcome = wait_for_tip_certification(|| {
+                reads += 1;
+                ready(Err::<(), _>(if reads <= pending_reads {
+                    PostgresStoreError::MempoolTipCertificationPending
+                } else {
+                    PostgresStoreError::MempoolUnavailable
+                }))
+            })
+            .await;
+            assert!(matches!(
+                outcome,
+                Err(PostgresStoreError::MempoolUnavailable)
+            ));
+            assert_eq!(reads, pending_reads + 1);
+            assert_eq!(
+                start.elapsed(),
+                MEMPOOL_TIP_TRANSITION_POLL_INTERVAL * pending_reads
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tip_wait_bounds_in_flight_reads() {
+        let start = Instant::now();
+        let mut first = true;
+        let outcome = wait_for_tip_certification(|| {
+            let first = std::mem::take(&mut first);
+            async move {
+                if first {
+                    Err(PostgresStoreError::MempoolTipCertificationPending)
+                } else {
+                    pending::<Result<(), PostgresStoreError>>().await
+                }
+            }
+        })
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(PostgresStoreError::MempoolTipCertificationPending)
+        ));
+        assert_eq!(start.elapsed(), MEMPOOL_TIP_TRANSITION_READ_WAIT);
     }
 }

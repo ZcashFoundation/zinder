@@ -195,6 +195,10 @@ pub enum PostgresStoreError {
     #[error("mempool writer lease or tip certification unavailable")]
     MempoolUnavailable,
 
+    /// The live writer has yet to certify its snapshot at the visible tip.
+    #[error("mempool snapshot is awaiting certification at the visible tip")]
+    MempoolTipCertificationPending,
+
     /// Malformed or out-of-range reader/writer argument.
     #[error("invalid postgres request: {reason}")]
     InvalidRequest {

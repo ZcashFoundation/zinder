@@ -1017,7 +1017,7 @@ fn resolve_postgres_secondary_timing(
             .unwrap_or(zinder_store::RawBlobRetention::None);
     let catchup_ms = positive_storage_u64_or(
         section.secondary_catchup_interval_ms,
-        1_000,
+        250,
         "storage.secondary_catchup_interval_ms must be greater than zero",
     )?;
     let initial_catchup_ms = positive_storage_u64_or(
@@ -1160,6 +1160,10 @@ mod tests {
             load_lightwalletd_config_with_env(None, LightwalletdConfigOverrides::default(), env)?;
         assert_eq!(loaded.storage_engine, StorageEngine::Postgres);
         assert_eq!(loaded.serving, CompatServing::LightWallet);
+        assert_eq!(
+            loaded.storage.secondary_catchup_interval,
+            Duration::from_millis(250)
+        );
         assert!(loaded.postgres_reader.is_some());
         assert!(loaded.segment_store.is_some());
         assert_eq!(loaded.ingest_control_addr, "");

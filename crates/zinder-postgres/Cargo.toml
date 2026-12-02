@@ -39,7 +39,7 @@ eyre.workspace = true
 rcgen.workspace = true
 secrecy.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 tokio-postgres.workspace = true
 zinder-testkit.workspace = true
 

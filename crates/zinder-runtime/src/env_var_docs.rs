@@ -799,8 +799,9 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query", "zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Cadence of RocksDB secondary catchup ticks in milliseconds. Defaults to \
-                      1000. Must be greater than zero.",
+        description: "Cadence of RocksDB secondary catchup or PostgreSQL lightwalletd tip refresh \
+                      ticks in milliseconds. Defaults to 1000 for RocksDB and 250 for PostgreSQL. \
+                      Must be greater than zero.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS",

@@ -538,6 +538,11 @@ The [Regtest probe](../runbooks/testing.md#mempool-send-to-visibility-measuremen
 
 The compatibility integration test holds a quiet stream open for 40 seconds. It then introduces two blocks 25 seconds apart and checks that each stream stays open while the writer is gated and closes cleanly within two seconds of the commit. It uses the public gRPC listener and ingest's committed event feed while the reader stays on its starting view.
 
+With PostgreSQL, opening a snapshot for `GetMempoolTx` or `GetMempoolStream` can
+wait up to five seconds for an active writer to certify the visible tip. An
+expired writer lease, an expired snapshot continuation, or an uncertified reorg
+tip causes an immediate refusal.
+
 ### `GetMempoolTx`
 
 `GetMempoolTx` returns the compact form of every current mempool transaction, filtered by `poolTypes` as `GetBlockRange` filters blocks. Zinder and Go lightwalletd v0.6.3 accept up to 20,000 entries in `exclude_txid_suffixes`, each up to 32 bytes long. A suffix excludes a transaction only if it matches exactly one ID in the entire snapshot, including transactions outside the requested pools. Send suffixes in internal byte order.
