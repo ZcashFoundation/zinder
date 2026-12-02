@@ -73,6 +73,14 @@ bash "$validator" \
 bash "$validator" \
   --edge-images-workflow "$repository_root/.github/workflows/edge-images.yml" \
   --release-images-catalog "$release_images_catalog"
+ci_pr_workflow="$repository_root/.github/workflows/ci-pr.yml"
+bash "$validator" --ci-pr-workflow "$ci_pr_workflow"
+sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \
+  "$ci_pr_workflow" > "$temporary_directory/filtered-ci-pr.yml"
+expect_rejected_because \
+  "the PostgreSQL cache pin test behind the profile filter" \
+  "PostgreSQL query cache pin regression must run with a database and bypass the profile filter" \
+  --ci-pr-workflow "$temporary_directory/filtered-ci-pr.yml"
 bash "$validator" \
   --prometheus-config "$repository_root/deploy/observability/prometheus.yml"
 bash "$validator" \

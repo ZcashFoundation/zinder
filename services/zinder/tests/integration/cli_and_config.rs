@@ -1190,3 +1190,157 @@ fn combined_explorer_preset_rejects_query_mtls_with_explicit_upstreams() -> eyre
     }
     Ok(())
 }
+
+fn postgres_test_base_env() -> Vec<(String, String)> {
+    vec![
+        (
+            "ZINDER_NETWORK__NAME".to_owned(),
+            "zcash-testnet".to_owned(),
+        ),
+        (
+            "ZINDER_NODE__JSON_RPC_ADDR".to_owned(),
+            "http://127.0.0.1:18232".to_owned(),
+        ),
+        ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
+        (
+            "ZINDER_STORAGE__POSTGRES__SSL_MODE".to_owned(),
+            "disable".to_owned(),
+        ),
+        (
+            "ZINDER_STORAGE__SEGMENT_STORE__BACKEND".to_owned(),
+            "s3".to_owned(),
+        ),
+        (
+            "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT".to_owned(),
+            "https://r2.example.invalid".to_owned(),
+        ),
+        (
+            "ZINDER_STORAGE__SEGMENT_STORE__BUCKET".to_owned(),
+            "zinder-segments".to_owned(),
+        ),
+        (
+            "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID".to_owned(),
+            "s3-key".to_owned(),
+        ),
+        (
+            "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY".to_owned(),
+            "s3-secret".to_owned(),
+        ),
+    ]
+}
+
+#[test]
+fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
+    use secrecy::ExposeSecret;
+    use zinder::{
+        cli::{ConfigScopeArgs, Preset, ServiceRole},
+        config::{ConfigScope, prepare_supervision_plan_with_env},
+    };
+    use zinder_runtime::StorageEngine;
+
+    let mut index_env = postgres_test_base_env();
+    index_env.push((
+        "ZINDER_STORAGE__POSTGRES__WRITE_URL".to_owned(),
+        "postgres://writer:write-secret@127.0.0.1:5432/zinder".to_owned(),
+    ));
+    let index_scope = ConfigScope::index(ConfigScopeArgs {
+        preset: Some(Preset::LightWallet),
+        readers_only: false,
+        full_blocks: false,
+        data_dir: None,
+        config_path: None,
+    });
+    let index_plan = prepare_supervision_plan_with_env(&index_scope, index_env)?;
+    assert_eq!(index_plan.storage_engine, StorageEngine::Postgres);
+    assert_eq!(index_plan.roles.len(), 1);
+    assert_eq!(index_plan.roles[0].role, ServiceRole::Ingest);
+    assert_eq!(
+        index_plan.roles[0]
+            .secret_env
+            .get("ZINDER_STORAGE__POSTGRES__WRITE_URL")
+            .map(ExposeSecret::expose_secret),
+        Some("postgres://writer:write-secret@127.0.0.1:5432/zinder")
+    );
+    assert!(!index_plan.roles[0].non_secret_toml.contains("write-secret"));
+
+    let mut reader_env = postgres_test_base_env();
+    reader_env.push((
+        "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
+        "postgres://reader:read-secret@127.0.0.1:6432/zinder".to_owned(),
+    ));
+    reader_env.push((
+        "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS".to_owned(),
+        "8000".to_owned(),
+    ));
+    for (preset, expected_role) in [
+        (Preset::LightWallet, ServiceRole::CompatLightwalletd),
+        (Preset::Explorer, ServiceRole::Explorer),
+    ] {
+        let serve_scope = ConfigScope::serve(ConfigScopeArgs {
+            preset: Some(preset),
+            readers_only: true,
+            full_blocks: false,
+            data_dir: None,
+            config_path: None,
+        });
+        let serve_plan = prepare_supervision_plan_with_env(&serve_scope, reader_env.clone())?;
+        assert_eq!(serve_plan.storage_engine, StorageEngine::Postgres);
+        assert_eq!(serve_plan.roles.len(), 1);
+        assert_eq!(serve_plan.roles[0].role, expected_role);
+        assert!(
+            serve_plan.roles[0]
+                .non_secret_toml
+                .contains("serving_pair_staleness_ceiling_ms = 8000")
+        );
+        assert!(
+            !serve_plan.roles[0]
+                .secret_env
+                .contains_key("ZINDER_STORAGE__POSTGRES__WRITE_URL")
+        );
+        assert_eq!(
+            serve_plan.roles[0]
+                .secret_env
+                .get("ZINDER_STORAGE__POSTGRES__READ_URL")
+                .map(ExposeSecret::expose_secret),
+            Some("postgres://reader:read-secret@127.0.0.1:6432/zinder")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
+    use zinder::{
+        cli::{ConfigScopeArgs, Preset},
+        config::{ConfigScope, prepare_supervision_plan_with_env},
+    };
+
+    let mut index_env = postgres_test_base_env();
+    index_env.push((
+        "ZINDER_STORAGE__POSTGRES__WRITE_URL".to_owned(),
+        "postgres://writer:write-secret@127.0.0.1:5432/zinder".to_owned(),
+    ));
+    let combined_scope = ConfigScope::serve(ConfigScopeArgs {
+        preset: Some(Preset::LightWallet),
+        readers_only: false,
+        full_blocks: false,
+        data_dir: None,
+        config_path: None,
+    });
+    let combined_err = prepare_supervision_plan_with_env(&combined_scope, index_env.clone())
+        .err()
+        .map_or_default(|err| err.to_string());
+    assert!(combined_err.contains("readers-only"), "{combined_err}");
+
+    let wallet_scope = ConfigScope::index(ConfigScopeArgs {
+        preset: Some(Preset::Wallet),
+        readers_only: false,
+        full_blocks: false,
+        data_dir: None,
+        config_path: None,
+    });
+    let wallet_err = prepare_supervision_plan_with_env(&wallet_scope, index_env)
+        .err()
+        .map_or_default(|err| err.to_string());
+    assert!(wallet_err.contains("wallet projections"), "{wallet_err}");
+}

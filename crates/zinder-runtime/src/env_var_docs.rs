@@ -814,15 +814,16 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS",
         toml_path: "storage.serving_pair_staleness_ceiling_ms",
-        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        used_by: &[
+            "zinder-query",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Longest a wallet-serving pair keeps admitting traffic, in milliseconds, \
-                      after the last writer attestation. The reader refreshes at least every \
-                      half ceiling, even if `storage.secondary_catchup_interval_ms` is longer, \
-                      so a writer that answers attests it again before the ceiling passes. \
-                      Traffic stops when the ceiling passes, even while a refresh is still \
-                      waiting for the writer. Defaults to 300000. Must be greater than zero.",
+        description: "Maximum serving time after the last writer attestation, in milliseconds. \
+                      Applies to wallet-serving readers and PostgreSQL Explorer. Defaults to \
+                      300000. Must be greater than zero.",
     },
     EnvVarDoc {
         name: "ZINDER_WALLET__PATH",
@@ -2097,6 +2098,327 @@ const COMPAT_TLS_DOCS: &[EnvVarDoc] = &listener_identity_env_var_docs!(
 const EXPLORER_TLS_DOCS: &[EnvVarDoc] =
     &listener_identity_env_var_docs!("ZINDER_EXPLORER__TLS__", "explorer.tls.", "zinder-explorer");
 
+const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__ENGINE",
+        toml_path: "storage.engine",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Canonical storage engine (`rocksdb` default or `postgres`). Selecting \
+                      `postgres` enables light-wallet and Explorer canonical serving backed by \
+                      PostgreSQL + external settled segments; wallet-projection roles remain \
+                      `rocksdb`-only.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__READ_URL",
+        toml_path: "storage.postgres.read_url",
+        used_by: &["zinder-compat-lightwalletd", "zinder-explorer"],
+        requirement: Requirement::ConditionalOn("storage.engine=postgres"),
+        sensitive: true,
+        description: "Read-only PostgreSQL connection URL (`postgres://...`) for serving readers. \
+                      Mutually exclusive with `ZINDER_STORAGE__POSTGRES__READ_URL_PATH`. Redacted in \
+                      `--print-config` and structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__READ_URL_PATH",
+        toml_path: "storage.postgres.read_url_path",
+        used_by: &["zinder-compat-lightwalletd", "zinder-explorer"],
+        requirement: Requirement::ConditionalOn("storage.engine=postgres"),
+        sensitive: false,
+        description: "Path to a file containing the read-only PostgreSQL connection URL. Mutually \
+                      exclusive with `ZINDER_STORAGE__POSTGRES__READ_URL`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__WRITE_URL",
+        toml_path: "storage.postgres.write_url",
+        used_by: &["zinder-ingest"],
+        requirement: Requirement::ConditionalOn("storage.engine=postgres"),
+        sensitive: true,
+        description: "Read-write PostgreSQL connection URL (`postgres://...`) for `zinder-ingest`. \
+                      Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH` and \
+                      rejected in `--readers-only` mode. Redacted in `--print-config` and \
+                      structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH",
+        toml_path: "storage.postgres.write_url_path",
+        used_by: &["zinder-ingest"],
+        requirement: Requirement::ConditionalOn("storage.engine=postgres"),
+        sensitive: false,
+        description: "Path to a file containing the read-write PostgreSQL connection URL for \
+                      `zinder-ingest`. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL` \
+                      and rejected in `--readers-only` mode.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__SCHEMA",
+        toml_path: "storage.postgres.schema",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "PostgreSQL schema name owning the canonical live-tail tables. Defaults to \
+                      `zinder_canonical`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__SSL_MODE",
+        toml_path: "storage.postgres.ssl_mode",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "PostgreSQL TLS verification mode (`disable`, `require`, `verify-ca`, or \
+                      `verify-full`). Defaults to `verify-full`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM",
+        toml_path: "storage.postgres.ssl_root_cert_pem",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: true,
+        description: "Inline PEM CA certificate bundle used when verifying PostgreSQL TLS \
+                      connections. Mutually exclusive with \
+                      `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH`. Redacted in `--print-config` \
+                      and structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH",
+        toml_path: "storage.postgres.ssl_root_cert_path",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Path to a PEM CA certificate bundle used when verifying PostgreSQL TLS \
+                      connections. Mutually exclusive with \
+                      `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__MAX_CONNECTIONS",
+        toml_path: "storage.postgres.max_connections",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Maximum pooled PostgreSQL connections per process. Must be greater than \
+                      zero. Defaults to 8.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS",
+        toml_path: "storage.postgres.connect_timeout_ms",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "PostgreSQL TCP and TLS dial timeout in milliseconds. Defaults to 10000.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS",
+        toml_path: "storage.postgres.statement_timeout_ms",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. \
+                      Defaults to 30000.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__BACKEND",
+        toml_path: "storage.segment_store.backend",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::ConditionalOn("storage.engine=postgres"),
+        sensitive: false,
+        description: "External settled-segment object store backend (`fs`, `s3`, or read-only \
+                      `http`). Required when `storage.engine=postgres`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__PATH",
+        toml_path: "storage.segment_store.path",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::ConditionalOn("storage.segment_store.backend=fs"),
+        sensitive: false,
+        description: "Local filesystem directory storing immutable settled segments when \
+                      `storage.segment_store.backend=fs`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL",
+        toml_path: "storage.segment_store.public_base_url",
+        used_by: &["zinder-compat-lightwalletd", "zinder-explorer"],
+        requirement: Requirement::ConditionalOn("storage.segment_store.backend=http"),
+        sensitive: true,
+        description: "Read-only HTTP/HTTPS base URL used by byte-range readers when \
+                      `storage.segment_store.backend=http`. Redacted in `--print-config` and \
+                      structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT",
+        toml_path: "storage.segment_store.endpoint",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
+        sensitive: true,
+        description: "S3 or Cloudflare R2 API endpoint URL when `storage.segment_store.backend=s3`. \
+                      Redacted in `--print-config` and structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__BUCKET",
+        toml_path: "storage.segment_store.bucket",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
+        sensitive: false,
+        description: "S3 or Cloudflare R2 bucket name storing immutable settled segments when \
+                      `storage.segment_store.backend=s3`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__REGION",
+        toml_path: "storage.segment_store.region",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "AWS SigV4 signing region when `storage.segment_store.backend=s3`. Defaults \
+                      to `auto` for Cloudflare R2 compatibility.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__PREFIX",
+        toml_path: "storage.segment_store.prefix",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Optional object key prefix prepended under `storage.segment_store.bucket` or \
+                      `storage.segment_store.public_base_url`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__ADDRESSING_STYLE",
+        toml_path: "storage.segment_store.addressing_style",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "S3 request URL addressing style (`path` default or `virtual-hosted`) when \
+                      `storage.segment_store.backend=s3`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID",
+        toml_path: "storage.segment_store.access_key_id",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
+        sensitive: true,
+        description: "Inline S3 or Cloudflare R2 access key ID when \
+                      `storage.segment_store.backend=s3`. Mutually exclusive with \
+                      `ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID_PATH`. Redacted in \
+                      `--print-config` and structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID_PATH",
+        toml_path: "storage.segment_store.access_key_id_path",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
+        sensitive: false,
+        description: "Path to a file containing the S3 or Cloudflare R2 access key ID. Mutually \
+                      exclusive with `ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY",
+        toml_path: "storage.segment_store.secret_access_key",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
+        sensitive: true,
+        description: "Inline S3 or Cloudflare R2 secret access key when \
+                      `storage.segment_store.backend=s3`. Mutually exclusive with \
+                      `ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY_PATH`. Redacted in \
+                      `--print-config` and structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY_PATH",
+        toml_path: "storage.segment_store.secret_access_key_path",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
+        sensitive: false,
+        description: "Path to a file containing the S3 or Cloudflare R2 secret access key. \
+                      Mutually exclusive with `ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__SEGMENT_STORE__REQUEST_TIMEOUT_MS",
+        toml_path: "storage.segment_store.request_timeout_ms",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Per-attempt HTTP request timeout in milliseconds when fetching or \
+                      uploading settled segments. Defaults to 30000.",
+    },
+];
+
 const DOC_GROUPS: &[&[EnvVarDoc]] = &[
     CORE_HEAD_DOCS,
     &NODE_PRIMARY_DOCS,
@@ -2104,6 +2426,7 @@ const DOC_GROUPS: &[&[EnvVarDoc]] = &[
     OPS_CONTROL_STORAGE_DOCS,
     &WALLET_ROCKSDB_DOCS,
     &CANONICAL_ROCKSDB_DOCS,
+    POSTGRES_AND_SEGMENT_STORE_DOCS,
     QUERY_COMPAT_DOCS,
     &MATERIALIZED_VIEWS_ROCKSDB_DOCS,
     TAIL_DOCS,

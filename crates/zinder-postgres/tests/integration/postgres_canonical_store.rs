@@ -1,0 +1,1539 @@
+use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eyre::{Result, eyre};
+use secrecy::{ExposeSecret as _, SecretString};
+use tempfile::TempDir;
+use tokio_postgres::NoTls;
+use zinder_core::{
+    BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+    CompactBlockArtifact, CompactChainMetadata, CompactTransactionData, LockTime, MempoolEntry,
+    MempoolEvictionReason, MempoolObservation, Network, NetworkUpgradeActivations, PrivacyShape,
+    RawTransactionBytes, SerializedBytesDigest, ShieldedProtocol, TransactionBlobArtifact,
+    TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionLocation,
+    TransactionPublicFacts, TransactionVersion, UnixTimestampMillis, UnsupportedSection,
+    encode_canonical_block_replay,
+};
+use zinder_postgres::{
+    DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
+    PostgresCanonicalReader, PostgresCanonicalWriter, PostgresMempoolDelta,
+    PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
+    PostgresStoreError, PostgresWriterConfig, probe_ready_store,
+};
+use zinder_proto::wire::decode_projected_block_nullifiers;
+use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
+use zinder_store::{
+    CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
+    ChainEventStreamFamily, CompactBlockSpliceSelection, EncodedCompactBlockOutput,
+    EncodedCompactBlockPayload, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
+    HeightOrder, RawBlobRetention, ShieldedProjectionSelection, SnapshotPageCursorAnchor,
+    StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
+};
+use zinder_testkit::sample_regtest_upgrade_activations;
+
+const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
+
+struct PostgresTestEnv {
+    write_url: SecretString,
+    read_url: SecretString,
+    schema_name: String,
+    _segment_dir: TempDir,
+    blob_store: Arc<dyn SegmentBlobStore>,
+}
+
+impl PostgresTestEnv {
+    async fn setup(slug: &str) -> Result<Self> {
+        let write_raw = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL").map_err(|_| {
+            eyre!("ZINDER_TEST_POSTGRES_DATABASE_URL must be set to run ignored postgres tests")
+        })?;
+        let read_raw = std::env::var("ZINDER_TEST_POSTGRES_READER_DATABASE_URL")
+            .unwrap_or_else(|_| write_raw.clone());
+        let schema_name = format!("zpg_test_{slug}_{}", std::process::id());
+        drop_schema_if_exists(&write_raw, &schema_name).await?;
+
+        let segment_dir = TempDir::new()?;
+        let blob_store: Arc<dyn SegmentBlobStore> =
+            Arc::new(FsSegmentBlobStore::open(segment_dir.path())?);
+        Ok(Self {
+            write_url: SecretString::from(write_raw),
+            read_url: SecretString::from(read_raw),
+            schema_name,
+            _segment_dir: segment_dir,
+            blob_store,
+        })
+    }
+
+    fn write_pool_config(&self) -> PostgresPoolConfig {
+        let mut cfg = PostgresPoolConfig::new(self.write_url.clone(), &self.schema_name);
+        cfg.ssl_mode = PostgresSslMode::Prefer;
+        cfg.max_connections = NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN);
+        cfg
+    }
+
+    fn read_pool_config(&self) -> PostgresPoolConfig {
+        let mut cfg = PostgresPoolConfig::new(self.read_url.clone(), &self.schema_name);
+        cfg.ssl_mode = PostgresSslMode::Prefer;
+        cfg.max_connections = NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN);
+        cfg
+    }
+
+    fn writer_config(
+        &self,
+        owner: &str,
+        segment_blocks: u32,
+        lease_ttl: Duration,
+    ) -> PostgresWriterConfig {
+        let mut cfg = PostgresWriterConfig::new(
+            self.write_pool_config(),
+            Arc::clone(&self.blob_store),
+            owner,
+        );
+        cfg.segment_blocks = segment_blocks;
+        cfg.lease_ttl = lease_ttl;
+        cfg
+    }
+
+    fn reader_config(&self, network: Network, require_raw_blobs: bool) -> PostgresReaderConfig {
+        PostgresReaderConfig {
+            pool: self.read_pool_config(),
+            blob_store: Arc::clone(&self.blob_store),
+            expected_network: network,
+            require_raw_blobs,
+            min_reorg_window_blocks: 1,
+            index_cache_entries: 64,
+        }
+    }
+
+    async fn count_query(&self, sql_suffix: &str) -> Result<i64> {
+        let (client, connection) =
+            tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let full_sql = sql_suffix.replace("{schema}", &self.schema_name);
+        let row = client.query_one(&full_sql, &[]).await?;
+        let count: i64 = row.get(0);
+        drop(client);
+        driver.abort();
+        Ok(count)
+    }
+
+    async fn cleanup(self) -> Result<()> {
+        drop_schema_if_exists(self.write_url.expose_secret(), &self.schema_name).await
+    }
+}
+
+async fn drop_schema_if_exists(url: &str, schema_name: &str) -> Result<()> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema_name}\" CASCADE;"))
+        .await?;
+    drop(client);
+    driver.abort();
+    Ok(())
+}
+
+fn synthetic_hash(height: u32, salt: u8) -> BlockHash {
+    let mut bytes = [salt; 32];
+    bytes[..4].copy_from_slice(&height.to_le_bytes());
+    BlockHash::from_bytes(bytes)
+}
+
+fn make_tx_id(height: u32, salt: u8) -> zinder_core::TransactionId {
+    let mut bytes = [salt.wrapping_add(0x10); 32];
+    bytes[..4].copy_from_slice(&height.to_le_bytes());
+    zinder_core::TransactionId::from_bytes(bytes)
+}
+
+fn build_synthetic_block(
+    height_val: u32,
+    salt: u8,
+    parent_hash: BlockHash,
+    include_raw: bool,
+) -> CanonicalBuildBlock {
+    let height = BlockHeight::new(height_val);
+    let block_hash = synthetic_hash(height_val, salt);
+    let tx_id = make_tx_id(height_val, salt);
+    let raw_tx = vec![
+        0x01,
+        0x02,
+        0x03,
+        u8::try_from(height_val % 251).unwrap_or(1),
+        salt,
+    ];
+    let mut raw_block = vec![0xAA, 0xBB, 0xCC, 0xDD];
+    raw_block.extend_from_slice(&raw_tx);
+
+    let tx_facts = CanonicalTransactionFactsBuilder::sample(tx_id, &raw_tx);
+    let facts = CanonicalBlockFacts {
+        block_header: BlockHeaderArtifact::new(
+            height,
+            block_hash,
+            parent_hash,
+            [3; 32],
+            [4; 32],
+            i64::from(height_val) + 1_700_000_000,
+            0x1d00_ffff,
+            [5; 32],
+            4,
+            u64::try_from(raw_block.len()).unwrap_or(128),
+        ),
+        serialized_bytes_digest: if include_raw {
+            SerializedBytesDigest::from_serialized_bytes(&raw_block)
+        } else {
+            SerializedBytesDigest::from_serialized_bytes(&[])
+        },
+        transactions: if include_raw {
+            vec![tx_facts]
+        } else {
+            Vec::new()
+        },
+    };
+    let replay_envelope = encode_canonical_block_replay(
+        &facts,
+        CanonicalBlockReplayFormatVersion::V1,
+        CanonicalBlockFactsDigestVersion::V1,
+    );
+    let block_time = height_val.saturating_add(1_700_000_000);
+    let compact_block = CompactBlockArtifact::empty(
+        BlockId::new(height, block_hash),
+        parent_hash,
+        block_time,
+        CompactChainMetadata {
+            sapling_commitment_tree_size: 0,
+            orchard_commitment_tree_size: 0,
+            ironwood_commitment_tree_size: 0,
+        },
+    );
+    CanonicalBuildBlock {
+        compact_block,
+        replay_envelope,
+        tip_metadata: ChainTipMetadata::new(0, 0, 0),
+        tree_state_checkpoint: Some(CommitmentTreeCheckpoint::new(
+            BlockId::new(height, block_hash),
+            block_time,
+            CommitmentTreeFrontiers::default(),
+        )),
+        transaction_blobs: if include_raw {
+            vec![TransactionBlobArtifact::new(
+                TransactionLocation::new(tx_id, height, block_hash, 0),
+                raw_tx,
+            )]
+        } else {
+            Vec::new()
+        },
+        block_blob: include_raw
+            .then(|| BlockBlobArtifact::new(height, block_hash, parent_hash, raw_block)),
+        facts,
+    }
+}
+
+struct CanonicalTransactionFactsBuilder;
+
+impl CanonicalTransactionFactsBuilder {
+    fn sample(
+        transaction_id: zinder_core::TransactionId,
+        raw_transaction_bytes: &[u8],
+    ) -> zinder_core::CanonicalTransactionFacts {
+        zinder_core::CanonicalTransactionFacts {
+            public_facts: TransactionPublicFacts {
+                transaction_id,
+                auth_digest: None,
+                wtxid: None,
+                version: TransactionVersion::Unsupported {
+                    effective_version: 0,
+                    version_group_id: None,
+                },
+                consensus_branch_id: None,
+                lock_time: LockTime::Unlocked,
+                expiry_height: None,
+                size_bytes: u32::try_from(raw_transaction_bytes.len()).unwrap_or(u32::MAX),
+                counts: TransactionComponentCounts::EMPTY,
+                orchard_value_balance_zat: None,
+                orchard_anchor: None,
+                ironwood_value_balance_zat: None,
+                privacy_shape: PrivacyShape::Unclassified,
+                is_coinbase: false,
+                unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+            },
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
+                raw_transaction_bytes,
+            ),
+            intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
+            transparent_inputs: Vec::new(),
+            transparent_outputs: Vec::new(),
+        }
+    }
+}
+
+fn build_synthetic_chain(
+    network: Network,
+    tip_height: u32,
+    salt: u8,
+    include_raw: bool,
+) -> Vec<CanonicalBuildBlock> {
+    let mut blocks = Vec::with_capacity(usize::try_from(tip_height).unwrap_or(0));
+    let mut parent = network.genesis_hash();
+    for h in 1..=tip_height {
+        let block = build_synthetic_block(h, salt, parent, include_raw);
+        parent = block.facts.block_header.block_hash;
+        blocks.push(block);
+    }
+    blocks
+}
+
+fn make_mempool_entry(
+    seed: u8,
+    raw_len: usize,
+    epoch: zinder_core::ChainEpoch,
+) -> Result<MempoolEntry> {
+    Ok(MempoolEntry::new(
+        zinder_core::TransactionId::from_bytes([seed; 32]),
+        None,
+        RawTransactionBytes::new(vec![seed; raw_len]),
+        CompactTransactionData {
+            fee_zat: Some(1_000),
+            sapling_spends: Vec::new(),
+            sapling_outputs: Vec::new(),
+            orchard_actions: Vec::new(),
+            ironwood_actions: Vec::new(),
+            transparent_inputs: Vec::new(),
+            transparent_outputs: Vec::new(),
+        },
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000 + u64::from(seed)),
+            first_seen_chain_epoch: epoch,
+        },
+    )?)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn cold_baseline_seals_external_segments_and_serves_settled_and_live_reads() -> Result<()> {
+    let env = PostgresTestEnv::setup("baseline").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    assert!(!probe_ready_store(&env.read_pool_config(), network).await?);
+
+    let blocks = build_synthetic_chain(network, 5, 1, true);
+    let build_tip = BlockId::new(
+        BlockHeight::new(5),
+        blocks
+            .last()
+            .ok_or_else(|| eyre!("missing tip"))?
+            .facts
+            .block_header
+            .block_hash,
+    );
+    let settled_tip = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("builder-1", 4, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (_writer, fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+    assert_eq!(fence.visible_tip(), build_tip);
+    assert!(probe_ready_store(&env.read_pool_config(), network).await?);
+
+    let settled_in_live_tail = env
+        .count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height <= 4")
+        .await?;
+    assert_eq!(settled_in_live_tail, 0);
+    let live_rows = env
+        .count_query("SELECT COUNT(*) FROM {schema}.live_tail_block")
+        .await?;
+    assert_eq!(live_rows, 1);
+    let seg_count = env
+        .count_query("SELECT COUNT(*) FROM {schema}.settled_segment_catalog")
+        .await?;
+    assert_eq!(seg_count, 1);
+
+    let (reader, snapshot, fence_status) =
+        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+    assert!(fence_status.lease_active);
+    assert_eq!(
+        snapshot.chain_epoch().visible_tip_height,
+        BlockHeight::new(5)
+    );
+    assert_eq!(
+        snapshot.chain_epoch().settled_tip_height,
+        BlockHeight::new(4)
+    );
+
+    verify_ready_node_admission_summary(&env, &activations, build_tip, settled_tip).await?;
+    verify_settled_and_live_reads(&snapshot, &reader).await?;
+    env.cleanup().await
+}
+
+async fn verify_ready_node_admission_summary(
+    env: &PostgresTestEnv,
+    activations: &NetworkUpgradeActivations,
+    visible_tip: BlockId,
+    settled_tip: BlockId,
+) -> Result<()> {
+    let pool = env.read_pool_config();
+    let configured = CanonicalReorgPolicy::new(12)?;
+    let summary =
+        zinder_postgres::probe_ready_store_summary(&pool, activations.network(), configured)
+            .await?
+            .ok_or_else(|| eyre!("missing READY admission summary"))?;
+    assert_eq!(summary.visible_tip(), visible_tip);
+    assert_eq!(summary.settled_tip(), settled_tip);
+    assert_eq!(summary.first_retained_height(), BlockHeight::new(1));
+    assert_eq!(summary.reorg_policy(), configured);
+    assert!(summary.follows_activations(activations));
+    assert!(matches!(
+        zinder_postgres::probe_ready_store_summary(
+            &pool,
+            activations.network(),
+            CanonicalReorgPolicy::new(9)?,
+        )
+        .await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    Ok(())
+}
+
+async fn verify_settled_and_live_reads(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    reader: &PostgresCanonicalReader,
+) -> Result<()> {
+    verify_encoded_range_reads(snapshot).await?;
+    let settled_blob = snapshot
+        .block_blob_at(BlockHeight::new(2))
+        .await?
+        .ok_or_else(|| eyre!("missing settled blob"))?;
+    assert!(
+        settled_blob
+            .raw_block_bytes
+            .starts_with(&[0xAA, 0xBB, 0xCC, 0xDD])
+    );
+    let live_blob = snapshot
+        .block_blob_at(BlockHeight::new(5))
+        .await?
+        .ok_or_else(|| eyre!("missing live blob"))?;
+    assert!(
+        live_blob
+            .raw_block_bytes
+            .starts_with(&[0xAA, 0xBB, 0xCC, 0xDD])
+    );
+
+    let tx_ids = [make_tx_id(2, 1), make_tx_id(5, 1)];
+    let located = snapshot.mined_transactions(&tx_ids).await?;
+    assert_eq!(located.len(), 2);
+    assert!(
+        located[0]
+            .as_ref()
+            .and_then(|tx| tx.transaction_blob.as_ref())
+            .is_some()
+    );
+    assert!(
+        located[1]
+            .as_ref()
+            .and_then(|tx| tx.transaction_blob.as_ref())
+            .is_some()
+    );
+
+    let replay_facts = snapshot
+        .block_replay_facts_batch(&[
+            BlockHeight::new(5),
+            BlockHeight::new(4),
+            BlockHeight::new(1),
+        ])
+        .await?;
+    assert_eq!(
+        replay_facts[0].as_ref().map(|f| f.block_header.height),
+        Some(BlockHeight::new(5))
+    );
+    assert_eq!(
+        replay_facts[1].as_ref().map(|f| f.block_header.height),
+        Some(BlockHeight::new(4))
+    );
+    assert_eq!(
+        replay_facts[2].as_ref().map(|f| f.block_header.height),
+        Some(BlockHeight::new(1))
+    );
+    assert!(
+        snapshot
+            .tree_state_checkpoint_at_or_before(BlockHeight::new(5))
+            .await?
+            .is_some()
+    );
+
+    let (refreshed, _) = reader.refresh_snapshot().await?;
+    assert_eq!(
+        refreshed.chain_epoch().visible_tip_height,
+        BlockHeight::new(5)
+    );
+    Ok(())
+}
+
+async fn verify_encoded_range_reads(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+) -> Result<()> {
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(5));
+    let compact = snapshot.compact_blocks_in_range(range).await?;
+    assert_eq!(compact.len(), 5);
+    let single = snapshot
+        .encoded_compact_block_at(
+            BlockHeight::new(2),
+            CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+        )
+        .await?;
+    assert!(single.is_some());
+
+    let asc = snapshot
+        .encoded_compact_block_range_up_to(
+            EncodedCompactBlockRangeRequest {
+                range,
+                order: HeightOrder::Ascending,
+                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                include_transparent: true,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: false,
+            },
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre!("missing asc range"))?;
+    assert_eq!(asc.block_count, 5);
+    let desc = snapshot
+        .encoded_compact_block_range_up_to(
+            EncodedCompactBlockRangeRequest {
+                range,
+                order: HeightOrder::Descending,
+                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                include_transparent: false,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: false,
+            },
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre!("missing desc range"))?;
+    assert_eq!(desc.block_count, 5);
+
+    for h in [2, 4] {
+        let block = snapshot
+            .encoded_compact_block_at(
+                BlockHeight::new(h),
+                CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+            )
+            .await?
+            .ok_or_else(|| eyre!("missing nullifier block at height {h}"))?;
+        let decoded = decode_projected_block_nullifiers(&block.payload())?;
+        assert_eq!(decoded.height, BlockHeight::new(h));
+    }
+
+    let nullifier_range = snapshot
+        .encoded_compact_block_range_up_to(
+            EncodedCompactBlockRangeRequest {
+                range,
+                order: HeightOrder::Ascending,
+                selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+                include_transparent: false,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: false,
+            },
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre!("missing nullifier range"))?;
+    assert_eq!(nullifier_range.block_count, 5);
+    let EncodedCompactBlockPayload::Blocks(nullifier_blocks) = nullifier_range.payload else {
+        return Err(eyre!("expected individual encoded blocks"));
+    };
+    assert_eq!(nullifier_blocks.len(), 5);
+    for (idx, blk) in nullifier_blocks.iter().enumerate() {
+        let decoded = decode_projected_block_nullifiers(&blk.payload())?;
+        assert_eq!(decoded.height, BlockHeight::new(1 + u32::try_from(idx)?));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Result<()> {
+    let env = PostgresTestEnv::setup("reorg").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let initial = build_synthetic_chain(network, 3, 1, false);
+    let build_tip = BlockId::new(
+        BlockHeight::new(3),
+        initial[2].facts.block_header.block_hash,
+    );
+    let settled_tip = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-reorg", 2, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (mut writer, _fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            &activations,
+        )
+        .await?;
+
+    let block4 = build_synthetic_block(4, 1, build_tip.hash, false);
+    let block4_hash = block4.facts.block_header.block_hash;
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: block4,
+                subtree_roots: Vec::new(),
+                settled_tip,
+                created_at: UnixTimestampMillis::new(1_700_000_001_000),
+            },
+            &activations,
+        )
+        .await?;
+
+    let (reader, old_snap, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let resume = old_snap
+        .resolve_wallet_chain_event_stream_start(
+            EventStreamStartPosition::LiveTail,
+            ChainEventStreamFamily::Visible,
+        )
+        .await?;
+    let old_cursor = resume
+        .cursor
+        .ok_or_else(|| eyre!("expected live tail cursor"))?;
+
+    verify_reorg_displaced_archive_and_cursor(
+        &mut writer,
+        &reader,
+        &old_snap,
+        (settled_tip.hash, block4_hash),
+        (&old_cursor, &activations),
+    )
+    .await?;
+    env.cleanup().await
+}
+
+async fn verify_reorg_displaced_archive_and_cursor(
+    writer: &mut PostgresCanonicalWriter,
+    reader: &PostgresCanonicalReader,
+    old_snap: &zinder_postgres::PostgresCanonicalSnapshot,
+    hashes: (BlockHash, BlockHash),
+    cursor_and_activations: (
+        &zinder_store::StreamCursorTokenV1,
+        &zinder_core::NetworkUpgradeActivations,
+    ),
+) -> Result<()> {
+    let (settled_hash, block4_hash) = hashes;
+    let (old_cursor, activations) = cursor_and_activations;
+    let fork_3 = build_synthetic_block(3, 9, settled_hash, false);
+    let fork_4 = build_synthetic_block(4, 9, fork_3.facts.block_header.block_hash, false);
+    let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, false);
+    writer
+        .commit_live_replacement(
+            BlockHeight::new(3),
+            vec![
+                (fork_3, Vec::new()),
+                (fork_4, Vec::new()),
+                (fork_5, Vec::new()),
+            ],
+            activations,
+            UnixTimestampMillis::new(1_700_000_002_000),
+        )
+        .await?;
+
+    let stale_read = old_snap.compact_block_at(BlockHeight::new(3)).await;
+    assert!(matches!(
+        stale_read,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+
+    let (new_snap, _) = reader.refresh_snapshot().await?;
+    assert_eq!(
+        new_snap.chain_epoch().visible_tip_height,
+        BlockHeight::new(5)
+    );
+    assert_eq!(new_snap.displaced_block_count().await?, 2);
+    assert!(
+        new_snap
+            .displaced_block_by_hash(block4_hash)
+            .await?
+            .is_some()
+    );
+
+    let root_search = new_snap
+        .search_displaced_final_note_commitment_roots_page(
+            zinder_core::FinalNoteCommitmentRoot::from_bytes([0; 32]),
+            None,
+            NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN),
+        )
+        .await?;
+    assert!(root_search.coverage.is_some());
+
+    writer.prune_events_before(u64::MAX).await?;
+    let (latest_snap, _) = reader.refresh_snapshot().await?;
+    let events = latest_snap
+        .wallet_chain_event_history(
+            Some(old_cursor.clone()),
+            ChainEventStreamFamily::Visible,
+            NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN),
+        )
+        .await?;
+    assert!(matches!(
+        events.first().map(|ev| &ev.event),
+        Some(ChainEvent::ChainReorged { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() -> Result<()> {
+    let env = PostgresTestEnv::setup("fence").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let initial = build_synthetic_chain(network, 2, 1, false);
+    let build_tip = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-a", 2, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (_writer_a, _fence) = builder
+        .finish_baseline(
+            build_tip,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            &activations,
+        )
+        .await?;
+
+    let competing = PostgresCanonicalWriter::open_ready(
+        env.writer_config("writer-b", 2, Duration::from_secs(30)),
+        network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await;
+    assert!(matches!(
+        competing,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+
+    let short_writer_a = PostgresCanonicalWriter::open_ready(
+        env.writer_config("writer-a", 2, Duration::from_secs(1)),
+        network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+
+    let writer_b = PostgresCanonicalWriter::open_ready(
+        env.writer_config("writer-b", 2, Duration::from_secs(30)),
+        network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    assert!(writer_b.lease_term() > short_writer_a.lease_term());
+    assert!(matches!(
+        short_writer_a.renew_lease().await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn mempool_writer_and_reader_enforce_byte_cap_and_heartbeat_liveness() -> Result<()> {
+    const {
+        assert!(DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES >= 3_670_016);
+    }
+    let env = PostgresTestEnv::setup("mempool").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let initial = build_synthetic_chain(network, 2, 1, false);
+    let build_tip = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-mp", 2, Duration::from_secs(1)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(
+            build_tip,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            &activations,
+        )
+        .await?;
+
+    let (reader, snap, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let mut mp_writer = writer.open_mempool_writer().await?;
+    let mp_reader = reader.mempool_reader();
+    verify_mempool_lifecycle(&mut mp_writer, &mp_reader, snap.chain_epoch()).await?;
+    env.cleanup().await
+}
+
+async fn verify_mempool_lifecycle(
+    mp_writer: &mut zinder_postgres::PostgresMempoolWriter,
+    mp_reader: &zinder_postgres::PostgresMempoolReader,
+    epoch: zinder_core::ChainEpoch,
+) -> Result<()> {
+    let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+    let absent = zinder_core::TransactionId::from_bytes([0x99; 32]);
+    assert!(matches!(
+        mp_reader.transaction_lookup(absent).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    let entries = vec![
+        make_mempool_entry(1, 700, epoch)?,
+        make_mempool_entry(2, 700, epoch)?,
+        make_mempool_entry(3, 700, epoch)?,
+    ];
+    mp_writer
+        .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_000), tip)
+        .await?;
+
+    let page1 = mp_reader
+        .snapshot_page(None, NonZeroU32::new(100).unwrap_or(NonZeroU32::MIN), 1_200)
+        .await?;
+    assert!(page1.entries.len() < 3);
+
+    let full_page = mp_reader
+        .snapshot_page(
+            None,
+            NonZeroU32::new(100).unwrap_or(NonZeroU32::MIN),
+            DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+        )
+        .await?;
+    assert!(full_page.next_cursor.is_none());
+    assert_eq!(full_page.entries.len(), 3);
+
+    verify_snapshot_continuation(mp_reader, &page1).await?;
+    verify_snapshot_walk_survives_inserts(mp_writer, mp_reader, &page1, epoch).await?;
+    mp_writer
+        .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_500), tip)
+        .await?;
+    assert_snapshot_expired(mp_reader, &page1).await?;
+    let before_delta = mp_reader
+        .snapshot_page(None, NonZeroU32::MIN, 1_200)
+        .await?;
+    let added = make_mempool_entry(0, 128, epoch)?;
+    let delta = PostgresMempoolDelta {
+        added: vec![(added, UnixTimestampMillis::new(1_700_000_002_000))],
+        invalidated: vec![(
+            entries[1].transaction_id(),
+            MempoolEvictionReason::Expired,
+            UnixTimestampMillis::new(1_700_000_002_000),
+        )],
+        mined: Vec::new(),
+    };
+    mp_writer.apply_delta(&delta, 100).await?;
+    assert_snapshot_expired(mp_reader, &before_delta).await?;
+    assert!(matches!(
+        mp_reader
+            .transaction_lookup(entries[1].transaction_id())
+            .await?,
+        PostgresMempoolTransactionLookup::Absent { .. }
+    ));
+    assert!(matches!(
+        mp_reader
+            .transaction_lookup(entries[0].transaction_id())
+            .await?,
+        PostgresMempoolTransactionLookup::Pending(_)
+    ));
+    let events = mp_reader
+        .events_after(None, NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN))
+        .await?;
+    assert_eq!(events.len(), 5);
+    verify_mempool_rebuild_blocks_misses(mp_writer, mp_reader, tip, absent).await?;
+
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    let expired_snap = mp_reader
+        .snapshot_page(
+            None,
+            NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN),
+            DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+        )
+        .await;
+    assert!(matches!(
+        expired_snap,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    Ok(())
+}
+
+async fn verify_snapshot_walk_survives_inserts(
+    writer: &mut zinder_postgres::PostgresMempoolWriter,
+    reader: &zinder_postgres::PostgresMempoolReader,
+    first: &zinder_postgres::PostgresMempoolSnapshotPage,
+    epoch: zinder_core::ChainEpoch,
+) -> Result<()> {
+    let now = UnixTimestampMillis::now();
+    let before_position = make_mempool_entry(0, 128, epoch)?;
+    let after_position = make_mempool_entry(4, 128, epoch)?;
+    let added_txids = [
+        before_position.transaction_id(),
+        after_position.transaction_id(),
+    ];
+    writer
+        .apply_delta(
+            &PostgresMempoolDelta {
+                added: vec![(before_position, now), (after_position, now)],
+                invalidated: Vec::new(),
+                mined: Vec::new(),
+            },
+            100,
+        )
+        .await?;
+
+    let mut next_cursor = first.next_cursor.clone();
+    for seed in [2, 3] {
+        let cursor = next_cursor
+            .as_ref()
+            .ok_or_else(|| eyre!("missing continuation"))?;
+        let page = reader
+            .snapshot_page(Some(cursor), NonZeroU32::MIN, 1_200)
+            .await?;
+        assert_eq!(page.events_resume_cursor, first.events_resume_cursor);
+        assert_eq!(page.entries, [make_mempool_entry(seed, 700, epoch)?]);
+        next_cursor = page.next_cursor;
+    }
+    assert!(next_cursor.is_none());
+
+    let anchor = first
+        .events_resume_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing event anchor"))?;
+    let events = reader
+        .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
+        .await?;
+    assert_eq!(
+        events
+            .iter()
+            .map(zinder_store::MempoolEventEnvelope::transaction_id)
+            .collect::<Vec<_>>(),
+        added_txids
+    );
+
+    writer
+        .apply_delta(
+            &PostgresMempoolDelta {
+                added: vec![(make_mempool_entry(2, 128, epoch)?, now)],
+                invalidated: Vec::new(),
+                mined: Vec::new(),
+            },
+            100,
+        )
+        .await?;
+    assert_snapshot_expired(reader, first).await
+}
+
+async fn assert_snapshot_expired(
+    reader: &zinder_postgres::PostgresMempoolReader,
+    page: &zinder_postgres::PostgresMempoolSnapshotPage,
+) -> Result<()> {
+    let cursor = page
+        .next_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing continuation"))?;
+    assert!(matches!(
+        reader
+            .snapshot_page(Some(cursor), NonZeroU32::MIN, 1_200)
+            .await,
+        Err(PostgresStoreError::SnapshotCursorExpired)
+    ));
+    Ok(())
+}
+
+async fn verify_mempool_rebuild_blocks_misses(
+    writer: &mut zinder_postgres::PostgresMempoolWriter,
+    reader: &zinder_postgres::PostgresMempoolReader,
+    tip: BlockId,
+    missing: zinder_core::TransactionId,
+) -> Result<()> {
+    writer.withdraw_snapshot_certification().await?;
+    writer.refresh_heartbeat().await?;
+    assert!(reader.live_heartbeat_age().await?.is_some());
+    assert!(matches!(
+        reader.transaction_lookup(missing).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    let different_tip = BlockId::new(tip.height, BlockHash::from_bytes([0x42; 32]));
+    writer
+        .replace_snapshot(&[], UnixTimestampMillis::now(), different_tip)
+        .await?;
+    assert!(matches!(
+        reader.transaction_lookup(missing).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    writer
+        .replace_snapshot(&[], UnixTimestampMillis::now(), tip)
+        .await?;
+    assert!(matches!(
+        reader.transaction_lookup(missing).await?,
+        PostgresMempoolTransactionLookup::Absent { .. }
+    ));
+    Ok(())
+}
+
+async fn verify_snapshot_continuation(
+    reader: &zinder_postgres::PostgresMempoolReader,
+    first: &zinder_postgres::PostgresMempoolSnapshotPage,
+) -> Result<()> {
+    let cursor = first
+        .next_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing continuation"))?;
+    let (position, generation) =
+        cursor.decode_snapshot_page_with_generation(Network::ZcashRegtest, CURSOR_AUTH_KEY)?;
+    let second = reader
+        .snapshot_page(Some(cursor), NonZeroU32::MIN, 1_200)
+        .await?;
+    assert!(first.events_resume_cursor.is_some());
+    assert_eq!(second.events_resume_cursor, first.events_resume_cursor);
+    let no_anchor = StreamCursorTokenV1::snapshot_page_with_generation(
+        SnapshotPageCursorAnchor {
+            network: Network::ZcashRegtest,
+            events_resume_anchor: None,
+            after_transaction_id: position.after_transaction_id,
+        },
+        CURSOR_AUTH_KEY,
+        generation,
+    )?;
+    let page = reader
+        .snapshot_page(Some(&no_anchor), NonZeroU32::MIN, 1_200)
+        .await?;
+    assert!(page.events_resume_cursor.is_none());
+    let continuation = page
+        .next_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing continuation"))?;
+    let last = reader
+        .snapshot_page(Some(continuation), NonZeroU32::MIN, 1_200)
+        .await?;
+    assert!(last.events_resume_cursor.is_none());
+
+    let mut tampered = no_anchor.as_bytes().to_vec();
+    let generation_byte = zinder_store::SNAPSHOT_PAGE_CURSOR_LEN - 32;
+    tampered[generation_byte] ^= 1;
+    let invalid = StreamCursorTokenV1::from_bytes(tampered);
+    assert!(matches!(
+        reader
+            .snapshot_page(Some(&invalid), NonZeroU32::MIN, 1_200)
+            .await,
+        Err(PostgresStoreError::EventCursorInvalid { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn fixed_tip_confirmation_rejects_different_partial_frontier() -> Result<()> {
+    let env = PostgresTestEnv::setup("frontier").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut block = build_synthetic_block(1, 1, network.genesis_hash(), false);
+    let height = block.facts.block_header.height;
+    let tip = BlockId::new(height, block.facts.block_header.block_hash);
+    let time = block.compact_block.time();
+    let frontier = |commitment| -> Result<_> {
+        let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+            BlockHeight::new(0),
+            &CommitmentTreeFrontiers::default(),
+            &activations,
+        )?;
+        accumulator.append_block_commitments(height, &[commitment], &[], &[])?;
+        assert_eq!(accumulator.completed_subtree_roots(), []);
+        Ok(accumulator.cross_checked_frontiers()?)
+    };
+    let constructed = CommitmentTreeCheckpoint::new(tip, time, frontier([1; 32])?);
+    let observed = CommitmentTreeCheckpoint::new(tip, time, frontier([2; 32])?);
+    assert_eq!(constructed.tip_metadata(), observed.tip_metadata());
+    block.tip_metadata = constructed.tip_metadata();
+    block.tree_state_checkpoint = Some(constructed.clone());
+
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("checkpoint", 2, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(vec![block], Vec::new()).await?;
+    assert!(matches!(
+        builder.confirm_source_tip_checkpoint(&observed).await,
+        Err(PostgresStoreError::InvalidRequest { .. })
+    ));
+    assert!(!probe_ready_store(&env.read_pool_config(), network).await?);
+    builder.confirm_source_tip_checkpoint(&constructed).await?;
+    drop(builder);
+    env.cleanup().await
+}
+
+fn build_none_retention_block(
+    height_val: u32,
+    salt: u8,
+    parent_hash: BlockHash,
+    checkpoint_frontiers: Option<CommitmentTreeFrontiers>,
+) -> CanonicalBuildBlock {
+    let mut blk = build_synthetic_block(height_val, salt, parent_hash, true);
+    blk.block_blob = None;
+    blk.transaction_blobs.clear();
+    blk.tree_state_checkpoint = checkpoint_frontiers.map(|frontiers| {
+        CommitmentTreeCheckpoint::new(
+            BlockId::new(
+                BlockHeight::new(height_val),
+                blk.facts.block_header.block_hash,
+            ),
+            height_val.saturating_add(1_700_000_000),
+            frontiers,
+        )
+    });
+    blk
+}
+
+fn empty_frontiers_after_height(
+    height_val: u32,
+    activations: &NetworkUpgradeActivations,
+) -> Result<CommitmentTreeFrontiers> {
+    let mut acc = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(0),
+        &CommitmentTreeFrontiers::default(),
+        activations,
+    )?;
+    for step in 1..=height_val {
+        acc.append_block_commitments(BlockHeight::new(step), &[], &[], &[])?;
+    }
+    Ok(acc.cross_checked_frontiers()?)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn none_retention_preserves_tx_digests_and_replays_early_tree_state() -> Result<()> {
+    let env = PostgresTestEnv::setup("none_early_replay").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let cp5 = empty_frontiers_after_height(5, &activations)?;
+    let cp6 = empty_frontiers_after_height(6, &activations)?;
+    let mut parent = network.genesis_hash();
+    let mut blocks = Vec::with_capacity(5);
+    for h in 1..=5 {
+        let cp = (h == 5).then(|| cp5.clone());
+        let blk = build_none_retention_block(h, 7, parent, cp);
+        parent = blk.facts.block_header.block_hash;
+        blocks.push(blk);
+    }
+    let build_tip = BlockId::new(BlockHeight::new(5), parent);
+    let settled_tip = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-none", 4, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (mut writer, _fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+    let blk6 = build_none_retention_block(6, 7, parent, Some(cp6));
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: blk6,
+                subtree_roots: Vec::new(),
+                settled_tip,
+                created_at: UnixTimestampMillis::new(1_700_000_011_000),
+            },
+            &activations,
+        )
+        .await?;
+    let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    assert_none_tx_digests_and_early_tree(&snap, network.genesis_hash()).await?;
+    env.cleanup().await
+}
+
+async fn assert_none_tx_digests_and_early_tree(
+    snap: &zinder_postgres::PostgresCanonicalSnapshot,
+    genesis_hash: BlockHash,
+) -> Result<()> {
+    let ids = [make_tx_id(2, 7), make_tx_id(6, 7)];
+    let mined = snap.mined_transactions(&ids).await?;
+    let locs = snap.transaction_locations(&ids).await?;
+    for (idx, h) in [2_u32, 6_u32].into_iter().enumerate() {
+        let raw_tx = vec![0x01, 0x02, 0x03, u8::try_from(h % 251).unwrap_or(1), 7];
+        let want_digest = SerializedBytesDigest::from_serialized_bytes(&raw_tx).as_bytes();
+        let entry = mined[idx]
+            .as_ref()
+            .ok_or_else(|| eyre!("missing mined tx"))?;
+        assert!(entry.transaction_blob.is_none());
+        assert_eq!(entry.location.serialized_bytes_sha256, Some(want_digest));
+        let loc_only = locs[idx].ok_or_else(|| eyre!("missing tx location"))?;
+        assert_eq!(loc_only.serialized_bytes_sha256, Some(want_digest));
+    }
+    let zero_state = snap
+        .stored_tree_state_at(BlockHeight::new(0))
+        .await?
+        .ok_or_else(|| eyre!("missing genesis predecessor tree state"))?;
+    assert_eq!(zero_state.block_id().hash, genesis_hash);
+    let lookup = snap
+        .tree_state_lookup(BlockHeight::new(3))
+        .await?
+        .ok_or_else(|| eyre!("missing tree_state_lookup(3)"))?;
+    let TreeStateLookup::Replay(replay) = lookup else {
+        return Err(eyre!("expected replay for sparse height 3"));
+    };
+    assert_eq!(replay.seed().block_id.height, BlockHeight::new(0));
+    let outcome = snap
+        .replay_tree_state(&replay, None)
+        .await?
+        .ok_or_else(|| eyre!("missing replay outcome"))?;
+    let TreeStateReplayOutcome::Replayed { tree_state, .. } = outcome else {
+        return Err(eyre!("expected replayed outcome"));
+    };
+    assert_eq!(tree_state.block_id().height, BlockHeight::new(3));
+    assert!(
+        tree_state
+            .final_state_bytes(ShieldedProtocol::Sapling)
+            .is_some()
+    );
+    Ok(())
+}
+
+fn replace_postgres_credentials(base_url: &str, role: &str, pass: &str) -> Result<SecretString> {
+    let (scheme, rest) = base_url
+        .split_once("://")
+        .ok_or_else(|| eyre!("postgres url missing scheme"))?;
+    let (_old_auth, host_and_db) = rest
+        .split_once('@')
+        .ok_or_else(|| eyre!("postgres url missing @ authority separator"))?;
+    Ok(SecretString::from(format!(
+        "{scheme}://{role}:{pass}@{host_and_db}"
+    )))
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn precreated_empty_schema_initializes_without_database_create_privilege() -> Result<()> {
+    let env = PostgresTestEnv::setup("precreated_schema").await?;
+    let role = format!("zpg_lim_{}", std::process::id());
+    let pass = "local_test_pass_only_1";
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let setup_sql = format!(
+        "DROP ROLE IF EXISTS \"{role}\"; \
+         CREATE ROLE \"{role}\" LOGIN PASSWORD '{pass}' NOSUPERUSER NOCREATEDB NOCREATEROLE; \
+         GRANT CONNECT ON DATABASE \"{}\" TO \"{role}\"; \
+         CREATE SCHEMA \"{}\" AUTHORIZATION \"{role}\";",
+        db_name_from_client(&client).await?,
+        env.schema_name
+    );
+    client.batch_execute(&setup_sql).await?;
+    let priv_row = client
+        .query_one(
+            "SELECT has_database_privilege($1, current_database(), 'CREATE')",
+            &[&role],
+        )
+        .await?;
+    assert!(!priv_row.get::<_, bool>(0));
+
+    let limited_url = replace_postgres_credentials(env.write_url.expose_secret(), &role, pass)?;
+    let outcome = run_precreated_schema_construction(&env, limited_url).await;
+    let cleanup_sql = format!(
+        "DROP SCHEMA IF EXISTS \"{}\" CASCADE; DROP ROLE IF EXISTS \"{role}\";",
+        env.schema_name
+    );
+    let _ = client.batch_execute(&cleanup_sql).await;
+    drop(client);
+    driver.abort();
+    outcome
+}
+
+async fn db_name_from_client(client: &tokio_postgres::Client) -> Result<String> {
+    let row = client.query_one("SELECT current_database()", &[]).await?;
+    Ok(row.get(0))
+}
+
+async fn run_precreated_schema_construction(
+    env: &PostgresTestEnv,
+    limited_url: SecretString,
+) -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let initial = build_synthetic_chain(activations.network(), 2, 3, false);
+    let tip = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut pool_cfg = PostgresPoolConfig::new(limited_url, &env.schema_name);
+    pool_cfg.ssl_mode = PostgresSslMode::Prefer;
+    pool_cfg.max_connections = NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN);
+    let mut writer_cfg = PostgresWriterConfig::new(pool_cfg, Arc::clone(&env.blob_store), "lim-1");
+    writer_cfg.segment_blocks = 2;
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(writer_cfg, plan, CURSOR_AUTH_KEY).await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (_writer, fence) = builder
+        .finish_baseline(
+            tip,
+            UnixTimestampMillis::new(1_700_000_005_000),
+            &activations,
+        )
+        .await?;
+    assert_eq!(fence.visible_tip(), tip);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result<()> {
+    let env = PostgresTestEnv::setup("buffered_sealing").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut blocks = build_synthetic_chain(network, 6, 11, false);
+    let blk4_id = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let blk5_id = BlockId::new(BlockHeight::new(5), blocks[4].facts.block_header.block_hash);
+    let initial: Vec<_> = blocks.drain(0..3).collect();
+    let tip3 = BlockId::new(
+        BlockHeight::new(3),
+        initial[2].facts.block_header.block_hash,
+    );
+    let settled2 = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let mut writer =
+        build_buffered_sealing_baseline(&env, &activations, initial, tip3, settled2).await?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+
+    let [blk4, blk5, blk6]: [_; 3] = blocks
+        .try_into()
+        .map_err(|_| eyre!("expected 3 remaining synthetic blocks"))?;
+    for (idx, (blk, settled_id)) in [(blk4, tip3), (blk5, blk4_id)].into_iter().enumerate() {
+        let ts = 1_700_000_001_000 + u64::try_from(idx)? * 1_000;
+        writer
+            .commit_live_append(
+                LiveAppendCommit {
+                    block: blk,
+                    subtree_roots: Vec::new(),
+                    settled_tip: settled_id,
+                    created_at: UnixTimestampMillis::new(ts),
+                },
+                &activations,
+            )
+            .await?;
+    }
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+    assert_eq!(writer.sequence_digest().block_count(), 2);
+    assert_buffered_settled_state(&env, network, 1, 3, 5).await?;
+    drop(writer);
+
+    let mut reopened = PostgresCanonicalWriter::open_ready(
+        env.writer_config("writer-buf", 3, Duration::from_secs(30)),
+        network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1)?,
+        &activations,
+    )
+    .await?;
+    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(2));
+    reopened
+        .commit_live_append(
+            LiveAppendCommit {
+                block: blk6,
+                subtree_roots: Vec::new(),
+                settled_tip: blk5_id,
+                created_at: UnixTimestampMillis::new(1_700_000_003_000),
+            },
+            &activations,
+        )
+        .await?;
+    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(5));
+    assert_eq!(reopened.sequence_digest().block_count(), 5);
+    assert_buffered_settled_state(&env, network, 2, 1, 6).await?;
+    env.cleanup().await
+}
+
+async fn build_buffered_sealing_baseline(
+    env: &PostgresTestEnv,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    initial: Vec<CanonicalBuildBlock>,
+    tip3: BlockId,
+    settled2: BlockId,
+) -> Result<PostgresCanonicalWriter> {
+    let plan = CanonicalStoreBuildPlan::complete(
+        activations,
+        0,
+        tip3,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-buf", 3, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(
+            settled2,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            activations,
+        )
+        .await?;
+    Ok(writer)
+}
+
+async fn assert_buffered_settled_state(
+    env: &PostgresTestEnv,
+    network: Network,
+    expected_segments: i64,
+    expected_live_rows: i64,
+    expected_tip: u32,
+) -> Result<()> {
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.settled_segment_catalog")
+            .await?,
+        expected_segments
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block")
+            .await?,
+        expected_live_rows
+    );
+    let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    for h in [2_u32, 3, 4, expected_tip] {
+        assert!(
+            snap.encoded_compact_block_at(
+                BlockHeight::new(h),
+                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+            )
+            .await?
+            .is_some(),
+            "missing block at height {h}"
+        );
+    }
+    let full = snap
+        .encoded_compact_block_range_up_to(
+            EncodedCompactBlockRangeRequest {
+                range: BlockHeightRange::inclusive(
+                    BlockHeight::new(1),
+                    BlockHeight::new(expected_tip),
+                ),
+                order: HeightOrder::Ascending,
+                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                include_transparent: false,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: false,
+            },
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre!("missing range up to {expected_tip}"))?;
+    assert_eq!(full.block_count, usize::try_from(expected_tip)?);
+    assert_eq!(
+        snap.compact_blocks_in_range(BlockHeightRange::inclusive(
+            BlockHeight::new(1),
+            BlockHeight::new(expected_tip),
+        ))
+        .await?
+        .len(),
+        usize::try_from(expected_tip)?
+    );
+    Ok(())
+}

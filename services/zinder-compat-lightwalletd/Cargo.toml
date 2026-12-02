@@ -38,9 +38,11 @@ tower-http = { workspace = true, features = ["validate-request"] }
 tracing.workspace = true
 zebra-chain.workspace = true
 zinder-core.workspace = true
+zinder-postgres.workspace = true
 zinder-proto.workspace = true
 zinder-query.workspace = true
 zinder-runtime.workspace = true
+zinder-segment-store.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true
 zinder-wallet-rocksdb.workspace = true

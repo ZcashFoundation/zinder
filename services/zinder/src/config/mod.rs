@@ -8,7 +8,9 @@ use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf};
 use secrecy::SecretString;
 use thiserror::Error;
 use zinder_core::Network;
-use zinder_runtime::{DeploymentProfile, ZinderConfig};
+use zinder_runtime::{
+    DeploymentProfile, ResolvedPostgresPoolSettings, StorageEngine, ZinderConfig,
+};
 
 use crate::cli::{ConfigScopeArgs, Preset, ServiceRole};
 
@@ -111,8 +113,12 @@ pub struct SupervisionPlan {
     pub mode: SupervisorMode,
     /// Resolved deployment profile (`light-wallet`, `wallet`, or `explorer`).
     pub profile: DeploymentProfile,
-    /// Resolved Zcash network.
+    /// Target Zcash network.
     pub network: Network,
+    /// Canonical storage engine backend.
+    pub storage_engine: StorageEngine,
+    /// Reader PostgreSQL pool configuration used by `wait_for_reader_stores` on `Postgres`.
+    pub postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
     /// Supervisor operational HTTP listen address, or `None` when disabled.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Whether `storage.full_blocks` was enabled globally.

@@ -1,0 +1,247 @@
+//! Typed errors and URL credential redaction for `zinder-postgres`.
+
+use thiserror::Error;
+use url::Url;
+use zinder_core::{BlockHeight, ShieldedProtocol};
+use zinder_segment_store::SegmentBlobError;
+use zinder_store::ArtifactFamily;
+
+/// Redacts credentials, passwords, and query strings from a PostgreSQL DSN before logging.
+#[must_use]
+pub fn redact_postgres_url(raw: &str) -> String {
+    Url::parse(raw).map_or_else(
+        |_| String::from("<redacted-invalid-postgres-url>"),
+        |mut parsed| {
+            let had_user = !parsed.username().is_empty();
+            let had_password = parsed.password().is_some();
+            if had_user {
+                let _ = parsed.set_username("redacted");
+            }
+            if had_password {
+                let _ = parsed.set_password(Some("redacted"));
+            }
+            if parsed.query().is_some() {
+                parsed.set_query(None);
+            }
+            parsed.set_fragment(None);
+            parsed.into()
+        },
+    )
+}
+
+/// Failure initializing, writing, or reading the `PostgreSQL` + object-storage canonical store.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum PostgresStoreError {
+    /// Invalid PostgreSQL configuration or schema name.
+    #[error("invalid postgres configuration: {reason}")]
+    Config {
+        /// Validation detail.
+        reason: String,
+    },
+
+    /// TLS configuration or verification failure.
+    #[error("postgres TLS error: {reason}")]
+    Tls {
+        /// Redacted TLS error detail.
+        reason: String,
+    },
+
+    /// PostgreSQL TCP/handshake connection failure.
+    #[error("postgres connection failed during {operation}: {detail}")]
+    Connect {
+        /// Operation underway when connecting failed.
+        operation: &'static str,
+        /// Redacted error detail.
+        detail: String,
+    },
+
+    /// PostgreSQL query or transaction failure.
+    #[error("postgres SQL failed during {operation}: {detail}")]
+    Sql {
+        /// Operation underway.
+        operation: &'static str,
+        /// Optional SQLSTATE code.
+        code: Option<String>,
+        /// Error detail.
+        detail: String,
+    },
+
+    /// Settled segment object store failure.
+    #[error("segment blob store failed during {operation}: {source}")]
+    SegmentStore {
+        /// Segment operation name.
+        operation: &'static str,
+        /// Underlying blob store error.
+        #[source]
+        source: SegmentBlobError,
+    },
+
+    /// Settled segment codec or construction error.
+    #[error("settled segment codec failed: {reason}")]
+    SegmentCodec {
+        /// Codec failure detail.
+        reason: String,
+    },
+
+    /// Store schema does not yet contain an admitted READY baseline.
+    #[error("postgres canonical store in schema '{schema}' is not READY yet")]
+    StoreNotReady {
+        /// Target PostgreSQL schema name.
+        schema: String,
+    },
+
+    /// Store metadata or schedule disagrees with caller admission requirements.
+    #[error("postgres canonical admission refused: {reason}")]
+    AdmissionRefused {
+        /// Exact mismatch reason.
+        reason: String,
+    },
+
+    /// Writer fence lease was preempted or expired while executing a write transition.
+    #[error("canonical writer fence term {expected_term} lost: {reason}")]
+    WriterFenceLost {
+        /// Term expected by this writer instance.
+        expected_term: u64,
+        /// Explanation of fence preemption.
+        reason: String,
+    },
+
+    /// An immutable snapshot's pinned epoch was invalidated or evicted under a concurrent reorg.
+    #[error("canonical snapshot at epoch {epoch_id} invalidated: {reason}")]
+    SnapshotInvalidated {
+        /// Epoch identifier originally captured by the snapshot.
+        epoch_id: u64,
+        /// Reason the snapshot can no longer serve consistent epoch reads.
+        reason: String,
+    },
+
+    /// Store history begins above height 1, so missing lookups cannot prove absence.
+    #[error(
+        "canonical history begins at height {}; absence cannot be proven",
+        .first_available_height.value()
+    )]
+    CanonicalHistoryUnavailable {
+        /// Lowest retained block height.
+        first_available_height: BlockHeight,
+    },
+
+    /// Requested canonical artifact is missing from the store or retained window.
+    #[error("{family:?} artifact is unavailable at height {}", .height.value())]
+    ArtifactUnavailable {
+        /// Artifact family requested.
+        family: ArtifactFamily,
+        /// Target block height.
+        height: BlockHeight,
+    },
+
+    /// Requested subtree root is missing from retained storage.
+    #[error("subtree root ({protocol:?}, {subtree_index}) is unavailable")]
+    SubtreeRootUnavailable {
+        /// Shielded pool protocol.
+        protocol: ShieldedProtocol,
+        /// Zero-based subtree index.
+        subtree_index: u32,
+    },
+
+    /// Stored canonical row or segment payload failed integrity validation.
+    #[error("corrupt {family:?} artifact: {reason}")]
+    ArtifactCorrupt {
+        /// Artifact family whose validation failed.
+        family: ArtifactFamily,
+        /// Failure detail.
+        reason: String,
+    },
+
+    /// Chain or mempool cursor failed validation or HMAC authentication.
+    #[error("stream cursor is invalid: {reason}")]
+    EventCursorInvalid {
+        /// Validation failure reason.
+        reason: &'static str,
+    },
+
+    /// Cursor references an event sequence pruned below the retention floor.
+    #[error(
+        "stream cursor expired: event sequence {event_sequence}, oldest retained {oldest_retained_sequence}"
+    )]
+    EventCursorExpired {
+        /// Cursor event sequence.
+        event_sequence: u64,
+        /// Oldest retained event sequence.
+        oldest_retained_sequence: u64,
+    },
+
+    /// The live snapshot changed after the continuation was issued.
+    #[error("mempool snapshot cursor expired")]
+    SnapshotCursorExpired,
+
+    /// The mempool writer lease or tip certification is unavailable.
+    #[error("mempool writer lease or tip certification unavailable")]
+    MempoolUnavailable,
+
+    /// Malformed or out-of-range reader/writer argument.
+    #[error("invalid postgres request: {reason}")]
+    InvalidRequest {
+        /// Validation detail.
+        reason: String,
+    },
+
+    /// Operation aborted via cooperative cancellation.
+    #[error("postgres operation cancelled")]
+    Cancelled,
+}
+
+impl PostgresStoreError {
+    pub(crate) fn config(reason: impl Into<String>) -> Self {
+        Self::Config {
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn admission(reason: impl Into<String>) -> Self {
+        Self::AdmissionRefused {
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn corrupt(family: ArtifactFamily, reason: impl Into<String>) -> Self {
+        Self::ArtifactCorrupt {
+            family,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn sql(operation: &'static str, error: &tokio_postgres::Error) -> Self {
+        let code = error.code().map(|sqlstate| sqlstate.code().to_owned());
+        Self::Sql {
+            operation,
+            code,
+            detail: error.to_string(),
+        }
+    }
+
+    /// Returns whether this error is non-recoverable for a stateless reader runtime.
+    #[must_use]
+    pub const fn is_fatal_for_reader(&self) -> bool {
+        matches!(
+            self,
+            Self::Config { .. }
+                | Self::Tls { .. }
+                | Self::AdmissionRefused { .. }
+                | Self::ArtifactCorrupt { .. }
+        )
+    }
+
+    /// Returns whether this error is non-recoverable for a fenced writer process.
+    #[must_use]
+    pub const fn is_fatal_for_writer(&self) -> bool {
+        matches!(
+            self,
+            Self::Config { .. }
+                | Self::Tls { .. }
+                | Self::AdmissionRefused { .. }
+                | Self::WriterFenceLost { .. }
+                | Self::ArtifactCorrupt { .. }
+        )
+    }
+}

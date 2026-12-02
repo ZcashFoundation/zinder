@@ -56,7 +56,7 @@ use super::{
 /// What a READY canonical store records that a writer checks node endpoints
 /// against before it opens the store.
 ///
-/// Read with [`RocksDbCanonicalStore::read_ready_summary`].
+/// Read a `RocksDB` summary with [`RocksDbCanonicalStore::read_ready_summary`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CanonicalReadyStoreSummary {
     admitted_activations: Option<NetworkUpgradeActivations>,
@@ -68,6 +68,24 @@ pub struct CanonicalReadyStoreSummary {
 }
 
 impl CanonicalReadyStoreSummary {
+    /// Forms a READY summary from a store with a writer-admitted activation schedule.
+    #[must_use]
+    pub fn from_admitted_epoch(
+        epoch: zinder_core::ChainEpoch,
+        first_retained_height: BlockHeight,
+        reorg_policy: super::CanonicalReorgPolicy,
+        schedule: &super::CanonicalActivationSchedule,
+    ) -> Self {
+        Self {
+            admitted_activations: Some(schedule.activations().clone()),
+            construction_activations_fingerprint: schedule.activations_fingerprint(),
+            reorg_policy,
+            first_retained_height,
+            visible_tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+            settled_tip: BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+        }
+    }
+
     /// Returns the first height whose block the store retains: `1` for a
     /// store with complete history, or the height after its construction
     /// checkpoint.

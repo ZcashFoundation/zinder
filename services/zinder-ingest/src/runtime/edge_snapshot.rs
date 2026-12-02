@@ -113,6 +113,14 @@ pub async fn run(
     overrides: IngestConfigOverrides,
 ) -> Result<(), SnapshotCommandError> {
     let runtime = config::load_ingest_config(config_path, overrides)?.runtime_config;
+    if runtime.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        return Err(
+            IngestConfigError::from(zinder_runtime::ConfigError::invalid(
+                "zinder snapshot requires storage.engine = \"rocksdb\"",
+            ))
+            .into(),
+        );
+    }
     validate_indexer_endpoint(runtime.node_source, "node", &runtime.node)?;
     let validator = ingest_node_endpoint_for_target(runtime.node_source, &runtime.node)?;
     let activations = validator.fetch_network_upgrade_activations().await?;

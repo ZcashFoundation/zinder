@@ -12,21 +12,43 @@ use zinder_core::{
 };
 
 use crate::{
-    ArtifactFamily, CURRENT_ARTIFACT_SCHEMA_VERSION, MempoolEvent, MempoolEventEnvelope,
-    StoreError, StreamCursorTokenV1,
+    ArtifactFamily, CURRENT_ARTIFACT_SCHEMA_VERSION, CanonicalStoreError, MempoolEvent,
+    MempoolEventEnvelope, StoreError, StreamCursorTokenV1,
 };
 
 use super::StoreKey;
 
-pub(crate) fn encode_mempool_event_envelope(
+/// Encodes a [`MempoolEventEnvelope`] into canonical protobuf bytes.
+pub fn encode_mempool_event_envelope(
     event_envelope: &MempoolEventEnvelope,
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<Vec<u8>, CanonicalStoreError> {
     Ok(MempoolEventEnvelopeRecord {
         event_sequence: event_envelope.event_sequence,
         source_observed_unix_millis: event_envelope.source_observed_unix_millis,
-        event: Some(mempool_event_record(&event_envelope.event)?),
+        event: Some(
+            mempool_event_record(&event_envelope.event)
+                .map_err(|err| store_err_to_canonical(&err))?,
+        ),
     }
     .encode_to_vec())
+}
+
+/// Decodes a [`MempoolEventEnvelope`] stored at `event_sequence`.
+pub fn decode_mempool_event_envelope_for_sequence(
+    event_sequence: u64,
+    record_bytes: &[u8],
+    network: Network,
+    cursor_auth_key: [u8; 32],
+) -> Result<MempoolEventEnvelope, CanonicalStoreError> {
+    let key = StoreKey::mempool_event(event_sequence);
+    decode_mempool_event_envelope(&key, record_bytes, network, cursor_auth_key)
+        .map_err(|err| store_err_to_canonical(&err))
+}
+
+fn store_err_to_canonical(error: &StoreError) -> CanonicalStoreError {
+    CanonicalStoreError::MempoolEventLogInvalid {
+        reason: error.to_string(),
+    }
 }
 
 pub(crate) fn decode_mempool_event_envelope(
@@ -191,6 +213,25 @@ fn decode_mempool_event_record(
             })
         }
     }
+}
+
+/// Encodes a [`MempoolEntry`] into canonical protobuf bytes.
+#[must_use]
+pub fn encode_mempool_entry(entry: &MempoolEntry) -> Vec<u8> {
+    mempool_entry_record(entry).encode_to_vec()
+}
+
+/// Decodes a [`MempoolEntry`] from canonical protobuf bytes.
+pub fn decode_mempool_entry(record_bytes: &[u8]) -> Result<MempoolEntry, CanonicalStoreError> {
+    let key = StoreKey::mempool_event(0);
+    let record = MempoolEntryRecord::decode(record_bytes)
+        .map_err(|_| StoreError::ArtifactCorrupt {
+            family: ArtifactFamily::MempoolEvent,
+            key: key.clone().into(),
+            reason: "mempool entry record is not valid protobuf",
+        })
+        .map_err(|err| store_err_to_canonical(&err))?;
+    decode_mempool_entry_record(&key, record).map_err(|err| store_err_to_canonical(&err))
 }
 
 fn mempool_entry_record(entry: &MempoolEntry) -> MempoolEntryRecord {

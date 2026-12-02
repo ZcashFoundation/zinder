@@ -143,9 +143,29 @@ async fn run_backup_command(args: cli::BackupArgs) -> ExitCode {
         return emit_tracing_error("backup", &error);
     }
     let (command, config_path, overrides) = args.into_parts();
+    match is_postgres_engine_configured(config_path.as_deref()) {
+        Ok(true) => {
+            return emit_cli_error(
+                "backup",
+                "zinder backup is unsupported when storage.engine = \"postgres\"; use PostgreSQL backups and segment object-store versioning",
+            );
+        }
+        Ok(false) => {}
+        Err(error) => return emit_cli_error("backup", &error),
+    }
     command
         .run_with_overrides("zinder backup", config_path, overrides)
         .await
+}
+
+fn is_postgres_engine_configured(config_path: Option<&std::path::Path>) -> Result<bool, String> {
+    let loaded: zinder_runtime::ZinderConfig = zinder_runtime::ConfigLoader::new()
+        .with_file(config_path.map(std::path::Path::to_path_buf))
+        .with_zinder_env()
+        .map_err(|err| err.to_string())?
+        .load()
+        .map_err(|err| err.to_string())?;
+    Ok(loaded.storage.engine == Some(zinder_runtime::StorageEngine::Postgres))
 }
 
 #[allow(

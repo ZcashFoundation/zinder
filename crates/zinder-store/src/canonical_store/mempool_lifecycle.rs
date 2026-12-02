@@ -355,11 +355,7 @@ impl RocksDbCanonicalStore {
                 source_observed_unix_millis: source_observed_at.value(),
                 event,
             };
-            let encoded_envelope = encode_mempool_event_envelope(&envelope).map_err(|error| {
-                CanonicalStoreError::MempoolEventLogInvalid {
-                    reason: error.to_string(),
-                }
-            })?;
+            let encoded_envelope = encode_mempool_event_envelope(&envelope)?;
             batch.put_cf(
                 &event_family,
                 event_sequence.to_be_bytes(),

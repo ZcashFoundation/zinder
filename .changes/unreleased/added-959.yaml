@@ -1,0 +1,7 @@
+kind: added
+body: 'Add `zinder-postgres` and `postgres` canonical storage engine support (`[storage].engine = "postgres"`, `[storage.postgres]`, `[storage.segment_store]`) combining fenced transactional PostgreSQL live tails, settled `.zseg` segment sealing in external S3/R2/HTTP object stores, and stateless serving readers across ingest, query, lightwalletd compatibility, Explorer, and the unified `zinder` CLI. Experimental PostgreSQL schemas from earlier builds require rebuilding in a fresh schema.'
+time: 2026-12-02T03:44:30Z
+custom:
+    Bump: minor
+    PR: "959"
+    Upgrade: canonical-layout

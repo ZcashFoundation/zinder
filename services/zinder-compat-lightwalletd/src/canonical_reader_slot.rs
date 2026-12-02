@@ -14,8 +14,8 @@ use tonic::Status;
 use zinder_core::{ChainEpoch, CompactBlockArtifact, NetworkUpgradeActivations};
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_query::{
-    ArtifactKey, CanonicalReader, EncodedCompactBlockLookup, QueryError, RocksDbCanonicalReader,
-    StorageReadError, read_on_blocking_thread, status_from_query_error,
+    ArtifactKey, CanonicalReader, EncodedCompactBlockLookup, IntoArcServedReader, QueryError,
+    ServedCanonicalReader, StorageReadError, read_on_blocking_thread, status_from_query_error,
 };
 use zinder_store::{ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest};
 
@@ -35,7 +35,7 @@ use crate::block_methods::{
 /// during that storage read.
 #[derive(Clone)]
 pub struct CanonicalReaderSlot {
-    current: Arc<ArcSwap<RocksDbCanonicalReader>>,
+    current: Arc<ArcSwap<ServedCanonicalReader>>,
     /// Changes on every publication, so a read can wait for a newer reader.
     publication: Arc<watch::Sender<()>>,
 }
@@ -43,25 +43,25 @@ pub struct CanonicalReaderSlot {
 impl CanonicalReaderSlot {
     /// Creates a slot that serves `reader`.
     #[must_use]
-    pub fn new(reader: Arc<RocksDbCanonicalReader>) -> Self {
+    pub fn new(reader: impl IntoArcServedReader) -> Self {
         Self {
-            current: Arc::new(ArcSwap::from(reader)),
+            current: Arc::new(ArcSwap::from(reader.into_arc_served_reader())),
             publication: Arc::new(watch::Sender::new(())),
         }
     }
 
     /// Returns the reader the slot serves now.
     #[must_use]
-    pub fn capture(&self) -> Arc<RocksDbCanonicalReader> {
+    pub fn capture(&self) -> Arc<ServedCanonicalReader> {
         self.current.load_full()
     }
 
     /// Returns whether `reader` is still the generation currently published in
     /// this slot, without cloning or dropping its reference count.
     #[must_use]
-    pub fn is_current(&self, reader: &Arc<RocksDbCanonicalReader>) -> bool {
+    pub fn is_current(&self, reader: &Arc<ServedCanonicalReader>) -> bool {
         let current = self.current.load();
-        Arc::ptr_eq(&current, reader)
+        current.same_generation(reader)
     }
 
     /// Returns the visible tip height of the currently published reader without
@@ -74,21 +74,28 @@ impl CanonicalReaderSlot {
     /// Serves `reader` from now on and returns the reader it replaces, which
     /// requests that captured it may still hold.
     #[must_use]
-    pub fn publish(&self, reader: Arc<RocksDbCanonicalReader>) -> Arc<RocksDbCanonicalReader> {
-        let replaced = self.current.swap(reader);
+    pub fn publish(&self, reader: impl IntoArcServedReader) -> Arc<ServedCanonicalReader> {
+        let replaced = self.current.swap(reader.into_arc_served_reader());
         self.publication.send_replace(());
         replaced
+    }
+
+    fn is_postgres_view(&self, view: &ChunkView<Arc<ServedCanonicalReader>>) -> bool {
+        match view {
+            ChunkView::Captured(reader) => reader.is_postgres(),
+            ChunkView::Current => self.current.load().is_postgres(),
+        }
     }
 }
 
 /// Light-wallet serving reads at the reader a request captures, so every
 /// read of one view answers at that reader's fence.
 impl CompactBlockReads for CanonicalReaderSlot {
-    type View = Arc<RocksDbCanonicalReader>;
+    type View = Arc<ServedCanonicalReader>;
 
     fn capture_view(
         &self,
-    ) -> impl Future<Output = Result<Arc<RocksDbCanonicalReader>, Status>> + Send {
+    ) -> impl Future<Output = Result<Arc<ServedCanonicalReader>, Status>> + Send {
         std::future::ready(Ok(self.capture()))
     }
 
@@ -102,13 +109,13 @@ impl CompactBlockReads for CanonicalReaderSlot {
         std::future::ready(Ok(Self::peek_visible_tip_height(self)))
     }
 
-    fn view_chain_epoch(view: &Arc<RocksDbCanonicalReader>) -> ChainEpoch {
+    fn view_chain_epoch(view: &Arc<ServedCanonicalReader>) -> ChainEpoch {
         view.chain_epoch()
     }
 
     fn view_activations(
         &self,
-        view: &Arc<RocksDbCanonicalReader>,
+        view: &Arc<ServedCanonicalReader>,
     ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send {
         std::future::ready(
             view.network_upgrade_schedule()
@@ -121,7 +128,7 @@ impl CompactBlockReads for CanonicalReaderSlot {
         )
     }
 
-    async fn tip_block_time(&self, view: &Arc<RocksDbCanonicalReader>) -> Result<i64, Status> {
+    async fn tip_block_time(&self, view: &Arc<ServedCanonicalReader>) -> Result<i64, Status> {
         view.block_header_at(view.chain_epoch().visible_tip_height)
             .await
             .map_err(storage_status)?
@@ -131,7 +138,7 @@ impl CompactBlockReads for CanonicalReaderSlot {
 
     async fn read_compact_block(
         &self,
-        view: &Arc<RocksDbCanonicalReader>,
+        view: &Arc<ServedCanonicalReader>,
         block: RequestedBlock,
     ) -> Result<CompactBlockArtifact, Status> {
         match block {
@@ -156,7 +163,7 @@ impl CompactBlockReads for CanonicalReaderSlot {
 
     async fn read_encoded_compact_block(
         &self,
-        view: &Arc<RocksDbCanonicalReader>,
+        view: &Arc<ServedCanonicalReader>,
         block: RequestedBlock,
         selection: CompactBlockSpliceSelection,
     ) -> Result<Option<EncodedBlock>, Status> {
@@ -202,6 +209,9 @@ impl CompactBlockReads for CanonicalReaderSlot {
                 )),
             };
         }
+        if self.is_postgres_view(&view) {
+            return read_encoded_chunk_async(self, view, request, &cancel).await;
+        }
         let slot = self.clone();
         let span = tracing::Span::current();
         tokio::task::spawn_blocking(move || {
@@ -220,13 +230,16 @@ impl CompactBlockReads for CanonicalReaderSlot {
 
     async fn read_compact_block_chunk<Output, Convert>(
         &self,
-        read: ChunkRead<Arc<RocksDbCanonicalReader>>,
+        read: ChunkRead<Arc<ServedCanonicalReader>>,
         convert: Convert,
     ) -> ChunkReadOutcome<Output>
     where
         Output: Send + 'static,
         Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
     {
+        if self.is_postgres_view(&read.view) {
+            return read_chunk_async(self, read, convert).await;
+        }
         let slot = self.clone();
         let span = tracing::Span::current();
         tokio::task::spawn_blocking(move || {
@@ -243,6 +256,92 @@ impl CompactBlockReads for CanonicalReaderSlot {
     }
 }
 
+async fn read_chunk_async<Output>(
+    slot: &CanonicalReaderSlot,
+    read: ChunkRead<Arc<ServedCanonicalReader>>,
+    convert: impl FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output,
+) -> ChunkReadOutcome<Output> {
+    let ChunkRead {
+        chunk,
+        order,
+        max_bytes,
+        view,
+        cancel,
+    } = read;
+    if cancel.is_cancelled() {
+        return ChunkReadOutcome::unread(ChunkReadFailure::Failed(Status::cancelled(
+            "block-range stream cancelled",
+        )));
+    }
+    let reader = match view {
+        ChunkView::Captured(reader) => reader,
+        ChunkView::Current => slot.capture(),
+    };
+    let read_at = reader.chain_epoch();
+    if !view_reaches(&read_at, chunk) {
+        return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(read_at));
+    }
+    let started_at = Instant::now();
+    let blocks = reader
+        .compact_blocks_in_range_up_to(chunk, order, max_bytes)
+        .await;
+    let read_duration = started_at.elapsed();
+    drop(reader);
+    if cancel.is_cancelled() {
+        return ChunkReadOutcome {
+            read_duration: Some(read_duration),
+            converted: Err(ChunkReadFailure::Failed(Status::cancelled(
+                "block-range stream cancelled",
+            ))),
+        };
+    }
+    ChunkReadOutcome {
+        read_duration: Some(read_duration),
+        converted: blocks
+            .map(|blocks| convert(read_at, blocks))
+            .map_err(|error| ChunkReadFailure::Failed(storage_status(error))),
+    }
+}
+
+async fn read_encoded_chunk_async(
+    slot: &CanonicalReaderSlot,
+    view: ChunkView<Arc<ServedCanonicalReader>>,
+    request: EncodedCompactBlockRangeRequest,
+    cancel: &Arc<AtomicBool>,
+) -> EncodedChunkReadOutcome<Arc<ServedCanonicalReader>> {
+    if cancel.load(Ordering::Acquire) {
+        return EncodedChunkReadOutcome::Failed {
+            read_duration: None,
+            failure: ChunkReadFailure::Failed(Status::cancelled("block-range stream cancelled")),
+        };
+    }
+    let (reader, was_captured) = match view {
+        ChunkView::Captured(reader) => (reader, true),
+        ChunkView::Current => (slot.capture(), false),
+    };
+    let read_at = reader.chain_epoch();
+    if !view_reaches(&read_at, request.range) {
+        drop(reader);
+        return EncodedChunkReadOutcome::Failed {
+            read_duration: None,
+            failure: ChunkReadFailure::TipBelowChunk(read_at),
+        };
+    }
+    let started_at = Instant::now();
+    let outcome = reader
+        .encoded_compact_block_range_up_to(request, Some(Arc::clone(cancel)))
+        .await;
+    let read_duration = started_at.elapsed();
+    finalize_encoded_chunk_outcome(
+        outcome,
+        reader,
+        was_captured,
+        read_at,
+        read_duration,
+        cancel,
+    )
+}
+
 /// Reads one chunk through the canonical read interface on the calling
 /// blocking thread and converts its blocks there.
 ///
@@ -252,7 +351,7 @@ impl CompactBlockReads for CanonicalReaderSlot {
 /// stage leaves out the wait for this thread.
 fn read_chunk_on_this_thread<Output>(
     slot: &CanonicalReaderSlot,
-    read: ChunkRead<Arc<RocksDbCanonicalReader>>,
+    read: ChunkRead<Arc<ServedCanonicalReader>>,
     convert: impl FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output,
 ) -> ChunkReadOutcome<Output> {
     let ChunkRead {
@@ -303,10 +402,10 @@ fn read_chunk_on_this_thread<Output>(
 /// generation, then drops the reader before returning.
 fn read_encoded_chunk_on_this_thread(
     slot: &CanonicalReaderSlot,
-    view: ChunkView<Arc<RocksDbCanonicalReader>>,
+    view: ChunkView<Arc<ServedCanonicalReader>>,
     request: EncodedCompactBlockRangeRequest,
     cancel: &Arc<AtomicBool>,
-) -> EncodedChunkReadOutcome<Arc<RocksDbCanonicalReader>> {
+) -> EncodedChunkReadOutcome<Arc<ServedCanonicalReader>> {
     if cancel.load(Ordering::Acquire) {
         return EncodedChunkReadOutcome::Failed {
             read_duration: None,
@@ -330,6 +429,28 @@ fn read_encoded_chunk_on_this_thread(
         reader.encoded_compact_block_range_up_to(request, Some(Arc::clone(cancel))),
     );
     let read_duration = started_at.elapsed();
+    finalize_encoded_chunk_outcome(
+        outcome,
+        reader,
+        was_captured,
+        read_at,
+        read_duration,
+        cancel,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Maps one encoded chunk read result with its capture flag and timing metadata without duplicating async/blocking branches."
+)]
+fn finalize_encoded_chunk_outcome(
+    outcome: Result<Option<zinder_store::EncodedCompactBlockRange>, StorageReadError>,
+    reader: Arc<ServedCanonicalReader>,
+    was_captured: bool,
+    read_at: ChainEpoch,
+    read_duration: std::time::Duration,
+    cancel: &Arc<AtomicBool>,
+) -> EncodedChunkReadOutcome<Arc<ServedCanonicalReader>> {
     match outcome {
         Ok(Some(range)) => {
             drop(reader);

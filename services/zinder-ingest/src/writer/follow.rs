@@ -598,6 +598,9 @@ pub enum CanonicalFollowError {
     /// The consuming atomic store transition failed or could not be verified.
     #[error(transparent)]
     Store(#[from] CanonicalStoreError),
+    /// PostgreSQL canonical storage or fence transition failed.
+    #[error(transparent)]
+    PostgresStore(#[from] zinder_postgres::PostgresStoreError),
 }
 
 /// Follows atomic Zebra tip observations through canonical appends.
@@ -1685,7 +1688,7 @@ where
 }
 
 /// Refuses a fork whose common parent lies at or below the settled tip.
-fn reorg_window_exceeded(
+pub(crate) fn reorg_window_exceeded(
     local_tip: BlockId,
     source_tip: BlockId,
     settled_tip: BlockId,
@@ -1760,13 +1763,13 @@ where
 /// common parent is known, and keeps those blocks for preparation, so they
 /// count until a prepared block replaces them.
 #[derive(Debug)]
-struct ReplacementMemory {
+pub(super) struct ReplacementMemory {
     held_bytes: u64,
     max_bytes: u64,
 }
 
 impl ReplacementMemory {
-    const fn new(max_bytes: NonZeroU64) -> Self {
+    pub(super) const fn new(max_bytes: NonZeroU64) -> Self {
         Self {
             held_bytes: 0,
             max_bytes: max_bytes.get(),
@@ -1774,29 +1777,29 @@ impl ReplacementMemory {
     }
 
     /// Counts one fetched source block.
-    fn retain_source(&mut self, block: &SourceBlock) {
+    pub(super) fn retain_source(&mut self, block: &SourceBlock) {
         self.hold(source_block_bytes(block));
     }
 
-    const fn hold(&mut self, bytes: u64) {
+    pub(super) const fn hold(&mut self, bytes: u64) {
         self.held_bytes = self.held_bytes.saturating_add(bytes);
     }
 
-    const fn release(&mut self, bytes: u64) {
+    pub(super) const fn release(&mut self, bytes: u64) {
         self.held_bytes = self.held_bytes.saturating_sub(bytes);
     }
 
-    const fn held_bytes(&self) -> u64 {
+    pub(super) const fn held_bytes(&self) -> u64 {
         self.held_bytes
     }
 
-    const fn exceeded(&self) -> bool {
+    pub(super) const fn exceeded(&self) -> bool {
         self.held_bytes > self.max_bytes
     }
 
     /// Returns the refusal of a `replacement_depth`-block replacement whose
     /// held bytes exceeded the budget after preparing `prepared_blocks`.
-    const fn exceeded_error(
+    pub(super) const fn exceeded_error(
         &self,
         replacement_depth: u32,
         prepared_blocks: u32,
@@ -1812,13 +1815,13 @@ impl ReplacementMemory {
 
 /// Estimates the bytes one fetched source block holds: its raw serialized
 /// block, which preparation decodes.
-fn source_block_bytes(block: &SourceBlock) -> u64 {
+pub(super) fn source_block_bytes(block: &SourceBlock) -> u64 {
     u64::try_from(block.raw_block_bytes.len()).unwrap_or(u64::MAX)
 }
 
 /// Estimates the bytes one prepared replacement block holds until commit: its
 /// replay envelope and the decoded facts it encodes, plus retained raw bytes.
-fn prepared_replacement_bytes(block: &CanonicalBuildBlock) -> u64 {
+pub(super) fn prepared_replacement_bytes(block: &CanonicalBuildBlock) -> u64 {
     let replay_bytes = u64::try_from(block.replay_envelope.as_bytes().len()).unwrap_or(u64::MAX);
     let raw_bytes = block
         .transaction_blobs
@@ -1889,7 +1892,7 @@ fn next_append_settled_tip(
     Ok(BlockId::new(selected_height, header.block_hash))
 }
 
-fn next_settled_height(
+pub(crate) fn next_settled_height(
     first_retained_height: BlockHeight,
     current_settled_height: BlockHeight,
     next_visible_height: BlockHeight,
@@ -1905,16 +1908,16 @@ fn next_settled_height(
 }
 
 /// One live block prepared on its predecessor's authenticated frontier.
-struct PreparedLiveBlock {
-    block: CanonicalBuildBlock,
-    block_id: BlockId,
+pub(crate) struct PreparedLiveBlock {
+    pub(crate) block: CanonicalBuildBlock,
+    pub(crate) block_id: BlockId,
     /// Subtree-root ranges the block completes, as the node indexes them.
-    subtree_root_ranges: Vec<SubtreeRootRange>,
+    pub(crate) subtree_root_ranges: Vec<SubtreeRootRange>,
     /// Roots of those subtrees, derived from the block's own note commitments.
-    derived_subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    pub(crate) derived_subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
 }
 
-fn prepare_live_block(
+pub(crate) fn prepare_live_block(
     source_block: &SourceBlock,
     predecessor_checkpoint: &CommitmentTreeCheckpoint,
     source_checkpoint: &CommitmentTreeCheckpoint,
@@ -2016,7 +2019,7 @@ fn differing_checkpoint_component(
 /// still holds it is asked for the roots once more, because it may have
 /// switched away and back between the two reads. A second disagreement stops
 /// the writer with [`CanonicalFollowError::SourceSubtreeRootMismatch`].
-async fn confirm_live_subtree_roots<Source>(
+pub(crate) async fn confirm_live_subtree_roots<Source>(
     source: &Source,
     request_timeout: Duration,
     cancel: &CancellationToken,
@@ -2121,7 +2124,7 @@ fn live_subtree_root_ranges(
     Ok(ranges)
 }
 
-async fn source_request<T>(
+pub(crate) async fn source_request<T>(
     timeout: Duration,
     cancel: &CancellationToken,
     request: impl Future<Output = Result<T, SourceError>>,
@@ -2177,7 +2180,7 @@ fn apply_mempool_hydration_change(
     }
 }
 
-fn follow_readiness(
+pub(crate) fn follow_readiness(
     canonical_tip: BlockId,
     observed_tip: Option<BlockId>,
     lag_threshold_blocks: u64,
@@ -2214,7 +2217,7 @@ fn follow_readiness(
 /// `Ready` advances the observed heights underneath it instead of replacing
 /// it. Other readiness owners, such as the upstream health probe, publish
 /// separate inputs that this write cannot clear.
-fn publish_follow_readiness(readiness: &ComposedReadiness, state: ReadinessState) {
+pub(crate) fn publish_follow_readiness(readiness: &ComposedReadiness, state: ReadinessState) {
     readiness.update_admission(|current_state| {
         let warning_owns_cause = matches!(state.cause, ReadinessCause::Ready)
             && matches!(current_state.cause, ReadinessCause::CursorAtRisk { .. });

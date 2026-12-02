@@ -76,13 +76,13 @@ pub struct ObservedNodeEndpoint {
 impl ObservedNodeEndpoint {
     /// Returns whether no switch happened since the observation. A closed
     /// switch channel fails closed.
-    pub(super) fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.switches
             .as_ref()
             .is_none_or(|switches| matches!(switches.has_changed(), Ok(false)))
     }
 
-    pub(super) async fn deactivated(mut self) {
+    pub(crate) async fn deactivated(mut self) {
         match self.switches.as_mut() {
             Some(switches) => {
                 let _changed_or_closed = switches.changed().await;

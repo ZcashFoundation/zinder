@@ -74,7 +74,9 @@ pub struct ChainEventEnvelope {
 }
 
 impl ChainEventEnvelope {
-    pub(crate) const fn new(
+    /// Creates a [`ChainEventEnvelope`] from a cursor, sequence, visible epoch, settled tip, and transition.
+    #[must_use]
+    pub const fn new(
         cursor: StreamCursorTokenV1,
         event_sequence: u64,
         chain_epoch: ChainEpoch,
@@ -186,7 +188,9 @@ pub struct ChainRangeReverted {
 }
 
 impl ChainRangeReverted {
-    pub(crate) const fn new(chain_epoch: ChainEpoch, block_range: BlockHeightRange) -> Self {
+    /// Creates a [`ChainRangeReverted`] payload.
+    #[must_use]
+    pub const fn new(chain_epoch: ChainEpoch, block_range: BlockHeightRange) -> Self {
         Self {
             chain_epoch,
             block_range,
@@ -204,7 +208,9 @@ pub struct ChainEpochCommitted {
 }
 
 impl ChainEpochCommitted {
-    pub(crate) const fn new(chain_epoch: ChainEpoch, block_range: BlockHeightRange) -> Self {
+    /// Creates a [`ChainEpochCommitted`] payload.
+    #[must_use]
+    pub const fn new(chain_epoch: ChainEpoch, block_range: BlockHeightRange) -> Self {
         Self {
             chain_epoch,
             block_range,

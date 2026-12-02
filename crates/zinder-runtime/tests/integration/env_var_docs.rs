@@ -160,6 +160,10 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "compat.trust_proxy_client_address"
         | "explorer.trust_proxy_client_address" => "false",
         "storage.raw_blob_policy" => "none",
+        "storage.engine" => "rocksdb",
+        "storage.postgres.ssl_mode" => "verify-full",
+        "storage.segment_store.backend" => "s3",
+        "storage.segment_store.addressing_style" => "path",
         "storage.canonical.rocksdb.statistics_level"
         | "storage.materialized_views.rocksdb.statistics_level"
         | "wallet.rocksdb.statistics_level" => "tickers",
@@ -200,6 +204,7 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
             || path.ends_with("_per_second")
             || path.ends_with("_per_step")
             || path.ends_with("_chain_epochs")
+            || path.ends_with("_connections")
             || path.ends_with("_max_concurrent")
             || path.ends_with("_per_sorter") =>
         {

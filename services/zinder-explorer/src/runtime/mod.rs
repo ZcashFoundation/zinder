@@ -1,6 +1,7 @@
 //! Reusable runtime entrypoints and CLI parsing for `zinder-explorer`.
 
 pub mod config;
+mod postgres;
 mod secondaries;
 
 use std::{
@@ -132,7 +133,7 @@ impl RoleProcess for ExplorerRole {
     }
 
     async fn serve(cli: Cli, merged: MergedConfig) -> Result<(), ExplorerConfigError> {
-        run_explorer(cli, merged).await
+        Box::pin(run_explorer(cli, merged)).await
     }
 }
 
@@ -172,7 +173,13 @@ pub async fn serve_supervised(
         cancel.cancelled().await;
         shutdown.request();
     });
-    let outcome = serve_explorer(explorer_config, runtime, readiness, Some(listener)).await;
+    let outcome = Box::pin(serve_explorer(
+        explorer_config,
+        runtime,
+        readiness,
+        Some(listener),
+    ))
+    .await;
     cancel_bridge.abort();
     outcome
 }
@@ -241,6 +248,15 @@ async fn serve_explorer(
     readiness: Readiness,
     listener: Option<TcpListener>,
 ) -> Result<(), ExplorerConfigError> {
+    if explorer_config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        return Box::pin(postgres::serve_postgres_explorer(
+            explorer_config,
+            runtime,
+            readiness,
+            listener,
+        ))
+        .await;
+    }
     let start_api_phase = StartupPhase::StartApi.start();
 
     if let Some(tls) = &explorer_config.tls {
@@ -398,7 +414,7 @@ fn supervised_tasks(
     tasks
 }
 
-fn spawn_upstream_observation_probe(
+pub(super) fn spawn_upstream_observation_probe(
     explorer_config: &ExplorerConfig,
     grpc_adapter: &ExplorerQueryGrpcAdapter,
     cancel: CancellationToken,
@@ -533,7 +549,7 @@ fn canonical_secondary_error(
     ExplorerConfigError::Store(MaterializedViewStoreError::CanonicalSecondary { operation, source })
 }
 
-fn build_grpc_adapter(
+pub(super) fn build_grpc_adapter(
     explorer_config: &ExplorerConfig,
     canonical_secondary: Option<SharedCanonicalSecondary>,
 ) -> ExplorerQueryGrpcAdapter {

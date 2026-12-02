@@ -43,9 +43,11 @@ mod node_broadcast;
 #[cfg(test)]
 mod observed_canonical_reader;
 mod ordered_transactions;
-pub use light_wallet::{LightWalletNodeQuery, VerifiedNodeTarget};
+pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarget};
+mod postgres_serving_readers;
 mod rocksdb_serving_readers;
 pub mod runtime;
+mod served_canonical_reader;
 mod serving_read;
 mod serving_readers;
 mod transparent_unspent_output_stream;
@@ -80,10 +82,15 @@ pub use node_broadcast::OrderedBroadcaster;
 pub use ordered_transactions::{
     CanonicalRefill, CompletedCanonicalRefill, PendingTransaction, TransactionsInOrder,
 };
+pub use postgres_serving_readers::{
+    PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,
+    map_postgres_store_error,
+};
 pub use rocksdb_serving_readers::{
     MinedTransactionDigest, RocksDbCanonicalReader, RocksDbLockedCanonicalReader,
     RocksDbWalletReader, map_canonical_store_error,
 };
+pub use served_canonical_reader::{IntoArcServedReader, ServedCanonicalReader};
 pub use serving_readers::{
     CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup, IndexedTransaction,
     SpendStatusReadEnd, StorageReadError, WalletProjectionReader, read_on_blocking_thread,

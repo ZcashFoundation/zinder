@@ -4,6 +4,7 @@ pub(crate) mod construction;
 pub(crate) mod control;
 pub(crate) mod follow;
 pub(crate) mod ingest_control;
+pub(crate) mod postgres_writer;
 
 use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
@@ -77,6 +78,12 @@ pub enum CanonicalWriterError {
     /// Canonical store admission, publication, or readback failed.
     #[error(transparent)]
     Store(#[from] CanonicalStoreError),
+    /// PostgreSQL canonical writer admission, construction, or publish failed.
+    #[error(transparent)]
+    PostgresStore(#[from] zinder_postgres::PostgresStoreError),
+    /// External settled-segment object store initialization or upload failed.
+    #[error(transparent)]
+    SegmentStore(#[from] zinder_segment_store::SegmentBlobError),
     /// The checkpoint cannot yet have a retained successor at the observed source tip.
     #[error(
         "source tip {source_tip:?} has not advanced beyond canonical checkpoint {checkpoint_height:?}"
@@ -264,7 +271,7 @@ where
 ///
 /// The read is bounded by `request_timeout`, and a read that times out fails
 /// like an unavailable node.
-async fn require_archive_construction_source<Source>(
+pub(crate) async fn require_archive_construction_source<Source>(
     source: &Source,
     request_timeout: Duration,
 ) -> Result<(), CanonicalWriterError>
@@ -646,7 +653,7 @@ pub fn configured_first_available_height(checkpoint_height: Option<BlockHeight>)
     })
 }
 
-fn validate_first_available_height(
+pub(crate) fn validate_first_available_height(
     actual_first_available_height: BlockHeight,
     required_first_available_height: BlockHeight,
 ) -> Result<(), CanonicalWriterError> {
@@ -659,10 +666,10 @@ fn validate_first_available_height(
     Ok(())
 }
 
-struct ResolvedConstructionRange {
-    build_plan: CanonicalStoreBuildPlan,
-    build_tip: BlockId,
-    source_tip: BlockId,
+pub(crate) struct ResolvedConstructionRange {
+    pub(crate) build_plan: CanonicalStoreBuildPlan,
+    pub(crate) build_tip: BlockId,
+    pub(crate) source_tip: BlockId,
 }
 
 /// Fixes the build tip and returns the build plan with that tip.
@@ -670,7 +677,7 @@ struct ResolvedConstructionRange {
 /// The build tip is also the baseline's settled tip, so without a lower run
 /// target construction publishes the settled height that building to the
 /// node's tip would, and leaves the unsettled newest blocks to the follower.
-async fn resolve_construction_range<Source>(
+pub(crate) async fn resolve_construction_range<Source>(
     source: &Source,
     network_upgrade_activations: &NetworkUpgradeActivations,
     config: &CanonicalWriterConfig,

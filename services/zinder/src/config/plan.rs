@@ -8,12 +8,13 @@ use zinder_core::Network;
 use zinder_runtime::{
     CipherscanSection, CompatSection, ConfigError, ConfigLoader, DeploymentProfile,
     DeploymentSection, ExplorerSection, IngestControlSection, IngestSection, MaterializerSection,
-    ProjectorControlSection, ProjectorSection, QuerySection, RedactedUrl, RetentionSection,
-    SecretInput, StorageRoleSection, StorageSection, Toggle, WalletSection, ZinderConfig,
-    derive_canonical_path, derive_canonical_secondary_path, derive_checkpoints_path,
-    derive_explorer_secondary_path, derive_wallet_path, guard_optional_serving_bind,
-    parse_socket_addr, resolve_allow_public_bind, resolve_ops_listen_addr,
-    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir,
+    ProjectorControlSection, ProjectorSection, QuerySection, RedactedUrl,
+    ResolvedPostgresPoolSettings, RetentionSection, SecretInput, StorageEngine, StorageRoleSection,
+    StorageSection, Toggle, WalletSection, ZinderConfig, derive_canonical_path,
+    derive_canonical_secondary_path, derive_checkpoints_path, derive_explorer_secondary_path,
+    derive_wallet_path, guard_optional_serving_bind, parse_socket_addr, resolve_allow_public_bind,
+    resolve_ops_listen_addr, resolve_postgres_reader_storage, section_defaults::DEFAULT_DATA_DIR,
+    validate_optional_data_dir,
 };
 
 use crate::{
@@ -34,6 +35,8 @@ const DEFAULT_EXPLORER_ADDR: &str = "127.0.0.1:9068";
 struct DerivedWiring {
     profile: DeploymentProfile,
     network: Network,
+    storage_engine: StorageEngine,
+    postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
     ops_listen_addr: Option<SocketAddr>,
     full_blocks: bool,
     effective_data_dir: Option<PathBuf>,
@@ -68,7 +71,9 @@ pub(super) fn build_supervision_plan(
         .map(Preset::deployment_profile)
         .or(base_config.deployment.profile)
         .unwrap_or(DeploymentProfile::Wallet);
-    let active_roles = active_roles_for(scope.mode, profile, scope.readers_only)?;
+    let storage_engine = base_config.storage.engine.unwrap_or_default();
+    validate_storage_engine_topology(scope, profile, storage_engine)?;
+    let active_roles = active_roles_for(scope.mode, profile, scope.readers_only, storage_engine)?;
     validate_combined_query_tls(&base_config, &active_roles)?;
     let wiring = derive_wiring(
         scope,
@@ -87,6 +92,8 @@ pub(super) fn build_supervision_plan(
         mode: scope.mode,
         profile,
         network: wiring.network,
+        storage_engine: wiring.storage_engine,
+        postgres_reader_pool: wiring.postgres_reader_pool,
         ops_listen_addr: wiring.ops_listen_addr,
         full_blocks: wiring.full_blocks,
         canonical_path: wiring.canonical_path,
@@ -137,11 +144,51 @@ fn load_combined_config(
         .map_err(UnifiedConfigError::from)
 }
 
+fn validate_storage_engine_topology(
+    scope: &ConfigScope,
+    profile: DeploymentProfile,
+    storage_engine: StorageEngine,
+) -> Result<(), UnifiedConfigError> {
+    if storage_engine != StorageEngine::Postgres {
+        return Ok(());
+    }
+    if profile == DeploymentProfile::Wallet {
+        return Err(UnifiedConfigError::Invalid(
+            "storage.engine = \"postgres\" supports presets `light-wallet` and `explorer`; wallet projections require `rocksdb`"
+                .to_owned(),
+        ));
+    }
+    if scope.mode == SupervisorMode::Serve && !scope.readers_only {
+        return Err(UnifiedConfigError::Invalid(
+            "storage.engine = \"postgres\" requires separated writer (`zinder index`) and reader (`zinder serve --readers-only`) topologies"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn active_roles_for(
     mode: SupervisorMode,
     profile: DeploymentProfile,
     readers_only: bool,
+    storage_engine: StorageEngine,
 ) -> Result<Vec<ServiceRole>, UnifiedConfigError> {
+    if storage_engine == StorageEngine::Postgres {
+        return match (mode, profile) {
+            (
+                SupervisorMode::Index,
+                DeploymentProfile::LightWallet | DeploymentProfile::Explorer,
+            ) => Ok(vec![ServiceRole::Ingest]),
+            (SupervisorMode::Serve, DeploymentProfile::LightWallet) => {
+                Ok(vec![ServiceRole::CompatLightwalletd])
+            }
+            (SupervisorMode::Serve, DeploymentProfile::Explorer) => Ok(vec![ServiceRole::Explorer]),
+            _ => Err(UnifiedConfigError::Invalid(format!(
+                "storage.engine = \"postgres\" does not support preset `{}` in this mode",
+                profile.as_str()
+            ))),
+        };
+    }
     if mode == SupervisorMode::Index {
         return match profile {
             DeploymentProfile::LightWallet => Ok(vec![ServiceRole::Ingest]),
@@ -194,6 +241,62 @@ fn active_roles_for(
     Ok(roles)
 }
 
+struct StorageControlWiring {
+    postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
+    canonical_path: PathBuf,
+    wallet_path: Option<PathBuf>,
+    secondary_base: Option<PathBuf>,
+    checkpoint_staging_root: Option<PathBuf>,
+    ingest_control_addr: Option<SocketAddr>,
+    ingest_control_url: Option<String>,
+    generated_read_token: Option<String>,
+    generated_checkpoint_token: Option<String>,
+}
+
+fn derive_storage_control_wiring(
+    scope: &ConfigScope,
+    base: &ZinderConfig,
+    profile: DeploymentProfile,
+    effective_data_dir: Option<&Path>,
+    co_supervised: bool,
+) -> Result<StorageControlWiring, UnifiedConfigError> {
+    if base.storage.engine.unwrap_or_default() == StorageEngine::Postgres {
+        let postgres_reader_pool = (scope.mode == SupervisorMode::Serve)
+            .then(|| resolve_postgres_reader_storage(&base.storage.postgres))
+            .transpose()?;
+        return Ok(StorageControlWiring {
+            postgres_reader_pool,
+            canonical_path: PathBuf::new(),
+            wallet_path: None,
+            secondary_base: None,
+            checkpoint_staging_root: None,
+            ingest_control_addr: None,
+            ingest_control_url: None,
+            generated_read_token: None,
+            generated_checkpoint_token: None,
+        });
+    }
+    let canonical_path = resolve_canonical_primary(&base.storage, effective_data_dir);
+    let wallet_path = resolve_wallet_primary(profile, &base.wallet, effective_data_dir);
+    let secondary_base = resolve_secondary_base(&base.storage, effective_data_dir, &canonical_path);
+    let checkpoint_staging_root = resolve_checkpoint_staging_root(base, effective_data_dir);
+    let (ingest_control_addr, ingest_control_url) =
+        resolve_ingest_control_wiring(base, co_supervised)?;
+    let (generated_read_token, generated_checkpoint_token) =
+        generate_internal_tokens(base, co_supervised)?;
+    Ok(StorageControlWiring {
+        postgres_reader_pool: None,
+        canonical_path,
+        wallet_path,
+        secondary_base,
+        checkpoint_staging_root,
+        ingest_control_addr,
+        ingest_control_url,
+        generated_read_token,
+        generated_checkpoint_token,
+    })
+}
+
 fn derive_wiring(
     scope: &ConfigScope,
     base: &ZinderConfig,
@@ -216,19 +319,14 @@ fn derive_wiring(
                 | ServiceRole::CompatLightwalletd
         )
     });
-    let canonical_path = resolve_canonical_primary(&base.storage, effective_data_dir.as_deref());
-    let wallet_path = resolve_wallet_primary(profile, &base.wallet, effective_data_dir.as_deref());
-    let secondary_base = resolve_secondary_base(
-        &base.storage,
+    let storage_engine = base.storage.engine.unwrap_or_default();
+    let sc = derive_storage_control_wiring(
+        scope,
+        base,
+        profile,
         effective_data_dir.as_deref(),
-        &canonical_path,
-    );
-    let checkpoint_staging_root =
-        resolve_checkpoint_staging_root(base, effective_data_dir.as_deref());
-    let (ingest_control_addr, ingest_control_url) =
-        resolve_ingest_control_wiring(base, has_ingest && has_consumers)?;
-    let (generated_read_token, generated_checkpoint_token) =
-        generate_internal_tokens(base, has_ingest && has_consumers)?;
+        has_ingest && has_consumers,
+    )?;
     let generated_projector_token =
         generate_projector_control_token(base, active_roles.contains(&ServiceRole::Projector))?;
     let (query_listen_addr, explorer_listen_addr) = resolve_explorer_endpoints(base, active_roles)?;
@@ -236,21 +334,23 @@ fn derive_wiring(
     Ok(DerivedWiring {
         profile,
         network,
+        storage_engine,
+        postgres_reader_pool: sc.postgres_reader_pool,
         ops_listen_addr,
         full_blocks,
         effective_data_dir,
-        canonical_path,
-        wallet_path,
-        secondary_base,
-        checkpoint_staging_root,
-        ingest_control_addr,
-        ingest_control_url,
+        canonical_path: sc.canonical_path,
+        wallet_path: sc.wallet_path,
+        secondary_base: sc.secondary_base,
+        checkpoint_staging_root: sc.checkpoint_staging_root,
+        ingest_control_addr: sc.ingest_control_addr,
+        ingest_control_url: sc.ingest_control_url,
         query_listen_addr,
         query_tls: base.query.tls.is_some(),
         explorer_tls: base.explorer.tls.is_some(),
         explorer_listen_addr,
-        generated_read_token,
-        generated_checkpoint_token,
+        generated_read_token: sc.generated_read_token,
+        generated_checkpoint_token: sc.generated_checkpoint_token,
         generated_projector_token,
     })
 }
@@ -421,7 +521,7 @@ fn build_role_spec(
 ) -> Result<RoleLaunchSpec, UnifiedConfigError> {
     let mut role_cfg = base.clone();
     role_cfg.ops.listen_addr = Toggle::Disabled;
-    scrub_non_role_fields(role, &mut role_cfg, wiring.profile);
+    scrub_non_role_fields(role, &mut role_cfg, wiring.profile, wiring.storage_engine);
     apply_role_overrides(role, &mut role_cfg, wiring)?;
 
     let validation_config = role_cfg.clone();
@@ -463,9 +563,10 @@ fn scrub_non_role_fields(
     role: ServiceRole,
     role_cfg: &mut ZinderConfig,
     profile: DeploymentProfile,
+    storage_engine: StorageEngine,
 ) {
     scrub_unrelated_role_sections(role, role_cfg);
-    scrub_shared_infrastructure_sections(role, role_cfg, profile);
+    scrub_shared_infrastructure_sections(role, role_cfg, profile, storage_engine);
     scrub_storage_subfields(role, role_cfg);
 }
 
@@ -501,9 +602,13 @@ fn scrub_shared_infrastructure_sections(
     role: ServiceRole,
     role_cfg: &mut ZinderConfig,
     profile: DeploymentProfile,
+    storage_engine: StorageEngine,
 ) {
     if matches!(role, ServiceRole::Explorer | ServiceRole::CompatCipherscan) {
         role_cfg.deployment = DeploymentSection::default();
+        role_cfg.ingest_control = IngestControlSection::default();
+    }
+    if storage_engine == StorageEngine::Postgres {
         role_cfg.ingest_control = IngestControlSection::default();
     }
     if matches!(
@@ -558,22 +663,34 @@ fn scrub_storage_subfields(role: ServiceRole, role_cfg: &mut ZinderConfig) {
     match role {
         ServiceRole::Ingest => {
             role_cfg.storage.secondary_path = None;
+            role_cfg.storage.postgres.read_url = None;
+            role_cfg.storage.postgres.read_url_path = None;
             clear_reader_catchup_fields(&mut role_cfg.storage);
         }
         ServiceRole::Projector => {
             role_cfg.storage.materialized_views = StorageRoleSection::default();
+            role_cfg.storage.postgres.write_url = None;
+            role_cfg.storage.postgres.write_url_path = None;
             clear_reader_catchup_fields(&mut role_cfg.storage);
         }
         ServiceRole::Materializer => {
             role_cfg.storage.raw_blob_policy = None;
+            role_cfg.storage.postgres.write_url = None;
+            role_cfg.storage.postgres.write_url_path = None;
             clear_reader_catchup_fields(&mut role_cfg.storage);
         }
         ServiceRole::Query | ServiceRole::CompatLightwalletd => {
             role_cfg.storage.materialized_views = StorageRoleSection::default();
+            role_cfg.storage.postgres.write_url = None;
+            role_cfg.storage.postgres.write_url_path = None;
         }
         ServiceRole::Explorer => {
             role_cfg.storage.raw_blob_policy = None;
-            role_cfg.storage.serving_pair_staleness_ceiling_ms = None;
+            if role_cfg.storage.engine != Some(StorageEngine::Postgres) {
+                role_cfg.storage.serving_pair_staleness_ceiling_ms = None;
+            }
+            role_cfg.storage.postgres.write_url = None;
+            role_cfg.storage.postgres.write_url_path = None;
         }
         ServiceRole::CompatCipherscan => {
             role_cfg.storage = StorageSection::default();
@@ -613,6 +730,9 @@ fn apply_storage_overrides(role: ServiceRole, role_cfg: &mut ZinderConfig, wirin
     }
     if wiring.full_blocks {
         role_cfg.storage.full_blocks = Some(true);
+    }
+    if wiring.storage_engine == StorageEngine::Postgres {
+        return;
     }
     if let Some(dir) = &wiring.effective_data_dir {
         role_cfg.storage.data_dir = Some(dir.clone());

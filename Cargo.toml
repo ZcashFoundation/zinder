@@ -3,6 +3,7 @@ members = [
     "crates/zinder-core",
     "crates/zinder-client",
     "crates/zinder-materialized-views",
+    "crates/zinder-postgres",
     "crates/zinder-proto",
     "crates/zinder-rocksdb-bulk-load",
     "crates/zinder-runtime",
@@ -147,6 +148,7 @@ zinder-explorer = { path = "services/zinder-explorer" }
 zinder-materialized-views = { path = "crates/zinder-materialized-views" }
 zinder-ingest = { path = "services/zinder-ingest" }
 zinder-materializer = { path = "services/zinder-materializer" }
+zinder-postgres = { path = "crates/zinder-postgres" }
 zinder-projector = { path = "services/zinder-projector" }
 zinder-proto = { version = "0.32.0", path = "crates/zinder-proto" }
 zinder-query = { path = "services/zinder-query" }

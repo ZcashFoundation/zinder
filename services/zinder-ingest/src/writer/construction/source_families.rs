@@ -45,26 +45,88 @@ pub(super) async fn load_source_families<Source: NodeSource>(
         &config.network_upgrade_activations,
     )?;
     let required_ranges = builder.required_subtree_root_ranges()?;
+    verify_subtree_roots_with_confirm(
+        source,
+        config,
+        failover,
+        (
+            builder.build_plan().build_tip(),
+            &required_ranges,
+            &derived_subtree_roots,
+        ),
+        |checkpoint| {
+            builder
+                .confirm_source_tip_checkpoint(checkpoint)
+                .map_err(CanonicalConstructionError::from)
+        },
+    )
+    .await?;
+    let subtree_root_evidence = builder.load_subtree_roots(derived_subtree_roots)?;
+    builder.record_resource_gauges();
+    record_construction_phase("source_families", started_at);
+    Ok(CanonicalSourceLoadOutcome {
+        builder,
+        block_evidence,
+        subtree_root_evidence,
+    })
+}
+
+pub(crate) async fn verify_subtree_roots_against_source<Source: NodeSource>(
+    source: &Source,
+    config: &CanonicalConstructionConfig,
+    failover: Option<&NodeFailover>,
+    (fixed_tip, required_ranges, derived_subtree_roots): (
+        BlockId,
+        &[SubtreeRootRange],
+        &[CanonicalBuildSubtreeRoot],
+    ),
+) -> Result<CommitmentTreeCheckpoint, CanonicalConstructionError> {
+    let mut observed_checkpoint = None;
+    verify_subtree_roots_with_confirm(
+        source,
+        config,
+        failover,
+        (fixed_tip, required_ranges, derived_subtree_roots),
+        |checkpoint| {
+            observed_checkpoint = Some(checkpoint.clone());
+            Ok(())
+        },
+    )
+    .await?;
+    observed_checkpoint.ok_or(CanonicalConstructionError::Store(
+        zinder_store::CanonicalStoreError::CanonicalBlocksNotLoaded,
+    ))
+}
+
+async fn verify_subtree_roots_with_confirm<Source: NodeSource>(
+    source: &Source,
+    config: &CanonicalConstructionConfig,
+    failover: Option<&NodeFailover>,
+    (fixed_tip, required_ranges, derived_subtree_roots): (
+        BlockId,
+        &[SubtreeRootRange],
+        &[CanonicalBuildSubtreeRoot],
+    ),
+    mut confirm_checkpoint: impl FnMut(
+        &CommitmentTreeCheckpoint,
+    ) -> Result<(), CanonicalConstructionError>,
+) -> Result<(), CanonicalConstructionError> {
     let mut observation =
         SubtreeVerificationObservation::new(required_ranges.iter().map(|range| range.protocol));
     let reads = SourceFamilyReads {
         source,
         config,
-        ranges: &required_ranges,
+        ranges: required_ranges,
     };
-    let (source_subtree_roots, checkpoint) = reads
-        .read_with_failover(builder.build_plan().build_tip(), failover)
-        .await?;
-    builder.confirm_source_tip_checkpoint(&checkpoint)?;
-    if first_differing_subtree_root(&derived_subtree_roots, &source_subtree_roots).is_some() {
+    let (source_subtree_roots, checkpoint) = reads.read_with_failover(fixed_tip, failover).await?;
+    confirm_checkpoint(&checkpoint)?;
+    if first_differing_subtree_root(derived_subtree_roots, &source_subtree_roots).is_some() {
         observation.begin_recheck();
         // A reorg between the first reads can explain a provisional mismatch.
         // Authenticate the second observation against the fixed tip as well.
-        let (roots, checkpoint) = reads
-            .read_with_failover(builder.build_plan().build_tip(), failover)
-            .await?;
-        builder.confirm_source_tip_checkpoint(&checkpoint)?;
-        if let Some(differing_root) = first_differing_subtree_root(&derived_subtree_roots, &roots) {
+        let (roots, checkpoint) = reads.read_with_failover(fixed_tip, failover).await?;
+        confirm_checkpoint(&checkpoint)?;
+        if let Some(differing_root) = first_differing_subtree_root(derived_subtree_roots, &roots) {
             observation.mismatch();
             return Err(CanonicalConstructionError::SourceSubtreeRootMismatch {
                 protocol: differing_root.protocol,
@@ -76,14 +138,7 @@ pub(super) async fn load_source_families<Source: NodeSource>(
         observation.first_match();
     }
     drop(observation);
-    let subtree_root_evidence = builder.load_subtree_roots(derived_subtree_roots)?;
-    builder.record_resource_gauges();
-    record_construction_phase("source_families", started_at);
-    Ok(CanonicalSourceLoadOutcome {
-        builder,
-        block_evidence,
-        subtree_root_evidence,
-    })
+    Ok(())
 }
 
 struct SourceFamilyReads<'a, Source> {

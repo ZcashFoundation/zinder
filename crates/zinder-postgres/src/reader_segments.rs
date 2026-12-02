@@ -1,0 +1,1885 @@
+//! Bounded segment index cache and coalesced object-store readers (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use zinder_core::{
+    BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
+    CanonicalBlockFacts, CompactBlockArtifact, Network, TransactionBlobArtifact,
+    TransactionLocation,
+};
+use zinder_proto::compat::lightwalletd::EncodedBlock;
+use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
+use zinder_segments::raw_block::RAW_HEADER_LEN;
+use zinder_segments::shielded::SHIELDED_HEADER_LEN;
+use zinder_segments::shielded::wire_projection::is_passthrough_shielded_block_wire;
+use zinder_segments::supplement::{
+    SUPPLEMENT_HEADER_LEN, SpliceChunkRowsParams, SpliceScratch, finish_encoded_frame,
+    splice_chunk_rows_ordered, transparent_supplement_from_compact,
+};
+use zinder_segments::{
+    ByteRange, RawBlockRowIndexSlice, RawBlockSegmentHeader, RawBlockSegmentIdentity,
+    RawBlockTxTableSlice, SettledRawBlockSegmentIndex, SettledShieldedSegmentIndex,
+    SettledSupplementSegmentIndex, ShieldedFetchedSlab, ShieldedIndexSlice,
+    ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedReadScratch,
+    ShieldedSegmentHeader, ShieldedSegmentIdentity, ShieldedSlabDecodeRequest,
+    SupplementRowIndexSlice, SupplementSegmentHeader, SupplementSegmentIdentity,
+    project_shielded_block_wire, reconstruct_canonical_block_facts,
+    reconstruct_compact_block_artifact,
+};
+use zinder_store::{
+    ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockLink,
+    EncodedCompactBlockOutput, EncodedCompactBlockPayload, EncodedCompactBlockRange,
+    EncodedCompactBlockRangeRequest, HeightOrder,
+};
+
+use crate::PostgresStoreError;
+use crate::encoding::{MODULE_RAW_BLOCK, MODULE_SUPPLEMENT};
+
+const HEADER_SCHEMA_V1: u16 = 1;
+const COALESCE_GAP_BYTES: u64 = 64 * 1024;
+const COALESCE_MAX_SPAN_BYTES: usize = 8 * 1024 * 1024;
+
+/// Catalog descriptor for one settled segment span from `settled_segment_catalog`.
+#[derive(Clone, Debug)]
+pub(crate) struct SettledSegmentDescriptor {
+    pub(crate) start_height: BlockHeight,
+    pub(crate) end_height: BlockHeight,
+    pub(crate) end_hash: BlockHash,
+    pub(crate) modules_mask: i32,
+    pub(crate) shielded_content_key: SegmentBlobKey,
+    pub(crate) shielded_file_sha256: [u8; 32],
+    pub(crate) shielded_index_sha256: [u8; 32],
+    pub(crate) shielded_byte_len: u64,
+    pub(crate) supplement_content_key: Option<SegmentBlobKey>,
+    pub(crate) supplement_file_sha256: Option<[u8; 32]>,
+    pub(crate) supplement_index_sha256: Option<[u8; 32]>,
+    pub(crate) supplement_byte_len: Option<u64>,
+    pub(crate) raw_block_content_key: Option<SegmentBlobKey>,
+    pub(crate) raw_block_file_sha256: Option<[u8; 32]>,
+    pub(crate) raw_block_index_sha256: Option<[u8; 32]>,
+    pub(crate) raw_block_byte_len: Option<u64>,
+}
+
+impl SettledSegmentDescriptor {
+    pub(crate) fn end_block(&self) -> BlockId {
+        BlockId::new(self.end_height, self.end_hash)
+    }
+
+    pub(crate) fn shielded_identity(&self, network: Network) -> ShieldedSegmentIdentity {
+        ShieldedSegmentIdentity {
+            network,
+            artifact_schema_version: HEADER_SCHEMA_V1,
+            start_height: self.start_height,
+            end_block: self.end_block(),
+            sha256: self.shielded_file_sha256,
+            index_sha256: self.shielded_index_sha256,
+        }
+    }
+
+    pub(crate) fn supplement_pin(
+        &self,
+        network: Network,
+    ) -> Option<(SegmentBlobKey, u64, SupplementSegmentIdentity)> {
+        if (self.modules_mask & MODULE_SUPPLEMENT) == 0 {
+            return None;
+        }
+        let key = self.supplement_content_key?;
+        let sha256 = self.supplement_file_sha256?;
+        let index_sha256 = self.supplement_index_sha256?;
+        let byte_len = self.supplement_byte_len?;
+        let identity = SupplementSegmentIdentity {
+            network,
+            artifact_schema_version: HEADER_SCHEMA_V1,
+            start_height: self.start_height,
+            end_block: self.end_block(),
+            sha256,
+            index_sha256,
+        };
+        Some((key, byte_len, identity))
+    }
+
+    pub(crate) fn raw_block_pin(&self) -> Option<RawBlockSegmentPin> {
+        if (self.modules_mask & MODULE_RAW_BLOCK) == 0 {
+            return None;
+        }
+        let key = self.raw_block_content_key?;
+        let sha256 = self.raw_block_file_sha256?;
+        let index_sha256 = self.raw_block_index_sha256?;
+        let byte_len = self.raw_block_byte_len?;
+        Some(RawBlockSegmentPin {
+            key,
+            byte_len,
+            sha256,
+            index_sha256,
+            start_height: self.start_height,
+            end_block: self.end_block(),
+        })
+    }
+}
+
+pub(crate) struct RawBlockSegmentPin {
+    pub(crate) key: SegmentBlobKey,
+    pub(crate) byte_len: u64,
+    pub(crate) sha256: [u8; 32],
+    pub(crate) index_sha256: [u8; 32],
+    pub(crate) start_height: BlockHeight,
+    pub(crate) end_block: BlockId,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SegmentReadTarget<'a> {
+    pub(crate) cache: &'a SegmentIndexCache,
+    pub(crate) blob_store: &'a dyn SegmentBlobStore,
+    pub(crate) network: Network,
+    pub(crate) desc: &'a SettledSegmentDescriptor,
+}
+
+struct BoundedFifoMap<V> {
+    cap: usize,
+    entries: HashMap<SegmentBlobKey, Arc<V>>,
+    order: VecDeque<SegmentBlobKey>,
+}
+
+impl<V> BoundedFifoMap<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &SegmentBlobKey) -> Option<Arc<V>> {
+        self.entries.get(key).map(Arc::clone)
+    }
+
+    fn insert(&mut self, key: SegmentBlobKey, entry: Arc<V>) -> Arc<V> {
+        if let Some(existing) = self.entries.get(&key) {
+            return Arc::clone(existing);
+        }
+        if self.entries.len() >= self.cap
+            && let Some(evicted) = self.order.pop_front()
+        {
+            let _ = self.entries.remove(&evicted);
+        }
+        self.order.push_back(key);
+        let _ = self.entries.insert(key, Arc::clone(&entry));
+        entry
+    }
+}
+
+/// Bounded in-memory cache of cold-admitted settled segment indexes.
+pub(crate) struct SegmentIndexCache {
+    shielded: Mutex<BoundedFifoMap<SettledShieldedSegmentIndex>>,
+    supplement: Mutex<BoundedFifoMap<SettledSupplementSegmentIndex>>,
+    raw_block: Mutex<BoundedFifoMap<SettledRawBlockSegmentIndex>>,
+}
+
+impl SegmentIndexCache {
+    pub(crate) fn new(max_entries_per_kind: usize) -> Self {
+        Self {
+            shielded: Mutex::new(BoundedFifoMap::new(max_entries_per_kind)),
+            supplement: Mutex::new(BoundedFifoMap::new(max_entries_per_kind)),
+            raw_block: Mutex::new(BoundedFifoMap::new(max_entries_per_kind)),
+        }
+    }
+
+    pub(crate) async fn shielded_index(
+        &self,
+        blob_store: &dyn SegmentBlobStore,
+        network: Network,
+        desc: &SettledSegmentDescriptor,
+    ) -> Result<Arc<SettledShieldedSegmentIndex>, PostgresStoreError> {
+        let cached = { self.shielded.lock().get(&desc.shielded_content_key) };
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+        let header_bytes = read_fixed_header::<SHIELDED_HEADER_LEN>(
+            blob_store,
+            desc.shielded_content_key,
+            desc.shielded_byte_len,
+        )
+        .await?;
+        let identity = desc.shielded_identity(network);
+        let total_len = desc.shielded_byte_len;
+        let idx_range = ShieldedSegmentHeader::decode(&header_bytes, &identity, total_len)
+            .and_then(ShieldedSegmentHeader::index_and_trailer_range)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        let idx_bytes =
+            read_blob_range(blob_store, desc.shielded_content_key, total_len, idx_range).await?;
+        let decoded = tokio::task::spawn_blocking(move || {
+            SettledShieldedSegmentIndex::decode_index(
+                &header_bytes,
+                &idx_bytes,
+                &identity,
+                total_len,
+            )
+        })
+        .await
+        .map_err(|err| PostgresStoreError::SegmentCodec {
+            reason: format!("shielded index decode worker failed: {err}"),
+        })?
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+        let inserted = {
+            self.shielded
+                .lock()
+                .insert(desc.shielded_content_key, Arc::new(decoded))
+        };
+        Ok(inserted)
+    }
+
+    pub(crate) async fn supplement_index(
+        &self,
+        blob_store: &dyn SegmentBlobStore,
+        network: Network,
+        desc: &SettledSegmentDescriptor,
+    ) -> Result<Arc<SettledSupplementSegmentIndex>, PostgresStoreError> {
+        let Some((key, total_len, identity)) = desc.supplement_pin(network) else {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::CompactBlock,
+                format!(
+                    "settled segment {}-{} has no supplement pin",
+                    desc.start_height.value(),
+                    desc.end_height.value()
+                ),
+            ));
+        };
+        let cached = { self.supplement.lock().get(&key) };
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+        let header_bytes =
+            read_fixed_header::<SUPPLEMENT_HEADER_LEN>(blob_store, key, total_len).await?;
+        let idx_range = SupplementSegmentHeader::decode(&header_bytes, &identity, total_len)
+            .and_then(SupplementSegmentHeader::indexes_and_trailer_range)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        let idx_bytes = read_blob_range(blob_store, key, total_len, idx_range).await?;
+        let decoded = tokio::task::spawn_blocking(move || {
+            SettledSupplementSegmentIndex::decode_index(
+                &header_bytes,
+                &idx_bytes,
+                &identity,
+                total_len,
+            )
+        })
+        .await
+        .map_err(|err| PostgresStoreError::SegmentCodec {
+            reason: format!("supplement index decode worker failed: {err}"),
+        })?
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+        let inserted = { self.supplement.lock().insert(key, Arc::new(decoded)) };
+        Ok(inserted)
+    }
+
+    pub(crate) async fn raw_block_index(
+        &self,
+        blob_store: &dyn SegmentBlobStore,
+        network: Network,
+        desc: &SettledSegmentDescriptor,
+    ) -> Result<Arc<SettledRawBlockSegmentIndex>, PostgresStoreError> {
+        let Some(pin) = desc.raw_block_pin() else {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::BlockBlob,
+                format!(
+                    "settled segment {}-{} has no raw-block pin",
+                    desc.start_height.value(),
+                    desc.end_height.value()
+                ),
+            ));
+        };
+        let cached = { self.raw_block.lock().get(&pin.key) };
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+        let header_bytes =
+            read_fixed_header::<RAW_HEADER_LEN>(blob_store, pin.key, pin.byte_len).await?;
+        let header_unchecked =
+            RawBlockSegmentHeader::decode_unchecked(&header_bytes).map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
+            })?;
+        let codec = header_unchecked.codec().map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
+        })?;
+        let identity = RawBlockSegmentIdentity {
+            network,
+            codec,
+            start_height: pin.start_height,
+            end_block: pin.end_block,
+            sha256: pin.sha256,
+            index_sha256: pin.index_sha256,
+        };
+        let idx_range = RawBlockSegmentHeader::decode(&header_bytes, &identity, pin.byte_len)
+            .and_then(RawBlockSegmentHeader::index_and_trailer_range)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
+            })?;
+        let idx_bytes = read_blob_range(blob_store, pin.key, pin.byte_len, idx_range).await?;
+        let decoded = tokio::task::spawn_blocking(move || {
+            SettledRawBlockSegmentIndex::decode_index(
+                &header_bytes,
+                &idx_bytes,
+                &identity,
+                pin.byte_len,
+            )
+        })
+        .await
+        .map_err(|err| PostgresStoreError::SegmentCodec {
+            reason: format!("raw-block index decode worker failed: {err}"),
+        })?
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string()))?;
+        let inserted = { self.raw_block.lock().insert(pin.key, Arc::new(decoded)) };
+        Ok(inserted)
+    }
+}
+
+async fn read_fixed_header<const N: usize>(
+    blob_store: &dyn SegmentBlobStore,
+    key: SegmentBlobKey,
+    total_len: u64,
+) -> Result<[u8; N], PostgresStoreError> {
+    let bytes = read_blob_range(blob_store, key, total_len, ByteRange::new(0, N)).await?;
+    let arr: [u8; N] = bytes.as_ref().try_into().map_err(|_| {
+        PostgresStoreError::corrupt(
+            ArtifactFamily::CompactBlock,
+            format!(
+                "short segment header read: expected {N}, got {}",
+                bytes.len()
+            ),
+        )
+    })?;
+    Ok(arr)
+}
+
+async fn read_blob_range(
+    blob_store: &dyn SegmentBlobStore,
+    key: SegmentBlobKey,
+    total_len: u64,
+    range: ByteRange,
+) -> Result<Bytes, PostgresStoreError> {
+    if range.len == 0 {
+        return Ok(Bytes::new());
+    }
+    blob_store
+        .read_range(key, total_len, range.offset, range.len)
+        .await
+        .map_err(|source| PostgresStoreError::SegmentStore {
+            operation: "reading settled segment byte range",
+            source,
+        })
+}
+
+pub(crate) struct CoalescedRuns {
+    runs: Vec<(u64, Bytes)>,
+}
+
+impl CoalescedRuns {
+    pub(crate) fn slice(
+        &self,
+        range: ByteRange,
+        family: ArtifactFamily,
+    ) -> Result<&[u8], PostgresStoreError> {
+        if range.len == 0 {
+            return Ok(&[]);
+        }
+        let target_end = range.end().ok_or_else(|| {
+            PostgresStoreError::corrupt(family, "segment range end overflows u64")
+        })?;
+        for (start, buf) in &self.runs {
+            let run_end = start.saturating_add(buf.len() as u64);
+            if range.offset >= *start && target_end <= run_end {
+                let rel = usize::try_from(range.offset - *start).map_err(|_| {
+                    PostgresStoreError::corrupt(family, "relative segment offset overflows usize")
+                })?;
+                let end = rel.checked_add(range.len).ok_or_else(|| {
+                    PostgresStoreError::corrupt(family, "relative segment slice overflows usize")
+                })?;
+                return buf.get(rel..end).ok_or_else(|| {
+                    PostgresStoreError::corrupt(family, "segment slice out of coalesced run bounds")
+                });
+            }
+        }
+        Err(PostgresStoreError::corrupt(
+            family,
+            format!(
+                "requested range {}+{} missing from coalesced fetch",
+                range.offset, range.len
+            ),
+        ))
+    }
+}
+
+pub(crate) async fn fetch_coalesced_ranges(
+    blob_store: &dyn SegmentBlobStore,
+    key: SegmentBlobKey,
+    total_len: u64,
+    ranges: &[ByteRange],
+    family: ArtifactFamily,
+) -> Result<CoalescedRuns, PostgresStoreError> {
+    let mut non_empty: Vec<ByteRange> = ranges.iter().copied().filter(|r| r.len > 0).collect();
+    if non_empty.is_empty() {
+        return Ok(CoalescedRuns { runs: Vec::new() });
+    }
+    non_empty.sort_by_key(|r| (r.offset, r.len));
+    let mut grouped: Vec<ByteRange> = Vec::with_capacity(non_empty.len());
+    for range in non_empty {
+        let end = range.end().ok_or_else(|| {
+            PostgresStoreError::corrupt(family, "segment byte range overflows u64")
+        })?;
+        if let Some(prev) = grouped.last_mut()
+            && let Some(prev_end) = prev.end()
+            && range.offset <= prev_end.saturating_add(COALESCE_GAP_BYTES)
+        {
+            let new_end = prev_end.max(end);
+            if let Ok(span) = usize::try_from(new_end - prev.offset)
+                && span <= COALESCE_MAX_SPAN_BYTES
+            {
+                prev.len = span;
+                continue;
+            }
+        }
+        grouped.push(range);
+    }
+
+    let mut runs = Vec::with_capacity(grouped.len());
+    for chunk in grouped.chunks(4) {
+        match chunk {
+            [r0] => {
+                let b0 = read_blob_range(blob_store, key, total_len, *r0).await?;
+                runs.push((r0.offset, b0));
+            }
+            [r0, r1] => {
+                let (b0, b1) = tokio::try_join!(
+                    read_blob_range(blob_store, key, total_len, *r0),
+                    read_blob_range(blob_store, key, total_len, *r1),
+                )?;
+                runs.push((r0.offset, b0));
+                runs.push((r1.offset, b1));
+            }
+            [r0, r1, r2] => {
+                let (b0, b1, b2) = tokio::try_join!(
+                    read_blob_range(blob_store, key, total_len, *r0),
+                    read_blob_range(blob_store, key, total_len, *r1),
+                    read_blob_range(blob_store, key, total_len, *r2),
+                )?;
+                runs.push((r0.offset, b0));
+                runs.push((r1.offset, b1));
+                runs.push((r2.offset, b2));
+            }
+            [r0, r1, r2, r3] => {
+                let (b0, b1, b2, b3) = tokio::try_join!(
+                    read_blob_range(blob_store, key, total_len, *r0),
+                    read_blob_range(blob_store, key, total_len, *r1),
+                    read_blob_range(blob_store, key, total_len, *r2),
+                    read_blob_range(blob_store, key, total_len, *r3),
+                )?;
+                runs.push((r0.offset, b0));
+                runs.push((r1.offset, b1));
+                runs.push((r2.offset, b2));
+                runs.push((r3.offset, b3));
+            }
+            _ => {}
+        }
+    }
+    Ok(CoalescedRuns { runs })
+}
+
+/// Decodes `CompactBlockArtifact` entries for `section` within one settled segment span.
+pub(crate) async fn read_settled_compact_blocks_section(
+    target: SegmentReadTarget<'_>,
+    section: BlockHeightRange,
+) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
+    let (sh_idx, sup_idx) = tokio::try_join!(
+        target
+            .cache
+            .shielded_index(target.blob_store, target.network, target.desc),
+        target
+            .cache
+            .supplement_index(target.blob_store, target.network, target.desc),
+    )?;
+    let sh_plan = sh_idx
+        .plan_block_range_with_wire_fee_check(
+            section,
+            ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            false,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+    let sup_plan = sup_idx
+        .plan_block_range(section.start, section.end)
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+
+    let (sup_key, sup_len, _) = target.desc.supplement_pin(target.network).ok_or_else(|| {
+        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, "missing supplement pin")
+    })?;
+
+    let mut sh_ranges = Vec::new();
+    if let Some(r) = sh_plan.needed_index_byte_range() {
+        sh_ranges.push(r);
+    }
+    sh_ranges.extend(
+        sh_plan
+            .steps()
+            .iter()
+            .filter_map(zinder_segments::ShieldedReadStep::slab_byte_range),
+    );
+    let mut sup_ranges = vec![sup_plan.row_index_range()];
+    sup_ranges.extend(
+        sup_plan
+            .chunks()
+            .iter()
+            .map(zinder_segments::SupplementChunkReadStep::compressed_range),
+    );
+    let (sh_runs, sup_runs) = tokio::try_join!(
+        fetch_coalesced_ranges(
+            target.blob_store,
+            target.desc.shielded_content_key,
+            target.desc.shielded_byte_len,
+            &sh_ranges,
+            ArtifactFamily::CompactBlock,
+        ),
+        fetch_coalesced_ranges(
+            target.blob_store,
+            sup_key,
+            sup_len,
+            &sup_ranges,
+            ArtifactFamily::CompactBlock,
+        ),
+    )?;
+
+    let inputs = CompactBlockDecodeInputs {
+        sh_idx,
+        sh_plan,
+        sh_runs,
+        sup_idx,
+        sup_plan,
+        sup_runs,
+    };
+    tokio::task::spawn_blocking(move || decode_compact_blocks_sync(&inputs))
+        .await
+        .map_err(|err| PostgresStoreError::SegmentCodec {
+            reason: format!("compact block decode worker failed: {err}"),
+        })?
+}
+
+struct CompactBlockDecodeInputs {
+    sh_idx: Arc<SettledShieldedSegmentIndex>,
+    sh_plan: zinder_segments::ShieldedRangePlan,
+    sh_runs: CoalescedRuns,
+    sup_idx: Arc<SettledSupplementSegmentIndex>,
+    sup_plan: zinder_segments::SupplementRangePlan,
+    sup_runs: CoalescedRuns,
+}
+
+fn decode_compact_blocks_sync(
+    inputs: &CompactBlockDecodeInputs,
+) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
+    let sh_verified = inputs
+        .sh_plan
+        .needed_index_byte_range()
+        .map(|range| {
+            let bytes = inputs.sh_runs.slice(range, ArtifactFamily::CompactBlock)?;
+            inputs
+                .sh_idx
+                .authenticate_index_slice(ShieldedIndexSlice::new(range.offset, bytes))
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+                })
+        })
+        .transpose()?;
+
+    let mut payloads = Vec::with_capacity(inputs.sh_plan.block_count());
+    for step in inputs.sh_plan.steps() {
+        let slab = step
+            .slab_byte_range()
+            .map(|r| {
+                inputs
+                    .sh_runs
+                    .slice(r, ArtifactFamily::CompactBlock)
+                    .map(<[u8]>::to_vec)
+            })
+            .transpose()?;
+        let decoded = inputs
+            .sh_idx
+            .verify_and_decode_slab(
+                step,
+                ShieldedFetchedSlab::new(slab, sh_verified),
+                ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                HeightOrder::Ascending,
+            )
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        payloads.extend(decoded.into_iter().map(|blk| blk.payload()));
+    }
+
+    let sup_rows_bytes = inputs.sup_runs.slice(
+        inputs.sup_plan.row_index_range(),
+        ArtifactFamily::CompactBlock,
+    )?;
+    let sup_verified = inputs
+        .sup_idx
+        .authenticate_row_index_slice(SupplementRowIndexSlice::new(
+            inputs.sup_plan.row_index_range().offset,
+            sup_rows_bytes,
+        ))
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+    let mut records = Vec::with_capacity(payloads.len());
+    for step in inputs.sup_plan.chunks() {
+        let chunk_bytes = inputs
+            .sup_runs
+            .slice(step.compressed_range(), ArtifactFamily::CompactBlock)?;
+        let decoded = inputs
+            .sup_idx
+            .verify_and_decode_chunk(step, chunk_bytes, sup_verified)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        records.extend(decoded);
+    }
+    if payloads.len() != records.len() {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::CompactBlock,
+            "shielded and supplement record counts differ for segment slice",
+        ));
+    }
+    payloads
+        .iter()
+        .zip(&records)
+        .map(|(payload, record)| {
+            reconstruct_compact_block_artifact(payload, record).map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })
+        })
+        .collect()
+}
+
+/// Reads and projects one unary wire `EncodedBlock` from a settled segment.
+pub(crate) async fn read_settled_encoded_compact_block(
+    target: SegmentReadTarget<'_>,
+    height: BlockHeight,
+    selection: CompactBlockSpliceSelection,
+) -> Result<EncodedBlock, PostgresStoreError> {
+    let range = BlockHeightRange::inclusive(height, height);
+    let mut acc = EncodedRangeAccumulator::new(EncodedCompactBlockRangeRequest {
+        range,
+        order: HeightOrder::Ascending,
+        selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+        include_transparent: selection.include_transparent,
+        output: EncodedCompactBlockOutput::Blocks,
+        max_bytes: usize::MAX,
+        enforce_wire_fee_limit: true,
+    });
+    let _complete =
+        read_settled_encoded_section_with_splice(target, range, selection, &mut acc).await?;
+    let finished = acc.finish().ok_or_else(|| {
+        PostgresStoreError::corrupt(
+            ArtifactFamily::CompactBlock,
+            format!(
+                "empty encoded compact block section for height {}",
+                height.value()
+            ),
+        )
+    })?;
+    match finished.payload {
+        EncodedCompactBlockPayload::Blocks(mut blocks) if blocks.len() == 1 => Ok(blocks.remove(0)),
+        EncodedCompactBlockPayload::Blocks(_) | EncodedCompactBlockPayload::BatchedFrames(_) => {
+            Err(PostgresStoreError::corrupt(
+                ArtifactFamily::CompactBlock,
+                format!(
+                    "unexpected block count decoding single height {}",
+                    height.value()
+                ),
+            ))
+        }
+    }
+}
+
+/// Reads a bounded encoded range section from one settled segment into `acc`.
+pub(crate) async fn read_settled_encoded_section(
+    target: SegmentReadTarget<'_>,
+    sub_range: BlockHeightRange,
+    acc: &mut EncodedRangeAccumulator,
+) -> Result<bool, PostgresStoreError> {
+    read_settled_encoded_section_with_splice(
+        target,
+        sub_range,
+        CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+        acc,
+    )
+    .await
+}
+
+async fn read_settled_encoded_section_with_splice(
+    target: SegmentReadTarget<'_>,
+    sub_range: BlockHeightRange,
+    splice_selection: CompactBlockSpliceSelection,
+    acc: &mut EncodedRangeAccumulator,
+) -> Result<bool, PostgresStoreError> {
+    let sh_idx = target
+        .cache
+        .shielded_index(target.blob_store, target.network, target.desc)
+        .await?;
+    let remaining_budget = acc.remaining_bytes();
+    let budget = ShieldedRangeByteBudget {
+        max_bytes: remaining_budget.max(1),
+        allow_oversized_first: acc.block_count == 0,
+        enforce_wire_fee_limit: acc.request.enforce_wire_fee_limit,
+    };
+    let Some(bounded) = sh_idx
+        .plan_bounded_block_range(sub_range, acc.request.order, budget, acc.request.selection)
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?
+    else {
+        return Ok(false);
+    };
+
+    let want_supplement = (acc.request.include_transparent
+        && !acc.request.selection.nullifiers_only)
+        || splice_selection.retain_all_transactions;
+    let (splice_context, sh_runs) = tokio::try_join!(
+        prepare_splice_context(
+            target,
+            &bounded,
+            want_supplement,
+            splice_selection,
+            acc.request.enforce_wire_fee_limit,
+        ),
+        fetch_shielded_bounded_runs(target, &bounded),
+    )?;
+    let (low_link, high_link) =
+        resolve_bounded_edge_links(target, &sh_idx, &sh_runs, &bounded).await?;
+
+    let selection = if splice_context.is_none() && splice_selection.nullifiers_only {
+        ShieldedProjectionSelection {
+            nullifiers_only: true,
+            ..acc.request.selection
+        }
+    } else {
+        acc.request.selection
+    };
+    let order = acc.request.order;
+    let lowest_height = bounded.lowest_height;
+    let highest_height = bounded.highest_height;
+    let kept_native_bytes = bounded.kept_native_bytes;
+    let decode_inputs = BoundedBlocksDecodeInputs {
+        sh_idx,
+        bounded,
+        sh_runs,
+        selection,
+        order,
+        splice_context,
+    };
+    let decoded_blocks =
+        tokio::task::spawn_blocking(move || decode_bounded_blocks_sync(&decode_inputs))
+            .await
+            .map_err(|err| PostgresStoreError::SegmentCodec {
+                reason: format!("shielded range decode worker failed: {err}"),
+            })??;
+
+    let (first_link, last_link) = match order {
+        HeightOrder::Ascending => (low_link, high_link),
+        HeightOrder::Descending => (high_link, low_link),
+    };
+    acc.push_settled_blocks(decoded_blocks, first_link, last_link, kept_native_bytes);
+    Ok(match order {
+        HeightOrder::Ascending => highest_height == sub_range.end,
+        HeightOrder::Descending => lowest_height == sub_range.start,
+    })
+}
+
+async fn prepare_splice_context(
+    target: SegmentReadTarget<'_>,
+    bounded: &zinder_segments::BoundedShieldedRangePlan,
+    want_supplement: bool,
+    splice_selection: CompactBlockSpliceSelection,
+    enforce_wire_fee_limit: bool,
+) -> Result<Option<SpliceContext>, PostgresStoreError> {
+    if !want_supplement {
+        return Ok(None);
+    }
+    let sup_idx = target
+        .cache
+        .supplement_index(target.blob_store, target.network, target.desc)
+        .await?;
+    if enforce_wire_fee_limit {
+        let (first_row, last_row) = sup_idx
+            .row_range_for(bounded.lowest_height, bounded.highest_height)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        for row_idx in first_row..=last_row {
+            if sup_idx.has_wide_fee_at(row_idx) {
+                return Err(PostgresStoreError::corrupt(
+                    ArtifactFamily::CompactBlock,
+                    "supplement compact transaction fee exceeds u32",
+                ));
+            }
+        }
+    }
+    let splice_plan = sup_idx
+        .plan_splice_range(
+            bounded.lowest_height,
+            bounded.highest_height,
+            splice_selection,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+    if !splice_plan.needs_any_chunk() {
+        return Ok(None);
+    }
+    let (sup_key, sup_len, _) = target.desc.supplement_pin(target.network).ok_or_else(|| {
+        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, "missing supplement pin")
+    })?;
+    let mut sup_ranges = vec![splice_plan.row_index_range()];
+    sup_ranges.extend(
+        splice_plan
+            .chunks()
+            .iter()
+            .filter_map(zinder_segments::SupplementSpliceChunkStep::compressed_range),
+    );
+    let sup_runs = fetch_coalesced_ranges(
+        target.blob_store,
+        sup_key,
+        sup_len,
+        &sup_ranges,
+        ArtifactFamily::CompactBlock,
+    )
+    .await?;
+    Ok(Some((sup_idx, splice_plan, sup_runs, splice_selection)))
+}
+
+async fn fetch_shielded_bounded_runs(
+    target: SegmentReadTarget<'_>,
+    bounded: &zinder_segments::BoundedShieldedRangePlan,
+) -> Result<CoalescedRuns, PostgresStoreError> {
+    let mut sh_ranges = Vec::new();
+    if let Some(r) = bounded.plan.needed_index_byte_range() {
+        sh_ranges.push(r);
+    }
+    sh_ranges.extend(
+        bounded
+            .plan
+            .steps()
+            .iter()
+            .filter_map(zinder_segments::ShieldedReadStep::slab_byte_range),
+    );
+    fetch_coalesced_ranges(
+        target.blob_store,
+        target.desc.shielded_content_key,
+        target.desc.shielded_byte_len,
+        &sh_ranges,
+        ArtifactFamily::CompactBlock,
+    )
+    .await
+}
+
+async fn resolve_bounded_edge_links(
+    target: SegmentReadTarget<'_>,
+    sh_idx: &SettledShieldedSegmentIndex,
+    sh_runs: &CoalescedRuns,
+    bounded: &zinder_segments::BoundedShieldedRangePlan,
+) -> Result<(EncodedCompactBlockLink, EncodedCompactBlockLink), PostgresStoreError> {
+    let low_hash = resolve_hash_in_segment(target, sh_idx, sh_runs, bounded.lowest_height).await?;
+    let high_hash =
+        resolve_hash_in_segment(target, sh_idx, sh_runs, bounded.highest_height).await?;
+    let first_prev = if bounded.lowest_height == target.desc.start_height {
+        sh_idx.first_previous_block_hash().map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?
+    } else {
+        let prev_h = BlockHeight::new(bounded.lowest_height.value().saturating_sub(1));
+        resolve_hash_in_segment(target, sh_idx, sh_runs, prev_h).await?
+    };
+    let prev_of_high = if bounded.highest_height == bounded.lowest_height {
+        first_prev
+    } else {
+        let prev_h = BlockHeight::new(bounded.highest_height.value().saturating_sub(1));
+        resolve_hash_in_segment(target, sh_idx, sh_runs, prev_h).await?
+    };
+    Ok((
+        EncodedCompactBlockLink {
+            height: bounded.lowest_height,
+            block_hash: low_hash,
+            previous_block_hash: first_prev,
+        },
+        EncodedCompactBlockLink {
+            height: bounded.highest_height,
+            block_hash: high_hash,
+            previous_block_hash: prev_of_high,
+        },
+    ))
+}
+
+async fn resolve_hash_in_segment(
+    target: SegmentReadTarget<'_>,
+    sh_idx: &SettledShieldedSegmentIndex,
+    sh_runs: &CoalescedRuns,
+    height: BlockHeight,
+) -> Result<BlockHash, PostgresStoreError> {
+    if height == target.desc.end_height {
+        return Ok(target.desc.end_hash);
+    }
+    let byte_range = sh_idx.block_hash_byte_range(height).map_err(|err| {
+        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+    })?;
+    if let Ok(slice) = sh_runs.slice(byte_range, ArtifactFamily::CompactBlock) {
+        return sh_idx
+            .decode_block_hash_from_slice(height, ShieldedIndexSlice::new(byte_range.offset, slice))
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            });
+    }
+    let fetched = read_blob_range(
+        target.blob_store,
+        target.desc.shielded_content_key,
+        target.desc.shielded_byte_len,
+        byte_range,
+    )
+    .await?;
+    sh_idx
+        .decode_block_hash_from_slice(height, ShieldedIndexSlice::new(byte_range.offset, &fetched))
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
+}
+
+type SpliceContext = (
+    Arc<SettledSupplementSegmentIndex>,
+    zinder_segments::SupplementSplicePlan,
+    CoalescedRuns,
+    CompactBlockSpliceSelection,
+);
+
+struct BoundedBlocksDecodeInputs {
+    sh_idx: Arc<SettledShieldedSegmentIndex>,
+    bounded: zinder_segments::BoundedShieldedRangePlan,
+    sh_runs: CoalescedRuns,
+    selection: ShieldedProjectionSelection,
+    order: HeightOrder,
+    splice_context: Option<SpliceContext>,
+}
+
+fn decode_bounded_blocks_sync(
+    inputs: &BoundedBlocksDecodeInputs,
+) -> Result<Vec<EncodedBlock>, PostgresStoreError> {
+    let shielded_blocks = decode_shielded_bounded_blocks(inputs)?;
+    let Some(splice_context) = inputs.splice_context.as_ref() else {
+        return Ok(shielded_blocks);
+    };
+    splice_transparent_bounded_blocks(
+        &shielded_blocks,
+        inputs.order,
+        inputs.bounded.kept_blocks,
+        splice_context,
+    )
+}
+
+fn decode_shielded_bounded_blocks(
+    inputs: &BoundedBlocksDecodeInputs,
+) -> Result<Vec<EncodedBlock>, PostgresStoreError> {
+    let sh_verified = inputs
+        .bounded
+        .plan
+        .needed_index_byte_range()
+        .map(|range| {
+            let bytes = inputs.sh_runs.slice(range, ArtifactFamily::CompactBlock)?;
+            inputs
+                .sh_idx
+                .authenticate_index_slice(ShieldedIndexSlice::new(range.offset, bytes))
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+                })
+        })
+        .transpose()?;
+
+    let effective_order = if inputs.splice_context.is_some() {
+        HeightOrder::Ascending
+    } else {
+        inputs.order
+    };
+    let mut scratch = ShieldedReadScratch::default();
+    let mut acc = zinder_segments::shielded::index::ShieldedBlocksAccumulator::with_capacity(
+        inputs.bounded.kept_blocks,
+    );
+    let steps: Box<dyn Iterator<Item = &zinder_segments::ShieldedReadStep>> = match effective_order
+    {
+        HeightOrder::Ascending => Box::new(inputs.bounded.plan.steps().iter()),
+        HeightOrder::Descending => Box::new(inputs.bounded.plan.steps().iter().rev()),
+    };
+    for step in steps {
+        let slab = step
+            .slab_byte_range()
+            .map(|r| {
+                inputs
+                    .sh_runs
+                    .slice(r, ArtifactFamily::CompactBlock)
+                    .map(<[u8]>::to_vec)
+            })
+            .transpose()?;
+        inputs
+            .sh_idx
+            .verify_and_decode_slab_into_blocks(
+                ShieldedSlabDecodeRequest {
+                    step,
+                    fetched: ShieldedFetchedSlab::new(slab, sh_verified),
+                    selection: inputs.selection,
+                    order: effective_order,
+                },
+                &mut scratch,
+                &mut acc,
+            )
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+    }
+    acc.finish()
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
+}
+
+fn splice_transparent_bounded_blocks(
+    shielded_blocks: &[EncodedBlock],
+    order: HeightOrder,
+    kept_blocks: usize,
+    splice_context: &SpliceContext,
+) -> Result<Vec<EncodedBlock>, PostgresStoreError> {
+    let (sup_idx, splice_plan, sup_runs, splice_selection) = splice_context;
+    let payloads: Vec<Bytes> = shielded_blocks.iter().map(EncodedBlock::payload).collect();
+    let row_range = splice_plan.row_index_range();
+    let raw_rows = sup_runs.slice(row_range, ArtifactFamily::CompactBlock)?;
+    let verified_rows = sup_idx
+        .authenticate_row_index_slice(SupplementRowIndexSlice::new(row_range.offset, raw_rows))
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+    let header = sup_idx.header();
+    let mut out = Vec::with_capacity(kept_blocks);
+    let mut splice_scratch = SpliceScratch::default();
+    let chunk_steps: Box<dyn Iterator<Item = &zinder_segments::SupplementSpliceChunkStep>> =
+        match order {
+            HeightOrder::Ascending => Box::new(splice_plan.chunks().iter()),
+            HeightOrder::Descending => Box::new(splice_plan.chunks().iter().rev()),
+        };
+    for splice_step in chunk_steps {
+        let decode_step = splice_step.decode_step();
+        let decoded_chunk = splice_step
+            .compressed_range()
+            .map(|r| {
+                let bytes = sup_runs.slice(r, ArtifactFamily::CompactBlock)?;
+                sup_idx
+                    .verify_and_decode_chunk(decode_step, bytes, verified_rows)
+                    .map_err(|err| {
+                        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+                    })
+            })
+            .transpose()?;
+        let mut emit =
+            |block: EncodedBlock| -> Result<(), zinder_segments::SettledSupplementSegmentError> {
+                out.push(block);
+                Ok(())
+            };
+        splice_chunk_rows_ordered(
+            SpliceChunkRowsParams {
+                header: &header,
+                verified_rows,
+                row_range: decode_step.row_range(),
+                first_row: splice_plan.first_row(),
+                shielded_payloads: &payloads,
+                decoded_chunk: decoded_chunk.as_deref(),
+                selection: *splice_selection,
+                order,
+            },
+            &mut splice_scratch,
+            &mut emit,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+    }
+    Ok(out)
+}
+
+/// Decodes replay facts (`CanonicalBlockFacts`) from a settled supplement section paired with headers.
+pub(crate) async fn read_settled_replay_facts_section(
+    target: SegmentReadTarget<'_>,
+    section: BlockHeightRange,
+    headers: Vec<BlockHeaderArtifact>,
+) -> Result<Vec<CanonicalBlockFacts>, PostgresStoreError> {
+    let sup_idx = target
+        .cache
+        .supplement_index(target.blob_store, target.network, target.desc)
+        .await?;
+    let sup_plan = sup_idx
+        .plan_block_range(section.start, section.end)
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+    let (sup_key, sup_len, _) = target.desc.supplement_pin(target.network).ok_or_else(|| {
+        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, "missing supplement pin")
+    })?;
+    let mut sup_ranges = vec![sup_plan.row_index_range()];
+    sup_ranges.extend(
+        sup_plan
+            .chunks()
+            .iter()
+            .map(zinder_segments::SupplementChunkReadStep::compressed_range),
+    );
+    let sup_runs = fetch_coalesced_ranges(
+        target.blob_store,
+        sup_key,
+        sup_len,
+        &sup_ranges,
+        ArtifactFamily::CompactBlock,
+    )
+    .await?;
+
+    tokio::task::spawn_blocking(move || {
+        let rows_bytes =
+            sup_runs.slice(sup_plan.row_index_range(), ArtifactFamily::CompactBlock)?;
+        let verified_rows = sup_idx
+            .authenticate_row_index_slice(SupplementRowIndexSlice::new(
+                sup_plan.row_index_range().offset,
+                rows_bytes,
+            ))
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        let mut records = Vec::with_capacity(headers.len());
+        for step in sup_plan.chunks() {
+            let bytes = sup_runs.slice(step.compressed_range(), ArtifactFamily::CompactBlock)?;
+            let decoded = sup_idx
+                .verify_and_decode_chunk(step, bytes, verified_rows)
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+                })?;
+            records.extend(decoded);
+        }
+        if headers.len() != records.len() {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::CompactBlock,
+                "block headers count disagrees with supplement replay records",
+            ));
+        }
+        headers
+            .into_iter()
+            .zip(records)
+            .map(|(header, record)| {
+                reconstruct_canonical_block_facts(header, &record).map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+                })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|err| PostgresStoreError::SegmentCodec {
+        reason: format!("replay facts decode worker failed: {err}"),
+    })?
+}
+
+/// Decodes one consensus raw block blob from a `ZSBLKB01` settled segment.
+pub(crate) async fn read_settled_block_blob(
+    target: SegmentReadTarget<'_>,
+    header: &BlockHeaderArtifact,
+) -> Result<BlockBlobArtifact, PostgresStoreError> {
+    let raw_idx = target
+        .cache
+        .raw_block_index(target.blob_store, target.network, target.desc)
+        .await?;
+    let plan = raw_idx
+        .plan_block_read(header.height)
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string()))?;
+    let Some(pin) = target.desc.raw_block_pin() else {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockBlob,
+            "missing raw-block segment pin",
+        ));
+    };
+    let ranges = [plan.row_index_byte_range(), plan.slab_byte_range()];
+    let runs = fetch_coalesced_ranges(
+        target.blob_store,
+        pin.key,
+        pin.byte_len,
+        &ranges,
+        ArtifactFamily::BlockBlob,
+    )
+    .await?;
+    let expected_height = header.height;
+    let expected_hash = header.block_hash;
+    let expected_parent = header.parent_hash;
+    tokio::task::spawn_blocking(move || {
+        let row_bytes = runs.slice(plan.row_index_byte_range(), ArtifactFamily::BlockBlob)?;
+        let frame_bytes = runs.slice(plan.slab_byte_range(), ArtifactFamily::BlockBlob)?;
+        let verified_rows = raw_idx
+            .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
+                plan.row_index_byte_range().offset,
+                row_bytes,
+            ))
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
+            })?;
+        let raw_block_bytes = raw_idx
+            .verify_and_decode_block(&plan, verified_rows, frame_bytes)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
+            })?;
+        Ok(BlockBlobArtifact {
+            height: expected_height,
+            block_hash: expected_hash,
+            parent_hash: expected_parent,
+            raw_block_bytes,
+        })
+    })
+    .await
+    .map_err(|err| PostgresStoreError::SegmentCodec {
+        reason: format!("raw block decode worker failed: {err}"),
+    })?
+}
+
+/// Decodes one consensus transaction blob from a `ZSBLKB01` settled segment.
+pub(crate) async fn read_settled_tx_blob(
+    target: SegmentReadTarget<'_>,
+    loc: TransactionLocation,
+) -> Result<TransactionBlobArtifact, PostgresStoreError> {
+    let raw_idx = target
+        .cache
+        .raw_block_index(target.blob_store, target.network, target.desc)
+        .await?;
+    let plan = raw_idx
+        .plan_tx_read(loc.block_height, loc.tx_index_in_block)
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+        })?;
+    let Some(pin) = target.desc.raw_block_pin() else {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::TransactionBlob,
+            "missing raw-block segment pin",
+        ));
+    };
+    let ranges = [
+        plan.row_index_byte_range(),
+        plan.tx_table_byte_range(),
+        plan.slab_byte_range(),
+    ];
+    let runs = fetch_coalesced_ranges(
+        target.blob_store,
+        pin.key,
+        pin.byte_len,
+        &ranges,
+        ArtifactFamily::TransactionBlob,
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        let row_bytes = runs.slice(plan.row_index_byte_range(), ArtifactFamily::TransactionBlob)?;
+        let tx_bytes = runs.slice(plan.tx_table_byte_range(), ArtifactFamily::TransactionBlob)?;
+        let frame_bytes = runs.slice(plan.slab_byte_range(), ArtifactFamily::TransactionBlob)?;
+        let verified_rows = raw_idx
+            .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
+                plan.row_index_byte_range().offset,
+                row_bytes,
+            ))
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+            })?;
+        let verified_txs = raw_idx
+            .authenticate_tx_table_slice(RawBlockTxTableSlice::new(
+                plan.tx_table_byte_range().offset,
+                tx_bytes,
+            ))
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+            })?;
+        let raw_transaction_bytes = raw_idx
+            .verify_and_decode_tx(&plan, verified_rows, verified_txs, frame_bytes)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+            })?;
+        Ok(TransactionBlobArtifact::new(loc, raw_transaction_bytes))
+    })
+    .await
+    .map_err(|err| PostgresStoreError::SegmentCodec {
+        reason: format!("raw tx decode worker failed: {err}"),
+    })?
+}
+
+/// Bounded accumulator building `EncodedCompactBlockRange` across settled segments and live tail.
+pub(crate) struct EncodedRangeAccumulator {
+    pub(crate) request: EncodedCompactBlockRangeRequest,
+    first_link: Option<EncodedCompactBlockLink>,
+    last_link: Option<EncodedCompactBlockLink>,
+    pub(crate) block_count: usize,
+    kept_bytes: usize,
+    blocks_out: Vec<EncodedBlock>,
+    batcher: Option<zinder_proto::compat::lightwalletd::EncodedBlockBatcher>,
+}
+
+impl EncodedRangeAccumulator {
+    pub(crate) fn new(request: EncodedCompactBlockRangeRequest) -> Self {
+        let batcher = match request.output {
+            EncodedCompactBlockOutput::Blocks => None,
+            EncodedCompactBlockOutput::BatchedFrames { opening_frame } => {
+                Some(zinder_proto::compat::lightwalletd::EncodedBlockBatcher::new(opening_frame))
+            }
+        };
+        Self {
+            request,
+            first_link: None,
+            last_link: None,
+            block_count: 0,
+            kept_bytes: 0,
+            blocks_out: Vec::new(),
+            batcher,
+        }
+    }
+
+    pub(crate) const fn remaining_bytes(&self) -> usize {
+        self.request.max_bytes.saturating_sub(self.kept_bytes)
+    }
+
+    pub(crate) const fn is_budget_spent(&self) -> bool {
+        self.block_count > 0 && self.kept_bytes >= self.request.max_bytes
+    }
+
+    pub(crate) fn would_exceed_budget(&self, incoming_bytes: usize) -> bool {
+        self.block_count > 0
+            && (self.kept_bytes >= self.request.max_bytes
+                || self.kept_bytes.saturating_add(incoming_bytes) > self.request.max_bytes)
+    }
+
+    pub(crate) fn push_settled_blocks(
+        &mut self,
+        blocks: Vec<EncodedBlock>,
+        first_link: EncodedCompactBlockLink,
+        last_link: EncodedCompactBlockLink,
+        kept_native_bytes: usize,
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        if self.first_link.is_none() {
+            self.first_link = Some(first_link);
+        }
+        self.last_link = Some(last_link);
+        self.block_count = self.block_count.saturating_add(blocks.len());
+        self.kept_bytes = self.kept_bytes.saturating_add(kept_native_bytes);
+        match &mut self.batcher {
+            Some(batcher) => {
+                for block in blocks {
+                    batcher.push_block(block);
+                }
+            }
+            None => self.blocks_out.extend(blocks),
+        }
+    }
+
+    pub(crate) fn push_live_tail_row(
+        &mut self,
+        compact_block_bytes: &[u8],
+        compact_block_proto: &[u8],
+    ) -> Result<bool, PostgresStoreError> {
+        let cb =
+            zinder_store::decode_compact_block_artifact(compact_block_bytes).map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        let approx_bytes = compact_block_bytes.len();
+        if self.would_exceed_budget(approx_bytes) {
+            return Ok(false);
+        }
+        let encoded = encode_live_compact_block(
+            &cb,
+            compact_block_proto,
+            self.request.selection,
+            self.request.include_transparent && !self.request.selection.nullifiers_only,
+            self.request.enforce_wire_fee_limit,
+        )?;
+        let link = EncodedCompactBlockLink {
+            height: cb.height(),
+            block_hash: cb.block_hash(),
+            previous_block_hash: cb.previous_block_hash(),
+        };
+        if self.first_link.is_none() {
+            self.first_link = Some(link);
+        }
+        self.last_link = Some(link);
+        self.block_count = self.block_count.saturating_add(1);
+        self.kept_bytes = self.kept_bytes.saturating_add(approx_bytes);
+        match &mut self.batcher {
+            Some(batcher) => batcher.push_block(encoded),
+            None => self.blocks_out.push(encoded),
+        }
+        Ok(!self.is_budget_spent())
+    }
+
+    pub(crate) fn finish(self) -> Option<EncodedCompactBlockRange> {
+        let first_link = self.first_link?;
+        let last_link = self.last_link?;
+        let low = first_link.height.min(last_link.height);
+        let high = first_link.height.max(last_link.height);
+        let covered = BlockHeightRange::inclusive(low, high);
+        let payload = match self.batcher {
+            Some(batcher) => EncodedCompactBlockPayload::BatchedFrames(batcher.finish()),
+            None => EncodedCompactBlockPayload::Blocks(self.blocks_out),
+        };
+        Some(EncodedCompactBlockRange {
+            payload,
+            covered,
+            first_link,
+            last_link,
+            block_count: self.block_count,
+        })
+    }
+}
+
+/// Produces one gRPC-framed `EncodedBlock` from stored live-tail bytes matching projection/splice options.
+pub(crate) fn encode_live_compact_block(
+    cb: &CompactBlockArtifact,
+    compact_block_proto: &[u8],
+    selection: ShieldedProjectionSelection,
+    include_transparent: bool,
+    enforce_wire_fee_limit: bool,
+) -> Result<EncodedBlock, PostgresStoreError> {
+    if enforce_wire_fee_limit {
+        for tx in cb.transactions() {
+            if let Some(fee) = tx.data.fee_zat
+                && u32::try_from(fee).is_err()
+            {
+                return Err(PostgresStoreError::corrupt(
+                    ArtifactFamily::CompactBlock,
+                    "compact transaction fee exceeds u32",
+                ));
+            }
+        }
+    }
+    let want_transparent = include_transparent && !selection.nullifiers_only;
+    let passthrough =
+        is_passthrough_shielded_block_wire(compact_block_proto, selection).map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+    if selection == ShieldedProjectionSelection::DEFAULT_SHIELDED || passthrough {
+        return frame_or_splice_unframed_proto(cb, compact_block_proto, want_transparent);
+    }
+    let mut framed_projected = Vec::new();
+    project_shielded_block_wire(compact_block_proto, selection, &mut framed_projected).map_err(
+        |err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()),
+    )?;
+    if want_transparent {
+        let transparent = transparent_supplement_from_compact(cb);
+        if !transparent.is_empty() {
+            let unframed = framed_projected
+                .get(EncodedBlock::PREFIX_LEN..)
+                .ok_or_else(|| {
+                    PostgresStoreError::corrupt(
+                        ArtifactFamily::CompactBlock,
+                        "projected compact block frame missing length prefix",
+                    )
+                })?;
+            return zinder_segments::splice_compact_block_wire(
+                unframed,
+                &transparent,
+                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+            )
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            });
+        }
+    }
+    finish_encoded_frame(framed_projected)
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
+}
+
+fn frame_or_splice_unframed_proto(
+    cb: &CompactBlockArtifact,
+    unframed_proto: &[u8],
+    include_transparent: bool,
+) -> Result<EncodedBlock, PostgresStoreError> {
+    if include_transparent {
+        let transparent = transparent_supplement_from_compact(cb);
+        if !transparent.is_empty() {
+            return zinder_segments::splice_compact_block_wire(
+                unframed_proto,
+                &transparent,
+                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+            )
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            });
+        }
+    }
+    let mut framed = Vec::with_capacity(EncodedBlock::PREFIX_LEN + unframed_proto.len());
+    let len_u32 = u32::try_from(unframed_proto.len()).map_err(|_| {
+        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, "compact block exceeds u32")
+    })?;
+    framed.push(0);
+    framed.extend_from_slice(&len_u32.to_be_bytes());
+    framed.extend_from_slice(unframed_proto);
+    finish_encoded_frame(framed)
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use zinder_core::{
+        BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
+        CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
+        CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, CompactBlockArtifact,
+        CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
+        CompactTransaction, CompactTransactionData, CompactTransparentOutput, LockTime, Network,
+        PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+        UnsupportedSection,
+    };
+    use zinder_proto::compat::lightwalletd::EncodedBlock;
+    use zinder_proto::wire::decode_projected_block_nullifiers;
+    use zinder_segment_store::FsSegmentBlobStore;
+    use zinder_segments::shielded::encode_default_shielded_block_with_options;
+    use zinder_segments::supplement::transparent_supplement_from_compact;
+    use zinder_segments::{ShieldedProjectionSelection, splice_compact_block_wire};
+    use zinder_store::{
+        CompactBlockSpliceSelection, EncodedCompactBlockOutput, EncodedCompactBlockPayload,
+        EncodedCompactBlockRangeRequest, HeightOrder, RawBlobRetention,
+    };
+
+    use super::{
+        EncodedRangeAccumulator, SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor,
+        encode_live_compact_block, read_settled_encoded_compact_block,
+        read_settled_encoded_section,
+    };
+    use crate::segment_sealer::{
+        SealBatchParams, SettledSegmentBlock, seal_settled_segments, upload_sealed_bundles,
+    };
+
+    type TestOutcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn hash_with_tag(height_num: u32) -> zinder_core::BlockHash {
+        let mut bytes = [0xA0; 32];
+        bytes[..4].copy_from_slice(&height_num.to_le_bytes());
+        zinder_core::BlockHash::from_bytes(bytes)
+    }
+
+    fn shielded_block_fixture(
+        height_num: u32,
+        include_transparent: bool,
+    ) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+        let height = BlockHeight::new(height_num);
+        let block_hash = hash_with_tag(height_num);
+        let parent_hash = if height_num == 1 {
+            Network::ZcashTestnet.genesis_hash()
+        } else {
+            hash_with_tag(height_num - 1)
+        };
+        let seed = u8::try_from(height_num % 200)
+            .unwrap_or(1)
+            .saturating_add(7);
+        let mut txs = Vec::new();
+        if include_transparent {
+            txs.push(CompactTransaction {
+                index: 0,
+                transaction_id: TransactionId::from_bytes([seed; 32]),
+                data: CompactTransactionData {
+                    fee_zat: Some(0),
+                    transparent_outputs: vec![CompactTransparentOutput {
+                        value_zat: 42_000,
+                        script_pub_key: vec![0x76, 0xa9],
+                    }],
+                    ..CompactTransactionData::default()
+                },
+            });
+        }
+        txs.push(CompactTransaction {
+            index: u64::try_from(txs.len())?,
+            transaction_id: TransactionId::from_bytes([seed.wrapping_add(1); 32]),
+            data: CompactTransactionData {
+                fee_zat: Some(500),
+                sapling_spends: vec![CompactSaplingSpend {
+                    nullifier: [seed.wrapping_add(2); 32],
+                }],
+                sapling_outputs: vec![CompactSaplingOutput {
+                    commitment: [seed.wrapping_add(3); 32],
+                    ephemeral_key: [seed.wrapping_add(4); 32],
+                    ciphertext: [seed.wrapping_add(5); 52],
+                }],
+                ..CompactTransactionData::default()
+            },
+        });
+        txs.push(CompactTransaction {
+            index: u64::try_from(txs.len())?,
+            transaction_id: TransactionId::from_bytes([seed.wrapping_add(6); 32]),
+            data: CompactTransactionData {
+                fee_zat: Some(700),
+                orchard_actions: vec![CompactShieldedAction {
+                    nullifier: [seed.wrapping_add(7); 32],
+                    commitment: [seed.wrapping_add(8); 32],
+                    ephemeral_key: [seed.wrapping_add(9); 32],
+                    ciphertext: [seed.wrapping_add(10); 52],
+                }],
+                ..CompactTransactionData::default()
+            },
+        });
+
+        let compact = CompactBlockArtifact::new(
+            BlockId::new(height, block_hash),
+            parent_hash,
+            1_700_000_000 + height_num,
+            txs,
+            CompactChainMetadata {
+                sapling_commitment_tree_size: height_num * 2,
+                orchard_commitment_tree_size: height_num * 3,
+                ironwood_commitment_tree_size: 0,
+            },
+        )?;
+        let facts = build_facts_for_compact(&compact);
+        Ok((compact, facts))
+    }
+
+    fn build_facts_for_compact(compact: &CompactBlockArtifact) -> CanonicalBlockFacts {
+        let tx_facts = compact
+            .transactions()
+            .iter()
+            .map(|tx| CanonicalTransactionFacts {
+                public_facts: TransactionPublicFacts {
+                    transaction_id: tx.transaction_id,
+                    auth_digest: None,
+                    wtxid: None,
+                    version: TransactionVersion::Unsupported {
+                        effective_version: 0,
+                        version_group_id: None,
+                    },
+                    consensus_branch_id: None,
+                    lock_time: LockTime::Unlocked,
+                    expiry_height: None,
+                    size_bytes: 1,
+                    counts: TransactionComponentCounts::EMPTY,
+                    orchard_value_balance_zat: None,
+                    orchard_anchor: None,
+                    ironwood_value_balance_zat: None,
+                    privacy_shape: PrivacyShape::Unclassified,
+                    is_coinbase: false,
+                    unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+                },
+                serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[1, 2]),
+                intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
+                transparent_inputs: Vec::new(),
+                transparent_outputs: Vec::new(),
+            })
+            .collect();
+        let header = BlockHeaderArtifact::new(
+            compact.height(),
+            compact.block_hash(),
+            compact.previous_block_hash(),
+            [0x11; 32],
+            [0x22; 32],
+            i64::from(compact.time()),
+            0x1f07_ffff,
+            [0x33; 32],
+            4,
+            128,
+        );
+        CanonicalBlockFacts {
+            block_header: header,
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[9, 8]),
+            transactions: tx_facts,
+        }
+    }
+
+    fn assert_single_grpc_frame(block: &EncodedBlock) -> TestOutcome {
+        let raw = block.as_length_prefixed();
+        let payload = block.payload();
+        assert_eq!(raw.len(), EncodedBlock::PREFIX_LEN + payload.len());
+        assert_eq!(raw[0], 0);
+        let len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+        assert_eq!(usize::try_from(len)?, payload.len());
+        Ok(())
+    }
+
+    #[test]
+    fn encode_live_compact_block_nullifiers_produces_single_valid_frame() -> TestOutcome {
+        let (cb1, _) = shielded_block_fixture(1, true)?;
+        let proto1 = encode_default_shielded_block_with_options(&cb1, true)?.payload;
+        let transparent1 = transparent_supplement_from_compact(&cb1);
+
+        let range_nf = encode_live_compact_block(
+            &cb1,
+            &proto1,
+            ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+            false,
+            true,
+        )?;
+        let range_nf_ignore_transparent = encode_live_compact_block(
+            &cb1,
+            &proto1,
+            ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+            true,
+            true,
+        )?;
+        assert_single_grpc_frame(&range_nf)?;
+        assert_eq!(
+            range_nf.as_length_prefixed(),
+            range_nf_ignore_transparent.as_length_prefixed()
+        );
+
+        let decoded = decode_projected_block_nullifiers(&range_nf.payload())?;
+        assert_eq!(decoded.transactions.len(), 2);
+        assert_eq!(decoded.transactions[0].index, 1);
+        assert_eq!(decoded.transactions[0].sapling_nullifiers.len(), 1);
+        assert_eq!(decoded.transactions[1].index, 2);
+        assert_eq!(decoded.transactions[1].orchard_nullifiers.len(), 1);
+
+        let unary_nf = splice_compact_block_wire(
+            &proto1,
+            &transparent1,
+            CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+        )?;
+        assert_single_grpc_frame(&unary_nf)?;
+        assert!(unary_nf.payload().len() > range_nf.payload().len());
+        let decoded_unary = decode_projected_block_nullifiers(&unary_nf.payload())?;
+        assert_eq!(decoded_unary.transactions.len(), 2);
+        Ok(())
+    }
+
+    async fn seal_fixture_segment(
+        blob_store: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
+        fixtures: Vec<(CompactBlockArtifact, CanonicalBlockFacts)>,
+    ) -> TestOutcome<SettledSegmentDescriptor> {
+        let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+        )
+        .finish();
+        let blocks: Vec<SettledSegmentBlock> = fixtures
+            .into_iter()
+            .map(|(compact_block, facts)| SettledSegmentBlock {
+                block_digest: facts.digest(CanonicalBlockFactsDigestVersion::V1),
+                facts,
+                compact_block,
+                raw_block_bytes: None,
+                raw_tx_slices: None,
+            })
+            .collect();
+        let (bundles, _) = seal_settled_segments(
+            SealBatchParams {
+                network: Network::ZcashTestnet,
+                raw_blob_retention: RawBlobRetention::None,
+                segment_blocks: 10,
+                max_segment_bytes: 16 * 1024 * 1024,
+                preceding_sequence_digest: initial_seq,
+            },
+            blocks,
+        )
+        .await?;
+        assert_eq!(bundles.len(), 1);
+        upload_sealed_bundles(blob_store, &bundles).await?;
+        let bundle = &bundles[0];
+        Ok(SettledSegmentDescriptor {
+            start_height: bundle.start_height,
+            end_height: bundle.end_block.height,
+            end_hash: bundle.end_block.hash,
+            modules_mask: bundle.modules_mask,
+            shielded_content_key: bundle.shielded.key,
+            shielded_file_sha256: bundle.shielded.file_sha256,
+            shielded_index_sha256: bundle.shielded.index_sha256,
+            shielded_byte_len: bundle.shielded.byte_len,
+            supplement_content_key: Some(bundle.supplement.key),
+            supplement_file_sha256: Some(bundle.supplement.file_sha256),
+            supplement_index_sha256: Some(bundle.supplement.index_sha256),
+            supplement_byte_len: Some(bundle.supplement.byte_len),
+            raw_block_content_key: None,
+            raw_block_file_sha256: None,
+            raw_block_index_sha256: None,
+            raw_block_byte_len: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn settled_unary_and_range_nullifier_projection_matches_wire_splice() -> TestOutcome {
+        let (cb1, facts1) = shielded_block_fixture(1, true)?;
+        let (cb2, facts2) = shielded_block_fixture(2, false)?;
+        let proto1 = encode_default_shielded_block_with_options(&cb1, true)?.payload;
+        let proto2 = encode_default_shielded_block_with_options(&cb2, true)?.payload;
+        let transparent1 = transparent_supplement_from_compact(&cb1);
+
+        let dir = TempDir::new()?;
+        let blob_store: std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore> =
+            std::sync::Arc::new(FsSegmentBlobStore::open(dir.path())?);
+        let desc = seal_fixture_segment(&blob_store, vec![(cb1, facts1), (cb2, facts2)]).await?;
+        let cache = SegmentIndexCache::new(4);
+        let target = SegmentReadTarget {
+            cache: &cache,
+            blob_store: &*blob_store,
+            network: Network::ZcashTestnet,
+            desc: &desc,
+        };
+
+        for (h, sel, expected) in [
+            (
+                1,
+                CompactBlockSpliceSelection::FULL_BLOCK,
+                splice_compact_block_wire(
+                    &proto1,
+                    &transparent1,
+                    CompactBlockSpliceSelection::FULL_BLOCK,
+                )?,
+            ),
+            (
+                1,
+                CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+                splice_compact_block_wire(
+                    &proto1,
+                    &transparent1,
+                    CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+                )?,
+            ),
+            (
+                2,
+                CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+                splice_compact_block_wire(
+                    &proto2,
+                    &[],
+                    CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+                )?,
+            ),
+        ] {
+            let actual =
+                read_settled_encoded_compact_block(target, BlockHeight::new(h), sel).await?;
+            assert_single_grpc_frame(&actual)?;
+            assert_eq!(actual.as_length_prefixed(), expected.as_length_prefixed());
+        }
+
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+        let mut acc = EncodedRangeAccumulator::new(EncodedCompactBlockRangeRequest {
+            range,
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+            include_transparent: false,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes: usize::MAX,
+            enforce_wire_fee_limit: true,
+        });
+        assert!(read_settled_encoded_section(target, range, &mut acc).await?);
+        let finished = acc.finish().ok_or("missing finished range")?;
+        let EncodedCompactBlockPayload::Blocks(blocks) = finished.payload else {
+            return Err("expected individual blocks".into());
+        };
+        assert_eq!(blocks.len(), 2);
+        for (idx, expected_indices) in [(0usize, vec![1u64, 2]), (1usize, vec![0u64, 1])] {
+            assert_single_grpc_frame(&blocks[idx])?;
+            let decoded = decode_projected_block_nullifiers(&blocks[idx].payload())?;
+            let actual_indices: Vec<u64> = decoded.transactions.iter().map(|t| t.index).collect();
+            assert_eq!(actual_indices, expected_indices);
+        }
+        Ok(())
+    }
+}

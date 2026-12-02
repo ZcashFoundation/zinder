@@ -30,7 +30,7 @@ use zinder_query::{
     ArtifactKey, CanonicalReader, FORWARDED_HISTORY_DEADLINE, ForwardedReadKind,
     ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
     ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
-    MinedTransactionDigest, QueryError, RocksDbCanonicalReader, StorageReadError, SubtreeRoots,
+    MinedTransactionDigest, QueryError, ServedCanonicalReader, StorageReadError, SubtreeRoots,
     VerifiedNodeTarget, parse_receivable_transparent_address, read_on_blocking_thread,
     status_from_query_error,
 };
@@ -189,16 +189,25 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
     /// Resolves the canonical location before starting any bounded node read.
     async fn forwarded_transaction(
         &self,
-        reader: Arc<RocksDbCanonicalReader>,
+        reader: Arc<ServedCanonicalReader>,
         id: TransactionId,
         deadline: Instant,
     ) -> Result<Option<CanonicalTransactionRead>, Status> {
         let view = served_view(&reader)?;
         let span = tracing::Span::current();
-        let evidence = tokio::task::spawn_blocking(move || {
-            span.in_scope(|| read_on_blocking_thread(forwarded_transaction_evidence(&reader, id)))
-        });
-        let Ok(evidence) = timeout_at(deadline, evidence).await else {
+        let evidence_outcome = if reader.is_postgres() {
+            timeout_at(deadline, forwarded_transaction_evidence(&reader, id))
+                .await
+                .map(Ok)
+        } else {
+            let evidence = tokio::task::spawn_blocking(move || {
+                span.in_scope(|| {
+                    read_on_blocking_thread(forwarded_transaction_evidence(&reader, id))
+                })
+            });
+            timeout_at(deadline, evidence).await
+        };
+        let Ok(evidence) = evidence_outcome else {
             return Ok(None);
         };
         let evidence = evidence.map_err(|error| {
@@ -256,7 +265,7 @@ enum ForwardedTransactionEvidence {
 }
 
 async fn forwarded_transaction_evidence(
-    reader: &RocksDbCanonicalReader,
+    reader: &ServedCanonicalReader,
     id: TransactionId,
 ) -> Result<ForwardedTransactionEvidence, Status> {
     let miss = match reader.mined_transaction_location(id).await {
@@ -510,7 +519,7 @@ struct ServedView {
     target: VerifiedNodeTarget,
 }
 
-fn served_view(reader: &RocksDbCanonicalReader) -> Result<ServedView, Status> {
+fn served_view(reader: &ServedCanonicalReader) -> Result<ServedView, Status> {
     let epoch = reader.chain_epoch();
     Ok(ServedView {
         tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
@@ -998,7 +1007,7 @@ fn history_transaction_status(error: ForwardedTransactionError) -> Status {
 }
 
 async fn history_transaction_evidence(
-    reader: &RocksDbCanonicalReader,
+    reader: &ServedCanonicalReader,
     served: BlockId,
     id: TransactionId,
 ) -> Result<MinedTransactionDigest, Status> {

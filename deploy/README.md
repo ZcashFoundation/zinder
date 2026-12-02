@@ -79,10 +79,10 @@ Prometheus and Grafana.
 
 ## TLS reverse proxy
 
-See [compat-lightwalletd.Caddyfile](compat-lightwalletd.Caddyfile) and [Exposing over TLS](../docs/runbooks/exposing-over-tls.md) for terminating TLS with Caddy in front of loopback gRPC listeners.
+Foundation public Zinder endpoints terminate TLS, enforce per-client request/stream limits, restrict routes to explicit service methods plus `GET /status`, and check internal `/readyz` using NGINX (`nginx:stable-alpine`). See [compat-lightwalletd.Caddyfile](compat-lightwalletd.Caddyfile) and [Exposing over TLS](../docs/runbooks/exposing-over-tls.md) for the legacy Caddy loopback reference template.
 
 Zinder can also terminate TLS itself; see [Public gRPC TLS](../docs/reference/configuration.md#public-grpc-tls). Responses are uncompressed unless you opt in; see [Response compression](../docs/reference/configuration.md#response-compression).
 
-## Benchmark and test harnesses
+## Benchmark, Cloudflare, and test harnesses
 
-Maintainer-only storage benchmarks, RocksDB lifecycle tests, live test topologies, and local observability stacks live under [bench/](bench/). See [storage-benchmark.md](storage-benchmark.md) and [rocksdb-storage-lifecycle.md](rocksdb-storage-lifecycle.md).
+Maintainer-only storage benchmarks, RocksDB lifecycle tests, live test topologies, and local observability stacks live under [bench/](bench/). See [storage-benchmark.md](storage-benchmark.md) and [rocksdb-storage-lifecycle.md](rocksdb-storage-lifecycle.md). An experimental stateless Cloudflare Durable Object Container deployment for PostgreSQL + R2 `light-wallet` serving lives under [cloudflare/](cloudflare/README.md).

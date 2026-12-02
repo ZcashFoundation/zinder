@@ -38,6 +38,36 @@ pub struct ServedTreeState {
 }
 
 impl ServedTreeState {
+    /// Validates the frontier framing of optional `sapling`, `orchard`, and
+    /// `ironwood` `finalState` byte slices and builds a [`ServedTreeState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommitmentTreeFrontierValidationError`] when any supplied
+    /// frontier fails canonical framing validation.
+    pub fn from_stored_final_states(
+        block_id: BlockId,
+        block_time_seconds: u32,
+        sapling: Option<Vec<u8>>,
+        orchard: Option<Vec<u8>>,
+        ironwood: Option<Vec<u8>>,
+    ) -> Result<Self, CommitmentTreeFrontierValidationError> {
+        let sapling = sapling
+            .map(ServedFrontier::from_stored_final_state)
+            .transpose()?;
+        let orchard = orchard
+            .map(ServedFrontier::from_stored_final_state)
+            .transpose()?;
+        let ironwood = ironwood
+            .map(ServedFrontier::from_stored_final_state)
+            .transpose()?;
+        Ok(Self::new(
+            block_id,
+            block_time_seconds,
+            ServedFrontiers::new(sapling, orchard, ironwood),
+        ))
+    }
+
     pub(in crate::canonical_store) const fn new(
         block_id: BlockId,
         block_time_seconds: u32,

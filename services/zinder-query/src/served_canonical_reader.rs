@@ -1,0 +1,494 @@
+//! Unified engine-neutral canonical serving reader enum across `RocksDB` and
+//! `PostgreSQL` backends.
+
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+use async_trait::async_trait;
+use zinder_core::{
+    BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
+    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
+    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    TransactionLocation,
+};
+use zinder_store::{
+    BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
+    ChainEventStreamFamily, ChainEventStreamResume, CompactBlockSpliceSelection,
+    DisplacedBlockCursor, DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
+    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
+    HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
+    TreeStateReplay, TreeStateReplayOutcome,
+};
+
+use crate::{
+    CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup, IndexedTransaction,
+    PostgresCanonicalReader, RocksDbCanonicalReader, StorageReadError,
+};
+
+/// Canonical reader enum unifying `RocksDB` secondary and `PostgreSQL`
+/// snapshot readers behind [`CanonicalReader`].
+#[derive(Clone)]
+pub enum ServedCanonicalReader {
+    /// Local `RocksDB` secondary reader.
+    RocksDb(Arc<RocksDbCanonicalReader>),
+    /// Shared `PostgreSQL` snapshot + object-store reader.
+    Postgres(Arc<PostgresCanonicalReader>),
+}
+
+/// Converts a concrete or wrapped canonical reader handle into
+/// `Arc<ServedCanonicalReader>`.
+pub trait IntoArcServedReader {
+    /// Converts `self` into an `Arc<ServedCanonicalReader>`.
+    fn into_arc_served_reader(self) -> Arc<ServedCanonicalReader>;
+}
+
+impl IntoArcServedReader for Arc<ServedCanonicalReader> {
+    fn into_arc_served_reader(self) -> Arc<ServedCanonicalReader> {
+        self
+    }
+}
+
+impl IntoArcServedReader for ServedCanonicalReader {
+    fn into_arc_served_reader(self) -> Arc<ServedCanonicalReader> {
+        Arc::new(self)
+    }
+}
+
+impl IntoArcServedReader for Arc<RocksDbCanonicalReader> {
+    fn into_arc_served_reader(self) -> Arc<ServedCanonicalReader> {
+        Arc::new(ServedCanonicalReader::RocksDb(self))
+    }
+}
+
+impl IntoArcServedReader for Arc<PostgresCanonicalReader> {
+    fn into_arc_served_reader(self) -> Arc<ServedCanonicalReader> {
+        Arc::new(ServedCanonicalReader::Postgres(self))
+    }
+}
+
+impl From<Arc<RocksDbCanonicalReader>> for ServedCanonicalReader {
+    fn from(reader: Arc<RocksDbCanonicalReader>) -> Self {
+        Self::RocksDb(reader)
+    }
+}
+
+impl From<Arc<PostgresCanonicalReader>> for ServedCanonicalReader {
+    fn from(reader: Arc<PostgresCanonicalReader>) -> Self {
+        Self::Postgres(reader)
+    }
+}
+
+macro_rules! delegate_served_reader {
+    ($self:expr, $method:ident ( $($arg:expr),* )) => {
+        match $self {
+            Self::RocksDb(reader) => reader.$method($($arg),*),
+            Self::Postgres(reader) => reader.$method($($arg),*),
+        }
+    };
+}
+
+impl ServedCanonicalReader {
+    /// Returns the allocation address of the underlying concrete reader
+    /// generation for replay-cache and in-flight coalescing keys.
+    #[must_use]
+    pub(crate) fn generation_addr(&self) -> usize {
+        match self {
+            Self::RocksDb(reader) => Arc::as_ptr(reader).addr(),
+            Self::Postgres(reader) => Arc::as_ptr(reader).addr(),
+        }
+    }
+
+    /// Captures a tracked [`crate::tree_state_replay_limit::ReaderGeneration`]
+    /// pinned to the underlying concrete reader allocation.
+    pub(crate) fn live_generation(
+        &self,
+        is_current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> crate::tree_state_replay_limit::ReaderGeneration {
+        match self {
+            Self::RocksDb(reader) => {
+                let weak = Arc::downgrade(reader);
+                crate::tree_state_replay_limit::ReaderGeneration::live(&weak, is_current)
+            }
+            Self::Postgres(reader) => {
+                let weak = Arc::downgrade(reader);
+                crate::tree_state_replay_limit::ReaderGeneration::live(&weak, is_current)
+            }
+        }
+    }
+
+    /// Captures a weak handle to the underlying concrete reader generation.
+    #[must_use]
+    pub(crate) fn downgrade_generation(&self) -> WeakServedReader {
+        match self {
+            Self::RocksDb(reader) => WeakServedReader::RocksDb(Arc::downgrade(reader)),
+            Self::Postgres(reader) => WeakServedReader::Postgres(Arc::downgrade(reader)),
+        }
+    }
+
+    /// Returns whether `self` and `other` point to the exact same underlying
+    /// reader generation allocation.
+    #[must_use]
+    pub fn same_generation(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::RocksDb(lhs), Self::RocksDb(rhs)) => Arc::ptr_eq(lhs, rhs),
+            (Self::Postgres(lhs), Self::Postgres(rhs)) => Arc::ptr_eq(lhs, rhs),
+            (Self::RocksDb(_), Self::Postgres(_)) | (Self::Postgres(_), Self::RocksDb(_)) => false,
+        }
+    }
+
+    /// Returns the underlying `RocksDB` canonical reader when backed by
+    /// `RocksDB`.
+    #[must_use]
+    pub fn as_rocksdb(&self) -> Option<&RocksDbCanonicalReader> {
+        match self {
+            Self::RocksDb(reader) => Some(reader.as_ref()),
+            Self::Postgres(_) => None,
+        }
+    }
+
+    /// Returns the underlying `PostgreSQL` canonical reader when backed by
+    /// `PostgreSQL`.
+    #[must_use]
+    pub fn as_postgres(&self) -> Option<&PostgresCanonicalReader> {
+        match self {
+            Self::RocksDb(_) => None,
+            Self::Postgres(reader) => Some(reader.as_ref()),
+        }
+    }
+
+    /// Returns whether this reader is backed by `PostgreSQL`.
+    #[must_use]
+    pub const fn is_postgres(&self) -> bool {
+        matches!(self, Self::Postgres(_))
+    }
+
+    /// Reads where the served chain mines `transaction_id`, answering `None`
+    /// only for a proven absence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageReadError::CanonicalHistoryUnavailable`] for a miss
+    /// below a checkpointed store's history floor.
+    pub async fn mined_transaction_location(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<TransactionLocation>, StorageReadError> {
+        match self {
+            Self::RocksDb(reader) => reader.mined_transaction_location(transaction_id).await,
+            Self::Postgres(reader) => reader.mined_transaction_location(transaction_id).await,
+        }
+    }
+}
+
+/// Weak handle matching one concrete [`ServedCanonicalReader`] generation.
+#[derive(Clone)]
+pub(crate) enum WeakServedReader {
+    RocksDb(std::sync::Weak<RocksDbCanonicalReader>),
+    Postgres(std::sync::Weak<PostgresCanonicalReader>),
+}
+
+impl WeakServedReader {
+    pub(crate) fn same_generation(&self, reader: &ServedCanonicalReader) -> bool {
+        match (self, reader) {
+            (Self::RocksDb(weak), ServedCanonicalReader::RocksDb(arc)) => {
+                std::sync::Weak::ptr_eq(weak, &Arc::downgrade(arc))
+            }
+            (Self::Postgres(weak), ServedCanonicalReader::Postgres(arc)) => {
+                std::sync::Weak::ptr_eq(weak, &Arc::downgrade(arc))
+            }
+            (Self::RocksDb(_), ServedCanonicalReader::Postgres(_))
+            | (Self::Postgres(_), ServedCanonicalReader::RocksDb(_)) => false,
+        }
+    }
+}
+
+#[async_trait]
+impl CanonicalReader for ServedCanonicalReader {
+    fn network(&self) -> Network {
+        delegate_served_reader!(self, network())
+    }
+
+    fn network_upgrade_schedule(&self) -> Option<&CanonicalActivationSchedule> {
+        delegate_served_reader!(self, network_upgrade_schedule())
+    }
+
+    async fn chain_epoch_at(
+        &self,
+        epoch_id: ChainEpochId,
+    ) -> Result<Option<ChainEpoch>, StorageReadError> {
+        delegate_served_reader!(self, chain_epoch_at(epoch_id)).await
+    }
+
+    fn raw_blob_retention(&self) -> RawBlobRetention {
+        delegate_served_reader!(self, raw_blob_retention())
+    }
+
+    fn event_fence(&self) -> CanonicalEventFence {
+        delegate_served_reader!(self, event_fence())
+    }
+
+    fn chain_epoch(&self) -> ChainEpoch {
+        delegate_served_reader!(self, chain_epoch())
+    }
+
+    fn history_bounds(&self) -> CanonicalHistoryBounds {
+        delegate_served_reader!(self, history_bounds())
+    }
+
+    fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
+        delegate_served_reader!(self, history_predecessor_digest())
+    }
+
+    async fn block_header_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
+        delegate_served_reader!(self, block_header_at(height)).await
+    }
+
+    async fn block_headers_at(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockHeaderArtifact>>, StorageReadError> {
+        delegate_served_reader!(self, block_headers_at(heights)).await
+    }
+
+    async fn block_hashes_in_range(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<Vec<BlockHash>, StorageReadError> {
+        delegate_served_reader!(self, block_hashes_in_range(range)).await
+    }
+
+    async fn block_hash_lookup(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<BlockHashLookup, StorageReadError> {
+        delegate_served_reader!(self, block_hash_lookup(block_hash)).await
+    }
+
+    async fn block_header_by_hash(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
+        delegate_served_reader!(self, block_header_by_hash(block_hash)).await
+    }
+
+    async fn compact_block_by_hash(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+        delegate_served_reader!(self, compact_block_by_hash(block_hash)).await
+    }
+
+    async fn compact_block_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+        delegate_served_reader!(self, compact_block_at(height)).await
+    }
+
+    async fn encoded_compact_block_at(
+        &self,
+        height: BlockHeight,
+        selection: CompactBlockSpliceSelection,
+    ) -> Result<EncodedCompactBlockLookup, StorageReadError> {
+        delegate_served_reader!(self, encoded_compact_block_at(height, selection)).await
+    }
+
+    async fn encoded_compact_block_by_hash(
+        &self,
+        block_hash: BlockHash,
+        selection: CompactBlockSpliceSelection,
+    ) -> Result<EncodedCompactBlockLookup, StorageReadError> {
+        delegate_served_reader!(self, encoded_compact_block_by_hash(block_hash, selection)).await
+    }
+
+    async fn compact_blocks_in_range(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+        delegate_served_reader!(self, compact_blocks_in_range(range)).await
+    }
+
+    async fn compact_blocks_in_range_up_to(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+        delegate_served_reader!(self, compact_blocks_in_range_up_to(range, order, max_bytes)).await
+    }
+
+    async fn encoded_compact_block_range_up_to(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
+        delegate_served_reader!(self, encoded_compact_block_range_up_to(request, cancel)).await
+    }
+
+    async fn block_blob_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<BlockBlobArtifact>, StorageReadError> {
+        delegate_served_reader!(self, block_blob_at(height)).await
+    }
+
+    async fn block_blobs_in_range(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<Vec<Option<BlockBlobArtifact>>, StorageReadError> {
+        delegate_served_reader!(self, block_blobs_in_range(range)).await
+    }
+
+    async fn mined_transaction(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        delegate_served_reader!(self, mined_transaction(transaction_id)).await
+    }
+
+    async fn mined_transactions(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<IndexedTransaction>>, StorageReadError> {
+        delegate_served_reader!(self, mined_transactions(transaction_ids)).await
+    }
+
+    async fn tree_state_checkpoint_at_or_before(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<ServedTreeState>, StorageReadError> {
+        delegate_served_reader!(self, tree_state_checkpoint_at_or_before(height)).await
+    }
+
+    async fn stored_tree_state_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<ServedTreeState>, StorageReadError> {
+        delegate_served_reader!(self, stored_tree_state_at(height)).await
+    }
+
+    async fn tree_state_lookup(
+        &self,
+        height: BlockHeight,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<TreeStateLookup>, StorageReadError> {
+        delegate_served_reader!(self, tree_state_lookup(height, cancel)).await
+    }
+
+    async fn replay_tree_state(
+        &self,
+        replay: TreeStateReplay,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
+        delegate_served_reader!(self, replay_tree_state(replay, cancel)).await
+    }
+
+    async fn subtree_roots(
+        &self,
+        range: SubtreeRootRange,
+    ) -> Result<Vec<SubtreeRootArtifact>, StorageReadError> {
+        delegate_served_reader!(self, subtree_roots(range)).await
+    }
+
+    async fn transaction_locations(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<TransactionLocation>>, StorageReadError> {
+        delegate_served_reader!(self, transaction_locations(transaction_ids)).await
+    }
+
+    async fn block_replay_facts_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<CanonicalBlockFacts>, StorageReadError> {
+        delegate_served_reader!(self, block_replay_facts_at(height)).await
+    }
+
+    fn stream_block_replay_facts_at_heights(
+        &self,
+        heights: Vec<BlockHeight>,
+    ) -> CanonicalReplayFactsStream<'_> {
+        delegate_served_reader!(self, stream_block_replay_facts_at_heights(heights))
+    }
+
+    async fn stored_final_note_commitment_roots_in_range(
+        &self,
+        range: BlockHeightRange,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<Option<Vec<Option<BlockFinalNoteCommitmentRoots>>>, StorageReadError> {
+        delegate_served_reader!(
+            self,
+            stored_final_note_commitment_roots_in_range(range, activations)
+        )
+        .await
+    }
+
+    async fn displaced_block_summary_page(
+        &self,
+        after: Option<DisplacedBlockCursor>,
+        limit: NonZeroU32,
+    ) -> Result<DisplacedBlockSummaryPage, StorageReadError> {
+        delegate_served_reader!(self, displaced_block_summary_page(after, limit)).await
+    }
+
+    async fn displaced_block_count(&self) -> Result<u64, StorageReadError> {
+        delegate_served_reader!(self, displaced_block_count()).await
+    }
+
+    async fn displaced_block_archive_coverage(
+        &self,
+    ) -> Result<Option<DisplacedBlockArchiveCoverage>, StorageReadError> {
+        delegate_served_reader!(self, displaced_block_archive_coverage()).await
+    }
+
+    async fn displaced_block_by_hash(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<DisplacedBlock>, StorageReadError> {
+        delegate_served_reader!(self, displaced_block_by_hash(block_hash)).await
+    }
+
+    async fn search_displaced_final_note_commitment_roots_page(
+        &self,
+        root: FinalNoteCommitmentRoot,
+        after: Option<DisplacedRootCursor>,
+        limit: NonZeroU32,
+    ) -> Result<DisplacedFinalRootPage, StorageReadError> {
+        delegate_served_reader!(
+            self,
+            search_displaced_final_note_commitment_roots_page(root, after, limit)
+        )
+        .await
+    }
+
+    async fn wallet_chain_event_history(
+        &self,
+        from_cursor: Option<StreamCursorTokenV1>,
+        family: ChainEventStreamFamily,
+        max_events: NonZeroU32,
+    ) -> Result<Vec<ChainEventEnvelope>, StorageReadError> {
+        delegate_served_reader!(
+            self,
+            wallet_chain_event_history(from_cursor, family, max_events)
+        )
+        .await
+    }
+
+    async fn resolve_wallet_chain_event_stream_start(
+        &self,
+        start: EventStreamStartPosition,
+        requested_family: ChainEventStreamFamily,
+    ) -> Result<ChainEventStreamResume, StorageReadError> {
+        delegate_served_reader!(
+            self,
+            resolve_wallet_chain_event_stream_start(start, requested_family)
+        )
+        .await
+    }
+}

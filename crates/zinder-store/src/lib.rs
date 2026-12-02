@@ -85,9 +85,12 @@ pub use event_stream_wire::{
     chain_event_stream_family_from_request, event_stream_start_from_request,
 };
 pub use format::{
-    AddressOutputCursorPayload, ChainEventStreamFamily, MempoolEventCursorPayload,
+    AddressOutputCursorPayload, CHAIN_EVENT_LOCATOR_MAX, ChainEventCursorAnchor,
+    ChainEventCursorPayload, ChainEventLocator, ChainEventStreamFamily, MempoolEventCursorPayload,
     SNAPSHOT_PAGE_CURSOR_LEN, STREAM_CURSOR_TOKEN_V1_LEN, SnapshotPageCursorAnchor,
-    SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1,
+    SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1, decode_mempool_entry,
+    decode_mempool_event_envelope_for_sequence, encode_mempool_entry,
+    encode_mempool_event_envelope,
 };
 pub use kv::{
     BoundedRocksDbOpen, ResourceGaugeThrottle, RocksDbInstanceMemory, RocksDbIoMode,

@@ -51,6 +51,9 @@ pub enum SupervisorError {
     /// Failed to read canonical store readiness before launching readers.
     #[error("canonical startup readiness probe failed: {0}")]
     CanonicalStoreProbe(#[from] CanonicalStoreError),
+    /// Failed to probe PostgreSQL store readiness before launching readers.
+    #[error("postgresql startup readiness probe failed: {0}")]
+    PostgresStoreProbe(#[from] zinder_postgres::PostgresStoreError),
     /// Failed to read wallet store readiness before launching readers.
     #[error("wallet startup readiness probe failed: {0}")]
     WalletStoreProbe(#[from] RocksDbWalletError),
@@ -378,6 +381,9 @@ async fn wait_for_reader_stores(
     shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
+    if plan.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        return wait_for_postgres_store_ready(plan, cancel).await;
+    }
     let canonical_path = plan.canonical_path.clone();
     wait_for_store_ready(cancel, move || {
         Ok(RocksDbCanonicalStore::read_ready_summary(&canonical_path)?.is_some())
@@ -399,6 +405,54 @@ async fn wait_for_reader_stores(
         .await?;
     }
     Ok(())
+}
+
+async fn wait_for_postgres_store_ready(
+    plan: &SupervisionPlan,
+    cancel: &CancellationToken,
+) -> Result<(), SupervisorError> {
+    let pool_settings = plan.postgres_reader_pool.as_ref().ok_or_else(|| {
+        SupervisorError::Setup(io::Error::other(
+            "missing postgres reader pool config for readers-only startup",
+        ))
+    })?;
+    let pool_config = zinder_query::build_postgres_pool_config(pool_settings);
+    wait_for_postgres_probe(&pool_config, plan.network, cancel).await
+}
+
+async fn wait_for_postgres_probe(
+    pool_config: &zinder_postgres::PostgresPoolConfig,
+    network: zinder_core::Network,
+    cancel: &CancellationToken,
+) -> Result<(), SupervisorError> {
+    loop {
+        let probe = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            probe = zinder_postgres::probe_ready_store(pool_config, network) => probe,
+        };
+        match probe {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(
+                error @ (zinder_postgres::PostgresStoreError::Config { .. }
+                | zinder_postgres::PostgresStoreError::Tls { .. }
+                | zinder_postgres::PostgresStoreError::AdmissionRefused { .. }),
+            ) => return Err(SupervisorError::PostgresStoreProbe(error)),
+            Err(error) => {
+                tracing::debug!(
+                    target: "zinder::supervisor",
+                    %error,
+                    "transient PostgreSQL readiness probe error; retrying"
+                );
+            }
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            () = tokio::time::sleep(STORE_POLL_INTERVAL) => {}
+        }
+    }
 }
 
 async fn wait_for_store_ready(
@@ -772,6 +826,31 @@ mod tests {
                 (failures + 1).min(STORE_PROBE_ATTEMPTS)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_an_in_flight_postgres_startup_probe() -> eyre::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut pool = zinder_postgres::PostgresPoolConfig::new(
+            format!("postgresql://test@{}/test", listener.local_addr()?).into(),
+            "cancel_probe",
+        );
+        pool.ssl_mode = zinder_postgres::PostgresSslMode::Disable;
+        pool.connect_timeout = Duration::from_secs(30);
+        let cancel = CancellationToken::new();
+        let startup = wait_for_postgres_probe(&pool, zinder_core::Network::ZcashRegtest, &cancel);
+        let interrupt = async {
+            let (socket, _) = listener.accept().await?;
+            cancel.cancel();
+            Ok::<_, io::Error>(socket)
+        };
+        let (stopped, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(startup, interrupt)
+        })
+        .await?;
+        stopped?;
+        drop(accepted?);
+        Ok(())
     }
 
     fn managed_child(role: ServiceRole, script: &str) -> std::io::Result<ManagedChild> {

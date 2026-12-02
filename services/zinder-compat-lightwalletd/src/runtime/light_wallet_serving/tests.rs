@@ -498,7 +498,11 @@ async fn bootstrap_adopts_the_schedule_from_ready_publication()
 
     let reader = slot.capture();
     assert_eq!(
-        reader.secondary().network_upgrade_activations(),
+        reader
+            .as_rocksdb()
+            .ok_or("expected RocksDB canonical reader")?
+            .secondary()
+            .network_upgrade_activations(),
         Some(&activations)
     );
     let lightd_info_response = light_wallet_adapter_for_test(slot.clone())?
@@ -785,6 +789,8 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
     publisher.metrics_recorder = Some(Arc::clone(&recorder));
     let initial = slot.capture();
     let retained_live_tail_sst_bytes = initial
+        .as_rocksdb()
+        .ok_or("expected RocksDB canonical reader")?
         .secondary()
         .rocksdb_property_value_cf("live_tail_block", "rocksdb.live-sst-files-size")?
         .ok_or("retained secondary must report live_tail_block live SST size")?
@@ -822,6 +828,8 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
     assert!(!Arc::ptr_eq(&initial, &active));
 
     let active_live_tail_sst_bytes = active
+        .as_rocksdb()
+        .ok_or("expected RocksDB canonical reader")?
         .secondary()
         .rocksdb_property_value_cf("live_tail_block", "rocksdb.live-sst-files-size")?
         .ok_or("active secondary must report live_tail_block live SST size")?
@@ -1944,7 +1952,11 @@ async fn publisher_keeps_refreshing_after_the_chain_crosses_a_later_admitted_act
         let published_reader = slot.capture();
         assert_eq!(published_reader.event_fence(), primary.event_fence());
         assert_eq!(
-            published_reader.secondary().network_upgrade_activations(),
+            published_reader
+                .as_rocksdb()
+                .ok_or("expected RocksDB canonical reader")?
+                .secondary()
+                .network_upgrade_activations(),
             Some(&upgraded)
         );
         drop(published_reader);

@@ -1,0 +1,44 @@
+//! PostgreSQL + object-storage canonical data plane backend (`postgres-canonical-v2`).
+//!
+//! Implements canonical and mempool storage (`zinder-ingest` writer and stateless
+//! `--readers-only` serving) backed by PostgreSQL for metadata, headers, live tail,
+//! checkpoints, transactions, displaced archive, and live mempool coordination, with
+//! immutable `.zseg` settled segments stored in [`zinder_segment_store::SegmentBlobStore`]
+//! (`S3`/`R2`, `HttpRange`, or `Fs`).
+
+mod connection;
+mod encoding;
+mod error;
+mod mempool;
+mod reader;
+mod reader_archive;
+mod reader_segments;
+mod schema;
+mod segment_sealer;
+mod tls;
+mod writer;
+mod writer_mempool;
+mod writer_sql;
+
+pub use connection::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_STATEMENT_TIMEOUT, PostgresPoolConfig,
+};
+pub use error::{PostgresStoreError, redact_postgres_url};
+pub use mempool::{
+    DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolReader, PostgresMempoolReaderConfig,
+    PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup,
+};
+pub use reader::{
+    LocatedMinedTransaction, PostgresCanonicalReader, PostgresCanonicalSnapshot,
+    PostgresReaderConfig, PostgresWriterFenceStatus, probe_ready_store, probe_ready_store_summary,
+};
+pub use schema::{
+    CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_LABEL, render_schema_ddl,
+    validate_schema_name,
+};
+pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
+pub use tls::PostgresSslMode;
+pub use writer::{
+    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresWriterConfig,
+};
+pub use writer_mempool::{PostgresMempoolDelta, PostgresMempoolWriter};
