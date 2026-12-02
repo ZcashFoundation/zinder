@@ -86,9 +86,22 @@ Qualification of Zinder behind a gateway is pending.
    compat read is free of side effects, and a repeated `SendTransaction`
    returns the duplicate outcome.
 7. **Keep request parameters apart from client addresses in logs.** Public
-   listeners never log or retain a client address together with request
-   parameters such as heights, ranges, transaction IDs, or addresses. The
-   rule applies to direct clients as well as to a gateway peer.
+   listeners (`zinder-query`, `zinder-compat-lightwalletd`, and
+   `zinder-explorer`) never log or retain a client address together with
+   request parameters. The rule applies to direct clients as well as to a
+   gateway peer.
+   - **Client addresses.** No log event, span attribute, or metric label
+     carries a client address, whether it is the TCP peer, the address a
+     PROXY preface names, or `x-zinder-client-address`. A listener keeps a
+     client address only in memory, to share receive slots and block-range
+     quotas, and drops it when the client's last call ends.
+   - **Request parameters.** Heights, ranges, transaction IDs, transparent
+     addresses and scripts, subtree indexes, and resume cursors never appear
+     in a metric label or in an event at `info` or above. They may appear in
+     `debug` and `trace` events, which carry no connection identifier.
+
+   [Client addresses and request parameters](../architecture/service-operations.md#client-addresses-and-request-parameters)
+   describes how the listeners apply the rule.
 8. **Interoperate with the deployed client if Zinder builds a gateway.** A
    gateway that Zinder ships, if one is ever built, interoperates with
    `zodl-ohttp-client` 2.6.0 through an independent relay. It uses the same
@@ -193,11 +206,21 @@ The `zodl-ohttp` citations are to
 - Decision 7: Judgment. ZIP 318 describes an adversary that compromises the
   light-wallet server and correlates a user's synchronization, attached to a
   public IP address, with the wallet's choices
-  ([`zip-0318.md`](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0318.md?plain=1#L568-L576)).
-  No ZIP states a server logging rule. Zinder's public-listener events log
-  request heights without a peer address and connection errors without
-  request parameters, but no test enforces the rule yet. Reopen if abuse
-  handling needs per-client request logs; that need belongs at the relay.
+  ([`zip-0318.md`](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0318.md?plain=1#L568-L576)),
+  and it lets a wallet broadcast through a server it does not sync from
+  ([`L884-L891`](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0318.md?plain=1#L884-L891)).
+  ZIP 307 requires that block streaming leak no per-address interest
+  ([`zip-0307.rst`](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0307.rst?plain=1#L65-L69)).
+  librustzcash plans uniformly sized, randomly ordered scan ranges to hide
+  request shape
+  ([librustzcash#1737](https://github.com/zcash/librustzcash/issues/1737)),
+  which an `info` log of request heights would undo. No ZIP states a server
+  logging rule. Listener tests capture every event, span, and metric of the
+  listener's threads while a client drives the `CompactTxStreamer` methods
+  and the transparent and transaction `WalletQuery` methods, and a
+  `SendTransaction` sent alone on a new connection reaches the node. Reopen
+  if abuse handling needs per-client request logs; that need belongs at the
+  relay.
 - Decision 8: Judgment. A gateway with its own contract would serve no
   deployed client. `zodl-ohttp-client` 2.6.0 is the client the Android,
   iOS, and Slipstream profiles share
@@ -264,6 +287,10 @@ The `zodl-ohttp` citations are to
 
 ## Revision history
 
+- 2026-12-02. Decision 7 names the listeners it covers, the three sources of
+  a client address, and the request parameters that stay below `info` and
+  out of metric labels. Its evidence cites ZIP 307, ZIP 318's broadcast
+  separation, and the listener tests that enforce it.
 - 2026-11-30. The consequences name the trusted-aggregator setting that
   admits the gateway under decision 3.
 - 2026-11-29. Decision 1 recognizes third-party lightwalletd-gRPC gateways,

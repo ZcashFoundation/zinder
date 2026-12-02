@@ -1,9 +1,11 @@
 //! In-process [`tracing`] event capture for assertion-based tests.
 //!
 //! [`LogCapture`] installs a process-local [`tracing_subscriber::Layer`] that
-//! buffers every emitted event into a `Mutex<Vec<CapturedEvent>>`. Tests can
-//! then assert on emitted phases, retention events, or capability probes
-//! without comparing against unstructured `stderr` text.
+//! buffers every emitted event into a `Mutex<Vec<CapturedEvent>>`, and every
+//! opened span, with the fields recorded on it, into a list of
+//! [`CapturedSpan`]s. Tests can then assert on emitted phases, retention
+//! events, or capability probes without comparing against unstructured
+//! `stderr` text.
 //!
 //! Designed for unit and integration tests that exercise startup or
 //! background-task code paths where the tracing event is the only
@@ -30,15 +32,19 @@
 //! current thread via [`tracing::subscriber::set_default`]. The returned
 //! drop guard restores the previous subscriber, so concurrent tests must
 //! hold their own [`LogCapture`] for the duration of the captured region.
+//! [`LogCapture::unscoped`] installs nothing, so a test can install
+//! [`LogCapture::dispatch`] on threads it does not run on itself, such as the
+//! worker and blocking threads of a server's runtime.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::DefaultGuard;
-use tracing::{Event, Level, Metadata, Subscriber};
+use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::{Layer, Registry};
 
@@ -69,6 +75,20 @@ impl CapturedEvent {
     }
 }
 
+/// One captured tracing span, with every field recorded on it.
+#[derive(Clone, Debug)]
+pub struct CapturedSpan {
+    /// `target=` of the span.
+    pub target: String,
+    /// Severity of the span.
+    pub level: Level,
+    /// Name of the span, such as `"wallet.request"`.
+    pub name: String,
+    /// Field values keyed by field name, from the span's creation and from
+    /// later `Span::record` calls.
+    pub fields: BTreeMap<String, String>,
+}
+
 /// Captures tracing events for an in-process test region.
 ///
 /// The capture is scoped to the current thread; drop the value to restore
@@ -76,8 +96,10 @@ impl CapturedEvent {
 #[must_use = "drop the LogCapture only when the capture region ends"]
 pub struct LogCapture {
     events: Arc<Mutex<Vec<CapturedEvent>>>,
+    spans: Arc<Mutex<Vec<CapturedSpan>>>,
     target_filter: Option<String>,
-    _subscriber_guard: DefaultGuard,
+    dispatch: Dispatch,
+    _subscriber_guard: Option<DefaultGuard>,
 }
 
 impl LogCapture {
@@ -93,25 +115,57 @@ impl LogCapture {
         Self::install_inner(Some(target.into()))
     }
 
+    /// Builds a capture of every event and span without installing it on any
+    /// thread. Install [`Self::dispatch`] on the threads to capture.
+    pub fn unscoped() -> Self {
+        Self::build(None)
+    }
+
     fn install_inner(target_filter: Option<String>) -> Self {
+        let capture = Self::build(target_filter);
+        let guard = tracing::dispatcher::set_default(&capture.dispatch);
+        Self {
+            _subscriber_guard: Some(guard),
+            ..capture
+        }
+    }
+
+    fn build(target_filter: Option<String>) -> Self {
         let events: Arc<Mutex<Vec<CapturedEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let spans: Arc<Mutex<Vec<CapturedSpan>>> = Arc::new(Mutex::new(Vec::new()));
         let layer = CaptureLayer {
             events: Arc::clone(&events),
+            spans: Arc::clone(&spans),
+            open_spans: Mutex::new(HashMap::new()),
             target_filter: target_filter.clone(),
         };
-        let subscriber = Registry::default().with(layer);
-        let guard = tracing::subscriber::set_default(subscriber);
+        let dispatch = Dispatch::new(Registry::default().with(layer));
         Self {
             events,
+            spans,
             target_filter,
-            _subscriber_guard: guard,
+            dispatch,
+            _subscriber_guard: None,
         }
+    }
+
+    /// The dispatcher that feeds this capture, for installing it on other
+    /// threads with [`tracing::dispatcher::set_default`].
+    #[must_use]
+    pub fn dispatch(&self) -> Dispatch {
+        self.dispatch.clone()
     }
 
     /// Returns a clone of every captured event in arrival order.
     #[must_use]
     pub fn events(&self) -> Vec<CapturedEvent> {
         self.events.lock().clone()
+    }
+
+    /// Returns a clone of every captured span in the order the spans opened.
+    #[must_use]
+    pub fn spans(&self) -> Vec<CapturedSpan> {
+        self.spans.lock().clone()
     }
 
     /// Returns `true` when at least one captured event matches `predicate`.
@@ -129,18 +183,59 @@ impl LogCapture {
 
 struct CaptureLayer {
     events: Arc<Mutex<Vec<CapturedEvent>>>,
+    spans: Arc<Mutex<Vec<CapturedSpan>>>,
+    /// The index in `spans` of each span that is still open, by span id.
+    open_spans: Mutex<HashMap<Id, usize>>,
     target_filter: Option<String>,
+}
+
+impl CaptureLayer {
+    fn admits(&self, metadata: &Metadata<'_>) -> bool {
+        self.target_filter
+            .as_deref()
+            .is_none_or(|target_filter| metadata.target() == target_filter)
+    }
 }
 
 impl<S> Layer<S> for CaptureLayer
 where
     S: Subscriber,
 {
+    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, _context: Context<'_, S>) {
+        let metadata = attributes.metadata();
+        if !self.admits(metadata) {
+            return;
+        }
+        let mut visitor = FieldVisitor::default();
+        attributes.record(&mut visitor);
+        let mut spans = self.spans.lock();
+        self.open_spans.lock().insert(id.clone(), spans.len());
+        spans.push(CapturedSpan {
+            target: metadata.target().to_owned(),
+            level: *metadata.level(),
+            name: metadata.name().to_owned(),
+            fields: visitor.fields,
+        });
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, _context: Context<'_, S>) {
+        let Some(index) = self.open_spans.lock().get(id).copied() else {
+            return;
+        };
+        let mut visitor = FieldVisitor::default();
+        values.record(&mut visitor);
+        if let Some(span) = self.spans.lock().get_mut(index) {
+            span.fields.extend(visitor.fields);
+        }
+    }
+
+    fn on_close(&self, id: Id, _context: Context<'_, S>) {
+        self.open_spans.lock().remove(&id);
+    }
+
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
         let metadata: &Metadata<'_> = event.metadata();
-        if let Some(target_filter) = self.target_filter.as_deref()
-            && metadata.target() != target_filter
-        {
+        if !self.admits(metadata) {
             return;
         }
         let mut visitor = FieldVisitor::default();
@@ -214,6 +309,34 @@ mod tests {
         let events = capture.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].target, "zinder::startup");
+    }
+
+    #[test]
+    fn capture_records_span_fields_at_creation_and_later() {
+        let capture = LogCapture::install();
+        let span = tracing::info_span!(target: "zinder::test", "wallet.request", rpc.method = "Ping", late = tracing::field::Empty);
+        span.record("late", 9_u64);
+        drop(span);
+        let spans = capture.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "wallet.request");
+        assert_eq!(
+            spans[0].fields.get("rpc.method").map(String::as_str),
+            Some("Ping")
+        );
+        assert_eq!(spans[0].fields.get("late").map(String::as_str), Some("9"));
+    }
+
+    #[test]
+    fn unscoped_capture_records_only_where_it_is_installed() {
+        let capture = LogCapture::unscoped();
+        info!(target: "zinder::test", "not installed yet");
+        tracing::dispatcher::with_default(&capture.dispatch(), || {
+            info!(target: "zinder::test", "installed");
+        });
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message(), "installed");
     }
 
     #[test]

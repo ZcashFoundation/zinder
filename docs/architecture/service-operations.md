@@ -100,6 +100,15 @@ Zinder's request receive pools, listed in [Configuration](../reference/configura
 
 Bearer tokens are read from files. Configuration output, such as `--print-config`, shows redaction markers in place of secrets, and errors name only the field or the path. Log events that carry a node URL replace its user information, query, and fragment with `[REDACTED]`.
 
+### Client addresses and request parameters
+
+The `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` listeners keep what they record about a client apart from what the client asked for, as [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) decision 7 requires:
+
+- **No client address in any record.** A client address is the TCP peer, the address a [PROXY preface](../reference/configuration.md#public-grpc-listeners) names, or the `x-zinder-client-address` header. No log event at any level, span attribute, or metric label carries one. The listener resolves the address once, for receive-slot fairness and block-range admission, into a key whose `Debug` output omits it, and holds per-client entries in memory only until the client's last call ends.
+- **No request parameter at `info` or above or in a metric label.** Heights, ranges, transaction IDs, transparent addresses and scripts, subtree indexes, and resume cursors may appear only in `debug` and `trace` events, which carry no connection identifier. The `wallet.request` span carries only the service and method, and per-RPC metrics are labelled by surface, method, and outcome.
+
+The listener tests drive every `CompactTxStreamer` method, and the transparent and transaction `WalletQuery` methods, from a direct peer, behind a PROXY preface, and behind the header, and fail if a captured event, span, or metric label breaks either rule. Access logs that your edge proxy writes, and the node's logs of forwarded requests, are outside this rule.
+
 ### Runtime image
 
 The unified release image (`ghcr.io/zcashfoundation/zinder`) runs the `zinder` binary as UID and GID 10001 on a digest-pinned `gcr.io/distroless/cc-debian12:nonroot` base (`ENTRYPOINT ["/usr/local/bin/zinder"]`, default `CMD ["serve"]`). The image has no shell, package manager, or HTTP client, so the image `HEALTHCHECK` and orchestrator probes run `/usr/local/bin/zinder healthcheck` ([Container healthcheck](../reference/readiness.md#container-healthcheck)). [ADR-0022](../adrs/0022-release-artifacts.md) records why the image is distroless.

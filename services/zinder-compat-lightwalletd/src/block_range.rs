@@ -1165,16 +1165,24 @@ impl BlockRangeContinuity {
             "cause" => cause.label()
         )
         .increment(1);
+        // The heights come from the wallet's request, so only the debug
+        // event carries them (ADR-0025 decision 7).
         tracing::info!(
             target: "zinder::compat_lightwalletd",
             event = "compat_block_range_ended_by_reorg",
             cause = cause.label(),
-            last_sent_height = self.last_sent_height.value(),
             sent_chain_epoch = self.sent_chain_epoch_id.value(),
             current_chain_epoch = current_chain_epoch_id.value(),
+            "block-range stream ended because a reorg replaced the chain it was sending"
+        );
+        tracing::debug!(
+            target: "zinder::compat_lightwalletd",
+            event = "compat_block_range_reorg_heights",
+            cause = cause.label(),
+            last_sent_height = self.last_sent_height.value(),
             next_chunk_start = next_chunk.start.value(),
             next_chunk_end = next_chunk.end.value(),
-            "block-range stream ended because a reorg replaced the chain it was sending"
+            "heights at which a reorg ended a block-range stream"
         );
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod config;
 mod grpc_healthcheck;
+mod listener;
 
 use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode};
 
@@ -17,6 +18,7 @@ use zinder_runtime::{
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
+use self::listener::{QueryListener, serve_listener};
 use crate::{
     AdmittedIngestControl, ForwardedReadLimit, OrderedBroadcaster, WalletEndpointMetadata,
     WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairConfig, WalletServingPairPublisher,
@@ -337,29 +339,12 @@ async fn serve_query(
         cancel.clone(),
     );
     let publisher_handle = pair_publisher.spawn(cancel, runtime.serving_drained());
-    let router = runtime.public_grpc_router_with_transport(
-        (
-            grpc_adapter.into_server(),
-            zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
-        ),
-        query_config.client_address_source,
+    let server = serve_listener(
+        &runtime,
+        grpc_adapter.into_server(),
+        listener,
+        &QueryListener::new(&query_config),
         &readiness,
-        |server| {
-            server
-                .with_tls(query_config.tls.clone())
-                .with_proxy_protocol(query_config.proxy_protocol.clone())
-                .with_grpc_web_transport(
-                    query_config.grpc_web,
-                    &query_config.cors_origins,
-                    zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME,
-                )
-                .layer(
-                    zinder_runtime::WalletRpcMetricsLayer::WalletQuery.with_range_admission(
-                        query_config.range_admission.clone(),
-                        query_config.client_address_source,
-                    ),
-                )
-        },
     )?;
 
     tracing::info!(
@@ -372,16 +357,6 @@ async fn serve_query(
     );
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
-    let shutdown = runtime.grpc_server_shutdown();
-    let server = Box::pin(async move {
-        let listener = match listener {
-            Some(listener) => listener,
-            None => TcpListener::bind(query_config.listen_addr).await?,
-        };
-        router
-            .serve_with_incoming_shutdown(listener, shutdown)
-            .await
-    });
     runtime
         .supervise(
             server,
