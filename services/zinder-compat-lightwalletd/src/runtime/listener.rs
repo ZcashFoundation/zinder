@@ -180,6 +180,9 @@ impl ValidateRequest<Body> for UnsupportedBrowserCall {
 }
 
 #[cfg(test)]
+mod client_privacy_tests;
+
+#[cfg(test)]
 mod gateway_tests;
 
 #[cfg(test)]
