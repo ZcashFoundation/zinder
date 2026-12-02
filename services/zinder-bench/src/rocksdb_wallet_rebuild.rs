@@ -10,16 +10,13 @@ use zinder_source::{CookieSource, NodeAuth, ZebraJsonRpcSource, ZebraJsonRpcSour
 use zinder_store::{
     CanonicalReorgPolicy, RawBlobRetention, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
-use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
+use zinder_wallet_rocksdb::build_wallet_from_canonical;
+
+use crate::rocksdb_storage_lifecycle::lifecycle_wallet_build_options;
 
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
 const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_SUPPORTED_REORG_DEPTH: u32 = zinder_store::DEFAULT_REORG_WINDOW_BLOCKS;
-const WALLET_OUTPOINT_SORT_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const WALLET_SECONDARY_SORT_MEMORY_BYTES_PER_SORTER: u64 = 1024 * 1024 * 1024;
-const WALLET_TEMPORARY_FILE_BYTES_PER_SORTER: u64 = 64 * 1024 * 1024 * 1024;
-const WALLET_SST_TARGET_LOGICAL_BYTES: u64 = 128 * 1024 * 1024;
-const WALLET_ACCOUNTED_REORG_UNDO_BYTES: u64 = 512 * 1024 * 1024;
 
 /// CLI contract for rebuilding one wallet store at a READY canonical fence.
 #[derive(Args)]
@@ -126,18 +123,7 @@ pub(crate) async fn run_rocksdb_wallet_rebuild(
     let outcome = build_wallet_from_canonical(
         &canonical_store,
         &args.wallet_store,
-        RocksDbWalletBuildOptions {
-            resource_budget: RocksDbResourceBudget::materialized_view_writer_defaults(),
-            max_outpoint_sort_memory_bytes: WALLET_OUTPOINT_SORT_MEMORY_BYTES,
-            max_secondary_sort_memory_bytes_per_sorter:
-                WALLET_SECONDARY_SORT_MEMORY_BYTES_PER_SORTER,
-            max_temporary_file_bytes_per_sorter: WALLET_TEMPORARY_FILE_BYTES_PER_SORTER,
-            sst_target_logical_bytes: WALLET_SST_TARGET_LOGICAL_BYTES,
-            max_accounted_reorg_undo_bytes: WALLET_ACCOUNTED_REORG_UNDO_BYTES,
-            supported_reorg_depth: args.supported_reorg_depth,
-            accumulator_hashing_workers:
-                RocksDbWalletBuildOptions::automatic_accumulator_hashing_workers(),
-        },
+        lifecycle_wallet_build_options(args.supported_reorg_depth),
     )?;
     Ok(rebuild_report(&canonical_ready, &outcome.report))
 }

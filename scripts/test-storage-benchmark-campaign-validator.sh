@@ -12,11 +12,6 @@ fail() {
   exit 1
 }
 
-producer_canonical_fixture_report_format_version="$(sed -n \
-  's/^pub const ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
-  "$repository_root/services/zinder-bench/src/report.rs")"
-[[ "$producer_canonical_fixture_report_format_version" == "1" ]] ||
-  fail "rocksdb-canonical-fixture-replay producer report format version must be v1"
 producer_lifecycle_report_format_version="$(sed -n \
   's/^pub const ROCKSDB_STORAGE_LIFECYCLE_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/report.rs")"

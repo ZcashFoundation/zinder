@@ -816,16 +816,6 @@ fn read_rocksdb_baseline_report(
                 }
             })
         }
-        "rocksdb-canonical-fixture-replay" => {
-            if json_req_str(&json_doc, "/storage_candidate/canonical_engine")? != "rocksdb" {
-                return Err(BenchError::report_format(
-                    "baseline report canonical_engine is not rocksdb",
-                ));
-            }
-            Err(BenchError::report_format(
-                "rocksdb-canonical-fixture-replay is canonical-only and lacks wallet projection; supply a matching rocksdb-storage-lifecycle baseline",
-            ))
-        }
         other => Err(BenchError::report_format(format!(
             "unsupported baseline report measurement_kind `{other}`"
         ))),
@@ -1062,7 +1052,7 @@ fn read_rocksdb_streaming_baseline_report(
     let page_cache_eviction = json_req_str(&json_doc, "/page_cache_eviction")?;
     if page_cache_eviction != RANGE_STREAMING_NO_EVICTION {
         return Err(BenchError::report_format(format!(
-            "streaming baseline page-cache eviction `{page_cache_eviction}` differs from `{RANGE_STREAMING_NO_EVICTION}`: the PostgreSQL client cannot evict its server's caches, so stream RocksDB without --evict-page-cache"
+            "streaming baseline page-cache eviction `{page_cache_eviction}` differs from `{RANGE_STREAMING_NO_EVICTION}`: the PostgreSQL client cannot evict its server's caches, so stream RocksDB without page-cache eviction"
         )));
     }
     Ok(PostgresStreamingBaselineInput {
@@ -1381,7 +1371,7 @@ mod tests {
                 .contains("unsupported baseline report measurement_kind")
         );
 
-        let rocks_replay = write_json_temp(&serde_json::json!({
+        let retired_replay = write_json_temp(&serde_json::json!({
             "contract_identity": "benchmark-report",
             "report_format_version": 1,
             "measurement_kind": "rocksdb-canonical-fixture-replay",
@@ -1393,10 +1383,14 @@ mod tests {
             "total_seconds": 12.5,
             "physical_store_bytes": 987_654_u64
         }))?;
-        let replay_err = read_rocksdb_baseline_report(rocks_replay.path(), &expected)
+        let replay_err = read_rocksdb_baseline_report(retired_replay.path(), &expected)
             .err()
-            .ok_or_else(|| crate::BenchError::report_format("canonical-only report must fail"))?;
-        assert!(replay_err.to_string().contains("canonical-only"));
+            .ok_or_else(|| crate::BenchError::report_format("retired replay report must fail"))?;
+        assert!(
+            replay_err
+                .to_string()
+                .contains("unsupported baseline report measurement_kind")
+        );
         Ok(())
     }
 

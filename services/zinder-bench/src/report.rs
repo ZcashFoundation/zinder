@@ -1,10 +1,9 @@
 //! Machine-readable benchmark report and its assembly from scraped metrics.
 
-use std::{collections::BTreeMap, fmt, num::NonZeroU32};
+use std::{fmt, num::NonZeroU32};
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use zinder_core::CanonicalBlockReplayFormatVersion;
 use zinder_store::{
     RocksDbResourceBudget, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointSelection,
 };
@@ -17,7 +16,6 @@ use crate::{
         CanonicalBlockFactsDigestEvidence, FIXTURE_CONTRACT_IDENTITY, FIXTURE_FORMAT_VERSION,
         FixtureManifest, WorkloadDensity,
     },
-    metrics_scrape::{MetricSample, parse_prometheus_samples, sum_by_name},
     postgres::{
         PostgresRunReport,
         database::PostgresServerSettings,
@@ -48,8 +46,6 @@ pub const BUILD_TIME_MAX_RATIO: f64 = 4.0;
 /// Size ratio a `PostgreSQL` build must stay under (`under 2x`).
 pub const STORAGE_SIZE_MAX_RATIO: f64 = 2.0;
 
-/// Machine-readable report schema version for `rocksdb-canonical-fixture-replay` reports.
-pub const ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION: u32 = 1;
 /// Machine-readable report schema version for `rocksdb-storage-lifecycle` reports.
 pub const ROCKSDB_STORAGE_LIFECYCLE_REPORT_FORMAT_VERSION: u32 = 2;
 /// Machine-readable report schema version for `postgres-storage` reports.
@@ -62,10 +58,6 @@ pub const STREAMING_THROUGHPUT_MIN_RATIO: f64 = 0.5;
 pub const STREAMING_GATE_STATISTIC: &str = "per-reader-mean-blocks-per-second";
 /// Stable identity stamped into every benchmark report.
 pub const REPORT_CONTRACT_IDENTITY: &str = "benchmark-report";
-/// CPU envelope used to derive canonical fixture replay defaults.
-pub const CANONICAL_FIXTURE_REPLAY_PROFILE_CPU_CORES: u32 = 10;
-/// Memory envelope used to derive canonical fixture replay defaults.
-pub const CANONICAL_FIXTURE_REPLAY_PROFILE_MEMORY_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Returns whether a container image identity is content addressed.
 #[must_use]
@@ -90,55 +82,6 @@ pub fn is_valid_benchmark_trial_id(trial_id: &str) -> bool {
         .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
-
-const SOURCE_REQUEST_TOTAL: &str = "zinder_ingest_source_request_total";
-const SOURCE_REQUEST_DURATION_SUM: &str = "zinder_ingest_source_request_duration_seconds_sum";
-const SOURCE_SEGMENT_CONNECTED_BLOCKS_TOTAL: &str =
-    "zinder_ingest_source_segment_connected_blocks_total";
-const SOURCE_SEGMENT_RESPONSE_PAYLOAD_BYTES_SUM: &str =
-    "zinder_ingest_source_segment_response_payload_bytes_sum";
-const SOURCE_SEGMENT_SIZING_ADJUSTMENT_TOTAL: &str =
-    "zinder_ingest_source_segment_sizing_adjustment_total";
-const SOURCE_SEGMENT_DISJOINT_PREFETCH_DISCARDED_COMPLETED_SEGMENTS_TOTAL: &str =
-    "zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_segments_total";
-const SOURCE_SEGMENT_DISJOINT_PREFETCH_DISCARDED_IN_FLIGHT_SEGMENTS_TOTAL: &str =
-    "zinder_ingest_source_segment_disjoint_prefetch_discarded_in_flight_segments_total";
-const SOURCE_SEGMENT_DISJOINT_PREFETCH_DISCARDED_COMPLETED_RESPONSE_BYTES_TOTAL: &str =
-    "zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_response_bytes_total";
-const SOURCE_SEGMENT_PREFETCH_RETAINED_COMPLETED_SEGMENTS_TOTAL: &str =
-    "zinder_ingest_source_segment_prefetch_retained_completed_segments_total";
-const SOURCE_SEGMENT_PREFETCH_RETAINED_IN_FLIGHT_SEGMENTS_TOTAL: &str =
-    "zinder_ingest_source_segment_prefetch_retained_in_flight_segments_total";
-const SOURCE_SEGMENT_PREFETCH_RETAINED_COMPLETED_RESPONSE_BYTES_TOTAL: &str =
-    "zinder_ingest_source_segment_prefetch_retained_completed_response_bytes_total";
-const BULK_PIPELINE_WATERMARK_BLOCKED_TOTAL: &str =
-    "zinder_ingest_bulk_pipeline_watermark_blocked_total";
-const HEAD_OF_LINE_WAIT_SUM: &str = "zinder_ingest_bulk_pipeline_head_of_line_wait_seconds_sum";
-const HEAD_OF_LINE_WAIT_COUNT: &str = "zinder_ingest_bulk_pipeline_head_of_line_wait_seconds_count";
-const CANONICAL_BLOCK_CONSTRUCTION_STAGE_DURATION_COUNT: &str =
-    "zinder_ingest_canonical_block_construction_stage_duration_seconds_count";
-const CANONICAL_BLOCK_CONSTRUCTION_STAGE_DURATION_SUM: &str =
-    "zinder_ingest_canonical_block_construction_stage_duration_seconds_sum";
-const CANONICAL_BLOCK_LOAD_STAGE_DURATION_COUNT: &str =
-    "zinder_ingest_canonical_block_load_stage_duration_seconds_count";
-const CANONICAL_BLOCK_LOAD_STAGE_DURATION_SUM: &str =
-    "zinder_ingest_canonical_block_load_stage_duration_seconds_sum";
-const CANONICAL_BLOCK_STORE_LOAD_STAGE_DURATION_COUNT: &str =
-    "zinder_store_canonical_block_load_stage_duration_seconds_count";
-const CANONICAL_BLOCK_STORE_LOAD_STAGE_DURATION_SUM: &str =
-    "zinder_store_canonical_block_load_stage_duration_seconds_sum";
-const CANONICAL_HISTORICAL_PREVOUT_READS_TOTAL: &str =
-    "zinder_ingest_canonical_historical_prevout_reads_total";
-const CANONICAL_CROSS_BLOCK_WALLET_READS_TOTAL: &str =
-    "zinder_ingest_canonical_cross_block_wallet_reads_total";
-const CANONICAL_PUBLICATION_FAMILY_SCAN_DURATION_COUNT: &str =
-    "zinder_store_canonical_publication_family_scan_duration_seconds_count";
-const CANONICAL_PUBLICATION_FAMILY_SCAN_DURATION_SUM: &str =
-    "zinder_store_canonical_publication_family_scan_duration_seconds_sum";
-const CANONICAL_PUBLICATION_FAMILY_SCAN_ROWS_TOTAL: &str =
-    "zinder_store_canonical_publication_family_scan_rows_total";
-const CANONICAL_PUBLICATION_FAMILY_SCAN_LOGICAL_BYTES_TOTAL: &str =
-    "zinder_store_canonical_publication_family_scan_logical_bytes_total";
 
 /// Fixture identity echoed into the report.
 #[derive(Clone, Debug, Serialize)]
@@ -222,17 +165,6 @@ impl StorageCandidateIdentity {
     pub const fn rocksdb_storage_lifecycle() -> Self {
         Self {
             id: "rocksdb-storage-lifecycle",
-            canonical_engine: "rocksdb",
-            canonical_model: "settled-segments-with-bounded-live-tail",
-            topology: "rocksdb",
-        }
-    }
-
-    /// Identifies authenticated checkpointed fixture replay into canonical `RocksDB`.
-    #[must_use]
-    pub const fn rocksdb_canonical_fixture_replay() -> Self {
-        Self {
-            id: "rocksdb-canonical-fixture-replay",
             canonical_engine: "rocksdb",
             canonical_model: "settled-segments-with-bounded-live-tail",
             topology: "rocksdb",
@@ -512,102 +444,6 @@ pub struct AcceptanceThresholdSummary {
     pub hard_limit_met: bool,
 }
 
-/// Aggregated head-of-line wait for one bulk-pipeline stage.
-///
-/// A large source-fetch wait relative to the replay wall clock signals the run
-/// was source-bound rather than limited by the knob under test.
-#[derive(Clone, Debug, Serialize)]
-pub struct StageWaitStat {
-    /// Bulk-pipeline stage that stalled waiting on its input.
-    pub stage: String,
-    /// Number of recorded head-of-line waits.
-    pub wait_count: u64,
-    /// Cumulative seconds the stage spent waiting on its input.
-    pub wait_seconds: f64,
-}
-
-/// Aggregated work time for one bulk-catchup or canonical-construction substage.
-#[derive(Clone, Debug, Serialize)]
-pub struct StageDurationStat {
-    /// Metric family that owns the stage.
-    pub family: String,
-    /// Stable stage label.
-    pub stage: String,
-    /// Outcome label.
-    pub status: String,
-    /// Number of completed stage invocations.
-    pub call_count: u64,
-    /// Cumulative histogram seconds across the invocations.
-    pub task_seconds: f64,
-}
-
-/// Required proof that canonical construction did not cross a prohibited read boundary.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct CanonicalProhibitedReadSummary {
-    /// Historical canonical prevout reads; canonical construction requires zero.
-    pub historical_prevout_read_count: u64,
-    /// Cross-block wallet-state reads; canonical construction requires zero.
-    pub cross_block_wallet_read_count: u64,
-}
-
-/// Aggregated cache-bypassing publication scan evidence for one canonical family.
-#[derive(Clone, Debug, Serialize)]
-pub struct CanonicalPublicationFamilyScanStat {
-    /// Canonical column family scanned.
-    pub family: String,
-    /// Number of complete successful scans.
-    pub scan_count: u64,
-    /// Cumulative wall-clock seconds spent scanning the family.
-    pub scan_seconds: f64,
-    /// Cumulative rows observed across the scans.
-    pub row_count: u64,
-    /// Cumulative logical key-and-value bytes observed across the scans.
-    pub logical_bytes: u64,
-}
-
-/// Source-lane evidence aggregated for one successful fixture replay.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct SourceFetchAttributionSummary {
-    /// Successfully completed source-segment requests.
-    pub completed_segment_request_count: u64,
-    /// Total connected blocks returned, including responses later discarded
-    /// and fetched again.
-    pub total_connected_blocks_returned: u64,
-    /// Total adapter-observed response payload bytes, including responses
-    /// later discarded and fetched again.
-    pub total_response_payload_bytes: u64,
-    /// Completed source-segment requests per replay wall-clock second.
-    pub completed_segment_requests_per_second: f64,
-    /// Response payload bytes per replay wall-clock second.
-    pub response_payload_bytes_per_second: f64,
-    /// Cumulative concurrent-task seconds spent awaiting completed segment
-    /// requests. This can exceed replay wall-clock time.
-    pub cumulative_fetch_chain_segment_task_seconds: f64,
-    /// Always zero. Density adjustments retain disjoint prefetched ranges.
-    pub density_restart_count: u64,
-    /// Segment-size reductions caused by dense response sizing, including
-    /// adjustments that retain already-valid speculative work.
-    pub density_sizing_adjustment_count: u64,
-    /// Always zero. The adapter splits oversized requests and retains disjoint prefetch.
-    pub response_too_large_restart_count: u64,
-    /// Already-completed speculative segments discarded across restarts.
-    pub discarded_completed_segment_count: u64,
-    /// Still-in-flight speculative segments discarded across restarts.
-    pub discarded_in_flight_segment_count: u64,
-    /// Exact payload bytes held by completed speculative segments at discard.
-    pub discarded_completed_response_bytes: u64,
-    /// Completed speculative segments retained after density adjustments.
-    pub retained_completed_segment_count: u64,
-    /// In-flight speculative segments retained after density adjustments.
-    pub retained_in_flight_segment_count: u64,
-    /// Completed response bytes retained after density adjustments.
-    pub retained_completed_response_bytes: u64,
-    /// Source-fetch reservations rejected by the configured byte watermark.
-    pub source_watermark_blocked_count: u64,
-    /// Source-fetch watermark blocks per replay wall-clock second.
-    pub source_watermark_blocks_per_second: f64,
-}
-
 /// Digest evidence recomputed from persisted canonical replay encodings.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CanonicalBlockFactsSequenceDigestSummary {
@@ -656,226 +492,6 @@ pub struct PostgresRuntimeEvidence {
     pub pooler_cpu_limit_cores: Option<f64>,
     /// Memory limit applied to the connection pooler container (`PgBouncer`), when configured.
     pub pooler_memory_limit_bytes: Option<u64>,
-}
-
-/// Exact resource profile and effective limits used by one canonical fixture replay.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct RocksDbCanonicalFixtureReplayResourceLimits {
-    /// CPU envelope from which default preparation concurrency was derived.
-    pub derived_for_cpu_limit_cores: u32,
-    /// Memory envelope from which default admission watermarks were derived.
-    pub derived_for_memory_limit_bytes: u64,
-    /// Per-operation source deadline.
-    pub request_timeout_seconds: u64,
-    /// Maximum accepted source response body.
-    pub max_response_bytes: u64,
-    /// Adaptive target for one source response.
-    pub source_segment_target_response_bytes: u64,
-    /// Maximum blocks requested in one source segment.
-    pub source_segment_max_blocks: u32,
-    /// Maximum concurrent source segment requests.
-    pub source_fetch_max_in_flight_requests: u32,
-    /// Aggregate in-flight source response watermark.
-    pub source_fetch_max_in_flight_bytes: u64,
-    /// Maximum canonical block preparations in flight.
-    pub block_prepare_concurrency: u32,
-    /// Aggregate canonical preparation memory watermark.
-    pub block_prepare_memory_watermark_bytes: u64,
-    /// Threads hashing the ordered loader's commitment trees.
-    pub tree_hashing_workers: u32,
-    /// Retained shallow-reorg depth used for baseline settlement.
-    pub supported_reorg_depth: u32,
-    /// Fixed delay applied to each outer fixture segment response.
-    pub source_segment_delay_millis: u64,
-    /// Tree-state checkpoint coverage persisted during canonical construction.
-    pub tree_state_checkpoint_coverage: TreeStateCheckpointCoverage,
-    /// Resolved commitment count threshold, when selected.
-    pub tree_state_commitment_budget: Option<NonZeroU32>,
-    /// Canonical embedded-store writer and cold-reopen budget.
-    pub canonical_rocksdb: RocksDbResourceBudgetSummary,
-}
-
-/// Report-safe block and SST evidence from the production canonical loader.
-#[derive(Clone, Debug, Serialize)]
-pub struct RocksDbCanonicalFixtureSourceLoadSummary {
-    /// First retained block.
-    pub first_block: StorageLifecycleBlockId,
-    /// Parent hash of the first retained block, in canonical internal byte order.
-    pub first_parent_hash_hex: String,
-    /// Fixed source tip loaded into the store.
-    pub tip: StorageLifecycleBlockId,
-    /// Contiguous source blocks loaded.
-    pub block_count: u64,
-    /// Source transactions loaded.
-    pub transaction_count: u64,
-    /// Height-addressed header rows.
-    pub block_header_count: u64,
-    /// Hash-addressed block index rows.
-    pub block_hash_index_count: u64,
-    /// Settled segment index rows persisted in `settled_segment_index`.
-    pub settled_segment_index_count: u64,
-    /// Unsealed live-tail block rows persisted in `live_tail_block`.
-    pub live_tail_block_count: u64,
-    /// Transaction location rows.
-    pub transaction_location_count: u64,
-    /// Retained raw transaction rows; none retention requires zero.
-    pub transaction_blob_count: u64,
-    /// Raw block rows; none retention requires zero.
-    pub block_blob_count: u64,
-    /// Typed commitment-tree checkpoints, including the predecessor.
-    pub tree_state_checkpoint_count: u64,
-    /// Checkpoint key and value bytes submitted to the SST writer.
-    pub tree_state_checkpoint_logical_bytes: u64,
-    /// Physical bytes in the staged checkpoint SSTs.
-    pub tree_state_checkpoint_sst_bytes: u64,
-    /// Source-authenticated completed subtree roots.
-    pub subtree_root_count: u64,
-    /// Logical semantic replay bytes across settled segments and live-tail blocks.
-    pub logical_replay_bytes: u64,
-    /// Settled segment index key-and-value bytes submitted to SST writers.
-    pub settled_segment_index_logical_bytes: u64,
-    /// Live-tail block key-and-value bytes submitted to SST writers.
-    pub live_tail_block_logical_bytes: u64,
-    /// Live-tail raw block key-and-value bytes submitted to SST writers.
-    pub live_tail_raw_block_logical_bytes: u64,
-    /// Logical key-and-value bytes submitted to block SST writers.
-    pub logical_bytes: u64,
-    /// Physical bytes occupied by staged block SSTs.
-    pub sst_file_bytes: u64,
-    /// Staged block SST files ingested.
-    pub sst_file_count: u64,
-    /// Canonical replay-envelope contract admitted for every block.
-    pub replay_format_version: u32,
-    /// Ordered canonical replay digest loaded into the store.
-    pub sequence_digest: CanonicalBlockFactsSequenceDigestSummary,
-}
-
-/// Event fence authenticated by READY publication and independent cold reopen.
-#[derive(Clone, Debug, Serialize)]
-pub struct RocksDbCanonicalFixtureEventFenceSummary {
-    /// Visible chain epoch identifier.
-    pub chain_epoch_id: u64,
-    /// Durable chain-event sequence.
-    pub chain_event_sequence: u64,
-    /// Visible canonical tip.
-    pub visible_tip: StorageLifecycleBlockId,
-    /// Ordered canonical replay digest at the fence.
-    pub sequence_digest: CanonicalBlockFactsSequenceDigestSummary,
-}
-
-/// Canonical-store READY, cold-reopen, and full-scan evidence for a checkpointed fixture.
-#[derive(Clone, Debug, Serialize)]
-pub struct RocksDbCanonicalFixtureReadySummary {
-    /// Exact boundary certified by this report section.
-    pub scope: &'static str,
-    /// First retained canonical block.
-    pub first_retained_block: StorageLifecycleBlockId,
-    /// Visible fixed canonical tip.
-    pub visible_tip: StorageLifecycleBlockId,
-    /// Visible baseline epoch.
-    pub visible_epoch_id: u64,
-    /// Visible baseline event sequence.
-    pub visible_event_sequence: u64,
-    /// Contiguous READY block count.
-    pub visible_block_count: u64,
-    /// Canonical replay-envelope version.
-    pub replay_format_version: u32,
-    /// Ordered READY sequence digest.
-    pub sequence_digest: CanonicalBlockFactsSequenceDigestSummary,
-    /// Logical replay bytes authenticated by READY.
-    pub logical_replay_bytes: u64,
-    /// Settled baseline tip selected from the retained range.
-    pub settled_tip: StorageLifecycleBlockId,
-    /// Event fence read after the independent cold reopen.
-    pub event_fence: RocksDbCanonicalFixtureEventFenceSummary,
-    /// Whether the fixed-tip checkpoint was authenticated before publication.
-    pub source_tip_checkpoint_authenticated: bool,
-    /// Whether publication and cold reopen returned identical READY evidence.
-    pub published_and_reopened_ready_match: bool,
-    /// Whether cold-reopen READY and event-fence fields match exactly.
-    pub reopened_ready_and_event_fence_match: bool,
-    /// Cache-bypassing semantic replay rows authenticated after cold reopen.
-    pub full_scan_block_count: u64,
-}
-
-/// Direct measurements for one canonical fixture replay report.
-#[derive(Clone, Debug)]
-pub struct RocksDbCanonicalFixtureReplayMeasurements {
-    /// Fixture manifest digest bound into the admitted replay plan.
-    pub replay_plan_fixture_manifest_sha256: String,
-    /// Stable digest of the admitted canonical replay-plan sidecar.
-    pub replay_plan_digest_sha256: String,
-    /// Exact effective resource limits.
-    pub resource_limits: RocksDbCanonicalFixtureReplayResourceLimits,
-    /// Publication-proof producer used by the fresh canonical build.
-    pub publication_proof_provenance: &'static str,
-    /// Complete measured lifecycle seconds.
-    pub total_seconds: f64,
-    /// Fresh builder open through READY publication.
-    pub ready_seconds: f64,
-    /// Independent primary reopen and append-anchor authentication.
-    pub reopen_seconds: f64,
-    /// Block/SST/count evidence from the real canonical loader.
-    pub source_load: RocksDbCanonicalFixtureSourceLoadSummary,
-    /// READY and independent cold-reopen evidence.
-    pub canonical_ready: RocksDbCanonicalFixtureReadySummary,
-    /// Final bytes occupied by the cold-reopened canonical store directory.
-    pub physical_store_bytes: u64,
-    /// Peak resident set size for the embedded process.
-    pub benchmark_client_peak_rss: PeakRss,
-    /// Wall-clock timestamp captured before the command begins.
-    pub run_started_at_unix_millis: u64,
-    /// Wall-clock timestamp captured after the measured lifecycle.
-    pub run_completed_at_unix_millis: u64,
-}
-
-/// Authenticated checkpointed fixture replay into the real canonical store.
-#[derive(Clone, Debug, Serialize)]
-pub struct RocksDbCanonicalFixtureReplayReport {
-    /// Stable report contract identity.
-    pub contract_identity: String,
-    /// Machine-readable report schema version.
-    pub report_format_version: u32,
-    /// Build and run provenance.
-    pub provenance: ReportProvenance,
-    /// Fixture identity.
-    pub fixture: FixtureSummary,
-    /// Fixture manifest digest bound into the admitted replay plan.
-    pub replay_plan_fixture_manifest_sha256: String,
-    /// Stable digest of the admitted canonical replay-plan sidecar.
-    pub replay_plan_digest_sha256: String,
-    /// Concrete embedded storage candidate.
-    pub storage_candidate: StorageCandidateIdentity,
-    /// Exact effective resource limits.
-    pub resource_limits: RocksDbCanonicalFixtureReplayResourceLimits,
-    /// Publication-proof producer used by the fresh canonical build.
-    pub publication_proof_provenance: String,
-    /// Complete measured lifecycle seconds.
-    pub total_seconds: f64,
-    /// Fresh builder open through READY publication.
-    pub ready_seconds: f64,
-    /// Independent primary reopen and append-anchor authentication.
-    pub reopen_seconds: f64,
-    /// End-to-end loaded blocks per second.
-    pub blocks_per_second: f64,
-    /// Block/SST/count evidence from the real canonical loader.
-    pub source_load: RocksDbCanonicalFixtureSourceLoadSummary,
-    /// READY and independent cold-reopen evidence.
-    pub canonical_ready: RocksDbCanonicalFixtureReadySummary,
-    /// Final bytes occupied by the cold-reopened canonical store directory.
-    pub physical_store_bytes: u64,
-    /// Source request, response, and adaptive-prefetch attribution.
-    pub source_fetch_attribution: Option<SourceFetchAttributionSummary>,
-    /// Required zero-read evidence for the canonical construction boundary.
-    pub prohibited_reads: Option<CanonicalProhibitedReadSummary>,
-    /// Full publication scans grouped by canonical family; empty for trusted fresh-writer proof.
-    pub publication_family_scans: Vec<CanonicalPublicationFamilyScanStat>,
-    /// Per-stage bulk-pipeline head-of-line wait totals.
-    pub head_of_line_wait: Vec<StageWaitStat>,
-    /// Per-substage block preparation and canonical construction timing.
-    pub stage_durations: Vec<StageDurationStat>,
-    /// Peak resident set size for the embedded process.
-    pub benchmark_client_peak_rss: PeakRss,
 }
 
 /// Node source identity frozen before one storage lifecycle begins.
@@ -1158,7 +774,7 @@ pub struct WalletStoragePhaseDurations {
     pub outpoint_sort_seconds: f64,
     /// Ordered output/spend merge and primary-family SST writes.
     pub outpoint_merge_seconds: f64,
-    /// Secondary sorting, balances, history, and retained undo derivation.
+    /// Secondary sorting, balances, and address transaction history derivation.
     pub secondary_row_derivation_seconds: f64,
     /// Row-count and version-1 wallet-projection-digest finalization.
     pub logical_evidence_seconds: f64,
@@ -1854,9 +1470,6 @@ pub struct PostgresReportInputs {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "measurement_kind", rename_all = "kebab-case")]
 pub enum BenchmarkReport {
-    /// Authenticated checkpointed fixture replay into canonical `RocksDB`.
-    #[serde(rename = "rocksdb-canonical-fixture-replay")]
-    RocksDbCanonicalFixtureReplay(Box<RocksDbCanonicalFixtureReplayReport>),
     /// Fixed-tip canonical and wallet `RocksDB` storage lifecycle.
     #[serde(rename = "rocksdb-storage-lifecycle")]
     RocksDbStorageLifecycle(Box<RocksDbStorageLifecycleReport>),
@@ -1871,12 +1484,6 @@ impl From<RocksDbStorageLifecycleReport> for BenchmarkReport {
     }
 }
 
-impl From<RocksDbCanonicalFixtureReplayReport> for BenchmarkReport {
-    fn from(report: RocksDbCanonicalFixtureReplayReport) -> Self {
-        Self::RocksDbCanonicalFixtureReplay(Box::new(report))
-    }
-}
-
 impl From<PostgresStorageReport> for BenchmarkReport {
     fn from(report: PostgresStorageReport) -> Self {
         Self::PostgresStorage(Box::new(report))
@@ -1888,7 +1495,6 @@ impl BenchmarkReport {
     pub fn validate(&self) -> Result<(), BenchError> {
         self.validate_contract_identity()?;
         match self {
-            Self::RocksDbCanonicalFixtureReplay(report) => report.validate_evidence(),
             Self::RocksDbStorageLifecycle(report) => report.validate_acceptance(),
             Self::PostgresStorage(report) => report.validate(),
         }
@@ -1897,11 +1503,6 @@ impl BenchmarkReport {
     fn validate_contract_identity(&self) -> Result<(), BenchError> {
         let (contract_identity, report_format_version, expected_report_format_version) = match self
         {
-            Self::RocksDbCanonicalFixtureReplay(report) => (
-                report.contract_identity.as_str(),
-                report.report_format_version,
-                ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION,
-            ),
             Self::RocksDbStorageLifecycle(report) => (
                 report.contract_identity.as_str(),
                 report.report_format_version,
@@ -1924,7 +1525,6 @@ impl BenchmarkReport {
             )));
         }
         let fixture = match self {
-            Self::RocksDbCanonicalFixtureReplay(report) => Some(&report.fixture),
             Self::PostgresStorage(report) => Some(&report.fixture),
             Self::RocksDbStorageLifecycle(_) => None,
         };
@@ -1950,7 +1550,7 @@ impl BenchmarkReport {
     pub const fn rocksdb_storage_lifecycle(&self) -> Option<&RocksDbStorageLifecycleReport> {
         match self {
             Self::RocksDbStorageLifecycle(report) => Some(report),
-            Self::RocksDbCanonicalFixtureReplay(_) | Self::PostgresStorage(_) => None,
+            Self::PostgresStorage(_) => None,
         }
     }
 
@@ -1959,7 +1559,7 @@ impl BenchmarkReport {
     pub const fn postgres_storage(&self) -> Option<&PostgresStorageReport> {
         match self {
             Self::PostgresStorage(report) => Some(report),
-            Self::RocksDbCanonicalFixtureReplay(_) | Self::RocksDbStorageLifecycle(_) => None,
+            Self::RocksDbStorageLifecycle(_) => None,
         }
     }
 }
@@ -3594,121 +3194,6 @@ fn evaluate_adr0004_gates(
     }
 }
 
-impl RocksDbCanonicalFixtureReplayReport {
-    /// Validates authenticated checkpointed fixture replay without claiming live-source certification.
-    pub fn validate_evidence(&self) -> Result<(), BenchError> {
-        validate_canonical_fixture_report_identity_and_resources(self)?;
-        validate_resolved_checkpoint_budget(
-            self.resource_limits.tree_state_checkpoint_coverage,
-            self.resource_limits.tree_state_commitment_budget,
-        )?;
-        validate_canonical_fixture_source_load(
-            &self.fixture,
-            &self.source_load,
-            self.resource_limits.tree_state_checkpoint_coverage,
-        )?;
-        validate_canonical_fixture_ready(&self.source_load, &self.canonical_ready)?;
-        validate_canonical_fixture_source_attribution(
-            self.source_load.block_count,
-            self.source_fetch_attribution,
-        )?;
-        validate_canonical_fixture_prohibited_reads(self.prohibited_reads)?;
-        validate_canonical_fixture_publication_family_scans(
-            &self.publication_proof_provenance,
-            &self.publication_family_scans,
-        )
-    }
-}
-
-fn validate_canonical_fixture_prohibited_reads(
-    prohibited_reads: Option<CanonicalProhibitedReadSummary>,
-) -> Result<(), BenchError> {
-    let prohibited_reads = prohibited_reads
-        .ok_or_else(|| BenchError::acceptance_telemetry_missing("prohibited_reads"))?;
-    if prohibited_reads.historical_prevout_read_count != 0
-        || prohibited_reads.cross_block_wallet_read_count != 0
-    {
-        return Err(BenchError::acceptance_completion_mismatch(
-            "canonical fixture replay crossed a prohibited read boundary",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_canonical_fixture_publication_family_scans(
-    proof_provenance: &str,
-    scans: &[CanonicalPublicationFamilyScanStat],
-) -> Result<(), BenchError> {
-    if proof_provenance == "trusted-fresh-writer" {
-        if scans.is_empty() {
-            return Ok(());
-        }
-        return Err(BenchError::acceptance_completion_mismatch(
-            "trusted fresh-writer publication unexpectedly performed full family scans",
-        ));
-    }
-    if proof_provenance != "cold-certification" || scans.is_empty() {
-        return Err(BenchError::acceptance_completion_mismatch(
-            "canonical fixture replay publication proof provenance is invalid",
-        ));
-    }
-    if scans.iter().any(|scan| {
-        scan.family.is_empty()
-            || scan.scan_count == 0
-            || !scan.scan_seconds.is_finite()
-            || scan.scan_seconds < 0.0
-    }) {
-        return Err(BenchError::acceptance_completion_mismatch(
-            "canonical fixture replay publication-family scan attribution is invalid",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_canonical_fixture_report_identity_and_resources(
-    report: &RocksDbCanonicalFixtureReplayReport,
-) -> Result<(), BenchError> {
-    if report.storage_candidate.id != "rocksdb-canonical-fixture-replay"
-        || report.storage_candidate.canonical_engine != "rocksdb"
-        || report.storage_candidate.canonical_model != "settled-segments-with-bounded-live-tail"
-        || report.storage_candidate.topology != "rocksdb"
-        || !is_lowercase_sha256(&report.replay_plan_digest_sha256)
-        || report.replay_plan_fixture_manifest_sha256 != report.fixture.digest_sha256
-        || !is_lowercase_sha256(&report.fixture.digest_sha256)
-    {
-        return Err(BenchError::report_format(
-            "canonical fixture replay identity or replay-plan binding is invalid",
-        ));
-    }
-    let limits = report.resource_limits;
-    if limits.derived_for_cpu_limit_cores != CANONICAL_FIXTURE_REPLAY_PROFILE_CPU_CORES
-        || limits.derived_for_memory_limit_bytes != CANONICAL_FIXTURE_REPLAY_PROFILE_MEMORY_BYTES
-        || limits.request_timeout_seconds == 0
-        || limits.max_response_bytes == 0
-        || limits.source_segment_target_response_bytes == 0
-        || limits.source_segment_target_response_bytes > limits.max_response_bytes
-        || limits.source_segment_max_blocks == 0
-        || limits.source_fetch_max_in_flight_requests == 0
-        || limits.source_fetch_max_in_flight_bytes < limits.max_response_bytes
-        || limits.block_prepare_concurrency == 0
-        || limits.block_prepare_memory_watermark_bytes == 0
-        || limits.tree_hashing_workers == 0
-        || limits.supported_reorg_depth == 0
-        || limits.canonical_rocksdb
-            != RocksDbResourceBudgetSummary::from(RocksDbResourceBudget::canonical_writer_defaults())
-        || !report.total_seconds.is_finite()
-        || report.total_seconds <= 0.0
-        || !report.blocks_per_second.is_finite()
-        || report.blocks_per_second <= 0.0
-        || report.physical_store_bytes == 0
-    {
-        return Err(BenchError::report_format(
-            "canonical fixture replay resources or timing are invalid",
-        ));
-    }
-    Ok(())
-}
-
 fn validate_resolved_checkpoint_budget(
     coverage: TreeStateCheckpointCoverage,
     budget: Option<NonZeroU32>,
@@ -3716,112 +3201,6 @@ fn validate_resolved_checkpoint_budget(
     if (coverage == TreeStateCheckpointCoverage::CommitmentBudget) != budget.is_some() {
         return Err(BenchError::report_format(
             "tree-state checkpoint coverage and resolved commitment budget disagree",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_canonical_fixture_source_load(
-    fixture: &FixtureSummary,
-    load: &RocksDbCanonicalFixtureSourceLoadSummary,
-    tree_state_checkpoint_coverage: TreeStateCheckpointCoverage,
-) -> Result<(), BenchError> {
-    let expected_digest = &fixture.canonical_block_facts_digest_evidence;
-    if load.first_block.height != fixture.from_height
-        || load.tip.height != fixture.to_height
-        || load.tip.hash_hex != fixture.tip_hash_hex
-        || load.block_count != u64::from(fixture.block_count)
-        || load.block_count != expected_digest.block_count
-        || load.transaction_count != fixture.workload_density.transaction_count
-        || load.sequence_digest.block_digest_version != expected_digest.block_digest_version
-        || load.sequence_digest.sequence_digest_version != expected_digest.sequence_digest_version
-        || load.sequence_digest.block_count != expected_digest.block_count
-        || load.sequence_digest.sha256 != expected_digest.sequence_digest_sha256
-        || load.replay_format_version != CanonicalBlockReplayFormatVersion::CURRENT.value()
-    {
-        return Err(BenchError::acceptance_completion_mismatch(
-            "canonical fixture replay load range, tip, count, or digest differs from the fixture",
-        ));
-    }
-    if load.block_count == 0
-        || load.block_header_count != load.block_count
-        || load.block_hash_index_count != load.block_count
-        || load.logical_replay_bytes == 0
-        || (load.live_tail_block_count == 0 && load.settled_segment_index_count == 0)
-        || load.live_tail_block_count > load.block_count
-        || load.settled_segment_index_count
-            > load.block_count.saturating_sub(load.live_tail_block_count)
-        || (load.live_tail_block_count > 0 && load.live_tail_block_logical_bytes == 0)
-        || (load.settled_segment_index_count > 0 && load.settled_segment_index_logical_bytes == 0)
-        || (load.settled_segment_index_count == 0
-            && (load.settled_segment_index_logical_bytes != 0
-                || load.live_tail_block_count != load.block_count))
-        || load.transaction_location_count != load.transaction_count
-        || load.transaction_blob_count != 0
-        || load.block_blob_count != 0
-        || load.live_tail_raw_block_logical_bytes != 0
-        || !tree_state_checkpoint_coverage.checkpoint_count_matches(
-            load.first_block.height,
-            load.tip.height,
-            load.tree_state_checkpoint_count,
-        )
-        || load.logical_bytes == 0
-        || load.sst_file_bytes == 0
-        || load.sst_file_count == 0
-    {
-        return Err(BenchError::acceptance_completion_mismatch(
-            "canonical fixture replay block, SST, or family counts are incomplete",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_canonical_fixture_ready(
-    load: &RocksDbCanonicalFixtureSourceLoadSummary,
-    ready: &RocksDbCanonicalFixtureReadySummary,
-) -> Result<(), BenchError> {
-    let fence = &ready.event_fence;
-    if ready.scope != "canonical-fixture-ready"
-        || !ready.source_tip_checkpoint_authenticated
-        || !ready.published_and_reopened_ready_match
-        || !ready.reopened_ready_and_event_fence_match
-        || ready.first_retained_block != load.first_block
-        || ready.visible_tip != load.tip
-        || ready.visible_block_count != load.block_count
-        || ready.full_scan_block_count != load.block_count
-        || ready.visible_epoch_id != 1
-        || ready.visible_event_sequence != 1
-        || ready.replay_format_version != load.replay_format_version
-        || ready.sequence_digest != load.sequence_digest
-        || ready.logical_replay_bytes == 0
-        || fence.chain_epoch_id != ready.visible_epoch_id
-        || fence.chain_event_sequence != ready.visible_event_sequence
-        || fence.visible_tip != ready.visible_tip
-        || fence.sequence_digest != ready.sequence_digest
-        || ready.settled_tip.height < ready.first_retained_block.height
-        || ready.settled_tip.height > ready.visible_tip.height
-    {
-        return Err(BenchError::acceptance_completion_mismatch(
-            "canonical fixture replay READY, event fence, source-tip authentication, cold reopen, or full scan evidence does not match",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_canonical_fixture_source_attribution(
-    block_count: u64,
-    source_fetch: Option<SourceFetchAttributionSummary>,
-) -> Result<(), BenchError> {
-    let source_fetch = source_fetch
-        .ok_or_else(|| BenchError::acceptance_telemetry_missing("source_fetch_attribution"))?;
-    if source_fetch.completed_segment_request_count == 0
-        || source_fetch.total_connected_blocks_returned < block_count
-        || source_fetch.total_response_payload_bytes == 0
-        || source_fetch.discarded_completed_response_bytes
-            > source_fetch.total_response_payload_bytes
-    {
-        return Err(BenchError::acceptance_completion_mismatch(
-            "canonical fixture replay source attribution does not cover the loaded fixture",
         ));
     }
     Ok(())
@@ -4067,69 +3446,6 @@ fn validate_wallet_sort_evidence(
     Ok(())
 }
 
-/// Builds the closed canonical checkpointed fixture replay report.
-#[must_use]
-pub fn build_rocksdb_canonical_fixture_replay_report(
-    fixture: FixtureSummary,
-    measurements: RocksDbCanonicalFixtureReplayMeasurements,
-    exposition: Option<&str>,
-) -> BenchmarkReport {
-    let samples = exposition.map_or_default(parse_prometheus_samples);
-    let block_count = measurements.source_load.block_count;
-    let blocks_per_second = if measurements.total_seconds > 0.0 {
-        u64_to_f64(block_count) / measurements.total_seconds
-    } else {
-        0.0
-    };
-    RocksDbCanonicalFixtureReplayReport {
-        contract_identity: REPORT_CONTRACT_IDENTITY.to_owned(),
-        report_format_version: ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION,
-        provenance: ReportProvenance {
-            benchmark_version: env!("CARGO_PKG_VERSION"),
-            software_revision: None,
-            run: BenchmarkRunProvenance {
-                trial_id: None,
-                fixture_cache_policy: None,
-                started_at_unix_millis: measurements.run_started_at_unix_millis,
-                completed_at_unix_millis: measurements.run_completed_at_unix_millis,
-            },
-            runner: RunnerProvenance {
-                id: None,
-                host_id: None,
-                cpu_limit_cores: None,
-                memory_limit_bytes: None,
-                storage_class: None,
-            },
-            image_reference: None,
-            target_os: std::env::consts::OS,
-            target_arch: std::env::consts::ARCH,
-        },
-        fixture,
-        replay_plan_fixture_manifest_sha256: measurements.replay_plan_fixture_manifest_sha256,
-        replay_plan_digest_sha256: measurements.replay_plan_digest_sha256,
-        storage_candidate: StorageCandidateIdentity::rocksdb_canonical_fixture_replay(),
-        resource_limits: measurements.resource_limits,
-        publication_proof_provenance: measurements.publication_proof_provenance.to_owned(),
-        total_seconds: measurements.total_seconds,
-        ready_seconds: measurements.ready_seconds,
-        reopen_seconds: measurements.reopen_seconds,
-        blocks_per_second,
-        source_load: measurements.source_load,
-        canonical_ready: measurements.canonical_ready,
-        physical_store_bytes: measurements.physical_store_bytes,
-        source_fetch_attribution: aggregate_source_fetch_attribution(
-            &samples,
-            measurements.total_seconds,
-        ),
-        prohibited_reads: aggregate_canonical_prohibited_reads(&samples),
-        publication_family_scans: aggregate_canonical_publication_family_scans(&samples),
-        head_of_line_wait: aggregate_head_of_line_wait(&samples),
-        stage_durations: aggregate_stage_durations(&samples),
-        benchmark_client_peak_rss: measurements.benchmark_client_peak_rss,
-    }
-    .into()
-}
-
 /// Builds the exact fixed-tip `RocksDB` storage lifecycle report.
 #[must_use]
 pub fn build_rocksdb_storage_lifecycle_report(
@@ -4151,140 +3467,6 @@ pub fn build_rocksdb_storage_lifecycle_report(
         benchmark_client_peak_rss: measurements.benchmark_client_peak_rss,
     }
     .into()
-}
-
-fn aggregate_source_fetch_attribution(
-    samples: &[MetricSample],
-    replay_wall_clock_seconds: f64,
-) -> Option<SourceFetchAttributionSummary> {
-    let mut completed_requests = samples
-        .iter()
-        .filter(|sample| {
-            sample.name == SOURCE_REQUEST_TOTAL
-                && sample.label("operation") == Some("fetch_chain_segment")
-                && sample.label("status") == Some("ok")
-        })
-        .peekable();
-    completed_requests.peek()?;
-    let completed_segment_request_count = completed_requests
-        .map(|sample| round_to_u64(sample.reading))
-        .sum::<u64>();
-    let cumulative_fetch_chain_segment_task_seconds = samples
-        .iter()
-        .filter(|sample| {
-            sample.name == SOURCE_REQUEST_DURATION_SUM
-                && sample.label("operation") == Some("fetch_chain_segment")
-                && sample.label("status") == Some("ok")
-        })
-        .map(|sample| sample.reading)
-        .sum();
-
-    let total_connected_blocks_returned =
-        round_to_u64(sum_by_name(samples, SOURCE_SEGMENT_CONNECTED_BLOCKS_TOTAL));
-    let total_response_payload_bytes = round_to_u64(sum_by_name(
-        samples,
-        SOURCE_SEGMENT_RESPONSE_PAYLOAD_BYTES_SUM,
-    ));
-    let (source_watermark_blocked_count, source_watermark_blocks_per_second) =
-        source_watermark_attribution(samples, replay_wall_clock_seconds);
-    let (
-        retained_completed_segment_count,
-        retained_in_flight_segment_count,
-        retained_completed_response_bytes,
-    ) = source_retention_attribution(samples);
-    let (completed_segment_requests_per_second, response_payload_bytes_per_second) =
-        if replay_wall_clock_seconds > 0.0 {
-            (
-                u64_to_f64(completed_segment_request_count) / replay_wall_clock_seconds,
-                u64_to_f64(total_response_payload_bytes) / replay_wall_clock_seconds,
-            )
-        } else {
-            (0.0, 0.0)
-        };
-
-    Some(SourceFetchAttributionSummary {
-        completed_segment_request_count,
-        total_connected_blocks_returned,
-        total_response_payload_bytes,
-        completed_segment_requests_per_second,
-        response_payload_bytes_per_second,
-        cumulative_fetch_chain_segment_task_seconds,
-        density_restart_count: 0,
-        density_sizing_adjustment_count: sum_metric_by_label(
-            samples,
-            SOURCE_SEGMENT_SIZING_ADJUSTMENT_TOTAL,
-            "reason",
-            "density",
-        ),
-        response_too_large_restart_count: 0,
-        discarded_completed_segment_count: round_to_u64(sum_by_name(
-            samples,
-            SOURCE_SEGMENT_DISJOINT_PREFETCH_DISCARDED_COMPLETED_SEGMENTS_TOTAL,
-        )),
-        discarded_in_flight_segment_count: round_to_u64(sum_by_name(
-            samples,
-            SOURCE_SEGMENT_DISJOINT_PREFETCH_DISCARDED_IN_FLIGHT_SEGMENTS_TOTAL,
-        )),
-        discarded_completed_response_bytes: round_to_u64(sum_by_name(
-            samples,
-            SOURCE_SEGMENT_DISJOINT_PREFETCH_DISCARDED_COMPLETED_RESPONSE_BYTES_TOTAL,
-        )),
-        retained_completed_segment_count,
-        retained_in_flight_segment_count,
-        retained_completed_response_bytes,
-        source_watermark_blocked_count,
-        source_watermark_blocks_per_second,
-    })
-}
-
-fn source_retention_attribution(samples: &[MetricSample]) -> (u64, u64, u64) {
-    (
-        round_to_u64(sum_by_name(
-            samples,
-            SOURCE_SEGMENT_PREFETCH_RETAINED_COMPLETED_SEGMENTS_TOTAL,
-        )),
-        round_to_u64(sum_by_name(
-            samples,
-            SOURCE_SEGMENT_PREFETCH_RETAINED_IN_FLIGHT_SEGMENTS_TOTAL,
-        )),
-        round_to_u64(sum_by_name(
-            samples,
-            SOURCE_SEGMENT_PREFETCH_RETAINED_COMPLETED_RESPONSE_BYTES_TOTAL,
-        )),
-    )
-}
-
-fn source_watermark_attribution(
-    samples: &[MetricSample],
-    replay_wall_clock_seconds: f64,
-) -> (u64, f64) {
-    let blocked_count = sum_metric_by_label(
-        samples,
-        BULK_PIPELINE_WATERMARK_BLOCKED_TOTAL,
-        "stage",
-        "source_fetch",
-    );
-    let blocked_per_second = if replay_wall_clock_seconds > 0.0 {
-        u64_to_f64(blocked_count) / replay_wall_clock_seconds
-    } else {
-        0.0
-    };
-    (blocked_count, blocked_per_second)
-}
-
-fn sum_metric_by_label(
-    samples: &[MetricSample],
-    metric_name: &str,
-    label_name: &str,
-    label_value: &str,
-) -> u64 {
-    samples
-        .iter()
-        .filter(|sample| {
-            sample.name == metric_name && sample.label(label_name) == Some(label_value)
-        })
-        .map(|sample| round_to_u64(sample.reading))
-        .sum()
 }
 
 fn summarize_acceptance_measurement(
@@ -4326,185 +3508,6 @@ pub fn summarize_rocksdb_storage_lifecycle_acceptance(
     }
 }
 
-fn aggregate_head_of_line_wait(samples: &[MetricSample]) -> Vec<StageWaitStat> {
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut seconds: BTreeMap<String, f64> = BTreeMap::new();
-    for sample in samples {
-        let is_count = sample.name == HEAD_OF_LINE_WAIT_COUNT;
-        let is_sum = sample.name == HEAD_OF_LINE_WAIT_SUM;
-        if !is_count && !is_sum {
-            continue;
-        }
-        let Some(stage) = sample.label("stage") else {
-            continue;
-        };
-        if is_count {
-            *counts.entry(stage.to_owned()).or_insert(0) += round_to_u64(sample.reading);
-        } else {
-            *seconds.entry(stage.to_owned()).or_insert(0.0) += sample.reading;
-        }
-    }
-    counts
-        .into_iter()
-        .map(|(stage, wait_count)| {
-            let wait_seconds = seconds.get(&stage).copied().unwrap_or(0.0);
-            StageWaitStat {
-                stage,
-                wait_count,
-                wait_seconds,
-            }
-        })
-        .collect()
-}
-
-fn aggregate_stage_durations(samples: &[MetricSample]) -> Vec<StageDurationStat> {
-    let metric_families = [
-        (
-            "canonical_block_construction",
-            CANONICAL_BLOCK_CONSTRUCTION_STAGE_DURATION_COUNT,
-            CANONICAL_BLOCK_CONSTRUCTION_STAGE_DURATION_SUM,
-        ),
-        (
-            "canonical_block_load",
-            CANONICAL_BLOCK_LOAD_STAGE_DURATION_COUNT,
-            CANONICAL_BLOCK_LOAD_STAGE_DURATION_SUM,
-        ),
-        (
-            "canonical_block_store_load",
-            CANONICAL_BLOCK_STORE_LOAD_STAGE_DURATION_COUNT,
-            CANONICAL_BLOCK_STORE_LOAD_STAGE_DURATION_SUM,
-        ),
-    ];
-    let mut counts: BTreeMap<(String, String, String), u64> = BTreeMap::new();
-    let mut seconds: BTreeMap<(String, String, String), f64> = BTreeMap::new();
-    for sample in samples {
-        let Some((family, is_count)) =
-            metric_families
-                .iter()
-                .find_map(|(family, count_name, sum_name)| {
-                    if sample.name == *count_name {
-                        Some((*family, true))
-                    } else if sample.name == *sum_name {
-                        Some((*family, false))
-                    } else {
-                        None
-                    }
-                })
-        else {
-            continue;
-        };
-        // The ordered loader's stages record completed blocks only, so they
-        // carry no status label.
-        let Some(stage) = sample.label("stage") else {
-            continue;
-        };
-        let status = sample.label("status").unwrap_or("ok");
-        let key = (family.to_owned(), stage.to_owned(), status.to_owned());
-        if is_count {
-            *counts.entry(key).or_insert(0) += round_to_u64(sample.reading);
-        } else {
-            *seconds.entry(key).or_insert(0.0) += sample.reading;
-        }
-    }
-    counts
-        .into_iter()
-        .map(|((family, stage, status), call_count)| {
-            let task_seconds = seconds
-                .get(&(family.clone(), stage.clone(), status.clone()))
-                .copied()
-                .unwrap_or(0.0);
-            StageDurationStat {
-                family,
-                stage,
-                status,
-                call_count,
-                task_seconds,
-            }
-        })
-        .collect()
-}
-
-fn aggregate_canonical_prohibited_reads(
-    samples: &[MetricSample],
-) -> Option<CanonicalProhibitedReadSummary> {
-    let historical_present = samples
-        .iter()
-        .any(|sample| sample.name == CANONICAL_HISTORICAL_PREVOUT_READS_TOTAL);
-    let cross_block_present = samples
-        .iter()
-        .any(|sample| sample.name == CANONICAL_CROSS_BLOCK_WALLET_READS_TOTAL);
-    if !historical_present || !cross_block_present {
-        return None;
-    }
-    Some(CanonicalProhibitedReadSummary {
-        historical_prevout_read_count: round_to_u64(sum_by_name(
-            samples,
-            CANONICAL_HISTORICAL_PREVOUT_READS_TOTAL,
-        )),
-        cross_block_wallet_read_count: round_to_u64(sum_by_name(
-            samples,
-            CANONICAL_CROSS_BLOCK_WALLET_READS_TOTAL,
-        )),
-    })
-}
-
-fn aggregate_canonical_publication_family_scans(
-    samples: &[MetricSample],
-) -> Vec<CanonicalPublicationFamilyScanStat> {
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut seconds: BTreeMap<String, f64> = BTreeMap::new();
-    let mut rows: BTreeMap<String, u64> = BTreeMap::new();
-    let mut logical_bytes: BTreeMap<String, u64> = BTreeMap::new();
-    for sample in samples {
-        let target = if sample.name == CANONICAL_PUBLICATION_FAMILY_SCAN_DURATION_COUNT {
-            Some(0_u8)
-        } else if sample.name == CANONICAL_PUBLICATION_FAMILY_SCAN_DURATION_SUM {
-            Some(1)
-        } else if sample.name == CANONICAL_PUBLICATION_FAMILY_SCAN_ROWS_TOTAL {
-            Some(2)
-        } else if sample.name == CANONICAL_PUBLICATION_FAMILY_SCAN_LOGICAL_BYTES_TOTAL {
-            Some(3)
-        } else {
-            None
-        };
-        let (Some(target), Some(family)) = (target, sample.label("family")) else {
-            continue;
-        };
-        match target {
-            0 => *counts.entry(family.to_owned()).or_insert(0) += round_to_u64(sample.reading),
-            1 => *seconds.entry(family.to_owned()).or_insert(0.0) += sample.reading,
-            2 => *rows.entry(family.to_owned()).or_insert(0) += round_to_u64(sample.reading),
-            _ => {
-                *logical_bytes.entry(family.to_owned()).or_insert(0) +=
-                    round_to_u64(sample.reading);
-            }
-        }
-    }
-    counts
-        .into_iter()
-        .map(|(family, scan_count)| CanonicalPublicationFamilyScanStat {
-            scan_seconds: seconds.get(&family).copied().unwrap_or(0.0),
-            row_count: rows.get(&family).copied().unwrap_or(0),
-            logical_bytes: logical_bytes.get(&family).copied().unwrap_or(0),
-            family,
-            scan_count,
-        })
-        .collect()
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Prometheus counters are rendered as non-negative integers within u64 range"
-)]
-fn round_to_u64(reading: f64) -> u64 {
-    if reading.is_finite() && reading >= 0.0 {
-        reading.round() as u64
-    } else {
-        0
-    }
-}
-
 #[allow(
     clippy::cast_precision_loss,
     reason = "block counts fit well within f64 exact-integer range for a bounded benchmark range"
@@ -4515,17 +3518,10 @@ fn u64_to_f64(amount: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::{fixture::WorkloadDensity, rss::PEAK_RSS_SOURCE_UNAVAILABLE};
-
     use super::{
         AcceptanceThresholds, CanonicalBlockFactsSequenceDigestSummary,
-        CanonicalPublicationFamilyScanStat, FixtureSummary,
-        RocksDbCanonicalFixtureEventFenceSummary, RocksDbCanonicalFixtureReadySummary,
-        RocksDbCanonicalFixtureReplayMeasurements, RocksDbCanonicalFixtureReplayResourceLimits,
-        RocksDbCanonicalFixtureSourceLoadSummary, RocksDbResourceBudgetSummary,
-        StorageLifecycleBlockId, aggregate_source_fetch_attribution, aggregate_stage_durations,
-        build_rocksdb_canonical_fixture_replay_report, is_valid_benchmark_trial_id,
-        parse_prometheus_samples, summarize_rocksdb_storage_lifecycle_acceptance,
+        RocksDbResourceBudgetSummary, StorageLifecycleBlockId, is_valid_benchmark_trial_id,
+        summarize_rocksdb_storage_lifecycle_acceptance,
     };
 
     #[test]
@@ -4539,74 +3535,23 @@ mod tests {
     }
 
     #[test]
-    fn source_fetch_attribution_aggregates_requests_sizing_and_discards()
-    -> Result<(), crate::BenchError> {
-        let exposition = "\
-zinder_ingest_source_request_total{operation=\"fetch_chain_segment\",status=\"ok\",error_class=\"none\"} 4
-zinder_ingest_source_request_duration_seconds_sum{operation=\"fetch_chain_segment\",status=\"ok\",error_class=\"none\"} 15.5
-zinder_ingest_source_segment_connected_blocks_total 52
-zinder_ingest_source_segment_response_payload_bytes_sum 120000000
-zinder_ingest_source_segment_sizing_adjustment_total{reason=\"density\"} 7
-zinder_ingest_source_segment_sizing_adjustment_total{reason=\"response_too_large\"} 2
-zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_segments_total{reason=\"response_too_large\"} 1
-zinder_ingest_source_segment_disjoint_prefetch_discarded_in_flight_segments_total{reason=\"response_too_large\"} 4
-zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_response_bytes_total{reason=\"response_too_large\"} 10000000
-";
+    fn report_rejects_unrecognized_contract_identities() -> Result<(), crate::BenchError> {
+        let postgres_report = || {
+            super::build_postgres_storage_report(sample_fixture_summary(), sample_postgres_inputs())
+        };
+        postgres_report().validate()?;
 
-        let source_fetch =
-            aggregate_source_fetch_attribution(&parse_prometheus_samples(exposition), 12.5)
-                .ok_or_else(|| {
-                    crate::BenchError::invalid_argument(
-                        "source request telemetry should produce attribution",
-                    )
-                })?;
-        assert_eq!(source_fetch.completed_segment_request_count, 4);
-        assert_eq!(source_fetch.total_connected_blocks_returned, 52);
-        assert_eq!(source_fetch.total_response_payload_bytes, 120_000_000);
-        assert!((source_fetch.completed_segment_requests_per_second - 0.32).abs() < f64::EPSILON);
-        assert!(
-            (source_fetch.response_payload_bytes_per_second - 9_600_000.0).abs() < f64::EPSILON
-        );
-        assert!(
-            (source_fetch.cumulative_fetch_chain_segment_task_seconds - 15.5).abs() < f64::EPSILON
-        );
-        assert_eq!(source_fetch.density_sizing_adjustment_count, 7);
-        assert_eq!(source_fetch.density_restart_count, 0);
-        assert_eq!(source_fetch.response_too_large_restart_count, 0);
-        assert_eq!(source_fetch.discarded_completed_segment_count, 1);
-        assert_eq!(source_fetch.discarded_in_flight_segment_count, 4);
-        assert_eq!(source_fetch.discarded_completed_response_bytes, 10_000_000);
-        Ok(())
-    }
+        let mut report = postgres_report();
+        if let super::BenchmarkReport::PostgresStorage(report) = &mut report {
+            report.contract_identity = "zinder-benchmark-report".to_owned();
+        }
+        assert!(report.validate().is_err());
 
-    #[test]
-    fn rocksdb_canonical_fixture_report_serializes_and_validates_its_own_boundary()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let report = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-
-        report.validate()?;
-        let encoded = serde_json::to_value(&report)?;
-        assert_eq!(encoded["report_format_version"], 1);
-        assert_eq!(
-            encoded["measurement_kind"],
-            "rocksdb-canonical-fixture-replay"
-        );
-        assert_eq!(
-            encoded["storage_candidate"]["id"],
-            "rocksdb-canonical-fixture-replay"
-        );
-        assert_eq!(
-            encoded["resource_limits"]["tree_state_checkpoint_coverage"],
-            "every-block"
-        );
-        assert_eq!(encoded["source_load"]["tree_state_checkpoint_count"], 11);
-        assert!(encoded.get("wallet_storage_ready").is_none());
-        assert!(encoded.get("acceptance").is_none());
-        assert!(encoded.get("replay").is_none());
+        let mut report = postgres_report();
+        if let super::BenchmarkReport::PostgresStorage(report) = &mut report {
+            report.fixture.contract_identity = "zinder-bench-fixture-manifest".to_owned();
+        }
+        assert!(report.validate().is_err());
         Ok(())
     }
 
@@ -4658,57 +3603,6 @@ zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_response_byte
         assert!(CommitmentBudget.checkpoint_count_matches(603, 606, 3));
         assert!(!CommitmentBudget.checkpoint_count_matches(603, 606, 1));
         assert!(!CommitmentBudget.checkpoint_count_matches(603, 606, 6));
-        Ok(())
-    }
-
-    #[test]
-    fn rocksdb_canonical_fixture_report_validates_declared_coverage_and_rejects_mismatch()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut sparse_measurements = rocksdb_canonical_fixture_measurements();
-        sparse_measurements
-            .resource_limits
-            .tree_state_checkpoint_coverage = super::TreeStateCheckpointCoverage::CadenceAndTip;
-        sparse_measurements.source_load.tree_state_checkpoint_count = 2;
-        let sparse_report = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            sparse_measurements,
-            Some(canonical_fixture_source_exposition()),
-        );
-        sparse_report.validate()?;
-        let encoded = serde_json::to_value(&sparse_report)?;
-        assert_eq!(
-            encoded["resource_limits"]["tree_state_checkpoint_coverage"],
-            "cadence-and-tip"
-        );
-        assert_eq!(encoded["source_load"]["tree_state_checkpoint_count"], 2);
-
-        let mut mismatched_dense = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        if let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut mismatched_dense
-        {
-            inner.source_load.tree_state_checkpoint_count = 2;
-        }
-        assert!(mismatched_dense.validate().is_err());
-
-        let mut mismatched_sparse = sparse_report;
-        if let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut mismatched_sparse
-        {
-            inner.source_load.tree_state_checkpoint_count = 11;
-        }
-        assert!(mismatched_sparse.validate().is_err());
-
-        let mut wrong_version = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        if let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut wrong_version {
-            inner.report_format_version = 4;
-        }
-        assert!(wrong_version.validate().is_err());
         Ok(())
     }
 
@@ -4867,165 +3761,6 @@ zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_response_byte
     }
 
     #[test]
-    fn rocksdb_canonical_fixture_report_rejects_mismatched_ready_and_tip_evidence()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut report = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut report else {
-            return Err("builder must return canonical fixture replay".into());
-        };
-        inner.canonical_ready.published_and_reopened_ready_match = false;
-        assert!(report.validate().is_err());
-
-        let mut report = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut report else {
-            return Err("builder must return canonical fixture replay".into());
-        };
-        inner.source_load.tip.hash_hex = "wrong-tip".to_owned();
-        assert!(report.validate().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn rocksdb_canonical_fixture_report_aggregates_source_attribution()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let report = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = report else {
-            return Err("expected canonical fixture replay report".into());
-        };
-        let source = inner
-            .source_fetch_attribution
-            .ok_or("source attribution must be present")?;
-
-        assert_eq!(source.completed_segment_request_count, 4);
-        assert_eq!(source.total_connected_blocks_returned, 12);
-        assert_eq!(source.total_response_payload_bytes, 120_000_000);
-        assert_eq!(source.density_restart_count, 0);
-        assert_eq!(source.density_sizing_adjustment_count, 7);
-        assert_eq!(source.response_too_large_restart_count, 0);
-        assert_eq!(source.discarded_completed_segment_count, 0);
-        assert_eq!(source.discarded_in_flight_segment_count, 0);
-        assert_eq!(source.discarded_completed_response_bytes, 0);
-        assert_eq!(source.retained_completed_segment_count, 9);
-        assert_eq!(source.retained_in_flight_segment_count, 13);
-        assert_eq!(source.retained_completed_response_bytes, 110_000_000);
-        assert_eq!(source.source_watermark_blocked_count, 8);
-        assert!((source.source_watermark_blocks_per_second - 0.8).abs() < f64::EPSILON);
-        let prohibited = inner
-            .prohibited_reads
-            .ok_or("prohibited read telemetry must be present")?;
-        assert_eq!(prohibited.historical_prevout_read_count, 0);
-        assert_eq!(prohibited.cross_block_wallet_read_count, 0);
-        assert_eq!(inner.publication_proof_provenance, "trusted-fresh-writer");
-        assert!(inner.publication_family_scans.is_empty());
-        assert_eq!(inner.head_of_line_wait.len(), 1);
-        assert_eq!(inner.stage_durations.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn rocksdb_canonical_fixture_report_requires_zero_prohibited_reads_and_exact_provenance()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let missing = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(
-                "zinder_ingest_source_request_total{operation=\"fetch_chain_segment\",status=\"ok\",error_class=\"none\"} 1\n\
-zinder_ingest_source_segment_connected_blocks_total 10\n\
-zinder_ingest_source_segment_response_payload_bytes_sum 1000\n",
-            ),
-        );
-        assert!(missing.validate().is_err());
-
-        let mut nonzero = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut nonzero else {
-            return Err("expected canonical fixture replay report".into());
-        };
-        inner
-            .prohibited_reads
-            .as_mut()
-            .ok_or("prohibited read telemetry must be present")?
-            .historical_prevout_read_count = 1;
-        assert!(nonzero.validate().is_err());
-
-        let mut unexpected_scan = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut unexpected_scan
-        else {
-            return Err("expected canonical fixture replay report".into());
-        };
-        inner
-            .publication_family_scans
-            .push(CanonicalPublicationFamilyScanStat {
-                family: "block_replay".to_owned(),
-                scan_count: 1,
-                scan_seconds: 0.1,
-                row_count: 10,
-                logical_bytes: 5_000,
-            });
-        assert!(unexpected_scan.validate().is_err());
-
-        let mut unknown_provenance = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut unknown_provenance
-        else {
-            return Err("expected canonical fixture replay report".into());
-        };
-        inner.publication_proof_provenance = "unknown".to_owned();
-        assert!(unknown_provenance.validate().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn rocksdb_canonical_fixture_report_rejects_missing_or_impossible_source_attribution()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let report = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            None,
-        );
-        assert!(report.validate().is_err());
-
-        let mut report = build_rocksdb_canonical_fixture_replay_report(
-            fixture_summary(),
-            rocksdb_canonical_fixture_measurements(),
-            Some(canonical_fixture_source_exposition()),
-        );
-        let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(inner) = &mut report else {
-            return Err("builder must return canonical fixture replay".into());
-        };
-        let source = inner
-            .source_fetch_attribution
-            .as_mut()
-            .ok_or("source attribution must be present")?;
-        source.discarded_completed_response_bytes =
-            source.total_response_payload_bytes.saturating_add(1);
-        assert!(report.validate().is_err());
-        Ok(())
-    }
-
-    #[test]
     fn measured_acceptance_reports_threshold_results() -> Result<(), crate::BenchError> {
         let acceptance = summarize_rocksdb_storage_lifecycle_acceptance(
             12.5,
@@ -5057,232 +3792,6 @@ zinder_ingest_source_segment_response_payload_bytes_sum 1000\n",
         assert!(AcceptanceThresholds::try_from_seconds(2.0, 1.0).is_err());
         assert!(AcceptanceThresholds::try_from_seconds(f64::NAN, 1.0).is_err());
         assert!(AcceptanceThresholds::try_from_seconds(1.0, f64::INFINITY).is_err());
-    }
-
-    #[test]
-    fn report_v3_rejects_unrecognized_contract_identities() -> Result<(), crate::BenchError> {
-        let fixture_replay_report = || {
-            build_rocksdb_canonical_fixture_replay_report(
-                fixture_summary(),
-                rocksdb_canonical_fixture_measurements(),
-                Some(canonical_fixture_source_exposition()),
-            )
-        };
-        fixture_replay_report().validate()?;
-
-        let mut report = fixture_replay_report();
-        if let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(report) = &mut report {
-            report.contract_identity = "zinder-benchmark-report".to_owned();
-        }
-        assert!(report.validate().is_err());
-
-        let mut report = fixture_replay_report();
-        if let super::BenchmarkReport::RocksDbCanonicalFixtureReplay(report) = &mut report {
-            report.fixture.contract_identity = "zinder-bench-fixture-manifest".to_owned();
-        }
-        assert!(report.validate().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn canonical_fixture_report_rejects_impossible_settled_and_live_tail_partition()
-    -> Result<(), crate::BenchError> {
-        let make_report = |live_tail_block_count: u64,
-                           settled_segment_index_count: u64,
-                           settled_segment_index_logical_bytes: u64| {
-            let mut measurements = rocksdb_canonical_fixture_measurements();
-            measurements.source_load.live_tail_block_count = live_tail_block_count;
-            measurements.source_load.settled_segment_index_count = settled_segment_index_count;
-            measurements.source_load.settled_segment_index_logical_bytes =
-                settled_segment_index_logical_bytes;
-            build_rocksdb_canonical_fixture_replay_report(
-                fixture_summary(),
-                measurements,
-                Some(canonical_fixture_source_exposition()),
-            )
-        };
-
-        assert!(make_report(10, 1, 128).validate().is_err());
-        assert!(make_report(11, 0, 0).validate().is_err());
-        assert!(make_report(0, 0, 0).validate().is_err());
-        assert!(make_report(5, 1, 0).validate().is_err());
-        assert!(make_report(5, 0, 0).validate().is_err());
-        assert!(make_report(5, 6, 128).validate().is_err());
-        make_report(5, 1, 128).validate()?;
-        Ok(())
-    }
-
-    #[test]
-    fn stage_duration_report_preserves_family_stage_and_status() {
-        let samples = parse_prometheus_samples(
-            "zinder_ingest_canonical_block_construction_stage_duration_seconds_count{stage=\"block_parse\",status=\"ok\"} 4\n\
-             zinder_ingest_canonical_block_construction_stage_duration_seconds_sum{stage=\"block_parse\",status=\"ok\"} 1.5\n",
-        );
-
-        let stats = aggregate_stage_durations(&samples);
-
-        assert_eq!(stats.len(), 1);
-        assert_eq!(stats[0].family, "canonical_block_construction");
-        assert_eq!(stats[0].stage, "block_parse");
-        assert_eq!(stats[0].status, "ok");
-        assert_eq!(stats[0].call_count, 4);
-        assert!((stats[0].task_seconds - 1.5).abs() < f64::EPSILON);
-    }
-
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one report fixture keeps all cross-field evidence visibly consistent"
-    )]
-    fn rocksdb_canonical_fixture_measurements() -> RocksDbCanonicalFixtureReplayMeasurements {
-        let sequence_digest = CanonicalBlockFactsSequenceDigestSummary {
-            block_digest_version: 1,
-            sequence_digest_version: 1,
-            block_count: 10,
-            sha256: "persisted-digest".to_owned(),
-        };
-        let first_block = StorageLifecycleBlockId {
-            height: 11,
-            hash_hex: "first-hash".to_owned(),
-        };
-        let visible_tip = StorageLifecycleBlockId {
-            height: 20,
-            hash_hex: "abcd".to_owned(),
-        };
-        RocksDbCanonicalFixtureReplayMeasurements {
-            replay_plan_fixture_manifest_sha256: "b".repeat(64),
-            replay_plan_digest_sha256: "a".repeat(64),
-            resource_limits: RocksDbCanonicalFixtureReplayResourceLimits {
-                derived_for_cpu_limit_cores: 10,
-                derived_for_memory_limit_bytes: 10 * 1024 * 1024 * 1024,
-                request_timeout_seconds: 30,
-                max_response_bytes: 64 * 1024 * 1024,
-                source_segment_target_response_bytes: 32 * 1024 * 1024,
-                source_segment_max_blocks: 64,
-                source_fetch_max_in_flight_requests: 12,
-                source_fetch_max_in_flight_bytes: 160 * 1024 * 1024,
-                block_prepare_concurrency: 10,
-                block_prepare_memory_watermark_bytes: 160 * 1024 * 1024,
-                tree_hashing_workers: 1,
-                supported_reorg_depth: 5,
-                source_segment_delay_millis: 0,
-                tree_state_checkpoint_coverage: super::TreeStateCheckpointCoverage::EveryBlock,
-                tree_state_commitment_budget: None,
-                canonical_rocksdb: RocksDbResourceBudgetSummary::from(
-                    zinder_store::RocksDbResourceBudget::canonical_writer_defaults(),
-                ),
-            },
-            publication_proof_provenance: "trusted-fresh-writer",
-            total_seconds: 10.0,
-            ready_seconds: 0.5,
-            reopen_seconds: 0.25,
-            source_load: RocksDbCanonicalFixtureSourceLoadSummary {
-                first_block: first_block.clone(),
-                first_parent_hash_hex: "parent-hash".to_owned(),
-                tip: visible_tip.clone(),
-                block_count: 10,
-                transaction_count: 20,
-                block_header_count: 10,
-                block_hash_index_count: 10,
-                settled_segment_index_count: 0,
-                live_tail_block_count: 10,
-                transaction_location_count: 20,
-                transaction_blob_count: 0,
-                block_blob_count: 0,
-                tree_state_checkpoint_count: 11,
-                tree_state_checkpoint_logical_bytes: 64,
-                tree_state_checkpoint_sst_bytes: 128,
-                subtree_root_count: 0,
-                logical_replay_bytes: 5_000,
-                settled_segment_index_logical_bytes: 0,
-                live_tail_block_logical_bytes: 10_000,
-                live_tail_raw_block_logical_bytes: 0,
-                logical_bytes: 20_000,
-                sst_file_bytes: 10_000,
-                sst_file_count: 8,
-                replay_format_version: 1,
-                sequence_digest: sequence_digest.clone(),
-            },
-            canonical_ready: RocksDbCanonicalFixtureReadySummary {
-                scope: "canonical-fixture-ready",
-                first_retained_block: first_block,
-                visible_tip: visible_tip.clone(),
-                visible_epoch_id: 1,
-                visible_event_sequence: 1,
-                visible_block_count: 10,
-                replay_format_version: 1,
-                sequence_digest: sequence_digest.clone(),
-                logical_replay_bytes: 5_000,
-                settled_tip: StorageLifecycleBlockId {
-                    height: 15,
-                    hash_hex: "settled-hash".to_owned(),
-                },
-                event_fence: RocksDbCanonicalFixtureEventFenceSummary {
-                    chain_epoch_id: 1,
-                    chain_event_sequence: 1,
-                    visible_tip,
-                    sequence_digest,
-                },
-                source_tip_checkpoint_authenticated: true,
-                published_and_reopened_ready_match: true,
-                reopened_ready_and_event_fence_match: true,
-                full_scan_block_count: 10,
-            },
-            physical_store_bytes: 25_000,
-            benchmark_client_peak_rss: crate::rss::PeakRss {
-                bytes: None,
-                source: PEAK_RSS_SOURCE_UNAVAILABLE,
-            },
-            run_started_at_unix_millis: 1_000,
-            run_completed_at_unix_millis: 11_000,
-        }
-    }
-
-    fn canonical_fixture_source_exposition() -> &'static str {
-        "zinder_ingest_source_request_total{operation=\"fetch_chain_segment\",status=\"ok\",error_class=\"none\"} 4\n\
-zinder_ingest_source_request_duration_seconds_sum{operation=\"fetch_chain_segment\",status=\"ok\",error_class=\"none\"} 15.5\n\
-zinder_ingest_source_segment_connected_blocks_total 12\n\
-zinder_ingest_source_segment_response_payload_bytes_sum 120000000\n\
-zinder_ingest_source_segment_sizing_adjustment_total{reason=\"density\"} 7\n\
-zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_segments_total{reason=\"response_too_large\"} 0\n\
-zinder_ingest_source_segment_disjoint_prefetch_discarded_in_flight_segments_total{reason=\"response_too_large\"} 0\n\
-zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_response_bytes_total{reason=\"response_too_large\"} 0\n\
-zinder_ingest_source_segment_prefetch_retained_completed_segments_total{reason=\"density\"} 9\n\
-zinder_ingest_source_segment_prefetch_retained_in_flight_segments_total{reason=\"density\"} 13\n\
-zinder_ingest_source_segment_prefetch_retained_completed_response_bytes_total{reason=\"density\"} 110000000\n\
-zinder_ingest_bulk_pipeline_watermark_blocked_total{stage=\"source_fetch\"} 8\n\
-zinder_ingest_bulk_pipeline_head_of_line_wait_seconds_count{stage=\"source_fetch\"} 2\n\
-zinder_ingest_bulk_pipeline_head_of_line_wait_seconds_sum{stage=\"source_fetch\"} 4.5\n\
-zinder_ingest_canonical_block_construction_stage_duration_seconds_count{stage=\"block_parse\",status=\"ok\"} 10\n\
-zinder_ingest_canonical_block_construction_stage_duration_seconds_sum{stage=\"block_parse\",status=\"ok\"} 1.5\n\
-zinder_ingest_canonical_historical_prevout_reads_total 0\n\
-zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
-    }
-
-    fn fixture_summary() -> FixtureSummary {
-        FixtureSummary {
-            contract_identity: crate::fixture::FIXTURE_CONTRACT_IDENTITY.to_owned(),
-            fixture_format_version: crate::fixture::FIXTURE_FORMAT_VERSION,
-            canonical_artifact_schema_version: 18,
-            canonical_block_facts_digest_evidence:
-                crate::fixture::CanonicalBlockFactsDigestEvidence {
-                    block_digest_version: 1,
-                    sequence_digest_version: 1,
-                    block_count: 10,
-                    sequence_digest_sha256: "persisted-digest".to_owned(),
-                },
-            tip_hash_hex: "abcd".to_owned(),
-            digest_sha256: "b".repeat(64),
-            network: "zcash-regtest".to_owned(),
-            from_height: 11,
-            to_height: 20,
-            block_count: 10,
-            workload_density: WorkloadDensity {
-                block_count: 10,
-                transaction_count: 20,
-                ..WorkloadDensity::default()
-            },
-            segment_count: 1,
-        }
     }
 
     #[allow(
@@ -5505,8 +4014,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
 
         let Some(seg_mut) = (match &mut report {
             super::BenchmarkReport::PostgresStorage(inner) => Some(inner),
-            super::BenchmarkReport::RocksDbCanonicalFixtureReplay(_)
-            | super::BenchmarkReport::RocksDbStorageLifecycle(_) => None,
+            super::BenchmarkReport::RocksDbStorageLifecycle(_) => None,
         }) else {
             return Err(crate::BenchError::report_format(
                 "expected postgres-storage variant",

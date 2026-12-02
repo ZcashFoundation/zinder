@@ -1,23 +1,17 @@
-//! Common admission, report provenance, and per-read attribution for READY secondaries.
+//! Common admission and report provenance for READY secondaries.
 
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Instant,
 };
 
 use clap::Args;
-use rust_rocksdb::{
-    PerfMetric, PerfStatsLevel,
-    perf::{set_perf_stats, with_thread_local},
-    statistics::{Histogram, Ticker},
-};
 use serde::Serialize;
-use zinder_bench::{BenchError, fixture::FixtureManifest};
+use zinder_bench::{
+    BenchError, fixture::FixtureManifest, range_streaming::RANGE_STREAMING_NO_EVICTION,
+};
 use zinder_core::NetworkUpgradeActivations;
-use zinder_query::RocksDbCanonicalReader;
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreReadyEvidence, RawBlobRetention, RocksDbCanonicalSecondary,
     RocksDbIoMode, RocksDbResourceBudget, RocksDbStatisticsLevel,
@@ -57,11 +51,6 @@ pub(crate) struct ReadStoreArgs {
         value_parser = parse_io_mode
     )]
     canonical_io_mode: RocksDbIoMode,
-    /// Evict the canonical store's regular files from the OS page cache with
-    /// `posix_fadvise(POSIX_FADV_DONTNEED)` before each cold secondary open
-    /// (Linux only), so buffered-mode cold reads start without cached pages.
-    #[arg(long = "evict-page-cache")]
-    evict_page_cache: bool,
     /// Write JSON to a new file outside the primary instead of stdout.
     #[arg(long)]
     pub(crate) report: Option<PathBuf>,
@@ -72,16 +61,6 @@ fn parse_io_mode(text: &str) -> Result<RocksDbIoMode, String> {
         "direct" => Ok(RocksDbIoMode::Direct),
         "buffered" => Ok(RocksDbIoMode::Buffered),
         _ => Err("expected direct or buffered".to_owned()),
-    }
-}
-
-fn page_cache_eviction_label(evict_page_cache: bool) -> &'static str {
-    if !evict_page_cache {
-        "not-requested"
-    } else if cfg!(target_os = "linux") {
-        "evicted-before-open"
-    } else {
-        "unsupported"
     }
 }
 
@@ -96,7 +75,6 @@ pub(crate) struct ReadStore {
     pub(crate) raw_blob_retention: RawBlobRetention,
     pub(crate) reorg_policy: CanonicalReorgPolicy,
     pub(crate) budget: RocksDbResourceBudget,
-    pub(crate) evict_page_cache: bool,
 }
 
 #[derive(Serialize)]
@@ -137,7 +115,6 @@ impl ReadStoreArgs {
                 preferred_io_mode: self.canonical_io_mode,
                 ..RocksDbResourceBudget::canonical_reader_defaults()
             },
-            evict_page_cache: self.evict_page_cache,
         };
         let environment = ReadEnvironment {
             software_revision: self.software_revision.clone(),
@@ -155,12 +132,29 @@ impl ReadStoreArgs {
                 }),
             statistics_level: self.rocksdb_statistics_level.as_str(),
             preferred_io_mode: self.canonical_io_mode.as_str(),
-            page_cache_eviction: page_cache_eviction_label(self.evict_page_cache),
+            page_cache_eviction: RANGE_STREAMING_NO_EVICTION,
             block_cache_bytes: store.budget.block_cache_bytes,
         };
         fs::create_dir(&store.secondary_root)
             .map_err(|source| BenchError::io(&store.secondary_root, source))?;
         Ok((store, environment))
+    }
+}
+
+impl ReadEnvironment {
+    #[cfg(test)]
+    pub(super) fn for_test(canonical_store: PathBuf, block_cache_bytes: u64) -> Self {
+        Self {
+            software_revision: "test-rev".to_owned(),
+            fixture_manifest_digest_sha256: "0".repeat(64),
+            canonical_store,
+            build: BuildProvenance::of_this_binary(),
+            host_cpu_model: None,
+            statistics_level: RocksDbStatisticsLevel::Tickers.as_str(),
+            preferred_io_mode: RocksDbIoMode::Buffered.as_str(),
+            page_cache_eviction: RANGE_STREAMING_NO_EVICTION,
+            block_cache_bytes,
+        }
     }
 }
 
@@ -189,9 +183,6 @@ impl ReadStore {
         name: &str,
         fence: Option<&CanonicalStoreReadyEvidence>,
     ) -> Result<(RocksDbCanonicalSecondary, f64), BenchError> {
-        if self.evict_page_cache {
-            evict_directory_page_cache(&self.primary)?;
-        }
         let start = Instant::now();
         let secondary = RocksDbCanonicalSecondary::open_ready(
             &self.primary,
@@ -209,182 +200,6 @@ impl ReadStore {
         }
         Ok((secondary, seconds))
     }
-}
-
-#[cfg(target_os = "linux")]
-fn evict_directory_page_cache(directory: &Path) -> Result<(), BenchError> {
-    for entry in fs::read_dir(directory).map_err(|source| BenchError::io(directory, source))? {
-        let entry = entry.map_err(|source| BenchError::io(directory, source))?;
-        let entry_path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|source| BenchError::io(&entry_path, source))?;
-        if file_type.is_dir() {
-            evict_directory_page_cache(&entry_path)?;
-        } else if file_type.is_file() {
-            let file = fs::File::open(&entry_path)
-                .map_err(|source| BenchError::io(&entry_path, source))?;
-            file.sync_all()
-                .map_err(|source| BenchError::io(&entry_path, source))?;
-            rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)
-                .map_err(|source| BenchError::io(&entry_path, source.into()))?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn evict_directory_page_cache(_directory: &Path) -> Result<(), BenchError> {
-    Ok(())
-}
-
-const TICKERS: [Ticker; 17] = [
-    Ticker::NumberKeysRead,
-    Ticker::NumberMultigetCalls,
-    Ticker::NumberMultigetKeysRead,
-    Ticker::NumberMultigetBytesRead,
-    Ticker::NumberDbSeek,
-    Ticker::NumberDbNext,
-    Ticker::IterBytesRead,
-    Ticker::BytesRead,
-    Ticker::BlockCacheDataHit,
-    Ticker::BlockCacheDataMiss,
-    Ticker::BlockCacheIndexHit,
-    Ticker::BlockCacheIndexMiss,
-    Ticker::NoFileOpens,
-    Ticker::NoFileErrors,
-    Ticker::PrefetchBytes,
-    Ticker::PrefetchBytesUseful,
-    Ticker::ReadaheadTrimmed,
-];
-
-const HISTOGRAMS: [Histogram; 5] = [
-    Histogram::DbMultiget,
-    Histogram::DbGet,
-    Histogram::ReadBlockGetMicros,
-    Histogram::SstReadMicros,
-    Histogram::TableOpenIoMicros,
-];
-
-const PERF_METRICS: [PerfMetric; 10] = [
-    PerfMetric::BlockReadCount,
-    PerfMetric::BlockReadByte,
-    PerfMetric::BlockReadTime,
-    PerfMetric::BlockCacheHitCount,
-    PerfMetric::BlockDecompressTime,
-    PerfMetric::MultigetReadBytes,
-    PerfMetric::DataBlockReadByte,
-    PerfMetric::IndexBlockReadByte,
-    PerfMetric::FilterBlockReadByte,
-    PerfMetric::GetReadBytes,
-];
-
-#[derive(Debug, Serialize)]
-struct HistogramTotals {
-    count: u64,
-    sum_micros: u64,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct ReadCounters {
-    ticker_deltas: Option<BTreeMap<&'static str, u64>>,
-    histogram_deltas: Option<BTreeMap<&'static str, HistogramTotals>>,
-    perf_context: BTreeMap<&'static str, u64>,
-}
-
-pub(crate) struct TimedRead<T> {
-    pub(crate) rows: T,
-    pub(crate) seconds: f64,
-    pub(crate) counters: ReadCounters,
-}
-
-pub(crate) fn measure<T>(
-    secondary: &RocksDbCanonicalSecondary,
-    level: RocksDbStatisticsLevel,
-    read: impl FnOnce() -> Result<T, BenchError>,
-) -> Result<TimedRead<T>, BenchError> {
-    let before_tickers = (level != RocksDbStatisticsLevel::Off)
-        .then(|| TICKERS.map(|ticker| secondary.rocksdb_ticker_count(ticker)));
-    let histogram_totals = |histogram| {
-        let snapshot = secondary.rocksdb_histogram_data(histogram);
-        HistogramTotals {
-            count: snapshot.count(),
-            sum_micros: snapshot.sum(),
-        }
-    };
-    let before_histograms =
-        (level == RocksDbStatisticsLevel::Full).then(|| HISTOGRAMS.map(histogram_totals));
-    let (rows, seconds, perf_context) = with_thread_local(|context| {
-        set_perf_stats(PerfStatsLevel::EnableTimeExceptForMutex);
-        let start = Instant::now();
-        let rows = read();
-        let seconds = start.elapsed().as_secs_f64();
-        set_perf_stats(PerfStatsLevel::Disable);
-        let counters = PERF_METRICS
-            .into_iter()
-            .map(|metric| (metric.name(), context.metric(metric)))
-            .collect();
-        (rows, seconds, counters)
-    });
-    let ticker_deltas = before_tickers.map(|before| {
-        TICKERS
-            .into_iter()
-            .zip(before)
-            .map(|(ticker, count)| {
-                (
-                    ticker.name(),
-                    secondary.rocksdb_ticker_count(ticker) - count,
-                )
-            })
-            .collect()
-    });
-    let histogram_deltas = before_histograms.map(|before| {
-        HISTOGRAMS
-            .into_iter()
-            .zip(before)
-            .map(|(histogram, before)| {
-                let after = histogram_totals(histogram);
-                (
-                    histogram.name(),
-                    HistogramTotals {
-                        count: after.count - before.count,
-                        sum_micros: after.sum_micros - before.sum_micros,
-                    },
-                )
-            })
-            .collect()
-    });
-    Ok(TimedRead {
-        rows: rows?,
-        seconds,
-        counters: ReadCounters {
-            ticker_deltas,
-            histogram_deltas,
-            perf_context,
-        },
-    })
-}
-
-pub(crate) async fn measure_reader<T: Send + 'static>(
-    reader: Arc<RocksDbCanonicalReader>,
-    level: RocksDbStatisticsLevel,
-    read: impl FnOnce(&RocksDbCanonicalReader) -> Result<T, zinder_query::StorageReadError>
-    + Send
-    + 'static,
-) -> Result<TimedRead<T>, BenchError> {
-    let submitted = Instant::now();
-    let (sample, dispatch, finished) = tokio::task::spawn_blocking(move || {
-        let dispatch = submitted.elapsed();
-        let sample = measure(reader.secondary(), level, || {
-            read(&reader).map_err(|error| BenchError::canonical_read(error.to_string()))
-        });
-        (sample, dispatch, Instant::now())
-    })
-    .await
-    .map_err(|error| BenchError::canonical_read(error.to_string()))?;
-    let mut sample = sample?;
-    sample.seconds += (dispatch + finished.elapsed()).as_secs_f64();
-    Ok(sample)
 }
 
 #[derive(Serialize)]
@@ -417,18 +232,9 @@ impl From<CanonicalStoreReadyEvidence> for ReadyFenceSummary {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, sync::Arc};
+    use std::fs;
 
-    use rust_rocksdb::{
-        PerfMetric,
-        statistics::{Histogram, Ticker},
-    };
-    use zinder_core::{BlockHeight, BlockHeightRange, Network};
-    use zinder_query::{CanonicalReader, RocksDbCanonicalReader, read_on_blocking_thread};
-    use zinder_store::{RawBlobRetention, RocksDbResourceBudget, RocksDbStatisticsLevel};
-    use zinder_testkit::{CanonicalBaseline, CanonicalWriterFixture, ChainFixture};
-
-    use super::{ReadCounters, ReadStore, measure, measure_reader, output_path};
+    use super::output_path;
 
     #[test]
     fn outputs_cannot_be_created_beneath_a_primary() -> Result<(), Box<dyn std::error::Error>> {
@@ -445,104 +251,6 @@ mod tests {
             std::os::unix::fs::symlink(&primary, &alias)?;
             assert!(output_path(&alias.join("report.json"), &primary).is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn read_measurements_do_not_carry_counters_into_the_next_sample() -> eyre::Result<()> {
-        let chain = ChainFixture::new(Network::ZcashRegtest)
-            .with_raw_blob_retention(RawBlobRetention::None)
-            .extend_blocks(4);
-        let activations = zinder_testkit::sample_regtest_upgrade_activations();
-        let writer =
-            CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)?;
-        let scratch = tempfile::tempdir()?;
-        let level = RocksDbStatisticsLevel::Full;
-        let store = ReadStore {
-            primary: writer.canonical_primary_path().to_path_buf(),
-            secondary_root: scratch.path().to_owned(),
-            activations,
-            raw_blob_retention: RawBlobRetention::None,
-            reorg_policy: writer.canonical_primary()?.reorg_policy(),
-            budget: RocksDbResourceBudget {
-                statistics_level: level,
-                ..RocksDbResourceBudget::canonical_reader_defaults()
-            },
-            evict_page_cache: false,
-        };
-        let range = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(3));
-        let (direct, _) = store.open("direct", None)?;
-        let direct_read = measure(
-            &direct,
-            level,
-            || Ok(direct.compact_blocks_in_range(range)?),
-        )?;
-        assert_eq!(direct_read.rows.len(), 2);
-        assert_multiget_activity(&direct_read.counters);
-        assert_no_read_activity(&measure(&direct, level, || Ok(()))?.counters)?;
-
-        let (secondary, _) = store.open("reader", Some(&direct.ready_evidence()))?;
-        let reader = Arc::new(RocksDbCanonicalReader::new(secondary)?);
-        tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()?
-            .block_on(async {
-                let reader_read = measure_reader(Arc::clone(&reader), level, move |reader| {
-                    let rows = read_on_blocking_thread(reader.compact_blocks_in_range(range))?;
-                    Ok((rows, std::thread::current().id()))
-                })
-                .await?;
-                let idle =
-                    measure_reader(reader, level, |_| Ok(std::thread::current().id())).await?;
-                assert_eq!(reader_read.rows, (direct_read.rows, idle.rows));
-                assert_multiget_activity(&reader_read.counters);
-                assert_no_read_activity(&idle.counters)
-            })
-    }
-
-    fn assert_multiget_activity(counters: &ReadCounters) {
-        assert_eq!(
-            counters
-                .ticker_deltas
-                .as_ref()
-                .and_then(|deltas| deltas.get(Ticker::NumberMultigetCalls.name())),
-            Some(&1)
-        );
-        assert_eq!(
-            counters
-                .histogram_deltas
-                .as_ref()
-                .and_then(|deltas| deltas.get(Histogram::DbMultiget.name()))
-                .map(|totals| totals.count),
-            Some(1)
-        );
-        assert!(counters.perf_context[PerfMetric::MultigetReadBytes.name()] > 0);
-    }
-
-    fn assert_no_read_activity(counters: &ReadCounters) -> eyre::Result<()> {
-        let tickers = counters
-            .ticker_deltas
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("full statistics must report ticker deltas"))?;
-        let histograms = counters
-            .histogram_deltas
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("full statistics must report histogram deltas"))?;
-        assert_eq!(tickers.len(), super::TICKERS.len());
-        assert_eq!(histograms.len(), super::HISTOGRAMS.len());
-        assert_eq!(counters.perf_context.len(), super::PERF_METRICS.len());
-        assert!(tickers.values().all(|delta| *delta == 0), "{tickers:?}");
-        assert!(
-            histograms
-                .values()
-                .all(|totals| totals.count == 0 && totals.sum_micros == 0),
-            "{histograms:?}"
-        );
-        assert!(
-            counters.perf_context.values().all(|delta| *delta == 0),
-            "{:?}",
-            counters.perf_context
-        );
         Ok(())
     }
 }

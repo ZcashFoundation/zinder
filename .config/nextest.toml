@@ -127,14 +127,6 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = "package(=zinder-compat-lightwalletd) & test(=integration::lightwalletd_grpc::canonical_range::descending_gap_retry_delivers_every_previously_checked_retained_block)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
-[[profile.default.overrides]]
-# This test builds a 4,100-block canonical and wallet store fixture (sealing a
-# 4,096-block settled segment), starts a live-tail-reuse gRPC server, streams a
-# boundary-straddling range, and replaces tip blocks. It crosses the 20s default
-# kill window under 4-vCPU CI shard parallelism.
-filter = "package(=zinder-bench) & test(=live_tail_reuse::tests::crosses_4096_settled_segment_boundary_with_matched_wallet_range_frames)"
-slow-timeout = { period = "60s", terminate-after = 2 }
-
 [[profile.ci.overrides]]
 # These qualification tests pass 100,000 UTXOs through JSON-RPC to exercise
 # the node's actual page limit. The cutoff proof can read a full page more
