@@ -255,6 +255,18 @@ where
     resolve_lightwalletd_config_from_raw(load_raw_config(config_path, overrides, environment)?)
 }
 
+/// Loads and validates lightwalletd compatibility configuration from
+/// already-merged file and environment sources without re-reading them.
+pub fn load_lightwalletd_config_from_merged(
+    merged: zinder_runtime::MergedConfig,
+    overrides: LightwalletdConfigOverrides,
+) -> Result<LightwalletdConfig, LightwalletdConfigError> {
+    resolve_lightwalletd_config_from_raw(load_raw_config_from_loader(
+        merged.into_loader(),
+        overrides,
+    )?)
+}
+
 fn load_raw_config<I>(
     config_path: Option<PathBuf>,
     overrides: LightwalletdConfigOverrides,
@@ -263,11 +275,19 @@ fn load_raw_config<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    ConfigLoader::new()
+    let loader = ConfigLoader::new()
+        .with_file(config_path)
+        .with_zinder_env_from_map(environment)?;
+    load_raw_config_from_loader(loader, overrides)
+}
+
+fn load_raw_config_from_loader(
+    loader: ConfigLoader,
+    overrides: LightwalletdConfigOverrides,
+) -> Result<ZinderConfig, ConfigError> {
+    loader
         .with_ops_section(RuntimeService::CompatLightwalletd)?
         .with_security_section()?
-        .with_file(config_path)
-        .with_zinder_env_from_map(environment)?
         .with_override_if("network.name", overrides.network)?
         .with_override_if(
             "compat.serving",

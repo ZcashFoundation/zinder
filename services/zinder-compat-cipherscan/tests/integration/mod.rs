@@ -4,5 +4,3 @@
 )]
 
 mod cipherscan_canonical_end_to_end;
-mod env_var_contract;
-mod runtime_allocator;

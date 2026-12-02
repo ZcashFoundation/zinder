@@ -81,7 +81,13 @@ async fn an_early_exit_or_panic_names_the_task_and_drains_before_exit_one() -> R
                 "{error}"
             );
         }
-        assert_eq!(emit_runtime_error(&error.into()), ExitCode::from(1));
+        assert_eq!(
+            zinder_runtime::emit_runtime_error(
+                RuntimeService::Explorer,
+                &ExplorerConfigError::from(error),
+            ),
+            ExitCode::from(1)
+        );
     }
     Ok(())
 }

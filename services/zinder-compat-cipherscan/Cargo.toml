@@ -44,9 +44,5 @@ zinder-query.workspace = true
 zinder-store.workspace = true
 zinder-testkit.workspace = true
 
-[[bin]]
-name = "zinder-compat-cipherscan"
-path = "src/bin/zinder-compat-cipherscan/main.rs"
-
 [lints]
 workspace = true

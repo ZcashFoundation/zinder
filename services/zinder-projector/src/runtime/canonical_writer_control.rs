@@ -7,15 +7,14 @@ use zinder_core::UnixTimestampMillis;
 use zinder_proto::v1::ingest::{
     AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
     CanonicalEventPageResponse, CanonicalProjectionBuildLease,
-    CanonicalProjectionBuildLeaseResponse, CanonicalWriterStatusRequest,
-    CanonicalWriterStatusResponse, CreateCanonicalOwnerCheckpointRequest,
-    CreateCanonicalOwnerCheckpointResponse, ReadmitCanonicalOwnerCheckpointRequest,
-    ReleaseCanonicalProjectionBuildLeaseRequest, RenewCanonicalProjectionBuildLeaseRequest,
-    canonical_control_client::CanonicalControlClient,
+    CanonicalProjectionBuildLeaseResponse, CanonicalWriterStatusResponse,
+    CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
+    ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
+    RenewCanonicalProjectionBuildLeaseRequest, canonical_control_client::CanonicalControlClient,
 };
 use zinder_runtime::{
-    AuthenticatedChannel, BearerToken, BearerTokenConnectError, bearer_metadata,
-    connect_zinder_grpc_at_startup,
+    AuthenticatedChannel, BearerToken, BearerTokenConnectError, CanonicalWriterStatusClient,
+    bearer_metadata, connect_zinder_grpc_at_startup,
 };
 
 /// Computes a restart-stable canonical retention lease identity unique to this wallet store.
@@ -156,6 +155,7 @@ impl CanonicalRetentionLease {
 #[derive(Clone)]
 pub(crate) struct CanonicalWriterControlClient {
     client: CanonicalControlClient<AuthenticatedChannel>,
+    writer_status: CanonicalWriterStatusClient,
     checkpoint_bearer_token: Option<BearerToken>,
 }
 
@@ -192,6 +192,7 @@ impl CanonicalWriterControlClient {
         checkpoint_bearer_token: Option<&BearerToken>,
     ) -> Self {
         Self {
+            writer_status: CanonicalWriterStatusClient::from_channel(channel.clone()),
             client: CanonicalControlClient::new(channel),
             checkpoint_bearer_token: checkpoint_bearer_token.cloned(),
         }
@@ -201,10 +202,9 @@ impl CanonicalWriterControlClient {
     pub(crate) async fn writer_status(
         &mut self,
     ) -> Result<CanonicalWriterStatusResponse, CanonicalWriterControlError> {
-        self.client
-            .writer_status(CanonicalWriterStatusRequest {})
+        self.writer_status
+            .fetch()
             .await
-            .map(tonic::Response::into_inner)
             .map_err(CanonicalWriterControlError::Status)
     }
 

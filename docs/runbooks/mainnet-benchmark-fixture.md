@@ -41,18 +41,16 @@ or wallet schema needs a new fixture, built by that release.
 - Use a workstation with `gcloud`, `jq`, Python 3, Docker, `curl`, and
   `zstd`, and access to the fixture project.
 - Have the fixture's `fixture.json`.
-- Have Zinder role binaries for the release you will serve with. When the
-  fixture pins binaries in `verified_with_release.binaries`, use exact
-  executables matching those recorded SHA-256 digests. Because
-  `scripts/mainnet-fixture/build-stage.sh` and the guest runner currently
-  require the five named role executables (`zinder-ingest`, `zinder-projector`,
-  `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`) targeting
-  the Ubuntu 24.04 `linux/amd64` (`x86_64-unknown-linux-gnu`) guest rather than
-  invoking `zinder run <role>`, build `linux/amd64` binaries compatible with
-  Ubuntu 24.04's glibc (on non-amd64 hosts or macOS, compile inside a
-  `linux/amd64` `zinder-build-base` container; on a compatible x86-64 Linux
-  host you can run the inner `cargo build` directly) until the staging harness
-  adopts the unified binary:
+- Have the unified `zinder` binary for the release you will serve with (or,
+  when a pinned historical fixture lists legacy per-role executables in
+  `verified_with_release.binaries`, the exact executables matching those
+  recorded SHA-256 digests). `scripts/mainnet-fixture/build-stage.sh` and the
+  guest runner invoke `zinder run <role>` when `bin/zinder` is staged and fall
+  back to legacy standalone role executables when present. Build a `linux/amd64`
+  (`x86_64-unknown-linux-gnu`) binary compatible with Ubuntu 24.04's glibc (on
+  non-amd64 hosts or macOS, compile inside a `linux/amd64` `zinder-build-base`
+  container; on a compatible x86-64 Linux host you can run the inner `cargo
+  build` directly):
 
   ```bash
   docker buildx build --platform linux/amd64 -f deploy/Dockerfile \
@@ -60,11 +58,10 @@ or wallet schema needs a new fixture, built by that release.
   docker run --rm --platform linux/amd64 -v "$PWD:/workspace" -w /workspace \
     zinder-build-base:amd64 cargo build --release --locked \
     --target x86_64-unknown-linux-gnu \
-    -p zinder-ingest -p zinder-projector -p zinder-query \
-    -p zinder-compat-lightwalletd -p zinder-explorer
+    -p zinder --bin zinder
   mkdir -p .tmp/release-binaries/bin
   install -m 0755 \
-    target/x86_64-unknown-linux-gnu/release/{zinder-ingest,zinder-projector,zinder-query,zinder-compat-lightwalletd,zinder-explorer} \
+    target/x86_64-unknown-linux-gnu/release/zinder \
     .tmp/release-binaries/bin/
   ```
 

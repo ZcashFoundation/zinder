@@ -16,8 +16,8 @@ use zinder_runtime::OPS_HEALTHCHECK_TIMEOUT;
 pub(super) async fn probe(addr: SocketAddr) -> eyre::Result<Output> {
     Ok(tokio::time::timeout(
         OPS_HEALTHCHECK_TIMEOUT + Duration::from_secs(2),
-        tokio::process::Command::new(zinder_testkit::bin_exe!("zinder-query"))
-            .arg("grpc-healthcheck")
+        tokio::process::Command::new(zinder_testkit::bin_exe!("zinder"))
+            .args(["run", "query", "grpc-healthcheck"])
             .arg(addr.to_string())
             .kill_on_drop(true)
             .output(),

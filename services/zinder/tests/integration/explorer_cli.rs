@@ -295,14 +295,11 @@ async fn runtime_starts_without_materialized_view_store_and_omits_materialized_v
 }
 
 fn zinder_explorer_command() -> Command {
-    let mut command = Command::new(zinder_testkit::bin_exe!("zinder-explorer"));
-    command.env_clear();
-    command
+    crate::common::zinder_role_command("explorer")
 }
 
 fn zinder_explorer_tokio_command() -> TokioCommand {
-    let mut command = TokioCommand::new(zinder_testkit::bin_exe!("zinder-explorer"));
-    command.env_clear();
+    let mut command = crate::common::zinder_role_tokio_command("explorer");
     command.stdout(Stdio::null()).stderr(Stdio::null());
     command
 }

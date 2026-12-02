@@ -392,6 +392,18 @@ pub fn load_projector_config(
     )?)
 }
 
+/// Loads and validates projector configuration from already-merged file and
+/// environment sources without re-reading them.
+pub fn load_projector_config_from_merged(
+    merged: zinder_runtime::MergedConfig,
+    overrides: ProjectorConfigOverrides,
+) -> Result<ProjectorConfig, ProjectorError> {
+    resolve_projector_config_from_raw(load_raw_projector_config_from_loader(
+        merged.into_loader(),
+        overrides,
+    )?)
+}
+
 /// Loads and validates projector configuration using explicit `ZINDER_*`
 /// environment pairs.
 pub fn load_projector_config_with_env(
@@ -433,9 +445,19 @@ fn load_raw_projector_config(
     overrides: ProjectorConfigOverrides,
     environment: impl IntoIterator<Item = (String, String)>,
 ) -> Result<ZinderConfig, ConfigError> {
-    projector_config_loader()?
+    let loader = ConfigLoader::new()
         .with_file(config_path)
-        .with_zinder_env_from_map(environment)?
+        .with_zinder_env_from_map(environment)?;
+    load_raw_projector_config_from_loader(loader, overrides)
+}
+
+fn load_raw_projector_config_from_loader(
+    loader: ConfigLoader,
+    overrides: ProjectorConfigOverrides,
+) -> Result<ZinderConfig, ConfigError> {
+    loader
+        .with_ops_section(RuntimeService::Projector)?
+        .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_path_if("storage.path", overrides.canonical_path)?
         .with_override_path_if("storage.secondary_path", overrides.canonical_secondary_path)?
@@ -468,12 +490,6 @@ fn load_raw_projector_config(
             overrides.ops_listen_addr.map(|address| address.to_string()),
         )?
         .load()
-}
-
-fn projector_config_loader() -> Result<ConfigLoader, ConfigError> {
-    ConfigLoader::new()
-        .with_ops_section(RuntimeService::Projector)?
-        .with_security_section()
 }
 
 /// Renders the complete accepted config shape without exposing auth material.

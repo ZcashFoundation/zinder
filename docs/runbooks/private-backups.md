@@ -13,7 +13,7 @@ Explorer views rebuild separately from the canonical store in both workflows. Ne
 
 ### Capture a backup
 
-Run `zinder backup create` (or `zinder-projector backup`) from the same build as the running projector, using its configuration (`ZINDER_*` or `--config`) and filesystem user, with access to the loopback control listener, checkpoint token, and checkpoint staging directory. Choose an absent archive path outside the checkpoint staging directory and live stores, using a unique recovery name (1–64 lowercase ASCII letters, digits, or interior hyphens):
+Run `zinder backup create` from the same build as the running projector, using its configuration (`ZINDER_*` or `--config`) and filesystem user, with access to the loopback control listener, checkpoint token, and checkpoint staging directory. Choose an absent archive path outside the checkpoint staging directory and live stores, using a unique recovery name (1–64 lowercase ASCII letters, digits, or interior hyphens):
 
 ```bash
 set -euo pipefail
@@ -128,4 +128,4 @@ zinder snapshot bootstrap-from-snapshot \
 - `--spot-check-blocks` sets the positive random block sample count compared against your validator (default `32`, plus the snapshot boundary).
 - Before writing or downloading payloads, bootstrap verifies the manifest signature, store config (`network`, `raw_blob_policy`, `reorg_window_blocks`, `checkpoint_height`), and file lengths/SHA-256 digests. After cold admission, it attests genesis, network-upgrade schedule, validator tip (at least `reorg_window_blocks` ahead of the snapshot), commitment roots, terminal subtrees, and spot-checked blocks against your validator, generates a fresh `cursor_auth_key`, and atomically publishes `storage.path`.
 
-After bootstrap succeeds, start `zinder serve` / `zinder index` (or `zinder-ingest` + `zinder-projector` for `wallet` and `explorer` presets) normally to follow from the snapshot tip. If `bootstrap-from-snapshot` is interrupted, confirm no snapshot process is running and inspect `<storage.path>` before retrying: if `<storage.path>` was already published, preserve it rather than re-running bootstrap; otherwise remove `<storage.path>.bootstrap.staging` and `<storage.path>.bootstrap.download` so the retry does not fail with `snapshot destination is occupied`.
+After bootstrap succeeds, start `zinder serve` / `zinder index` (or `zinder run ingest` + `zinder run projector` for `wallet` and `explorer` presets) normally to follow from the snapshot tip. If `bootstrap-from-snapshot` is interrupted, confirm no snapshot process is running and inspect `<storage.path>` before retrying: if `<storage.path>` was already published, preserve it rather than re-running bootstrap; otherwise remove `<storage.path>.bootstrap.staging` and `<storage.path>.bootstrap.download` so the retry does not fail with `snapshot destination is occupied`.

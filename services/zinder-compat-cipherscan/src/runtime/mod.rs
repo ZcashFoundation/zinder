@@ -9,9 +9,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
-    HttpListenerLimits, OpsEndpointHandle, Readiness, ReadinessCause, ReadinessState,
-    RuntimeService, StartupPhase, TracingSubscriberError, cancel_on_terminating_signal,
-    connect_zinder_grpc_at_startup, install_tracing_subscriber, serve_http, spawn_ops_endpoint_for,
+    HttpListenerLimits, MergedConfig, OpsEndpointHandle, Readiness, ReadinessCause, ReadinessState,
+    RoleCommand, RoleProcess, RuntimeService, StartupPhase, cancel_on_terminating_signal,
+    connect_zinder_grpc_at_startup, load_role_config, run_role_process, serve_http,
+    spawn_ops_endpoint_for,
 };
 use zinder_source::redact_endpoint_url;
 
@@ -60,9 +61,32 @@ pub struct Cli {
     pub bearer_token_path: Option<PathBuf>,
 }
 
-/// Runs the standalone `zinder-compat-cipherscan` CLI from process arguments.
-pub async fn main_from_env(binary_name: &str) -> ExitCode {
-    dispatch_cli(binary_name, Cli::try_parse(), true).await
+struct CompatCipherscanRole;
+
+impl RoleProcess for CompatCipherscanRole {
+    type Cli = Cli;
+    type Subcommand = ();
+    type Error = CipherscanConfigError;
+
+    const SERVICE: RuntimeService = RuntimeService::CompatCipherscan;
+
+    fn classify(cli: Cli) -> RoleCommand<Cli> {
+        if cli.print_config {
+            return RoleCommand::PrintConfig(cli);
+        }
+        let config_path = cli.config_path.clone();
+        RoleCommand::Serve { cli, config_path }
+    }
+
+    fn render_config(cli: Cli) -> Result<String, CipherscanConfigError> {
+        let config_path = cli.config_path.clone();
+        config::load_cipherscan_config(config_path, cli.into())
+            .and_then(|cipherscan_config| config::cipherscan_config_toml(&cipherscan_config))
+    }
+
+    async fn serve(cli: Cli, merged: MergedConfig) -> Result<(), CipherscanConfigError> {
+        run_standalone_cipherscan(cli, merged).await
+    }
 }
 
 /// Runs this role as the process entry point, owning its tracing subscriber.
@@ -71,32 +95,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    dispatch_cli(binary_name, Cli::try_parse_from(args), true).await
-}
-
-/// Runs this role from explicit arguments using the caller's tracing subscriber.
-pub async fn run_from_args<I, T>(args: I) -> ExitCode
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    dispatch_cli("zinder-compat-cipherscan", Cli::try_parse_from(args), false).await
-}
-
-async fn dispatch_cli(
-    binary_name: &str,
-    parsed: Result<Cli, clap::Error>,
-    owns_process_tracing: bool,
-) -> ExitCode {
-    let cli = match parsed {
-        Ok(cli) => cli,
-        Err(error) => return print_clap_error(&error),
-    };
-    if owns_process_tracing {
-        run_with_process_tracing(binary_name, cli).await
-    } else {
-        run_parsed_cli(cli).await
-    }
+    run_role_process::<CompatCipherscanRole, _, _>(binary_name, args).await
 }
 
 /// Supervises the Cipherscan REST adapter inside a parent runtime such as `zinder serve`.
@@ -113,66 +112,12 @@ pub async fn serve_supervised(
     serve_adapter_with_ops(config, None, readiness, cancel).await
 }
 
-async fn run_with_process_tracing(binary_name: &str, cli: Cli) -> ExitCode {
-    if cli.print_config {
-        if let Err(error) = install_tracing_subscriber() {
-            return emit_tracing_subscriber_error(binary_name, &error);
-        }
-        return run_parsed_cli(cli).await;
-    }
-    let tracing = match zinder_runtime::install_runtime_tracing_subscriber(
-        RuntimeService::CompatCipherscan,
-        cli.config_path.as_deref(),
-    ) {
-        Ok(tracing) => tracing,
-        Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
-    };
-    let exit = run_parsed_cli(cli).await;
-    tracing.shutdown().await;
-    exit
-}
-
-async fn run_parsed_cli(cli: Cli) -> ExitCode {
-    if cli.print_config {
-        return run_print_config(cli);
-    }
-    match run_standalone_cipherscan(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-#[allow(
-    clippy::print_stdout,
-    reason = "--print-config is a structured TOML data dump, not a log event"
-)]
-fn run_print_config(cli: Cli) -> ExitCode {
-    let config_path = cli.config_path.clone();
-    let render_result = config::load_cipherscan_config(config_path, cli.into())
-        .and_then(|cipherscan_config| config::cipherscan_config_toml(&cipherscan_config));
-
-    match render_result {
-        Ok(rendered_toml) => {
-            println!("{rendered_toml}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-async fn run_standalone_cipherscan(cli: Cli) -> Result<(), CipherscanConfigError> {
-    let load_config_phase = StartupPhase::LoadConfig.start();
-    let config_path = cli.config_path.clone();
-    let cipherscan_config = match config::load_cipherscan_config(config_path, cli.into()) {
-        Ok(cfg) => {
-            load_config_phase.complete();
-            cfg
-        }
-        Err(error) => {
-            load_config_phase.fail(&error);
-            return Err(error);
-        }
-    };
+async fn run_standalone_cipherscan(
+    cli: Cli,
+    merged: MergedConfig,
+) -> Result<(), CipherscanConfigError> {
+    let cipherscan_config =
+        load_role_config(|| config::load_cipherscan_config_from_merged(merged, cli.into()))?;
 
     let readiness = Readiness::default();
     readiness.set(ReadinessState::starting());
@@ -307,35 +252,6 @@ async fn shut_down_ops_endpoint(
 async fn drain_readiness_on_cancel(cancel: CancellationToken, readiness: Readiness) {
     cancel.cancelled().await;
     readiness.set(ReadinessState::not_ready(ReadinessCause::ShuttingDown));
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "no tracing subscriber is installed, so stderr is the only channel left"
-)]
-fn emit_tracing_subscriber_error(binary_name: &str, error: &TracingSubscriberError) -> ExitCode {
-    eprintln!("{binary_name}: {error}");
-    ExitCode::FAILURE
-}
-
-fn print_clap_error(error: &clap::Error) -> ExitCode {
-    let exit_code = if error.exit_code() == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
-    };
-    let _ = error.print();
-    exit_code
-}
-
-fn emit_runtime_error(error: &CipherscanConfigError) -> ExitCode {
-    tracing::error!(
-        target: "zinder::compat::cipherscan",
-        event = "cipherscan_adapter_run_failed",
-        error = %error,
-        "Cipherscan-compatible REST adapter failed"
-    );
-    ExitCode::FAILURE
 }
 
 impl From<Cli> for CipherscanConfigOverrides {

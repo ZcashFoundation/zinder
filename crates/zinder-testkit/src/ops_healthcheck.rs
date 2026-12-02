@@ -126,7 +126,7 @@ fn answer(mut stream: TcpStream, response: &[u8]) -> Option<String> {
 /// endpoint from `--addr`, then `ZINDER_OPS__LISTEN_ADDR`, then `[ops]
 /// listen_addr` in the global `--config` file, ignoring the file's other keys
 /// and falling back when the file is missing or not TOML.
-pub fn check_binary_healthcheck(executable: impl AsRef<Path>) -> Result<()> {
+pub fn check_binary_healthcheck(executable: impl AsRef<Path>, prefix_args: &[&str]) -> Result<()> {
     let executable = executable.as_ref();
     let healthy = OpsEndpointStub::start("200 OK", r#"{"status":"ready"}"#)?;
     let unhealthy = OpsEndpointStub::start(
@@ -135,11 +135,18 @@ pub fn check_binary_healthcheck(executable: impl AsRef<Path>) -> Result<()> {
     )?;
     let healthy_addr = healthy.addr().to_string();
 
-    let output = run_healthcheck(executable, &[], &["--addr", &healthy_addr], None)?;
+    let output = run_healthcheck(
+        executable,
+        prefix_args,
+        &[],
+        &["--addr", &healthy_addr],
+        None,
+    )?;
     ensure_exit(executable, &output, 0, "a 200 /readyz")?;
 
     let output = run_healthcheck(
         executable,
+        prefix_args,
         &[],
         &["--addr", &healthy_addr, "--path", "/healthz"],
         None,
@@ -147,10 +154,16 @@ pub fn check_binary_healthcheck(executable: impl AsRef<Path>) -> Result<()> {
     ensure_exit(executable, &output, 0, "a 200 /healthz")?;
 
     let unspecified_env_addr = format!("0.0.0.0:{}", healthy.addr().port());
-    let output = run_healthcheck(executable, &[], &[], Some(&unspecified_env_addr))?;
+    let output = run_healthcheck(
+        executable,
+        prefix_args,
+        &[],
+        &[],
+        Some(&unspecified_env_addr),
+    )?;
     ensure_exit(executable, &output, 0, "ZINDER_OPS__LISTEN_ADDR on 0.0.0.0")?;
 
-    check_config_file_resolution(executable, &healthy, &unhealthy)?;
+    check_config_file_resolution(executable, prefix_args, &healthy, &unhealthy)?;
 
     ensure!(
         healthy.request_lines()
@@ -163,13 +176,14 @@ pub fn check_binary_healthcheck(executable: impl AsRef<Path>) -> Result<()> {
                 "GET /readyz HTTP/1.1",
                 "GET /readyz HTTP/1.1"
             ],
-        "{} healthcheck requested {:?}",
+        "{} {prefix_args:?} healthcheck requested {:?}",
         executable.display(),
         healthy.request_lines()
     );
 
     let output = run_healthcheck(
         executable,
+        prefix_args,
         &[],
         &["--addr", &unhealthy.addr().to_string()],
         Some(&healthy_addr),
@@ -186,6 +200,7 @@ pub fn check_binary_healthcheck(executable: impl AsRef<Path>) -> Result<()> {
     let refused_addr = CLOSED_LOOPBACK_ADDR;
     let output = run_healthcheck(
         executable,
+        prefix_args,
         &[],
         &["--addr", &refused_addr.to_string()],
         None,
@@ -204,6 +219,7 @@ pub fn check_binary_healthcheck(executable: impl AsRef<Path>) -> Result<()> {
 /// times.
 fn check_config_file_resolution(
     executable: &Path,
+    prefix_args: &[&str],
     healthy: &OpsEndpointStub,
     unhealthy: &OpsEndpointStub,
 ) -> Result<()> {
@@ -227,6 +243,7 @@ fn check_config_file_resolution(
 
     let output = run_healthcheck(
         executable,
+        prefix_args,
         &["--config", path_str(&healthy_config)?],
         &[],
         None,
@@ -240,6 +257,7 @@ fn check_config_file_resolution(
 
     let output = run_healthcheck(
         executable,
+        prefix_args,
         &["--config", path_str(&unhealthy_config)?],
         &[],
         Some(&healthy_addr),
@@ -254,6 +272,7 @@ fn check_config_file_resolution(
     for unusable_config in [&not_toml_config, &config_dir.path().join("missing.toml")] {
         let output = run_healthcheck(
             executable,
+            prefix_args,
             &[],
             &[
                 "--config",
@@ -278,10 +297,11 @@ fn path_str(path: &Path) -> Result<&str> {
         .ok_or_else(|| eyre!("{} is not UTF-8", path.display()))
 }
 
-/// Runs `<executable> <global_args> healthcheck <args>` with a cleared
-/// environment, setting only `ZINDER_OPS__LISTEN_ADDR` when given.
+/// Runs `<executable> <prefix_args> <global_args> healthcheck <args>` with a
+/// cleared environment, setting only `ZINDER_OPS__LISTEN_ADDR` when given.
 fn run_healthcheck(
     executable: &Path,
+    prefix_args: &[&str],
     global_args: &[&str],
     args: &[&str],
     ops_listen_addr: Option<&str>,
@@ -289,6 +309,7 @@ fn run_healthcheck(
     let mut command = Command::new(executable);
     command
         .env_clear()
+        .args(prefix_args)
         .args(global_args)
         .arg("healthcheck")
         .args(args);
@@ -297,7 +318,7 @@ fn run_healthcheck(
     }
     command.output().wrap_err_with(|| {
         format!(
-            "run {} {global_args:?} healthcheck {args:?}",
+            "run {} {prefix_args:?} {global_args:?} healthcheck {args:?}",
             executable.display()
         )
     })

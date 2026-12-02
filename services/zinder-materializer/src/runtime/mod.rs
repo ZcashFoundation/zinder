@@ -2,9 +2,7 @@
 
 pub mod config;
 
-use std::{
-    ffi::OsString, net::SocketAddr, path::Path, path::PathBuf, process::ExitCode, sync::Arc,
-};
+use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::{Parser, Subcommand};
 use parking_lot::RwLock;
@@ -13,11 +11,10 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::{NetworkUpgradeActivations, wire::encode_zinder_native_chain_name};
 use zinder_materialized_views::MaterializedViewStore;
 use zinder_runtime::{
-    ComposedReadiness, OpsHealthcheckArgs, OpsServerError, Readiness, ReadinessCause,
-    ReadinessState, RuntimeService, StartupPhase, TracingSubscriberError,
-    cancel_on_terminating_signal, host_cpu_meets_compiled_baseline,
-    host_cpu_meets_pasta_backend_baseline, install_metrics_recorder_for_service,
-    install_tracing_subscriber, section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
+    ComposedReadiness, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, ReadinessCause,
+    ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
+    cancel_on_terminating_signal, install_metrics_recorder_for_service, load_role_config,
+    run_role_process, spawn_ops_endpoint_for,
 };
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreRequirements, RocksDbCanonicalSecondary,
@@ -99,9 +96,40 @@ impl From<Cli> for MaterializerConfigOverrides {
     }
 }
 
-/// Runs the standalone `zinder-materializer` CLI from process arguments.
-pub async fn main_from_env(binary_name: &str) -> ExitCode {
-    dispatch_cli(binary_name, Cli::try_parse()).await
+struct MaterializerRole;
+
+impl RoleProcess for MaterializerRole {
+    type Cli = Cli;
+    type Subcommand = ();
+    type Error = MaterializerRunError;
+
+    const SERVICE: RuntimeService = RuntimeService::Materializer;
+
+    fn classify(mut cli: Cli) -> RoleCommand<Cli> {
+        if let Some(Command::Healthcheck(args)) = cli.command.take() {
+            return RoleCommand::Healthcheck {
+                args,
+                config_path: cli.config_path,
+            };
+        }
+        if cli.print_config {
+            return RoleCommand::PrintConfig(cli);
+        }
+        let config_path = cli.config_path.clone();
+        RoleCommand::Serve { cli, config_path }
+    }
+
+    fn render_config(cli: Cli) -> Result<String, MaterializerRunError> {
+        let config_path = cli.config_path.clone();
+        load_materializer_config(config_path, cli.into())
+            .and_then(|config| materializer_config_toml(&config))
+    }
+
+    async fn serve(cli: Cli, merged: MergedConfig) -> Result<(), MaterializerRunError> {
+        let config =
+            load_role_config(|| config::load_materializer_config_from_merged(merged, cli.into()))?;
+        run_materializer(config).await
+    }
 }
 
 /// Runs this role as the process entry point, owning its tracing subscriber.
@@ -110,72 +138,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    dispatch_cli(binary_name, Cli::try_parse_from(args)).await
-}
-
-async fn dispatch_cli(binary_name: &str, parsed: Result<Cli, clap::Error>) -> ExitCode {
-    let cli = match parsed {
-        Ok(cli) => cli,
-        Err(error) => return print_clap_error(&error),
-    };
-    if let Some(Command::Healthcheck(healthcheck)) = &cli.command {
-        return run_healthcheck(binary_name, healthcheck, cli.config_path.as_deref());
-    }
-    if cli.print_config {
-        if let Err(error) = install_tracing_subscriber() {
-            return emit_tracing_subscriber_error(binary_name, &error);
-        }
-        return run_print_config(cli);
-    }
-    let tracing = match zinder_runtime::install_runtime_tracing_subscriber(
-        RuntimeService::Materializer,
-        cli.config_path.as_deref(),
-    ) {
-        Ok(tracing) => tracing,
-        Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
-    };
-    let exit = run_parsed_cli(cli).await;
-    tracing.shutdown().await;
-    exit
-}
-
-async fn run_parsed_cli(cli: Cli) -> ExitCode {
-    if !host_cpu_meets_compiled_baseline() || !host_cpu_meets_pasta_backend_baseline() {
-        return ExitCode::FAILURE;
-    }
-    let load_config_phase = StartupPhase::LoadConfig.start();
-    let config_path = cli.config_path.clone();
-    let config = match load_materializer_config(config_path, cli.into()) {
-        Ok(config) => {
-            load_config_phase.complete();
-            config
-        }
-        Err(error) => {
-            load_config_phase.fail(&error);
-            return emit_runtime_error(&error);
-        }
-    };
-    match run_materializer(config).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-#[allow(
-    clippy::print_stdout,
-    reason = "--print-config is a structured TOML data dump, not a log event"
-)]
-fn run_print_config(cli: Cli) -> ExitCode {
-    let config_path = cli.config_path.clone();
-    match load_materializer_config(config_path, cli.into())
-        .and_then(|config| materializer_config_toml(&config))
-    {
-        Ok(rendered_toml) => {
-            println!("{rendered_toml}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => emit_runtime_error(&error),
-    }
+    run_role_process::<MaterializerRole, _, _>(binary_name, args).await
 }
 
 /// Runs the materializer until a terminating signal or a fatal error.
@@ -566,56 +529,6 @@ async fn await_worker_task(worker: &'static str, handle: JoinHandle<()>) {
             "materializer worker task did not shut down cleanly"
         );
     }
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "healthcheck runs without a tracing subscriber and reports through its exit code and stderr"
-)]
-fn run_healthcheck(
-    binary_name: &str,
-    healthcheck: &OpsHealthcheckArgs,
-    config_path: Option<&Path>,
-) -> ExitCode {
-    match healthcheck.run(
-        config_path,
-        default_ops_listen_addr(RuntimeService::Materializer),
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{binary_name}: healthcheck failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "no tracing subscriber is installed, so stderr is the only channel left"
-)]
-fn emit_tracing_subscriber_error(binary_name: &str, error: &TracingSubscriberError) -> ExitCode {
-    eprintln!("{binary_name}: {error}");
-    ExitCode::FAILURE
-}
-
-fn print_clap_error(error: &clap::Error) -> ExitCode {
-    let exit_code = if error.exit_code() == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
-    };
-    let _ = error.print();
-    exit_code
-}
-
-fn emit_runtime_error(error: &MaterializerRunError) -> ExitCode {
-    tracing::error!(
-        target: "zinder::materializer",
-        event = "materializer_run_failed",
-        error = %error,
-        "materialized-view writer run failed"
-    );
-    ExitCode::FAILURE
 }
 
 #[cfg(test)]

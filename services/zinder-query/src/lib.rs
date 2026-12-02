@@ -804,35 +804,10 @@ pub(crate) fn record_proxy_outcome<ResponseT>(
     let outcome = match proxy_outcome {
         Ok(_) => zinder_runtime::RpcOutcome::Ok,
         Err(status) => zinder_runtime::RpcOutcome::Error {
-            class: proxy_error_class(Some(status)),
+            class: zinder_runtime::status_error_class(status),
         },
     };
     zinder_runtime::record_rpc_request(QUERY_RPC_METRICS, operation, started_at.elapsed(), outcome);
-}
-
-fn proxy_error_class(error: Option<&tonic::Status>) -> &'static str {
-    let Some(status) = error else {
-        return "none";
-    };
-    match status.code() {
-        tonic::Code::Ok => "none",
-        tonic::Code::Cancelled => "cancelled",
-        tonic::Code::InvalidArgument => "invalid_argument",
-        tonic::Code::DeadlineExceeded => "deadline_exceeded",
-        tonic::Code::NotFound => "not_found",
-        tonic::Code::AlreadyExists => "already_exists",
-        tonic::Code::PermissionDenied => "permission_denied",
-        tonic::Code::ResourceExhausted => "resource_exhausted",
-        tonic::Code::FailedPrecondition => "failed_precondition",
-        tonic::Code::Aborted => "aborted",
-        tonic::Code::OutOfRange => "out_of_range",
-        tonic::Code::Unimplemented => "unimplemented",
-        tonic::Code::Internal => "internal",
-        tonic::Code::Unavailable => "unavailable",
-        tonic::Code::DataLoss => "data_loss",
-        tonic::Code::Unauthenticated => "unauthenticated",
-        tonic::Code::Unknown => "unknown",
-    }
 }
 
 /// Visible-tip block identity bound to one chain epoch.

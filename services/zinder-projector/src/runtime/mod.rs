@@ -8,12 +8,7 @@ mod projector_control;
 pub mod recovery;
 
 use std::{
-    ffi::OsString,
-    net::SocketAddr,
-    num::NonZeroU32,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    sync::Arc,
+    ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf, process::ExitCode, sync::Arc,
     time::Duration,
 };
 
@@ -28,13 +23,12 @@ use zinder_core::{
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
-    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, OpsHealthcheckArgs, OpsServer,
-    OpsServerError, Readiness, ReadinessState, RuntimeService, StartupPhase, StartupPhaseGuard,
-    TracingSubscriberError, cancel_on_terminating_signal, classify_canonical_writer_fence,
-    compare_canonical_writer_fences, converge_on_canonical_writer_fence, expected_writer_fence,
-    host_cpu_meets_compiled_baseline, host_cpu_meets_pasta_backend_baseline,
-    install_metrics_recorder, install_tracing_subscriber, spawn_ops_endpoint,
-    writer_attests_network_upgrade_schedule,
+    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, MergedConfig,
+    OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState, RoleCommand,
+    RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard, cancel_on_terminating_signal,
+    classify_canonical_writer_fence, compare_canonical_writer_fences,
+    converge_on_canonical_writer_fence, expected_writer_fence, install_metrics_recorder,
+    run_role_process, spawn_ops_endpoint, writer_attests_network_upgrade_schedule,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventCursor, CanonicalEventFence,
@@ -162,9 +156,50 @@ impl From<Cli> for ProjectorConfigOverrides {
     }
 }
 
-/// Runs the standalone `zinder-projector` CLI from process arguments.
-pub async fn main_from_env(binary_name: &str) -> ExitCode {
-    dispatch_cli(binary_name, Cli::try_parse(), true).await
+struct ProjectorRole;
+
+impl RoleProcess for ProjectorRole {
+    type Cli = Cli;
+    type Subcommand = recovery::RecoveryCommand;
+    type Error = ProjectorError;
+
+    const SERVICE: RuntimeService = RuntimeService::Projector;
+
+    fn classify(mut cli: Cli) -> RoleCommand<Cli, recovery::RecoveryCommand> {
+        match cli.command.take() {
+            Some(Command::Healthcheck(args)) => RoleCommand::Healthcheck {
+                args,
+                config_path: cli.config_path,
+            },
+            Some(Command::Recovery(subcommand)) if !cli.print_config => {
+                RoleCommand::Subcommand { cli, subcommand }
+            }
+            _ if cli.print_config => RoleCommand::PrintConfig(cli),
+            None => {
+                let config_path = cli.config_path.clone();
+                RoleCommand::Serve { cli, config_path }
+            }
+            Some(Command::Recovery(_)) => RoleCommand::PrintConfig(cli),
+        }
+    }
+
+    fn render_config(cli: Cli) -> Result<String, ProjectorError> {
+        let config_path = cli.config_path.clone();
+        config::load_projector_config(config_path, cli.into())
+            .and_then(|resolved| config::projector_config_toml(&resolved))
+    }
+
+    async fn run_subcommand(
+        binary_name: &str,
+        cli: Cli,
+        subcommand: recovery::RecoveryCommand,
+    ) -> ExitCode {
+        subcommand.run(binary_name, cli).await
+    }
+
+    async fn serve(cli: Cli, merged: MergedConfig) -> Result<(), ProjectorError> {
+        Box::pin(run_projector(cli, merged)).await
+    }
 }
 
 /// Runs this role as the process entry point, owning its tracing subscriber.
@@ -173,113 +208,17 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    dispatch_cli(binary_name, Cli::try_parse_from(args), true).await
+    run_role_process::<ProjectorRole, _, _>(binary_name, args).await
 }
 
-/// Runs this role from explicit arguments using the caller's tracing subscriber.
-pub async fn run_from_args<I, T>(binary_name: &str, args: I) -> ExitCode
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    dispatch_cli(binary_name, Cli::try_parse_from(args), false).await
-}
-
-async fn dispatch_cli(
-    binary_name: &str,
-    parsed: Result<Cli, clap::Error>,
-    owns_process_tracing: bool,
-) -> ExitCode {
-    let mut cli = match parsed {
-        Ok(cli) => cli,
-        Err(error) => return print_clap_error(&error),
-    };
-    let recovery = match cli.command.take() {
-        Some(Command::Healthcheck(healthcheck)) => {
-            return run_healthcheck(binary_name, &healthcheck, cli.config_path.as_deref());
-        }
-        Some(Command::Recovery(command)) => Some(command),
-        None => None,
-    };
-    if owns_process_tracing {
-        run_with_process_tracing(binary_name, cli, recovery).await
-    } else {
-        run_parsed_cli(binary_name, cli, recovery).await
-    }
-}
-
-async fn run_with_process_tracing(
-    binary_name: &str,
-    cli: Cli,
-    recovery: Option<recovery::RecoveryCommand>,
-) -> ExitCode {
-    if cli.print_config || recovery.is_some() {
-        if let Err(error) = install_tracing_subscriber() {
-            return emit_tracing_subscriber_error(binary_name, &error);
-        }
-        return run_parsed_cli(binary_name, cli, recovery).await;
-    }
-    let tracing = match zinder_runtime::install_runtime_tracing_subscriber(
-        RuntimeService::Projector,
-        cli.config_path.as_deref(),
-    ) {
-        Ok(tracing) => tracing,
-        Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
-    };
-    let exit = run_parsed_cli(binary_name, cli, recovery).await;
-    tracing.shutdown().await;
-    exit
-}
-
-async fn run_parsed_cli(
-    binary_name: &str,
-    cli: Cli,
-    recovery: Option<recovery::RecoveryCommand>,
-) -> ExitCode {
-    if !host_cpu_meets_compiled_baseline() {
-        return ExitCode::FAILURE;
-    }
-    if !host_cpu_meets_pasta_backend_baseline() {
-        return ExitCode::FAILURE;
-    }
-    if cli.print_config {
-        return print_config(cli);
-    }
-    if let Some(command) = recovery {
-        return command.run(binary_name, cli).await;
-    }
-    match Box::pin(run_projector(cli)).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => emit_error(&error),
-    }
-}
-
-#[allow(
-    clippy::print_stdout,
-    reason = "--print-config is a structured TOML data dump, not a log event"
-)]
-fn print_config(cli: Cli) -> ExitCode {
-    let config_path = cli.config_path.clone();
-    match config::load_projector_config(config_path, cli.into())
-        .and_then(|resolved| config::projector_config_toml(&resolved))
-    {
-        Ok(rendered) => {
-            println!("{rendered}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => emit_error(&error),
-    }
-}
-
-async fn run_projector(cli: Cli) -> Result<(), ProjectorError> {
+async fn run_projector(cli: Cli, merged: MergedConfig) -> Result<(), ProjectorError> {
     tracing::info!(
         target: "zinder::projector",
         event = "wallet_projector_started",
         "starting wallet projector"
     );
     let load_config = StartupPhase::LoadConfig.start();
-    let config_path = cli.config_path.clone();
-    let config = match config::load_projector_config(config_path, cli.into()) {
+    let config = match config::load_projector_config_from_merged(merged, cli.into()) {
         Ok(config) => config,
         Err(error) => {
             load_config.fail(&error);
@@ -2142,51 +2081,6 @@ fn wallet_row_count(counts: zinder_wallet_projection::WalletProjectionFamilyRowC
         .saturating_add(counts.transparent_address_balance_count)
         .saturating_add(counts.reorg_undo_count)
         .saturating_add(counts.block_hash_by_height_count)
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "the container runtime records the healthcheck's stderr as its failure reason"
-)]
-fn run_healthcheck(
-    binary_name: &str,
-    healthcheck: &OpsHealthcheckArgs,
-    config_path: Option<&Path>,
-) -> ExitCode {
-    let default_listen_addr = zinder_runtime::section_defaults::default_ops_listen_addr(
-        zinder_runtime::RuntimeService::Projector,
-    );
-    match healthcheck.run(config_path, default_listen_addr) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{binary_name}: healthcheck failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "no tracing subscriber is installed, so stderr is the only channel left"
-)]
-fn emit_tracing_subscriber_error(binary_name: &str, error: &TracingSubscriberError) -> ExitCode {
-    eprintln!("{binary_name}: {error}");
-    ExitCode::FAILURE
-}
-
-fn print_clap_error(error: &clap::Error) -> ExitCode {
-    let exit_code = if error.exit_code() == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
-    };
-    let _ = error.print();
-    exit_code
-}
-
-fn emit_error(error: &ProjectorError) -> ExitCode {
-    tracing::error!(target: "zinder::projector", %error, "projector failed");
-    ExitCode::FAILURE
 }
 
 #[cfg(test)]

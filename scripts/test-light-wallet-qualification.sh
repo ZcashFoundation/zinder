@@ -22,9 +22,7 @@ if [[ ${ZINDER_NETWORK:-zcash-regtest} != zcash-regtest ]]; then
 fi
 # Binaries read network.name from --network. The bare key belongs to testkit.
 unset ZINDER_NETWORK
-for binary in zinder-ingest zinder-compat-lightwalletd; do
-  [[ -x "$bin_dir/$binary" ]] || { echo "missing binary: $bin_dir/$binary" >&2; exit 2; }
-done
+[[ -x "$bin_dir/zinder" ]] || { echo "missing binary: $bin_dir/zinder" >&2; exit 2; }
 
 # NEXTEST_ARCHIVE_FILE runs the tests from an archive of the compat package's
 # acceptance tests instead of building them.
@@ -113,7 +111,7 @@ start_candidate() {
     "${ingest_selection[@]}" \
     ZINDER_INGEST_CONTROL__LISTEN_ADDR="127.0.0.1:$port" \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$((port + 1))" \
-    "$bin_dir/zinder-ingest" --network zcash-regtest \
+    "$bin_dir/zinder" run ingest --network zcash-regtest \
       --storage-path "$root/$policy-canonical" >"$root/$policy-ingest.log" 2>&1 &
   pids+=("$!")
   wait_ready "$!" "$((port + 1))" false
@@ -123,7 +121,7 @@ start_candidate() {
     ZINDER_INGEST_CONTROL__ADDR="http://127.0.0.1:$port" \
     ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$((port + 3))" \
-    "$bin_dir/zinder-compat-lightwalletd" --network zcash-regtest \
+    "$bin_dir/zinder" run compat-lightwalletd --network zcash-regtest \
       --listen-addr "127.0.0.1:$((port + 2))" \
       --canonical-primary-path "$root/$policy-canonical" \
       --canonical-secondary-root "$root/$policy-secondary" >"$root/$policy-compat.log" 2>&1 &

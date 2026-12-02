@@ -53,6 +53,7 @@ mod auth;
 mod bind_guard;
 mod browser_transport;
 mod canonical_fence_attestation;
+mod canonical_writer_status;
 mod composed_readiness;
 mod config;
 mod env_var_docs;
@@ -70,6 +71,7 @@ mod public_grpc_health;
 mod public_grpc_server;
 mod readiness;
 mod repeated_field_limits;
+mod role_process;
 mod rpc_metrics;
 mod runtime_supervision;
 mod sections;
@@ -92,9 +94,10 @@ pub use canonical_fence_attestation::{
     compare_canonical_writer_fences, converge_on_canonical_writer_fence, expected_writer_fence,
     refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
+pub use canonical_writer_status::CanonicalWriterStatusClient;
 pub use composed_readiness::{ComposedReadiness, ReadinessInput};
 pub use config::{
-    ConfigError, ConfigLoader, ConfigValue, DISABLED_SENTINEL, NetworkSection,
+    ConfigError, ConfigLoader, ConfigValue, DISABLED_SENTINEL, MergedConfig, NetworkSection,
     REDACTED_PLACEHOLDER, RedactedCidrs, RedactedUrl, SecretInput, Toggle, ZinderConfig,
     discover_schema_leaf_paths, duration_as_millis_u64, load_bearer_token, parse_socket_addr,
     require_field, resolve_optional_bearer_token, validate_optional_path,
@@ -109,7 +112,7 @@ pub use http_listener::{
     DEFAULT_HTTP_WRITE_STALL_TIMEOUT, HttpListenerLimits, serve_http,
 };
 pub use logging::{
-    RuntimeTracing, TracingSubscriberError, install_runtime_tracing_subscriber,
+    RuntimeTracing, TracingSubscriberError, install_runtime_tracing_from_sources,
     install_tracing_subscriber, trace_ingest_control, trace_node_rpc,
 };
 pub use memory_budget::{
@@ -153,7 +156,14 @@ pub use readiness::{
 pub use repeated_field_limits::{
     MethodFieldLimits, RepeatedElementEncoding, RepeatedFieldGuard, RepeatedFieldLimit,
 };
-pub use rpc_metrics::{RpcMetricNames, RpcOutcome, describe_rpc_metrics, record_rpc_request};
+pub use role_process::{
+    RoleCommand, RoleProcess, emit_runtime_error, emit_tracing_subscriber_error,
+    host_cpu_meets_runtime_baseline, load_role_config, print_clap_error, run_role_healthcheck,
+    run_role_process,
+};
+pub use rpc_metrics::{
+    RpcMetricNames, RpcOutcome, describe_rpc_metrics, record_rpc_request, status_error_class,
+};
 pub use runtime_supervision::{
     GRPC_SERVER_CLOSE_TIMEOUT, GRPC_SERVER_DRAIN_TIMEOUT, RuntimeSupervisionError,
     RuntimeTaskFailure, ShutdownRequest, SupervisedGrpcRouter, SupervisedRuntime, SupervisedTasks,

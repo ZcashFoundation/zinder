@@ -152,12 +152,12 @@ async fn supervisor_grpc_healthcheck_preserves_the_proxy_fallback_counter() -> R
     let shutdown = runtime.shutdown_request();
     let supervised = tokio::spawn(runtime.supervise(server, SupervisedTasks::new(), || {}));
     let before = missing_proxy_header_count(ops).await?;
-    let probe = super::grpc_healthcheck::probe(addr).await?;
-    assert!(
-        probe.status.success(),
-        "{}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
+    let probe = zinder_query::runtime::run_process_from_args(
+        "zinder-query",
+        ["zinder-query", "grpc-healthcheck", &addr.to_string()],
+    )
+    .await;
+    assert_eq!(probe, std::process::ExitCode::SUCCESS);
     let after_check = missing_proxy_header_count(ops).await?;
     let mut wallet = WalletQueryClient::connect(format!("http://{addr}")).await?;
     wallet

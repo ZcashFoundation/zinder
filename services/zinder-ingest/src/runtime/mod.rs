@@ -5,12 +5,7 @@ pub mod config;
 pub mod edge_snapshot;
 
 use std::{
-    ffi::OsString,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    sync::Arc,
-    time::Duration,
+    ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration,
 };
 
 use clap::{Parser, Subcommand};
@@ -19,11 +14,10 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations};
 use zinder_runtime::{
-    ComposedReadiness, ConfigError, OpsEndpointHandle, OpsHealthcheckArgs, OpsServerError,
-    Readiness, ReadinessInput, ReadinessState, RuntimeService, StartupPhase,
-    TracingSubscriberError, cancel_on_terminating_signal, host_cpu_meets_compiled_baseline,
-    host_cpu_meets_pasta_backend_baseline, install_tracing_subscriber,
-    section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
+    ComposedReadiness, ConfigError, MergedConfig, OpsEndpointHandle, OpsHealthcheckArgs,
+    OpsServerError, Readiness, ReadinessInput, ReadinessState, RoleCommand, RoleProcess,
+    RuntimeService, StartupPhase, cancel_on_terminating_signal, emit_runtime_error,
+    load_role_config, run_role_process, spawn_ops_endpoint_for,
 };
 use zinder_source::{
     MempoolSource, MempoolSourceAdmissionLimits, MempoolSourceFactory, NodeCapabilities,
@@ -161,9 +155,76 @@ pub enum Command {
     Snapshot(edge_snapshot::SnapshotCommand),
 }
 
-/// Runs the standalone `zinder-ingest` CLI from process arguments.
-pub async fn main_from_env(binary_name: &str) -> ExitCode {
-    dispatch_cli(binary_name, Cli::try_parse(), true).await
+enum IngestSubcommand {
+    Probe,
+    Snapshot(edge_snapshot::SnapshotCommand),
+}
+
+struct IngestRole;
+
+impl RoleProcess for IngestRole {
+    type Cli = Cli;
+    type Subcommand = IngestSubcommand;
+    type Error = IngestConfigError;
+
+    const SERVICE: RuntimeService = RuntimeService::Ingest;
+
+    fn classify(mut cli: Cli) -> RoleCommand<Cli, IngestSubcommand> {
+        match cli.command.take() {
+            Some(Command::Healthcheck(args)) => RoleCommand::Healthcheck {
+                args,
+                config_path: cli.config_path,
+            },
+            Some(Command::Probe) if !cli.print_config => RoleCommand::Subcommand {
+                cli,
+                subcommand: IngestSubcommand::Probe,
+            },
+            Some(Command::Snapshot(command)) if !cli.print_config => RoleCommand::Subcommand {
+                cli,
+                subcommand: IngestSubcommand::Snapshot(command),
+            },
+            _ if cli.print_config => RoleCommand::PrintConfig(cli),
+            None => {
+                let config_path = cli.config_path.clone();
+                RoleCommand::Serve { cli, config_path }
+            }
+            Some(Command::Probe | Command::Snapshot(_)) => RoleCommand::PrintConfig(cli),
+        }
+    }
+
+    fn render_config(cli: Cli) -> Result<String, IngestConfigError> {
+        let overrides = ingest_overrides_with_ops(&cli, cli.ops_listen_addr);
+        print_ingest_config(cli.config_path, overrides)
+    }
+
+    async fn run_subcommand(
+        _binary_name: &str,
+        cli: Cli,
+        subcommand: IngestSubcommand,
+    ) -> ExitCode {
+        let overrides = ingest_overrides_with_ops(&cli, cli.ops_listen_addr);
+        let config_path = cli.config_path;
+        match subcommand {
+            IngestSubcommand::Probe => match run_probe(config_path, overrides).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => emit_runtime_error(RuntimeService::Ingest, &error),
+            },
+            IngestSubcommand::Snapshot(command) => {
+                match Box::pin(edge_snapshot::run(command, config_path, overrides)).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        tracing::error!(%error, "edge snapshot command failed");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        }
+    }
+
+    async fn serve(cli: Cli, merged: MergedConfig) -> Result<(), IngestConfigError> {
+        let overrides = ingest_overrides_with_ops(&cli, cli.ops_listen_addr);
+        Box::pin(run_ingest(merged, overrides)).await
+    }
 }
 
 /// Runs this role as the process entry point, owning its tracing subscriber.
@@ -172,70 +233,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    dispatch_cli(binary_name, Cli::try_parse_from(args), true).await
-}
-
-/// Runs this role from explicit arguments using the caller's tracing subscriber.
-pub async fn run_from_args<I, T>(binary_name: &str, args: I) -> ExitCode
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    dispatch_cli(binary_name, Cli::try_parse_from(args), false).await
-}
-
-async fn dispatch_cli(
-    binary_name: &str,
-    parsed: Result<Cli, clap::Error>,
-    owns_process_tracing: bool,
-) -> ExitCode {
-    let cli = match parsed {
-        Ok(cli) => cli,
-        Err(error) => return print_clap_error(&error),
-    };
-    if let Some(Command::Healthcheck(healthcheck)) = &cli.command {
-        return run_healthcheck(binary_name, healthcheck, cli.config_path.as_deref());
-    }
-    if owns_process_tracing {
-        run_with_process_tracing(binary_name, cli).await
-    } else {
-        run_parsed_cli(cli).await
-    }
-}
-
-async fn run_with_process_tracing(binary_name: &str, cli: Cli) -> ExitCode {
-    if cli.print_config || cli.command.is_some() {
-        if let Err(error) = install_tracing_subscriber() {
-            return emit_tracing_subscriber_error(binary_name, &error);
-        }
-        return run_parsed_cli(cli).await;
-    }
-    let tracing = match zinder_runtime::install_runtime_tracing_subscriber(
-        RuntimeService::Ingest,
-        cli.config_path.as_deref(),
-    ) {
-        Ok(tracing) => tracing,
-        Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
-    };
-    let exit = run_parsed_cli(cli).await;
-    tracing.shutdown().await;
-    exit
-}
-
-async fn run_parsed_cli(cli: Cli) -> ExitCode {
-    if !host_cpu_meets_compiled_baseline() {
-        return ExitCode::FAILURE;
-    }
-
-    if !host_cpu_meets_pasta_backend_baseline() {
-        return ExitCode::FAILURE;
-    }
-
-    if cli.print_config {
-        return run_print_config(&cli);
-    }
-
-    Box::pin(run_runtime(cli)).await
+    run_role_process::<IngestRole, _, _>(binary_name, args).await
 }
 
 #[allow(
@@ -293,7 +291,7 @@ async fn run_probe(
 }
 
 async fn run_ingest(
-    config_path: Option<PathBuf>,
+    merged: MergedConfig,
     overrides: IngestConfigOverrides,
 ) -> Result<(), IngestConfigError> {
     tracing::info!(
@@ -301,9 +299,8 @@ async fn run_ingest(
         event = "ingest_started",
         "starting ingest"
     );
-    let load_config_phase = StartupPhase::LoadConfig.start();
-    let command_config = config::load_ingest_config(config_path, overrides)?;
-    load_config_phase.complete();
+    let command_config =
+        load_role_config(|| config::load_ingest_config_from_merged(merged, overrides))?;
     let readiness = Readiness::default();
     let termination = CancellationToken::new();
     let _signal_handle = cancel_on_terminating_signal(termination.clone());
@@ -1612,97 +1609,6 @@ fn spawn_upstream_health_probe_for(
         nodes.has_fallbacks().then(|| nodes.subscribe_switches()),
         cancel,
     ))
-}
-
-#[allow(
-    clippy::print_stdout,
-    reason = "--print-config is a structured TOML data dump, not a log event"
-)]
-fn run_print_config(cli: &Cli) -> ExitCode {
-    let overrides = ingest_overrides_with_ops(cli, cli.ops_listen_addr);
-    let render_outcome = print_ingest_config(cli.config_path.clone(), overrides);
-
-    match render_outcome {
-        Ok(rendered_toml) => {
-            println!("{rendered_toml}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-async fn run_runtime(cli: Cli) -> ExitCode {
-    let ops_listen_addr_override = cli.ops_listen_addr;
-    let overrides = ingest_overrides_with_ops(&cli, ops_listen_addr_override);
-    let config_path = cli.config_path.clone();
-    let runtime_outcome = match cli.command {
-        Some(Command::Probe) => run_probe(config_path, overrides).await,
-        Some(Command::Healthcheck(healthcheck)) => {
-            return run_healthcheck("zinder-ingest", &healthcheck, config_path.as_deref());
-        }
-        Some(Command::Snapshot(command)) => {
-            return match Box::pin(edge_snapshot::run(command, config_path, overrides)).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    tracing::error!(%error, "edge snapshot command failed");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        None => Box::pin(run_ingest(config_path, overrides)).await,
-    };
-
-    match runtime_outcome {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => emit_runtime_error(&error),
-    }
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "the container runtime records the healthcheck's stderr as its failure reason"
-)]
-fn run_healthcheck(
-    binary_name: &str,
-    healthcheck: &OpsHealthcheckArgs,
-    config_path: Option<&Path>,
-) -> ExitCode {
-    match healthcheck.run(config_path, default_ops_listen_addr(RuntimeService::Ingest)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{binary_name}: healthcheck failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "no tracing subscriber is installed, so stderr is the only channel left"
-)]
-fn emit_tracing_subscriber_error(binary_name: &str, error: &TracingSubscriberError) -> ExitCode {
-    eprintln!("{binary_name}: {error}");
-    ExitCode::FAILURE
-}
-
-fn print_clap_error(error: &clap::Error) -> ExitCode {
-    let exit_code = if error.exit_code() == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
-    };
-    let _ = error.print();
-    exit_code
-}
-
-fn emit_runtime_error(error: &IngestConfigError) -> ExitCode {
-    tracing::error!(
-        target: "zinder::ingest",
-        event = "ingest_run_failed",
-        error = %error,
-        "ingest run failed"
-    );
-    ExitCode::FAILURE
 }
 
 fn ingest_overrides_with_ops(

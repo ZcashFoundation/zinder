@@ -2441,26 +2441,56 @@ fn assert_compose_legacy_transactions_fails_closed(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let token_path = temporary_root.join("fixture.token");
     std::fs::write(&token_path, "fixture-token\n")?;
-    let printed = crate::common::zinder_ingest_command()
-        .args(["--print-config"])
-        .env("ZINDER_STORAGE__RAW_BLOB_POLICY", "transactions")
-        .env("ZINDER_INGEST__RUN_OVERRIDES__COVERAGE", "wallet-serving")
-        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
-        .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232")
-        .env("ZINDER_STORAGE__PATH", store_path)
-        .env("ZINDER_INGEST_CONTROL__LISTEN_ADDR", "127.0.0.1:9100")
-        .env("ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH", &token_path)
-        .env(
-            "ZINDER_INGEST_CONTROL__CHECKPOINT_BEARER_TOKEN_PATH",
-            &token_path,
-        )
-        .output()?;
-    assert!(!printed.status.success(), "{printed:?}");
-    let stderr = String::from_utf8(printed.stderr)?;
+    let store_path_str = store_path
+        .to_str()
+        .ok_or("store path is not valid UTF-8")?
+        .to_owned();
+    let token_path_str = token_path
+        .to_str()
+        .ok_or("token path is not valid UTF-8")?
+        .to_owned();
+    let error = zinder_ingest::runtime::load_ingest_config_with_env(
+        None,
+        zinder_ingest::runtime::IngestConfigOverrides::default(),
+        [
+            (
+                "ZINDER_STORAGE__RAW_BLOB_POLICY".to_owned(),
+                "transactions".to_owned(),
+            ),
+            (
+                "ZINDER_INGEST__RUN_OVERRIDES__COVERAGE".to_owned(),
+                "wallet-serving".to_owned(),
+            ),
+            (
+                "ZINDER_NETWORK__NAME".to_owned(),
+                "zcash-regtest".to_owned(),
+            ),
+            (
+                "ZINDER_NODE__JSON_RPC_ADDR".to_owned(),
+                "http://127.0.0.1:18232".to_owned(),
+            ),
+            ("ZINDER_STORAGE__PATH".to_owned(), store_path_str),
+            (
+                "ZINDER_INGEST_CONTROL__LISTEN_ADDR".to_owned(),
+                "127.0.0.1:9100".to_owned(),
+            ),
+            (
+                "ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH".to_owned(),
+                token_path_str.clone(),
+            ),
+            (
+                "ZINDER_INGEST_CONTROL__CHECKPOINT_BEARER_TOKEN_PATH".to_owned(),
+                token_path_str,
+            ),
+        ],
+    )
+    .err()
+    .ok_or("legacy transactions raw_blob_policy must fail closed")?;
+    let rendered = error.to_string();
     assert!(
-        stderr.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
-            && stderr.contains("expected `none` or `all`"),
-        "{stderr}"
+        rendered.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
+            && rendered.contains("expected `none` or `all`"),
+        "{rendered}"
     );
     Ok(())
 }
@@ -2532,5 +2562,80 @@ async fn legacy_transactions_compose_override_fails_closed_and_binary_mismatch_i
         source.chain_segment_requests.load(Ordering::SeqCst),
         construction_requests
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_block_canonical_store_rejects_reopening_with_mismatched_raw_blob_retention()
+-> Result<(), Box<dyn std::error::Error>> {
+    let activations = regtest_activations();
+    let source =
+        MultiBlockConstructionSource::build_with_transactions(2, &activations, |_| Ok(Vec::new()))?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+
+    for (initial, mismatched, expected_words) in [
+        (
+            RawBlobRetention::None,
+            RawBlobRetention::All,
+            ("none", "all"),
+        ),
+        (
+            RawBlobRetention::All,
+            RawBlobRetention::None,
+            ("all", "none"),
+        ),
+    ] {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        let initial_config = CanonicalWriterConfig {
+            raw_blob_retention: initial,
+            ..multi_block_writer_config(store_path, Arc::clone(&activations), false)
+        };
+        let store = admit_canonical_store(
+            &source,
+            Arc::clone(&activations),
+            &initial_config,
+            &readiness,
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(store.raw_blob_retention(), initial);
+        drop(store);
+
+        let mismatched_config = CanonicalWriterConfig {
+            raw_blob_retention: mismatched,
+            ..initial_config.clone()
+        };
+        let rejected = admit_canonical_store(
+            &source,
+            Arc::clone(&activations),
+            &mismatched_config,
+            &readiness,
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .ok_or("mismatched raw_blob_retention must fail closed")?;
+        assert!(
+            matches!(
+                &rejected,
+                CanonicalWriterError::Store(CanonicalStoreError::AdmissionRefused { reason, .. })
+                    if reason.contains("raw blob retention")
+                        && reason.contains(expected_words.0)
+                        && reason.contains(expected_words.1)
+            ),
+            "{rejected}"
+        );
+
+        let reopened = admit_canonical_store(
+            &source,
+            Arc::clone(&activations),
+            &initial_config,
+            &readiness,
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(reopened.raw_blob_retention(), initial);
+    }
     Ok(())
 }

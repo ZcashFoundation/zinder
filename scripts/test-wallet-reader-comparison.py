@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -23,9 +24,14 @@ def main():
             "metrics": [{"name": "verified payload bytes", "pointer": "/totals/bytes",
                          "direction": "higher_is_better", "tolerance_absolute": 0}],
         }))
+        baseline_reader = root / "zinder-baseline"
+        try:
+            os.link(args.reader, baseline_reader)
+        except OSError:
+            shutil.copy2(args.reader, baseline_reader)
         output = root / "results"
         command = [sys.executable, Path(__file__).with_name("compare-wallet-readers.py"),
-                   "--baseline", args.reader, "--candidate", args.reader, "--bench", args.bench,
+                   "--baseline", str(baseline_reader), "--candidate", args.reader, "--bench", args.bench,
                    "--writer", args.writer, "--output", str(output), "--policy", str(policy),
                    "--blocks", "32", "--width", "4", "--pairs", "2", "--clients", "2",
                    "--repetitions", "4"]

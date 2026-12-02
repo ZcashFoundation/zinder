@@ -9,10 +9,11 @@ use std::{
 use eyre::{Result, WrapErr as _, ensure, eyre};
 
 /// Fails unless the repository removes legacy `deploy/config/` files and the
-/// service binary resolves container listener and public-bind environment
+/// service command resolves container listener and public-bind environment
 /// variables through `--print-config`.
 pub fn check_release_image_config(
     executable: impl AsRef<Path>,
+    prefix_args: &[&str],
     listeners: &[(&str, &str)],
     required_env: &[(&str, &str)],
 ) -> Result<()> {
@@ -45,12 +46,18 @@ pub fn check_release_image_config(
                 .iter()
                 .map(|(env_key, env_val)| (env_key.as_str(), env_val.as_str())),
         )
+        .args(prefix_args)
         .args(["--print-config"])
         .output()
-        .wrap_err_with(|| format!("run {} --print-config", executable.display()))?;
+        .wrap_err_with(|| {
+            format!(
+                "run {} {prefix_args:?} --print-config",
+                executable.display()
+            )
+        })?;
     ensure!(
         output.status.success(),
-        "{} --print-config failed: {}",
+        "{} {prefix_args:?} --print-config failed: {}",
         executable.display(),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -58,7 +65,7 @@ pub fn check_release_image_config(
     for expected_line in &expected_lines {
         ensure!(
             rendered.contains(expected_line.as_str()),
-            "{} did not resolve {expected_line}: {rendered}",
+            "{} {prefix_args:?} did not resolve {expected_line}: {rendered}",
             executable.display()
         );
     }

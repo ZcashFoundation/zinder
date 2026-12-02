@@ -786,10 +786,14 @@ pub(crate) fn apply_following_canonical_control_command(
             observed_at,
             reply,
         } => {
-            append_mempool_event(store, event, observed_at, reply);
+            if !reply.is_closed() {
+                send_store_control_response(reply, store.append_mempool_event(*event, observed_at));
+            }
         }
         CanonicalControlCommand::AppendMempoolEvents { events, reply } => {
-            append_mempool_events(store, events, reply);
+            if !reply.is_closed() {
+                send_store_control_response(reply, store.append_mempool_events(events));
+            }
         }
         CanonicalControlCommand::CommitTreeStateStride { stride, reply } => {
             commit_tree_state_stride(store, &stride, reply);
@@ -801,7 +805,10 @@ pub(crate) fn apply_following_canonical_control_command(
             budget,
             reply,
         } => {
-            prune_mempool_events(store, now, retention, budget, reply);
+            send_store_control_response(
+                reply,
+                store.advance_mempool_event_retention(now, retention, budget),
+            );
             return CanonicalControlScheduling::YieldToCanonical;
         }
         CanonicalControlCommand::CreateOwnerCheckpoint {
@@ -887,44 +894,37 @@ pub(crate) fn answer_canonical_control_read(
             from_cursor,
             max_events,
             reply,
-        } => {
-            read_ingest_event_page(store, from_cursor.as_deref(), max_events, reply);
-        }
+        } => send_control_response(
+            reply,
+            ingest_event_page_response(store, from_cursor.as_deref(), max_events),
+        ),
         CanonicalControlCommand::MempoolEventPage {
             from_cursor,
             max_events,
             reply,
-        } => {
-            read_mempool_event_page(store, from_cursor.as_deref(), max_events, reply);
-        }
+        } => send_control_response(
+            reply,
+            mempool_event_page_response(store, from_cursor.as_deref(), max_events),
+        ),
         CanonicalControlCommand::ResolveMempoolEventStart { start, reply } => {
-            resolve_mempool_event_start(store, &start, reply);
+            send_store_control_response(reply, store.open_mempool_event_stream(&start));
         }
         CanonicalControlCommand::BeginMempoolSnapshot { cursor, reply } => {
-            begin_mempool_snapshot(store, &cursor, reply);
+            send_store_control_response(reply, store.begin_mempool_snapshot(&cursor));
         }
         CanonicalControlCommand::EncodeMempoolSnapshotNextCursor {
             events_resume_anchor,
             after_transaction_id,
             reply,
-        } => {
-            encode_mempool_snapshot_next_cursor(
-                store,
-                events_resume_anchor,
-                after_transaction_id,
-                reply,
-            );
-        }
+        } => send_store_control_response(
+            reply,
+            store.encode_mempool_snapshot_next_cursor(events_resume_anchor, after_transaction_id),
+        ),
         CanonicalControlCommand::EventPage { request, reply } => {
             send_control_response(reply, event_page_response(store, &request));
         }
         CanonicalControlCommand::OwnerCheckpointReadmission { target, reply } => {
-            send_control_response(
-                reply,
-                store
-                    .owner_checkpoint_readmission(&target)
-                    .map_err(|error| map_store_error(&error)),
-            );
+            send_store_control_response(reply, store.owner_checkpoint_readmission(&target));
         }
         write @ (CanonicalControlCommand::AppendMempoolEvent { .. }
         | CanonicalControlCommand::AppendMempoolEvents { .. }
@@ -986,28 +986,18 @@ pub(crate) fn apply_parked_canonical_control_command(
                 }),
             );
         }
-        CanonicalControlCommand::AppendMempoolEvent { reply, .. } => {
-            send_control_response(reply, Err(halt.status()));
-        }
+        CanonicalControlCommand::AppendMempoolEvent { reply, .. } => refuse_parked(reply, halt),
         CanonicalControlCommand::AppendMempoolEvents { reply, .. }
-        | CanonicalControlCommand::MempoolEventPage { reply, .. } => {
-            send_control_response(reply, Err(halt.status()));
-        }
+        | CanonicalControlCommand::MempoolEventPage { reply, .. } => refuse_parked(reply, halt),
         CanonicalControlCommand::ResolveMempoolEventStart { reply, .. } => {
-            send_control_response(reply, Err(halt.status()));
+            refuse_parked(reply, halt);
         }
-        CanonicalControlCommand::BeginMempoolSnapshot { reply, .. } => {
-            send_control_response(reply, Err(halt.status()));
-        }
+        CanonicalControlCommand::BeginMempoolSnapshot { reply, .. } => refuse_parked(reply, halt),
         CanonicalControlCommand::EncodeMempoolSnapshotNextCursor { reply, .. } => {
-            send_control_response(reply, Err(halt.status()));
+            refuse_parked(reply, halt);
         }
-        CanonicalControlCommand::PruneMempoolEvents { reply, .. } => {
-            send_control_response(reply, Err(halt.status()));
-        }
-        CanonicalControlCommand::CommitTreeStateStride { reply, .. } => {
-            send_control_response(reply, Err(halt.status()));
-        }
+        CanonicalControlCommand::PruneMempoolEvents { reply, .. } => refuse_parked(reply, halt),
+        CanonicalControlCommand::CommitTreeStateStride { reply, .. } => refuse_parked(reply, halt),
         command @ (CanonicalControlCommand::ChainEpoch { .. }
         | CanonicalControlCommand::IngestEventPage { .. }
         | CanonicalControlCommand::EventPage { .. }
@@ -1021,136 +1011,36 @@ pub(crate) fn apply_parked_canonical_control_command(
     }
 }
 
-fn read_ingest_event_page(
-    store: &RocksDbCanonicalStore,
-    from_cursor: Option<&[u8]>,
-    max_events: NonZeroU32,
-    reply: oneshot::Sender<Result<CanonicalIngestEventPage, Status>>,
-) {
-    send_control_response(
-        reply,
-        ingest_event_page_response(store, from_cursor, max_events),
-    );
-}
-
-fn append_mempool_event(
-    store: &RocksDbCanonicalStore,
-    event: Box<MempoolEvent>,
-    observed_at: UnixTimestampMillis,
-    reply: oneshot::Sender<Result<MempoolEventEnvelope, Status>>,
-) {
-    if reply.is_closed() {
-        return;
-    }
-    send_control_response(
-        reply,
-        store
-            .append_mempool_event(*event, observed_at)
-            .map_err(|error| map_store_error(&error)),
-    );
-}
-
-fn append_mempool_events(
-    store: &RocksDbCanonicalStore,
-    events: Vec<(MempoolEvent, UnixTimestampMillis)>,
-    reply: oneshot::Sender<Result<Vec<MempoolEventEnvelope>, Status>>,
-) {
-    if reply.is_closed() {
-        return;
-    }
-    send_control_response(
-        reply,
-        store
-            .append_mempool_events(events)
-            .map_err(|error| map_store_error(&error)),
-    );
-}
-
-fn read_mempool_event_page(
-    store: &RocksDbCanonicalStore,
-    from_cursor: Option<&[u8]>,
-    max_events: NonZeroU32,
-    reply: oneshot::Sender<Result<Vec<MempoolEventEnvelope>, Status>>,
-) {
-    send_control_response(
-        reply,
-        mempool_event_page_response(store, from_cursor, max_events),
-    );
-}
-
-fn resolve_mempool_event_start(
-    store: &RocksDbCanonicalStore,
-    start: &EventStreamStartPosition,
-    reply: oneshot::Sender<Result<CanonicalMempoolEventStreamStart, Status>>,
-) {
-    send_control_response(
-        reply,
-        store
-            .open_mempool_event_stream(start)
-            .map_err(|error| map_store_error(&error)),
-    );
-}
-
-fn begin_mempool_snapshot(
-    store: &RocksDbCanonicalStore,
-    cursor: &[u8],
-    reply: oneshot::Sender<Result<CanonicalMempoolSnapshotStart, Status>>,
-) {
-    send_control_response(
-        reply,
-        store
-            .begin_mempool_snapshot(cursor)
-            .map_err(|error| map_store_error(&error)),
-    );
-}
-
-fn encode_mempool_snapshot_next_cursor(
-    store: &RocksDbCanonicalStore,
-    events_resume_anchor: Option<MempoolEventPosition>,
-    after_transaction_id: zinder_core::TransactionId,
-    reply: oneshot::Sender<Result<StreamCursorTokenV1, Status>>,
-) {
-    send_control_response(
-        reply,
-        store
-            .encode_mempool_snapshot_next_cursor(events_resume_anchor, after_transaction_id)
-            .map_err(|error| map_store_error(&error)),
-    );
-}
-
-fn prune_mempool_events(
-    store: &RocksDbCanonicalStore,
-    now: UnixTimestampMillis,
-    retention: MempoolEventRetentionConfig,
-    budget: MempoolEventRetentionStepBudget,
-    reply: oneshot::Sender<Result<MempoolEventRetentionStepOutcome, Status>>,
-) {
-    send_control_response(
-        reply,
-        store
-            .advance_mempool_event_retention(now, retention, budget)
-            .map_err(|error| map_store_error(&error)),
-    );
-}
-
 fn commit_tree_state_stride(
     store: &RocksDbCanonicalStore,
     stride: &zinder_store::DensifiedTreeStateStride,
     reply: oneshot::Sender<Result<TreeStateStrideCommit, Status>>,
 ) {
-    send_control_response(
-        reply,
-        store
-            .commit_tree_state_stride(stride)
-            .inspect(|_| store.record_resource_gauges())
-            .map_err(|error| {
-                if matches!(error, CanonicalStoreError::TreeStateStrideMismatch { .. }) {
-                    Status::data_loss(error.to_string())
-                } else {
-                    map_store_error(&error)
-                }
-            }),
-    );
+    let outcome = store
+        .commit_tree_state_stride(stride)
+        .inspect(|_| store.record_resource_gauges())
+        .map_err(|error| {
+            if matches!(error, CanonicalStoreError::TreeStateStrideMismatch { .. }) {
+                Status::data_loss(error.to_string())
+            } else {
+                map_store_error(&error)
+            }
+        });
+    send_control_response(reply, outcome);
+}
+
+fn refuse_parked<ResponseMessage>(
+    reply: oneshot::Sender<Result<ResponseMessage, Status>>,
+    halt: ParkedWriterHalt,
+) {
+    send_control_response(reply, Err(halt.status()));
+}
+
+fn send_store_control_response<ResponseMessage>(
+    reply: oneshot::Sender<Result<ResponseMessage, Status>>,
+    outcome: Result<ResponseMessage, CanonicalStoreError>,
+) {
+    send_control_response(reply, outcome.map_err(|error| map_store_error(&error)));
 }
 
 fn send_control_response<ResponseMessage>(
@@ -1218,6 +1108,38 @@ impl CanonicalControlGrpcAdapter {
             .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES);
         InterceptedService::new(server, interceptor)
     }
+
+    fn verify_checkpoint_capability(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> Result<(), Status> {
+        let checkpoint_bearer_token = self.checkpoint_bearer_token.as_ref().ok_or_else(|| {
+            Status::unauthenticated("canonical owner checkpoint capability is not configured")
+        })?;
+        checkpoint_bearer_token.verify_bearer_metadata(
+            metadata.get("x-zinder-checkpoint-authorization"),
+            "x-zinder-checkpoint-authorization",
+        )
+    }
+
+    async fn spawn_cold_checkpoint_admission(
+        &self,
+        target: PathBuf,
+        admission: CanonicalOwnerCheckpointAdmission,
+        task_error: &'static str,
+    ) -> Result<CanonicalOwnerCheckpointEvidence, Status> {
+        let admission_resource_budget = self.checkpoint_admission_resource_budget;
+        tokio::task::spawn_blocking(move || {
+            RocksDbCanonicalStore::cold_admit_owner_checkpoint(
+                target,
+                &admission,
+                admission_resource_budget,
+            )
+        })
+        .await
+        .map_err(|_| Status::internal(task_error))?
+        .map_err(|error| map_store_error(&error))
+    }
 }
 
 #[tonic::async_trait]
@@ -1252,13 +1174,7 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
         &self,
         request: Request<CreateCanonicalOwnerCheckpointRequest>,
     ) -> Result<Response<CreateCanonicalOwnerCheckpointResponse>, Status> {
-        let checkpoint_bearer_token = self.checkpoint_bearer_token.as_ref().ok_or_else(|| {
-            Status::unauthenticated("canonical owner checkpoint capability is not configured")
-        })?;
-        checkpoint_bearer_token.verify_bearer_metadata(
-            request.metadata().get("x-zinder-checkpoint-authorization"),
-            "x-zinder-checkpoint-authorization",
-        )?;
+        self.verify_checkpoint_capability(request.metadata())?;
         let request = request.into_inner();
         let candidate_id = request.candidate_id;
         let expected_fence = request
@@ -1267,26 +1183,21 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
         let target = self
             .checkpoint_staging_root
             .resolve_candidate(&candidate_id, &request.staging_root_binding)?;
-        let physical_checkpoint = self
-            .handle
-            .create_owner_checkpoint_physical(candidate_id, target, expected_fence)
-            .await?;
         let CanonicalPhysicalCheckpoint {
             candidate_id,
             target,
             admission,
-        } = physical_checkpoint;
-        let admission_resource_budget = self.checkpoint_admission_resource_budget;
-        let evidence = tokio::task::spawn_blocking(move || {
-            RocksDbCanonicalStore::cold_admit_owner_checkpoint(
+        } = self
+            .handle
+            .create_owner_checkpoint_physical(candidate_id, target, expected_fence)
+            .await?;
+        let evidence = self
+            .spawn_cold_checkpoint_admission(
                 target,
-                &admission,
-                admission_resource_budget,
+                admission,
+                "canonical checkpoint cold admission task failed",
             )
-        })
-        .await
-        .map_err(|_| Status::internal("canonical checkpoint cold admission task failed"))?
-        .map_err(|error| map_store_error(&error))?;
+            .await?;
         Ok(Response::new(owner_checkpoint_response(
             candidate_id,
             &evidence,
@@ -1297,13 +1208,7 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
         &self,
         request: Request<ReadmitCanonicalOwnerCheckpointRequest>,
     ) -> Result<Response<CreateCanonicalOwnerCheckpointResponse>, Status> {
-        let checkpoint_bearer_token = self.checkpoint_bearer_token.as_ref().ok_or_else(|| {
-            Status::unauthenticated("canonical owner checkpoint capability is not configured")
-        })?;
-        checkpoint_bearer_token.verify_bearer_metadata(
-            request.metadata().get("x-zinder-checkpoint-authorization"),
-            "x-zinder-checkpoint-authorization",
-        )?;
+        self.verify_checkpoint_capability(request.metadata())?;
         let request = request.into_inner();
         if request.expected_database_identity.is_empty()
             || request.expected_database_identity.len() > 256
@@ -1323,17 +1228,13 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
             .handle
             .owner_checkpoint_readmission(target.clone())
             .await?;
-        let admission_resource_budget = self.checkpoint_admission_resource_budget;
-        let evidence = tokio::task::spawn_blocking(move || {
-            RocksDbCanonicalStore::cold_admit_owner_checkpoint(
+        let evidence = self
+            .spawn_cold_checkpoint_admission(
                 target,
-                &admission,
-                admission_resource_budget,
+                admission,
+                "canonical checkpoint cold re-admission task failed",
             )
-        })
-        .await
-        .map_err(|_| Status::internal("canonical checkpoint cold re-admission task failed"))?
-        .map_err(|error| map_store_error(&error))?;
+            .await?;
         verify_owner_checkpoint_readmission(
             &evidence,
             &request.expected_database_identity,

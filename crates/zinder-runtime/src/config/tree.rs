@@ -250,6 +250,24 @@ impl ConfigTree {
         insert_segments(root_map, &segments, leaf, dotted_key)
     }
 
+    pub(crate) fn insert_default_path(
+        &mut self,
+        dotted_key: &str,
+        primitive: PrimitiveValue,
+    ) -> Result<(), ConfigError> {
+        let segments: Vec<&str> = dotted_key.split('.').collect();
+        if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
+            return Err(ConfigError::invalid(format!(
+                "invalid configuration key path `{dotted_key}`"
+            )));
+        }
+        let leaf = ConfigNode::Default(primitive);
+        let ConfigNode::Table(ref mut root_map) = self.root else {
+            return Err(ConfigError::invalid("configuration root must be a table"));
+        };
+        insert_default_segments(root_map, &segments, leaf, dotted_key)
+    }
+
     pub(crate) fn merge_toml_file(&mut self, path: &Path) -> Result<(), ConfigError> {
         let raw_toml = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
             path: path.to_path_buf(),
@@ -347,6 +365,39 @@ fn insert_segments(
         None => {
             let mut nested = BTreeMap::new();
             insert_segments(&mut nested, rest, leaf, full_path)?;
+            let _inserted = table.insert(first.to_owned(), ConfigNode::Table(nested));
+            Ok(())
+        }
+    }
+}
+
+fn insert_default_segments(
+    table: &mut BTreeMap<String, ConfigNode>,
+    segments: &[&str],
+    leaf: ConfigNode,
+    full_path: &str,
+) -> Result<(), ConfigError> {
+    let Some((&first, rest)) = segments.split_first() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        return match table.get(first) {
+            Some(existing @ ConfigNode::Table(_)) => {
+                Err(table_leaf_conflict(full_path, existing, &leaf))
+            }
+            Some(_) => Ok(()),
+            None => {
+                let _inserted = table.insert(first.to_owned(), leaf);
+                Ok(())
+            }
+        };
+    }
+    match table.get_mut(first) {
+        Some(ConfigNode::Table(nested)) => insert_default_segments(nested, rest, leaf, full_path),
+        Some(existing) => Err(table_leaf_conflict(full_path, existing, &leaf)),
+        None => {
+            let mut nested = BTreeMap::new();
+            insert_default_segments(&mut nested, rest, leaf, full_path)?;
             let _inserted = table.insert(first.to_owned(), ConfigNode::Table(nested));
             Ok(())
         }

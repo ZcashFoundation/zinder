@@ -182,6 +182,15 @@ pub fn load_query_config(
     load_query_config_with_env(config_path, overrides, std::env::vars())
 }
 
+/// Loads and validates native query configuration from already-merged file and
+/// environment sources without re-reading them.
+pub fn load_query_config_from_merged(
+    merged: zinder_runtime::MergedConfig,
+    overrides: QueryConfigOverrides,
+) -> Result<QueryConfig, QueryConfigError> {
+    load_query_config_from_loader(merged.into_loader(), overrides)
+}
+
 /// Loads and validates native query configuration using explicit `ZINDER_*`
 /// environment pairs.
 pub fn load_query_config_with_env<I>(
@@ -192,11 +201,19 @@ pub fn load_query_config_with_env<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let raw_config: ZinderConfig = ConfigLoader::new()
+    let loader = ConfigLoader::new()
+        .with_file(config_path)
+        .with_zinder_env_from_map(environment)?;
+    load_query_config_from_loader(loader, overrides)
+}
+
+fn load_query_config_from_loader(
+    loader: ConfigLoader,
+    overrides: QueryConfigOverrides,
+) -> Result<QueryConfig, QueryConfigError> {
+    let raw_config: ZinderConfig = loader
         .with_ops_section(RuntimeService::Query)?
         .with_security_section()?
-        .with_file(config_path)
-        .with_zinder_env_from_map(environment)?
         .with_override_if("network.name", overrides.network)?
         .with_override_path_if("storage.path", overrides.canonical_primary_path)?
         .with_override_path_if("storage.secondary_path", overrides.canonical_secondary_root)?

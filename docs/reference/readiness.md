@@ -175,8 +175,8 @@ returns the same status. Any other name fails `Check` with `NOT_FOUND`, and
 `Watch` reports `SERVICE_UNKNOWN`.
 There is no per-method or per-capability status.
 
-Use `zinder-query grpc-healthcheck <ADDR>` to probe any of these plaintext gRPC
-listeners. For example, `zinder-query grpc-healthcheck '[::1]:9067'`
+Use `zinder run query grpc-healthcheck <ADDR>` to probe any of these plaintext gRPC
+listeners. For example, `zinder run query grpc-healthcheck '[::1]:9067'`
 checks the single-volume lightwalletd listener. The command exits 0 for
 `SERVING`, 3 for a non-serving health response, and 1 if the call fails.
 Connecting and receiving the reply share a three-second deadline. For a

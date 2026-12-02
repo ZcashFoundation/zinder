@@ -47,9 +47,5 @@ zinder-ingest.workspace = true
 zinder-source.workspace = true
 zinder-testkit.workspace = true
 
-[[bin]]
-name = "zinder-materializer"
-path = "src/bin/zinder-materializer/main.rs"
-
 [lints]
 workspace = true

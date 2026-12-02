@@ -51,7 +51,8 @@ for required_query_contract in \
   'start_service zinder-query' \
   'wait_service_ready zinder-query' \
   'native_wallet_grpc' \
-  'target/debug/zinder-query'; do
+  'target/debug/zinder' \
+  'run query'; do
   grep -Fq "$required_query_contract" "$smoke_script" ||
     fail "native query lifecycle contract is missing: $required_query_contract"
 done

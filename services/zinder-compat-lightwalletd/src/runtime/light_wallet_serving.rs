@@ -12,20 +12,17 @@ use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
-use tonic::{Response, Status};
 use zinder_core::Network;
-use zinder_proto::v1::ingest::{
-    CanonicalWriterFence, CanonicalWriterStatusRequest, CanonicalWriterStatusResponse,
-    canonical_control_client::CanonicalControlClient,
-};
+use zinder_proto::v1::ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse};
 use zinder_query::{
-    CanonicalReader, RocksDbCanonicalReader, StorageReadError, wallet_ingest_control_request,
+    CanonicalReader, RocksDbCanonicalReader, StorageReadError,
+    WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
 };
 use zinder_runtime::{
-    AuthenticatedChannel, BearerToken, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
-    CanonicalFenceConvergencePolicy, CanonicalFenceProbe, CanonicalFenceRelation, Readiness,
-    ReadinessCause, ReadinessState, WriterAttestation, classify_canonical_writer_fence,
-    connect_zinder_grpc, converge_on_canonical_writer_fence, expected_writer_fence,
+    BearerToken, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
+    CanonicalFenceConvergencePolicy, CanonicalFenceProbe, CanonicalFenceRelation,
+    CanonicalWriterStatusClient, Readiness, ReadinessCause, ReadinessState, WriterAttestation,
+    classify_canonical_writer_fence, converge_on_canonical_writer_fence, expected_writer_fence,
     refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
 use zinder_store::{
@@ -196,37 +193,9 @@ pub(crate) struct LightWalletServingConfig {
     pub(crate) lag_threshold: u64,
 }
 
-struct WriterStatus {
-    client: CanonicalControlClient<AuthenticatedChannel>,
-}
-
-impl WriterStatus {
-    async fn connect(endpoint: &str, token: Option<&BearerToken>) -> Result<Self, Status> {
-        let channel = connect_zinder_grpc(endpoint, token)
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
-        Ok(Self {
-            client: CanonicalControlClient::new(channel),
-        })
-    }
-
-    /// Bounded by the wallet ingest-control request timeout, so a writer that
-    /// accepts the call and never answers cannot hold the publisher's refresh
-    /// open. Admission ends at the staleness ceiling meanwhile.
-    async fn fetch(&mut self) -> Result<CanonicalWriterStatusResponse, Status> {
-        self.client
-            .writer_status(wallet_ingest_control_request(
-                CanonicalWriterStatusRequest {},
-            ))
-            .await
-            .map(Response::into_inner)
-            .map_err(|error| Status::unavailable(error.to_string()))
-    }
-}
-
 pub(crate) struct LightWalletPublisher {
     config: LightWalletServingConfig,
-    writer_status: WriterStatus,
+    writer_status: CanonicalWriterStatusClient,
     readiness: LightWalletServingReadiness,
     slot: CanonicalReaderSlot,
     active_generation: usize,
@@ -253,9 +222,11 @@ impl LightWalletPublisher {
         writer_status_endpoint: &str,
         bearer_token: Option<&BearerToken>,
     ) -> Result<(Self, CanonicalReaderSlot), LightWalletServingError> {
-        let mut writer_status = WriterStatus::connect(writer_status_endpoint, bearer_token)
-            .await
-            .map_err(|error| LightWalletServingError::WriterStatus(error.message().to_owned()))?;
+        let mut writer_status =
+            CanonicalWriterStatusClient::connect(writer_status_endpoint, bearer_token)
+                .await
+                .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?
+                .with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
         let resources = SharedSecondaryResources::new(config.resource_budget);
         let mut writer_attestation =
             WriterAttestation::new(config.network, config.staleness_ceiling);
@@ -734,7 +705,7 @@ struct CandidateGeneration<'a> {
 }
 
 struct CandidateFenceProbe<'a> {
-    writer_status: &'a mut WriterStatus,
+    writer_status: &'a mut CanonicalWriterStatusClient,
     candidate: Option<RocksDbCanonicalSecondary>,
     served: ServedReader<'a>,
 }
@@ -801,7 +772,7 @@ fn candidate_unavailable() -> ConvergenceFailure {
 /// Opens a candidate in `generation`, converges it on the writer fence, and
 /// returns it with the writer status that attested it, or `None` on shutdown.
 async fn converge_candidate<'a>(
-    writer_status: &'a mut WriterStatus,
+    writer_status: &'a mut CanonicalWriterStatusClient,
     config: &LightWalletServingConfig,
     generation: CandidateGeneration<'_>,
     served: ServedReader<'a>,

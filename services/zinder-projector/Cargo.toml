@@ -46,9 +46,5 @@ zinder-ingest.workspace = true
 zinder-source.workspace = true
 zinder-testkit.workspace = true
 
-[[bin]]
-name = "zinder-projector"
-path = "src/bin/zinder-projector/main.rs"
-
 [lints]
 workspace = true

@@ -220,7 +220,7 @@ cargo nextest run --profile=ci-perf -p zinder-compat-lightwalletd \
 Tests can run from a `cargo nextest archive` on a machine that did not build
 them, so they must not depend on build-machine paths:
 
-- Start a service binary with `zinder_testkit::bin_exe!("zinder-query")`, not
+- Start a service binary with `zinder_testkit::bin_exe!("zinder")`, not
   `env!("CARGO_BIN_EXE_<name>")`. The macro prefers the path nextest sets at
   run time.
 - Resolve the source tree from the run-time `CARGO_MANIFEST_DIR`. A scan must
@@ -782,10 +782,10 @@ share the UTXO slot. `GetTaddressTxids` and
 while it reads from the node and while the client drains the stream. A request
 for an occupied slot receives `RESOURCE_EXHAUSTED` and can retry with backoff.
 
-Build both standard binaries with Cargo.
+Build the unified `zinder` binary with Cargo.
 
 ```bash
-cargo build --locked -p zinder-ingest -p zinder-compat-lightwalletd
+cargo build --locked -p zinder
 ```
 
 In a shell with the Regtest node authentication from the preceding section,
@@ -797,7 +797,7 @@ unset ZINDER_NETWORK
 export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232
 export ZINDER_DEPLOYMENT__PROFILE=light-wallet
 mkdir -p .tmp
-target/debug/zinder-ingest --network zcash-regtest \
+target/debug/zinder run ingest --network zcash-regtest \
   --storage-path .tmp/light-wallet-canonical >.tmp/light-wallet-ingest.log 2>&1 &
 ```
 
@@ -805,7 +805,7 @@ Once ingest reaches the mined tip and its `/readyz` on port 9105 returns 200,
 start compatibility from the same shell:
 
 ```bash
-target/debug/zinder-compat-lightwalletd --network zcash-regtest \
+target/debug/zinder run compat-lightwalletd --network zcash-regtest \
   --listen-addr 127.0.0.1:9089 \
   --canonical-primary-path .tmp/light-wallet-canonical \
   --canonical-secondary-root .tmp/light-wallet-secondary
@@ -968,7 +968,7 @@ raw-blob retention, here `all`. The binaries take the network from
 `--network`, so unset the test-only `ZINDER_NETWORK` first:
 
 ```bash
-cargo build --locked --release -p zinder-ingest -p zinder-compat-lightwalletd -p zinder-bench
+cargo build --locked --release -p zinder -p zinder-bench
 unset ZINDER_NETWORK
 export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232 \
   ZINDER_NODE__AUTH__METHOD=basic \
@@ -976,7 +976,7 @@ export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232 \
   ZINDER_NODE__AUTH__PASSWORD=zebra
 mkdir -p .tmp
 start_ingest() {
-  ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder-ingest --network zcash-regtest \
+  ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run ingest --network zcash-regtest \
     --storage-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
   ingest_pid=$!
   until grep -qE ' visible_tip_height=150( |$)' .tmp/ingest.log; do sleep 2; done
@@ -990,7 +990,7 @@ wait "$ingest_pid" || true
   --canonical-store .tmp/parity-store \
   --wallet-store .tmp/parity-wallet-store > .tmp/wallet-rebuild.json
 start_ingest
-ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder-compat-lightwalletd --network zcash-regtest \
+ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run compat-lightwalletd --network zcash-regtest \
   --canonical-primary-path .tmp/parity-store \
   --canonical-secondary-root .tmp/parity-secondary-compat-canonical \
   --wallet-primary-path .tmp/parity-wallet-store \
@@ -1089,17 +1089,17 @@ process. Export the `ZINDER_NODE__*` variables from step 3 first, but not
 `ZINDER_NETWORK`; the binary takes the network from `--network`.
 
 ```bash
-cargo build --release -p zinder-ingest
+cargo build --release -p zinder
 mkdir -p .tmp
 rm -rf .tmp/regtest.zinder-store
-./target/release/zinder-ingest --network zcash-regtest \
+./target/release/zinder run ingest --network zcash-regtest \
   --storage-path .tmp/regtest.zinder-store > .tmp/ingest.log 2>&1 &
 ingest_pid=$!
 # Wait until the writer follows the tip, then kill it without warning.
 until grep -q ' visible_tip_height=' .tmp/ingest.log; do sleep 2; done
 kill -9 "$ingest_pid"
 wait "$ingest_pid" 2>/dev/null || true
-./target/release/zinder-ingest --network zcash-regtest \
+./target/release/zinder run ingest --network zcash-regtest \
   --storage-path .tmp/regtest.zinder-store probe
 ```
 
@@ -1111,11 +1111,11 @@ To check fencing across processes, start a second writer while the first is
 running. Disable its ops endpoint, so it cannot fail on the port instead:
 
 ```bash
-./target/release/zinder-ingest --network zcash-regtest \
+./target/release/zinder run ingest --network zcash-regtest \
   --storage-path .tmp/regtest.zinder-store > .tmp/ingest.log 2>&1 &
 first_pid=$!
 sleep 5
-ZINDER_OPS__LISTEN_ADDR=none ./target/release/zinder-ingest --network zcash-regtest \
+ZINDER_OPS__LISTEN_ADDR=none ./target/release/zinder run ingest --network zcash-regtest \
   --storage-path .tmp/regtest.zinder-store
 kill "$first_pid"
 ```

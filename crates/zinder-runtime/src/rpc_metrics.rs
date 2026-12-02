@@ -57,6 +57,31 @@ impl RpcOutcome {
     }
 }
 
+/// Maps a [`tonic::Status`] code to the `snake_case` `error_class` label
+/// shared across gRPC boundaries.
+#[must_use]
+pub fn status_error_class(status: &tonic::Status) -> &'static str {
+    match status.code() {
+        tonic::Code::Ok => "none",
+        tonic::Code::Cancelled => "cancelled",
+        tonic::Code::InvalidArgument => "invalid_argument",
+        tonic::Code::DeadlineExceeded => "deadline_exceeded",
+        tonic::Code::NotFound => "not_found",
+        tonic::Code::AlreadyExists => "already_exists",
+        tonic::Code::PermissionDenied => "permission_denied",
+        tonic::Code::ResourceExhausted => "resource_exhausted",
+        tonic::Code::FailedPrecondition => "failed_precondition",
+        tonic::Code::Aborted => "aborted",
+        tonic::Code::OutOfRange => "out_of_range",
+        tonic::Code::Unimplemented => "unimplemented",
+        tonic::Code::Internal => "internal",
+        tonic::Code::Unavailable => "unavailable",
+        tonic::Code::DataLoss => "data_loss",
+        tonic::Code::Unauthenticated => "unauthenticated",
+        tonic::Code::Unknown => "unknown",
+    }
+}
+
 /// Names the per-service metric pair emitted by [`record_rpc_request`].
 ///
 /// Held as a single value rather than two strings so callers cannot mix
@@ -187,5 +212,22 @@ mod tests {
             "zinder_explorer_request_duration_seconds"
         );
         assert_eq!(names.request_total(), "zinder_explorer_request_total");
+    }
+
+    #[test]
+    fn status_error_class_maps_every_code() {
+        assert_eq!(status_error_class(&tonic::Status::ok("")), "none");
+        assert_eq!(
+            status_error_class(&tonic::Status::invalid_argument("")),
+            "invalid_argument"
+        );
+        assert_eq!(
+            status_error_class(&tonic::Status::unavailable("")),
+            "unavailable"
+        );
+        assert_eq!(
+            status_error_class(&tonic::Status::unauthenticated("")),
+            "unauthenticated"
+        );
     }
 }
