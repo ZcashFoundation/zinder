@@ -43,6 +43,7 @@ use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
     views_on_reported_chain,
 };
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     MaterializedViewState, MaterializedViewStore, MaterializedViewStoreError,
     MaterializedViewStoreReadSnapshot, TRANSACTION_FEES_COLUMN_FAMILY,

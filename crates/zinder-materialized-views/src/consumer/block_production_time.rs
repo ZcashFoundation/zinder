@@ -14,15 +14,16 @@ use zinder_core::wire::{
 };
 use zinder_core::{BlockHash, BlockHeight};
 
+use crate::consumer::coverage_codec::{
+    BatchEdge, CoverageFault, TailFlag, TimedBackfillCoverage, TimedCoverageSpec,
+    TimedTailCoverage, join_timed_tail, validate_tail_seed, validate_timed_backfill,
+};
 use crate::consumer::{
-    BlockCommitContext, BlockKeyedConsumer, MaterializedViewBlockCheckpoint,
-    MaterializedViewConsumerCtx, MaterializedViewConsumerError, MaterializedViewConsumerName,
-    MaterializedViewConsumerSchema,
+    BlockCommitContext, BlockKeyedConsumer, CheckpointCoverage, CheckpointErrors,
+    MaterializedViewBlockCheckpoint, MaterializedViewConsumerCtx, MaterializedViewConsumerError,
+    MaterializedViewConsumerName, MaterializedViewConsumerSchema, stage_consumer_checkpoint,
 };
-use crate::{
-    MaterializedViewState, MaterializedViewStore, MaterializedViewStoreError,
-    MaterializedViewStoreReadSnapshot,
-};
+use crate::{MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreError};
 
 /// Timestamp-ordered canonical block rows.
 pub const BLOCK_PRODUCTION_TIME_COLUMN_FAMILY: &str = "block_production_time";
@@ -59,57 +60,17 @@ const BLOCK_HASH_LEN: usize = 32;
 const PRIMARY_KEY_LEN: usize = TIME_KEY_LEN + HEIGHT_KEY_LEN + BLOCK_HASH_LEN;
 const VALUE_VERSION: u8 = 1;
 const VALUE_LEN: usize = 1;
-const BACKFILL_COVERAGE_LEN: usize = 2 * HEIGHT_KEY_LEN + 2 * TIME_KEY_LEN;
-const TAIL_COVERAGE_LEN: usize = HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN + TIME_KEY_LEN;
-const BACKFILL_COVERAGE_KEY: &[u8] = b"full_history_backfill";
-const TAIL_COVERAGE_KEY: &[u8] = b"seeded_live_tail";
+const COVERAGE: TimedCoverageSpec = TimedCoverageSpec {
+    coverage_cf: BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY,
+    backfill_key: b"full_history_backfill",
+    tail_key: b"seeded_live_tail",
+    tail_flag: TailFlag::AfterBoundary,
+    store_error: coverage_store_error,
+};
 
 type PrimaryKey = [u8; PRIMARY_KEY_LEN];
 type StoredValue = [u8; VALUE_LEN];
 type PendingRow = Option<(PrimaryKey, StoredValue)>;
-type RawConsumerEntry = (Vec<u8>, Vec<u8>);
-
-#[derive(Clone, Copy)]
-enum BlockProductionTimeRead<'store> {
-    Store(&'store MaterializedViewStore),
-    Snapshot(&'store MaterializedViewStoreReadSnapshot<'store>),
-}
-
-impl BlockProductionTimeRead<'_> {
-    fn get_consumer(
-        self,
-        column_family: &'static str,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        match self {
-            Self::Store(store) => store.get_consumer(column_family, key),
-            Self::Snapshot(snapshot) => snapshot.get_consumer(column_family, key),
-        }
-    }
-
-    fn range_iterate_consumer(
-        self,
-        column_family: &'static str,
-        start_key: &[u8],
-        end_key_inclusive: &[u8],
-        entries_cap: usize,
-    ) -> Result<Vec<RawConsumerEntry>, MaterializedViewStoreError> {
-        match self {
-            Self::Store(store) => store.range_iterate_consumer(
-                column_family,
-                start_key,
-                end_key_inclusive,
-                entries_cap,
-            ),
-            Self::Snapshot(snapshot) => snapshot.range_iterate_consumer(
-                column_family,
-                start_key,
-                end_key_inclusive,
-                entries_cap,
-            ),
-        }
-    }
-}
 
 /// One canonical block production-time row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,58 +143,10 @@ pub struct BlockProductionTimePage {
 }
 
 /// Contiguous canonical history materialized by explicit full-history backfill.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BlockProductionTimeBackfillCoverage {
-    /// First materialized canonical height.
-    pub complete_from_height: BlockHeight,
-    /// Last materialized canonical height.
-    pub complete_through_height: BlockHeight,
-    /// Timestamp at the first materialized height.
-    pub complete_from_time_unix_seconds: i64,
-    /// Timestamp at the last materialized height.
-    pub complete_through_time_unix_seconds: i64,
-}
-
-impl BlockProductionTimeBackfillCoverage {
-    /// Creates a contiguous full-history backfill record.
-    #[must_use]
-    pub const fn new(
-        complete_from_height: BlockHeight,
-        complete_through_height: BlockHeight,
-        complete_from_time_unix_seconds: i64,
-        complete_through_time_unix_seconds: i64,
-    ) -> Self {
-        Self {
-            complete_from_height,
-            complete_through_height,
-            complete_from_time_unix_seconds,
-            complete_through_time_unix_seconds,
-        }
-    }
-}
+pub type BlockProductionTimeBackfillCoverage = TimedBackfillCoverage;
 
 /// Durable live-tail interval established at an explicit seed boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BlockProductionTimeTailCoverage {
-    /// First height owned by the live tail.
-    pub boundary_height: BlockHeight,
-    /// Last contiguous live-tail height, absent before seeding any block.
-    pub complete_through_height: Option<BlockHeight>,
-    /// Timestamp at `complete_through_height`.
-    pub complete_through_time_unix_seconds: Option<i64>,
-}
-
-impl BlockProductionTimeTailCoverage {
-    /// Creates an empty live tail at `boundary_height`.
-    #[must_use]
-    pub const fn from_boundary(boundary_height: BlockHeight) -> Self {
-        Self {
-            boundary_height,
-            complete_through_height: None,
-            complete_through_time_unix_seconds: None,
-        }
-    }
-}
+pub type BlockProductionTimeTailCoverage = TimedTailCoverage;
 
 /// Materializes exact canonical block production times.
 #[derive(Default)]
@@ -250,24 +163,9 @@ impl BlockProductionTimeConsumer {
         }
     }
 
-    /// Reads a bounded page from the live store.
+    /// Reads a bounded page from the live store or one storage snapshot.
     pub fn read_page(
-        store: &MaterializedViewStore,
-        request: BlockProductionTimePageRequest,
-    ) -> Result<BlockProductionTimePage, BlockProductionTimeConsumerError> {
-        Self::read_page_from(BlockProductionTimeRead::Store(store), request)
-    }
-
-    /// Reads a bounded page and all query bounds from one storage snapshot.
-    pub fn read_page_snapshot(
-        snapshot: &MaterializedViewStoreReadSnapshot<'_>,
-        request: BlockProductionTimePageRequest,
-    ) -> Result<BlockProductionTimePage, BlockProductionTimeConsumerError> {
-        Self::read_page_from(BlockProductionTimeRead::Snapshot(snapshot), request)
-    }
-
-    fn read_page_from(
-        store: BlockProductionTimeRead<'_>,
+        store: &impl MaterializedViewRead,
         request: BlockProductionTimePageRequest,
     ) -> Result<BlockProductionTimePage, BlockProductionTimeConsumerError> {
         validate_page_request(request)?;
@@ -339,74 +237,36 @@ impl BlockProductionTimeConsumer {
 
     /// Reads explicit full-history backfill coverage.
     pub fn backfill_coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<BlockProductionTimeBackfillCoverage>, MaterializedViewStoreError> {
-        Self::read_backfill_coverage(BlockProductionTimeRead::Store(store))
-    }
-
-    fn read_backfill_coverage(
-        store: BlockProductionTimeRead<'_>,
-    ) -> Result<Option<BlockProductionTimeBackfillCoverage>, MaterializedViewStoreError> {
-        store
-            .get_consumer(
-                BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY,
-                BACKFILL_COVERAGE_KEY,
-            )?
-            .map(|payload| {
-                decode_backfill_coverage(&payload).map_err(|error| coverage_decode_error(&error))
-            })
-            .transpose()
+        COVERAGE.backfill(store)
     }
 
     /// Reads the explicit live-tail boundary and contiguous tail tip.
     pub fn tail_coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<BlockProductionTimeTailCoverage>, MaterializedViewStoreError> {
-        Self::read_tail_coverage(BlockProductionTimeRead::Store(store))
-    }
-
-    fn read_tail_coverage(
-        store: BlockProductionTimeRead<'_>,
-    ) -> Result<Option<BlockProductionTimeTailCoverage>, MaterializedViewStoreError> {
-        store
-            .get_consumer(
-                BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY,
-                TAIL_COVERAGE_KEY,
-            )?
-            .map(|payload| {
-                decode_tail_coverage(&payload).map_err(|error| coverage_decode_error(&error))
-            })
-            .transpose()
+        COVERAGE.tail(store)
     }
 
     /// Joins backfill and live-tail coverage only when their height intervals meet.
     pub fn coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<BlockProductionTimeBackfillCoverage>, MaterializedViewStoreError> {
-        Self::read_coverage(BlockProductionTimeRead::Store(store))
+        let Some(backfill) = Self::backfill_coverage(store)? else {
+            return Ok(None);
+        };
+        join_timed_tail(backfill, Self::tail_coverage(store)?)
+            .map(Some)
+            .ok_or_else(|| coverage_store_error(CoverageFault::MalformedTail { bytes: 0 }))
     }
 
-    /// Reads joined coverage from the same snapshot used for page rows.
-    pub fn coverage_snapshot(
-        snapshot: &MaterializedViewStoreReadSnapshot<'_>,
-    ) -> Result<Option<BlockProductionTimeBackfillCoverage>, MaterializedViewStoreError> {
-        Self::read_coverage(BlockProductionTimeRead::Snapshot(snapshot))
-    }
-
-    /// Reads one indexed row by height from a stable materialized-view snapshot.
-    pub fn row_at_height_snapshot(
-        snapshot: &MaterializedViewStoreReadSnapshot<'_>,
+    /// Reads one indexed row by height.
+    pub fn row_at_height(
+        store: &impl MaterializedViewRead,
         height: BlockHeight,
     ) -> Result<Option<BlockProductionTimeRow>, BlockProductionTimeConsumerError> {
-        read_row_at_height(BlockProductionTimeRead::Snapshot(snapshot), height)
-    }
-
-    fn read_coverage(
-        store: BlockProductionTimeRead<'_>,
-    ) -> Result<Option<BlockProductionTimeBackfillCoverage>, MaterializedViewStoreError> {
-        let backfill = Self::read_backfill_coverage(store)?;
-        let tail = Self::read_tail_coverage(store)?;
-        join_coverage(backfill, tail).map_err(|error| coverage_decode_error(&error))
+        read_row_at_height(store, height)
     }
 
     /// Initializes the first height owned by the live tail.
@@ -414,21 +274,7 @@ impl BlockProductionTimeConsumer {
         store: &MaterializedViewStore,
         boundary_height: BlockHeight,
     ) -> Result<(), BlockProductionTimeConsumerError> {
-        let requested = BlockProductionTimeTailCoverage::from_boundary(boundary_height);
-        match Self::tail_coverage(store)? {
-            None => store.put_consumer(
-                BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY,
-                TAIL_COVERAGE_KEY,
-                &encode_tail_coverage(requested),
-            )?,
-            Some(existing) if existing == requested => {}
-            Some(_) => {
-                return Err(BlockProductionTimeConsumerError::TailBoundaryConflict {
-                    boundary_height: boundary_height.value(),
-                });
-            }
-        }
-        Ok(())
+        COVERAGE.initialize_tail_boundary(store, boundary_height)
     }
 
     /// Atomically writes an ordered full-history batch and its coverage record.
@@ -449,13 +295,7 @@ impl BlockProductionTimeConsumer {
             self.apply_block(block, &mut ctx)?;
         }
         self.finish_batch(&mut ctx)?;
-        let coverage_cf =
-            store.consumer_column_family(BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY)?;
-        ctx.batch.put_cf(
-            &coverage_cf,
-            BACKFILL_COVERAGE_KEY,
-            encode_backfill_coverage(next_coverage),
-        );
+        COVERAGE.stage_backfill(store, ctx.batch, next_coverage)?;
         store.write_batch(ctx.batch)?;
         Ok(())
     }
@@ -472,8 +312,6 @@ impl BlockProductionTimeConsumer {
         validate_backfill_rows(store, rows, next_coverage)?;
         let rows_cf = store.consumer_column_family(BLOCK_PRODUCTION_TIME_COLUMN_FAMILY)?;
         let index_cf = store.consumer_column_family(BLOCK_PRODUCTION_TIME_INDEX_COLUMN_FAMILY)?;
-        let coverage_cf =
-            store.consumer_column_family(BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY)?;
         let mut pending = BTreeMap::new();
         let mut batch = WriteBatch::default();
         for row in rows {
@@ -492,11 +330,7 @@ impl BlockProductionTimeConsumer {
                 key,
             );
         }
-        batch.put_cf(
-            &coverage_cf,
-            BACKFILL_COVERAGE_KEY,
-            encode_backfill_coverage(next_coverage),
-        );
+        COVERAGE.stage_backfill(store, &mut batch, next_coverage)?;
         store.write_batch(&batch)?;
         Ok(())
     }
@@ -569,11 +403,7 @@ impl BlockProductionTimeConsumer {
             tail.complete_through_time_unix_seconds =
                 Some(decode_row(key, payload)?.block_time_unix_seconds);
         }
-        let coverage_cf = ctx
-            .store
-            .consumer_column_family(BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY)?;
-        ctx.batch
-            .put_cf(&coverage_cf, TAIL_COVERAGE_KEY, encode_tail_coverage(tail));
+        COVERAGE.stage_tail(ctx.store, ctx.batch, tail)?;
         Ok(())
     }
 
@@ -588,7 +418,7 @@ impl BlockProductionTimeConsumer {
                 .map(|(key, payload)| decode_row(key, payload))
                 .transpose();
         }
-        read_row_at_height(BlockProductionTimeRead::Store(store), height)
+        read_row_at_height(store, height)
     }
 }
 
@@ -638,7 +468,7 @@ impl BlockKeyedConsumer for BlockProductionTimeConsumer {
         let key = match self.pending_rows.get(&height) {
             Some(Some((key, _))) => Some(*key),
             Some(None) => None,
-            None => read_index_key(BlockProductionTimeRead::Store(ctx.store), height)?,
+            None => read_index_key(ctx.store, height)?,
         };
         let rows_cf = ctx
             .store
@@ -682,31 +512,20 @@ impl BlockKeyedConsumer for BlockProductionTimeConsumer {
         checkpoint: MaterializedViewBlockCheckpoint<'_>,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let tip_height = checkpoint
-            .tip_height
-            .ok_or(BlockProductionTimeConsumerError::IncompleteMaterializedViewCheckpoint)?;
-        let tip_hash = checkpoint
-            .tip_hash
-            .ok_or(BlockProductionTimeConsumerError::IncompleteMaterializedViewCheckpoint)?;
-        self.stage_backfill_coverage_at_tip(ctx, tip_height)?;
-        let current = ctx
-            .store
-            .consumer_state(BLOCK_PRODUCTION_TIME_CONSUMER_NAME)?;
-        let revision = current
-            .map_or(Some(1), |state| state.revision.checked_add(1))
-            .ok_or(BlockProductionTimeConsumerError::MaterializedViewRevisionOverflow)?;
-        ctx.store.stage_consumer_state(
-            ctx.batch,
+        if let Some(tip_height) = checkpoint.tip_height {
+            self.stage_backfill_coverage_at_tip(ctx, tip_height)?;
+        }
+        stage_consumer_checkpoint(
+            ctx,
+            checkpoint,
             BLOCK_PRODUCTION_TIME_CONSUMER_NAME,
-            MaterializedViewState {
-                chain_epoch_id: checkpoint.chain_epoch.id,
-                tip_height,
-                tip_hash,
-                revision,
-                coverage: None,
+            CheckpointCoverage::Untracked,
+            CheckpointErrors {
+                incomplete: BlockProductionTimeConsumerError::IncompleteMaterializedViewCheckpoint,
+                revision_overflow:
+                    BlockProductionTimeConsumerError::MaterializedViewRevisionOverflow,
             },
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -719,9 +538,6 @@ impl BlockProductionTimeConsumer {
         let Some(existing) = Self::backfill_coverage(ctx.store)? else {
             return Ok(());
         };
-        let coverage_cf = ctx
-            .store
-            .consumer_column_family(BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY)?;
         let mut through = existing.complete_through_height.min(tip_height);
         while through >= existing.complete_from_height
             && self.row_after_batch(ctx.store, through)?.is_none()
@@ -732,11 +548,11 @@ impl BlockProductionTimeConsumer {
             through = previous;
         }
         let Some(from_row) = self.row_after_batch(ctx.store, existing.complete_from_height)? else {
-            ctx.batch.delete_cf(&coverage_cf, BACKFILL_COVERAGE_KEY);
+            COVERAGE.delete_backfill(ctx.store, ctx.batch)?;
             return Ok(());
         };
         if through < existing.complete_from_height {
-            ctx.batch.delete_cf(&coverage_cf, BACKFILL_COVERAGE_KEY);
+            COVERAGE.delete_backfill(ctx.store, ctx.batch)?;
             return Ok(());
         }
         let Some(through_row) = self.row_after_batch(ctx.store, through)? else {
@@ -749,11 +565,7 @@ impl BlockProductionTimeConsumer {
             through_row.block_time_unix_seconds,
         );
         if adjusted != existing {
-            ctx.batch.put_cf(
-                &coverage_cf,
-                BACKFILL_COVERAGE_KEY,
-                encode_backfill_coverage(adjusted),
-            );
+            COVERAGE.stage_backfill(ctx.store, ctx.batch, adjusted)?;
         }
         Ok(())
     }
@@ -851,7 +663,7 @@ fn validate_apply_state(
             }),
         };
     }
-    let indexed_key = read_index_key(BlockProductionTimeRead::Store(store), height)?;
+    let indexed_key = read_index_key(store, height)?;
     let expected_row = store.get_consumer(BLOCK_PRODUCTION_TIME_COLUMN_FAMILY, &expected_key)?;
     match (indexed_key, expected_row) {
         (None, None) => Ok(()),
@@ -878,7 +690,7 @@ fn validate_apply_state(
 }
 
 fn read_row_at_height(
-    store: BlockProductionTimeRead<'_>,
+    store: &impl MaterializedViewRead,
     height: BlockHeight,
 ) -> Result<Option<BlockProductionTimeRow>, BlockProductionTimeConsumerError> {
     let Some(key) = read_index_key(store, height)? else {
@@ -893,7 +705,7 @@ fn read_row_at_height(
 }
 
 fn read_index_key(
-    store: BlockProductionTimeRead<'_>,
+    store: &impl MaterializedViewRead,
     height: BlockHeight,
 ) -> Result<Option<PrimaryKey>, BlockProductionTimeConsumerError> {
     let Some(payload) = store.get_consumer(
@@ -988,30 +800,17 @@ fn validate_backfill_batch(
     store: &MaterializedViewStore,
     blocks: &[BlockCommitContext],
     next: BlockProductionTimeBackfillCoverage,
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(BlockProductionTimeConsumerError::EmptyBackfill));
-    };
-    let last = blocks
-        .last()
-        .ok_or(BlockProductionTimeConsumerError::EmptyBackfill)?;
-    if blocks
-        .windows(2)
-        .any(|pair| pair[0].height.next() != Some(pair[1].height))
-        || next.complete_from_height > next.complete_through_height
-    {
-        return Err(Box::new(
-            BlockProductionTimeConsumerError::CoverageDiscontinuous,
-        ));
-    }
-    let existing = BlockProductionTimeConsumer::backfill_coverage(store)?;
-    if backfill_transition_is_contiguous(existing, first, last, next) {
-        Ok(())
-    } else {
-        Err(Box::new(
-            BlockProductionTimeConsumerError::CoverageDiscontinuous,
-        ))
-    }
+) -> Result<(), BlockProductionTimeConsumerError> {
+    let edges = blocks.iter().map(|block| BatchEdge {
+        height: block.height,
+        time_unix_seconds: block.block_time_unix_seconds,
+    });
+    Ok(validate_timed_backfill(
+        BlockProductionTimeConsumer::backfill_coverage(store)?,
+        edges,
+        next,
+        true,
+    )?)
 }
 
 fn validate_backfill_rows(
@@ -1019,244 +818,52 @@ fn validate_backfill_rows(
     rows: &[BlockProductionTimeRow],
     next: BlockProductionTimeBackfillCoverage,
 ) -> Result<(), BlockProductionTimeConsumerError> {
-    let Some(first) = rows.first() else {
-        return Err(BlockProductionTimeConsumerError::EmptyBackfill);
-    };
-    let last = rows
-        .last()
-        .ok_or(BlockProductionTimeConsumerError::EmptyBackfill)?;
-    if rows
-        .windows(2)
-        .any(|pair| pair[0].block_height.next() != Some(pair[1].block_height))
-        || next.complete_from_height > next.complete_through_height
-    {
-        return Err(BlockProductionTimeConsumerError::CoverageDiscontinuous);
-    }
-    let existing = BlockProductionTimeConsumer::backfill_coverage(store)?;
-    if backfill_row_transition_is_contiguous(existing, first, last, next) {
-        Ok(())
-    } else {
-        Err(BlockProductionTimeConsumerError::CoverageDiscontinuous)
-    }
-}
-
-fn backfill_row_transition_is_contiguous(
-    existing: Option<BlockProductionTimeBackfillCoverage>,
-    first: &BlockProductionTimeRow,
-    last: &BlockProductionTimeRow,
-    next: BlockProductionTimeBackfillCoverage,
-) -> bool {
-    existing.map_or_else(
-        || {
-            first.block_height == next.complete_from_height
-                && first.block_time_unix_seconds == next.complete_from_time_unix_seconds
-                && last.block_height == next.complete_through_height
-                && last.block_time_unix_seconds == next.complete_through_time_unix_seconds
-        },
-        |existing| {
-            let appends = existing.complete_from_height == next.complete_from_height
-                && existing.complete_from_time_unix_seconds == next.complete_from_time_unix_seconds
-                && existing.complete_through_height.next() == Some(first.block_height)
-                && last.block_height == next.complete_through_height
-                && last.block_time_unix_seconds == next.complete_through_time_unix_seconds;
-            let prepends = first.block_height == next.complete_from_height
-                && first.block_time_unix_seconds == next.complete_from_time_unix_seconds
-                && last.block_height.next() == Some(existing.complete_from_height)
-                && existing.complete_through_height == next.complete_through_height
-                && existing.complete_through_time_unix_seconds
-                    == next.complete_through_time_unix_seconds;
-            appends || prepends
-        },
-    )
-}
-
-fn backfill_transition_is_contiguous(
-    existing: Option<BlockProductionTimeBackfillCoverage>,
-    first: &BlockCommitContext,
-    last: &BlockCommitContext,
-    next: BlockProductionTimeBackfillCoverage,
-) -> bool {
-    existing.map_or_else(
-        || {
-            first.height == next.complete_from_height
-                && first.block_time_unix_seconds == next.complete_from_time_unix_seconds
-                && last.height == next.complete_through_height
-                && last.block_time_unix_seconds == next.complete_through_time_unix_seconds
-        },
-        |existing| {
-            let appends = existing.complete_from_height == next.complete_from_height
-                && existing.complete_from_time_unix_seconds == next.complete_from_time_unix_seconds
-                && existing.complete_through_height.next() == Some(first.height)
-                && last.height == next.complete_through_height
-                && last.block_time_unix_seconds == next.complete_through_time_unix_seconds;
-            let prepends = first.height == next.complete_from_height
-                && first.block_time_unix_seconds == next.complete_from_time_unix_seconds
-                && last.height.next() == Some(existing.complete_from_height)
-                && existing.complete_through_height == next.complete_through_height
-                && existing.complete_through_time_unix_seconds
-                    == next.complete_through_time_unix_seconds;
-            appends || prepends
-        },
-    )
+    let edges = rows.iter().map(|row| BatchEdge {
+        height: row.block_height,
+        time_unix_seconds: row.block_time_unix_seconds,
+    });
+    Ok(validate_timed_backfill(
+        BlockProductionTimeConsumer::backfill_coverage(store)?,
+        edges,
+        next,
+        true,
+    )?)
 }
 
 fn validate_tail_seed_batch(
     store: &MaterializedViewStore,
     blocks: &[BlockCommitContext],
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(BlockProductionTimeConsumerError::EmptyBackfill));
-    };
-    if blocks
-        .windows(2)
-        .any(|pair| pair[0].height.next() != Some(pair[1].height))
-    {
-        return Err(Box::new(
-            BlockProductionTimeConsumerError::CoverageDiscontinuous,
-        ));
-    }
-    let tail = BlockProductionTimeConsumer::tail_coverage(store)?.ok_or_else(|| {
-        Box::new(BlockProductionTimeConsumerError::CoverageDiscontinuous)
-            as MaterializedViewConsumerError
-    })?;
-    let expected = tail
-        .complete_through_height
-        .map_or(Some(tail.boundary_height), BlockHeight::next);
-    if expected == Some(first.height) {
-        Ok(())
-    } else {
-        Err(Box::new(
-            BlockProductionTimeConsumerError::CoverageDiscontinuous,
-        ))
-    }
+) -> Result<(), BlockProductionTimeConsumerError> {
+    let tail = BlockProductionTimeConsumer::tail_coverage(store)?
+        .map(|tail| (tail.boundary_height, tail.complete_through_height));
+    Ok(validate_tail_seed(
+        tail,
+        blocks.iter().map(|block| block.height),
+    )?)
 }
 
-fn join_coverage(
-    backfill: Option<BlockProductionTimeBackfillCoverage>,
-    tail: Option<BlockProductionTimeTailCoverage>,
-) -> Result<Option<BlockProductionTimeBackfillCoverage>, BlockProductionTimeConsumerError> {
-    let Some(mut joined) = backfill else {
-        return Ok(None);
-    };
-    let Some(tail) = tail else {
-        return Ok(Some(joined));
-    };
-    let Some(tail_height) = tail.complete_through_height else {
-        return Ok(Some(joined));
-    };
-    let meets = joined.complete_through_height >= tail.boundary_height
-        || joined.complete_through_height.next() == Some(tail.boundary_height);
-    if meets && tail_height > joined.complete_through_height {
-        joined.complete_through_height = tail_height;
-        joined.complete_through_time_unix_seconds = tail
-            .complete_through_time_unix_seconds
-            .ok_or(BlockProductionTimeConsumerError::MalformedTailCoverage)?;
-    }
-    Ok(Some(joined))
-}
-
-fn encode_backfill_coverage(
-    coverage: BlockProductionTimeBackfillCoverage,
-) -> [u8; BACKFILL_COVERAGE_LEN] {
-    let mut payload = [0_u8; BACKFILL_COVERAGE_LEN];
-    payload[..HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.complete_from_height));
-    payload[HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN].copy_from_slice(&encode_height_key_ascending(
-        coverage.complete_through_height,
-    ));
-    payload[2 * HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN + TIME_KEY_LEN]
-        .copy_from_slice(&coverage.complete_from_time_unix_seconds.to_be_bytes());
-    payload[2 * HEIGHT_KEY_LEN + TIME_KEY_LEN..]
-        .copy_from_slice(&coverage.complete_through_time_unix_seconds.to_be_bytes());
-    payload
-}
-
-fn decode_backfill_coverage(
-    payload: &[u8],
-) -> Result<BlockProductionTimeBackfillCoverage, BlockProductionTimeConsumerError> {
-    if payload.len() != BACKFILL_COVERAGE_LEN {
-        return Err(BlockProductionTimeConsumerError::MalformedBackfillCoverage);
-    }
-    let from = decode_height_key_ascending(&payload[..HEIGHT_KEY_LEN])
-        .map_err(|_| BlockProductionTimeConsumerError::MalformedBackfillCoverage)?;
-    let through = decode_height_key_ascending(&payload[HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN])
-        .map_err(|_| BlockProductionTimeConsumerError::MalformedBackfillCoverage)?;
-    if from > through {
-        return Err(BlockProductionTimeConsumerError::MalformedBackfillCoverage);
-    }
-    let from_time = i64::from_be_bytes(
-        payload[2 * HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN + TIME_KEY_LEN]
-            .try_into()
-            .map_err(|_| BlockProductionTimeConsumerError::MalformedBackfillCoverage)?,
-    );
-    let through_time = i64::from_be_bytes(
-        payload[2 * HEIGHT_KEY_LEN + TIME_KEY_LEN..]
-            .try_into()
-            .map_err(|_| BlockProductionTimeConsumerError::MalformedBackfillCoverage)?,
-    );
-    Ok(BlockProductionTimeBackfillCoverage::new(
-        from,
-        through,
-        from_time,
-        through_time,
-    ))
-}
-
-fn encode_tail_coverage(coverage: BlockProductionTimeTailCoverage) -> [u8; TAIL_COVERAGE_LEN] {
-    let mut payload = [0_u8; TAIL_COVERAGE_LEN];
-    payload[..HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.boundary_height));
-    if let (Some(height), Some(time)) = (
-        coverage.complete_through_height,
-        coverage.complete_through_time_unix_seconds,
-    ) {
-        payload[HEIGHT_KEY_LEN] = 1;
-        payload[HEIGHT_KEY_LEN + 1..HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN]
-            .copy_from_slice(&encode_height_key_ascending(height));
-        payload[HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN..].copy_from_slice(&time.to_be_bytes());
-    }
-    payload
-}
-
-fn decode_tail_coverage(
-    payload: &[u8],
-) -> Result<BlockProductionTimeTailCoverage, BlockProductionTimeConsumerError> {
-    if payload.len() != TAIL_COVERAGE_LEN {
-        return Err(BlockProductionTimeConsumerError::MalformedTailCoverage);
-    }
-    let boundary = decode_height_key_ascending(&payload[..HEIGHT_KEY_LEN])
-        .map_err(|_| BlockProductionTimeConsumerError::MalformedTailCoverage)?;
-    match payload[HEIGHT_KEY_LEN] {
-        0 if payload[HEIGHT_KEY_LEN + 1..].iter().all(|byte| *byte == 0) => {
-            Ok(BlockProductionTimeTailCoverage::from_boundary(boundary))
-        }
-        1 => {
-            let through = decode_height_key_ascending(
-                &payload[HEIGHT_KEY_LEN + 1..HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN],
-            )
-            .map_err(|_| BlockProductionTimeConsumerError::MalformedTailCoverage)?;
-            let time = i64::from_be_bytes(
-                payload[HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN..]
-                    .try_into()
-                    .map_err(|_| BlockProductionTimeConsumerError::MalformedTailCoverage)?,
-            );
-            if through < boundary {
-                return Err(BlockProductionTimeConsumerError::MalformedTailCoverage);
-            }
-            Ok(BlockProductionTimeTailCoverage {
-                boundary_height: boundary,
-                complete_through_height: Some(through),
-                complete_through_time_unix_seconds: Some(time),
-            })
-        }
-        _ => Err(BlockProductionTimeConsumerError::MalformedTailCoverage),
-    }
-}
-
-fn coverage_decode_error(error: &BlockProductionTimeConsumerError) -> MaterializedViewStoreError {
+fn coverage_store_error(fault: CoverageFault) -> MaterializedViewStoreError {
     MaterializedViewStoreError::ConsumerPayloadDecode {
         name: BLOCK_PRODUCTION_TIME_COVERAGE_COLUMN_FAMILY,
-        reason: error.to_string(),
+        reason: BlockProductionTimeConsumerError::from(fault).to_string(),
+    }
+}
+
+impl From<CoverageFault> for BlockProductionTimeConsumerError {
+    fn from(fault: CoverageFault) -> Self {
+        match fault {
+            CoverageFault::MalformedBackfill { .. } | CoverageFault::InvertedBackfill { .. } => {
+                Self::MalformedBackfillCoverage
+            }
+            CoverageFault::MalformedTail { .. } | CoverageFault::InvertedTail { .. } => {
+                Self::MalformedTailCoverage
+            }
+            CoverageFault::TailBoundaryConflict { boundary_height } => {
+                Self::TailBoundaryConflict { boundary_height }
+            }
+            CoverageFault::EmptyBatch => Self::EmptyBackfill,
+            CoverageFault::Discontinuous => Self::CoverageDiscontinuous,
+        }
     }
 }
 
@@ -1578,7 +1185,7 @@ mod tests {
             &[],
         )?;
         let snapshot = store.read_snapshot();
-        let first = BlockProductionTimeConsumer::read_page_snapshot(
+        let first = BlockProductionTimeConsumer::read_page(
             &snapshot,
             BlockProductionTimePageRequest {
                 start_time_unix_seconds: 100,
@@ -1590,7 +1197,7 @@ mod tests {
             },
         )?;
         assert_eq!(first.rows.len(), 2);
-        let second = BlockProductionTimeConsumer::read_page_snapshot(
+        let second = BlockProductionTimeConsumer::read_page(
             &snapshot,
             BlockProductionTimePageRequest {
                 start_time_unix_seconds: 100,
@@ -1623,7 +1230,7 @@ mod tests {
             &[],
         )?;
         let snapshot = store.read_snapshot();
-        let page = BlockProductionTimeConsumer::read_page_snapshot(
+        let page = BlockProductionTimeConsumer::read_page(
             &snapshot,
             BlockProductionTimePageRequest {
                 start_time_unix_seconds: 90,
@@ -1663,7 +1270,7 @@ mod tests {
             &[],
         )?;
         let snapshot = store.read_snapshot();
-        let truncated = BlockProductionTimeConsumer::read_page_snapshot(
+        let truncated = BlockProductionTimeConsumer::read_page(
             &snapshot,
             BlockProductionTimePageRequest {
                 start_time_unix_seconds: 100,
@@ -1678,7 +1285,7 @@ mod tests {
         assert!(truncated.scan_exhausted);
         assert!(truncated.next_cursor.is_some());
 
-        let resumed = BlockProductionTimeConsumer::read_page_snapshot(
+        let resumed = BlockProductionTimeConsumer::read_page(
             &snapshot,
             BlockProductionTimePageRequest {
                 start_time_unix_seconds: 100,
@@ -1694,7 +1301,7 @@ mod tests {
         assert_eq!(resumed.rows.len(), 1);
         assert_eq!(resumed.rows[0].block_height, BlockHeight::new(2));
 
-        let invalid = BlockProductionTimeConsumer::read_page_snapshot(
+        let invalid = BlockProductionTimeConsumer::read_page(
             &snapshot,
             BlockProductionTimePageRequest {
                 start_time_unix_seconds: 100,
@@ -1721,7 +1328,7 @@ mod tests {
         let mut unsupported = encode_value();
         unsupported[0] = VALUE_VERSION + 1;
         assert!(decode_value(&unsupported).is_err());
-        assert!(decode_backfill_coverage(&[0; BACKFILL_COVERAGE_LEN - 1]).is_err());
+        assert!(crate::consumer::coverage_codec::decode_timed_backfill(&[0; 23]).is_err());
 
         let (_tempdir, store) = open_store()?;
         store.put_consumer(
@@ -1730,7 +1337,7 @@ mod tests {
             &[0; 3],
         )?;
         assert!(matches!(
-            read_row_at_height(BlockProductionTimeRead::Store(&store), BlockHeight::new(10)),
+            read_row_at_height(&store, BlockHeight::new(10)),
             Err(BlockProductionTimeConsumerError::MalformedHeightIndex { .. })
         ));
         Ok(())
@@ -1750,7 +1357,7 @@ mod tests {
 
         assert_eq!(all_rows(&store)?, vec![rows[1], rows[0]]);
         assert_eq!(
-            read_row_at_height(BlockProductionTimeRead::Store(&store), BlockHeight::new(11))?,
+            read_row_at_height(&store, BlockHeight::new(11))?,
             Some(rows[1])
         );
         assert_eq!(
@@ -1771,10 +1378,7 @@ mod tests {
             ),
             Err(BlockProductionTimeConsumerError::CoverageDiscontinuous)
         ));
-        assert!(
-            read_row_at_height(BlockProductionTimeRead::Store(&store), BlockHeight::new(13))?
-                .is_none()
-        );
+        assert!(read_row_at_height(&store, BlockHeight::new(13))?.is_none());
         Ok(())
     }
 
@@ -1818,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_joins_only_when_backfill_meets_live_tail() -> TestResult {
+    fn coverage_joins_only_when_backfill_meets_live_tail() {
         let backfill = BlockProductionTimeBackfillCoverage::new(
             BlockHeight::new(0),
             BlockHeight::new(99),
@@ -1831,7 +1435,7 @@ mod tests {
             complete_through_time_unix_seconds: Some(350),
         };
         assert_eq!(
-            join_coverage(Some(backfill), Some(joined_tail))?,
+            crate::consumer::coverage_codec::join_timed_tail(backfill, Some(joined_tail)),
             Some(BlockProductionTimeBackfillCoverage::new(
                 BlockHeight::new(0),
                 BlockHeight::new(120),
@@ -1844,9 +1448,8 @@ mod tests {
             ..joined_tail
         };
         assert_eq!(
-            join_coverage(Some(backfill), Some(gapped_tail))?,
+            crate::consumer::coverage_codec::join_timed_tail(backfill, Some(gapped_tail)),
             Some(backfill)
         );
-        Ok(())
     }
 }

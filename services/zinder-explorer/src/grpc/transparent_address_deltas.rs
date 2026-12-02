@@ -30,6 +30,7 @@ use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, view_freshness_through,
 };
 use super::transparent_address_activity::address_lookup_to_script_hash;
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     MaterializedViewStore, TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILY,
     TransparentAddressDeltasConsumer,

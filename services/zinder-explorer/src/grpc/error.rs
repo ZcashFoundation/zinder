@@ -9,6 +9,7 @@
 
 use thiserror::Error;
 use tonic::Status;
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_proto::v1::ops::ErrorReason;
 use zinder_proto::{BoundaryError, status_for_reason};
 use zinder_runtime::RetryPushback;
@@ -140,6 +141,17 @@ impl From<ExplorerError> for Status {
             status
         }
     }
+}
+
+/// Refuses a half-open `[start, end)` block-time range that holds no second.
+pub(crate) fn validate_time_range(start: i64, end: i64) -> Result<(), Status> {
+    if start >= end {
+        return Err(ExplorerError::invalid_request(
+            "start_time_unix_seconds must be less than end_time_unix_seconds",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

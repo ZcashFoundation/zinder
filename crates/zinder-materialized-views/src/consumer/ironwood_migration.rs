@@ -45,6 +45,7 @@
 use zinder_core::wire::{HEIGHT_KEY_LEN, encode_height_key_ascending};
 use zinder_core::{BlockHeight, TransactionFactsArtifact, TransactionId};
 
+use crate::MaterializedViewRead;
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
     MaterializedViewConsumerError, MaterializedViewConsumerName, MaterializedViewConsumerSchema,

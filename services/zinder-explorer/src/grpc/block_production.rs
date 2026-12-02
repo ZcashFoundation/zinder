@@ -10,6 +10,7 @@ use zinder_core::{
         encode_internal_block_hash, encode_rpc_block_hash_hex,
     },
 };
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BLOCK_PRODUCTION_TIME_CONSUMER_NAME, BLOCK_PRODUCTION_TIME_MAX_PAGE_SIZE,
     BLOCK_SUMMARY_COLUMN_FAMILY, BlockProductionTimeBackfillCoverage, BlockProductionTimeConsumer,
@@ -432,7 +433,7 @@ fn read_time_range_snapshot_and_candidates(
             )
         })?;
     validate_time_cursor_fence(params.cursor, epoch, mv_state)?;
-    let page = BlockProductionTimeConsumer::read_page_snapshot(
+    let page = BlockProductionTimeConsumer::read_page(
         &snapshot,
         BlockProductionTimePageRequest {
             start_time_unix_seconds: params.start_time,
@@ -444,7 +445,7 @@ fn read_time_range_snapshot_and_candidates(
         },
     )
     .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let mv_coverage = BlockProductionTimeConsumer::coverage_snapshot(&snapshot)
+    let mv_coverage = BlockProductionTimeConsumer::coverage(&snapshot)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let collected = collect_time_range_candidates(&guard, &snapshot, epoch, &page.rows)?;
     drop(snapshot);

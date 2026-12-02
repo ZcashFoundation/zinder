@@ -16,11 +16,13 @@ pub(crate) mod block_production_time;
 pub(crate) mod block_summary;
 pub(crate) mod commitment_root_search;
 pub(crate) mod conventional_fee_distribution;
+pub(crate) mod coverage_codec;
 pub(crate) mod ironwood_migration;
 pub(crate) mod mempool_event_counts;
 pub(crate) mod paid_fee_distribution;
 pub(crate) mod recent_transactions;
 pub(crate) mod reorg_incidents;
+pub(crate) mod rollup_kit;
 pub(crate) mod transaction_component_summary;
 pub(crate) mod transaction_fees;
 pub(crate) mod transaction_history;
@@ -28,6 +30,7 @@ pub(crate) mod transparent_address_activity;
 pub(crate) mod transparent_address_deltas;
 pub(crate) mod transparent_address_ranking;
 pub(crate) mod transparent_outpoint_spend;
+pub(crate) mod undo_index;
 pub(crate) mod value_pool_balance_history;
 pub(crate) mod value_pool_flow_history;
 
@@ -49,7 +52,8 @@ pub use commitment_root_search::{
     CommitmentRootSearchConsumerError,
 };
 
-use crate::store::{MaterializedViewCoverage, MaterializedViewStore};
+use crate::MaterializedViewRead;
+use crate::store::{MaterializedViewCoverage, MaterializedViewState, MaterializedViewStore};
 
 /// Stable name of a materialized-view consumer used to scope cursor and metadata rows.
 ///
@@ -179,6 +183,92 @@ pub struct MaterializedViewBlockCheckpoint<'event> {
     pub tip_height: Option<BlockHeight>,
     /// Canonical hash at [`Self::tip_height`].
     pub tip_hash: Option<BlockHash>,
+}
+
+/// How a consumer's checkpoint maintains its verified coverage.
+#[derive(Clone, Copy)]
+pub(crate) enum CheckpointCoverage {
+    /// The consumer publishes no verified coverage in its state.
+    Untracked,
+    /// The consumer publishes verified contiguous coverage. A re-applied
+    /// committed chunk below the stored tip leaves the stored state as it is,
+    /// so coverage a later chunk made durable never regresses.
+    Verified {
+        /// Whether the first committed range seeds coverage, because the
+        /// consumer's replay itself proves its first covered height.
+        seeds_from_committed_range: bool,
+    },
+}
+
+/// The consumer errors a checkpoint reports.
+pub(crate) struct CheckpointErrors<E> {
+    /// The chain event did not provide one complete materialized-view tip.
+    pub(crate) incomplete: E,
+    /// The persisted state revision cannot advance further.
+    pub(crate) revision_overflow: E,
+}
+
+/// Stages one consumer's state for a chain-event checkpoint in the batch that
+/// holds the checkpoint's rows.
+pub(crate) fn stage_consumer_checkpoint<E>(
+    ctx: &mut MaterializedViewConsumerCtx<'_>,
+    checkpoint: MaterializedViewBlockCheckpoint<'_>,
+    consumer: MaterializedViewConsumerName,
+    coverage: CheckpointCoverage,
+    errors: CheckpointErrors<E>,
+) -> Result<(), MaterializedViewConsumerError>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let (Some(tip_height), Some(tip_hash)) = (checkpoint.tip_height, checkpoint.tip_hash) else {
+        return Err(Box::new(errors.incomplete));
+    };
+    let current = ctx.store.consumer_state(consumer)?;
+    let coverage = match coverage {
+        CheckpointCoverage::Untracked => None,
+        CheckpointCoverage::Verified {
+            seeds_from_committed_range,
+        } => {
+            if let Some(state) = current
+                && matches!(checkpoint.chain_event, ChainEvent::ChainCommitted { .. })
+                && tip_height < state.tip_height
+            {
+                return Ok(());
+            }
+            let initial_complete_from = match checkpoint.chain_event {
+                ChainEvent::ChainCommitted { committed }
+                | ChainEvent::ChainReorged { committed, .. }
+                    if seeds_from_committed_range
+                        && committed.block_range.start <= committed.block_range.end =>
+                {
+                    Some(committed.block_range.start)
+                }
+                ChainEvent::ChainCommitted { .. } | ChainEvent::ChainReorged { .. } | _ => None,
+            };
+            advance_verified_materialized_view_coverage(
+                current.and_then(|state| state.coverage),
+                checkpoint,
+                tip_height,
+                tip_hash,
+                initial_complete_from,
+            )
+        }
+    };
+    let Some(revision) = current.map_or(Some(1), |state| state.revision.checked_add(1)) else {
+        return Err(Box::new(errors.revision_overflow));
+    };
+    ctx.store.stage_consumer_state(
+        ctx.batch,
+        consumer,
+        MaterializedViewState {
+            chain_epoch_id: checkpoint.chain_epoch.id,
+            tip_height,
+            tip_hash,
+            revision,
+            coverage,
+        },
+    )?;
+    Ok(())
 }
 
 /// Advances one consumer's verified contiguous coverage through a checkpoint.

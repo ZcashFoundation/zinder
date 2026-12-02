@@ -690,90 +690,363 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         Ok(())
     }
 
-    fn read_options(&self) -> ReadOptions {
+    fn reader(
+        &self,
+    ) -> Result<(Option<RwLockReadGuard<'_, ()>>, StoreReader<'_>), MaterializedViewStoreError>
+    {
+        self.require_settled()?;
+        let snapshot = match &self.consistency {
+            MaterializedViewReadConsistency::Primary(snapshot) => Some(snapshot),
+            MaterializedViewReadConsistency::Secondary { .. } => None,
+        };
+        Ok((
+            None,
+            StoreReader {
+                store: self.store,
+                snapshot,
+            },
+        ))
+    }
+
+    /// Returns the lexicographically first consumer key, if one exists.
+    pub fn first_consumer_key(
+        &self,
+        column_family: &'static str,
+    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let (_settled, reader) = self.reader()?;
+        reader.consumer_edge_key(column_family, IteratorMode::Start, "first_key")
+    }
+
+    /// Returns the lowest height in a descending-height consumer keyspace.
+    pub fn first_materialized_height_descending(
+        &self,
+        column_family: &'static str,
+    ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        let (_settled, reader) = self.reader()?;
+        let key = reader.consumer_edge_key(column_family, IteratorMode::End, "last_key")?;
+        decode_descending_height_prefix(key.as_deref(), column_family, "last")
+    }
+}
+
+/// Read operations shared by the live [`MaterializedViewStore`] and one
+/// [`MaterializedViewStoreReadSnapshot`].
+///
+/// A live-store read observes the store's latest committed sequence; a
+/// snapshot read observes the sequence the snapshot captured, so several reads
+/// through one snapshot describe one store state. Consumer readers accept any
+/// implementation, so one read path serves both the writer and the explorer.
+pub trait MaterializedViewRead {
+    /// Reads one consumer's atomic state and verified coverage.
+    fn consumer_state(
+        &self,
+        consumer: MaterializedViewConsumerName,
+    ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError>;
+
+    /// Reads why block replay stopped on a recorded transition, or `None`
+    /// while replay can continue.
+    ///
+    /// A marker this release cannot decode reads as
+    /// [`MaterializedViewReplayStop::TransitionUnsupported`], so a reader never
+    /// serves views a later release stopped on.
+    fn replay_stop(&self)
+    -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError>;
+
+    /// Reads a chain-event consumer's persisted cursor bytes, when present.
+    fn get_chain_event_cursor(
+        &self,
+        consumer: MaterializedViewConsumerName,
+    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError>;
+
+    /// Reads a single value from a consumer-owned column family.
+    fn get_consumer(
+        &self,
+        column_family: &'static str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError>;
+
+    /// Reads the materialized-view status record the ingest plane writes each
+    /// replay tick, or `None` when ingest has not written one yet.
+    fn get_materialized_view_status(&self) -> Result<Option<Vec<u8>>, MaterializedViewStoreError>;
+
+    /// Batch-reads consumer keys in input order: `None` when a key has no
+    /// value.
+    ///
+    /// Issues one `multi_get_cf` so an N-key page costs one round-trip into
+    /// `RocksDB` rather than N point lookups.
+    fn multi_get_consumer<K>(
+        &self,
+        column_family: &'static str,
+        keys: &[K],
+    ) -> Result<Vec<Option<Vec<u8>>>, MaterializedViewStoreError>
+    where
+        K: AsRef<[u8]>;
+
+    /// Returns at most `entries_cap` rows whose keys lie in
+    /// `[start_key, end_key_inclusive]`, in ascending order.
+    ///
+    /// The scan stops as soon as the cap is reached, so memory is bounded by
+    /// the cap rather than by the size of the range.
+    fn range_iterate_consumer(
+        &self,
+        column_family: &'static str,
+        start_key: &[u8],
+        end_key_inclusive: &[u8],
+        entries_cap: usize,
+    ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError>;
+
+    /// Returns the lexicographically last key in a consumer-owned column
+    /// family, or `None` when the column family is empty.
+    ///
+    /// The lookup is one reverse-iterator seek regardless of how many entries
+    /// the column family holds.
+    fn last_consumer_key(
+        &self,
+        column_family: &'static str,
+    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError>;
+
+    /// Returns the lexicographically last `(key, value)` entry in a
+    /// consumer-owned column family, or `None` when it is empty.
+    fn last_consumer_entry(
+        &self,
+        column_family: &'static str,
+    ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError>;
+
+    /// Returns the highest height materialized in a column family whose keys
+    /// are exactly four bytes of ascending height, or `None` when it is empty.
+    ///
+    /// Returns [`MaterializedViewStoreError::Decode`] when the last key is not
+    /// four bytes, which signals a column-family schema mismatch.
+    fn last_materialized_height_ascending(
+        &self,
+        column_family: &'static str,
+    ) -> Result<Option<BlockHeight>, MaterializedViewStoreError>;
+
+    /// Returns the highest height materialized in a column family keyed by a
+    /// leading descending height, or `None` when it is empty.
+    ///
+    /// Descending keys put the newest block first, so this decodes the first
+    /// key's leading four bytes.
+    fn last_materialized_height_descending(
+        &self,
+        column_family: &'static str,
+    ) -> Result<Option<BlockHeight>, MaterializedViewStoreError>;
+
+    /// Counts every row in one consumer-owned column family without copying
+    /// or decoding the payloads.
+    fn consumer_row_count(
+        &self,
+        column_family: &'static str,
+    ) -> Result<u64, MaterializedViewStoreError>;
+
+    /// Counts the consumer rows accepted by `predicate` without copying
+    /// payloads.
+    ///
+    /// The predicate borrows each key and payload from the storage iterator.
+    /// Returning an error fails the scan closed as an invalid consumer
+    /// payload.
+    fn count_consumer_rows_matching(
+        &self,
+        column_family: &'static str,
+        predicate: impl FnMut(&[u8], &[u8]) -> Result<bool, String>,
+    ) -> Result<u64, MaterializedViewStoreError>;
+}
+
+macro_rules! impl_materialized_view_read {
+    ($($target:ty),+ $(,)?) => {$(
+        impl MaterializedViewRead for $target {
+            fn consumer_state(
+                &self,
+                consumer: MaterializedViewConsumerName,
+            ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.consumer_state(consumer)
+            }
+
+            fn replay_stop(
+                &self,
+            ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.replay_stop()
+            }
+
+            fn get_chain_event_cursor(
+                &self,
+                consumer: MaterializedViewConsumerName,
+            ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.get_chain_event_cursor(consumer)
+            }
+
+            fn get_consumer(
+                &self,
+                column_family: &'static str,
+                key: &[u8],
+            ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.get_consumer(column_family, key)
+            }
+
+            fn get_materialized_view_status(
+                &self,
+            ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.get_materialized_view_status()
+            }
+
+            fn multi_get_consumer<K>(
+                &self,
+                column_family: &'static str,
+                keys: &[K],
+            ) -> Result<Vec<Option<Vec<u8>>>, MaterializedViewStoreError>
+            where
+                K: AsRef<[u8]>,
+            {
+                let (_settled, reader) = self.reader()?;
+                reader.multi_get_consumer(column_family, keys)
+            }
+
+            fn range_iterate_consumer(
+                &self,
+                column_family: &'static str,
+                start_key: &[u8],
+                end_key_inclusive: &[u8],
+                entries_cap: usize,
+            ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.range_iterate_consumer(column_family, start_key, end_key_inclusive, entries_cap)
+            }
+
+            fn last_consumer_key(
+                &self,
+                column_family: &'static str,
+            ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.consumer_edge_key(column_family, IteratorMode::End, "last_key")
+            }
+
+            fn last_consumer_entry(
+                &self,
+                column_family: &'static str,
+            ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.last_consumer_entry(column_family)
+            }
+
+            fn last_materialized_height_ascending(
+                &self,
+                column_family: &'static str,
+            ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.last_materialized_height_ascending(column_family)
+            }
+
+            fn last_materialized_height_descending(
+                &self,
+                column_family: &'static str,
+            ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                let key = reader.consumer_edge_key(column_family, IteratorMode::Start, "first_key")?;
+                decode_descending_height_prefix(key.as_deref(), column_family, "first")
+            }
+
+            fn consumer_row_count(
+                &self,
+                column_family: &'static str,
+            ) -> Result<u64, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.count_consumer_rows_matching(column_family, "count_rows", |_, _| Ok(true))
+            }
+
+            fn count_consumer_rows_matching(
+                &self,
+                column_family: &'static str,
+                predicate: impl FnMut(&[u8], &[u8]) -> Result<bool, String>,
+            ) -> Result<u64, MaterializedViewStoreError> {
+                let (_settled, reader) = self.reader()?;
+                reader.count_consumer_rows_matching(column_family, "count_matching_rows", predicate)
+            }
+        }
+    )+};
+}
+
+impl_materialized_view_read!(MaterializedViewStore, MaterializedViewStoreReadSnapshot<'_>);
+
+/// The one read path behind [`MaterializedViewRead`]: a live-store read when
+/// `snapshot` is absent, otherwise a read pinned to that storage snapshot.
+#[derive(Clone, Copy)]
+struct StoreReader<'read> {
+    store: &'read MaterializedViewStore,
+    snapshot: Option<&'read Snapshot<'read>>,
+}
+
+impl StoreReader<'_> {
+    fn read_options(self) -> ReadOptions {
         let mut options = ReadOptions::default();
-        if let MaterializedViewReadConsistency::Primary(snapshot) = &self.consistency {
+        if let Some(snapshot) = self.snapshot {
             options.set_snapshot(snapshot);
         }
         options
     }
 
-    /// Reads one consumer's atomic state and verified coverage.
-    pub fn consumer_state(
-        &self,
-        consumer: MaterializedViewConsumerName,
-    ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        let column_family = self
-            .store
-            .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
-        let key = consumer_state_key(consumer.as_str());
+    fn get_metadata(
+        self,
+        table: MaterializedViewStoreTable,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let column_family = self.store.column_family(table)?;
         self.store
             .db
             .get_cf_opt(&column_family, key, &self.read_options())
             .map_err(|source| MaterializedViewStoreError::Operation {
                 operation: "get",
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                source,
-            })?
-            .map(|payload| decode_materialized_view_state(consumer, &payload))
-            .transpose()
-    }
-
-    /// Reads why block replay stopped, from this snapshot, or `None` while
-    /// replay can continue.
-    ///
-    /// A response that reads view rows from this snapshot checks the marker
-    /// here, so the marker and the rows describe one store state.
-    pub fn replay_stop(
-        &self,
-    ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        let column_family = self
-            .store
-            .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
-        Ok(self
-            .store
-            .db
-            .get_cf_opt(&column_family, REPLAY_STOP_KEY, &self.read_options())
-            .map_err(|source| MaterializedViewStoreError::Operation {
-                operation: "get",
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                source,
-            })?
-            .map(|payload| decode_replay_stop(&payload)))
-    }
-
-    /// Reads a chain-event consumer's persisted cursor from this snapshot.
-    pub fn get_chain_event_cursor(
-        &self,
-        consumer: MaterializedViewConsumerName,
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        let column_family = self
-            .store
-            .column_family(MaterializedViewStoreTable::ChainEventCursor)?;
-        self.store
-            .db
-            .get_cf_opt(
-                &column_family,
-                consumer.as_str().as_bytes(),
-                &self.read_options(),
-            )
-            .map_err(|source| MaterializedViewStoreError::Operation {
-                operation: "get",
-                column_family: MaterializedViewStoreColumnFamily::ChainEventCursor,
+                column_family: table.error_family(),
                 source,
             })
     }
 
-    /// Reads a single value from a consumer-owned column family.
-    pub fn get_consumer(
-        &self,
+    fn consumer_state(
+        self,
+        consumer: MaterializedViewConsumerName,
+    ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
+        self.get_metadata(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            &consumer_state_key(consumer.as_str()),
+        )?
+        .map(|payload| decode_materialized_view_state(consumer, &payload))
+        .transpose()
+    }
+
+    fn replay_stop(self) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
+        Ok(self
+            .get_metadata(
+                MaterializedViewStoreTable::ConsumerMetadata,
+                REPLAY_STOP_KEY,
+            )?
+            .map(|payload| decode_replay_stop(&payload)))
+    }
+
+    fn get_chain_event_cursor(
+        self,
+        consumer: MaterializedViewConsumerName,
+    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.get_metadata(
+            MaterializedViewStoreTable::ChainEventCursor,
+            consumer.as_str().as_bytes(),
+        )
+    }
+
+    fn get_materialized_view_status(self) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.get_metadata(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            MATERIALIZED_VIEW_STATUS_KEY,
+        )
+    }
+
+    fn get_consumer(
+        self,
         column_family: &'static str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         self.store
             .db
@@ -785,38 +1058,14 @@ impl MaterializedViewStoreReadSnapshot<'_> {
             })
     }
 
-    /// Reads the ingest plane's materialized-view status record from this snapshot.
-    pub fn get_materialized_view_status(
-        &self,
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        let column_family = self
-            .store
-            .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
-        self.store
-            .db
-            .get_cf_opt(
-                &column_family,
-                MATERIALIZED_VIEW_STATUS_KEY,
-                &self.read_options(),
-            )
-            .map_err(|source| MaterializedViewStoreError::Operation {
-                operation: "get",
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                source,
-            })
-    }
-
-    /// Batch-reads consumer keys in input order from this snapshot.
-    pub fn multi_get_consumer<K>(
-        &self,
+    fn multi_get_consumer<K>(
+        self,
         column_family: &'static str,
         keys: &[K],
     ) -> Result<Vec<Option<Vec<u8>>>, MaterializedViewStoreError>
     where
         K: AsRef<[u8]>,
     {
-        self.require_settled()?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -839,15 +1088,13 @@ impl MaterializedViewStoreReadSnapshot<'_> {
             .collect()
     }
 
-    /// Returns at most `entries_cap` rows from an inclusive consumer-key range.
-    pub fn range_iterate_consumer(
-        &self,
+    fn range_iterate_consumer(
+        self,
         column_family: &'static str,
         start_key: &[u8],
         end_key_inclusive: &[u8],
         entries_cap: usize,
     ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
-        self.require_settled()?;
         if entries_cap == 0 {
             return Ok(Vec::new());
         }
@@ -876,55 +1123,53 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         Ok(entries)
     }
 
-    /// Returns the lexicographically first consumer key, if one exists.
-    pub fn first_consumer_key(
-        &self,
+    fn consumer_edge_entry(
+        self,
         column_family: &'static str,
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        self.consumer_edge_key(column_family, IteratorMode::Start, "first_key")
-    }
-
-    /// Returns the lexicographically last consumer key, if one exists.
-    pub fn last_consumer_key(
-        &self,
-        column_family: &'static str,
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        self.consumer_edge_key(column_family, IteratorMode::End, "last_key")
-    }
-
-    /// Returns the last consumer entry visible in this snapshot.
-    pub fn last_consumer_entry(
-        &self,
-        column_family: &'static str,
+        mode: IteratorMode<'_>,
+        operation: &'static str,
     ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError> {
-        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
-        let mut iterator =
-            self.store
-                .db
-                .iterator_cf_opt(&handle, self.read_options(), IteratorMode::End);
+        let mut iterator = self
+            .store
+            .db
+            .iterator_cf_opt(&handle, self.read_options(), mode);
         let Some(entry) = iterator.next() else {
             return Ok(None);
         };
         let (key, payload) =
             entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                operation: "last_entry",
+                operation,
                 name: column_family,
                 source,
             })?;
         Ok(Some((key.to_vec(), payload.to_vec())))
     }
 
-    /// Returns the highest height materialized in an ascending-height
-    /// consumer column family from this snapshot.
-    pub fn last_materialized_height_ascending(
-        &self,
+    fn consumer_edge_key(
+        self,
+        column_family: &'static str,
+        mode: IteratorMode<'_>,
+        operation: &'static str,
+    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        Ok(self
+            .consumer_edge_entry(column_family, mode, operation)?
+            .map(|(key, _payload)| key))
+    }
+
+    fn last_consumer_entry(
+        self,
+        column_family: &'static str,
+    ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError> {
+        self.consumer_edge_entry(column_family, IteratorMode::End, "last_entry")
+    }
+
+    fn last_materialized_height_ascending(
+        self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        let Some(key) = self.last_consumer_key(column_family)? else {
+        let Some(key) = self.consumer_edge_key(column_family, IteratorMode::End, "last_key")?
+        else {
             return Ok(None);
         };
         zinder_core::wire::decode_height_key_ascending(&key)
@@ -937,56 +1182,12 @@ impl MaterializedViewStoreReadSnapshot<'_> {
             })
     }
 
-    /// Returns the lowest height in a descending-height consumer keyspace.
-    pub fn first_materialized_height_descending(
-        &self,
+    fn count_consumer_rows_matching(
+        self,
         column_family: &'static str,
-    ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        let key = self.last_consumer_key(column_family)?;
-        decode_descending_height_prefix(key.as_deref(), column_family, "last")
-    }
-
-    /// Returns the highest height in a descending-height consumer keyspace.
-    pub fn last_materialized_height_descending(
-        &self,
-        column_family: &'static str,
-    ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
-        self.require_settled()?;
-        let key = self.first_consumer_key(column_family)?;
-        decode_descending_height_prefix(key.as_deref(), column_family, "first")
-    }
-
-    /// Counts every row in a consumer-owned column family exactly.
-    pub fn consumer_row_count(
-        &self,
-        column_family: &'static str,
-    ) -> Result<u64, MaterializedViewStoreError> {
-        self.require_settled()?;
-        let handle = self.store.consumer_column_family(column_family)?;
-        let mut row_count = 0_u64;
-        for entry in
-            self.store
-                .db
-                .iterator_cf_opt(&handle, self.read_options(), IteratorMode::Start)
-        {
-            entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                operation: "count_rows",
-                name: column_family,
-                source,
-            })?;
-            row_count = row_count.saturating_add(1);
-        }
-        Ok(row_count)
-    }
-
-    /// Counts exactly the consumer rows accepted by `predicate`.
-    pub fn count_consumer_rows_matching(
-        &self,
-        column_family: &'static str,
+        operation: &'static str,
         mut predicate: impl FnMut(&[u8], &[u8]) -> Result<bool, String>,
     ) -> Result<u64, MaterializedViewStoreError> {
-        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         let mut matching_count = 0_u64;
         for entry in
@@ -996,7 +1197,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         {
             let (key, payload) =
                 entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                    operation: "count_matching_rows",
+                    operation,
                     name: column_family,
                     source,
                 })?;
@@ -1010,29 +1211,6 @@ impl MaterializedViewStoreReadSnapshot<'_> {
             }
         }
         Ok(matching_count)
-    }
-
-    fn consumer_edge_key(
-        &self,
-        column_family: &'static str,
-        mode: IteratorMode<'_>,
-        operation: &'static str,
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        let handle = self.store.consumer_column_family(column_family)?;
-        let mut iterator = self
-            .store
-            .db
-            .iterator_cf_opt(&handle, self.read_options(), mode);
-        let Some(entry) = iterator.next() else {
-            return Ok(None);
-        };
-        let (key, _payload) =
-            entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                operation,
-                name: column_family,
-                source,
-            })?;
-        Ok(Some(key.to_vec()))
     }
 }
 
@@ -1528,6 +1706,21 @@ impl MaterializedViewStore {
         self.settled_read()
             .map(Some)
             .ok_or(MaterializedViewStoreError::CatchUpStalled)
+    }
+
+    /// Opens one live-store read under the catch-up barrier a secondary read
+    /// holds.
+    fn reader(
+        &self,
+    ) -> Result<(Option<RwLockReadGuard<'_, ()>>, StoreReader<'_>), MaterializedViewStoreError>
+    {
+        Ok((
+            self.settled_for_read()?,
+            StoreReader {
+                store: self,
+                snapshot: None,
+            },
+        ))
     }
 
     /// Returns whether a secondary catch-up has held the barrier past the
@@ -2209,18 +2402,6 @@ impl MaterializedViewStore {
         Ok(measurement)
     }
 
-    /// Reads a chain-event consumer's persisted cursor bytes, when present.
-    pub fn get_chain_event_cursor(
-        &self,
-        consumer: MaterializedViewConsumerName,
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        self.get(
-            MaterializedViewStoreTable::ChainEventCursor,
-            consumer.as_str().as_bytes(),
-        )
-    }
-
     /// Atomically persists `cursor_bytes` for a chain-event consumer.
     ///
     /// Each call commits its own `WriteBatch`. Consumers that need to bundle
@@ -2398,23 +2579,6 @@ impl MaterializedViewStore {
             .any(|schema| schema.column_families.contains(&name))
     }
 
-    /// Reads a single value from a consumer-owned column family.
-    pub fn get_consumer(
-        &self,
-        column_family: &'static str,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        let handle = self.consumer_column_family(column_family)?;
-        self.db.get_cf(&handle, key).map_err(|source| {
-            MaterializedViewStoreError::ConsumerOperation {
-                operation: "get",
-                name: column_family,
-                source,
-            }
-        })
-    }
-
     /// Writes a single value into a consumer-owned column family.
     pub fn put_consumer(
         &self,
@@ -2463,18 +2627,6 @@ impl MaterializedViewStore {
             })
     }
 
-    /// Reads the materialized-view status record the ingest plane writes each replay
-    /// tick, or `None` when ingest has not written one yet.
-    pub fn get_materialized_view_status(
-        &self,
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        self.get(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            MATERIALIZED_VIEW_STATUS_KEY,
-        )
-    }
-
     /// Reads the progress of the chain-event transition the last write left
     /// partly applied, or `None` when every written transition completed.
     pub fn chain_event_transition(
@@ -2505,19 +2657,6 @@ impl MaterializedViewStore {
         )
     }
 
-    /// Reads why block replay stopped on a recorded transition, or `None`
-    /// while replay can continue.
-    ///
-    /// A marker this release cannot decode reads as
-    /// [`MaterializedViewReplayStop::TransitionUnsupported`], so a reader never
-    /// serves views a later release stopped on.
-    pub fn replay_stop(
-        &self,
-    ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        self.replay_stop_under_guard()
-    }
-
     /// Reads the replay-stop marker for a caller that already holds the
     /// catch-up barrier.
     fn replay_stop_under_guard(
@@ -2529,18 +2668,6 @@ impl MaterializedViewStore {
                 REPLAY_STOP_KEY,
             )?
             .map(|payload| decode_replay_stop(&payload)))
-    }
-
-    /// Reads one consumer's atomic state and verified coverage.
-    pub fn consumer_state(
-        &self,
-        consumer: MaterializedViewConsumerName,
-    ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        let key = consumer_state_key(consumer.as_str());
-        self.get(MaterializedViewStoreTable::ConsumerMetadata, &key)?
-            .map(|payload| decode_materialized_view_state(consumer, &payload))
-            .transpose()
     }
 
     /// Stages one consumer's state in a caller-owned atomic batch.
@@ -2571,81 +2698,6 @@ impl MaterializedViewStore {
         self.write_batch(&batch)?;
         self.record_consumer_batch_if_selected(consumer, &batch);
         Ok(())
-    }
-
-    /// Batch-reads multiple keys from a consumer-owned column family.
-    ///
-    /// Returns one entry per input key in input order: `None` when the key
-    /// has no value. Issues one `multi_get_cf` so an N-key page costs one
-    /// round-trip into `RocksDB` rather than N point lookups.
-    pub fn multi_get_consumer<K>(
-        &self,
-        column_family: &'static str,
-        keys: &[K],
-    ) -> Result<Vec<Option<Vec<u8>>>, MaterializedViewStoreError>
-    where
-        K: AsRef<[u8]>,
-    {
-        let _settled = self.settled_for_read()?;
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let handle = self.consumer_column_family(column_family)?;
-        let inputs = keys
-            .iter()
-            .map(|key| (&handle, key.as_ref()))
-            .collect::<Vec<_>>();
-        let mut out = Vec::with_capacity(keys.len());
-        for outcome in self.db.multi_get_cf(inputs) {
-            let bytes =
-                outcome.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                    operation: "multi_get",
-                    name: column_family,
-                    source,
-                })?;
-            out.push(bytes);
-        }
-        Ok(out)
-    }
-
-    /// Iterates a consumer-owned column family, returning at most
-    /// `entries_cap` entries whose keys lie in `[start_key, end_key_inclusive]`
-    /// in ascending order. The helper short-circuits the scan as soon as
-    /// the cap is reached so memory is bounded by the cap rather than the
-    /// size of the prefix.
-    pub fn range_iterate_consumer(
-        &self,
-        column_family: &'static str,
-        start_key: &[u8],
-        end_key_inclusive: &[u8],
-        entries_cap: usize,
-    ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        if entries_cap == 0 {
-            return Ok(Vec::new());
-        }
-        let handle = self.consumer_column_family(column_family)?;
-        let iterator = self.db.iterator_cf(
-            &handle,
-            IteratorMode::From(start_key, rust_rocksdb::Direction::Forward),
-        );
-        let mut entries = Vec::with_capacity(entries_cap.min(64));
-        for entry in iterator {
-            let (key, payload) =
-                entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                    operation: "range_iterate",
-                    name: column_family,
-                    source,
-                })?;
-            if key.as_ref() > end_key_inclusive {
-                break;
-            }
-            entries.push((key.to_vec(), payload.to_vec()));
-            if entries.len() >= entries_cap {
-                break;
-            }
-        }
-        Ok(entries)
     }
 
     /// Reads a bounded page from an inclusive consumer-key range.
@@ -2691,26 +2743,6 @@ impl MaterializedViewStore {
             }
         }
         Ok(entries)
-    }
-
-    /// Counts the rows in one consumer-owned column family without copying
-    /// or decoding their payloads.
-    pub fn consumer_row_count(
-        &self,
-        column_family: &'static str,
-    ) -> Result<u64, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        let handle = self.consumer_column_family(column_family)?;
-        let mut row_count = 0_u64;
-        for entry in self.db.iterator_cf(&handle, IteratorMode::Start) {
-            entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                operation: "count_rows",
-                name: column_family,
-                source,
-            })?;
-            row_count = row_count.saturating_add(1);
-        }
-        Ok(row_count)
     }
 
     /// Visits every row in one consumer-owned column family without copying
@@ -2780,162 +2812,6 @@ impl MaterializedViewStore {
             })?;
         }
         Ok(())
-    }
-
-    /// Counts consumer rows accepted by `predicate` without copying payloads.
-    ///
-    /// The predicate receives each key and payload directly from the storage
-    /// iterator. Returning an error fails the scan closed as an invalid
-    /// consumer payload.
-    pub fn count_consumer_rows_matching(
-        &self,
-        column_family: &'static str,
-        mut predicate: impl FnMut(&[u8], &[u8]) -> Result<bool, String>,
-    ) -> Result<u64, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        let handle = self.consumer_column_family(column_family)?;
-        let mut matching_count = 0_u64;
-        for entry in self.db.iterator_cf(&handle, IteratorMode::Start) {
-            let (key, payload) =
-                entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                    operation: "count_matching_rows",
-                    name: column_family,
-                    source,
-                })?;
-            if predicate(&key, &payload).map_err(|reason| {
-                MaterializedViewStoreError::ConsumerPayloadDecode {
-                    name: column_family,
-                    reason,
-                }
-            })? {
-                matching_count = matching_count.saturating_add(1);
-            }
-        }
-        Ok(matching_count)
-    }
-
-    /// Returns the lexicographically last key in a consumer-owned column
-    /// family, or `None` when the column family is empty.
-    ///
-    /// Uses `RocksDB`'s reverse iterator (`IteratorMode::End`) so the lookup
-    /// is bounded by one seek plus one block read regardless of how many
-    /// entries the column family holds. Callers that need the "highest"
-    /// height-keyed materialized record use this instead of a full-table
-    /// scan to compute materialized-view cursor lag at request time.
-    pub fn last_consumer_key(
-        &self,
-        column_family: &'static str,
-    ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        let handle = self.consumer_column_family(column_family)?;
-        let mut iterator = self.db.iterator_cf(&handle, IteratorMode::End);
-        let Some(entry) = iterator.next() else {
-            return Ok(None);
-        };
-        let (key, _payload) =
-            entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                operation: "last_key",
-                name: column_family,
-                source,
-            })?;
-        Ok(Some(key.to_vec()))
-    }
-
-    /// Returns the lexicographically last `(key, value)` entry in a
-    /// consumer-owned column family, or `None` when it is empty.
-    ///
-    /// Like [`Self::last_consumer_key`] but also returns the payload, so a
-    /// caller that needs the newest materialized record (the indexed head)
-    /// reads it in one reverse-iterator step instead of a key lookup followed
-    /// by a point get.
-    pub fn last_consumer_entry(
-        &self,
-        column_family: &'static str,
-    ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        let handle = self.consumer_column_family(column_family)?;
-        let mut iterator = self.db.iterator_cf(&handle, IteratorMode::End);
-        let Some(entry) = iterator.next() else {
-            return Ok(None);
-        };
-        let (key, payload) =
-            entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                operation: "last_entry",
-                name: column_family,
-                source,
-            })?;
-        Ok(Some((key.to_vec(), payload.to_vec())))
-    }
-
-    /// Returns the highest height materialized in an ascending-height
-    /// materialized-view column family, or `None` when the column family is empty.
-    ///
-    /// Decodes the lexicographically last key as a four-byte big-endian
-    /// height via [`zinder_core::wire::decode_height_key_ascending`]. Use
-    /// this on column families whose primary key is exactly four bytes of
-    /// ascending height (the `BlockSummary` materialized view). Returns
-    /// [`MaterializedViewStoreError::Decode`] when the last key is not four bytes,
-    /// which signals a column-family schema mismatch and should fail loudly.
-    pub fn last_materialized_height_ascending(
-        &self,
-        column_family: &'static str,
-    ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
-        let Some(key) = self.last_consumer_key(column_family)? else {
-            return Ok(None);
-        };
-        zinder_core::wire::decode_height_key_ascending(&key)
-            .map(Some)
-            .map_err(|error| MaterializedViewStoreError::Decode {
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                reason: format!(
-                    "consumer column family `{column_family}` last key is not a 4-byte ascending height: {error}"
-                ),
-            })
-    }
-
-    /// Returns the highest height materialized in a descending-height
-    /// materialized-view column family, or `None` when the column family is empty.
-    ///
-    /// Descending-keyed column families lay the newest block at the start
-    /// of the lexicographic range, so the highest materialized height is
-    /// the *first* key, not the last. This helper reads the first key via
-    /// the reverse iterator's complement direction so the lookup remains
-    /// bounded by one seek. Inverts the encoding from
-    /// [`zinder_core::wire::decode_height_key_descending`] for callers that
-    /// key on `(reverse_height, ...)` composites by inspecting the leading
-    /// four bytes.
-    pub fn last_materialized_height_descending(
-        &self,
-        column_family: &'static str,
-    ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
-        let _settled = self.settled_for_read()?;
-        let handle = self.consumer_column_family(column_family)?;
-        let mut iterator = self.db.iterator_cf(&handle, IteratorMode::Start);
-        let Some(entry) = iterator.next() else {
-            return Ok(None);
-        };
-        let (key, _payload) =
-            entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
-                operation: "first_key",
-                name: column_family,
-                source,
-            })?;
-        let prefix = key.get(..zinder_core::wire::HEIGHT_KEY_LEN).ok_or_else(|| {
-            MaterializedViewStoreError::Decode {
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                reason: format!(
-                    "consumer column family `{column_family}` first key is shorter than the descending-height prefix"
-                ),
-            }
-        })?;
-        zinder_core::wire::decode_height_key_descending(prefix)
-            .map(Some)
-            .map_err(|error| MaterializedViewStoreError::Decode {
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                reason: format!(
-                    "consumer column family `{column_family}` first key descending-height prefix invalid: {error}"
-                ),
-            })
     }
 
     fn stage_mempool_event_cursor_advance(

@@ -22,16 +22,14 @@ use zinder_core::wire::{
 };
 use zinder_core::{BlockHeight, TransparentOutPoint, TransparentSpendEntry, TransparentSpendFact};
 
+use crate::MaterializedViewRead;
+use crate::consumer::undo_index::{HeightUndoIndex, MissingUndoPolicy};
 use crate::consumer::{
-    BlockCommitContext, BlockKeyedConsumer, MaterializedViewBlockCheckpoint,
-    MaterializedViewConsumerCtx, MaterializedViewConsumerError, MaterializedViewConsumerName,
-    MaterializedViewConsumerSchema, advance_verified_materialized_view_coverage,
+    BlockCommitContext, BlockKeyedConsumer, CheckpointCoverage, CheckpointErrors,
+    MaterializedViewBlockCheckpoint, MaterializedViewConsumerCtx, MaterializedViewConsumerError,
+    MaterializedViewConsumerName, MaterializedViewConsumerSchema, stage_consumer_checkpoint,
 };
 use crate::error::{MaterializedViewStoreColumnFamily, MaterializedViewStoreError};
-use crate::store::{
-    MaterializedViewState, MaterializedViewStore, MaterializedViewStoreReadSnapshot,
-};
-use zinder_store::ChainEvent;
 
 /// Primary rows keyed by spent outpoint, valued with the spender identity.
 pub const TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILY: &str = "transparent_outpoint_spend";
@@ -66,6 +64,23 @@ pub const TRANSPARENT_OUTPOINT_SPEND_SCHEMA: MaterializedViewConsumerSchema =
     .with_height_undo_index(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY);
 
 const TRANSACTION_ID_LEN: usize = 32;
+
+const UNDO_INDEX: HeightUndoIndex<
+    OUTPOINT_KEY_LEN,
+    OUTPOINT_KEY_LEN,
+    TransparentOutpointSpendConsumerError,
+> = HeightUndoIndex {
+    primary_cf: TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILY,
+    index_cf: TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY,
+    missing: MissingUndoPolicy::RequirePresent(|height| {
+        TransparentOutpointSpendConsumerError::UndoMissing { height }
+    }),
+    malformed: |height, bytes| TransparentOutpointSpendConsumerError::IndexLengthMismatch {
+        height,
+        bytes,
+    },
+    primary_key: |_height, outpoint_key| *outpoint_key,
+};
 const BLOCK_HASH_LEN: usize = 32;
 const HEIGHT_LEN: usize = 4;
 const INPUT_INDEX_LEN: usize = 4;
@@ -82,28 +97,6 @@ const INPUT_INDEX_RANGE: std::ops::Range<usize> =
 #[derive(Default)]
 pub struct TransparentOutpointSpendConsumer;
 
-#[derive(Clone, Copy)]
-enum TransparentOutpointSpendRead<'store> {
-    Store(&'store MaterializedViewStore),
-    Snapshot(&'store MaterializedViewStoreReadSnapshot<'store>),
-}
-
-impl TransparentOutpointSpendRead<'_> {
-    fn multi_get_consumer<K>(
-        self,
-        column_family: &'static str,
-        keys: &[K],
-    ) -> Result<Vec<Option<Vec<u8>>>, MaterializedViewStoreError>
-    where
-        K: AsRef<[u8]>,
-    {
-        match self {
-            Self::Store(store) => store.multi_get_consumer(column_family, keys),
-            Self::Snapshot(snapshot) => snapshot.multi_get_consumer(column_family, keys),
-        }
-    }
-}
-
 impl TransparentOutpointSpendConsumer {
     /// Builds the consumer.
     #[must_use]
@@ -116,27 +109,7 @@ impl TransparentOutpointSpendConsumer {
     /// Outpoints with no recorded spender are absent from the returned map;
     /// absence means "no spender recorded here", never "unspent".
     pub fn read_spends_by_outpoints(
-        store: &MaterializedViewStore,
-        outpoints: &[TransparentOutPoint],
-    ) -> Result<HashMap<TransparentOutPoint, TransparentSpendEntry>, MaterializedViewStoreError>
-    {
-        Self::read_spends_by_outpoints_from(TransparentOutpointSpendRead::Store(store), outpoints)
-    }
-
-    /// Resolves recorded spenders from one materialized-view snapshot.
-    pub fn read_spends_by_outpoints_snapshot(
-        snapshot: &MaterializedViewStoreReadSnapshot<'_>,
-        outpoints: &[TransparentOutPoint],
-    ) -> Result<HashMap<TransparentOutPoint, TransparentSpendEntry>, MaterializedViewStoreError>
-    {
-        Self::read_spends_by_outpoints_from(
-            TransparentOutpointSpendRead::Snapshot(snapshot),
-            outpoints,
-        )
-    }
-
-    fn read_spends_by_outpoints_from(
-        store: TransparentOutpointSpendRead<'_>,
+        store: &impl MaterializedViewRead,
         outpoints: &[TransparentOutPoint],
     ) -> Result<HashMap<TransparentOutPoint, TransparentSpendEntry>, MaterializedViewStoreError>
     {
@@ -177,9 +150,6 @@ impl BlockKeyedConsumer for TransparentOutpointSpendConsumer {
         let spend_cf = ctx
             .store
             .consumer_column_family(TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY)?;
 
         let mut index_payload = Vec::with_capacity(rows.len() * OUTPOINT_KEY_LEN);
         for spend in rows {
@@ -191,11 +161,7 @@ impl BlockKeyedConsumer for TransparentOutpointSpendConsumer {
             );
             index_payload.extend_from_slice(&key);
         }
-        ctx.batch.put_cf(
-            &index_cf,
-            encode_height_key_ascending(block.height),
-            index_payload,
-        );
+        UNDO_INDEX.stage(ctx, block.height, index_payload)?;
         Ok(())
     }
 
@@ -204,38 +170,7 @@ impl BlockKeyedConsumer for TransparentOutpointSpendConsumer {
         height: BlockHeight,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let index_key = encode_height_key_ascending(height);
-        let Some(index_payload) = ctx
-            .store
-            .get_consumer(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, &index_key)?
-        else {
-            // Every applied height writes an undo entry, even an empty one,
-            // so a missing entry means the view cannot revert this height.
-            return Err(Box::new(
-                TransparentOutpointSpendConsumerError::UndoMissing {
-                    height: height.value(),
-                },
-            ));
-        };
-        if index_payload.len() % OUTPOINT_KEY_LEN != 0 {
-            return Err(Box::new(
-                TransparentOutpointSpendConsumerError::IndexLengthMismatch {
-                    height: height.value(),
-                    bytes: index_payload.len(),
-                },
-            ));
-        }
-        let spend_cf = ctx
-            .store
-            .consumer_column_family(TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY)?;
-        for chunk in index_payload.as_chunks::<OUTPOINT_KEY_LEN>().0 {
-            ctx.batch.delete_cf(&spend_cf, chunk);
-        }
-        ctx.batch.delete_cf(&index_cf, index_key);
-        Ok(())
+        UNDO_INDEX.revert(ctx, height)
     }
 
     fn stage_chain_event_checkpoint(
@@ -243,54 +178,20 @@ impl BlockKeyedConsumer for TransparentOutpointSpendConsumer {
         checkpoint: MaterializedViewBlockCheckpoint<'_>,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let tip_height = checkpoint
-            .tip_height
-            .ok_or(TransparentOutpointSpendConsumerError::IncompleteMaterializedViewCheckpoint)?;
-        let tip_hash = checkpoint
-            .tip_hash
-            .ok_or(TransparentOutpointSpendConsumerError::IncompleteMaterializedViewCheckpoint)?;
-        let current = ctx
-            .store
-            .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?;
-        // Re-applying an earlier committed chunk must not regress coverage a
-        // later chunk has already made durable.
-        if let Some(state) = current
-            && matches!(checkpoint.chain_event, ChainEvent::ChainCommitted { .. })
-            && tip_height < state.tip_height
-        {
-            return Ok(());
-        }
-        let revision = current
-            .map_or(Some(1), |state| state.revision.checked_add(1))
-            .ok_or(TransparentOutpointSpendConsumerError::MaterializedViewRevisionOverflow)?;
-        let initial_complete_from = match checkpoint.chain_event {
-            ChainEvent::ChainCommitted { committed }
-            | ChainEvent::ChainReorged { committed, .. }
-                if committed.block_range.start <= committed.block_range.end =>
-            {
-                Some(committed.block_range.start)
-            }
-            ChainEvent::ChainCommitted { .. } | ChainEvent::ChainReorged { .. } | _ => None,
-        };
-        let coverage = advance_verified_materialized_view_coverage(
-            current.and_then(|state| state.coverage),
+        stage_consumer_checkpoint(
+            ctx,
             checkpoint,
-            tip_height,
-            tip_hash,
-            initial_complete_from,
-        );
-        ctx.store.stage_consumer_state(
-            ctx.batch,
             TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
-            MaterializedViewState {
-                chain_epoch_id: checkpoint.chain_epoch.id,
-                tip_height,
-                tip_hash,
-                revision,
-                coverage,
+            CheckpointCoverage::Verified {
+                seeds_from_committed_range: true,
             },
-        )?;
-        Ok(())
+            CheckpointErrors {
+                incomplete:
+                    TransparentOutpointSpendConsumerError::IncompleteMaterializedViewCheckpoint,
+                revision_overflow:
+                    TransparentOutpointSpendConsumerError::MaterializedViewRevisionOverflow,
+            },
+        )
     }
 }
 
@@ -382,6 +283,7 @@ mod tests {
         clippy::expect_used,
         reason = "tests assert on a known-present row; absence is a test-code bug, not a runtime condition."
     )]
+    use crate::MaterializedViewRead;
 
     use std::collections::HashMap;
     use std::path::Path;

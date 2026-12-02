@@ -39,12 +39,10 @@ use zinder_materialized_views::{
     bundled_materialized_view_consumer_definitions,
 };
 use zinder_materializer::{
-    CanonicalBlockContextReader, ConventionalFeeDistributionBackfillConfig,
-    ConventionalFeeDistributionBackfillContext, MaterializedViewReplayConfig,
-    MaterializedViewTailer, MaterializerError, PrevoutCache, ReplayPrevoutCaches,
-    TransactionComponentBackfillConfig, TransactionComponentBackfillContext,
-    require_genesis_complete_history, spawn_conventional_fee_distribution_backfill_task,
-    spawn_transaction_component_backfill_task,
+    CanonicalBlockContextReader, MaterializedViewReplayConfig, MaterializedViewTailer,
+    MaterializerError, PrevoutCache, ReplayPrevoutCaches, SettledBackfillConfig,
+    SettledBackfillContext, require_genesis_complete_history,
+    spawn_conventional_fee_distribution_backfill_task, spawn_transaction_component_backfill_task,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::SourceBlock;
@@ -934,8 +932,8 @@ async fn run_historical_backfills(
     let cancel = CancellationToken::new();
     let tasks = [
         spawn_transaction_component_backfill_task(
-            TransactionComponentBackfillConfig::DEFAULT,
-            TransactionComponentBackfillContext::new(
+            SettledBackfillConfig::DEFAULT,
+            SettledBackfillContext::new(
                 Arc::clone(&canonical),
                 Arc::clone(activations),
                 view.clone(),
@@ -944,8 +942,8 @@ async fn run_historical_backfills(
             cancel.clone(),
         ),
         spawn_conventional_fee_distribution_backfill_task(
-            ConventionalFeeDistributionBackfillConfig::DEFAULT,
-            ConventionalFeeDistributionBackfillContext::new(
+            SettledBackfillConfig::DEFAULT,
+            SettledBackfillContext::new(
                 Arc::clone(&canonical),
                 Arc::clone(activations),
                 view.clone(),

@@ -23,6 +23,7 @@ use zinder_core::{
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_DETAIL_V4;
 use zinder_proto::wire::{TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, encode_privacy_shape};
 
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     MaterializedViewState, MaterializedViewStore, TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
     TransactionFeesConsumer, TransparentOutpointSpendConsumer,
@@ -429,7 +430,7 @@ fn resolve_materialized_transparent_output_spends(
         if !state.is_some_and(|state| spend_view_covers(&state, &expected_epoch, mined_height)) {
             return Ok(None);
         }
-        let spends = TransparentOutpointSpendConsumer::read_spends_by_outpoints_snapshot(
+        let spends = TransparentOutpointSpendConsumer::read_spends_by_outpoints(
             &snapshot,
             requested_outpoints,
         )

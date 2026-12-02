@@ -28,6 +28,7 @@ use std::{
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, BlockHeightRange, BlockId, ChainEpoch};
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BlockCommitContext, MaterializedViewStore, TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME,
     TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME, TransparentAddressRankingConsumer,

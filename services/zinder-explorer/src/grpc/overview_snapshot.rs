@@ -23,6 +23,7 @@ use zinder_core::{
     explorer_reasons::{MEMPOOL_EVENT_COUNTS_NOT_INDEXED, WALLET_QUERY_CAPABILITY_NOT_SUPPORTED},
     wire::encode_height_key_ascending,
 };
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore, TRANSACTION_HISTORY_COLUMN_FAMILY,
 };
@@ -37,8 +38,7 @@ use zinder_proto::v1::explorer::{
 };
 use zinder_proto::v1::ops::ErrorReason;
 use zinder_proto::v1::wallet::{
-    self, ChainValuePoolsAtTipRequest, VisibleTipBlockRequest,
-    wallet_query_client::WalletQueryClient,
+    self, ChainValuePoolsAtTipRequest, wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::{
     OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,
@@ -46,6 +46,7 @@ use zinder_proto::wire::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::resolve_visible_tip;
 use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -194,25 +195,7 @@ struct WalletAnchor {
 async fn anchor_to_wallet_tip(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<WalletAnchor, Status> {
-    let response = within_wallet_query_deadline(
-        "VisibleTipBlock",
-        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
-    )
-    .await??
-    .into_inner();
-    let chain_epoch = response
-        .chain_view
-        .clone()
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
-    let tip_height = response
-        .visible_tip_block
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.visible_tip_block missing")
-        })?
-        .height;
+    let (chain_epoch, tip_height) = resolve_visible_tip(wallet_client).await?;
     Ok(WalletAnchor {
         chain_epoch,
         tip_height,

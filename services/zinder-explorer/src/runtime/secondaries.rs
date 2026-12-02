@@ -16,10 +16,11 @@ use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause, ReadinessInpu
 use zinder_store::CanonicalStoreError;
 
 use super::{ExplorerConfig, ExplorerConfigError, ensure_secondary_directory};
-use crate::{
-    ExplorerQueryGrpcAdapter, MaterializedViewStore, MaterializedViewStoreError,
-    MaterializedViewStoreOptions,
+use zinder_materialized_views::{
+    MaterializedViewStore, MaterializedViewStoreError, MaterializedViewStoreOptions,
 };
+
+use crate::ExplorerQueryGrpcAdapter;
 use zinder_materialized_views::MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT;
 
 /// How long an Explorer without an admitted view store waits between attempts

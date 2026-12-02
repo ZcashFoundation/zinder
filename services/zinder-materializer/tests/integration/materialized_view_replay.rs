@@ -21,6 +21,7 @@ use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalFollower, follow_canonical_tip,
     load_fresh_canonical,
 };
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockKeyedConsumer,
     BlockSummaryConsumer, ChainEventBlockJoin, ChainEventDispatchConsumers,

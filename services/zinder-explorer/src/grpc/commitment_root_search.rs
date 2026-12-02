@@ -7,6 +7,7 @@ use zinder_core::{
     BlockHash, BlockHeight, ChainEpoch, FinalNoteCommitmentRoot,
     ShieldedProtocol as CoreShieldedProtocol, wire::encode_rpc_block_hash_hex,
 };
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     COMMITMENT_ROOT_SEARCH_CONSUMER_NAME, CommitmentRootBackfillCoverage,
     CommitmentRootSearchConsumer, MaterializedViewState, MaterializedViewStore,
@@ -105,7 +106,7 @@ fn read_commitment_root_search_sync(
     let limit = max_matches as usize;
     let snapshot = mv_store.read_snapshot();
     super::error::require_current_views(&snapshot, "CommitmentRootSearch")?;
-    let backfill = CommitmentRootSearchConsumer::backfill_coverage_snapshot(&snapshot)
+    let backfill = CommitmentRootSearchConsumer::backfill_coverage(&snapshot)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let consumer_state = snapshot
         .consumer_state(COMMITMENT_ROOT_SEARCH_CONSUMER_NAME)

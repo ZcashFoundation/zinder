@@ -7,6 +7,7 @@
 
 use prost::Message as _;
 use tonic::{Request, Response, Status};
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     MaterializedViewStore, REORG_INCIDENTS_COLUMN_FAMILY, REORG_INCIDENTS_KEY_LEN,
     ReorgIncidentsConsumer,

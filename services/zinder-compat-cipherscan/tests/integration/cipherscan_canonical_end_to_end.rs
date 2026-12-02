@@ -40,6 +40,7 @@ use zinder_core::{
     TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, BlockProductionTimeBackfillCoverage,
     BlockProductionTimeConsumer, BlockProductionTimeRow, CommitmentRootBackfillCoverage,

@@ -15,6 +15,11 @@ use zinder_core::wire::{
 };
 use zinder_core::{BlockHash, BlockHeight, ValuePoolBalance};
 
+use crate::MaterializedViewRead;
+use crate::consumer::coverage_codec::{
+    CoverageFault, HeightBackfillCoverage, HeightCoverageSpec, HeightTailCoverage,
+    advance_height_tail, validate_tail_seed,
+};
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
     MaterializedViewConsumerError, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
@@ -48,12 +53,14 @@ const BLOCK_HASH_LEN: usize = 32;
 const PRIMARY_KEY_LEN: usize = TIME_KEY_LEN + HEIGHT_KEY_LEN + BLOCK_HASH_LEN;
 const DAY_INDEX_PREFIX: u8 = b'd';
 const HEIGHT_INDEX_PREFIX: u8 = b'h';
-const BACKFILL_COVERAGE_KEY: &[u8] = b"backfill_v1";
-const TAIL_COVERAGE_KEY: &[u8] = b"live_tail_v1";
+const COVERAGE: HeightCoverageSpec = HeightCoverageSpec {
+    coverage_cf: VALUE_POOL_BALANCE_HISTORY_METADATA_COLUMN_FAMILY,
+    backfill_key: b"backfill_v1",
+    tail_key: Some(b"live_tail_v1"),
+    store_error: coverage_store_error,
+};
 const SNAPSHOT_VERSION: u8 = 1;
 const SNAPSHOT_HEADER_LEN: usize = 1 + HEIGHT_KEY_LEN + BLOCK_HASH_LEN + TIME_KEY_LEN + 4;
-const BACKFILL_COVERAGE_LEN: usize = 2 * HEIGHT_KEY_LEN;
-const TAIL_COVERAGE_LEN: usize = 1 + 2 * HEIGHT_KEY_LEN;
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// One authoritative value-pool snapshot at a canonical block.
@@ -78,53 +85,13 @@ pub struct ValuePoolBalanceDay {
     pub point: ValuePoolBalancePoint,
 }
 
-/// Durable contiguous historical range materialized by backfill.
-///
-/// Coverage is intentionally height-only: block timestamps do not establish
-/// canonical ordering or completeness.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ValuePoolBalanceBackfillCoverage {
-    /// First completely materialized height.
-    pub complete_from_height: BlockHeight,
-    /// Last completely materialized height.
-    pub complete_through_height: BlockHeight,
-}
-
-impl ValuePoolBalanceBackfillCoverage {
-    /// Creates a contiguous historical coverage record.
-    #[must_use]
-    pub const fn new(
-        complete_from_height: BlockHeight,
-        complete_through_height: BlockHeight,
-    ) -> Self {
-        Self {
-            complete_from_height,
-            complete_through_height,
-        }
-    }
-}
+/// Durable contiguous historical height range materialized by the backfill.
+pub type ValuePoolBalanceBackfillCoverage = HeightBackfillCoverage;
 
 /// Durable contiguous live-tail interval.
 ///
 /// Like historical coverage, this record is based only on canonical heights.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ValuePoolBalanceTailCoverage {
-    /// First height owned by the live tail.
-    pub boundary_height: BlockHeight,
-    /// Last contiguous live-tail height, absent before the first block.
-    pub complete_through_height: Option<BlockHeight>,
-}
-
-impl ValuePoolBalanceTailCoverage {
-    /// Creates an empty live tail at `boundary_height`.
-    #[must_use]
-    pub const fn from_boundary(boundary_height: BlockHeight) -> Self {
-        Self {
-            boundary_height,
-            complete_through_height: None,
-        }
-    }
-}
+pub type ValuePoolBalanceTailCoverage = HeightTailCoverage;
 
 /// Materializes canonical chain value-pool snapshots and daily winners.
 pub struct ValuePoolBalanceHistoryConsumer {
@@ -154,28 +121,14 @@ impl ValuePoolBalanceHistoryConsumer {
     pub fn backfill_coverage(
         store: &MaterializedViewStore,
     ) -> Result<Option<ValuePoolBalanceBackfillCoverage>, MaterializedViewStoreError> {
-        store
-            .get_consumer(
-                VALUE_POOL_BALANCE_HISTORY_METADATA_COLUMN_FAMILY,
-                BACKFILL_COVERAGE_KEY,
-            )?
-            .map(|bytes| {
-                decode_backfill_coverage(&bytes).map_err(|error| store_decode_error(&error))
-            })
-            .transpose()
+        COVERAGE.backfill(store)
     }
 
     /// Reads the seeded live-tail boundary and contiguous endpoint.
     pub fn tail_coverage(
         store: &MaterializedViewStore,
     ) -> Result<Option<ValuePoolBalanceTailCoverage>, MaterializedViewStoreError> {
-        store
-            .get_consumer(
-                VALUE_POOL_BALANCE_HISTORY_METADATA_COLUMN_FAMILY,
-                TAIL_COVERAGE_KEY,
-            )?
-            .map(|bytes| decode_tail_coverage(&bytes).map_err(|error| store_decode_error(&error)))
-            .transpose()
+        COVERAGE.tail(store)
     }
 
     /// Initializes or widens the startup tail without deleting snapshot rows.
@@ -183,15 +136,7 @@ impl ValuePoolBalanceHistoryConsumer {
         store: &MaterializedViewStore,
         boundary_height: BlockHeight,
     ) -> Result<bool, ValuePoolBalanceHistoryConsumerError> {
-        if Self::tail_coverage(store)?.is_some_and(|tail| boundary_height >= tail.boundary_height) {
-            return Ok(false);
-        }
-        store.put_consumer(
-            VALUE_POOL_BALANCE_HISTORY_METADATA_COLUMN_FAMILY,
-            TAIL_COVERAGE_KEY,
-            &encode_tail_coverage(ValuePoolBalanceTailCoverage::from_boundary(boundary_height)),
-        )?;
-        Ok(true)
+        Ok(COVERAGE.widen_tail_boundary_for_startup(store, boundary_height)?)
     }
 
     /// Moves the live-tail boundary while preserving already materialized rows.
@@ -210,13 +155,12 @@ impl ValuePoolBalanceHistoryConsumer {
         let complete_through_height = existing
             .and_then(|tail| tail.complete_through_height)
             .filter(|through| *through >= boundary_height);
-        store.put_consumer(
-            VALUE_POOL_BALANCE_HISTORY_METADATA_COLUMN_FAMILY,
-            TAIL_COVERAGE_KEY,
-            &encode_tail_coverage(ValuePoolBalanceTailCoverage {
+        COVERAGE.put_tail(
+            store,
+            ValuePoolBalanceTailCoverage {
                 boundary_height,
                 complete_through_height,
-            }),
+            },
         )?;
         Ok(true)
     }
@@ -280,13 +224,7 @@ impl ValuePoolBalanceHistoryConsumer {
             self.apply_block(block, &mut ctx)?;
         }
         self.finish_batch(&mut ctx)?;
-        let metadata_cf =
-            store.consumer_column_family(VALUE_POOL_BALANCE_HISTORY_METADATA_COLUMN_FAMILY)?;
-        ctx.batch.put_cf(
-            &metadata_cf,
-            BACKFILL_COVERAGE_KEY,
-            encode_backfill_coverage(next_coverage),
-        );
+        COVERAGE.stage_backfill(store, ctx.batch, next_coverage)?;
         store.write_consumer_batch(VALUE_POOL_BALANCE_HISTORY_SCHEMA.name, ctx.batch)?;
         Ok(())
     }
@@ -668,37 +606,20 @@ fn validate_backfill_batch(
 fn validate_tail_seed_batch(
     store: &MaterializedViewStore,
     blocks: &[BlockCommitContext],
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(
-            ValuePoolBalanceHistoryConsumerError::EmptyBackfill,
-        ));
-    };
-    let tail = ValuePoolBalanceHistoryConsumer::tail_coverage(store)?.ok_or_else(|| {
-        Box::new(ValuePoolBalanceHistoryConsumerError::CoverageDiscontinuous)
-            as MaterializedViewConsumerError
-    })?;
-    let expected = tail
-        .complete_through_height
-        .map_or(Some(tail.boundary_height), BlockHeight::next);
-    if expected == Some(first.height)
-        && blocks
-            .windows(2)
-            .all(|pair| pair[0].height.next() == Some(pair[1].height))
-    {
-        Ok(())
-    } else {
-        Err(Box::new(
-            ValuePoolBalanceHistoryConsumerError::CoverageDiscontinuous,
-        ))
-    }
+) -> Result<(), ValuePoolBalanceHistoryConsumerError> {
+    let tail = ValuePoolBalanceHistoryConsumer::tail_coverage(store)?
+        .map(|tail| (tail.boundary_height, tail.complete_through_height));
+    Ok(validate_tail_seed(
+        tail,
+        blocks.iter().map(|block| block.height),
+    )?)
 }
 
 fn stage_tail_coverage(
     ctx: &mut MaterializedViewConsumerCtx<'_>,
     pending: &BTreeMap<BlockHeight, Option<[u8; PRIMARY_KEY_LEN]>>,
 ) -> Result<(), MaterializedViewConsumerError> {
-    let mut tail = if let Some(tail) = ValuePoolBalanceHistoryConsumer::tail_coverage(ctx.store)? {
+    let tail = if let Some(tail) = ValuePoolBalanceHistoryConsumer::tail_coverage(ctx.store)? {
         tail
     } else {
         let Some(boundary_height) = pending
@@ -709,30 +630,10 @@ fn stage_tail_coverage(
         };
         ValuePoolBalanceTailCoverage::from_boundary(boundary_height)
     };
-    while let Some(through) = tail.complete_through_height {
-        if height_present_after_batch(ctx.store, pending, through)? {
-            break;
-        }
-        if through <= tail.boundary_height {
-            tail.complete_through_height = None;
-            break;
-        }
-        tail.complete_through_height = Some(BlockHeight::new(through.value() - 1));
-    }
-    while let Some(candidate) = tail
-        .complete_through_height
-        .map_or(Some(tail.boundary_height), BlockHeight::next)
-    {
-        if !height_present_after_batch(ctx.store, pending, candidate)? {
-            break;
-        }
-        tail.complete_through_height = Some(candidate);
-    }
-    let metadata_cf = ctx
-        .store
-        .consumer_column_family(VALUE_POOL_BALANCE_HISTORY_METADATA_COLUMN_FAMILY)?;
-    ctx.batch
-        .put_cf(&metadata_cf, TAIL_COVERAGE_KEY, encode_tail_coverage(tail));
+    let tail = advance_height_tail(tail, |height| {
+        height_present_after_batch(ctx.store, pending, height)
+    })?;
+    COVERAGE.stage_tail(ctx.store, ctx.batch, tail)?;
     Ok(())
 }
 
@@ -964,74 +865,6 @@ fn decode_snapshot(
     })
 }
 
-fn encode_backfill_coverage(
-    coverage: ValuePoolBalanceBackfillCoverage,
-) -> [u8; BACKFILL_COVERAGE_LEN] {
-    let mut bytes = [0_u8; BACKFILL_COVERAGE_LEN];
-    bytes[..HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.complete_from_height));
-    bytes[HEIGHT_KEY_LEN..].copy_from_slice(&encode_height_key_ascending(
-        coverage.complete_through_height,
-    ));
-    bytes
-}
-
-fn decode_backfill_coverage(
-    bytes: &[u8],
-) -> Result<ValuePoolBalanceBackfillCoverage, ValuePoolBalanceHistoryConsumerError> {
-    if bytes.len() != BACKFILL_COVERAGE_LEN {
-        return Err(ValuePoolBalanceHistoryConsumerError::MalformedMetadata { bytes: bytes.len() });
-    }
-    let malformed =
-        || ValuePoolBalanceHistoryConsumerError::MalformedMetadata { bytes: bytes.len() };
-    let from = decode_height_key_ascending(&bytes[..HEIGHT_KEY_LEN]).map_err(|_| malformed())?;
-    let through = decode_height_key_ascending(&bytes[HEIGHT_KEY_LEN..]).map_err(|_| malformed())?;
-    if from > through {
-        return Err(ValuePoolBalanceHistoryConsumerError::CoverageDiscontinuous);
-    }
-    Ok(ValuePoolBalanceBackfillCoverage::new(from, through))
-}
-
-fn encode_tail_coverage(coverage: ValuePoolBalanceTailCoverage) -> [u8; TAIL_COVERAGE_LEN] {
-    let mut bytes = [0_u8; TAIL_COVERAGE_LEN];
-    bytes[1..=HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.boundary_height));
-    if let Some(through) = coverage.complete_through_height {
-        bytes[0] = 1;
-        bytes[1 + HEIGHT_KEY_LEN..].copy_from_slice(&encode_height_key_ascending(through));
-    }
-    bytes
-}
-
-fn decode_tail_coverage(
-    bytes: &[u8],
-) -> Result<ValuePoolBalanceTailCoverage, ValuePoolBalanceHistoryConsumerError> {
-    if bytes.len() != TAIL_COVERAGE_LEN {
-        return Err(ValuePoolBalanceHistoryConsumerError::MalformedMetadata { bytes: bytes.len() });
-    }
-    let malformed =
-        || ValuePoolBalanceHistoryConsumerError::MalformedMetadata { bytes: bytes.len() };
-    let boundary =
-        decode_height_key_ascending(&bytes[1..=HEIGHT_KEY_LEN]).map_err(|_| malformed())?;
-    match bytes[0] {
-        0 if bytes[1 + HEIGHT_KEY_LEN..].iter().all(|byte| *byte == 0) => {
-            Ok(ValuePoolBalanceTailCoverage::from_boundary(boundary))
-        }
-        1 => {
-            let through = decode_height_key_ascending(&bytes[1 + HEIGHT_KEY_LEN..])
-                .map_err(|_| malformed())?;
-            if through < boundary {
-                return Err(ValuePoolBalanceHistoryConsumerError::CoverageDiscontinuous);
-            }
-            Ok(ValuePoolBalanceTailCoverage {
-                boundary_height: boundary,
-                complete_through_height: Some(through),
-            })
-        }
-        _ => Err(malformed()),
-    }
-}
-
 fn encode_time_descending(unix_seconds: i64) -> [u8; TIME_KEY_LEN] {
     (!(unix_seconds.cast_unsigned() ^ (1_u64 << 63))).to_be_bytes()
 }
@@ -1044,10 +877,25 @@ fn decode_time_descending(key: &[u8]) -> Result<i64, ValuePoolBalanceHistoryCons
     Ok(((!u64::from_be_bytes(bytes)) ^ (1_u64 << 63)).cast_signed())
 }
 
-fn store_decode_error(error: &ValuePoolBalanceHistoryConsumerError) -> MaterializedViewStoreError {
+fn coverage_store_error(fault: CoverageFault) -> MaterializedViewStoreError {
     MaterializedViewStoreError::Decode {
         column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-        reason: error.to_string(),
+        reason: ValuePoolBalanceHistoryConsumerError::from(fault).to_string(),
+    }
+}
+
+impl From<CoverageFault> for ValuePoolBalanceHistoryConsumerError {
+    fn from(fault: CoverageFault) -> Self {
+        match fault {
+            CoverageFault::MalformedBackfill { bytes } | CoverageFault::MalformedTail { bytes } => {
+                Self::MalformedMetadata { bytes }
+            }
+            CoverageFault::EmptyBatch => Self::EmptyBackfill,
+            CoverageFault::InvertedBackfill { .. }
+            | CoverageFault::InvertedTail { .. }
+            | CoverageFault::TailBoundaryConflict { .. }
+            | CoverageFault::Discontinuous => Self::CoverageDiscontinuous,
+        }
     }
 }
 

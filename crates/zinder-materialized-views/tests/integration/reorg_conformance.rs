@@ -38,10 +38,11 @@ use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, BlockKeyedConsumer, BlockValuePoolBalanceFacts,
     ChainEventBlockJoin, ChainEventDispatchConsumers, ChainEventDispatchInputs,
     MaterializedViewConsumer, MaterializedViewConsumerDefinition, MaterializedViewDispatch,
-    MaterializedViewStore, MaterializedViewStoreOptions, REORG_INCIDENTS_COLUMN_FAMILY,
-    TransactionIntrinsicValueBalanceFacts, TransparentAddressRankingConsumer,
-    TransparentAddressRankingCoverage, TransparentAddressRankingSnapshotPlan,
-    TransparentAddressRankingSnapshotRow, TransparentAddressSummary, TransparentSpendFacts,
+    MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreOptions,
+    REORG_INCIDENTS_COLUMN_FAMILY, TransactionIntrinsicValueBalanceFacts,
+    TransparentAddressRankingConsumer, TransparentAddressRankingCoverage,
+    TransparentAddressRankingSnapshotPlan, TransparentAddressRankingSnapshotRow,
+    TransparentAddressSummary, TransparentSpendFacts,
     bundled_materialized_view_consumer_definitions,
 };
 use zinder_store::{
@@ -161,6 +162,17 @@ fn a_reorg_onto_a_longer_branch_that_crosses_a_day_boundary_is_path_independent(
         replacement_len: 3,
         replaced_chunk: 1,
         replacement_chunk: 5,
+    })
+}
+
+#[test]
+fn a_same_height_reorg_onto_a_branch_with_distinct_timestamps_is_path_independent() -> TestResult {
+    assert_path_independent(ChainShape {
+        prefix_len: 2,
+        replaced_len: 2,
+        replacement_len: 2,
+        replaced_chunk: 2,
+        replacement_chunk: 2,
     })
 }
 
@@ -603,11 +615,7 @@ impl BlockFixture {
                 .get(&outpoint)
                 .map(|output| (outpoint, *output))
         });
-        let branch_shift = if branch == PREFIX_BRANCH {
-            0
-        } else {
-            BRANCH_TIME_SHIFT_SECONDS
-        };
+        let branch_shift = i64::from(branch) * BRANCH_TIME_SHIFT_SECONDS;
         Self {
             branch,
             height: BlockHeight::new(height),

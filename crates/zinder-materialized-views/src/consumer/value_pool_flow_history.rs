@@ -7,15 +7,19 @@
 
 use std::collections::BTreeMap;
 use zinder_core::wire::{
-    HEIGHT_KEY_LEN, IN_BLOCK_POSITION_KEY_LEN, decode_height_key_ascending,
-    decode_height_key_descending, decode_in_block_position, decode_internal_transaction_id,
-    encode_height_key_ascending, encode_height_key_descending, encode_in_block_position,
-    encode_internal_transaction_id,
+    HEIGHT_KEY_LEN, IN_BLOCK_POSITION_KEY_LEN, decode_height_key_descending,
+    decode_in_block_position, decode_internal_transaction_id, encode_height_key_ascending,
+    encode_height_key_descending, encode_in_block_position, encode_internal_transaction_id,
 };
 
 use rust_rocksdb::WriteBatch;
 use zinder_core::{BlockHeight, TransactionId, TransactionIntrinsicValueBalances};
 
+use crate::MaterializedViewRead;
+use crate::consumer::coverage_codec::{
+    BatchEdge, CoverageFault, TailFlag, TimedBackfillCoverage, TimedCoverageSpec,
+    TimedTailCoverage, advance_timed_tail, validate_tail_seed, validate_timed_backfill,
+};
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
     MaterializedViewConsumerError, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
@@ -49,11 +53,14 @@ const TIME_KEY_LEN: usize = 8;
 const TRANSACTION_ID_LEN: usize = 32;
 const POOL_COUNT: usize = 4;
 const EVENT_VALUE_LEN: usize = TRANSACTION_ID_LEN + POOL_COUNT * size_of::<i64>();
-const COVERAGE_KEY: &[u8] = b"historical_v1";
-const TAIL_COVERAGE_KEY: &[u8] = b"live_tail_v1";
+const COVERAGE: TimedCoverageSpec = TimedCoverageSpec {
+    coverage_cf: VALUE_POOL_FLOW_HISTORY_COVERAGE_COLUMN_FAMILY,
+    backfill_key: b"historical_v1",
+    tail_key: b"live_tail_v1",
+    tail_flag: TailFlag::Leading,
+    store_error: coverage_store_error,
+};
 const HEIGHT_TIME_PREFIX: u8 = b'h';
-const COVERAGE_VALUE_LEN: usize = 2 * HEIGHT_KEY_LEN + 2 * TIME_KEY_LEN;
-const TAIL_COVERAGE_VALUE_LEN: usize = 1 + 2 * HEIGHT_KEY_LEN + TIME_KEY_LEN;
 
 /// Length of a flow-event key.
 pub const VALUE_POOL_FLOW_HISTORY_KEY_LEN: usize =
@@ -170,58 +177,10 @@ impl ValuePoolFlowEvent {
 }
 
 /// Durable contiguous historical range materialized by the backfill.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ValuePoolFlowBackfillCoverage {
-    /// First completely materialized height.
-    pub complete_from_height: BlockHeight,
-    /// Last completely materialized height.
-    pub complete_through_height: BlockHeight,
-    /// Block time at the first height.
-    pub complete_from_time_unix_seconds: i64,
-    /// Block time at the last height.
-    pub complete_through_time_unix_seconds: i64,
-}
-
-impl ValuePoolFlowBackfillCoverage {
-    /// Creates a contiguous historical coverage record.
-    #[must_use]
-    pub const fn new(
-        complete_from_height: BlockHeight,
-        complete_through_height: BlockHeight,
-        complete_from_time_unix_seconds: i64,
-        complete_through_time_unix_seconds: i64,
-    ) -> Self {
-        Self {
-            complete_from_height,
-            complete_through_height,
-            complete_from_time_unix_seconds,
-            complete_through_time_unix_seconds,
-        }
-    }
-}
+pub type ValuePoolFlowBackfillCoverage = TimedBackfillCoverage;
 
 /// Durable live-tail interval established when ingest seeds the cursor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ValuePoolFlowTailCoverage {
-    /// First height owned by the seeded live tail.
-    pub boundary_height: BlockHeight,
-    /// Last contiguous tail height, absent before the first block.
-    pub complete_through_height: Option<BlockHeight>,
-    /// Block time at the complete-through height.
-    pub complete_through_time_unix_seconds: Option<i64>,
-}
-
-impl ValuePoolFlowTailCoverage {
-    /// Creates an empty tail at `boundary_height`.
-    #[must_use]
-    pub const fn from_boundary(boundary_height: BlockHeight) -> Self {
-        Self {
-            boundary_height,
-            complete_through_height: None,
-            complete_through_time_unix_seconds: None,
-        }
-    }
-}
+pub type ValuePoolFlowTailCoverage = TimedTailCoverage;
 
 /// Materializes one neutral flow event per qualifying canonical transaction.
 #[derive(Default)]
@@ -242,23 +201,14 @@ impl ValuePoolFlowHistoryConsumer {
     pub fn backfill_coverage(
         store: &crate::MaterializedViewStore,
     ) -> Result<Option<ValuePoolFlowBackfillCoverage>, MaterializedViewStoreError> {
-        store
-            .get_consumer(VALUE_POOL_FLOW_HISTORY_COVERAGE_COLUMN_FAMILY, COVERAGE_KEY)?
-            .map(|bytes| decode_coverage(&bytes).map_err(|error| store_decode_error(&error)))
-            .transpose()
+        COVERAGE.backfill(store)
     }
 
     /// Reads the seeded live-tail boundary and contiguous endpoint.
     pub fn tail_coverage(
         store: &crate::MaterializedViewStore,
     ) -> Result<Option<ValuePoolFlowTailCoverage>, MaterializedViewStoreError> {
-        store
-            .get_consumer(
-                VALUE_POOL_FLOW_HISTORY_COVERAGE_COLUMN_FAMILY,
-                TAIL_COVERAGE_KEY,
-            )?
-            .map(|bytes| decode_tail_coverage(&bytes).map_err(|error| store_decode_error(&error)))
-            .transpose()
+        COVERAGE.tail(store)
     }
 
     /// Initializes or widens the startup tail without deleting materialized-view rows.
@@ -266,15 +216,7 @@ impl ValuePoolFlowHistoryConsumer {
         store: &crate::MaterializedViewStore,
         boundary_height: BlockHeight,
     ) -> Result<bool, ValuePoolFlowHistoryConsumerError> {
-        if Self::tail_coverage(store)?.is_some_and(|tail| boundary_height >= tail.boundary_height) {
-            return Ok(false);
-        }
-        store.put_consumer(
-            VALUE_POOL_FLOW_HISTORY_COVERAGE_COLUMN_FAMILY,
-            TAIL_COVERAGE_KEY,
-            &encode_tail_coverage(ValuePoolFlowTailCoverage::from_boundary(boundary_height)),
-        )?;
-        Ok(true)
+        Ok(COVERAGE.widen_tail_boundary_for_startup(store, boundary_height)?)
     }
 
     /// Atomically writes an ordered historical batch and its coverage.
@@ -295,9 +237,7 @@ impl ValuePoolFlowHistoryConsumer {
             self.apply_block(block, &mut ctx)?;
         }
         self.finish_batch(&mut ctx)?;
-        let cf = store.consumer_column_family(VALUE_POOL_FLOW_HISTORY_COVERAGE_COLUMN_FAMILY)?;
-        ctx.batch
-            .put_cf(&cf, COVERAGE_KEY, encode_coverage(next_coverage));
+        COVERAGE.stage_backfill(store, ctx.batch, next_coverage)?;
         store.write_consumer_batch(VALUE_POOL_FLOW_HISTORY_SCHEMA.name, ctx.batch)?;
         Ok(())
     }
@@ -707,70 +647,36 @@ fn validate_backfill_batch(
     store: &MaterializedViewStore,
     blocks: &[BlockCommitContext],
     next: ValuePoolFlowBackfillCoverage,
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(ValuePoolFlowHistoryConsumerError::EmptyBackfill));
-    };
-    let last = blocks
-        .last()
-        .ok_or(ValuePoolFlowHistoryConsumerError::EmptyBackfill)?;
-    let existing = ValuePoolFlowHistoryConsumer::backfill_coverage(store)?;
-    let starts_contiguously = existing.map_or(
-        first.height == next.complete_from_height
-            && first.block_time_unix_seconds == next.complete_from_time_unix_seconds,
-        |coverage| {
-            coverage.complete_from_height == next.complete_from_height
-                && coverage.complete_from_time_unix_seconds == next.complete_from_time_unix_seconds
-                && coverage.complete_through_height.next() == Some(first.height)
-        },
-    );
-    if starts_contiguously
-        && blocks
-            .windows(2)
-            .all(|pair| pair[0].height.next() == Some(pair[1].height))
-        && last.height == next.complete_through_height
-        && last.block_time_unix_seconds == next.complete_through_time_unix_seconds
-    {
-        Ok(())
-    } else {
-        Err(Box::new(
-            ValuePoolFlowHistoryConsumerError::CoverageDiscontinuous,
-        ))
-    }
+) -> Result<(), ValuePoolFlowHistoryConsumerError> {
+    let edges = blocks.iter().map(|block| BatchEdge {
+        height: block.height,
+        time_unix_seconds: block.block_time_unix_seconds,
+    });
+    Ok(validate_timed_backfill(
+        ValuePoolFlowHistoryConsumer::backfill_coverage(store)?,
+        edges,
+        next,
+        false,
+    )?)
 }
 
 fn validate_tail_seed_batch(
     store: &MaterializedViewStore,
     blocks: &[BlockCommitContext],
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(ValuePoolFlowHistoryConsumerError::EmptyBackfill));
-    };
-    let tail = ValuePoolFlowHistoryConsumer::tail_coverage(store)?.ok_or_else(|| {
-        Box::new(ValuePoolFlowHistoryConsumerError::CoverageDiscontinuous)
-            as MaterializedViewConsumerError
-    })?;
-    let expected = tail
-        .complete_through_height
-        .map_or(Some(tail.boundary_height), BlockHeight::next);
-    if expected == Some(first.height)
-        && blocks
-            .windows(2)
-            .all(|pair| pair[0].height.next() == Some(pair[1].height))
-    {
-        Ok(())
-    } else {
-        Err(Box::new(
-            ValuePoolFlowHistoryConsumerError::CoverageDiscontinuous,
-        ))
-    }
+) -> Result<(), ValuePoolFlowHistoryConsumerError> {
+    let tail = ValuePoolFlowHistoryConsumer::tail_coverage(store)?
+        .map(|tail| (tail.boundary_height, tail.complete_through_height));
+    Ok(validate_tail_seed(
+        tail,
+        blocks.iter().map(|block| block.height),
+    )?)
 }
 
 fn stage_tail_coverage(
     ctx: &mut MaterializedViewConsumerCtx<'_>,
     pending: &BTreeMap<BlockHeight, Option<i64>>,
 ) -> Result<(), MaterializedViewConsumerError> {
-    let mut tail = if let Some(tail) = ValuePoolFlowHistoryConsumer::tail_coverage(ctx.store)? {
+    let tail = if let Some(tail) = ValuePoolFlowHistoryConsumer::tail_coverage(ctx.store)? {
         tail
     } else {
         let Some(boundary_height) = pending
@@ -781,35 +687,10 @@ fn stage_tail_coverage(
         };
         ValuePoolFlowTailCoverage::from_boundary(boundary_height)
     };
-    while let Some(through) = tail.complete_through_height {
-        if height_time_after_batch(ctx.store, pending, through)?.is_some() {
-            break;
-        }
-        if through <= tail.boundary_height {
-            tail.complete_through_height = None;
-            tail.complete_through_time_unix_seconds = None;
-            break;
-        }
-        let previous = BlockHeight::new(through.value() - 1);
-        tail.complete_through_height = Some(previous);
-        tail.complete_through_time_unix_seconds =
-            height_time_after_batch(ctx.store, pending, previous)?;
-    }
-    while let Some(candidate) = tail
-        .complete_through_height
-        .map_or(Some(tail.boundary_height), BlockHeight::next)
-    {
-        let Some(time) = height_time_after_batch(ctx.store, pending, candidate)? else {
-            break;
-        };
-        tail.complete_through_height = Some(candidate);
-        tail.complete_through_time_unix_seconds = Some(time);
-    }
-    let cf = ctx
-        .store
-        .consumer_column_family(VALUE_POOL_FLOW_HISTORY_COVERAGE_COLUMN_FAMILY)?;
-    ctx.batch
-        .put_cf(&cf, TAIL_COVERAGE_KEY, encode_tail_coverage(tail));
+    let tail = advance_timed_tail(tail, |height| {
+        height_time_after_batch(ctx.store, pending, height)
+    })?;
+    COVERAGE.stage_tail(ctx.store, ctx.batch, tail)?;
     Ok(())
 }
 
@@ -842,91 +723,25 @@ fn encode_height_time_key(height: BlockHeight) -> [u8; 1 + HEIGHT_KEY_LEN] {
     key
 }
 
-fn encode_coverage(coverage: ValuePoolFlowBackfillCoverage) -> [u8; COVERAGE_VALUE_LEN] {
-    let mut bytes = [0_u8; COVERAGE_VALUE_LEN];
-    bytes[..4].copy_from_slice(&encode_height_key_ascending(coverage.complete_from_height));
-    bytes[4..8].copy_from_slice(&encode_height_key_ascending(
-        coverage.complete_through_height,
-    ));
-    bytes[8..16].copy_from_slice(&coverage.complete_from_time_unix_seconds.to_be_bytes());
-    bytes[16..].copy_from_slice(&coverage.complete_through_time_unix_seconds.to_be_bytes());
-    bytes
-}
-
-fn decode_coverage(
-    bytes: &[u8],
-) -> Result<ValuePoolFlowBackfillCoverage, ValuePoolFlowHistoryConsumerError> {
-    if bytes.len() != COVERAGE_VALUE_LEN {
-        return Err(ValuePoolFlowHistoryConsumerError::MalformedCoverageValue {
-            bytes: bytes.len(),
-        });
-    }
-    let malformed =
-        || ValuePoolFlowHistoryConsumerError::MalformedCoverageValue { bytes: bytes.len() };
-    let from = decode_height_key_ascending(&bytes[..4]).map_err(|_| malformed())?;
-    let through = decode_height_key_ascending(&bytes[4..8]).map_err(|_| malformed())?;
-    let from_time = i64::from_be_bytes(bytes[8..16].try_into().map_err(|_| malformed())?);
-    let through_time = i64::from_be_bytes(bytes[16..].try_into().map_err(|_| malformed())?);
-    if from > through {
-        return Err(ValuePoolFlowHistoryConsumerError::CoverageDiscontinuous);
-    }
-    Ok(ValuePoolFlowBackfillCoverage::new(
-        from,
-        through,
-        from_time,
-        through_time,
-    ))
-}
-
-fn encode_tail_coverage(coverage: ValuePoolFlowTailCoverage) -> [u8; TAIL_COVERAGE_VALUE_LEN] {
-    let mut bytes = [0_u8; TAIL_COVERAGE_VALUE_LEN];
-    bytes[1..5].copy_from_slice(&encode_height_key_ascending(coverage.boundary_height));
-    if let (Some(through), Some(time)) = (
-        coverage.complete_through_height,
-        coverage.complete_through_time_unix_seconds,
-    ) {
-        bytes[0] = 1;
-        bytes[5..9].copy_from_slice(&encode_height_key_ascending(through));
-        bytes[9..].copy_from_slice(&time.to_be_bytes());
-    }
-    bytes
-}
-
-fn decode_tail_coverage(
-    bytes: &[u8],
-) -> Result<ValuePoolFlowTailCoverage, ValuePoolFlowHistoryConsumerError> {
-    if bytes.len() != TAIL_COVERAGE_VALUE_LEN {
-        return Err(ValuePoolFlowHistoryConsumerError::MalformedCoverageValue {
-            bytes: bytes.len(),
-        });
-    }
-    let malformed =
-        || ValuePoolFlowHistoryConsumerError::MalformedCoverageValue { bytes: bytes.len() };
-    let boundary = decode_height_key_ascending(&bytes[1..5]).map_err(|_| malformed())?;
-    match bytes[0] {
-        0 if bytes[5..].iter().all(|byte| *byte == 0) => {
-            Ok(ValuePoolFlowTailCoverage::from_boundary(boundary))
-        }
-        1 => {
-            let through = decode_height_key_ascending(&bytes[5..9]).map_err(|_| malformed())?;
-            let time = i64::from_be_bytes(bytes[9..].try_into().map_err(|_| malformed())?);
-            if through < boundary {
-                return Err(ValuePoolFlowHistoryConsumerError::CoverageDiscontinuous);
-            }
-            Ok(ValuePoolFlowTailCoverage {
-                boundary_height: boundary,
-                complete_through_height: Some(through),
-                complete_through_time_unix_seconds: Some(time),
-            })
-        }
-        _ => Err(malformed()),
-    }
-}
-
-fn store_decode_error(error: &ValuePoolFlowHistoryConsumerError) -> MaterializedViewStoreError {
+fn coverage_store_error(fault: CoverageFault) -> MaterializedViewStoreError {
     MaterializedViewStoreError::Decode {
         column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-        reason: error.to_string(),
+        reason: ValuePoolFlowHistoryConsumerError::from(fault).to_string(),
+    }
+}
+
+impl From<CoverageFault> for ValuePoolFlowHistoryConsumerError {
+    fn from(fault: CoverageFault) -> Self {
+        match fault {
+            CoverageFault::MalformedBackfill { bytes } | CoverageFault::MalformedTail { bytes } => {
+                Self::MalformedCoverageValue { bytes }
+            }
+            CoverageFault::EmptyBatch => Self::EmptyBackfill,
+            CoverageFault::InvertedBackfill { .. }
+            | CoverageFault::InvertedTail { .. }
+            | CoverageFault::TailBoundaryConflict { .. }
+            | CoverageFault::Discontinuous => Self::CoverageDiscontinuous,
+        }
     }
 }
 

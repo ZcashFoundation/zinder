@@ -25,19 +25,20 @@ use prost::Message as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, BlockHeightRange, BlockId, ChainEpoch, NetworkUpgradeActivations};
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BLOCK_PRODUCTION_TIME_CONSUMER_NAME, BLOCK_SUMMARY_COLUMN_FAMILY, BlockCommitContext,
     BlockKeyedConsumer, BlockProductionTimeConsumer, CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
     ChainEventBlockJoin, ChainEventDispatchConsumers, ChainEventDispatchInputs,
-    ChainEventWriteProgress, ConventionalFeeDistributionConsumer, MaterializedViewConsumer,
-    MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewError,
-    MaterializedViewReplayStop, MaterializedViewState, MaterializedViewStore,
-    MaterializedViewStoreError, MaterializedViewStoreOptions, MaterializedViewTransitionPhase,
+    ChainEventWriteProgress, MaterializedViewConsumer, MaterializedViewConsumerName,
+    MaterializedViewDispatch, MaterializedViewError, MaterializedViewReplayStop,
+    MaterializedViewState, MaterializedViewStore, MaterializedViewStoreError,
+    MaterializedViewStoreOptions, MaterializedViewTransitionPhase,
     MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     MaterializedViewWriteMeasurement, PAID_FEE_DISTRIBUTION_CONSUMER_NAME,
     TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME, TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
-    TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, TransactionComponentSummaryConsumer,
-    VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME, bundled_materialized_view_consumer_definitions,
+    TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME,
+    bundled_materialized_view_consumer_definitions,
 };
 use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_runtime::{
@@ -55,11 +56,13 @@ use crate::{
     canonical_block_context::{
         DEFAULT_PREVOUT_CACHE_MAX_OUTPUTS, PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS,
     },
-    conventional_fee_distribution_backfill::seed_conventional_fee_distribution_visible_tail,
     error::{error_class, outcome_status},
     replay_schedule::{ViewBackfillGate, nonzero_u32, sleep_or_cancel},
     require_genesis_complete_history,
-    transaction_component_backfill::seed_transaction_component_visible_tail,
+    settled_backfill::{
+        ConventionalFeeDistributionView, SettledBackfillView, TransactionComponentView,
+        seed_visible_tail,
+    },
 };
 
 mod transparent_address_ranking;
@@ -496,9 +499,9 @@ struct BackfillCursorSeed<'canonical> {
 
 impl BackfillCursorSeed<'_> {
     fn run(&self) -> Result<(), MaterializerError> {
-        self.seed_conventional_fee_distribution_cursor()?;
+        self.seed_settled_backfill_cursor::<ConventionalFeeDistributionView>()?;
         self.seed_block_production_time_cursor()?;
-        self.seed_transaction_component_cursor()?;
+        self.seed_settled_backfill_cursor::<TransactionComponentView>()?;
         for consumer_name in self.missing_consumers.iter().copied().filter(|name| {
             ![
                 CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
@@ -576,31 +579,30 @@ impl BackfillCursorSeed<'_> {
         Ok(())
     }
 
-    fn seed_conventional_fee_distribution_cursor(&self) -> Result<(), MaterializerError> {
-        let cursor_is_missing = self
-            .missing_consumers
-            .contains(&CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME);
+    /// Joins a settled-backfill view to the existing event boundary: widens
+    /// its live tail to the settled boundary, seeds the visible blocks the tail
+    /// lacks, and gives the view the shared cursor when it has none.
+    fn seed_settled_backfill_cursor<V: SettledBackfillView>(
+        &self,
+    ) -> Result<(), MaterializerError> {
+        let cursor_is_missing = self.missing_consumers.contains(&V::CONSUMER);
         let desired_tail_boundary = backfill_consumer_tail_boundary(
             self.canonical.chain_epoch()?.settled_tip_height,
             self.authoritative_height,
-            "conventional-fee distribution",
+            V::LABEL,
         )?;
-        let tail_boundary_changed =
-            ConventionalFeeDistributionConsumer::widen_tail_boundary_for_startup(
-                self.materialized_view_store,
-                desired_tail_boundary,
-            )
-            .map_err(|error| MaterializerError::MaterializedViewDispatch(error.to_string()))?;
-        let tail_needs_seed =
-            ConventionalFeeDistributionConsumer::tail_coverage(self.materialized_view_store)?
-                .is_some_and(|tail| {
-                    tail.complete_through_height
-                        .is_none_or(|through| through < self.authoritative_height)
-                });
+        let tail_boundary_changed = V::widen_tail_boundary_for_startup(
+            self.materialized_view_store,
+            desired_tail_boundary,
+        )?;
+        let tail_needs_seed = V::tail_coverage(self.materialized_view_store)?.is_some_and(|tail| {
+            tail.complete_through_height
+                .is_none_or(|through| through < self.authoritative_height)
+        });
         if !(cursor_is_missing || tail_boundary_changed || tail_needs_seed) {
             return Ok(());
         }
-        seed_conventional_fee_distribution_visible_tail(
+        seed_visible_tail::<V>(
             self.canonical,
             self.activations,
             self.materialized_view_store,
@@ -608,81 +610,24 @@ impl BackfillCursorSeed<'_> {
             BACKFILL_TAIL_SEED_BATCH_BLOCKS,
         )?;
         if cursor_is_missing {
-            self.materialized_view_store.put_chain_event_cursor(
-                CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
-                &self.cursor,
-            )?;
+            self.materialized_view_store
+                .put_chain_event_cursor(V::CONSUMER, &self.cursor)?;
         }
-        let tail_boundary =
-            ConventionalFeeDistributionConsumer::tail_coverage(self.materialized_view_store)?
-                .ok_or_else(|| {
-                    MaterializerError::MaterializedViewDispatch(
-                        "conventional-fee distribution tail coverage disappeared during startup"
-                            .to_owned(),
-                    )
-                })?
-                .boundary_height;
+        let tail_boundary = V::tail_coverage(self.materialized_view_store)?
+            .ok_or_else(|| {
+                MaterializerError::MaterializedViewDispatch(format!(
+                    "{} tail coverage disappeared during startup",
+                    V::LABEL
+                ))
+            })?
+            .boundary_height;
         tracing::info!(
             target: "zinder::materializer",
-            event = "conventional_fee_distribution_tail_boundary_initialized",
+            event = V::EVENTS.tail_boundary_initialized,
             cursor_seeded = cursor_is_missing,
             tail_boundary = tail_boundary.value(),
-            "conventional-fee distribution consumer joined the existing materialized-view event boundary"
-        );
-        Ok(())
-    }
-
-    fn seed_transaction_component_cursor(&self) -> Result<(), MaterializerError> {
-        let cursor_is_missing = self
-            .missing_consumers
-            .contains(&TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME);
-        let desired_tail_boundary = backfill_consumer_tail_boundary(
-            self.canonical.chain_epoch()?.settled_tip_height,
-            self.authoritative_height,
-            "transaction-component",
-        )?;
-        let tail_boundary_changed =
-            TransactionComponentSummaryConsumer::widen_tail_boundary_for_startup(
-                self.materialized_view_store,
-                desired_tail_boundary,
-            )
-            .map_err(|error| MaterializerError::MaterializedViewDispatch(error.to_string()))?;
-        let tail_needs_seed =
-            TransactionComponentSummaryConsumer::tail_coverage(self.materialized_view_store)?
-                .is_some_and(|tail| {
-                    tail.complete_through_height
-                        .is_none_or(|through| through < self.authoritative_height)
-                });
-        if !(cursor_is_missing || tail_boundary_changed || tail_needs_seed) {
-            return Ok(());
-        }
-        seed_transaction_component_visible_tail(
-            self.canonical,
-            self.activations,
-            self.materialized_view_store,
-            self.authoritative_height,
-            BACKFILL_TAIL_SEED_BATCH_BLOCKS,
-        )?;
-        if cursor_is_missing {
-            self.materialized_view_store.put_chain_event_cursor(
-                TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME,
-                &self.cursor,
-            )?;
-        }
-        let tail_boundary =
-            TransactionComponentSummaryConsumer::tail_coverage(self.materialized_view_store)?
-                .ok_or_else(|| {
-                    MaterializerError::MaterializedViewDispatch(
-                        "transaction-component tail coverage disappeared during startup".to_owned(),
-                    )
-                })?
-                .boundary_height;
-        tracing::info!(
-            target: "zinder::materializer",
-            event = "transaction_component_tail_boundary_initialized",
-            cursor_seeded = cursor_is_missing,
-            tail_boundary = tail_boundary.value(),
-            "transaction-component consumer joined the existing materialized-view event boundary"
+            "{} consumer joined the existing materialized-view event boundary",
+            V::LABEL
         );
         Ok(())
     }
