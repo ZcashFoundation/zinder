@@ -3,4 +3,5 @@ body: PostgreSQL wallet readers can serve standard fees from their local databas
 time: 2026-12-02T22:04:00Z
 custom:
     Bump: minor
+    PR: "979"
     Upgrade: additive-schema
