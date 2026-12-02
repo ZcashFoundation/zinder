@@ -23,12 +23,14 @@ use zinder_postgres::{
     PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
     PostgresStoreError, PostgresWriterConfig, probe_ready_store,
 };
+use zinder_proto::wire::decode_projected_block_nullifiers;
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_store::{
     CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
     ChainEventStreamFamily, CompactBlockSpliceSelection, EncodedCompactBlockOutput,
-    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
-    ShieldedProjectionSelection, TreeStateLookup, TreeStateReplayOutcome,
+    EncodedCompactBlockPayload, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
+    HeightOrder, RawBlobRetention, ShieldedProjectionSelection, TreeStateLookup,
+    TreeStateReplayOutcome,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
@@ -504,6 +506,43 @@ async fn verify_encoded_range_reads(
         .await?
         .ok_or_else(|| eyre!("missing desc range"))?;
     assert_eq!(desc.block_count, 5);
+
+    for h in [2, 4] {
+        let block = snapshot
+            .encoded_compact_block_at(
+                BlockHeight::new(h),
+                CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+            )
+            .await?
+            .ok_or_else(|| eyre!("missing nullifier block at height {h}"))?;
+        let decoded = decode_projected_block_nullifiers(&block.payload())?;
+        assert_eq!(decoded.height, BlockHeight::new(h));
+    }
+
+    let nullifier_range = snapshot
+        .encoded_compact_block_range_up_to(
+            EncodedCompactBlockRangeRequest {
+                range,
+                order: HeightOrder::Ascending,
+                selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+                include_transparent: false,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: false,
+            },
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre!("missing nullifier range"))?;
+    assert_eq!(nullifier_range.block_count, 5);
+    let EncodedCompactBlockPayload::Blocks(nullifier_blocks) = nullifier_range.payload else {
+        return Err(eyre!("expected individual encoded blocks"));
+    };
+    assert_eq!(nullifier_blocks.len(), 5);
+    for (idx, blk) in nullifier_blocks.iter().enumerate() {
+        let decoded = decode_projected_block_nullifiers(&blk.payload())?;
+        assert_eq!(decoded.height, BlockHeight::new(1 + u32::try_from(idx)?));
+    }
     Ok(())
 }
 

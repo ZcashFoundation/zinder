@@ -649,7 +649,7 @@ pub(crate) async fn read_settled_encoded_compact_block(
         include_transparent: selection.include_transparent,
         output: EncodedCompactBlockOutput::Blocks,
         max_bytes: usize::MAX,
-        enforce_wire_fee_limit: false,
+        enforce_wire_fee_limit: true,
     });
     let _complete =
         read_settled_encoded_section_with_splice(target, range, selection, &mut acc).await?;
@@ -716,15 +716,29 @@ async fn read_settled_encoded_section_with_splice(
         return Ok(false);
     };
 
-    let want_transparent =
-        acc.request.include_transparent && !acc.request.selection.nullifiers_only;
-    let splice_context =
-        prepare_splice_context(target, &bounded, want_transparent, splice_selection).await?;
+    let want_supplement = (acc.request.include_transparent
+        && !acc.request.selection.nullifiers_only)
+        || splice_selection.retain_all_transactions;
+    let splice_context = prepare_splice_context(
+        target,
+        &bounded,
+        want_supplement,
+        splice_selection,
+        acc.request.enforce_wire_fee_limit,
+    )
+    .await?;
     let sh_runs = fetch_shielded_bounded_runs(target, &bounded).await?;
     let (low_link, high_link) =
         resolve_bounded_edge_links(target, &sh_idx, &sh_runs, &bounded).await?;
 
-    let selection = acc.request.selection;
+    let selection = if splice_context.is_none() && splice_selection.nullifiers_only {
+        ShieldedProjectionSelection {
+            nullifiers_only: true,
+            ..acc.request.selection
+        }
+    } else {
+        acc.request.selection
+    };
     let order = acc.request.order;
     let lowest_height = bounded.lowest_height;
     let highest_height = bounded.highest_height;
@@ -758,16 +772,32 @@ async fn read_settled_encoded_section_with_splice(
 async fn prepare_splice_context(
     target: SegmentReadTarget<'_>,
     bounded: &zinder_segments::BoundedShieldedRangePlan,
-    want_transparent: bool,
+    want_supplement: bool,
     splice_selection: CompactBlockSpliceSelection,
+    enforce_wire_fee_limit: bool,
 ) -> Result<Option<SpliceContext>, PostgresStoreError> {
-    if !want_transparent {
+    if !want_supplement {
         return Ok(None);
     }
     let sup_idx = target
         .cache
         .supplement_index(target.blob_store, target.network, target.desc)
         .await?;
+    if enforce_wire_fee_limit {
+        let (first_row, last_row) = sup_idx
+            .row_range_for(bounded.lowest_height, bounded.highest_height)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        for row_idx in first_row..=last_row {
+            if sup_idx.has_wide_fee_at(row_idx) {
+                return Err(PostgresStoreError::corrupt(
+                    ArtifactFamily::CompactBlock,
+                    "supplement compact transaction fee exceeds u32",
+                ));
+            }
+        }
+    }
     let splice_plan = sup_idx
         .plan_splice_range(
             bounded.lowest_height,
@@ -1399,41 +1429,422 @@ pub(crate) fn encode_live_compact_block(
             }
         }
     }
+    let want_transparent = include_transparent && !selection.nullifiers_only;
     let passthrough =
         is_passthrough_shielded_block_wire(compact_block_proto, selection).map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
-    let projected = if selection == ShieldedProjectionSelection::DEFAULT_SHIELDED || passthrough {
-        None
-    } else {
-        let mut buf = Vec::new();
-        project_shielded_block_wire(compact_block_proto, selection, &mut buf).map_err(|err| {
-            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
-        })?;
-        Some(buf)
-    };
-    let shielded_slice = projected.as_deref().unwrap_or(compact_block_proto);
-    if include_transparent {
+    if selection == ShieldedProjectionSelection::DEFAULT_SHIELDED || passthrough {
+        return frame_or_splice_unframed_proto(cb, compact_block_proto, want_transparent);
+    }
+    let mut framed_projected = Vec::new();
+    project_shielded_block_wire(compact_block_proto, selection, &mut framed_projected).map_err(
+        |err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()),
+    )?;
+    if want_transparent {
         let transparent = transparent_supplement_from_compact(cb);
-        let splice_sel = CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT;
         if !transparent.is_empty() {
+            let unframed = framed_projected
+                .get(EncodedBlock::PREFIX_LEN..)
+                .ok_or_else(|| {
+                    PostgresStoreError::corrupt(
+                        ArtifactFamily::CompactBlock,
+                        "projected compact block frame missing length prefix",
+                    )
+                })?;
             return zinder_segments::splice_compact_block_wire(
-                shielded_slice,
+                unframed,
                 &transparent,
-                splice_sel,
+                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
             )
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
             });
         }
     }
-    let mut framed = Vec::with_capacity(5 + shielded_slice.len());
-    let len_u32 = u32::try_from(shielded_slice.len()).map_err(|_| {
+    finish_encoded_frame(framed_projected)
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
+}
+
+fn frame_or_splice_unframed_proto(
+    cb: &CompactBlockArtifact,
+    unframed_proto: &[u8],
+    include_transparent: bool,
+) -> Result<EncodedBlock, PostgresStoreError> {
+    if include_transparent {
+        let transparent = transparent_supplement_from_compact(cb);
+        if !transparent.is_empty() {
+            return zinder_segments::splice_compact_block_wire(
+                unframed_proto,
+                &transparent,
+                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+            )
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            });
+        }
+    }
+    let mut framed = Vec::with_capacity(EncodedBlock::PREFIX_LEN + unframed_proto.len());
+    let len_u32 = u32::try_from(unframed_proto.len()).map_err(|_| {
         PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, "compact block exceeds u32")
     })?;
     framed.push(0);
     framed.extend_from_slice(&len_u32.to_be_bytes());
-    framed.extend_from_slice(shielded_slice);
+    framed.extend_from_slice(unframed_proto);
     finish_encoded_frame(framed)
         .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use zinder_core::{
+        BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
+        CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
+        CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, CompactBlockArtifact,
+        CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
+        CompactTransaction, CompactTransactionData, CompactTransparentOutput, LockTime, Network,
+        PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+        UnsupportedSection,
+    };
+    use zinder_proto::compat::lightwalletd::EncodedBlock;
+    use zinder_proto::wire::decode_projected_block_nullifiers;
+    use zinder_segment_store::FsSegmentBlobStore;
+    use zinder_segments::shielded::encode_default_shielded_block_with_options;
+    use zinder_segments::supplement::transparent_supplement_from_compact;
+    use zinder_segments::{ShieldedProjectionSelection, splice_compact_block_wire};
+    use zinder_store::{
+        CompactBlockSpliceSelection, EncodedCompactBlockOutput, EncodedCompactBlockPayload,
+        EncodedCompactBlockRangeRequest, HeightOrder, RawBlobRetention,
+    };
+
+    use super::{
+        EncodedRangeAccumulator, SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor,
+        encode_live_compact_block, read_settled_encoded_compact_block,
+        read_settled_encoded_section,
+    };
+    use crate::segment_sealer::{
+        SealBatchParams, SettledSegmentBlock, seal_settled_segments, upload_sealed_bundles,
+    };
+
+    type TestOutcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn hash_with_tag(height_num: u32) -> zinder_core::BlockHash {
+        let mut bytes = [0xA0; 32];
+        bytes[..4].copy_from_slice(&height_num.to_le_bytes());
+        zinder_core::BlockHash::from_bytes(bytes)
+    }
+
+    fn shielded_block_fixture(
+        height_num: u32,
+        include_transparent: bool,
+    ) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+        let height = BlockHeight::new(height_num);
+        let block_hash = hash_with_tag(height_num);
+        let parent_hash = if height_num == 1 {
+            Network::ZcashTestnet.genesis_hash()
+        } else {
+            hash_with_tag(height_num - 1)
+        };
+        let seed = u8::try_from(height_num % 200)
+            .unwrap_or(1)
+            .saturating_add(7);
+        let mut txs = Vec::new();
+        if include_transparent {
+            txs.push(CompactTransaction {
+                index: 0,
+                transaction_id: TransactionId::from_bytes([seed; 32]),
+                data: CompactTransactionData {
+                    fee_zat: Some(0),
+                    transparent_outputs: vec![CompactTransparentOutput {
+                        value_zat: 42_000,
+                        script_pub_key: vec![0x76, 0xa9],
+                    }],
+                    ..CompactTransactionData::default()
+                },
+            });
+        }
+        txs.push(CompactTransaction {
+            index: u64::try_from(txs.len())?,
+            transaction_id: TransactionId::from_bytes([seed.wrapping_add(1); 32]),
+            data: CompactTransactionData {
+                fee_zat: Some(500),
+                sapling_spends: vec![CompactSaplingSpend {
+                    nullifier: [seed.wrapping_add(2); 32],
+                }],
+                sapling_outputs: vec![CompactSaplingOutput {
+                    commitment: [seed.wrapping_add(3); 32],
+                    ephemeral_key: [seed.wrapping_add(4); 32],
+                    ciphertext: [seed.wrapping_add(5); 52],
+                }],
+                ..CompactTransactionData::default()
+            },
+        });
+        txs.push(CompactTransaction {
+            index: u64::try_from(txs.len())?,
+            transaction_id: TransactionId::from_bytes([seed.wrapping_add(6); 32]),
+            data: CompactTransactionData {
+                fee_zat: Some(700),
+                orchard_actions: vec![CompactShieldedAction {
+                    nullifier: [seed.wrapping_add(7); 32],
+                    commitment: [seed.wrapping_add(8); 32],
+                    ephemeral_key: [seed.wrapping_add(9); 32],
+                    ciphertext: [seed.wrapping_add(10); 52],
+                }],
+                ..CompactTransactionData::default()
+            },
+        });
+
+        let compact = CompactBlockArtifact::new(
+            BlockId::new(height, block_hash),
+            parent_hash,
+            1_700_000_000 + height_num,
+            txs,
+            CompactChainMetadata {
+                sapling_commitment_tree_size: height_num * 2,
+                orchard_commitment_tree_size: height_num * 3,
+                ironwood_commitment_tree_size: 0,
+            },
+        )?;
+        let facts = build_facts_for_compact(&compact);
+        Ok((compact, facts))
+    }
+
+    fn build_facts_for_compact(compact: &CompactBlockArtifact) -> CanonicalBlockFacts {
+        let tx_facts = compact
+            .transactions()
+            .iter()
+            .map(|tx| CanonicalTransactionFacts {
+                public_facts: TransactionPublicFacts {
+                    transaction_id: tx.transaction_id,
+                    auth_digest: None,
+                    wtxid: None,
+                    version: TransactionVersion::Unsupported {
+                        effective_version: 0,
+                        version_group_id: None,
+                    },
+                    consensus_branch_id: None,
+                    lock_time: LockTime::Unlocked,
+                    expiry_height: None,
+                    size_bytes: 1,
+                    counts: TransactionComponentCounts::EMPTY,
+                    orchard_value_balance_zat: None,
+                    orchard_anchor: None,
+                    ironwood_value_balance_zat: None,
+                    privacy_shape: PrivacyShape::Unclassified,
+                    is_coinbase: false,
+                    unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+                },
+                serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[1, 2]),
+                intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
+                transparent_inputs: Vec::new(),
+                transparent_outputs: Vec::new(),
+            })
+            .collect();
+        let header = BlockHeaderArtifact::new(
+            compact.height(),
+            compact.block_hash(),
+            compact.previous_block_hash(),
+            [0x11; 32],
+            [0x22; 32],
+            i64::from(compact.time()),
+            0x1f07_ffff,
+            [0x33; 32],
+            4,
+            128,
+        );
+        CanonicalBlockFacts {
+            block_header: header,
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[9, 8]),
+            transactions: tx_facts,
+        }
+    }
+
+    fn assert_single_grpc_frame(block: &EncodedBlock) -> TestOutcome {
+        let raw = block.as_length_prefixed();
+        let payload = block.payload();
+        assert_eq!(raw.len(), EncodedBlock::PREFIX_LEN + payload.len());
+        assert_eq!(raw[0], 0);
+        let len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+        assert_eq!(usize::try_from(len)?, payload.len());
+        Ok(())
+    }
+
+    #[test]
+    fn encode_live_compact_block_nullifiers_produces_single_valid_frame() -> TestOutcome {
+        let (cb1, _) = shielded_block_fixture(1, true)?;
+        let proto1 = encode_default_shielded_block_with_options(&cb1, true)?.payload;
+        let transparent1 = transparent_supplement_from_compact(&cb1);
+
+        let range_nf = encode_live_compact_block(
+            &cb1,
+            &proto1,
+            ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+            false,
+            true,
+        )?;
+        let range_nf_ignore_transparent = encode_live_compact_block(
+            &cb1,
+            &proto1,
+            ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+            true,
+            true,
+        )?;
+        assert_single_grpc_frame(&range_nf)?;
+        assert_eq!(
+            range_nf.as_length_prefixed(),
+            range_nf_ignore_transparent.as_length_prefixed()
+        );
+
+        let decoded = decode_projected_block_nullifiers(&range_nf.payload())?;
+        assert_eq!(decoded.transactions.len(), 2);
+        assert_eq!(decoded.transactions[0].index, 1);
+        assert_eq!(decoded.transactions[0].sapling_nullifiers.len(), 1);
+        assert_eq!(decoded.transactions[1].index, 2);
+        assert_eq!(decoded.transactions[1].orchard_nullifiers.len(), 1);
+
+        let unary_nf = splice_compact_block_wire(
+            &proto1,
+            &transparent1,
+            CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+        )?;
+        assert_single_grpc_frame(&unary_nf)?;
+        assert!(unary_nf.payload().len() > range_nf.payload().len());
+        let decoded_unary = decode_projected_block_nullifiers(&unary_nf.payload())?;
+        assert_eq!(decoded_unary.transactions.len(), 2);
+        Ok(())
+    }
+
+    async fn seal_fixture_segment(
+        blob_store: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
+        fixtures: Vec<(CompactBlockArtifact, CanonicalBlockFacts)>,
+    ) -> TestOutcome<SettledSegmentDescriptor> {
+        let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+        )
+        .finish();
+        let blocks: Vec<SettledSegmentBlock> = fixtures
+            .into_iter()
+            .map(|(compact_block, facts)| SettledSegmentBlock {
+                block_digest: facts.digest(CanonicalBlockFactsDigestVersion::V1),
+                facts,
+                compact_block,
+                raw_block_bytes: None,
+                raw_tx_slices: None,
+            })
+            .collect();
+        let (bundles, _) = seal_settled_segments(
+            SealBatchParams {
+                network: Network::ZcashTestnet,
+                raw_blob_retention: RawBlobRetention::None,
+                segment_blocks: 10,
+                max_segment_bytes: 16 * 1024 * 1024,
+                preceding_sequence_digest: initial_seq,
+            },
+            blocks,
+        )
+        .await?;
+        assert_eq!(bundles.len(), 1);
+        upload_sealed_bundles(blob_store, &bundles).await?;
+        let bundle = &bundles[0];
+        Ok(SettledSegmentDescriptor {
+            start_height: bundle.start_height,
+            end_height: bundle.end_block.height,
+            end_hash: bundle.end_block.hash,
+            modules_mask: bundle.modules_mask,
+            shielded_content_key: bundle.shielded.key,
+            shielded_file_sha256: bundle.shielded.file_sha256,
+            shielded_index_sha256: bundle.shielded.index_sha256,
+            shielded_byte_len: bundle.shielded.byte_len,
+            supplement_content_key: Some(bundle.supplement.key),
+            supplement_file_sha256: Some(bundle.supplement.file_sha256),
+            supplement_index_sha256: Some(bundle.supplement.index_sha256),
+            supplement_byte_len: Some(bundle.supplement.byte_len),
+            raw_block_content_key: None,
+            raw_block_file_sha256: None,
+            raw_block_index_sha256: None,
+            raw_block_byte_len: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn settled_unary_and_range_nullifier_projection_matches_wire_splice() -> TestOutcome {
+        let (cb1, facts1) = shielded_block_fixture(1, true)?;
+        let (cb2, facts2) = shielded_block_fixture(2, false)?;
+        let proto1 = encode_default_shielded_block_with_options(&cb1, true)?.payload;
+        let proto2 = encode_default_shielded_block_with_options(&cb2, true)?.payload;
+        let transparent1 = transparent_supplement_from_compact(&cb1);
+
+        let dir = TempDir::new()?;
+        let blob_store: std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore> =
+            std::sync::Arc::new(FsSegmentBlobStore::open(dir.path())?);
+        let desc = seal_fixture_segment(&blob_store, vec![(cb1, facts1), (cb2, facts2)]).await?;
+        let cache = SegmentIndexCache::new(4);
+        let target = SegmentReadTarget {
+            cache: &cache,
+            blob_store: &*blob_store,
+            network: Network::ZcashTestnet,
+            desc: &desc,
+        };
+
+        for (h, sel, expected) in [
+            (
+                1,
+                CompactBlockSpliceSelection::FULL_BLOCK,
+                splice_compact_block_wire(
+                    &proto1,
+                    &transparent1,
+                    CompactBlockSpliceSelection::FULL_BLOCK,
+                )?,
+            ),
+            (
+                1,
+                CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+                splice_compact_block_wire(
+                    &proto1,
+                    &transparent1,
+                    CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+                )?,
+            ),
+            (
+                2,
+                CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+                splice_compact_block_wire(
+                    &proto2,
+                    &[],
+                    CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+                )?,
+            ),
+        ] {
+            let actual =
+                read_settled_encoded_compact_block(target, BlockHeight::new(h), sel).await?;
+            assert_single_grpc_frame(&actual)?;
+            assert_eq!(actual.as_length_prefixed(), expected.as_length_prefixed());
+        }
+
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+        let mut acc = EncodedRangeAccumulator::new(EncodedCompactBlockRangeRequest {
+            range,
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+            include_transparent: false,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes: usize::MAX,
+            enforce_wire_fee_limit: true,
+        });
+        assert!(read_settled_encoded_section(target, range, &mut acc).await?);
+        let finished = acc.finish().ok_or("missing finished range")?;
+        let EncodedCompactBlockPayload::Blocks(blocks) = finished.payload else {
+            return Err("expected individual blocks".into());
+        };
+        assert_eq!(blocks.len(), 2);
+        for (idx, expected_indices) in [(0usize, vec![1u64, 2]), (1usize, vec![0u64, 1])] {
+            assert_single_grpc_frame(&blocks[idx])?;
+            let decoded = decode_projected_block_nullifiers(&blocks[idx].payload())?;
+            let actual_indices: Vec<u64> = decoded.transactions.iter().map(|t| t.index).collect();
+            assert_eq!(actual_indices, expected_indices);
+        }
+        Ok(())
+    }
 }

@@ -31,7 +31,7 @@ const ALLOWED_COMPAT_METHODS = new Set([
   "GetStandardFee",
 ]);
 
-const STARTUP_MAX_ATTEMPTS = 25;
+const STARTUP_MAX_ATTEMPTS = 60;
 const STARTUP_INITIAL_DELAY_MS = 200;
 const STARTUP_MAX_DELAY_MS = 1000;
 
@@ -178,7 +178,13 @@ function buildUnavailableResponse(request: Request, pathname: string): Response 
   return new Response("", { status: 200, headers });
 }
 
-function withForwardedClientAddress(request: Request): Request {
+function toContainerHttpUrl(requestUrl: URL): string {
+  const containerUrl = new URL(requestUrl.toString());
+  containerUrl.protocol = "http:";
+  return containerUrl.toString();
+}
+
+function withForwardedClientAddress(request: Request, requestUrl: URL): Request {
   const headers = new Headers(request.headers);
   headers.delete("forwarded");
   headers.delete("x-forwarded-for");
@@ -188,7 +194,11 @@ function withForwardedClientAddress(request: Request): Request {
   if (cfConnectingIp && !cfConnectingIp.includes(",")) {
     headers.set("x-zinder-client-address", cfConnectingIp);
   }
-  return new Request(request, { headers });
+  return new Request(toContainerHttpUrl(requestUrl), {
+    method: request.method,
+    headers,
+    body: request.body,
+  });
 }
 
 function delay(ms: number): Promise<void> {
@@ -258,7 +268,12 @@ export class ZinderLightwalletContainer extends DurableObject<Env> {
     const url = new URL(request.url);
     if (isPublicStatusRequest(request, url.pathname)) {
       const container = await this.ensureRunning();
-      return container.getTcpPort(OPS_PORT).fetch(request);
+      return container.getTcpPort(OPS_PORT).fetch(
+        new Request(toContainerHttpUrl(url), {
+          method: request.method,
+          headers: request.headers,
+        }),
+      );
     }
 
     const isCompatMethod =
@@ -277,7 +292,7 @@ export class ZinderLightwalletContainer extends DurableObject<Env> {
       return buildUnavailableResponse(request, url.pathname);
     }
 
-    return container.getTcpPort(COMPAT_PORT).fetch(withForwardedClientAddress(request));
+    return container.getTcpPort(COMPAT_PORT).fetch(withForwardedClientAddress(request, url));
   }
 }
 

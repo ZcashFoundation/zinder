@@ -723,21 +723,7 @@ impl PostgresCanonicalSnapshot {
                 .await?
             }
             EitherBlockSource::Live(Some((_h, cb_bytes, proto_bytes))) => {
-                let cb = decode_compact_block_artifact(&cb_bytes).map_err(|err| {
-                    PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
-                })?;
-                let shielded_sel = if selection.nullifiers_only {
-                    zinder_segments::ShieldedProjectionSelection::DEFAULT_NULLIFIERS
-                } else {
-                    zinder_segments::ShieldedProjectionSelection::DEFAULT_SHIELDED
-                };
-                encode_live_compact_block(
-                    &cb,
-                    &proto_bytes,
-                    shielded_sel,
-                    (selection.include_transparent) && !selection.nullifiers_only,
-                    false,
-                )?
+                encode_live_unary_compact_block(&cb_bytes, &proto_bytes, selection)?
             }
             EitherBlockSource::Settled(None) | EitherBlockSource::Live(None) => {
                 return Ok(None);
@@ -1884,6 +1870,40 @@ pub struct LocatedMinedTransaction {
 enum EitherBlockSource {
     Settled(Option<Box<SettledSegmentDescriptor>>),
     Live(Option<(BlockHeight, Vec<u8>, Vec<u8>)>),
+}
+
+fn encode_live_unary_compact_block(
+    cb_bytes: &[u8],
+    proto_bytes: &[u8],
+    selection: CompactBlockSpliceSelection,
+) -> Result<EncodedBlock, PostgresStoreError> {
+    let cb = decode_compact_block_artifact(cb_bytes).map_err(|err| {
+        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+    })?;
+    for tx in cb.transactions() {
+        if let Some(fee) = tx.data.fee_zat
+            && u32::try_from(fee).is_err()
+        {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::CompactBlock,
+                "compact transaction fee exceeds u32",
+            ));
+        }
+    }
+    let transparent = zinder_segments::supplement::transparent_supplement_from_compact(&cb);
+    if transparent.is_empty() && !selection.nullifiers_only {
+        encode_live_compact_block(
+            &cb,
+            proto_bytes,
+            zinder_segments::ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            false,
+            false,
+        )
+    } else {
+        zinder_segments::splice_compact_block_wire(proto_bytes, &transparent, selection).map_err(
+            |err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()),
+        )
+    }
 }
 
 struct AdmittedStoreState {
