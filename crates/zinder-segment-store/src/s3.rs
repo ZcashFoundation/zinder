@@ -398,6 +398,7 @@ impl SegmentBlobStore for S3SegmentBlobStore {
                 let mut headers =
                     self.signed_headers("GET", &url, &[("range", &range_value)], EMPTY_SHA256_HEX)?;
                 headers.insert(RANGE, parse_header_value("range", &range_value)?);
+                tracing::trace!(target: "zinder::segment_store", bytes = len, "S3-compatible range GET");
                 let response = self
                     .client
                     .request(Method::GET, url)

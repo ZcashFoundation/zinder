@@ -6728,6 +6728,7 @@ dependencies = [
 name = "zinder-postgres"
 version = "0.32.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "eyre",
  "parking_lot 0.13.0",
@@ -6957,6 +6958,7 @@ dependencies = [
  "time",
  "tokio",
  "tower",
+ "tracing",
  "url",
 ]
 

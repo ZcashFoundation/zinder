@@ -985,7 +985,6 @@ impl PostgresCanonicalWriter {
         self.apply_live_append_txn(LiveAppendTxnInput {
             prepared,
             subtree_roots: commit.subtree_roots,
-            sealed_end,
             bundles,
             next_epoch,
             next_event_seq,
@@ -1154,7 +1153,11 @@ impl PostgresCanonicalWriter {
         let term = self.lease_term;
         let ttl = self.lease_ttl;
         let settled_i64 = i64::from(input.next_epoch.settled_tip_height.value());
-        let prune_end_i64 = input.sealed_end.map(|h| i64::from(h.value()));
+        // Sealing can split a configured span at the object-size limit.
+        let overlap_start = input
+            .bundles
+            .last()
+            .map(|bundle| i64::from(bundle.start_height.value()));
         let visible_h_i64 = i64::from(input.next_epoch.visible_tip_height.value());
         let visible_hash = input.next_epoch.visible_tip_hash.as_bytes();
         let settled_hash = input.next_epoch.settled_tip_hash.as_bytes();
@@ -1173,13 +1176,11 @@ impl PostgresCanonicalWriter {
                     verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
                     insert_prepared_block_batches(&txn, &schema, &[new_blk], &input.subtree_roots)
                         .await?;
-                    if !input.bundles.is_empty() {
+                    if let Some(overlap_start) = overlap_start {
                         insert_settled_segment_bundles(&txn, &schema, &input.bundles).await?;
-                    }
-                    if let Some(prune_h) = prune_end_i64 {
                         txn.execute_typed(
-                            &format!("DELETE FROM {schema}.live_tail_block WHERE height <= $1"),
-                            &[(&prune_h, Type::INT8)],
+                            &format!("DELETE FROM {schema}.live_tail_block WHERE height < $1"),
+                            &[(&overlap_start, Type::INT8)],
                         )
                         .await
                         .map_err(|err| {
@@ -1617,7 +1618,6 @@ async fn verify_replacement_parent_txn(
 struct LiveAppendTxnInput {
     prepared: PreparedBlockRows,
     subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
-    sealed_end: Option<BlockHeight>,
     bundles: Vec<SealedSegmentBundle>,
     next_epoch: ChainEpoch,
     next_event_seq: u64,
