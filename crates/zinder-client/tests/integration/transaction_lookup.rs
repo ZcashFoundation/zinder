@@ -239,17 +239,15 @@ async fn storage_and_chain_failures_are_never_an_absence() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn older_server_not_found_is_unverified_not_an_absence() -> eyre::Result<()> {
-    // Servers below contract revision 6 answered every miss, and several
-    // storage and history failures, with this shape.
-    let legacy_absence = status_with_reason(
+async fn untyped_not_found_is_unverified_never_a_proven_absence() -> eyre::Result<()> {
+    let missing_artifact = status_with_reason(
         ops::ErrorReason::ArtifactUnavailable,
         "transaction is not visible in the canonical chain or live mempool",
         ErrorDetails::new(),
     );
     let foreign_not_found = Status::not_found("not found");
 
-    for status in [legacy_absence, foreign_not_found] {
+    for status in [missing_artifact, foreign_not_found] {
         for at_epoch_id in [None, Some(ChainEpochId::new(1))] {
             let outcome = lookup(status.clone(), at_epoch_id).await?;
             let Err(error) = outcome else {
@@ -279,8 +277,6 @@ async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() 
         Arc::new(RocksDbCanonicalReader::new(canonical_reader)?),
         Arc::new(RocksDbWalletReader::new(wallet_reader)),
     )?);
-    // The fixture writer answers every mempool miss without the typed
-    // absence, the shape of an ingest below contract revision 6.
     let ingest_control_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let admitted_ingest_control = AdmittedIngestControl::connect(
         ingest_control_fixture.endpoint(),
@@ -340,6 +336,24 @@ async fn retry_enabled_transaction_lookup_keeps_absence_terminal() -> eyre::Resu
     assert_eq!(error.retry_policy(), RetryPolicy::OperatorActionRequired);
     assert_eq!(attempts, 1);
 
+    let checkpointed = zinder_proto::status_with_reason_and_metadata(
+        ops::ErrorReason::CanonicalHistoryUnavailable,
+        "history starts at height 500",
+        ErrorDetails::new(),
+        [("first_available_height".to_owned(), "500".to_owned())],
+    );
+    let (outcome, attempts) = scripted_lookup(
+        checkpointed,
+        Some(pin),
+        RemoteClientOptions::default().with_read_retries(),
+    )
+    .await?;
+    let Err(error @ IndexerError::CanonicalHistoryUnavailable { .. }) = outcome else {
+        return Err(eyre!("expected canonical history unavailable: {outcome:?}"));
+    };
+    assert_eq!(error.retry_policy(), RetryPolicy::OperatorActionRequired);
+    assert_eq!(attempts, 1);
+
     let absence = TransactionAbsence {
         chain_epoch_id: pin,
         first_covered_height: BlockHeight::new(1),
@@ -355,6 +369,55 @@ async fn retry_enabled_transaction_lookup_keeps_absence_terminal() -> eyre::Resu
     assert!(matches!(outcome, Ok(TxStatus::NotFound)), "{outcome:?}");
     assert_eq!(attempts, 1);
     Ok(())
+}
+
+#[test]
+fn consumer_can_match_preserved_indexer_error_variants_and_retry_policies() {
+    let cases = [
+        (
+            IndexerError::NoVisibleChainEpoch,
+            RetryPolicy::RetryWithBackoff,
+        ),
+        (
+            IndexerError::TransactionAbsenceUnverified {
+                message: "untyped miss".to_owned(),
+            },
+            RetryPolicy::OperatorActionRequired,
+        ),
+        (
+            IndexerError::DataLoss {
+                reason: "corrupt frame".to_owned(),
+            },
+            RetryPolicy::OperatorActionRequired,
+        ),
+        (
+            IndexerError::StorageUnavailable {
+                reason: "store offline".to_owned(),
+            },
+            RetryPolicy::RetryWithBackoff,
+        ),
+        (
+            IndexerError::BlockingTaskFailed {
+                reason: "worker cancelled".to_owned(),
+            },
+            RetryPolicy::RetryWithBackoff,
+        ),
+    ];
+
+    for (error, expected_policy) in cases {
+        let matched = matches!(
+            &error,
+            IndexerError::NoVisibleChainEpoch
+                | IndexerError::TransactionAbsenceUnverified { .. }
+                | IndexerError::DataLoss { .. }
+                | IndexerError::StorageUnavailable { .. }
+                | IndexerError::BlockingTaskFailed { .. }
+        );
+        assert!(matched);
+        assert_eq!(error.retry_policy(), expected_policy);
+        assert_eq!(error.reason(), None);
+        assert_eq!(error.compact_range_settled_tip(), None);
+    }
 }
 
 async fn lookup(

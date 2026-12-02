@@ -406,9 +406,8 @@ replaced pair stays readable is in
 
 A lightwalletd `GetBlockRange` or `GetBlockRangeNullifiers` stream uses one
 published view at a time while it reads its next chunk. The stream ends if a
-chunk does not link by block hash to the previous one. In compact-blocks and
-light-wallet modes, the publisher alternates between two canonical
-secondaries. See [Block range methods](../reference/lightwalletd-compatibility.md#getblockrange-and-getblockrangenullifiers).
+chunk does not link by block hash to the previous one. In light-wallet mode,
+the publisher alternates between two canonical secondaries. See [Block range methods](../reference/lightwalletd-compatibility.md#getblockrange-and-getblockrangenullifiers).
 
 All generations in one process share one block cache per store. The configured
 `block_cache_bytes` therefore bounds the process, not each generation. Each
@@ -467,8 +466,8 @@ caller's tracing span, because a direct-I/O cache miss is a synchronous
 `pread`. A caller that already holds a blocking thread drives a read with
 `read_on_blocking_thread`, and the reader then reads on that thread. Opening,
 catching up, and retiring secondaries stays engine-specific: the
-wallet-serving pair publisher and the two-generation compact-blocks refresh
-own it. A compact-blocks range chunk therefore reads through
+wallet-serving pair publisher and the two-generation light-wallet canonical
+refresh own it. A light-wallet range chunk therefore reads through
 `CanonicalReader` on a blocking thread that captures the current generation
 itself, drives the read there, and releases the generation before encoding
 the chunk, so a chunk holds a generation only during its storage read.

@@ -26,9 +26,8 @@ use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Code, Request, Status, codegen::Bytes};
 use tonic_types::StatusExt as _;
 use zinder_compat_lightwalletd::{
-    CanonicalReaderSlot, CompactBlocksGrpcAdapter, DEFAULT_TIP_WAIT_MAX_BLOCKS,
-    DEFAULT_TIP_WAIT_MAX_WAITERS, IngestControlMempoolSurface, LightwalletdGrpcAdapter,
-    NodeBackedLightWallet, TipWait,
+    CanonicalReaderSlot, DEFAULT_TIP_WAIT_MAX_BLOCKS, DEFAULT_TIP_WAIT_MAX_WAITERS,
+    IngestControlMempoolSurface, LightwalletdGrpcAdapter, NodeBackedLightWallet, TipWait,
 };
 use zinder_core::{
     BlockHeight, Network, TransactionId,
@@ -205,35 +204,6 @@ const EVERY_CALL: &[Call] = &[
     Call::TreeState,
 ];
 
-/// Compact-blocks serving, over a canonical reader slot.
-struct CompactBlocks;
-
-impl Mode for CompactBlocks {
-    type Server = CompactBlocksGrpcAdapter;
-    type Slot = CanonicalReaderSlot;
-
-    const CALLS: &'static [Call] = &[
-        Call::Block,
-        Call::BlockWithHash,
-        Call::Range,
-        Call::DescendingRange,
-        Call::EncodedRange,
-    ];
-
-    fn slot(generation: &Generation) -> eyre::Result<Self::Slot> {
-        Ok(CanonicalReaderSlot::new(Arc::clone(&generation.canonical)))
-    }
-
-    fn server(slot: &Self::Slot, tip_wait: TipWait) -> eyre::Result<Self::Server> {
-        Ok(CompactBlocksGrpcAdapter::new(slot.clone()).with_tip_wait(tip_wait))
-    }
-
-    fn publish(slot: &Self::Slot, generation: &Generation) -> eyre::Result<()> {
-        let _replaced = slot.publish(Arc::clone(&generation.canonical));
-        Ok(())
-    }
-}
-
 /// Light-wallet serving, over a canonical reader slot. No call here
 /// reaches the node.
 struct LightWallet;
@@ -245,7 +215,7 @@ impl Mode for LightWallet {
     const CALLS: &'static [Call] = EVERY_CALL;
 
     fn slot(generation: &Generation) -> eyre::Result<Self::Slot> {
-        CompactBlocks::slot(generation)
+        Ok(CanonicalReaderSlot::new(Arc::clone(&generation.canonical)))
     }
 
     fn server(slot: &Self::Slot, tip_wait: TipWait) -> eyre::Result<Self::Server> {
@@ -266,7 +236,8 @@ impl Mode for LightWallet {
     }
 
     fn publish(slot: &Self::Slot, generation: &Generation) -> eyre::Result<()> {
-        CompactBlocks::publish(slot, generation)
+        let _replaced = slot.publish(Arc::clone(&generation.canonical));
+        Ok(())
     }
 }
 
@@ -497,11 +468,6 @@ async fn check_lagging_reader_serves_the_published_tip<M: Mode>() -> eyre::Resul
 }
 
 #[tokio::test]
-async fn a_lagging_compact_blocks_reader_serves_the_tip_once_it_publishes() -> eyre::Result<()> {
-    check_lagging_reader_serves_the_published_tip::<CompactBlocks>().await
-}
-
-#[tokio::test]
 async fn a_lagging_light_wallet_reader_serves_the_tip_once_it_publishes() -> eyre::Result<()> {
     check_lagging_reader_serves_the_published_tip::<LightWallet>().await
 }
@@ -549,11 +515,6 @@ async fn check_lagging_reader_serves_its_sibling<M: Mode>() -> eyre::Result<()> 
         );
     }
     Ok(())
-}
-
-#[tokio::test]
-async fn a_lagging_compact_blocks_reader_serves_the_sibling_it_adopts() -> eyre::Result<()> {
-    check_lagging_reader_serves_its_sibling::<CompactBlocks>().await
 }
 
 #[tokio::test]
@@ -610,11 +571,6 @@ async fn check_expired_wait_answers_as_without_it<M: Mode>() -> eyre::Result<()>
 }
 
 #[tokio::test]
-async fn an_expired_compact_blocks_wait_answers_as_without_the_wait() -> eyre::Result<()> {
-    check_expired_wait_answers_as_without_it::<CompactBlocks>().await
-}
-
-#[tokio::test]
 async fn an_expired_light_wallet_wait_answers_as_without_the_wait() -> eyre::Result<()> {
     check_expired_wait_answers_as_without_it::<LightWallet>().await
 }
@@ -628,8 +584,8 @@ async fn an_expired_wallet_wait_answers_as_without_the_wait() -> eyre::Result<()
 #[tokio::test]
 async fn a_height_past_the_block_window_fails_at_once() -> eyre::Result<()> {
     let readers = Readers::new(&NextBlock::Served)?;
-    let lagging = CompactBlocks::server(
-        &CompactBlocks::slot(&readers.lagging)?,
+    let lagging = LightWallet::server(
+        &LightWallet::slot(&readers.lagging)?,
         TipWait::new(
             PUBLICATION_WAIT,
             NonZeroU32::new(2).ok_or_else(|| eyre!("two is not zero"))?,
@@ -656,8 +612,8 @@ async fn a_height_past_the_block_window_fails_at_once() -> eyre::Result<()> {
 #[tokio::test]
 async fn a_client_deadline_inside_the_wait_ends_deadline_exceeded() -> eyre::Result<()> {
     let readers = Readers::new(&NextBlock::Served)?;
-    let adapter = CompactBlocks::server(
-        &CompactBlocks::slot(&readers.lagging)?,
+    let adapter = LightWallet::server(
+        &LightWallet::slot(&readers.lagging)?,
         tip_wait(Duration::from_secs(3)),
     )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;

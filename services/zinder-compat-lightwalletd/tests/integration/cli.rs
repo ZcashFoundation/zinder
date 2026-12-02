@@ -105,14 +105,14 @@ fn print_config_renders_resolved_toml_to_stdout() -> eyre::Result<()> {
 }
 
 #[test]
-fn compact_blocks_print_config_omits_wallet_configuration() -> eyre::Result<()> {
+fn light_wallet_print_config_omits_wallet_configuration() -> eyre::Result<()> {
     let temporary = tempdir()?;
-    let storage_path = temporary.path().join("compact-blocks-store");
-    let secondary_path = temporary.path().join("compact-blocks-secondary");
-    let config_path = temporary.path().join("compact-blocks.toml");
+    let storage_path = temporary.path().join("light-wallet-store");
+    let secondary_path = temporary.path().join("light-wallet-secondary");
+    let config_path = temporary.path().join("light-wallet.toml");
     fs::write(
         &config_path,
-        compact_blocks_config_toml(&storage_path, &secondary_path)?,
+        light_wallet_config_toml(&storage_path, &secondary_path)?,
     )?;
 
     let output = zinder_compat_command()
@@ -121,7 +121,7 @@ fn compact_blocks_print_config_omits_wallet_configuration() -> eyre::Result<()> 
 
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("serving = \"compact-blocks\""), "{stdout}");
+    assert!(stdout.contains("serving = \"light-wallet\""), "{stdout}");
     assert!(!stdout.contains("[wallet]"), "{stdout}");
     assert!(!stdout.contains("wallet.path"), "{stdout}");
     Ok(())
@@ -131,7 +131,7 @@ fn compact_blocks_print_config_omits_wallet_configuration() -> eyre::Result<()> 
 fn cors_origins_read_the_file_and_honor_environment_overrides() -> eyre::Result<()> {
     let temporary = tempdir()?;
     let config_path = temporary.path().join("compat.toml");
-    let config = compact_blocks_config_toml(
+    let config = light_wallet_config_toml(
         &temporary.path().join("store"),
         &temporary.path().join("secondary"),
     )?;
@@ -178,7 +178,7 @@ fn cors_origins_reject_invalid_or_ambiguous_configuration_without_echoing_creden
     let config_path = temporary.path().join("compat.toml");
     fs::write(
         &config_path,
-        compact_blocks_config_toml(
+        light_wallet_config_toml(
             &temporary.path().join("store"),
             &temporary.path().join("secondary"),
         )?,
@@ -215,7 +215,7 @@ fn cors_origins_reject_invalid_or_ambiguous_configuration_without_echoing_creden
 #[test]
 fn response_compression_defaults_off_and_honors_file_and_environment() -> eyre::Result<()> {
     let temporary = tempdir()?;
-    let config = compact_blocks_config_toml(
+    let config = light_wallet_config_toml(
         &temporary.path().join("store"),
         &temporary.path().join("secondary"),
     )?;
@@ -368,14 +368,14 @@ fn wallet_serving_image_config_resolves() -> eyre::Result<()> {
 }
 
 #[test]
-fn compact_blocks_serving_can_be_selected_by_cli_and_environment() -> eyre::Result<()> {
+fn light_wallet_serving_can_be_selected_by_cli_and_environment() -> eyre::Result<()> {
     let temporary = tempdir()?;
-    let storage_path = temporary.path().join("compact-blocks-store");
-    let secondary_path = temporary.path().join("compact-blocks-secondary");
-    let config_path = temporary.path().join("compact-blocks.toml");
+    let storage_path = temporary.path().join("light-wallet-store");
+    let secondary_path = temporary.path().join("light-wallet-secondary");
+    let config_path = temporary.path().join("light-wallet.toml");
     fs::write(
         &config_path,
-        compact_blocks_config_toml(&storage_path, &secondary_path)?,
+        light_wallet_config_toml(&storage_path, &secondary_path)?,
     )?;
 
     let cli_output = zinder_compat_command()
@@ -384,31 +384,31 @@ fn compact_blocks_serving_can_be_selected_by_cli_and_environment() -> eyre::Resu
             "--config",
             path_str(&config_path)?,
             "--serving",
-            "compact-blocks",
+            "light-wallet",
         ])
         .output()?;
     assert!(cli_output.status.success(), "{cli_output:?}");
-    assert!(String::from_utf8(cli_output.stdout)?.contains("serving = \"compact-blocks\""));
+    assert!(String::from_utf8(cli_output.stdout)?.contains("serving = \"light-wallet\""));
 
     let env_output = zinder_compat_command()
         .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_COMPAT__SERVING", "compact-blocks")
+        .env("ZINDER_COMPAT__SERVING", "light-wallet")
         .output()?;
     assert!(env_output.status.success(), "{env_output:?}");
-    assert!(String::from_utf8(env_output.stdout)?.contains("serving = \"compact-blocks\""));
+    assert!(String::from_utf8(env_output.stdout)?.contains("serving = \"light-wallet\""));
     Ok(())
 }
 
 #[test]
-fn compact_blocks_rejects_explicit_wallet_configuration() -> eyre::Result<()> {
+fn light_wallet_rejects_explicit_wallet_configuration() -> eyre::Result<()> {
     let temporary = tempdir()?;
-    let storage_path = temporary.path().join("compact-blocks-store");
-    let secondary_path = temporary.path().join("compact-blocks-secondary");
+    let storage_path = temporary.path().join("light-wallet-store");
+    let secondary_path = temporary.path().join("light-wallet-secondary");
     let wallet_path = temporary.path().join("wallet");
-    let config_path = temporary.path().join("compact-blocks.toml");
+    let config_path = temporary.path().join("light-wallet.toml");
     let config = format!(
         "{}\n[wallet]\npath = \"{}\"\nsecondary_path = \"{}\"\n",
-        compact_blocks_config_toml(&storage_path, &secondary_path)?,
+        light_wallet_config_toml(&storage_path, &secondary_path)?,
         path_str(&wallet_path)?,
         path_str(&wallet_path.with_extension("secondary"))?,
     );
@@ -419,55 +419,6 @@ fn compact_blocks_rejects_explicit_wallet_configuration() -> eyre::Result<()> {
         .output()?;
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8(output.stderr)?.contains("does not accept wallet.path"));
-    Ok(())
-}
-
-/// Compact-block serving never contacts a node, so a node setting from the
-/// file, the command line, or the environment, fallback endpoints included,
-/// is a configuration error.
-#[test]
-fn compact_blocks_rejects_node_configuration() -> eyre::Result<()> {
-    let temporary = tempdir()?;
-    let storage_path = temporary.path().join("compact-blocks-store");
-    let secondary_path = temporary.path().join("compact-blocks-secondary");
-    let config_path = temporary.path().join("compact-blocks.toml");
-    fs::write(
-        &config_path,
-        compact_blocks_config_toml(&storage_path, &secondary_path)?,
-    )?;
-    let file_with_node = temporary.path().join("compact-blocks-node.toml");
-    fs::write(
-        &file_with_node,
-        format!(
-            "{}\n[node]\nrequest_timeout_secs = 30\n",
-            compact_blocks_config_toml(&storage_path, &secondary_path)?
-        ),
-    )?;
-
-    let from_file = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&file_with_node)?])
-        .output()?;
-    let from_cli = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .args(["--node-json-rpc-addr", "http://127.0.0.1:29232"])
-        .output()?;
-    let from_environment = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_NODE__AUTH__METHOD", "cookie")
-        .output()?;
-    let from_fallbacks = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env(
-            "ZINDER_NODE_FALLBACKS__1__JSON_RPC_ADDR",
-            "http://127.0.0.1:28232",
-        )
-        .output()?;
-
-    for output in [from_file, from_cli, from_environment, from_fallbacks] {
-        assert!(!output.status.success(), "{output:?}");
-        let stderr = String::from_utf8(output.stderr)?;
-        assert!(stderr.contains("does not accept node settings"), "{stderr}");
-    }
     Ok(())
 }
 
@@ -511,15 +462,12 @@ fn wallet_node_settings_without_an_address_are_rejected() -> eyre::Result<()> {
 fn light_wallet_profile_resolves_with_standard_binary() -> eyre::Result<()> {
     let temporary = tempdir()?;
     let path = temporary.path().join("compat.toml");
-    let config = compact_blocks_config_toml(
+    let config = light_wallet_config_toml(
         &temporary.path().join("canonical"),
         &temporary.path().join("secondary"),
     )?
-    .replace("serving = \"compact-blocks\"\n", "");
-    fs::write(
-        &path,
-        format!("{config}\n[node]\njson_rpc_addr = \"http://127.0.0.1:1\"\n"),
-    )?;
+    .replace("serving = \"light-wallet\"\n", "");
+    fs::write(&path, config)?;
     let output = zinder_compat_command()
         .args(["--print-config", "--config", path_str(&path)?])
         .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
@@ -535,7 +483,7 @@ fn light_wallet_profile_resolves_with_standard_binary() -> eyre::Result<()> {
     let conflict = zinder_compat_command()
         .args(["--print-config", "--config", path_str(&path)?])
         .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
-        .env("ZINDER_COMPAT__SERVING", "compact-blocks")
+        .env("ZINDER_COMPAT__SERVING", "wallet")
         .output()?;
     assert!(!conflict.status.success(), "{conflict:?}");
     assert!(String::from_utf8(conflict.stderr)?.contains("remove conflicting overrides"));
@@ -554,12 +502,12 @@ fn compatibility_serving_rejects_unapproved_aliases() -> eyre::Result<()> {
     let storage_path = temporary.path().join("compat-alias-store");
     let secondary_path = temporary.path().join("compat-alias-secondary");
     let config_path = temporary.path().join("compat-alias.toml");
-    let config = compact_blocks_config_toml(&storage_path, &secondary_path)?;
-    for alias in ["canonical", "light-wallet-qualification"] {
+    let config = light_wallet_config_toml(&storage_path, &secondary_path)?;
+    for alias in ["canonical", "compact-blocks", "light-wallet-qualification"] {
         fs::write(
             &config_path,
             config.replace(
-                "serving = \"compact-blocks\"",
+                "serving = \"light-wallet\"",
                 &format!("serving = \"{alias}\""),
             ),
         )?;
@@ -569,11 +517,13 @@ fn compatibility_serving_rejects_unapproved_aliases() -> eyre::Result<()> {
         assert!(!output.status.success(), "{output:?}");
         assert!(String::from_utf8(output.stderr)?.contains("serving"));
     }
-    let cli_alias = zinder_compat_command()
-        .args(["--print-config", "--serving", "light-wallet-qualification"])
-        .output()?;
-    assert!(!cli_alias.status.success(), "{cli_alias:?}");
-    assert!(String::from_utf8(cli_alias.stderr)?.contains("invalid value"));
+    for cli_value in ["compact-blocks", "light-wallet-qualification"] {
+        let cli_alias = zinder_compat_command()
+            .args(["--print-config", "--serving", cli_value])
+            .output()?;
+        assert!(!cli_alias.status.success(), "{cli_alias:?}");
+        assert!(String::from_utf8(cli_alias.stderr)?.contains("invalid value"));
+    }
     Ok(())
 }
 
@@ -868,100 +818,6 @@ fn forwarded_read_settings_default_and_are_bounded() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Compact-block serving forwards no wallet read, so it refuses every
-/// forwarded-read setting and renders none.
-#[test]
-fn compact_blocks_rejects_the_forwarded_read_settings() -> eyre::Result<()> {
-    let temporary = tempdir()?;
-    let config_path = temporary.path().join("compact-blocks.toml");
-    fs::write(
-        &config_path,
-        compact_blocks_config_toml(
-            &temporary.path().join("compact-blocks-store"),
-            &temporary.path().join("compact-blocks-secondary"),
-        )?,
-    )?;
-    let command = || -> eyre::Result<std::process::Command> {
-        let mut command = zinder_compat_command();
-        command.args(["--print-config", "--config", path_str(&config_path)?]);
-        for (suffix, ..) in FORWARDED_READ_SETTINGS {
-            command.env_remove(format!("ZINDER_COMPAT__{suffix}"));
-        }
-        Ok(command)
-    };
-    for (variable, key, default, ..) in FORWARDED_READ_SETTINGS {
-        let output = command()?
-            .env(format!("ZINDER_COMPAT__{variable}"), default)
-            .output()?;
-        assert!(!output.status.success(), "{output:?}");
-        let stderr = String::from_utf8(output.stderr)?;
-        assert!(
-            stderr.contains(&format!("does not accept compat.{key}")),
-            "{stderr}"
-        );
-    }
-    let output = command()?.output()?;
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout)?;
-    assert!(!stdout.contains("forwarded_"), "{stdout}");
-    Ok(())
-}
-
-/// Compact-block serving answers no tree-state request, so it refuses the
-/// tree-state rebuild wait and waiters like any other wallet setting.
-#[test]
-fn compact_blocks_rejects_the_tree_state_replay_wait() -> eyre::Result<()> {
-    let temporary = tempdir()?;
-    let config_path = temporary.path().join("compact-blocks.toml");
-    fs::write(
-        &config_path,
-        compact_blocks_config_toml(
-            &temporary.path().join("compact-blocks-store"),
-            &temporary.path().join("compact-blocks-secondary"),
-        )?,
-    )?;
-
-    let output = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_COMPAT__TREE_STATE_REPLAY_WAIT_MS", "1000")
-        .output()?;
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(
-        stderr.contains("does not accept compat.tree_state_replay_wait_ms"),
-        "{stderr}"
-    );
-
-    let waiters = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env_remove("ZINDER_COMPAT__TREE_STATE_REPLAY_WAIT_MS")
-        .env("ZINDER_COMPAT__TREE_STATE_REPLAY_WAITERS_PER_SLOT", "8")
-        .output()?;
-    assert!(!waiters.status.success(), "{waiters:?}");
-    let stderr = String::from_utf8(waiters.stderr)?;
-    assert!(
-        stderr.contains("does not accept compat.tree_state_replay_waiters_per_slot"),
-        "{stderr}"
-    );
-
-    let default = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env_remove("ZINDER_COMPAT__TREE_STATE_REPLAY_WAIT_MS")
-        .env_remove("ZINDER_COMPAT__TREE_STATE_REPLAY_WAITERS_PER_SLOT")
-        .output()?;
-    assert!(default.status.success(), "{default:?}");
-    let stdout = String::from_utf8(default.stdout)?;
-    assert!(
-        !stdout.contains("tree_state_replay_wait_ms"),
-        "compact-block serving must not render a tree-state wait"
-    );
-    assert!(
-        !stdout.contains("tree_state_replay_waiters_per_slot"),
-        "compact-block serving must not render tree-state waiters"
-    );
-    Ok(())
-}
-
 /// The stale-tip limit defaults to 25 minutes on every network and is
 /// bounded.
 ///
@@ -1164,17 +1020,17 @@ fn tip_wait_blocks_and_waiters_of_zero_are_rejected() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Every serving mode answers height-selected block reads, so compact-block
+/// Every serving mode answers height-selected block reads, so light-wallet
 /// serving accepts and renders the tip wait settings.
 #[test]
-fn compact_blocks_accepts_the_tip_wait() -> eyre::Result<()> {
+fn light_wallet_accepts_the_tip_wait() -> eyre::Result<()> {
     let temporary = tempdir()?;
-    let config_path = temporary.path().join("compact-blocks.toml");
+    let config_path = temporary.path().join("light-wallet.toml");
     fs::write(
         &config_path,
-        compact_blocks_config_toml(
-            &temporary.path().join("compact-blocks-tip-wait-store"),
-            &temporary.path().join("compact-blocks-tip-wait-secondary"),
+        light_wallet_config_toml(
+            &temporary.path().join("light-wallet-tip-wait-store"),
+            &temporary.path().join("light-wallet-tip-wait-secondary"),
         )?,
     )?;
 
@@ -1415,7 +1271,7 @@ listen_addr = "127.0.0.1:9067"
     ))
 }
 
-fn compact_blocks_config_toml(storage_path: &Path, secondary_path: &Path) -> eyre::Result<String> {
+fn light_wallet_config_toml(storage_path: &Path, secondary_path: &Path) -> eyre::Result<String> {
     Ok(format!(
         r#"[network]
 name = "zcash-regtest"
@@ -1424,8 +1280,11 @@ name = "zcash-regtest"
 path = "{}"
 secondary_path = "{}"
 
+[node]
+json_rpc_addr = "http://127.0.0.1:1"
+
 [compat]
-serving = "compact-blocks"
+serving = "light-wallet"
 listen_addr = "127.0.0.1:9067"
 "#,
         path_str(storage_path)?,
@@ -1669,22 +1528,23 @@ fn the_ohttp_gateway_profile_resolves_and_redacts_its_trusted_aggregators() -> e
         Some("[REDACTED]")
     );
 
-    let compact_blocks_config = temporary.path().join("compact-blocks.toml");
+    let light_wallet_config = temporary.path().join("light-wallet.toml");
     fs::write(
-        &compact_blocks_config,
-        compact_blocks_config_toml(
+        &light_wallet_config,
+        light_wallet_config_toml(
             &temporary.path().join("store"),
             &temporary.path().join("secondary"),
         )?,
     )?;
-    let refused = zinder_compat_command()
+    let light_wallet_output = zinder_compat_command()
         .args(["--print-config", "--config"])
-        .arg(&compact_blocks_config)
+        .arg(&light_wallet_config)
         .envs(profile.iter().copied())
         .output()?;
-    assert!(!refused.status.success(), "{refused:?}");
-    let stderr = String::from_utf8(refused.stderr)?;
-    assert!(stderr.contains("forwarded_read_wait_ms"), "{stderr}");
+    assert!(
+        light_wallet_output.status.success(),
+        "{light_wallet_output:?}"
+    );
     Ok(())
 }
 

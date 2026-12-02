@@ -1,7 +1,7 @@
 //! Reusable runtime entrypoints and CLI parsing for `zinder-compat-lightwalletd`.
 
-mod compact_block_serving;
-pub mod config;
+mod config;
+mod light_wallet_serving;
 pub(crate) mod listener;
 mod supervision;
 
@@ -19,8 +19,7 @@ use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_query::{
-    AdmittedIngestControl, CanonicalReader as _, DEFAULT_TREE_STATE_REPLAY_WAIT,
-    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadLimit, OrderedBroadcaster,
+    AdmittedIngestControl, CanonicalReader as _, ForwardedReadLimit, OrderedBroadcaster,
     WalletServingPairConfig, WalletServingPairPublisher, WalletServingQuery,
     WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
 };
@@ -37,13 +36,13 @@ use crate::{
     TipWait, spawn_ingest_control_tip_change_publisher, spawn_node_tip_witness,
 };
 
-pub use compact_block_serving::CompactBlockServingError;
 pub use config::{
     CompatServing, LightwalletdConfig, LightwalletdConfigError, LightwalletdConfigOverrides,
     lightwalletd_config_toml, load_lightwalletd_config, load_lightwalletd_config_with_env,
     resolve_lightwalletd_config_from_raw,
 };
-use supervision::{CompactBlocksServingTasks, WalletServingTasks};
+pub use light_wallet_serving::LightWalletServingError;
+use supervision::{LightWalletServingTasks, WalletServingTasks};
 
 /// Command-line interface for the `zinder-compat-lightwalletd` gRPC server.
 #[derive(Parser)]
@@ -60,7 +59,7 @@ pub struct Cli {
     /// Network name, such as zcash-regtest.
     #[arg(long)]
     pub network: Option<String>,
-    /// Compatibility capability: wallet or compact-blocks.
+    /// Compatibility serving mode: wallet or light-wallet.
     #[arg(long)]
     pub serving: Option<CompatServing>,
     /// Canonical primary path replicated only through an immutable secondary.
@@ -287,10 +286,14 @@ async fn execute_lightwalletd(
         requested_serving = lightwalletd_config.serving.as_str(),
         "resolved compatibility serving configuration"
     );
-    if lightwalletd_config.serving != CompatServing::Wallet {
-        return run_canonical(lightwalletd_config, runtime, readiness, handle_signals).await;
+    match lightwalletd_config.serving {
+        CompatServing::Wallet => {
+            execute_wallet(lightwalletd_config, runtime, readiness, handle_signals).await
+        }
+        CompatServing::LightWallet => {
+            execute_light_wallet(lightwalletd_config, runtime, readiness, handle_signals).await
+        }
     }
-    execute_wallet(lightwalletd_config, runtime, readiness, handle_signals).await
 }
 
 #[allow(
@@ -318,7 +321,7 @@ async fn execute_wallet(
             zinder_runtime::ConfigError::invalid("wallet serving requires wallet.rocksdb"),
         ));
     };
-    let serving_readiness = WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+    let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
     let ingest_control = match AdmittedIngestControl::connect(
         &lightwalletd_config.ingest_control_addr,
@@ -386,14 +389,9 @@ async fn execute_wallet(
     );
     open_storage_phase.complete();
 
-    let tree_state_replay_wait = lightwalletd_config
-        .tree_state_replay_wait
-        .unwrap_or(DEFAULT_TREE_STATE_REPLAY_WAIT);
-    let tree_state_replay_waiters_per_slot = lightwalletd_config
-        .tree_state_replay_waiters_per_slot
-        .unwrap_or(DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT);
-    let forwarded_reads =
-        ForwardedReadLimit::new(lightwalletd_config.forwarded_reads.unwrap_or_default());
+    let tree_state_replay_wait = lightwalletd_config.tree_state_replay_wait;
+    let tree_state_replay_waiters_per_slot = lightwalletd_config.tree_state_replay_waiters_per_slot;
+    let forwarded_reads = ForwardedReadLimit::new(lightwalletd_config.forwarded_reads);
     let wallet_query = WalletServingQuery::from_serving_pair_slot(serving_pair_slot)
         .with_node_broadcast(node_broadcast)
         .with_verified_cold_transactions(forwarded_reads)
@@ -531,68 +529,37 @@ fn with_ingest_mempool<Query>(
     (grpc_adapter, tip_publisher_handle)
 }
 
-enum CanonicalComposition {
-    CompactBlocks,
-    LightWallet {
-        source: Box<ZebraJsonRpcSource>,
-        ingest: AdmittedIngestControl,
-        poll_interval: std::time::Duration,
-    },
-}
-
-impl CanonicalComposition {
-    async fn admit(config: &LightwalletdConfig) -> Result<Self, LightwalletdConfigError> {
-        match config.serving {
-            CompatServing::LightWallet => {
-                let target = config.broadcaster.as_ref().ok_or_else(|| {
-                    zinder_runtime::ConfigError::invalid("light-wallet serving requires [node]")
-                })?;
-                let source = ZebraJsonRpcSource::from_node_target(target)
-                    .map_err(|error| LightwalletdConfigError::Source(Box::new(error)))?;
-                let ingest = AdmittedIngestControl::connect(
-                    &config.ingest_control_addr,
-                    config.ingest_control_bearer_token.as_ref(),
-                    config.network,
-                )
-                .await?;
-                let poll_interval = target.health.as_ref().map_or_else(
-                    || std::time::Duration::from_millis(DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS),
-                    |health| health.poll_interval,
-                );
-                Ok(Self::LightWallet {
-                    source: Box::new(source),
-                    ingest,
-                    poll_interval,
-                })
-            }
-            CompatServing::CompactBlocks | CompatServing::Wallet => Ok(Self::CompactBlocks),
-        }
-    }
-}
-
 #[allow(
     clippy::too_many_lines,
-    reason = "The compact serving branch keeps admission, readiness, server startup, and shutdown ordering auditable in one linear composition root."
+    reason = "The light-wallet serving branch keeps admission, readiness, server startup, and shutdown ordering auditable in one linear composition root."
 )]
-async fn run_canonical(
+async fn execute_light_wallet(
     lightwalletd_config: LightwalletdConfig,
     runtime: SupervisedRuntime,
     readiness: Readiness,
     handle_signals: bool,
 ) -> Result<(), LightwalletdConfigError> {
-    let composition = CanonicalComposition::admit(&lightwalletd_config).await?;
-    let serving_readiness = match &composition {
-        CanonicalComposition::LightWallet { .. } => {
-            compact_block_serving::CompactServingReadiness::for_light_wallet(readiness.clone())
-        }
-        CanonicalComposition::CompactBlocks => {
-            compact_block_serving::CompactServingReadiness::new(readiness.clone())
-        }
-    };
+    let target = lightwalletd_config.broadcaster.as_ref().ok_or_else(|| {
+        zinder_runtime::ConfigError::invalid("light-wallet serving requires [node]")
+    })?;
+    let source = ZebraJsonRpcSource::from_node_target(target)
+        .map_err(|error| LightwalletdConfigError::Source(Box::new(error)))?;
+    let ingest = AdmittedIngestControl::connect(
+        &lightwalletd_config.ingest_control_addr,
+        lightwalletd_config.ingest_control_bearer_token.as_ref(),
+        lightwalletd_config.network,
+    )
+    .await?;
+    let poll_interval = target.health.as_ref().map_or_else(
+        || std::time::Duration::from_millis(DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS),
+        |health| health.poll_interval,
+    );
+    let serving_readiness =
+        light_wallet_serving::LightWalletServingReadiness::new(readiness.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
-    let (publisher, slot) = compact_block_serving::CompactBlockPublisher::bootstrap(
-        compact_block_serving::CompactBlockServingConfig {
+    let (publisher, slot) = light_wallet_serving::LightWalletPublisher::bootstrap(
+        light_wallet_serving::LightWalletServingConfig {
             canonical_primary_path: lightwalletd_config.storage.path.clone(),
             canonical_secondary_root: lightwalletd_config.storage.secondary_path.clone(),
             network: lightwalletd_config.network,
@@ -612,7 +579,7 @@ async fn run_canonical(
         lightwalletd_config.ingest_control_bearer_token.as_ref(),
     )
     .await
-    .map_err(LightwalletdConfigError::CompactServing)?;
+    .map_err(LightwalletdConfigError::LightWalletServing)?;
     let visible_height = Some(slot.capture().event_fence().visible_tip().height.value());
     open_storage_phase.complete();
     let (incoming, listen_addr) = listener::bind(lightwalletd_config.listen_addr)?;
@@ -629,86 +596,47 @@ async fn run_canonical(
     )
     .await?;
     let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
-    let tasks = CompactBlocksServingTasks {
-        compact_block_publisher: publisher.spawn(cancel.clone(), runtime.serving_drained()),
+    let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+        slot,
+        source,
+        lightwalletd_config.tree_state_replay_wait,
+        lightwalletd_config.tree_state_replay_waiters_per_slot,
+        ForwardedReadLimit::new(lightwalletd_config.forwarded_reads),
+    )
+    .with_max_concurrent_block_range_streams(lightwalletd_config.max_concurrent_block_range_streams)
+    .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
+    .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
+    .with_node_tip_witness(node_tip_witness)
+    .with_ping(configured_ping(&lightwalletd_config, &cancel))
+    .with_response_compression(lightwalletd_config.response_compression);
+    let (adapter, tip_publisher) = with_ingest_mempool(adapter, &lightwalletd_config, &cancel);
+    let node_probe = adapter.spawn_node_readiness_probe(
+        serving_readiness.dependencies(),
+        poll_interval,
+        cancel.clone(),
+    );
+    let ingest_probe = spawn_wallet_ingest_control_readiness_probe(
+        ingest,
+        serving_readiness.dependencies(),
+        lightwalletd_config.storage.secondary_catchup_interval,
+        cancel.clone(),
+    );
+    let server = listener::serve(
+        &runtime,
+        adapter.into_server(),
+        incoming,
+        &lightwalletd_config,
+        &readiness,
+    )?;
+    let tasks = LightWalletServingTasks {
+        canonical_publisher: publisher.spawn(cancel.clone(), runtime.serving_drained()),
+        node_readiness_probe: node_probe,
+        ingest_control_readiness_probe: ingest_probe,
+        tip_change_publisher: tip_publisher,
         node_tip_witness: node_tip_witness_handle,
         operations: ops_handle,
     }
     .supervised();
-    let (server, tasks) = match composition {
-        CanonicalComposition::LightWallet {
-            source,
-            ingest,
-            poll_interval,
-        } => {
-            let adapter = LightwalletdGrpcAdapter::for_light_wallet(
-                slot,
-                *source,
-                lightwalletd_config
-                    .tree_state_replay_wait
-                    .unwrap_or(DEFAULT_TREE_STATE_REPLAY_WAIT),
-                lightwalletd_config
-                    .tree_state_replay_waiters_per_slot
-                    .unwrap_or(DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT),
-                ForwardedReadLimit::new(lightwalletd_config.forwarded_reads.unwrap_or_default()),
-            )
-            .with_max_concurrent_block_range_streams(
-                lightwalletd_config.max_concurrent_block_range_streams,
-            )
-            .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
-            .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
-            .with_node_tip_witness(node_tip_witness)
-            .with_ping(configured_ping(&lightwalletd_config, &cancel))
-            .with_response_compression(lightwalletd_config.response_compression);
-            let (adapter, tip_publisher) =
-                with_ingest_mempool(adapter, &lightwalletd_config, &cancel);
-            let node_probe = adapter.spawn_node_readiness_probe(
-                serving_readiness.dependencies(),
-                poll_interval,
-                cancel.clone(),
-            );
-            let ingest_probe = spawn_wallet_ingest_control_readiness_probe(
-                ingest,
-                serving_readiness.dependencies(),
-                lightwalletd_config.storage.secondary_catchup_interval,
-                cancel.clone(),
-            );
-            (
-                listener::serve(
-                    &runtime,
-                    adapter.into_server(),
-                    incoming,
-                    &lightwalletd_config,
-                    &readiness,
-                )?,
-                tasks
-                    .with("light-wallet node probe", node_probe)
-                    .with("light-wallet ingest probe", ingest_probe)
-                    .with("tip-change publisher", tip_publisher),
-            )
-        }
-        CanonicalComposition::CompactBlocks => {
-            let grpc_adapter = crate::CompactBlocksGrpcAdapter::new(slot)
-                .with_max_concurrent_block_range_streams(
-                    lightwalletd_config.max_concurrent_block_range_streams,
-                )
-                .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
-                .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
-                .with_node_tip_witness(node_tip_witness)
-                .with_ping(configured_ping(&lightwalletd_config, &cancel))
-                .with_response_compression(lightwalletd_config.response_compression);
-            (
-                listener::serve(
-                    &runtime,
-                    grpc_adapter.into_server(),
-                    incoming,
-                    &lightwalletd_config,
-                    &readiness,
-                )?,
-                tasks,
-            )
-        }
-    };
     metrics::gauge!("zinder_compat_serving_info", "serving" => lightwalletd_config.serving.as_str()).set(1.0);
     tracing::info!(
         target: "zinder::compat_lightwalletd",

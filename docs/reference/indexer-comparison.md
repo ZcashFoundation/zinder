@@ -128,7 +128,7 @@ Zakura has no lightwalletd gRPC listener; its Docker Compose example runs a sepa
 | `Ping` | No | Optional[^ping] | No[^zingod-unimplemented] | Optional[^ping] | Optional[^zinder-ping] |
 | Transparent inputs and outputs in compact blocks | No | Yes[^transparent-pool] | Yes[^transparent-pool] | Yes[^transparent-pool] | Yes[^transparent-pool] |
 
-Zebra labels its lightwalletd listener experimental.[^zebra-lwd-exp] ztreamer serves the same methods in both modes. In its default `wallet` and `light-wallet` modes, Zinder serves every method and answers `Ping` only with `compat.ping_very_insecure`; see [Runtime serving selection](lightwalletd-compatibility.md#runtime-serving-selection) for `compact-blocks` mode.
+Zebra labels its lightwalletd listener experimental.[^zebra-lwd-exp] ztreamer serves the same methods in both modes. In both its `wallet` and `light-wallet` modes, Zinder serves every method and answers `Ping` only with `compat.ping_very_insecure`.
 
 ## When the validator is down
 
@@ -540,7 +540,7 @@ The tables reflect Zinder `0.32.0` (`ec54937`, reviewed 2026-11-30) alongside Go
 
 [^zinder-processes]: Supervised by the unified `zinder` binary (`deploy/release-images.json` publishes the single `zinder` OCI image). In Compose ([docker-compose.yml](../../deploy/docker-compose.yml)), `zinder-index` (`zinder index`) and `zinder-serve` (`zinder serve --readers-only`) run as two persistent supervisor parents over their child role subprocesses. Including the validator and both supervisor parents, Compose runs 5 processes in `light-wallet` (`zinder index` + `ingest`, `zinder serve` + `compat-lightwalletd`), 7 in `wallet` (adding `projector` under `zinder index` and `query` under `zinder serve`), and 10 in `explorer` (adding `materializer` under `zinder index`, and `explorer` and `compat-cipherscan` under `zinder serve`). All-in-one `zinder serve` uses one supervisor parent (4 / 6 / 9 processes), while direct `zinder run <role>` standalone deployments have no supervisor parent (3 / 5 / 8 processes) ([ADR-0023](../adrs/0023-deployment-profiles.md), [release-images.json](../../deploy/release-images.json), [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
 
-[^zinder-node-targets]: `zinder-ingest` follows `[node]` and `[node_fallbacks.N]`. `zinder-query` and wallet-mode `zinder-compat-lightwalletd` use the list for broadcasts and fee reads; `zinder-explorer` reads `[node]` only; `zinder-projector` and `compact-blocks` reject node settings ([node-source-boundary.md](../architecture/node-source-boundary.md#ordered-node-list), [configuration.md](configuration.md#the-node-sections), [lightwalletd-compatibility.md](lightwalletd-compatibility.md#getstandardfee)).
+[^zinder-node-targets]: `zinder-ingest` follows `[node]` and `[node_fallbacks.N]`. `zinder-query` and wallet-mode `zinder-compat-lightwalletd` use the list for broadcasts and fee reads; `zinder-explorer` reads `[node]` only; `zinder-projector` ignores `[node]` ([node-source-boundary.md](../architecture/node-source-boundary.md#ordered-node-list), [configuration.md](configuration.md#the-node-sections), [lightwalletd-compatibility.md](lightwalletd-compatibility.md#getstandardfee)).
 
 [^zebra-disk]: Zebra book figure; extracting a snapshot temporarily needs twice that ([requirements.md](https://github.com/ZcashFoundation/zebra/blob/86f3ac7e4dcf7644a88222b8678790ed68734e63/book/src/user/requirements.md#L23-L26)).
 

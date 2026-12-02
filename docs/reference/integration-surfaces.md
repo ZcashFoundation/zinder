@@ -131,7 +131,7 @@ issuance, HTTP/3, and per-client request-rate limits.
 **Capability discovery.** On connect, call `ServerInfo` and check three things:
 
 1. `network` is exactly `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, matching what you expect.
-2. `contract_revision` is at least the revision your client was built for. `zinder-client` requires 8 or later.
+2. `contract_revision` is at least the revision your client was built for. `zinder-client` requires 17 or later.
 3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
 
 On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `WalletQuery` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
@@ -144,14 +144,14 @@ On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECON
 
 ## Lightwalletd clients
 
-Point the client's server address at the compatibility endpoint. Wallet, light-wallet, and compact-blocks serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. Behind a proxy that does not forward reflection, `grpcurl` needs local proto files. The Foundation's [public endpoints](public-endpoints.md) do not serve reflection. Use `grpcurl` to request server information.
+Point the client's server address at the compatibility endpoint. Both wallet and light-wallet serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. Behind a proxy that does not forward reflection, `grpcurl` needs local proto files. The Foundation's [public endpoints](public-endpoints.md) do not serve reflection. Use `grpcurl` to request server information.
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 \
   cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 ```
 
-Wallet and light-wallet endpoints answer with `"taddrSupport": true`. Compact-blocks endpoints answer `false` and serve block reads. Light-wallet forwards selected wallet calls, so a node outage can interrupt those calls while the endpoint still serves local data. See [Lightwalletd compatibility](lightwalletd-compatibility.md) for method behavior and [During a node outage](readiness.md#during-a-node-outage) for retry conditions. A named wallet is supported once it passes end-to-end certification, as the [claim boundary](lightwalletd-compatibility.md#claim-boundary) states.
+Wallet and light-wallet endpoints answer with `"taddrSupport": true`. Light-wallet forwards selected wallet calls, so a node outage can interrupt those calls while the endpoint still serves local data. See [Lightwalletd compatibility](lightwalletd-compatibility.md) for method behavior and [During a node outage](readiness.md#during-a-node-outage) for retry conditions. A named wallet is supported once it passes end-to-end certification, as the [claim boundary](lightwalletd-compatibility.md#claim-boundary) states.
 
 ### Browser wallets
 
@@ -356,7 +356,7 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 - `ChainIndex` holds stored reads. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and pins every later read through the snapshot to it (`OwnedChainSnapshot` wraps an `Arc` for a cloneable, `'static` view).
 - `compact_blocks_in_range` accepts any range inside retained history.
   - With `wallet.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
-  - Without that capability, the client sends consecutive calls of at most 1,000 blocks pinned to one epoch. A sync that outlasts the window fails when that epoch expires, so it needs a snapshot refresh and the resume described below.
+  - Without that capability, a request wider than 1,000 blocks fails closed with `IndexerError::FailedPrecondition`.
   - A range that stops after some blocks because its epoch changed or expired ends with `IndexerError::CompactRangeEpochUnavailable` (`RetryPolicy::RefreshChainEpoch`). A dropped connection ends it with `IndexerError::CompactRangeInterrupted`. Both carry the snapshot's settled tip as a settlement cutoff, not as the last block received, and `IndexerError::compact_range_settled_tip` returns it.
   - Keep the received blocks at or below the cutoff, discard the ones above it, and read every requested height you did not keep from a new snapshot, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes.
   - `compact_range_settled_tip` returns `None` when the range ended before its header, so it sent no blocks, and when the server broke the stream contract, including as the cause of a `CompactRangeInterrupted`. After a broken contract, discard the partial range or verify it independently.

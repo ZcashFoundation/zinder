@@ -89,16 +89,12 @@ pub struct LightwalletdConfig {
     pub pair_convergence_attempts: NonZeroU8,
     /// Maximum concurrent `GetBlockRange` streams.
     pub max_concurrent_block_range_streams: NonZeroU32,
-    /// Longest a tree-state rebuild waits for a rebuild slot in wallet
-    /// serving. Compact-block serving answers no tree-state request and has
-    /// none.
-    pub tree_state_replay_wait: Option<Duration>,
-    /// Most tree-state rebuilds that wait for each rebuild slot in wallet
-    /// serving. Compact-block serving has none.
-    pub tree_state_replay_waiters_per_slot: Option<NonZeroU32>,
-    /// Admission and cache settings for reads forwarded to the node in
-    /// wallet and light-wallet serving. Compact-block serving forwards none.
-    pub forwarded_reads: Option<ForwardedReadConfig>,
+    /// Longest a tree-state rebuild waits for a rebuild slot.
+    pub tree_state_replay_wait: Duration,
+    /// Most tree-state rebuilds that wait for each rebuild slot.
+    pub tree_state_replay_waiters_per_slot: NonZeroU32,
+    /// Admission and cache settings for reads forwarded to the node.
+    pub forwarded_reads: ForwardedReadConfig,
     /// How old the served tip may be before `GetLatestBlock` and
     /// `GetLightdInfo` fail with `UNAVAILABLE`.
     pub stale_tip_limit: StaleTipLimit,
@@ -115,7 +111,7 @@ pub struct LightwalletdConfig {
     /// Primary node target used for broadcast and node-backed wallet reads.
     pub broadcaster: Option<NodeTarget>,
     /// Endpoints wallet-mode broadcast tries after `broadcaster`, in position
-    /// order. Compact-blocks serving refuses them.
+    /// order. Light-wallet serving refuses them.
     pub node_fallbacks: Vec<NodeTarget>,
 }
 
@@ -185,9 +181,9 @@ pub enum LightwalletdConfigError {
     #[error(transparent)]
     CompatibilityAdmission(#[from] LightwalletdAdmissionError),
 
-    /// Compact-block secondary lifecycle failure.
+    /// Light-wallet canonical secondary lifecycle failure.
     #[error(transparent)]
-    CompactServing(#[from] super::compact_block_serving::CompactBlockServingError),
+    LightWalletServing(#[from] super::light_wallet_serving::LightWalletServingError),
 
     /// Upstream node source initialization failed.
     #[error("node source initialization failed: {0}")]
@@ -354,24 +350,16 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
         pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
         max_concurrent_block_range_streams: Some(config.max_concurrent_block_range_streams.get()),
-        tree_state_replay_wait_ms: config
-            .tree_state_replay_wait
-            .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
-        tree_state_replay_waiters_per_slot: config
-            .tree_state_replay_waiters_per_slot
-            .map(NonZeroU32::get),
-        forwarded_read_max_concurrent: config
-            .forwarded_reads
-            .map(|reads| reads.max_concurrent().get()),
-        forwarded_read_wait_ms: config
-            .forwarded_reads
-            .map(|reads| u64::try_from(reads.wait().as_millis()).unwrap_or(u64::MAX)),
-        forwarded_read_waiters_per_slot: config
-            .forwarded_reads
-            .map(|reads| reads.waiters_per_slot().get()),
-        forwarded_transaction_cache_bytes: config
-            .forwarded_reads
-            .map(|reads| reads.transaction_cache_bytes()),
+        tree_state_replay_wait_ms: Some(
+            u64::try_from(config.tree_state_replay_wait.as_millis()).unwrap_or(u64::MAX),
+        ),
+        tree_state_replay_waiters_per_slot: Some(config.tree_state_replay_waiters_per_slot.get()),
+        forwarded_read_max_concurrent: Some(config.forwarded_reads.max_concurrent().get()),
+        forwarded_read_wait_ms: Some(
+            u64::try_from(config.forwarded_reads.wait().as_millis()).unwrap_or(u64::MAX),
+        ),
+        forwarded_read_waiters_per_slot: Some(config.forwarded_reads.waiters_per_slot().get()),
+        forwarded_transaction_cache_bytes: Some(config.forwarded_reads.transaction_cache_bytes()),
         stale_tip_limit_ms: Some(config.stale_tip_limit.limit().map_or(0, |limit| {
             u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)
         })),
@@ -462,8 +450,8 @@ pub fn resolve_lightwalletd_config_from_raw(
     let (wallet_primary_path, wallet_secondary_root, wallet_rocksdb_budget) =
         resolve_wallet_storage(serving, wallet, &storage)?;
     let (tree_state_replay_wait, tree_state_replay_waiters_per_slot) =
-        resolve_tree_state_replay(serving, &config.compat)?;
-    let forwarded_reads = resolve_forwarded_reads(serving, &config.compat)?;
+        resolve_tree_state_replay(&config.compat)?;
+    let forwarded_reads = resolve_forwarded_reads(&config.compat)?;
     let (tip_wait, tip_wait_max_blocks, tip_wait_max_waiters) =
         resolve_tip_wait(&config.compat, storage.secondary_catchup_interval)?;
     let ResolvedIngestControlReader {
@@ -618,7 +606,7 @@ fn resolve_serving(config: &mut ZinderConfig) -> Result<CompatServing, ConfigErr
 }
 
 /// The wallet primary path, secondary root, and `RocksDB` budget that wallet
-/// serving opens. Compact-block serving opens none.
+/// serving opens. Light-wallet serving opens none.
 type WalletStorage = (
     Option<PathBuf>,
     Option<PathBuf>,
@@ -649,25 +637,17 @@ fn resolve_wallet_storage(
     ))
 }
 
-/// Resolves the wallet-mode broadcast node and its fallbacks.
+/// Resolves the broadcast / forwarding node and its fallbacks.
 ///
 /// Any node setting asks for broadcast, so a section without
 /// `node.json_rpc_addr` is an error rather than a compatibility process
-/// without `SendTransaction`. Compact-block serving never contacts a node and
-/// rejects every node setting.
+/// without `SendTransaction`.
 fn resolve_node_list(
     serving: CompatServing,
     network: Network,
     node: Option<NodeSection>,
     node_fallbacks: NodeFallbackSections,
 ) -> Result<(Option<NodeTarget>, Vec<NodeTarget>), ConfigError> {
-    if matches!(serving, CompatServing::CompactBlocks)
-        && (node.is_some() || !node_fallbacks.is_empty())
-    {
-        return Err(ConfigError::invalid(
-            "compat.serving = \"compact-blocks\" does not accept node settings, because compact-block serving never contacts a node; remove the node and node_fallbacks sections and every ZINDER_NODE__* and ZINDER_NODE_FALLBACKS__* variable, or select compat.serving = \"wallet\"",
-        ));
-    }
     if serving == CompatServing::LightWallet && (node.is_none() || !node_fallbacks.is_empty()) {
         return Err(ConfigError::invalid(
             "light-wallet serving requires one [node] and does not accept node_fallbacks",
@@ -720,33 +700,21 @@ fn require_max_concurrent_block_range_streams(
         })
 }
 
-/// Resolves the tree-state rebuild wait and waiters per slot, which only
-/// wallet serving uses.
+/// Resolves the tree-state rebuild wait and waiters per slot.
 fn resolve_tree_state_replay(
-    serving: CompatServing,
     compat: &CompatSection,
-) -> Result<(Option<Duration>, Option<NonZeroU32>), ConfigError> {
+) -> Result<(Duration, NonZeroU32), ConfigError> {
     Ok((
-        resolve_tree_state_replay_wait(serving, compat.tree_state_replay_wait_ms)?,
-        resolve_tree_state_replay_waiters_per_slot(
-            serving,
-            compat.tree_state_replay_waiters_per_slot,
-        )?,
+        resolve_tree_state_replay_wait(compat.tree_state_replay_wait_ms)?,
+        resolve_tree_state_replay_waiters_per_slot(compat.tree_state_replay_waiters_per_slot)?,
     ))
 }
 
-/// Resolves the tree-state rebuild wait, which only wallet serving uses.
-fn resolve_tree_state_replay_wait(
-    serving: CompatServing,
-    configured_ms: Option<u64>,
-) -> Result<Option<Duration>, ConfigError> {
-    match (serving == CompatServing::CompactBlocks, configured_ms) {
-        (true, None) => Ok(None),
-        (true, Some(_)) => Err(ConfigError::invalid(
-            "compat.serving = \"compact-blocks\" does not accept compat.tree_state_replay_wait_ms, because compact-block serving answers no tree-state request; remove it or select compat.serving = \"wallet\"",
-        )),
-        (false, None) => Ok(Some(DEFAULT_TREE_STATE_REPLAY_WAIT)),
-        (false, Some(configured_ms)) => {
+/// Resolves the tree-state rebuild wait.
+fn resolve_tree_state_replay_wait(configured_ms: Option<u64>) -> Result<Duration, ConfigError> {
+    match configured_ms {
+        None => Ok(DEFAULT_TREE_STATE_REPLAY_WAIT),
+        Some(configured_ms) => {
             let wait = Duration::from_millis(configured_ms);
             if wait > MAX_TREE_STATE_REPLAY_WAIT {
                 return Err(ConfigError::invalid(format!(
@@ -754,73 +722,37 @@ fn resolve_tree_state_replay_wait(
                     MAX_TREE_STATE_REPLAY_WAIT.as_millis()
                 )));
             }
-            Ok(Some(wait))
+            Ok(wait)
         }
     }
 }
 
-/// Resolves the tree-state rebuild waiters per slot, which only wallet
-/// serving uses.
+/// Resolves the tree-state rebuild waiters per slot.
 fn resolve_tree_state_replay_waiters_per_slot(
-    serving: CompatServing,
     configured: Option<u32>,
-) -> Result<Option<NonZeroU32>, ConfigError> {
-    match (serving == CompatServing::CompactBlocks, configured) {
-        (true, None) => Ok(None),
-        (true, Some(_)) => Err(ConfigError::invalid(
-            "compat.serving = \"compact-blocks\" does not accept compat.tree_state_replay_waiters_per_slot, because compact-block serving answers no tree-state request; remove it or select compat.serving = \"wallet\"",
-        )),
-        (false, None) => Ok(Some(DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT)),
-        (false, Some(configured)) => NonZeroU32::new(configured)
-            .filter(|waiters| *waiters <= MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT)
-            .map(Some)
-            .ok_or_else(|| {
-                ConfigError::invalid(format!(
-                    "compat.tree_state_replay_waiters_per_slot must be in 1..={MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT}"
-                ))
-            }),
-    }
+) -> Result<NonZeroU32, ConfigError> {
+    configured.map_or(
+        Ok(DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT),
+        |configured| {
+            NonZeroU32::new(configured)
+                .filter(|waiters| *waiters <= MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT)
+                .ok_or_else(|| {
+                    ConfigError::invalid(format!(
+                        "compat.tree_state_replay_waiters_per_slot must be in 1..={MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT}"
+                    ))
+                })
+        },
+    )
 }
 
-/// Resolves the forwarded-read admission and cache settings, which only
-/// wallet and light-wallet serving use.
-fn resolve_forwarded_reads(
-    serving: CompatServing,
-    compat: &CompatSection,
-) -> Result<Option<ForwardedReadConfig>, ConfigError> {
-    let configured = [
-        (
-            "forwarded_read_max_concurrent",
-            compat.forwarded_read_max_concurrent.is_some(),
-        ),
-        (
-            "forwarded_read_wait_ms",
-            compat.forwarded_read_wait_ms.is_some(),
-        ),
-        (
-            "forwarded_read_waiters_per_slot",
-            compat.forwarded_read_waiters_per_slot.is_some(),
-        ),
-        (
-            "forwarded_transaction_cache_bytes",
-            compat.forwarded_transaction_cache_bytes.is_some(),
-        ),
-    ];
-    if serving == CompatServing::CompactBlocks {
-        return match configured.iter().find(|(_, set)| *set) {
-            Some((field, _)) => Err(ConfigError::invalid(format!(
-                "compat.serving = \"compact-blocks\" does not accept compat.{field}, because compact-block serving forwards no wallet read to a node; remove it or select compat.serving = \"wallet\""
-            ))),
-            None => Ok(None),
-        };
-    }
+/// Resolves the forwarded-read admission and cache settings.
+fn resolve_forwarded_reads(compat: &CompatSection) -> Result<ForwardedReadConfig, ConfigError> {
     ForwardedReadConfig::resolve(
         compat.forwarded_read_max_concurrent,
         Some(compat.forwarded_read_wait_ms.unwrap_or(8_000)),
         compat.forwarded_read_waiters_per_slot,
         compat.forwarded_transaction_cache_bytes,
     )
-    .map(Some)
     .map_err(|error| ConfigError::invalid(format!("compat.{error}")))
 }
 

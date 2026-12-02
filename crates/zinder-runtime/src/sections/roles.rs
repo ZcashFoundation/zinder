@@ -478,8 +478,6 @@ pub enum CompatServing {
     /// Full wallet-compatible serving over an admitted canonical and wallet pair.
     #[default]
     Wallet,
-    /// Canonical compact-block serving without wallet storage.
-    CompactBlocks,
     /// Canonical wallet reads with node-backed transparent methods.
     LightWallet,
 }
@@ -490,7 +488,6 @@ impl CompatServing {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Wallet => "wallet",
-            Self::CompactBlocks => "compact-blocks",
             Self::LightWallet => "light-wallet",
         }
     }
@@ -557,7 +554,7 @@ pub struct CompatSection {
     /// Explicit acknowledgment required to enable `Ping` when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ping_very_insecure: Option<bool>,
-    /// Serving contract mode (`wallet`, `compact-blocks`, or `light-wallet`).
+    /// Serving contract mode (`wallet` or `light-wallet`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serving: Option<CompatServing>,
     /// Whether HTTP proxy headers supply the client address for admission.

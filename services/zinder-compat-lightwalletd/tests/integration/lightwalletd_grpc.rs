@@ -29,8 +29,8 @@ use zebra_chain::{
 };
 use zinder_compat_lightwalletd::{
     BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, CanonicalReaderSlot,
-    CompactBlocksGrpcAdapter, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, LightwalletdGrpcAdapter,
-    LightwalletdPing, NodeTipWitness, StaleTipLimit,
+    DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, LightwalletdGrpcAdapter, LightwalletdPing,
+    NodeTipWitness, StaleTipLimit,
 };
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector, BroadcastDuplicate,
@@ -772,7 +772,8 @@ async fn get_block_by_hash_reports_a_missing_compact_block_alike_in_both_modes()
             Arc::new(RocksDbWalletReader::new(wallet)),
         )?)),
     ));
-    let compact_blocks_serving = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(canonical));
+    let light_wallet_serving =
+        crate::common::light_wallet_adapter(CanonicalReaderSlot::new(canonical))?;
 
     let cases = [
         (
@@ -796,8 +797,8 @@ async fn get_block_by_hash_reports_a_missing_compact_block_alike_in_both_modes()
         let outcomes = [
             ("wallet", wallet_serving.get_block(request()).await),
             (
-                "compact-blocks",
-                compact_blocks_serving.get_block(request()).await,
+                "light-wallet",
+                light_wallet_serving.get_block(request()).await,
             ),
         ];
         for (mode, outcome) in outcomes {

@@ -102,7 +102,9 @@ addr = {json.dumps(ready['control_endpoint'])}
 listen_addr = "127.0.0.1:{grpc}"
 reorg_window_blocks = {int(ready['reorg_window'])}
 stale_tip_limit_ms = 0
-serving = "compact-blocks"
+serving = "light-wallet"
+[node]
+json_rpc_addr = "http://127.0.0.1:9"
 [ops]
 listen_addr = "127.0.0.1:{ops}"
 [security]
@@ -189,7 +191,7 @@ def run(args):
             }
         campaign = {"environment": {"tip_height": args.blocks,
                     "tip_hash": bytes.fromhex(ready["initial_hash"])[::-1].hex(),
-                    "network": "zcash-regtest", "protocol_chain": "test", "serving": "compact-blocks", "cache": "warm",
+                    "network": "zcash-regtest", "protocol_chain": "test", "serving": "light-wallet", "cache": "warm",
                     "spends_per_block": args.spends_per_block, "reader_worker_threads": workers,
                     "reader_cpus": reader_cpus, "client_cpus": client_cpus},
                     "expect_from_environment": {

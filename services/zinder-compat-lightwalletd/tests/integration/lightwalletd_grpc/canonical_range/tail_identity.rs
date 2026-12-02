@@ -1,8 +1,6 @@
 use eyre::Result;
 use tonic::transport::Server;
-use zinder_compat_lightwalletd::{
-    CanonicalReaderSlot, CompactBlocksGrpcAdapter, LightwalletdGrpcAdapter,
-};
+use zinder_compat_lightwalletd::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
 use zinder_core::{
     BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
     CompactSaplingOutput, CompactTransaction, CompactTransactionData, ShieldedProtocol,
@@ -82,12 +80,13 @@ async fn served_after_replacement(
     )
     .await?;
     let slot = CanonicalReaderSlot::new(original.reader.clone());
-    let mut blocks_only = Endpoint::start(
-        Server::builder().add_service(CompactBlocksGrpcAdapter::new(slot.clone()).into_server()),
+    let mut light_wallet = Endpoint::start(
+        Server::builder()
+            .add_service(crate::common::light_wallet_adapter(slot.clone())?.into_server()),
     )
     .await?;
     let warmed = u64::from(TIP);
-    for endpoint in [&mut wallet, &mut blocks_only] {
+    for endpoint in [&mut wallet, &mut light_wallet] {
         let blocks = endpoint.blocks(block_range_request(first, warmed)).await?;
         assert_eq!(blocks.len(), usize::try_from(warmed - first + 1)?);
     }
@@ -97,7 +96,9 @@ async fn served_after_replacement(
     drop(slot.publish(replacement.reader.clone()));
     Ok([
         wallet.blocks(block_range_request(first, last)).await?,
-        blocks_only.blocks(block_range_request(first, last)).await?,
+        light_wallet
+            .blocks(block_range_request(first, last))
+            .await?,
     ])
 }
 

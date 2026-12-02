@@ -23,8 +23,9 @@ use zinder_runtime::{
 };
 
 use crate::{
-    CanonicalReaderSlot, CompactBlocksGrpcAdapter,
+    CanonicalReaderSlot,
     block_range::BlockRangeStreamLimit,
+    canonical_reader_slot::light_wallet_adapter_for_test,
     runtime::listener::{BrowserListener, serve_listener},
 };
 
@@ -38,9 +39,9 @@ async fn a_wallet_over_its_range_quota_does_not_interrupt_independent_wallets() 
     let mut fixture = zinder_testkit::WalletServingStoreFixture::from_chain(&chain, &activations)?;
     let (canonical, wallet) = fixture.take_readers()?;
     drop(wallet);
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+    let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
-    )));
+    )))?;
     let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
     let readiness = Readiness::new(ReadinessState::ready(Some(4)));
     let range = lightwalletd::BlockRange {

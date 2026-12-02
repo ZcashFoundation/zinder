@@ -1455,7 +1455,7 @@ async fn dependency_probe_reports_a_missing_broadcast_capability_and_a_divergent
         method("getblockhash").reply_with(|_| RpcReply::result(json!("ff".repeat(32)))),
     ])?;
     let runtime = Readiness::default();
-    let inputs = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+    let inputs = WalletServingReadiness::new(runtime.clone());
     inputs
         .canonical_admission()
         .publish_admission(ReadinessState::ready(Some(1)));
@@ -1512,7 +1512,7 @@ async fn dependency_probe_runs_while_forwarded_calls_hold_every_shared_slot() ->
     }
 
     let runtime = Readiness::default();
-    let inputs = WalletServingReadiness::with_node_and_ingest_control(runtime);
+    let inputs = WalletServingReadiness::new(runtime);
     inputs
         .canonical_admission()
         .publish_admission(ReadinessState::ready(Some(1)));

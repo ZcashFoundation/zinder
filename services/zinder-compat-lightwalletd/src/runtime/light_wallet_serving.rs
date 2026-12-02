@@ -1,8 +1,8 @@
-//! Private compact-blocks compatibility composition.
+//! Private canonical-secondary publisher for light-wallet compatibility serving.
 //!
 //! This module owns the canonical-secondary lifecycle that publishes the
-//! reader [`crate::CompactBlocksGrpcAdapter`] serves. No compact-only
-//! topology type crosses the binary boundary.
+//! reader [`crate::CanonicalReaderSlot`] serves for light-wallet mode. No
+//! canonical-only topology type crosses the binary boundary.
 //!
 //! Both generations open on one block cache that the publisher owns, so the
 //! configured cache size bounds the process, and a generation opened on a
@@ -41,23 +41,23 @@ const GENERATION_COUNT: usize = 2;
 const CONVERGENCE_RETRY_DELAY_CAP: Duration = Duration::from_millis(100);
 const STORED_SET_RETRY_DELAY: Duration = Duration::from_secs(30);
 
-/// Compact-block secondary publisher lifecycle error.
+/// Light-wallet canonical publisher lifecycle error.
 #[derive(Debug, thiserror::Error)]
-pub enum CompactBlockServingError {
+pub enum LightWalletServingError {
     /// Canonical store read or lifecycle error.
-    #[error("compact-block storage failed: {0}")]
+    #[error("light-wallet canonical storage failed: {0}")]
     Storage(#[from] CanonicalStoreError),
     /// Canonical reader admission failed.
-    #[error("compact-block generation could not be admitted: {0}")]
+    #[error("light-wallet canonical generation could not be admitted: {0}")]
     Admission(#[from] StorageReadError),
     /// Upstream writer control status error.
-    #[error("compact-block writer status failed: {0}")]
+    #[error("light-wallet canonical writer status failed: {0}")]
     WriterStatus(String),
     /// Runtime task supervision error.
-    #[error("compact-block runtime failed: {0}")]
+    #[error("light-wallet canonical runtime failed: {0}")]
     Runtime(String),
     /// Secondary publisher teardown task join error.
-    #[error("compact-block publisher teardown failed: {0}")]
+    #[error("light-wallet canonical publisher teardown failed: {0}")]
     Teardown(#[source] tokio::task::JoinError),
 }
 
@@ -65,14 +65,14 @@ pub enum CompactBlockServingError {
 /// secondary pays its close.
 async fn tear_down_on_blocking_thread<T: Send + 'static>(
     publisher: T,
-) -> Result<(), CompactBlockServingError> {
+) -> Result<(), LightWalletServingError> {
     tokio::task::spawn_blocking(move || drop(publisher))
         .await
-        .map_err(CompactBlockServingError::Teardown)?;
+        .map_err(LightWalletServingError::Teardown)?;
     tracing::info!(
         target: "zinder::compat_lightwalletd",
-        event = "compact_serving_publisher_teardown_complete",
-        "compact serving publisher teardown completed"
+        event = "light_wallet_serving_publisher_teardown_complete",
+        "light-wallet serving publisher teardown completed"
     );
     Ok(())
 }
@@ -84,9 +84,9 @@ async fn close_unpublished_generation<T: Send + 'static>(generation: Option<T>) 
     if let Err(error) = tokio::task::spawn_blocking(move || drop(generation)).await {
         tracing::error!(
             target: "zinder::compat_lightwalletd",
-            event = "compact_serving_candidate_teardown_failed",
+            event = "light_wallet_serving_candidate_teardown_failed",
             error = %error,
-            "unpublished compact-block generation teardown failed"
+            "unpublished light-wallet generation teardown failed"
         );
     }
 }
@@ -100,28 +100,19 @@ enum ConvergenceFailure {
     #[error("writer fence diverged from the candidate secondary")]
     WriterFenceDiverged,
     #[error("candidate storage failed: {0}")]
-    Storage(CompactBlockServingError),
+    Storage(LightWalletServingError),
 }
 
-/// Readiness inputs and reader admission policy for the selected canonical serving mode.
+/// Readiness inputs and reader admission policy for light-wallet canonical serving.
 #[derive(Clone)]
-pub(crate) struct CompactServingReadiness {
+pub(crate) struct LightWalletServingReadiness {
     inputs: zinder_query::WalletServingReadiness,
-    requires_writer_schedule: bool,
 }
 
-impl CompactServingReadiness {
+impl LightWalletServingReadiness {
     pub(crate) fn new(runtime: Readiness) -> Self {
         Self {
-            inputs: zinder_query::WalletServingReadiness::pair_only(runtime),
-            requires_writer_schedule: false,
-        }
-    }
-
-    pub(crate) fn for_light_wallet(runtime: Readiness) -> Self {
-        Self {
-            inputs: zinder_query::WalletServingReadiness::with_node_and_ingest_control(runtime),
-            requires_writer_schedule: true,
+            inputs: zinder_query::WalletServingReadiness::new(runtime),
         }
     }
 
@@ -138,26 +129,21 @@ impl CompactServingReadiness {
     }
 
     fn begin_refresh(&self, attestation: &mut WriterAttestation, reader: &RocksDbCanonicalReader) {
-        if self.requires_writer_schedule {
-            self.inputs.begin_canonical_refresh(
-                attestation,
-                reader.event_fence().visible_tip().height.value(),
-            );
-        }
+        self.inputs.begin_canonical_refresh(
+            attestation,
+            reader.event_fence().visible_tip().height.value(),
+        );
     }
 
     fn confirm_attestation(&self) {
-        if self.requires_writer_schedule {
-            self.inputs.confirm_canonical_attestation();
-        }
+        self.inputs.confirm_canonical_attestation();
     }
 
     fn accepts_reader_schedule(
-        &self,
         status: &CanonicalWriterStatusResponse,
         schedule: Option<&CanonicalActivationSchedule>,
     ) -> bool {
-        !self.requires_writer_schedule || writer_attests_network_upgrade_schedule(status, schedule)
+        writer_attests_network_upgrade_schedule(status, schedule)
     }
 
     fn observe_reader_schedule(
@@ -166,7 +152,7 @@ impl CompactServingReadiness {
         status: &CanonicalWriterStatusResponse,
         reader: &RocksDbCanonicalReader,
     ) -> bool {
-        if self.accepts_reader_schedule(status, reader.network_upgrade_schedule()) {
+        if Self::accepts_reader_schedule(status, reader.network_upgrade_schedule()) {
             return true;
         }
         attestation.withdraw_allowance();
@@ -196,7 +182,7 @@ impl CompactServingReadiness {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CompactBlockServingConfig {
+pub(crate) struct LightWalletServingConfig {
     pub(crate) canonical_primary_path: PathBuf,
     pub(crate) canonical_secondary_root: PathBuf,
     pub(crate) network: Network,
@@ -238,10 +224,10 @@ impl WriterStatus {
     }
 }
 
-pub(crate) struct CompactBlockPublisher {
-    config: CompactBlockServingConfig,
+pub(crate) struct LightWalletPublisher {
+    config: LightWalletServingConfig,
     writer_status: WriterStatus,
-    readiness: CompactServingReadiness,
+    readiness: LightWalletServingReadiness,
     slot: CanonicalReaderSlot,
     active_generation: usize,
     retired: Option<Arc<RocksDbCanonicalReader>>,
@@ -260,16 +246,16 @@ pub(crate) struct CompactBlockPublisher {
     metrics_recorder: Option<Arc<metrics_exporter_prometheus::PrometheusRecorder>>,
 }
 
-impl CompactBlockPublisher {
+impl LightWalletPublisher {
     pub(crate) async fn bootstrap(
-        config: CompactBlockServingConfig,
-        readiness: CompactServingReadiness,
+        config: LightWalletServingConfig,
+        readiness: LightWalletServingReadiness,
         writer_status_endpoint: &str,
         bearer_token: Option<&BearerToken>,
-    ) -> Result<(Self, CanonicalReaderSlot), CompactBlockServingError> {
+    ) -> Result<(Self, CanonicalReaderSlot), LightWalletServingError> {
         let mut writer_status = WriterStatus::connect(writer_status_endpoint, bearer_token)
             .await
-            .map_err(|error| CompactBlockServingError::WriterStatus(error.message().to_owned()))?;
+            .map_err(|error| LightWalletServingError::WriterStatus(error.message().to_owned()))?;
         let resources = SharedSecondaryResources::new(config.resource_budget);
         let mut writer_attestation =
             WriterAttestation::new(config.network, config.staleness_ceiling);
@@ -294,7 +280,7 @@ impl CompactBlockPublisher {
             failure @ (ConvergenceFailure::WriterStatusTransport(_)
             | ConvergenceFailure::WriterAhead
             | ConvergenceFailure::WriterFenceDiverged) => {
-                CompactBlockServingError::Runtime(failure.to_string())
+                LightWalletServingError::Runtime(failure.to_string())
             }
         })?;
         let reader = Arc::new(admit_generation(candidate, None).await?);
@@ -334,7 +320,7 @@ impl CompactBlockPublisher {
         mut self,
         cancel: CancellationToken,
         serving_drained: CancellationToken,
-    ) -> JoinHandle<Result<(), CompactBlockServingError>> {
+    ) -> JoinHandle<Result<(), LightWalletServingError>> {
         tokio::spawn(async move {
             // Refreshing at least every half ceiling lets a writer that
             // answers attest the reader before the ceiling passes. The
@@ -481,9 +467,9 @@ impl CompactBlockPublisher {
             if let Err(error) = tokio::task::spawn_blocking(move || drop(retired)).await {
                 tracing::error!(
                     target: "zinder::compat_lightwalletd",
-                    event = "compact_serving_retired_generation_teardown_failed",
+                    event = "light_wallet_serving_retired_generation_teardown_failed",
                     error = %error,
-                    "retired compact serving generation teardown failed"
+                    "retired light-wallet serving generation teardown failed"
                 );
             }
         }
@@ -565,12 +551,12 @@ impl CompactBlockPublisher {
                     self.writer_attestation.withdraw_allowance();
                     self.stored_set_retry_at = Some(Instant::now() + STORED_SET_RETRY_DELAY);
                 }
-                let cause = if matches!(error, CompactBlockServingError::Storage(_)) {
+                let cause = if matches!(error, LightWalletServingError::Storage(_)) {
                     ReadinessCause::SchemaMismatch
                 } else {
                     ReadinessCause::StorageUnavailable
                 };
-                tracing::warn!(%error, "refusing compact-block replacement generation");
+                tracing::warn!(%error, "refusing light-wallet replacement generation");
                 self.record_failure(cause, active.event_fence().visible_tip().height.value());
                 return;
             }
@@ -635,16 +621,16 @@ impl CompactBlockPublisher {
 
     fn record_failure(&self, cause: ReadinessCause, height: u32) {
         metrics::counter!(
-            "zinder_compat_compact_refresh_failures_total",
+            "zinder_compat_light_wallet_refresh_failures_total",
             "cause" => cause.metric_label()
         )
         .increment(1);
         tracing::warn!(
             target: "zinder::compat_lightwalletd",
-            event = "compact_serving_refresh_failed",
+            event = "light_wallet_serving_refresh_failed",
             cause = cause.metric_label(),
             height,
-            "compact serving refresh failed"
+            "light-wallet serving refresh failed"
         );
         self.readiness.publish_storage(ReadinessState {
             cause,
@@ -672,9 +658,9 @@ fn transport_failure_cause(stale_allowance: Option<Duration>) -> ReadinessCause 
 }
 
 async fn open_generation(
-    config: &CompactBlockServingConfig,
+    config: &LightWalletServingConfig,
     candidate: CandidateGeneration<'_>,
-) -> Result<RocksDbCanonicalSecondary, CompactBlockServingError> {
+) -> Result<RocksDbCanonicalSecondary, LightWalletServingError> {
     let CandidateGeneration {
         resources,
         generation,
@@ -688,8 +674,8 @@ async fn open_generation(
     tokio::task::spawn_blocking(move || {
         let secondary = secondary_root.join(format!("generation-{generation}"));
         std::fs::create_dir_all(&secondary).map_err(|error| {
-            CompactBlockServingError::Runtime(format!(
-                "cannot create compact-block secondary: {error}"
+            LightWalletServingError::Runtime(format!(
+                "cannot create light-wallet canonical secondary: {error}"
             ))
         })?;
         RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
@@ -700,11 +686,11 @@ async fn open_generation(
             reorg,
             resources,
         )
-        .map_err(CompactBlockServingError::Storage)
+        .map_err(LightWalletServingError::Storage)
     })
     .await
     .map_err(|error| {
-        CompactBlockServingError::Runtime(format!("compact-block secondary task failed: {error}"))
+        LightWalletServingError::Runtime(format!("light-wallet secondary task failed: {error}"))
     })?
 }
 
@@ -713,28 +699,28 @@ async fn open_generation(
 async fn admit_generation(
     candidate: RocksDbCanonicalSecondary,
     admitted_stored_set: Option<CanonicalStoredSet>,
-) -> Result<RocksDbCanonicalReader, CompactBlockServingError> {
+) -> Result<RocksDbCanonicalReader, LightWalletServingError> {
     tokio::task::spawn_blocking(move || {
         if let Some(expected) = admitted_stored_set {
             candidate.require_stored_set(expected)?;
         }
-        RocksDbCanonicalReader::new(candidate).map_err(CompactBlockServingError::Admission)
+        RocksDbCanonicalReader::new(candidate).map_err(LightWalletServingError::Admission)
     })
     .await
     .map_err(|error| {
-        CompactBlockServingError::Runtime(format!("compact-block admission task failed: {error}"))
+        LightWalletServingError::Runtime(format!("light-wallet admission task failed: {error}"))
     })?
 }
 
 async fn catch_up_generation(
     mut candidate: RocksDbCanonicalSecondary,
-) -> Result<RocksDbCanonicalSecondary, CompactBlockServingError> {
+) -> Result<RocksDbCanonicalSecondary, LightWalletServingError> {
     Ok(
         tokio::task::spawn_blocking(move || candidate.try_catch_up().map(|_| candidate))
             .await
             .map_err(|error| {
-                CompactBlockServingError::Runtime(format!(
-                    "compact-block catch-up task failed: {error}"
+                LightWalletServingError::Runtime(format!(
+                    "light-wallet catch-up task failed: {error}"
                 ))
             })??,
     )
@@ -757,7 +743,7 @@ struct CandidateFenceProbe<'a> {
 /// status the convergence reads may refuse.
 struct ServedReader<'a> {
     attestation: &'a mut WriterAttestation,
-    readiness: &'a CompactServingReadiness,
+    readiness: &'a LightWalletServingReadiness,
     /// The published reader, or `None` at bootstrap.
     active: Option<&'a RocksDbCanonicalReader>,
 }
@@ -784,9 +770,10 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
 
     fn attests_writer_schedule(&self, status: &CanonicalWriterStatusResponse) -> bool {
         self.candidate.as_ref().is_some_and(|candidate| {
-            self.served
-                .readiness
-                .accepts_reader_schedule(status, candidate.network_upgrade_schedule())
+            LightWalletServingReadiness::accepts_reader_schedule(
+                status,
+                candidate.network_upgrade_schedule(),
+            )
         })
     }
 
@@ -806,8 +793,8 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
 }
 
 fn candidate_unavailable() -> ConvergenceFailure {
-    ConvergenceFailure::Storage(CompactBlockServingError::Runtime(
-        "compact-block candidate is unavailable".to_owned(),
+    ConvergenceFailure::Storage(LightWalletServingError::Runtime(
+        "light-wallet candidate is unavailable".to_owned(),
     ))
 }
 
@@ -815,7 +802,7 @@ fn candidate_unavailable() -> ConvergenceFailure {
 /// returns it with the writer status that attested it, or `None` on shutdown.
 async fn converge_candidate<'a>(
     writer_status: &'a mut WriterStatus,
-    config: &CompactBlockServingConfig,
+    config: &LightWalletServingConfig,
     generation: CandidateGeneration<'_>,
     served: ServedReader<'a>,
     shutdown: &CancellationToken,

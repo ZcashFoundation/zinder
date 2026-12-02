@@ -126,6 +126,109 @@ impl RemoteClientOptions {
     }
 }
 
+#[derive(Clone)]
+struct CachedDescriptorState {
+    invalidation_epoch: u64,
+    descriptor: Option<Arc<ServerInfo>>,
+}
+
+/// One remote gRPC channel paired with the validated `ServerInfo` cache for
+/// that exact connection slot.
+pub(super) struct RemoteChannelSlot {
+    client: WalletQueryClient<Channel>,
+    server_info: ArcSwap<CachedDescriptorState>,
+}
+
+impl RemoteChannelSlot {
+    fn new(client: WalletQueryClient<Channel>) -> Self {
+        Self {
+            client,
+            server_info: ArcSwap::from_pointee(CachedDescriptorState {
+                invalidation_epoch: 0,
+                descriptor: None,
+            }),
+        }
+    }
+
+    fn client(&self) -> WalletQueryClient<Channel> {
+        self.client.clone()
+    }
+
+    fn cached_descriptor(&self) -> Option<Arc<ServerInfo>> {
+        self.server_info.load().descriptor.clone()
+    }
+
+    fn invalidation_epoch(&self) -> u64 {
+        self.server_info.load().invalidation_epoch
+    }
+
+    fn store_descriptor_if_uninvalidated(
+        &self,
+        observed_invalidation_epoch: u64,
+        descriptor: &Arc<ServerInfo>,
+    ) -> bool {
+        let mut stored = false;
+        self.server_info.rcu(|current| {
+            if current.invalidation_epoch == observed_invalidation_epoch {
+                stored = true;
+                Arc::new(CachedDescriptorState {
+                    invalidation_epoch: current.invalidation_epoch,
+                    descriptor: Some(Arc::clone(descriptor)),
+                })
+            } else {
+                stored = false;
+                Arc::clone(current)
+            }
+        });
+        stored
+    }
+
+    fn invalidate_descriptor(&self) {
+        self.server_info.rcu(|current| {
+            Arc::new(CachedDescriptorState {
+                invalidation_epoch: current.invalidation_epoch.saturating_add(1),
+                descriptor: None,
+            })
+        });
+    }
+}
+
+/// Channel slot bound to the validated `ServerInfo` descriptor that admitted
+/// it.
+#[derive(Clone)]
+pub(super) struct AdmittedChannel {
+    slot: Arc<RemoteChannelSlot>,
+    descriptor: Arc<ServerInfo>,
+}
+
+impl AdmittedChannel {
+    fn client(&self) -> WalletQueryClient<Channel> {
+        self.slot.client()
+    }
+
+    fn slot(&self) -> &Arc<RemoteChannelSlot> {
+        &self.slot
+    }
+
+    fn descriptor(&self) -> &ServerInfo {
+        &self.descriptor
+    }
+}
+
+enum SlotRpcFailure {
+    Status {
+        slot: Arc<RemoteChannelSlot>,
+        status: tonic::Status,
+    },
+    Error(IndexerError),
+}
+
+struct UnspentOutputStreamFilter {
+    addresses: HashSet<TransparentAddressScriptHash>,
+    start_height: BlockHeight,
+    at_epoch_id: Option<ChainEpochId>,
+}
+
 /// Remote chain index backed by the native wallet gRPC API.
 ///
 /// `RemoteChainIndex` is the recommended baseline for a server-side wallet,
@@ -153,7 +256,7 @@ impl RemoteClientOptions {
 /// shares the swappable channel slot.
 #[derive(Clone)]
 pub struct RemoteChainIndex {
-    client: Arc<ArcSwap<WalletQueryClient<Channel>>>,
+    channel_slot: Arc<ArcSwap<RemoteChannelSlot>>,
     endpoint: Endpoint,
     proxy: Option<Socks5Proxy>,
     network: Network,
@@ -200,7 +303,7 @@ const HTTP2_INITIAL_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
 /// Oldest native wallet contract revision this client can safely consume.
-pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 8;
+pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 17;
 
 /// Builds the tonic [`Endpoint`] for a native `WalletQuery` endpoint, with the
 /// WAN HTTP/2 flow-control and framing settings the remote index relies on.
@@ -254,7 +357,9 @@ impl RemoteChainIndex {
         let channel = connect_channel(&endpoint, proxy.as_ref());
 
         Ok(Self {
-            client: Arc::new(ArcSwap::new(Arc::new(WalletQueryClient::new(channel)))),
+            channel_slot: Arc::new(ArcSwap::from_pointee(RemoteChannelSlot::new(
+                WalletQueryClient::new(channel),
+            ))),
             endpoint,
             proxy,
             network: options.network,
@@ -265,11 +370,11 @@ impl RemoteChainIndex {
     async fn read_rpc<Req, Resp, Fut>(
         &self,
         request: Req,
-        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut,
-    ) -> Result<tonic::Response<Resp>, tonic::Status>
+        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
+    ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
     where
-        Req: Clone,
-        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>>,
+        Req: Clone + Send,
+        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>> + Send,
     {
         self.read_rpc_with_retry_policy(request, invoke, |status| {
             Some(IndexerError::from_status(status.clone()).retry_policy())
@@ -280,72 +385,258 @@ impl RemoteChainIndex {
     async fn read_rpc_with_retry_policy<Req, Resp, Fut>(
         &self,
         request: Req,
-        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut,
-        retry_policy: impl Fn(&tonic::Status) -> Option<RetryPolicy>,
-    ) -> Result<tonic::Response<Resp>, tonic::Status>
+        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
+        retry_policy: impl Fn(&tonic::Status) -> Option<RetryPolicy> + Send + Sync,
+    ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
     where
-        Req: Clone,
-        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>>,
+        Req: Clone + Send,
+        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>> + Send,
     {
+        self.read_slot_rpc_with_retry_policy(None, request, invoke, retry_policy)
+            .await
+    }
+
+    async fn read_rpc_on_admitted<Req, Resp, Fut>(
+        &self,
+        admitted: &AdmittedChannel,
+        required_capabilities: &'static [Capability],
+        request: Req,
+        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
+    ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
+    where
+        Req: Clone + Send,
+        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>> + Send,
+    {
+        self.read_slot_rpc_with_retry_policy(
+            Some((Arc::clone(admitted.slot()), required_capabilities)),
+            request,
+            invoke,
+            |status| Some(IndexerError::from_status(status.clone()).retry_policy()),
+        )
+        .await
+    }
+
+    async fn read_rpc_on_optional_admitted<Req, Resp, Fut>(
+        &self,
+        admitted: Option<&AdmittedChannel>,
+        required_capabilities: &'static [Capability],
+        request: Req,
+        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
+    ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
+    where
+        Req: Clone + Send,
+        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>> + Send,
+    {
+        match admitted {
+            Some(admitted) => {
+                self.read_rpc_on_admitted(admitted, required_capabilities, request, invoke)
+                    .await
+            }
+            None => self.read_rpc(request, invoke).await,
+        }
+    }
+
+    async fn read_slot_rpc_with_retry_policy<Req, Resp, Fut>(
+        &self,
+        target: Option<(Arc<RemoteChannelSlot>, &'static [Capability])>,
+        request: Req,
+        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
+        retry_policy: impl Fn(&tonic::Status) -> Option<RetryPolicy> + Send + Sync,
+    ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
+    where
+        Req: Clone + Send,
+        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>> + Send,
+    {
+        let (mut slot, retry_capabilities) = match target {
+            Some((admitted_slot, required)) => (admitted_slot, Some(required)),
+            None => (self.channel_slot.load_full(), None),
+        };
         if self.retry_reads {
             let mut backoff = ReadBackoff::new();
             for _ in 1..MAX_READ_ATTEMPTS {
-                match invoke(self.client(), request.clone()).await {
-                    Ok(response) => return Ok(response),
+                match invoke(slot.client(), request.clone()).await {
+                    Ok(response) => return Ok((slot, response)),
                     Err(status) => {
-                        if retry_policy(&status) != Some(RetryPolicy::RetryWithBackoff) {
-                            return Err(status);
-                        }
-                        let retry = ReadRetry::from_status(&status, has_zinder_error_info(&status));
-                        let Some(delay) = backoff.delay(retry, true) else {
-                            return Err(status);
+                        let Some(delay) =
+                            self.retry_backoff_delay(&slot, &status, &mut backoff, &retry_policy)
+                        else {
+                            return Err(SlotRpcFailure::Status { slot, status });
                         };
-                        self.recover_channel(&status);
                         tokio::time::sleep(delay).await;
+                        slot = match retry_capabilities {
+                            Some(required) => {
+                                self.require_capabilities_channel(required)
+                                    .await
+                                    .map_err(SlotRpcFailure::Error)?
+                                    .slot
+                            }
+                            None => self.channel_slot.load_full(),
+                        };
                     }
                 }
             }
         }
-        invoke(self.client(), request).await
+        match invoke(slot.client(), request).await {
+            Ok(response) => Ok((slot, response)),
+            Err(status) => Err(SlotRpcFailure::Status { slot, status }),
+        }
     }
 
-    /// Returns a per-call `WalletQueryClient` clone backed by the current
-    /// swappable channel slot. Cloning the client is cheap and does not
-    /// allocate a new connection; concurrent callers share the underlying
-    /// HTTP/2 multiplexer until [`Self::rebuild_channel`] swaps it out.
-    fn client(&self) -> WalletQueryClient<Channel> {
-        (**self.client.load()).clone()
+    fn retry_backoff_delay(
+        &self,
+        slot: &Arc<RemoteChannelSlot>,
+        status: &tonic::Status,
+        backoff: &mut ReadBackoff,
+        retry_policy: &impl Fn(&tonic::Status) -> Option<RetryPolicy>,
+    ) -> Option<Duration> {
+        if !self.retry_reads || retry_policy(status) != Some(RetryPolicy::RetryWithBackoff) {
+            return None;
+        }
+        let retry = ReadRetry::from_status(status, has_zinder_error_info(status));
+        let delay = backoff.delay(retry, true)?;
+        self.recover_channel_for_slot(slot, status);
+        Some(delay)
     }
 
-    async fn require_capability(&self, capability: Capability) -> Result<(), IndexerError> {
-        ensure_advertised_capability(&self.capability_descriptor().await?, capability)
+    fn map_slot_rpc_failure(&self, failure: SlotRpcFailure) -> IndexerError {
+        match failure {
+            SlotRpcFailure::Status { slot, status } => self.map_status_for_slot(&slot, status),
+            SlotRpcFailure::Error(error) => error,
+        }
     }
 
-    /// Reads the endpoint's descriptor for a capability check.
-    pub(super) async fn capability_descriptor(&self) -> Result<ServerInfo, IndexerError> {
-        tokio::time::timeout(CONNECT_TIMEOUT, self.server_info())
-            .await
-            .map_err(|_| IndexerError::ServiceUnavailable {
+    pub(super) async fn require_capabilities_channel(
+        &self,
+        required: &'static [Capability],
+    ) -> Result<AdmittedChannel, IndexerError> {
+        let slot = self.channel_slot.load_full();
+        if let Some(descriptor) = slot.cached_descriptor()
+            && ensure_advertised_capabilities(descriptor.as_ref(), required).is_ok()
+        {
+            return Ok(AdmittedChannel { slot, descriptor });
+        }
+        let admitted = self.admit_channel(true).await?;
+        ensure_advertised_capabilities(admitted.descriptor(), required)?;
+        Ok(admitted)
+    }
+
+    /// Reads the endpoint's validated descriptor for admission checks, binding
+    /// the returned client channel to the slot whose metadata passed
+    /// validation.
+    pub(super) async fn admitted_channel(&self) -> Result<AdmittedChannel, IndexerError> {
+        self.admit_channel(false).await
+    }
+
+    pub(super) fn slot_matches_active(&self, admitted: &AdmittedChannel) -> bool {
+        Arc::ptr_eq(admitted.slot(), &self.channel_slot.load_full())
+            && admitted.slot().cached_descriptor().is_some()
+    }
+
+    fn is_current_slot(&self, slot: &Arc<RemoteChannelSlot>) -> bool {
+        Arc::ptr_eq(slot, &self.channel_slot.load_full())
+    }
+
+    async fn admit_channel(&self, force_refresh: bool) -> Result<AdmittedChannel, IndexerError> {
+        if !force_refresh {
+            let slot = self.channel_slot.load_full();
+            if let Some(descriptor) = slot.cached_descriptor() {
+                return Ok(AdmittedChannel { slot, descriptor });
+            }
+        }
+        let Ok(outcome) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            loop {
+                if !force_refresh {
+                    let slot = self.channel_slot.load_full();
+                    if let Some(descriptor) = slot.cached_descriptor() {
+                        return Ok(AdmittedChannel { slot, descriptor });
+                    }
+                }
+                let (probed_slot, descriptor, stored) =
+                    self.fetch_and_cache_live_server_info().await?;
+                if stored
+                    && self.is_current_slot(&probed_slot)
+                    && probed_slot.cached_descriptor().is_some()
+                {
+                    return Ok(AdmittedChannel {
+                        slot: probed_slot,
+                        descriptor,
+                    });
+                }
+            }
+        })
+        .await
+        else {
+            self.channel_slot.load_full().invalidate_descriptor();
+            return Err(IndexerError::ServiceUnavailable {
                 reason: "wallet capability lookup timed out".to_owned(),
-            })?
+            });
+        };
+        outcome
+    }
+
+    /// Issues a live `ServerInfo` probe, invalidating the probed slot's
+    /// descriptor immediately on failure or validation rejection and storing a
+    /// validated descriptor only when that slot stayed uninvalidated across the
+    /// RPC.
+    async fn fetch_and_cache_live_server_info(
+        &self,
+    ) -> Result<(Arc<RemoteChannelSlot>, Arc<ServerInfo>, bool), IndexerError> {
+        let retry_policy =
+            |status: &tonic::Status| Some(IndexerError::from_status(status.clone()).retry_policy());
+        let mut backoff = ReadBackoff::new();
+        let max_attempts = if self.retry_reads {
+            MAX_READ_ATTEMPTS
+        } else {
+            1
+        };
+        for attempt in 1..=max_attempts {
+            let slot = self.channel_slot.load_full();
+            let observed_invalidation = slot.invalidation_epoch();
+            match slot
+                .client()
+                .server_info(Request::new(wallet::ServerInfoRequest {}))
+                .await
+            {
+                Ok(response) => {
+                    let descriptor = match self.decode_server_info(response.into_inner()) {
+                        Ok(descriptor) => descriptor,
+                        Err(error) => {
+                            slot.invalidate_descriptor();
+                            return Err(error);
+                        }
+                    };
+                    let shared = Arc::new(descriptor);
+                    let stored =
+                        slot.store_descriptor_if_uninvalidated(observed_invalidation, &shared);
+                    return Ok((slot, shared, stored));
+                }
+                Err(status) => {
+                    slot.invalidate_descriptor();
+                    if attempt < max_attempts
+                        && let Some(delay) =
+                            self.retry_backoff_delay(&slot, &status, &mut backoff, &retry_policy)
+                    {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(self.map_status_for_slot(&slot, status));
+                }
+            }
+        }
+        Err(IndexerError::ServiceUnavailable {
+            reason: "wallet capability lookup exhausted retry attempts".to_owned(),
+        })
     }
 
     /// Opens one `CompactBlocksInRange` call for `query`.
     async fn compact_block_range_request(
         &self,
         query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        self.compact_block_range_call(query, None, false).await
-    }
-
-    async fn compact_block_range_call(
-        &self,
-        query: CompactRangeQuery,
-        settled_tip: Option<BlockId>,
-        bounded: bool,
+        admitted: Option<&AdmittedChannel>,
+        required_capabilities: &'static [Capability],
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
         let blocks = self
-            .compact_block_range_call_with_retry_hint(query, settled_tip, bounded)
+            .compact_block_range_call_with_retry_hint(query, None, admitted, required_capabilities)
             .await
             .map_err(|failure| failure.error)?;
         Ok(Box::pin(
@@ -354,17 +645,18 @@ impl RemoteChainIndex {
     }
 
     /// Opens one `CompactBlocksInRange` call for `query` whose header must
-    /// report `settled_tip`, when given. Bounded range calls also check a
-    /// cutoff reported before the header against the known settled tip.
+    /// report `settled_tip`, when given.
     pub(super) async fn compact_block_range_call_with_retry_hint(
         &self,
         query: CompactRangeQuery,
         settled_tip: Option<BlockId>,
-        bounded: bool,
+        admitted: Option<&AdmittedChannel>,
+        required_capabilities: &'static [Capability],
     ) -> Result<CompactRangeStream<CompactBlockArtifact>, CompactRangeFailure> {
-        let pre_header_cutoff = settled_tip.filter(|_| bounded);
-        let response = self
-            .read_rpc(
+        let (slot, response) = match self
+            .read_rpc_on_optional_admitted(
+                admitted,
+                required_capabilities,
                 wallet::CompactBlocksInRangeRequest {
                     start_height: query.start_height.value(),
                     end_height: query.end_height.value(),
@@ -374,14 +666,24 @@ impl RemoteChainIndex {
                 async |mut client, request| client.compact_blocks_in_range(request).await,
             )
             .await
-            .map_err(|status| {
-                self.compact_range_failure(status)
-                    .map_error(|error| pre_header_error(error, pre_header_cutoff))
-            })?;
+        {
+            Ok(outcome) => outcome,
+            Err(SlotRpcFailure::Status { slot, status }) => {
+                return Err(self
+                    .compact_range_failure_for_slot(&slot, status)
+                    .map_error(pre_header_error));
+            }
+            Err(SlotRpcFailure::Error(error)) => {
+                return Err(compact_range_failure_from_error(error));
+            }
+        };
         let recovery = self.clone();
+        let recovery_slot = Arc::clone(&slot);
         let wire_stream =
             tokio_stream::StreamExt::map(response.into_inner(), move |chunk_result| {
-                chunk_result.map_err(|status| recovery.compact_range_failure(status))
+                chunk_result.map_err(|status| {
+                    recovery.compact_range_failure_for_slot(&recovery_slot, status)
+                })
             });
         Ok(compact_range_stream(
             Box::pin(wire_stream),
@@ -390,105 +692,38 @@ impl RemoteChainIndex {
                 query.at_epoch_id,
                 BlockHeightRange::inclusive(query.start_height, query.end_height),
             )
-            .with_settled_tip(settled_tip, pre_header_cutoff),
+            .with_settled_tip(settled_tip),
             CompactBlockRangeStreamState::accept,
         ))
     }
 
-    fn compact_range_failure(&self, status: tonic::Status) -> CompactRangeFailure {
+    fn compact_range_failure_for_slot(
+        &self,
+        slot: &Arc<RemoteChannelSlot>,
+        status: tonic::Status,
+    ) -> CompactRangeFailure {
         let retry = ReadRetry::from_status(&status, has_zinder_error_info(&status));
         CompactRangeFailure {
-            error: self.map_status(status),
+            error: self.map_status_for_slot(slot, status),
             retry,
         }
     }
 
-    /// Streams `query` as consecutive calls of at most
-    /// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`] heights, for an endpoint
-    /// that refuses wider ranges.
-    ///
-    /// Every call is pinned to one epoch: the query's, or the current epoch
-    /// when the query names none, and each call's header must report that
-    /// epoch's settled tip. The next call opens when the previous one ends,
-    /// and the stream ends after its first error. An error from the second
-    /// or a later call always carries the range's settled tip, because
-    /// earlier calls have already sent blocks.
-    async fn bounded_compact_block_requests(
-        &self,
-        query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        let (at_epoch_id, settled_tip) = if let Some(at_epoch_id) = query.at_epoch_id {
-            (
-                at_epoch_id,
-                self.settled_tip_block(Some(at_epoch_id)).await?,
-            )
-        } else {
-            let chain_epoch = self.current_epoch().await?;
-            (
-                chain_epoch.id,
-                BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash),
-            )
-        };
-        let request = move |(start_height, end_height)| CompactRangeQuery {
-            start_height,
-            end_height,
-            at_epoch_id: Some(at_epoch_id),
-            pools: query.pools.clone(),
-        };
-        let mut bounds = BoundedRangeRequests::new(query.start_height, query.end_height);
-        let first = bounds
-            .next()
-            .map(&request)
-            .ok_or_else(|| IndexerError::invalid_request("compact block range is empty"))?;
-        let first = self
-            .compact_block_range_call(first, Some(settled_tip), true)
-            .await?;
-        let index = self.clone();
-        let rest = futures_util::StreamExt::then(futures_util::stream::iter(bounds), move |next| {
-            let index = index.clone();
-            let next = request(next);
-            async move {
-                index
-                    .compact_block_range_call(next, Some(settled_tip), true)
-                    .await
-            }
-        });
-        // A later call that fails at any stage, from its open to its last
-        // block, ends the range after blocks of earlier calls, so its error
-        // reports the range's settled tip.
-        let rest = futures_util::StreamExt::map(
-            futures_util::TryStreamExt::try_flatten(rest),
-            move |block| block.map_err(|error| later_call_error(error, settled_tip)),
-        );
-        let blocks: IndexStream<CompactBlockArtifact> =
-            Box::pin(futures_util::StreamExt::chain(first, rest));
-        // Dropping the requests at the first error keeps later ones from
-        // opening.
-        Ok(Box::pin(futures_util::stream::unfold(
-            Some(blocks),
-            |blocks| async move {
-                let mut blocks = blocks?;
-                let block = futures_util::StreamExt::next(&mut blocks).await?;
-                let blocks = block.is_ok().then_some(blocks);
-                Some((block, blocks))
-            },
-        )))
-    }
-
     fn unspent_outputs_stream(
         &self,
+        slot: Arc<RemoteChannelSlot>,
         response: tonic::Streaming<wallet::TransparentUnspentOutputsChunk>,
-        addresses: HashSet<TransparentAddressScriptHash>,
-        start_height: BlockHeight,
-        at_epoch_id: Option<ChainEpochId>,
+        filter: UnspentOutputStreamFilter,
     ) -> TransparentAddressUnspentOutputsStream {
         let recovery = self.clone();
-        let addresses = Arc::new(addresses);
-        let decoded = futures_util::stream::unfold(Some((response, None)), move |state| {
+        let addresses = Arc::new(filter.addresses);
+        let start_height = filter.start_height;
+        let at_epoch_id = filter.at_epoch_id;
+        let decoded = futures_util::stream::unfold(Some((response, None, slot)), move |state| {
             let recovery = recovery.clone();
             let addresses = Arc::clone(&addresses);
             async move {
-                let (mut response, mut chain_epoch) = state?;
+                let (mut response, mut chain_epoch, slot) = state?;
                 loop {
                     let message = match response.message().await {
                         Ok(Some(message)) => message,
@@ -496,7 +731,9 @@ impl RemoteChainIndex {
                             return missing_transparent_unspent_header_error(chain_epoch.is_some())
                                 .map(|error| (Err(error), None));
                         }
-                        Err(status) => return Some((Err(recovery.map_status(status)), None)),
+                        Err(status) => {
+                            return Some((Err(recovery.map_status_for_slot(&slot, status)), None));
+                        }
                     };
                     match transparent_unspent_output_stream_item(
                         recovery.network,
@@ -519,7 +756,7 @@ impl RemoteChainIndex {
                                     None,
                                 ));
                             }
-                            return Some((Ok(output), Some((response, chain_epoch))));
+                            return Some((Ok(output), Some((response, chain_epoch, slot))));
                         }
                         Err(error) => return Some((Err(error), None)),
                     }
@@ -537,18 +774,39 @@ impl RemoteChainIndex {
     /// like `Code::InvalidArgument` always preserve the channel even when
     /// the upstream omitted the trailer, since those are caller bugs that
     /// reconnecting would not fix.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "Direct test hook and fallback for slot-agnostic status mapping."
+        )
+    )]
     fn map_status(&self, status: tonic::Status) -> IndexerError {
-        self.recover_channel(&status);
+        let slot = self.channel_slot.load_full();
+        self.map_status_for_slot(&slot, status)
+    }
+
+    fn map_status_for_slot(
+        &self,
+        slot: &Arc<RemoteChannelSlot>,
+        status: tonic::Status,
+    ) -> IndexerError {
+        self.recover_channel_for_slot(slot, &status);
         IndexerError::from_status(status)
     }
 
-    fn recover_channel(&self, status: &tonic::Status) {
+    fn recover_channel_for_slot(
+        &self,
+        observed_slot: &Arc<RemoteChannelSlot>,
+        status: &tonic::Status,
+    ) {
         if matches!(
             status.code(),
             tonic::Code::Unavailable | tonic::Code::Unknown
         ) && !has_zinder_error_info(status)
         {
-            self.rebuild_channel();
+            observed_slot.invalidate_descriptor();
+            self.rebuild_channel_if_current(observed_slot);
         }
     }
 
@@ -576,18 +834,6 @@ impl RemoteChainIndex {
         }
     }
 
-    async fn wallet_server_info(
-        &self,
-        client: &mut WalletQueryClient<Channel>,
-    ) -> Result<ServerInfo, IndexerError> {
-        let response = client
-            .server_info(Request::new(wallet::ServerInfoRequest {}))
-            .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
-        self.decode_server_info(response)
-    }
-
     fn decode_server_info(
         &self,
         response: wallet::ServerInfoResponse,
@@ -598,38 +844,13 @@ impl RemoteChainIndex {
         server_info_from_message(self.network, wallet_info)
     }
 
-    async fn validate_reorg_cursor(
-        &self,
-        client: &mut WalletQueryClient<Channel>,
-        envelope: &ChainEventEnvelope,
-    ) -> Result<(), IndexerError> {
-        let ChainEvent::ChainReorged { reverted, .. } = &envelope.event else {
-            return Ok(());
-        };
-        // Revisions 8 and 9 number retained transitions with their resulting epoch.
-        // Only a synthesized reorg reports the current epoch at the pre-retention sequence.
-        if envelope.event_sequence < envelope.chain_epoch.id.value() {
-            let descriptor = tokio::time::timeout(CONNECT_TIMEOUT, self.wallet_server_info(client))
-                .await
-                .map_err(|_| IndexerError::ServiceUnavailable {
-                    reason: "wallet contract revision lookup timed out".to_owned(),
-                })??;
-            if descriptor.contract_revision < 10 {
-                return Err(IndexerError::ChainEventCursorExpired {
-                    recovery: crate::ChainEventCursorRecovery::EarliestRetained,
-                });
-            }
-        }
-        validate_reverted_range_start(reverted)
-    }
-
     /// Reads one request-sized batch of outpoint spend statuses.
     async fn transparent_outpoint_spend_status_batch(
         &self,
         outpoints: &[TransparentOutPoint],
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<(ChainEpoch, Vec<TransparentOutpointSpendStatus>), IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::TransparentOutpointSpendStatusRequest {
                     outpoints: outpoints.iter().map(outpoint_message).collect(),
@@ -638,8 +859,8 @@ impl RemoteChainIndex {
                 async |mut client, request| client.transparent_outpoint_spend_status(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
         let chain_epoch =
             chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
         if response.entries.len() != outpoints.len() {
@@ -672,14 +893,22 @@ impl RemoteChainIndex {
         Ok((chain_epoch, statuses))
     }
 
-    fn rebuild_channel(&self) {
+    fn rebuild_channel_if_current(&self, expected_slot: &Arc<RemoteChannelSlot>) {
+        if !Arc::ptr_eq(&self.channel_slot.load(), expected_slot) {
+            return;
+        }
         let fresh = connect_channel(&self.endpoint, self.proxy.as_ref());
-        self.client.store(Arc::new(WalletQueryClient::new(fresh)));
-        warn!(
-            target: "zinder_client",
-            event = "remote_channel_rebuilt",
-            "rebuilt remote chain index gRPC channel after poisoned-transport failure"
-        );
+        let replacement = Arc::new(RemoteChannelSlot::new(WalletQueryClient::new(fresh)));
+        let previous = self
+            .channel_slot
+            .compare_and_swap(expected_slot, replacement);
+        if Arc::ptr_eq(&previous, expected_slot) {
+            warn!(
+                target: "zinder_client",
+                event = "remote_channel_rebuilt",
+                "rebuilt remote chain index gRPC channel after poisoned-transport failure"
+            );
+        }
     }
 }
 
@@ -690,39 +919,39 @@ impl RemoteChainIndex {
 #[async_trait]
 impl ChainIndex for RemoteChainIndex {
     async fn current_epoch(&self) -> Result<ChainEpoch, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::VisibleTipBlockRequest { at_epoch_id: None },
                 async |mut client, request| client.visible_tip_block(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
 
-        chain_epoch_from_chain_view_with_network(self.network, response.chain_view)
+        chain_epoch_from_chain_view_with_network(self.network, response.into_inner().chain_view)
     }
 
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
-        let server_info = EndpointBackedIndex::server_info(self).await?;
-        ensure_advertised_capability(&server_info, Capability::NetworkUpgradeActivations)?;
+        const REQUIRED: &[Capability] = &[Capability::NetworkUpgradeActivations];
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
 
-        let response = self
-            .read_rpc(
+        let (_slot, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                REQUIRED,
                 wallet::NetworkUpgradeActivationsRequest {},
                 async |mut client, request| client.network_upgrade_activations(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
 
-        network_upgrade_activations_from_message(self.network, response)
+        network_upgrade_activations_from_message(self.network, response.into_inner())
     }
 
     async fn visible_tip_block(
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<BlockId, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::VisibleTipBlockRequest {
                     at_epoch_id: at_epoch_id.map(ChainEpochId::value),
@@ -730,8 +959,8 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.visible_tip_block(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
         let chain_epoch =
             chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
         let visible_tip_block = response
@@ -759,7 +988,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<BlockId, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::SettledTipBlockRequest {
                     at_epoch_id: at_epoch_id.map(ChainEpochId::value),
@@ -767,8 +996,8 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.settled_tip_block(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
         let chain_epoch =
             chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
         let settled_tip_block = response
@@ -798,7 +1027,7 @@ impl ChainIndex for RemoteChainIndex {
         selector: BlockSelector,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<BlockId, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::BlockSelectorRequest {
                     selector: Some(block_selector_to_message(selector)?),
@@ -807,9 +1036,8 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.block_id_by_selector(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
-        block_id_from_selector_response(self.network, at_epoch_id, selector, response)
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        block_id_from_selector_response(self.network, at_epoch_id, selector, response.into_inner())
     }
 
     async fn block_header_by_selector(
@@ -817,7 +1045,7 @@ impl ChainIndex for RemoteChainIndex {
         selector: BlockSelector,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<BlockHeader, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::BlockSelectorRequest {
                     selector: Some(block_selector_to_message(selector)?),
@@ -826,9 +1054,13 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.block_header_by_selector(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
-        block_header_from_selector_response(self.network, at_epoch_id, selector, response)
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        block_header_from_selector_response(
+            self.network,
+            at_epoch_id,
+            selector,
+            response.into_inner(),
+        )
     }
 
     async fn compact_block_at(
@@ -836,7 +1068,7 @@ impl ChainIndex for RemoteChainIndex {
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<CompactBlockArtifact, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::CompactBlockRequest {
                     height: height.value(),
@@ -845,8 +1077,8 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.compact_block(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
         let chain_epoch =
             chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
         let artifact = compact_block_from_message(
@@ -886,31 +1118,39 @@ impl ChainIndex for RemoteChainIndex {
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
         let scan = query.start_height > query.end_height || !query.pools.is_empty();
         let wide = compact_range_needs_wide(query.start_height, query.end_height);
-        if scan || wide {
-            let descriptor = self.capability_descriptor().await?;
-            if scan {
-                ensure_advertised_capability(&descriptor, Capability::CompactBlockScan)?;
-            }
-            if wide && descriptor.compact_block_range_limit().is_some() {
-                return self.bounded_compact_block_requests(query).await;
-            }
-        }
-        self.compact_block_range_request(query).await
+        let required: &'static [Capability] = match (scan, wide) {
+            (true, true) => &[
+                Capability::CompactBlockScan,
+                Capability::WideCompactBlockRange,
+            ],
+            (true, false) => &[Capability::CompactBlockScan],
+            (false, true) => &[Capability::WideCompactBlockRange],
+            (false, false) => &[],
+        };
+        let admitted = if required.is_empty() {
+            None
+        } else {
+            Some(self.require_capabilities_channel(required).await?)
+        };
+        self.compact_block_range_request(query, admitted.as_ref(), required)
+            .await
     }
 
     async fn scan_compact_nullifiers(
         &self,
         query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockNullifiers>, IndexerError> {
+        const REQUIRED: &[Capability] = &[Capability::CompactNullifierRange];
         if query.pools.contains(&CompactPool::Transparent) {
             return Err(IndexerError::invalid_request(
                 "compact nullifier scans accept shielded pools only",
             ));
         }
-        self.require_capability(Capability::CompactNullifierRange)
-            .await?;
-        let response = self
-            .read_rpc(
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        let (slot, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                REQUIRED,
                 wallet::CompactNullifiersInRangeRequest {
                     start_height: query.start_height.value(),
                     end_height: query.end_height.value(),
@@ -920,10 +1160,10 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.compact_nullifiers_in_range(request).await,
             )
             .await
-            .map_err(|status| pre_header_error(self.map_status(status), None))?;
+            .map_err(|failure| pre_header_error(self.map_slot_rpc_failure(failure)))?;
         let recovery = self.clone();
         let wire_stream = tokio_stream::StreamExt::map(response.into_inner(), move |chunk| {
-            chunk.map_err(|status| recovery.compact_range_failure(status))
+            chunk.map_err(|status| recovery.compact_range_failure_for_slot(&slot, status))
         });
         let blocks = compact_range_stream(
             Box::pin(wire_stream),
@@ -944,7 +1184,7 @@ impl ChainIndex for RemoteChainIndex {
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<BlockBlobArtifact, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::FullBlockRequest {
                     height: height.value(),
@@ -953,8 +1193,8 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.full_block(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
         let chain_epoch =
             chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
         let artifact = full_block_from_message(
@@ -976,7 +1216,7 @@ impl ChainIndex for RemoteChainIndex {
         block_range: BlockHeightRange,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
-        let response = self
+        let (slot, response) = self
             .read_rpc(
                 wallet::FullBlocksInRangeRequest {
                     start_height: block_range.start.value(),
@@ -986,7 +1226,7 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.full_blocks_in_range(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?;
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         let recovery = self.clone();
         let expected_network = self.network;
         let mut streamed_epoch = None;
@@ -995,7 +1235,8 @@ impl ChainIndex for RemoteChainIndex {
         )));
         let next_height_while_decoding = std::sync::Arc::clone(&next_height);
         let stream = response.into_inner().map(move |chunk_result| {
-            let chunk = chunk_result.map_err(|status| recovery.map_status(status))?;
+            let chunk =
+                chunk_result.map_err(|status| recovery.map_status_for_slot(&slot, status))?;
             let chain_epoch = chain_epoch_from_chain_view_with_pin(
                 expected_network,
                 at_epoch_id,
@@ -1060,7 +1301,7 @@ impl ChainIndex for RemoteChainIndex {
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TreeStateArtifact, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::TreeStateAtHeightRequest {
                     height: height.value(),
@@ -1069,8 +1310,8 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.tree_state_at_height(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
         let chain_epoch = chain_epoch_from_chain_view_with_pin(
             self.network,
             at_epoch_id,
@@ -1100,7 +1341,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TreeStateArtifact, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::LatestTreeStateCheckpointRequest {
                     at_epoch_id: at_epoch_id.map(ChainEpochId::value),
@@ -1108,8 +1349,8 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.latest_tree_state_checkpoint(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
         let chain_epoch = chain_epoch_from_chain_view_with_pin(
             self.network,
             at_epoch_id,
@@ -1130,7 +1371,7 @@ impl ChainIndex for RemoteChainIndex {
         subtree_root_range: SubtreeRootRange,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::SubtreeRootsRequest {
                     shielded_protocol: shielded_protocol_to_message(subtree_root_range.protocol)?
@@ -1142,9 +1383,13 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.subtree_roots(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
-        subtree_roots_from_response(self.network, at_epoch_id, subtree_root_range, response)
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        subtree_roots_from_response(
+            self.network,
+            at_epoch_id,
+            subtree_root_range,
+            response.into_inner(),
+        )
     }
 
     async fn transaction_by_id(
@@ -1167,11 +1412,12 @@ impl ChainIndex for RemoteChainIndex {
             )
             .await
         {
-            Ok(response) => response.into_inner(),
-            Err(status) => {
-                self.recover_channel(&status);
+            Ok((_slot, response)) => response.into_inner(),
+            Err(SlotRpcFailure::Status { slot, status }) => {
+                self.recover_channel_for_slot(&slot, &status);
                 return Self::tx_status_from_lookup_failure(&status, at_epoch_id);
             }
+            Err(SlotRpcFailure::Error(error)) => return Err(error),
         };
         tx_status_from_message(self.network, transaction_id, at_epoch_id, response)
     }
@@ -1185,17 +1431,20 @@ impl ChainIndex for RemoteChainIndex {
             start_height: query.start_height.value(),
             at_epoch_id: query.at_epoch_id.map(ChainEpochId::value),
         };
-        let response = self
+        let (slot, response) = self
             .read_rpc(request, async |mut client, request| {
                 client.transparent_address_unspent_outputs(request).await
             })
             .await
-            .map_err(|status| self.map_status(status))?;
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         Ok(self.unspent_outputs_stream(
+            slot,
             response.into_inner(),
-            HashSet::from([query.address_script_hash]),
-            query.start_height,
-            query.at_epoch_id,
+            UnspentOutputStreamFilter {
+                addresses: HashSet::from([query.address_script_hash]),
+                start_height: query.start_height,
+                at_epoch_id: query.at_epoch_id,
+            },
         ))
     }
 
@@ -1204,11 +1453,13 @@ impl ChainIndex for RemoteChainIndex {
         addresses: &[TransparentAddressScriptHash],
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressBalance, IndexerError> {
+        const REQUIRED: &[Capability] = &[Capability::TransparentAddressBalances];
         validate_address_batch(addresses)?;
-        self.require_capability(Capability::TransparentAddressBalances)
-            .await?;
-        let response = self
-            .read_rpc(
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        let (_slot, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                REQUIRED,
                 wallet::TransparentAddressBalancesRequest {
                     addresses: addresses
                         .iter()
@@ -1220,8 +1471,8 @@ impl ChainIndex for RemoteChainIndex {
                 async |mut client, request| client.transparent_address_balances(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
         let chain_epoch =
             chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
         let distinct_addresses: HashSet<_> = addresses.iter().collect();
@@ -1244,11 +1495,13 @@ impl ChainIndex for RemoteChainIndex {
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
+        const REQUIRED: &[Capability] = &[Capability::TransparentAddressesUnspentOutputs];
         validate_address_batch(addresses)?;
-        self.require_capability(Capability::TransparentAddressesUnspentOutputs)
-            .await?;
-        let response = self
-            .read_rpc(
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        let (slot, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                REQUIRED,
                 wallet::TransparentAddressesUnspentOutputsRequest {
                     addresses: addresses
                         .iter()
@@ -1263,12 +1516,15 @@ impl ChainIndex for RemoteChainIndex {
                 },
             )
             .await
-            .map_err(|status| self.map_status(status))?;
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         Ok(self.unspent_outputs_stream(
+            slot,
             response.into_inner(),
-            addresses.iter().copied().collect(),
-            start_height,
-            at_epoch_id,
+            UnspentOutputStreamFilter {
+                addresses: addresses.iter().copied().collect(),
+                start_height,
+                at_epoch_id,
+            },
         ))
     }
 
@@ -1292,12 +1548,12 @@ impl ChainIndex for RemoteChainIndex {
                 .as_ref()
                 .map_or_default(|cursor| cursor.as_bytes().to_vec()),
         };
-        let response = self
+        let (slot, response) = self
             .read_rpc(request, async |mut client, request| {
                 client.transparent_address_tx_ids_in_range(request).await
             })
             .await
-            .map_err(|status| self.map_status(status))?;
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         let expected_network = self.network;
         let recovery = self.clone();
         let header_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1312,7 +1568,7 @@ impl ChainIndex for RemoteChainIndex {
         };
         let wire_stream =
             tokio_stream::StreamExt::map(response.into_inner(), move |chunk_result| {
-                chunk_result.map_err(|status| recovery.map_status(status))
+                chunk_result.map_err(|status| recovery.map_status_for_slot(&slot, status))
             });
         Ok(transparent_address_tx_ids_stream(
             Box::pin(wire_stream),
@@ -1473,54 +1729,50 @@ fn subtree_roots_from_response(
 #[async_trait]
 impl EndpointBackedIndex for RemoteChainIndex {
     async fn server_info(&self) -> Result<ServerInfo, IndexerError> {
-        let response = self
-            .read_rpc(wallet::ServerInfoRequest {}, async |mut client, request| {
-                client.server_info(request).await
-            })
-            .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
-        self.decode_server_info(response)
+        let (_slot, descriptor, _stored) = self.fetch_and_cache_live_server_info().await?;
+        Ok((*descriptor).clone())
     }
 
     async fn standard_fee(&self) -> Result<StandardFee, IndexerError> {
-        self.require_capability(Capability::StandardFee).await?;
-        let response = self
-            .read_rpc(
+        const REQUIRED: &[Capability] = &[Capability::StandardFee];
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        let (_slot, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                REQUIRED,
                 wallet::StandardFeeRequest {},
                 async |mut client, request| client.standard_fee(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
-        standard_fee_from_message(response).ok_or_else(|| {
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        standard_fee_from_message(response.into_inner()).ok_or_else(|| {
             IndexerError::malformed("standard_fee.fee_zat", "recommended fee is zero")
         })
     }
 
     async fn chain_value_pools_at_tip(&self) -> Result<ChainValuePoolsAtTip, IndexerError> {
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::ChainValuePoolsAtTipRequest {},
                 async |mut client, request| client.chain_value_pools_at_tip(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
-        chain_value_pools_at_tip_from_message(self.network, response)
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        chain_value_pools_at_tip_from_message(self.network, response.into_inner())
     }
 
     async fn broadcast_transaction(
         &self,
         raw_transaction: RawTransactionBytes,
     ) -> Result<TransactionBroadcastOutcome, IndexerError> {
-        let response = self
+        let slot = self.channel_slot.load_full();
+        let response = slot
             .client()
             .broadcast_transaction(Request::new(wallet::BroadcastTransactionRequest {
                 raw_transaction: raw_transaction.as_slice().to_vec(),
             }))
             .await
-            .map_err(|status| self.map_status(status))?
+            .map_err(|status| self.map_status_for_slot(&slot, status))?
             .into_inner();
         transaction_broadcast_outcome_from_message(response)
     }
@@ -1540,8 +1792,9 @@ impl EndpointBackedIndex for RemoteChainIndex {
         family: ChainEventStreamFamily,
         address_filter: Vec<String>,
     ) -> Result<ChainEventStream, IndexerError> {
+        let admitted = self.admitted_channel().await?;
         let address_filtered = !address_filter.is_empty();
-        let mut client = self.client();
+        let mut client = admitted.client();
         let response = client
             .chain_events(Request::new(wallet::ChainEventsRequest {
                 start: Some(event_stream_start_to_message(&start, |cursor| {
@@ -1551,29 +1804,31 @@ impl EndpointBackedIndex for RemoteChainIndex {
                 address_filter,
             }))
             .await
-            .map_err(|status| self.map_status(status))?;
+            .map_err(|status| self.map_status_for_slot(admitted.slot(), status))?;
         let family = resolved_chain_event_family(response.metadata(), family, &start)?;
         let state = (
             response.into_inner(),
             ChainEventStreamProgression::new(family, address_filtered),
-            client,
             self.clone(),
+            admitted.slot,
         );
         let stream = futures_util::stream::try_unfold(
             state,
-            |(mut wire, mut progression, mut client, index)| async move {
+            |(mut wire, mut progression, index, slot)| async move {
                 let Some(message) = wire
                     .message()
                     .await
-                    .map_err(|status| index.map_status(status))?
+                    .map_err(|status| index.map_status_for_slot(&slot, status))?
                 else {
                     return Ok(None);
                 };
                 let envelope =
                     chain_event_envelope_from_message(index.network, progression.family, message)?;
                 progression.validate(&envelope)?;
-                index.validate_reorg_cursor(&mut client, &envelope).await?;
-                Ok(Some((envelope, (wire, progression, client, index))))
+                if let ChainEvent::ChainReorged { reverted, .. } = &envelope.event {
+                    validate_reverted_range_start(reverted)?;
+                }
+                Ok(Some((envelope, (wire, progression, index, slot))))
             },
         );
 
@@ -1587,7 +1842,7 @@ impl EndpointBackedIndex for RemoteChainIndex {
         let from_cursor = request
             .from_cursor
             .map_or_default(|cursor| cursor.as_bytes().to_vec());
-        let response = self
+        let (_slot, response) = self
             .read_rpc(
                 wallet::MempoolSnapshotRequest {
                     max_entries: request.max_entries,
@@ -1596,16 +1851,16 @@ impl EndpointBackedIndex for RemoteChainIndex {
                 async |mut client, request| client.mempool_snapshot(request).await,
             )
             .await
-            .map_err(|status| self.map_status(status))?
-            .into_inner();
-        mempool_snapshot_view_from_message(self.network, response)
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        mempool_snapshot_view_from_message(self.network, response.into_inner())
     }
 
     async fn mempool_events(
         &self,
         start: EventStreamStart<MempoolEventCursor>,
     ) -> Result<MempoolEventStream, IndexerError> {
-        let response = self
+        let slot = self.channel_slot.load_full();
+        let response = slot
             .client()
             .mempool_events(Request::new(wallet::MempoolEventsRequest {
                 start: Some(event_stream_start_to_message(&start, |cursor| {
@@ -1613,12 +1868,13 @@ impl EndpointBackedIndex for RemoteChainIndex {
                 })),
             }))
             .await
-            .map_err(|status| self.map_status(status))?;
+            .map_err(|status| self.map_status_for_slot(&slot, status))?;
         let expected_network = self.network;
         let recovery = self.clone();
         let mut progression = EventStreamProgression::new(MEMPOOL_EVENT_STREAM_LABELS);
         let stream = response.into_inner().map(move |event_result| {
-            let envelope_message = event_result.map_err(|status| recovery.map_status(status))?;
+            let envelope_message =
+                event_result.map_err(|status| recovery.map_status_for_slot(&slot, status))?;
             let envelope = mempool_event_envelope_from_message(expected_network, envelope_message)?;
             progression.validate(envelope.event_sequence, envelope.cursor.as_bytes())?;
             Ok(envelope)
@@ -1657,6 +1913,16 @@ fn ensure_supported_contract_revision(contract_revision: u32) -> Result<(), Inde
                 "wallet contract revision {contract_revision} is older than required revision {MIN_SUPPORTED_CONTRACT_REVISION}"
             ),
         });
+    }
+    Ok(())
+}
+
+fn ensure_advertised_capabilities(
+    descriptor: &impl CapabilityDescriptor,
+    required_capabilities: &[Capability],
+) -> Result<(), IndexerError> {
+    for capability in required_capabilities {
+        ensure_advertised_capability(descriptor, capability.clone())?;
     }
     Ok(())
 }
@@ -1887,7 +2153,7 @@ mod server_info_conversion_tests {
         Ok(())
     }
 
-    fn wallet_server_info(schema_version: u32) -> wallet::WalletServerInfo {
+    pub(super) fn wallet_server_info(schema_version: u32) -> wallet::WalletServerInfo {
         wallet::WalletServerInfo {
             common: Some(ops::ServerInfo {
                 network: "zcash-regtest".to_owned(),
@@ -2329,44 +2595,8 @@ fn transparent_unspent_output_stream_item(
     }
 }
 
-/// Consecutive request bounds of at most
-/// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`] heights that cover an inclusive
-/// range in the order of its endpoints.
-pub(super) struct BoundedRangeRequests {
-    next_start: Option<BlockHeight>,
-    end: BlockHeight,
-}
-
-impl BoundedRangeRequests {
-    pub(super) const fn new(start: BlockHeight, end: BlockHeight) -> Self {
-        Self {
-            next_start: Some(start),
-            end,
-        }
-    }
-}
-
 pub(super) fn compact_range_needs_wide(start: BlockHeight, end: BlockHeight) -> bool {
     start.value().abs_diff(end.value()) >= zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get()
-}
-
-impl Iterator for BoundedRangeRequests {
-    type Item = (BlockHeight, BlockHeight);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let start = self.next_start?.value();
-        let end = self.end.value();
-        let span = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get() - 1;
-        let (last, after_last) = if start <= end {
-            let last = start.saturating_add(span).min(end);
-            (last, last.checked_add(1))
-        } else {
-            let last = start.saturating_sub(span).max(end);
-            (last, last.checked_sub(1))
-        };
-        self.next_start = after_last.filter(|_| last != end).map(BlockHeight::new);
-        Some((BlockHeight::new(start), BlockHeight::new(last)))
-    }
 }
 
 /// Decoding state for one `CompactBlocksInRange` stream.
@@ -2379,7 +2609,6 @@ struct CompactBlockRangeStreamState {
     expected_epoch_id: Option<ChainEpochId>,
     /// Settled tip a header must report when opening from a known pin.
     expected_settled_tip: Option<BlockId>,
-    pre_header_cutoff: Option<BlockId>,
     block_range: BlockHeightRange,
     chain_epoch: Option<ChainEpoch>,
     next_height: Option<BlockHeight>,
@@ -2395,7 +2624,6 @@ impl CompactBlockRangeStreamState {
             expected_network,
             expected_epoch_id,
             expected_settled_tip: None,
-            pre_header_cutoff: None,
             block_range,
             chain_epoch: None,
             next_height: Some(block_range.start),
@@ -2403,13 +2631,8 @@ impl CompactBlockRangeStreamState {
     }
 
     /// Requires the header to report `settled_tip`, when given.
-    const fn with_settled_tip(
-        mut self,
-        settled_tip: Option<BlockId>,
-        pre_header_cutoff: Option<BlockId>,
-    ) -> Self {
+    const fn with_settled_tip(mut self, settled_tip: Option<BlockId>) -> Self {
         self.expected_settled_tip = settled_tip;
-        self.pre_header_cutoff = pre_header_cutoff;
         self
     }
 
@@ -2534,7 +2757,7 @@ impl CompactBlockRangeStreamState {
                 error,
                 BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash),
             ),
-            None => pre_header_error(error, self.pre_header_cutoff),
+            None => pre_header_error(error),
         }
     }
 
@@ -2669,40 +2892,24 @@ pub(super) fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> In
 /// Handles a failure that ends a compact range call before its header.
 ///
 /// Such a call sent no blocks, so it reports no cutoff of its own, and a
-/// settled tip the server names there is not trusted. It is only checked
-/// against `known`, the cutoff a bounded range read before its first call:
-/// a mismatch is a contract error, and a match ends the call as a plain
-/// unavailable pin. The epoch a status names in its precondition detail is
-/// not read.
-fn pre_header_error(error: IndexerError, known: Option<BlockId>) -> IndexerError {
-    if !matches!(error, IndexerError::CompactRangeEpochUnavailable { .. }) {
-        return error;
+/// settled tip the server names there is not trusted: the failure becomes a
+/// plain unavailable pin.
+fn pre_header_error(error: IndexerError) -> IndexerError {
+    if matches!(error, IndexerError::CompactRangeEpochUnavailable { .. }) {
+        return IndexerError::ChainEpochPinUnavailable;
     }
-    if let Some(settled_tip) = known
-        && let malformed @ IndexerError::MalformedResponse { .. } =
-            settled_tip_error(error, settled_tip)
-    {
-        return malformed;
-    }
-    IndexerError::ChainEpochPinUnavailable
+    error
 }
 
-/// Reports `settled_tip` on any error from the second or a later call of a
-/// bounded range, whatever stage the call reached.
-///
-/// Earlier calls already sent blocks of the range's epoch, so the caller
-/// needs the cutoff even when the later call fails before its header. A
-/// contract error travels as the cause; the later call's blocks are then
-/// not trusted, which [`IndexerError::compact_range_settled_tip`] reports
-/// by returning `None`.
-pub(super) fn later_call_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
-    let error = settled_tip_error(error, settled_tip);
-    if error.reported_compact_range_settled_tip() == Some(settled_tip) {
-        return error;
-    }
-    IndexerError::CompactRangeInterrupted {
-        settled_tip,
-        cause: Box::new(error),
+fn compact_range_failure_from_error(error: IndexerError) -> CompactRangeFailure {
+    let retry = if error.retry_policy() == RetryPolicy::RetryWithBackoff {
+        ReadRetry::Default
+    } else {
+        ReadRetry::Refused
+    };
+    CompactRangeFailure {
+        error: pre_header_error(error),
+        retry,
     }
 }
 
@@ -3347,20 +3554,6 @@ fn verify_transaction_absence(
     }
 }
 
-/// Returns whether a `NOT_FOUND` lacks enough evidence to verify transaction absence.
-fn is_unverified_transaction_absence(code: tonic::Code, details: &ErrorDetails) -> bool {
-    if code != tonic::Code::NotFound {
-        return false;
-    }
-    details
-        .error_info()
-        .filter(|error_info| error_info.domain == ZINDER_ERROR_DOMAIN)
-        .is_none_or(|error_info| {
-            error_info.reason == crate::ErrorReason::ArtifactUnavailable.as_str()
-                && details.resource_info().is_none()
-        })
-}
-
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "TransactionLocation oneof is non-exhaustive in the protobuf-generated enum; new variants are a deliberate wire change."
@@ -3540,6 +3733,19 @@ fn subtree_root_hash_from_bytes(
 ) -> Result<SubtreeRootHash, IndexerError> {
     let bytes = fixed_32_bytes(field, bytes)?;
     Ok(SubtreeRootHash::from_bytes(bytes))
+}
+
+fn is_unverified_transaction_absence(code: tonic::Code, details: &ErrorDetails) -> bool {
+    if code != tonic::Code::NotFound {
+        return false;
+    }
+    details
+        .error_info()
+        .filter(|error_info| error_info.domain == ZINDER_ERROR_DOMAIN)
+        .is_none_or(|error_info| {
+            error_info.reason == crate::ErrorReason::ArtifactUnavailable.as_str()
+                && details.resource_info().is_none()
+        })
 }
 
 fn transaction_id_from_rpc_hex(
@@ -3749,7 +3955,31 @@ mod tests {
     }
 
     fn current_client_ptr(index: &RemoteChainIndex) -> usize {
-        Arc::as_ptr(&index.client.load_full()) as usize
+        Arc::as_ptr(&index.channel_slot.load_full()) as usize
+    }
+
+    #[tokio::test]
+    async fn channel_slot_rejects_stale_descriptor_store_after_invalidation()
+    -> Result<(), IndexerError> {
+        let index = build_index();
+        let slot = index.channel_slot.load_full();
+        let observed = slot.invalidation_epoch();
+        let rev17 = Arc::new(server_info_from_message(
+            Network::ZcashRegtest,
+            super::server_info_conversion_tests::wallet_server_info(1),
+        )?);
+
+        slot.invalidate_descriptor();
+        assert!(!slot.store_descriptor_if_uninvalidated(observed, &rev17));
+        assert!(slot.cached_descriptor().is_none());
+
+        let after_invalidation = slot.invalidation_epoch();
+        assert!(slot.store_descriptor_if_uninvalidated(after_invalidation, &rev17));
+        assert!(slot.cached_descriptor().is_some());
+
+        slot.invalidate_descriptor();
+        assert!(slot.cached_descriptor().is_none());
+        Ok(())
     }
 
     fn synthetic_chain_epoch(network: Network) -> wallet::ChainEpoch {
@@ -4003,50 +4233,23 @@ mod tests {
     #[test]
     fn a_settled_tip_reported_before_the_header_is_not_kept() {
         let known = BlockId::new(BlockHeight::new(30), BlockHash::from_bytes([0x30; 32]));
-        let other = BlockId::new(BlockHeight::new(31), BlockHash::from_bytes([0x31; 32]));
-        let reported = |settled_tip| IndexerError::CompactRangeEpochUnavailable { settled_tip };
+        let reported = IndexerError::CompactRangeEpochUnavailable { settled_tip: known };
 
         assert!(matches!(
-            pre_header_error(reported(known), Some(known)),
+            pre_header_error(reported),
             IndexerError::ChainEpochPinUnavailable
-        ));
-        assert!(matches!(
-            pre_header_error(reported(known), None),
-            IndexerError::ChainEpochPinUnavailable
-        ));
-        assert!(matches!(
-            pre_header_error(reported(other), Some(known)),
-            IndexerError::MalformedResponse { field, .. } if field == "error_info.metadata.settled_tip"
         ));
     }
 
     #[test]
-    fn bounded_range_requests_cover_the_range_in_its_order() {
-        let bounds = |start: u32, end: u32| {
-            BoundedRangeRequests::new(BlockHeight::new(start), BlockHeight::new(end))
-                .map(|(first, last)| (first.value(), last.value()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(bounds(1, 1), [(1, 1)]);
-        assert_eq!(bounds(1, 1_000), [(1, 1_000)]);
-        assert_eq!(bounds(1, 1_001), [(1, 1_000), (1_001, 1_001)]);
-        assert_eq!(bounds(1_001, 1), [(1_001, 2), (1, 1)]);
-        assert_eq!(
-            bounds(u32::MAX - 1_000, u32::MAX),
-            [(u32::MAX - 1_000, u32::MAX - 1), (u32::MAX, u32::MAX)]
-        );
-        assert_eq!(bounds(999, 0), [(999, 0)]);
-    }
-
-    #[test]
-    fn contract_revision_eight_is_the_minimum() {
-        for revision in 0..8 {
+    fn contract_revision_seventeen_is_the_minimum() {
+        for revision in 0..17 {
             assert!(matches!(
                 ensure_supported_contract_revision(revision),
                 Err(IndexerError::FailedPrecondition { .. })
             ));
         }
-        for revision in [8, 9, zinder_proto::CONTRACT_REVISION] {
+        for revision in [17, 18, zinder_proto::CONTRACT_REVISION] {
             assert!(ensure_supported_contract_revision(revision).is_ok());
         }
     }
@@ -5428,7 +5631,7 @@ mod tests {
         let status = Status::with_error_details(
             Code::Unavailable,
             "service readiness is closed",
-            ErrorDetails::with_error_info(
+            tonic_types::ErrorDetails::with_error_info(
                 ErrorReason::ServiceNotReady.as_str(),
                 ZINDER_ERROR_DOMAIN,
                 std::collections::HashMap::from([(

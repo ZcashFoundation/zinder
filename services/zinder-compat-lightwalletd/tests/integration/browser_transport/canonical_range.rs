@@ -502,11 +502,10 @@ async fn browser_wallet_streams_canonical_ranges_and_nullifiers_across_sealed_bo
 }
 
 #[tokio::test]
-async fn compact_blocks_browser_listener_streams_canonical_boundary_and_rejects_nullifiers()
--> Result<()> {
+async fn light_wallet_browser_listener_streams_canonical_boundary_and_nullifiers() -> Result<()> {
     let writer = build_boundary_writer(RawBlobRetention::None)?;
     let runtime = CompatProcess::start_with_writer(
-        "compact-blocks",
+        "light-wallet",
         Some(ORIGIN),
         writer,
         RawBlobRetention::None,
@@ -529,14 +528,15 @@ async fn compact_blocks_browser_listener_streams_canonical_boundary_and_rejects_
     ] {
         assert_web_parity(target, &http, &mut native, RangeRpc::BlockRange, &req).await?;
     }
-    assert_web_error_status(
+    assert_web_parity(
         target,
         &http,
+        &mut native,
         RangeRpc::BlockRangeNullifiers,
         &range_request(4_094, 4_099, &[]),
-        Code::Unimplemented,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 fn corrupt_live_tail_block(primary: &Path, height: BlockHeight) -> Result<()> {

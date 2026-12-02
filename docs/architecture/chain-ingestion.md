@@ -386,7 +386,7 @@ this order:
 5. Once the record is written, it stops.
 
 The writer keeps following the tip. Wallet-serving readers, and
-compatibility in compact-blocks mode, refuse traffic with
+compatibility in light-wallet mode, refuse traffic with
 `canonical_store_damaged` on their next writer-status read, without the
 staleness allowance, and keep refusing through a writer-status outage. The
 projector keeps following, as it does behind a parked writer.

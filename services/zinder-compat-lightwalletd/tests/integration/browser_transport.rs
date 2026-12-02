@@ -166,8 +166,8 @@ async fn listener_serves_health_over_native_grpc_and_grpc_web() -> Result<()> {
 }
 
 #[tokio::test]
-async fn compact_blocks_listener_limits_cors_origins_and_available_rpcs() -> Result<()> {
-    let runtime = CompatProcess::start("compact-blocks", Some(ORIGIN)).await?;
+async fn light_wallet_listener_limits_cors_origins_and_available_rpcs() -> Result<()> {
+    let runtime = CompatProcess::start("light-wallet", Some(ORIGIN)).await?;
     let http = Client::builder().http1_only().build()?;
     let preflight = |origin| {
         http.request(Method::OPTIONS, runtime.method_url("GetLatestBlock"))
@@ -204,15 +204,15 @@ async fn compact_blocks_listener_limits_cors_origins_and_available_rpcs() -> Res
         lightwalletd::BlockId::decode(replies[0].as_slice())?.height,
         3
     );
-    let roots = runtime
+    let unsupported = runtime
         .post(
             &http,
-            "GetSubtreeRoots",
-            lightwalletd::GetSubtreeRootsArg::default(),
+            "GetTaddressBalanceStream",
+            lightwalletd::Address::default(),
         )
         .await?;
     assert_eq!(
-        read_web_response(roots, CONTENT_TYPE, tonic::Code::Unimplemented as i32).await?,
+        read_web_response(unsupported, CONTENT_TYPE, tonic::Code::Unimplemented as i32).await?,
         Vec::<Vec<u8>>::new()
     );
 
@@ -426,7 +426,7 @@ impl CompatProcess {
         let wallet_config = if serving == "wallet" {
             build_wallet_config(primary, storage.path())?
         } else {
-            String::new()
+            "[node]\njson_rpc_addr = \"http://127.0.0.1:9\"\n".to_owned()
         };
         let status = writer_status_for_fence(
             primary.event_fence(),

@@ -8,7 +8,7 @@ use eyre::{Result, WrapErr as _};
 use futures_util::future::try_join_all;
 use tokio::net::TcpListener;
 use tonic::codec::CompressionEncoding;
-use zinder_compat_lightwalletd::{CanonicalReaderSlot, CompactBlocksGrpcAdapter};
+use zinder_compat_lightwalletd::CanonicalReaderSlot;
 use zinder_core::{
     BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend,
     CompactTransaction, CompactTransactionData, CompactTransparentOutput, Network, TransactionId,
@@ -140,7 +140,7 @@ async fn sparse_range_completes_for_slow_h2_clients() -> Result<()> {
     let mut paths = writer.into_serving_store_fixture()?;
     let (canonical, _) = paths.take_readers()?;
     let slot = CanonicalReaderSlot::new(Arc::new(RocksDbCanonicalReader::new(canonical)?));
-    let adapter = CompactBlocksGrpcAdapter::new(slot)
+    let adapter = crate::common::light_wallet_adapter(slot)?
         .with_response_compression(ResponseCompression::DISABLED.with_gzip().with_zstd());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

@@ -13,9 +13,7 @@ gateway.
 ## Before you start
 
 - Run a deployment with the `wallet` or `light-wallet` preset, as
-  [Deploying Zinder](deploying.md) describes. `compact-blocks` serving answers
-  most wallet methods with `UNIMPLEMENTED`, so a gateway cannot sync wallets
-  from it.
+  [Deploying Zinder](deploying.md) describes.
 - Connect the gateway to Zinder over a private network. The gateway's upstream
   client speaks cleartext HTTP/2 and never TLS.
 - Find the addresses the gateway hosts connect from, as Zinder sees them. When

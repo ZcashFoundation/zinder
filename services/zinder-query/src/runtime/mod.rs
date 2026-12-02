@@ -279,7 +279,7 @@ async fn serve_query(
     startup_cancel: CancellationToken,
     listener: Option<TcpListener>,
 ) -> Result<(), QueryConfigError> {
-    let serving_readiness = WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+    let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
     let ingest_control = tokio::select! {
         outcome = AdmittedIngestControl::connect(

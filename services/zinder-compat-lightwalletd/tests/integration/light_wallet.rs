@@ -1377,7 +1377,7 @@ async fn assert_degraded_node_readiness(
     adapter: &LightwalletdGrpcAdapter<NodeBackedLightWallet>,
 ) -> Result<()> {
     let readiness = Readiness::default();
-    let composed = WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+    let composed = WalletServingReadiness::new(readiness.clone());
     composed
         .canonical_admission()
         .publish_admission(ReadinessState::ready(Some(1)));

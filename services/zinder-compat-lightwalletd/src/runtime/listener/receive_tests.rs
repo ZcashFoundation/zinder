@@ -29,8 +29,8 @@ use zinder_runtime::{
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
 use crate::{
-    COMPACT_TX_STREAMER_FIELD_LIMITS, CanonicalReaderSlot, CompactBlocksGrpcAdapter,
-    LightwalletdGrpcAdapter,
+    COMPACT_TX_STREAMER_FIELD_LIMITS, CanonicalReaderSlot, LightwalletdGrpcAdapter,
+    canonical_reader_slot::light_wallet_adapter_for_test,
 };
 
 use super::{SERVICE_NAME, wallet_layers};
@@ -54,9 +54,9 @@ fn service(
     impl Service<Request<Body>, Response = Response<Body>, Error = Infallible> + Clone + use<>,
 > {
     let (canonical, _) = reader.take_readers()?;
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+    let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
-    )));
+    )))?;
     let service = CompactTxStreamerServer::new(adapter).max_decoding_message_size(DECODE_LIMIT);
     let guard = RepeatedFieldGuard::new(service, COMPACT_TX_STREAMER_FIELD_LIMITS);
     let receive = GrpcReceiveLimitLayer::new(

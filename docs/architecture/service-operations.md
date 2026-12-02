@@ -51,7 +51,7 @@ When step 4 completes, no call handler or response of the gRPC server remains, a
 
 A client that has stopped reading cannot receive its status, so step 5 gives up on its connection after 2 seconds; a client that reads gets its status within milliseconds. These limits bound the gRPC drain. The unified `zinder serve` supervisor gives its child processes 20 seconds to exit.
 
-In `compact-blocks` and `light-wallet` modes, the canonical reader publisher interrupts pending writer-status reads and retry delays when shutdown begins, including during candidate convergence. It keeps the published reader and skips refresh-failure reporting for the interrupted refresh. RocksDB work already running finishes, and the publisher closes its serving generations after the drain. Slow storage can extend process shutdown beyond the supervisor's 20-second drain window.
+In `light-wallet` mode, the canonical reader publisher interrupts pending writer-status reads and retry delays when shutdown begins, including during candidate convergence. It keeps the published reader and skips refresh-failure reporting for the interrupted refresh. RocksDB work already running finishes, and the publisher closes its serving generations after the drain. Slow storage can extend process shutdown beyond the supervisor's 20-second drain window.
 
 ### Background task failure
 
@@ -63,7 +63,6 @@ Each runtime therefore watches its tasks next to its gRPC server. When one exits
 | --- | --- |
 | `zinder-query` | Serving-pair publisher, node-readiness probe, ingest-control readiness probe, and operational endpoint |
 | `zinder-compat-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
-| `zinder-compat-lightwalletd`, compact-blocks serving | Compact-block publisher, node-tip witness, and operational endpoint |
 | `zinder-compat-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
 | `zinder-explorer` | Materialized-view catch-up when a view store is open, upstream-observation probe when a node is configured, and operational endpoint when enabled |
 

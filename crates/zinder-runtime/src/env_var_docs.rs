@@ -527,7 +527,7 @@ const NODE_PRIMARY_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
                address reads, omitted transaction bodies, broadcasts, and fee reads to \
                this node. Query and wallet-mode compatibility use a configured node for \
                broadcasts and verified mined transaction bytes in lean wallet mode. Wallet-mode compatibility also reads the fee. \
-               Compact-blocks serving rejects node settings. Explorer uses the address \
+               Explorer uses the address \
                for upstream tip observation. See [The node sections](#the-node-sections).",
     idx_desc: "Optional Zebra indexer gRPC endpoint enabling the streaming mempool source \
                and required when `ingest.source = \"zebra-indexer-grpc\"` for binary \
@@ -554,8 +554,8 @@ const NODE_PRIMARY_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
     max_resp_desc: "Maximum JSON-RPC response body size (bytes) accepted from the node. Defaults to 67108864 (64 MiB). This is a ceiling on what Zinder accepts, not a request size: Zebra 7.1.0 and Zakura 1.9.0 refuse responses above 50 MiB by default, and ingest splits a source segment the node refuses.",
     broadcast_desc: "Per-call timeout (seconds) applied only to `sendrawtransaction`. When unset, the global `request_timeout_secs` applies instead. Recommended: 7. With fallback endpoints, a broadcast moves to the next endpoint only after the endpoint's own timeout, so keep it well below wallet request deadlines. Fallback endpoints do not inherit it; set `ZINDER_NODE_FALLBACKS__<N>__BROADCAST_TIMEOUT_SECS` for each.",
     max_conc_desc: "Most JSON-RPC calls the process has in flight to this node at once, from 1 to 1024. Defaults to 64, below Zebra's default limit of 100 JSON-RPC connections, above which Zebra answers HTTP 429. A call beyond the limit waits for a free slot for at most its own timeout. Readiness probes use a separate slot. When several Zinder processes share one node, keep their sum below the node's connection limit. Fallback endpoints do not inherit it.",
-    health_addr_desc: "URL of the upstream's HTTP `/ready` endpoint. When set, ingest, the wallet-serving readers, and `zinder-explorer` poll it as the primary upstream-sync signal; when omitted or set to `\"none\"`, they fall back to `getblockchaininfo.verificationprogress`/`estimatedheight` (empty values are rejected). Compatibility with `compat.serving = \"compact-blocks\"` rejects every node setting. See [ADR-0009](../adrs/0009-ingest-lifecycle-and-construction.md).",
-    health_poll_desc: "Cadence of the upstream-health probe in milliseconds. Defaults to 30000. Must be greater than zero. Query and wallet-serving compatibility use it to verify every broadcast endpoint, `[node]` and each fallback, on first contact and then refresh the node dependency their readiness reports; compact-blocks compatibility rejects it; `zinder-explorer` reuses the same cadence for its upstream-observation probe (the one that populates `ExplorerFreshness.chain_view.upstream_tip`).",
+    health_addr_desc: "URL of the upstream's HTTP `/ready` endpoint. When set, ingest, the wallet-serving readers, and `zinder-explorer` poll it as the primary upstream-sync signal; when omitted or set to `\"none\"`, they fall back to `getblockchaininfo.verificationprogress`/`estimatedheight` (empty values are rejected). See [ADR-0009](../adrs/0009-ingest-lifecycle-and-construction.md).",
+    health_poll_desc: "Cadence of the upstream-health probe in milliseconds. Defaults to 30000. Must be greater than zero. Query and wallet-serving compatibility use it to verify every broadcast endpoint, `[node]` and each fallback, on first contact and then refresh the node dependency their readiness reports; `zinder-explorer` reuses the same cadence for its upstream-observation probe (the one that populates `ExplorerFreshness.chain_view.upstream_tip`).",
     health_vp_desc: "Lower bound on `getblockchaininfo.verificationprogress` below which the fallback path reports `upstream_not_ready`. Defaults to 0.999. Must be in `(0.0, 1.0)`.",
     health_gap_desc: "Block gap between `estimatedheight` and the local tip above which the fallback path reports `upstream_not_ready`. Defaults to 10.",
 );
@@ -1137,9 +1137,8 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Accepts `wallet`, `compact-blocks`, or `light-wallet`. Defaults to `wallet` without \
-                      a profile. `compact-blocks` rejects wallet and node settings. Prefer `deployment.profile = \
-                      \"light-wallet\"` for a coordinated deployment.",
+        description: "Accepts `wallet` or `light-wallet`. Defaults to `wallet` without a profile. \
+                      Prefer `deployment.profile = \"light-wallet\"` for a coordinated deployment.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
@@ -1157,7 +1156,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum bounded attempts to converge and admit compatibility's \
-                      wallet-serving pair or compact-serving canonical secondary. Must be in \
+                      wallet-serving pair or light-wallet canonical secondary. Must be in \
                       1..=64; defaults to 12.",
     },
     EnvVarDoc {
@@ -1182,7 +1181,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Milliseconds a lightwalletd `GetTreeState` rebuild waits for a rebuild slot \
                       before it is refused with `UNAVAILABLE`. Applies to wallet and light-wallet \
-                      serving. Compact-blocks serving rejects it. Accepts 0 to 5000 and defaults \
+                      serving. Accepts 0 to 5000 and defaults \
                       to 2000. A value of 0 refuses at once.",
     },
     EnvVarDoc {
@@ -1193,8 +1192,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Number of lightwalletd `GetTreeState` rebuilds that may wait for each rebuild \
                       slot. A rebuild that finds every waiting place taken fails at once with \
-                      `UNAVAILABLE`. Applies to wallet and light-wallet serving. Compact-blocks \
-                      serving rejects it. Accepts 1 to 256 and defaults to 64.",
+                      `UNAVAILABLE`. Applies to wallet and light-wallet serving. Accepts 1 to 256 and defaults to 64.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__FORWARDED_READ_MAX_CONCURRENT",
@@ -1205,8 +1203,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         description: "Node calls that wallet reads forwarded to `[node]` run at once, per process: mined \
                       transaction bodies the store omits and, in light-wallet serving, address \
                       UTXO and history lookups. Each kind reserves a share and the rest is \
-                      shared. Applies to wallet and light-wallet serving. Compact-blocks serving \
-                      rejects it. Accepts 1 to 256 and defaults to 32.",
+                      shared. Applies to wallet and light-wallet serving. Accepts 1 to 256 and defaults to 32.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__FORWARDED_READ_WAIT_MS",
@@ -1215,8 +1212,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Milliseconds a forwarded read waits for a slot before it fails with `UNAVAILABLE`. \
-                      Applies to wallet and light-wallet serving. Compact-blocks serving rejects \
-                      it. Accepts 0 to 30000 and defaults to 8000. A value of 0 refuses at once \
+                      Applies to wallet and light-wallet serving. Accepts 0 to 30000 and defaults to 8000. A value of 0 refuses at once \
                       when every slot is taken.",
     },
     EnvVarDoc {
@@ -1227,8 +1223,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Forwarded reads that may wait for each node-call slot of their kind's cap. A read \
                       that finds every waiting place taken fails at once with `UNAVAILABLE`. \
-                      Applies to wallet and light-wallet serving. Compact-blocks serving rejects \
-                      it. Accepts 1 to 256 and defaults to 64.",
+                      Applies to wallet and light-wallet serving. Accepts 1 to 256 and defaults to 64.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__FORWARDED_TRANSACTION_CACHE_BYTES",
@@ -1238,7 +1233,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Bytes of verified mined transaction bodies kept after they are read from the node, \
                       shared by `GetTransaction` and address history. Applies to wallet and \
-                      light-wallet serving. Compact-blocks serving rejects it. Accepts 0 to \
+                      light-wallet serving. Accepts 0 to \
                       1073741824 and defaults to 67108864 (64 MiB). A value of 0 disables the \
                       cache.",
     },
@@ -1264,7 +1259,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Milliseconds a height-selected lightwalletd block read, or a light-wallet forwarded UTXO or balance read whose node answered ahead of the served tip, waits for a height just past the visible tip before continuing or failing. Applies to `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`, `GetBlockRangeNullifiers`, the encoded block range methods, `GetTreeState` by height (wallet and light-wallet serving), and forwarded `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`, and `GetTaddressBalanceStream` (light-wallet serving). Applies to every serving mode. Also bounds [`GetTransaction` epoch recovery](lightwalletd-compatibility.md#gettransaction) in wallet and light-wallet serving. The worst delay before a block-range response's headers is this wait plus the existing 10-second block-range admission wait. A value of 0 disables the wait. A nonzero value must be at least twice `storage.secondary_catchup_interval_ms`. There is no upper bound. Defaults to 3000, which is provisional pending cross-region skew measurement.",
+        description: "Milliseconds a height-selected lightwalletd block read, or a light-wallet forwarded UTXO or balance read whose node answered ahead of the served tip, waits for a height just past the visible tip before continuing or failing. Applies to `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`, `GetBlockRangeNullifiers`, the encoded block range methods, `GetTreeState` by height (wallet and light-wallet serving), and forwarded `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`, and `GetTaddressBalanceStream` (light-wallet serving). Applies to both serving modes. Also bounds [`GetTransaction` epoch recovery](lightwalletd-compatibility.md#gettransaction) in wallet and light-wallet serving. The worst delay before a block-range response's headers is this wait plus the existing 10-second block-range admission wait. A value of 0 disables the wait. A nonzero value must be at least twice `storage.secondary_catchup_interval_ms`. There is no upper bound. Defaults to 3000, which is provisional pending cross-region skew measurement.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__TIP_WAIT_MAX_BLOCKS",
@@ -1272,7 +1267,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Furthest past the visible tip, in blocks, that a read may name or observe and still wait for the tip. A read naming or observing a height further ahead runs or refuses at once. Applies to every serving mode. Must be at least 1, with no upper bound. Defaults to 2.",
+        description: "Furthest past the visible tip, in blocks, that a read may name or observe and still wait for the tip. A read naming or observing a height further ahead runs or refuses at once. Applies to both serving modes. Must be at least 1, with no upper bound. Defaults to 2.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__TIP_WAIT_MAX_WAITERS",
@@ -1280,7 +1275,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Most lightwalletd reads that may wait for a tip or writer epoch at once. A read that finds every waiting place taken is refused at once with `UNAVAILABLE`. Applies to every serving mode. Must be at least 1. Defaults to 256.",
+        description: "Most lightwalletd reads that may wait for a tip or writer epoch at once. A read that finds every waiting place taken is refused at once with `UNAVAILABLE`. Applies to both serving modes. Must be at least 1. Defaults to 256.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__PING_VERY_INSECURE",

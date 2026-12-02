@@ -21,8 +21,7 @@ use tonic::{
     transport::{Channel, Server, server::Router},
 };
 use zinder_compat_lightwalletd::{
-    BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, CanonicalReaderSlot, CompactBlocksGrpcAdapter,
-    LightwalletdGrpcAdapter,
+    BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, CanonicalReaderSlot, LightwalletdGrpcAdapter,
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, CompactChainMetadata,
@@ -178,9 +177,12 @@ async fn generated_wallet_clients_cross_the_settled_boundary_in_both_directions(
         Server::builder().add_service(LightwalletdGrpcAdapter::new(recorder.clone()).into_server()),
     )
     .await?;
-    let mut blocks_only = Endpoint::start(Server::builder().add_service(
-        CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(store.reader.clone())).into_server(),
-    ))
+    let mut light_wallet = Endpoint::start(
+        Server::builder().add_service(
+            crate::common::light_wallet_adapter(CanonicalReaderSlot::new(store.reader.clone()))?
+                .into_server(),
+        ),
+    )
     .await?;
     let mut stock = Endpoint::start(Server::builder().add_service(
         LightwalletdGrpcAdapter::new(EpochPinRecorder::new(store.query)).into_server(),
@@ -191,14 +193,14 @@ async fn generated_wallet_clients_cross_the_settled_boundary_in_both_directions(
         let expected = stock.blocks(req.clone()).await?;
         assert_one_linked_chain(&expected, first, last);
         assert_eq!(wallet.blocks(req.clone()).await?, expected);
-        assert_eq!(blocks_only.blocks(req).await?, expected);
+        assert_eq!(light_wallet.blocks(req).await?, expected);
     }
     assert_eq!(
         recorder.recorded_compact_block_ranges(),
         [] as [BlockHeightRange; 0]
     );
 
-    check_other_wallet_calls(&mut wallet, &mut stock, &mut blocks_only, &recorder).await
+    check_other_wallet_calls(&mut wallet, &mut stock, &mut light_wallet, &recorder).await
 }
 
 #[allow(
@@ -208,7 +210,7 @@ async fn generated_wallet_clients_cross_the_settled_boundary_in_both_directions(
 async fn check_other_wallet_calls(
     wallet: &mut Endpoint,
     stock: &mut Endpoint,
-    blocks_only: &mut Endpoint,
+    light_wallet: &mut Endpoint,
     recorder: &EpochPinRecorder<WalletServingQuery<()>>,
 ) -> eyre::Result<()> {
     let mut explicit = block_range_request(2, 2);
@@ -261,13 +263,13 @@ async fn check_other_wallet_calls(
         b"canonical range wallet lookup"
     );
     assert_eq!(
-        blocks_only
+        light_wallet
             .client
             .get_transaction(tx)
-            .await
-            .err()
-            .map(|status| status.code()),
-        Some(Code::Unimplemented)
+            .await?
+            .into_inner()
+            .data,
+        b"canonical range wallet lookup"
     );
     Ok(())
 }
@@ -1175,7 +1177,7 @@ fn grpc_subset_blocks(mut chain: ChainFixture) -> eyre::Result<ChainFixture> {
 )]
 async fn assert_grpc_subset_parity(
     wallet: &mut Endpoint,
-    blocks_only: &mut Endpoint,
+    light_wallet: &mut Endpoint,
     stock: &mut Endpoint,
     pools: &[i32],
 ) -> eyre::Result<()> {
@@ -1187,14 +1189,14 @@ async fn assert_grpc_subset_parity(
         };
         let expected_range = encode_blocks(stock.blocks(req.clone()).await?);
         let wallet_range = encode_blocks(wallet.blocks(req.clone()).await?);
-        let compact_range = encode_blocks(blocks_only.blocks(req.clone()).await?);
+        let light_wallet_range = encode_blocks(light_wallet.blocks(req.clone()).await?);
         assert_eq!(
             wallet_range, expected_range,
             "GetBlockRange {pools:?} {first}..={last}"
         );
         assert_eq!(
-            compact_range, expected_range,
-            "CompactBlocks {pools:?} {first}..={last}"
+            light_wallet_range, expected_range,
+            "LightWallet {pools:?} {first}..={last}"
         );
 
         let expected_nf = drain_slowly(
@@ -1237,9 +1239,12 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
         Server::builder().add_service(LightwalletdGrpcAdapter::new(recorder.clone()).into_server()),
     )
     .await?;
-    let mut blocks_only = Endpoint::start(Server::builder().add_service(
-        CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(store.reader.clone())).into_server(),
-    ))
+    let mut light_wallet = Endpoint::start(
+        Server::builder().add_service(
+            crate::common::light_wallet_adapter(CanonicalReaderSlot::new(store.reader.clone()))?
+                .into_server(),
+        ),
+    )
     .await?;
     let mut stock = Endpoint::start(Server::builder().add_service(
         LightwalletdGrpcAdapter::new(EpochPinRecorder::new(store.query)).into_server(),
@@ -1260,7 +1265,7 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
         vec![orc, irw],
         vec![sap, orc, irw],
     ] {
-        assert_grpc_subset_parity(&mut wallet, &mut blocks_only, &mut stock, &pools).await?;
+        assert_grpc_subset_parity(&mut wallet, &mut light_wallet, &mut stock, &pools).await?;
     }
     assert_eq!(
         recorder.recorded_compact_block_ranges(),
