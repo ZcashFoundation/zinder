@@ -169,18 +169,18 @@ impl ReadyState {
             Self::Cached(cached) => ("cached", cached.state().clone()),
             Self::Stored(stored) => ("stored", stored.into_served()),
         };
-        super::record_tree_state_read(state.block_id().height, source);
+        super::record_tree_state_read(source);
         state
     }
 
     pub(crate) fn serve_hex(self, network: Network) -> ServedTreeStateHex {
         match self {
             Self::Cached(cached) => {
-                super::record_tree_state_read(cached.state().block_id().height, "cached");
+                super::record_tree_state_read("cached");
                 cached.to_hex(network)
             }
             Self::Stored(stored) => {
-                super::record_tree_state_read(stored.as_served().block_id().height, "stored");
+                super::record_tree_state_read("stored");
                 stored.into_hex(network)
             }
         }
@@ -838,11 +838,10 @@ impl Subscription {
             + Send
             + 'static,
     {
-        let height = self.flight.key.height;
         self.run(take_permit, |permit, cancelled| {
             let reading = read(cancelled);
             async move {
-                replay_holding_slot(height, permit, reading)
+                replay_holding_slot(permit, reading)
                     .await
                     .map_err(ReplayFailure::from)
             }
@@ -879,7 +878,6 @@ impl Subscription {
                 })
                 .await?;
             Ok(Some(super::record_replay_outcome(
-                height,
                 started_at.elapsed(),
                 outcome,
             )))
@@ -943,7 +941,7 @@ impl Subscription {
         } else {
             "stored"
         };
-        super::record_tree_state_read(flight.key.height, source);
+        super::record_tree_state_read(source);
         if state.block_id().height == flight.key.height {
             let remembered = flight.settled.write().remember_owned(
                 flight.key.settled_anchor(),
