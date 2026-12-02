@@ -203,7 +203,7 @@ fn unix_now() -> eyre::Result<i64> {
 async fn lightd_info_estimates_the_network_height_from_the_served_tip() -> eyre::Result<()> {
     let store_fixture = acceptance_store_fixture()?;
     let recorder = EpochPinRecorder::new(store_fixture.query());
-    let activations = recorder.network_upgrade_activations().await?;
+    let activations = recorder.network_upgrade_activations().await?.activations;
 
     // A tip's block time never changes, so the adapter reads it once per
     // tip; each tip age below uses its own adapter.
@@ -3837,7 +3837,9 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         self.inner.upstream_node_capabilities()
     }
 
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError> {
+    async fn network_upgrade_activations(
+        &self,
+    ) -> Result<zinder_core::NetworkUpgradeActivationsAtEpoch, QueryError> {
         self.inner.network_upgrade_activations().await
     }
 

@@ -92,6 +92,9 @@ pub struct UpstreamTip {
 /// Folds the epoch identity, the reorg-vs-replay tips, the upstream view, and
 /// the materialized-view status into one shape so a consumer reads chain state the
 /// same way on every surface. See ADR-0019.
+///
+/// Exception: `NetworkUpgradeActivationsResponse` carries it at tag 2, because
+/// its tag 1 held the activation list before the response had a chain view.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ChainView {
@@ -882,6 +885,12 @@ pub struct NetworkUpgradeActivationsResponse {
     /// Entries ordered by ascending activation height.
     #[prost(message, repeated, tag = "1")]
     pub activations: ::prost::alloc::vec::Vec<NetworkUpgradeActivation>,
+    /// Chain epoch of the serving pair the activation list was read from, so a
+    /// client decides whether each upgrade is active or pending against the
+    /// same epoch's visible tip. At tag 2 instead of the usual tag 1; see
+    /// `ChainView`. Set from contract revision 18; absent from earlier servers.
+    #[prost(message, optional, tag = "2")]
+    pub chain_view: ::core::option::Option<ChainView>,
 }
 /// Inclusive-start bounded subtree-root request. One request may return at
 /// most 1024 subtree roots.

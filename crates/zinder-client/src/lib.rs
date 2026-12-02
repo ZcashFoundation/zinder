@@ -31,7 +31,7 @@ pub use chain_index::{
     ChainEventStreamFamily, ChainIndex, ChainRangeReverted, ChainSnapshot,
     CompactBlockSyncCheckpoint, CompactRangeQuery, EventStreamStart, IndexStream, MempoolEvent,
     MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream, MempoolSnapshotCursor,
-    MempoolSnapshotRequest, MempoolSnapshotView, OwnedChainSnapshot,
+    MempoolSnapshotRequest, MempoolSnapshotView, NetworkUpgradeSchedule, OwnedChainSnapshot,
     TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
     TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,

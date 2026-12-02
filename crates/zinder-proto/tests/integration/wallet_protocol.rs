@@ -649,10 +649,44 @@ fn network_upgrade_activations_round_trip_through_prost() -> eyre::Result<()> {
             name: "NU6".to_owned(),
             activation_height: 2,
         }],
+        chain_view: Some(synthetic_chain_view()),
     };
     let decoded = round_trip(&response)?;
 
     assert_eq!(decoded, response);
+    Ok(())
+}
+
+/// Revision 18 carries the chain view at tag 2, because tag 1 already held
+/// the activation list.
+///
+/// A revision 17 response, which has no chain view, still decodes, with the
+/// view absent.
+#[test]
+fn network_upgrade_activations_chain_view_is_field_two() -> eyre::Result<()> {
+    let with_view = wallet::NetworkUpgradeActivationsResponse {
+        activations: Vec::new(),
+        chain_view: Some(synthetic_chain_view()),
+    };
+    let encoded = with_view.encode_to_vec();
+    assert_eq!(
+        encoded.first(),
+        Some(&0x12),
+        "chain_view is length-delimited field 2"
+    );
+    assert_eq!(round_trip(&with_view)?, with_view);
+
+    let revision_17 = wallet::NetworkUpgradeActivationsResponse {
+        activations: vec![wallet::NetworkUpgradeActivation {
+            consensus_branch_id: 0x7719_0ad9,
+            name: "NU7".to_owned(),
+            activation_height: 3_543_405,
+        }],
+        chain_view: None,
+    };
+    let decoded = round_trip(&revision_17)?;
+    assert_eq!(decoded.chain_view, None);
+    assert_eq!(decoded.activations, revision_17.activations);
     Ok(())
 }
 

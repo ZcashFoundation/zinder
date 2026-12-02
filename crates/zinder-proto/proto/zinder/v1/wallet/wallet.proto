@@ -89,6 +89,9 @@ message UpstreamTip {
 // Folds the epoch identity, the reorg-vs-replay tips, the upstream view, and
 // the materialized-view status into one shape so a consumer reads chain state the
 // same way on every surface. See ADR-0019.
+//
+// Exception: `NetworkUpgradeActivationsResponse` carries it at tag 2, because
+// its tag 1 held the activation list before the response had a chain view.
 message ChainView {
   // Chain epoch this response was produced from.
   ChainEpoch chain_epoch = 1;
@@ -762,6 +765,12 @@ message NetworkUpgradeActivationsRequest {}
 message NetworkUpgradeActivationsResponse {
   // Entries ordered by ascending activation height.
   repeated NetworkUpgradeActivation activations = 1;
+
+  // Chain epoch of the serving pair the activation list was read from, so a
+  // client decides whether each upgrade is active or pending against the
+  // same epoch's visible tip. At tag 2 instead of the usual tag 1; see
+  // `ChainView`. Set from contract revision 18; absent from earlier servers.
+  ChainView chain_view = 2;
 }
 
 // Shielded note commitment protocol for subtree roots.

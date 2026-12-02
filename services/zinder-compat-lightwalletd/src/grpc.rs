@@ -635,6 +635,7 @@ where
     ) -> Result<NetworkUpgradeActivations, Status> {
         self.network_upgrade_activations()
             .await
+            .map(|served| served.activations)
             .map_err(|error| status_from_query_error(&error))
     }
 
