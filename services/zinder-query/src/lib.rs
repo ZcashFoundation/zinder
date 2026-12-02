@@ -17,9 +17,9 @@ use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     ChainEpoch, ChainEpochId, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
-    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivationsAtEpoch, RawTransactionBytes,
-    ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
+    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, NetworkUpgradeActivationsAtEpoch,
+    RawTransactionBytes, ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex,
+    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
     TransparentOutpointSpendStatus, TxStatus,
 };
@@ -159,6 +159,17 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         None
     }
 
+    /// Returns the network-upgrade activation table of the serving data
+    /// current now, without keeping that data readable for epoch pins.
+    ///
+    /// A read that exposes no epoch, such as a lightwalletd `GetLightdInfo`
+    /// poll, reads the table this way. `None` means the query has no such
+    /// read, and the caller reads the table through
+    /// [`Self::network_upgrade_activations`].
+    fn current_network_upgrade_activations(&self) -> Option<NetworkUpgradeActivations> {
+        None
+    }
+
     /// Returns the immutable structural capability set derived when this query
     /// was composed and admitted.
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities;
@@ -173,7 +184,10 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// admitted with the current serving pair, and that pair's chain epoch.
     ///
     /// Both are read from one serving pair, so the epoch is the one the table
-    /// was served with, even across a writer-admitted schedule revision.
+    /// was served with, even across a writer-admitted schedule revision. The
+    /// caller may expose the epoch, so the pair stays readable for epoch pins
+    /// after it is replaced. A read that exposes no epoch uses
+    /// [`Self::current_network_upgrade_activations`] instead.
     async fn network_upgrade_activations(
         &self,
     ) -> Result<NetworkUpgradeActivationsAtEpoch, QueryError>;

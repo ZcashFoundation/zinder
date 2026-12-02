@@ -633,6 +633,11 @@ where
         &self,
         _view: &ChainEpoch,
     ) -> Result<NetworkUpgradeActivations, Status> {
+        // The reply exposes no epoch, so the table is read without keeping
+        // its pair for epoch pins.
+        if let Some(activations) = self.current_network_upgrade_activations() {
+            return Ok(activations);
+        }
         self.network_upgrade_activations()
             .await
             .map(|served| served.activations)

@@ -7307,7 +7307,7 @@ mod tests {
                 fence.chain_epoch_id(),
                 "burst block {block} must be published"
             );
-            query.network_upgrade_activations().await?;
+            assert!(query.current_network_upgrade_activations().is_some());
             assert!(publisher.generation_wait.is_none());
             assert_eq!(slot.retained_pair_count(), 0);
         }
@@ -9555,6 +9555,28 @@ mod retention_tests {
         assert!(slot.publish(Arc::clone(&pairs[1]), replaced_at).is_empty());
         assert_eq!(slot.retained_pair_count(), 1);
         assert_pin_unavailable(&query, &history, replaced_epoch).await?;
+        Ok(())
+    }
+
+    /// The upgrade table response exposes its pair's epoch, so publication
+    /// retains that pair and a read pinned to the epoch still answers.
+    #[tokio::test]
+    async fn network_upgrade_activations_retain_their_pair_for_pins() -> Result<(), Box<dyn Error>>
+    {
+        let history = address_history()?;
+        let pairs = serving_pairs_through_live_appends(&history.chain, 1)?;
+        let slot = WalletServingPairSlot::new(Arc::clone(&pairs[0]));
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+
+        let served = query.network_upgrade_activations().await?;
+        assert!(
+            slot.publish(Arc::clone(&pairs[1]), Instant::now())
+                .is_empty()
+        );
+
+        assert_eq!(slot.retained_pair_count(), 1);
+        let pinned = query.visible_tip_block(Some(served.chain_epoch.id)).await?;
+        assert_eq!(pinned.chain_epoch, served.chain_epoch);
         Ok(())
     }
 

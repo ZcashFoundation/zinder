@@ -15,9 +15,10 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlockNullifiers, CompactPool,
     MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction, MinedTransactionChainContext,
-    NetworkUpgradeActivationsAtEpoch, RawTransactionBytes, StandardFee, TransactionId,
-    TransparentAddressBalance, TransparentAddressScriptHash, TransparentAddressTxIndexArtifact,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    NetworkUpgradeActivations, NetworkUpgradeActivationsAtEpoch, RawTransactionBytes, StandardFee,
+    TransactionId, TransparentAddressBalance, TransparentAddressScriptHash,
+    TransparentAddressTxIndexArtifact, TransparentOutPoint, TransparentOutpointSpendStatus,
+    TxStatus,
 };
 use zinder_proto::capabilities::{
     WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
@@ -1254,6 +1255,13 @@ where
         )
     }
 
+    fn current_network_upgrade_activations(&self) -> Option<NetworkUpgradeActivations> {
+        Some(
+            self.serving_pair_slot
+                .with_ephemeral(|pair| pair.network_upgrade_activations().clone()),
+        )
+    }
+
     fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {
         Some(
             self.serving_pair_slot
@@ -1274,12 +1282,13 @@ where
     async fn network_upgrade_activations(
         &self,
     ) -> Result<NetworkUpgradeActivationsAtEpoch, QueryError> {
-        let served =
-            self.serving_pair_slot
-                .with_ephemeral(|pair| NetworkUpgradeActivationsAtEpoch {
-                    chain_epoch: pair.chain_epoch(),
-                    activations: pair.network_upgrade_activations().clone(),
-                });
+        // The caller may expose the pair's epoch, so the pair is captured for
+        // pins as an unpinned tip read is.
+        let pair = self.serving_pair_slot.capture();
+        let served = NetworkUpgradeActivationsAtEpoch {
+            chain_epoch: pair.chain_epoch(),
+            activations: pair.network_upgrade_activations().clone(),
+        };
         serving_read::record("network_upgrade_activations", None, ready(Ok(served))).await
     }
 
