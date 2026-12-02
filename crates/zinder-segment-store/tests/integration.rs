@@ -254,7 +254,7 @@ fn r2_test_config(endpoint: Url, prefix: &str) -> S3SegmentBlobStoreConfig {
 async fn s3_put_fast_skip_range_and_verify_against_mock_r2()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await?;
-    let store = S3SegmentBlobStore::new(r2_test_config(server.base_url()?, "testnet/slice1"))?;
+    let store = S3SegmentBlobStore::new(r2_test_config(server.base_url()?, "testnet/v1"))?;
 
     let payload = Bytes::from_static(b"0123456789abcdef-zinder-settled-segment-payload");
     let key = SegmentBlobKey::of_content(&payload);
@@ -272,7 +272,7 @@ async fn s3_put_fast_skip_range_and_verify_against_mock_r2()
     assert!(store.usage().await?.is_none());
 
     let expected_path = format!(
-        "/zinder-testnet-segments/testnet/slice1/{}",
+        "/zinder-testnet-segments/testnet/v1/{}",
         key.relative_path()
     );
     let guard = server.state.lock();

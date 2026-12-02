@@ -165,11 +165,7 @@ pub(crate) fn sign_request(
         request.headers,
     );
 
-    let canonical_uri = if request.url.path().is_empty() {
-        "/"
-    } else {
-        request.url.path()
-    };
+    let canonical_uri = canonicalize_uri_path(request.url.path());
     let canonical_query = canonical_query_string(request.url);
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload}",
@@ -235,6 +231,16 @@ fn normalize_header_value(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn canonicalize_uri_path(path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_owned();
+    }
+    path.split('/')
+        .map(|seg| aws_uri_encode_bytes(&percent_decode_bytes(seg)))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn canonical_query_string(url: &Url) -> String {
     let Some(raw_query) = url.query() else {
         return String::new();
@@ -295,10 +301,10 @@ mod tests {
 
     #[test]
     fn matches_aws_sigv4_reference_get_vector() -> Result<(), Box<dyn std::error::Error>> {
-        // Standard AWS Signature Version 4 GET reference vector (host + x-amz-date + x-amz-content-sha256).
+        // Official AWS S3 Signature Version 4 GET Range test vector (20130524T000000Z).
         let timestamp = OffsetDateTime::new_utc(
-            Date::from_calendar_date(2015, time::Month::August, 30)?,
-            time::Time::from_hms(12, 36, 0)?,
+            Date::from_calendar_date(2013, time::Month::May, 24)?,
+            time::Time::from_hms(0, 0, 0)?,
         );
         let url = Url::parse("https://examplebucket.s3.amazonaws.com/test.txt")?;
         let secret = SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned());
@@ -317,7 +323,7 @@ mod tests {
                 timestamp_utc: timestamp,
             },
         )?;
-        assert_eq!(signed.amz_date, "20150830T123600Z");
+        assert_eq!(signed.amz_date, "20130524T000000Z");
         // Verify signing key derivation matches official AWS test suite vector for 20150830/us-east-1/iam/aws4_request:
         // kSigning = c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9
         let iam_signing_key = derive_signing_key(
@@ -330,9 +336,42 @@ mod tests {
             hex::encode(iam_signing_key),
             "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"
         );
-        assert!(signed.authorization.starts_with(
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20150830/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature="
-        ));
+        assert_eq!(
+            signed.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn signs_encoded_path_and_query_vector() -> Result<(), Box<dyn std::error::Error>> {
+        let timestamp = OffsetDateTime::new_utc(
+            Date::from_calendar_date(2013, time::Month::May, 24)?,
+            time::Time::from_hms(0, 0, 0)?,
+        );
+        let url = Url::parse(
+            "https://s3.us-east-1.amazonaws.com/my%20bucket/path+segment/%7Eobj.zseg?uploadId=abc%2F123&partNumber=1",
+        )?;
+        let secret = SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned());
+        let signed = sign_request(
+            &SigningCredentials {
+                access_key_id: "AKIAIOSFODNN7EXAMPLE",
+                secret_access_key: &secret,
+                region: "us-east-1",
+                service: "s3",
+            },
+            &SignRequest {
+                method: "GET",
+                url: &url,
+                headers: &[],
+                payload_sha256_hex: EMPTY_SHA256_HEX,
+                timestamp_utc: timestamp,
+            },
+        )?;
+        assert_eq!(
+            signed.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=4b532f3f53b744aa56df559ccc237bb792d6ed05654bc7bd584e1562548dbf4f"
+        );
         Ok(())
     }
 

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::{SegmentBlobError, SegmentBlobKey, validate_range_bounds};
 
 const BASE_RETRY_DELAY_MS: u64 = 50;
+const VERIFY_HASH_CHANNEL_CAPACITY: usize = 4;
 
 pub(crate) struct RetryPolicy {
     pub(crate) max_attempts: u32,
@@ -352,7 +353,15 @@ pub(crate) async fn verify_full_stream_response(
             actual: content_len,
         });
     }
-    let mut hasher = Sha256::new();
+    let (chunk_tx, mut chunk_rx) =
+        tokio::sync::mpsc::channel::<Bytes>(VERIFY_HASH_CHANNEL_CAPACITY);
+    let hash_task = tokio::task::spawn_blocking(move || -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        while let Some(chunk) = chunk_rx.blocking_recv() {
+            hasher.update(&chunk);
+        }
+        hasher.finalize().into()
+    });
     let mut streamed_bytes = 0_u64;
     while let Some(chunk) = response
         .chunk()
@@ -368,8 +377,20 @@ pub(crate) async fn verify_full_stream_response(
                 actual: streamed_bytes,
             });
         }
-        hasher.update(&chunk);
+        if chunk_tx.send(chunk).await.is_err() {
+            return Err(SegmentBlobError::Transport {
+                operation: "VERIFY_GET",
+                reason: "verification hashing worker stopped".to_owned(),
+                retryable: false,
+            });
+        }
     }
+    drop(chunk_tx);
+    let digest = hash_task.await.map_err(|err| SegmentBlobError::Transport {
+        operation: "VERIFY_GET",
+        reason: format!("verification hashing worker panicked: {err}"),
+        retryable: false,
+    })?;
     if streamed_bytes != expected_len {
         return Err(SegmentBlobError::LengthMismatch {
             key,
@@ -377,7 +398,7 @@ pub(crate) async fn verify_full_stream_response(
             actual: streamed_bytes,
         });
     }
-    let actual = SegmentBlobKey::from_sha256(hasher.finalize().into());
+    let actual = SegmentBlobKey::from_sha256(digest);
     if actual != key {
         return Err(SegmentBlobError::DigestMismatch { key, actual });
     }
