@@ -14,9 +14,9 @@ use zinder_core::{
 };
 use zinder_rocksdb_bulk_load::{VariableValueSortDurations, VariableValueSortEvidence};
 use zinder_store::{
-    CanonicalReplayScan, CanonicalReplaySliceSource, CanonicalSequenceCheckpoint,
-    CanonicalStoreError, CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
-    RocksDbCanonicalStore, RocksDbResourceBudget,
+    CanonicalReplaySliceSource, CanonicalSequenceCheckpoint, CanonicalStoreError,
+    CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
+    RocksDbResourceBudget,
 };
 use zinder_wallet_projection::{
     WalletCanonicalSourceIdentity, WalletProjectionAccumulator, WalletProjectionBuildPlan,
@@ -29,7 +29,7 @@ use crate::{
     build_lock::WalletBuildLock,
     build_progress::BuildProgress,
     projection_load::{
-        DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS, PreparedWalletProjectionLoad, ReplayFence,
+        DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS, PreparedWalletProjectionLoad,
         WalletProjectionLoadConfig, write_projection_ssts_from_source,
     },
     store::{
@@ -61,16 +61,10 @@ pub trait WalletProjectionReplaySource: Sync {
     /// Returns the authenticated canonical fence pinned before replay begins.
     fn wallet_projection_ready_evidence(&self) -> CanonicalStoreReadyEvidence;
 
-    /// Opens the canonical replay scan used for the fixed-tip projection build.
-    fn wallet_projection_scan(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError>;
-
-    /// Returns a `Sync` slice source for concurrent height-chunk canonical
-    /// replay scanning, or `None` to fall back to [`Self::wallet_projection_scan`].
-    ///
-    /// Production builds require a slice source for settled replay and the live tail.
-    fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
-        None
-    }
+    /// Returns the `Sync` slice source the build replays the settled prefix
+    /// and the live tail through, in concurrent height chunks when it uses
+    /// more than one worker.
+    fn wallet_projection_slice_source(&self) -> CanonicalReplaySliceSource<'_>;
 
     /// Returns the authenticated sequence checkpoint through one settled height.
     ///
@@ -91,12 +85,8 @@ impl WalletProjectionReplaySource for RocksDbCanonicalStore {
         self.ready_evidence()
     }
 
-    fn wallet_projection_scan(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError> {
-        self.scan_canonical_replay()
-    }
-
-    fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
-        Some(self.canonical_replay_slice_source())
+    fn wallet_projection_slice_source(&self) -> CanonicalReplaySliceSource<'_> {
+        self.canonical_replay_slice_source()
     }
 
     fn wallet_projection_settled_prefix(
@@ -116,12 +106,8 @@ impl WalletProjectionReplaySource for RocksDbCanonicalSecondary {
         self.ready_evidence()
     }
 
-    fn wallet_projection_scan(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError> {
-        self.scan_canonical_replay()
-    }
-
-    fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
-        Some(self.canonical_replay_slice_source())
+    fn wallet_projection_slice_source(&self) -> CanonicalReplaySliceSource<'_> {
+        self.canonical_replay_slice_source()
     }
 
     fn wallet_projection_settled_prefix(
@@ -236,8 +222,7 @@ pub struct WalletColdValidationPhaseDurations {
 ///
 /// The address-unspent index/balance derivation and the address-transaction
 /// history derivation run sequentially when `accumulator_hashing_workers` is 1
-/// and concurrently when it is above 1; [`Self::reorg_undo_write`] runs after
-/// address-transaction derivation finishes.
+/// and concurrently when it is above 1.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WalletSecondaryRowDerivationPhaseDurations {
     /// Final sort of the address-unspent index rows.
@@ -251,7 +236,10 @@ pub struct WalletSecondaryRowDerivationPhaseDurations {
     /// Wall time spent sorting and draining address-index, address-balance, and
     /// address-transaction rows.
     pub concurrent_address_derivation: Duration,
-    /// Retained reorg-undo rows encoded and written to SST files.
+    /// Always zero: a fresh build bulk-loads only the settled prefix and
+    /// writes its reorg-undo rows while publishing the live tail, inside
+    /// [`WalletBuildPhaseDurations::ready_publication`]. Kept so build reports
+    /// and the build-stage histogram keep a stable `reorg_undo_write` stage.
     pub reorg_undo_write: Duration,
 }
 
@@ -270,7 +258,7 @@ pub struct WalletSstWriteDurations {
     /// Address-transaction writer, inside
     /// [`WalletSecondaryRowDerivationPhaseDurations::address_transaction_drain`].
     pub address_transaction: Duration,
-    /// Reorg-undo writer, inside
+    /// Reorg-undo writer, always zero for the reason given on
     /// [`WalletSecondaryRowDerivationPhaseDurations::reorg_undo_write`].
     pub reorg_undo: Duration,
 }
@@ -295,7 +283,7 @@ pub struct WalletBuildPhaseDurations {
     pub outpoint_sort: Duration,
     /// Ordered output/spend merge and primary-family SST writes.
     pub outpoint_merge: Duration,
-    /// Secondary sorting, deduplication, balances, history, and retained undo.
+    /// Secondary sorting, deduplication, balances, and history.
     pub secondary_row_derivation: Duration,
     /// Breakdown of `secondary_row_derivation` into its sequential steps.
     pub secondary_row_derivation_phases: WalletSecondaryRowDerivationPhaseDurations,
@@ -558,14 +546,8 @@ impl SettledBuild {
             };
         let slice = canonical.wallet_projection_slice_source();
         let tail = if range.start <= range.end {
-            let source =
-                slice
-                    .as_ref()
-                    .ok_or(RocksDbWalletError::CanonicalSourceFenceMismatch {
-                        reason: "cold-build tail requires range replay",
-                    })?;
             Some(
-                source
+                slice
                     .scan_slice(range)
                     .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?,
             )
@@ -732,9 +714,9 @@ fn load_settled_ssts(
             accumulator_hashing_workers: options.accumulator_hashing_workers,
             scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
             progress: Some(progress),
-            replay_fence: &ReplayFence::SettledPrefix(checkpoint),
         },
         canonical,
+        checkpoint,
     )
 }
 

@@ -325,8 +325,8 @@ height chunks across
 sorters that split `projector.build.max_outpoint_sort_memory_bytes` evenly
 while sharing `projector.build.max_temporary_file_bytes_per_sorter`, bounding
 in-flight chunk digests to at most `min(4W, 64)` chunks while verifying every
-chunk boundary and the ordered sequence digest against the READY fence (and
-scanning the unsettled suffix serially for `reorg_undo`). Construction hashes
+chunk boundary and the ordered sequence digest against the pinned settled
+checkpoint. Construction hashes
 rows on `projector.build.accumulator_hashing_workers` threads, in batches,
 while the build thread drains its sorters and writes SST files (and, above 1 worker,
 overlaps the secondary address-index/balance and address-transaction sort-and-drain

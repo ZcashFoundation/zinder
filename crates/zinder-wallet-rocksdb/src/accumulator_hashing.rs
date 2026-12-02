@@ -187,19 +187,6 @@ impl ConstructionAccumulators {
         }
     }
 
-    /// Re-attaches a fresh [`HashingWorkers`] backed by `pool` after concurrent
-    /// branches have finished and dropped their own batches.
-    pub(crate) fn restore_branch_hashing_pool(&mut self, pool: BranchHashingPool) {
-        let max_pending = max_pending_for_workers(pool.worker_count);
-        self.workers = Some(HashingWorkers::from_shared_pool(
-            pool.pool,
-            pool.worker_count,
-            network_for_restore(self.network),
-            pool.payload_capacity,
-            max_pending,
-        ));
-    }
-
     /// Settles every batch and returns the combined accumulators.
     pub(crate) fn finish(
         mut self,
@@ -236,10 +223,6 @@ impl ConstructionAccumulators {
     }
 }
 
-const fn network_for_restore(network: Network) -> Network {
-    network
-}
-
 const fn max_pending_for_workers(workers: NonZeroU32) -> usize {
     let threads = workers.get() as usize;
     let doubled = threads.saturating_mul(2);
@@ -251,7 +234,7 @@ const fn max_pending_for_workers(workers: NonZeroU32) -> usize {
 }
 
 /// Shared worker pool retired from primary hashing for concurrent secondary
-/// derivation branches and later restored for final `reorg_undo` hashing.
+/// derivation branches.
 pub(crate) struct BranchHashingPool {
     pool: Arc<rayon::ThreadPool>,
     worker_count: NonZeroU32,
@@ -1053,12 +1036,6 @@ mod tests {
                     "{worker_count} workers / {slice_count} split_many slices exceeded budget: {total_slice_batches} > {expected_cap}"
                 );
             }
-            primary.restore_branch_hashing_pool(branch_pool);
-            let restored = primary
-                .workers
-                .as_ref()
-                .ok_or(RocksDbWalletError::AccumulatorHashingWorkerStopped)?;
-            assert!(Arc::ptr_eq(&restored.pool, &primary_pool));
         }
         Ok(())
     }
@@ -1070,7 +1047,7 @@ mod tests {
         let (reference_digest, reference_commitment) = serial_reference(&rows, &outputs)?;
         let (primary_rows, rest_rows) = rows.split_at(80);
         let (index_rows, middle_rows) = rest_rows.split_at(60);
-        let (tx_rows, undo_rows) = middle_rows.split_at(60);
+        let (tx_rows, final_rows) = middle_rows.split_at(60);
 
         let mut primary =
             ConstructionAccumulators::start_with_payload_capacity(NETWORK, workers(4), 100)?;
@@ -1110,10 +1087,10 @@ mod tests {
             Ok::<_, RocksDbWalletError>((index_res?, tx_res?))
         })?;
 
-        primary.restore_branch_hashing_pool(branch_pool);
+        drop(branch_pool);
         primary.combine_branch(&index_finished)?;
         primary.combine_branch(&tx_finished)?;
-        for (family, key, value) in undo_rows {
+        for (family, key, value) in final_rows {
             primary.append_row(*family, key, value)?;
         }
         let (digest, commitment) = primary.finish()?;

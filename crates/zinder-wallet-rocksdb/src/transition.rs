@@ -17,7 +17,7 @@ use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
     CanonicalBlockReplayFormatVersion, Network, TransparentAddressScriptHash, TransparentOutPoint,
-    ValidatedCanonicalBlockReplay, wire::UtxoSetCommitmentElement,
+    ValidatedCanonicalBlockReplay,
 };
 use zinder_store::{
     BoundedRocksDbOpen, CanonicalEventFence, CanonicalEventKind, CanonicalRetainedEvent,
@@ -2406,13 +2406,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         self.utxo_summary.total_value_zat += output.value_zat;
         self.utxo_summary
             .commitment
-            .insert(&UtxoSetCommitmentElement {
-                network_id: self.network.id(),
-                outpoint: output.outpoint,
-                value_zat: output.value_zat,
-                script_pub_key: &output.script_pub_key,
-                block_height: output.created_at.block_height,
-            });
+            .insert(&output.commitment_element(self.network));
     }
 
     fn commit_remove_unspent(&mut self, output: &StoredWalletUnspentOutput) {
@@ -2420,13 +2414,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         self.utxo_summary.total_value_zat -= output.value_zat;
         self.utxo_summary
             .commitment
-            .subtract(&UtxoSetCommitmentElement {
-                network_id: self.network.id(),
-                outpoint: output.outpoint,
-                value_zat: output.value_zat,
-                script_pub_key: &output.script_pub_key,
-                block_height: output.created_at.block_height,
-            });
+            .subtract(&output.commitment_element(self.network));
     }
 
     fn add_balance(

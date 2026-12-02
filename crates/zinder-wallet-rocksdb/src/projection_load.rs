@@ -1,14 +1,13 @@
 //! Single-scan external construction of wallet projection SSTs.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     fs,
     io::{BufReader, BufWriter, Read, Write},
-    mem::size_of,
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -35,7 +34,7 @@ use zinder_wallet_projection::{
     WalletAddressTransaction, WalletAddressTransactionKey, WalletAddressUnspentOutputKey,
     WalletBlockHash, WalletOutpointKey, WalletProjectionAccumulator, WalletProjectionContractError,
     WalletProjectionDigest, WalletProjectionFamilyRowCounts, WalletProjectionRowFamily,
-    WalletReorgUndo, WalletStoredTransactionPosition, WalletUtxoSetSummary,
+    WalletStoredTransactionPosition, WalletUtxoSetSummary,
 };
 
 use crate::{
@@ -144,9 +143,7 @@ const fn scaled_pipelined_sst_queue_budget_bytes(
 struct BuildShardPlan {
     outpoint_shards: NonZeroU32,
     address_index_push_shards: NonZeroU32,
-    address_index_per_shard_fan_in: usize,
     address_transaction_shards: NonZeroU32,
-    address_transaction_per_shard_fan_in: usize,
     overlap_secondary: bool,
 }
 
@@ -173,53 +170,6 @@ fn resolve_key_prefix_shard_count(
         .min(fan_in_shards)
         .max(1);
     NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN)
-}
-
-fn resolve_override_shard_plan(
-    forced: NonZeroU32,
-    requested_workers: NonZeroU32,
-    safe_fan_in: usize,
-    max_fan_in_shards: u32,
-) -> BuildShardPlan {
-    let min_fan_in = 2_usize;
-    let overlap_secondary = (requested_workers.get() > 1 || forced.get() > 1) && safe_fan_in >= 4;
-    let outpoint_shards =
-        NonZeroU32::new(forced.get().min(max_fan_in_shards).max(1)).unwrap_or(NonZeroU32::MIN);
-    if !overlap_secondary {
-        let per_reader_fan_in =
-            (safe_fan_in / usize::try_from(outpoint_shards.get()).unwrap_or(1)).max(min_fan_in);
-        return BuildShardPlan {
-            outpoint_shards,
-            address_index_push_shards: outpoint_shards,
-            address_index_per_shard_fan_in: per_reader_fan_in,
-            address_transaction_shards: outpoint_shards,
-            address_transaction_per_shard_fan_in: per_reader_fan_in,
-            overlap_secondary: false,
-        };
-    }
-    // Concurrent secondary readers must stay bounded by:
-    // address_index_push_shards * idx_fan_in + address_transaction_shards * tx_fan_in <= safe_fan_in.
-    let max_pair_shards = (safe_fan_in / min_fan_in).max(2);
-    let idx_cap = u32::try_from(max_pair_shards / 2).unwrap_or(u32::MAX);
-    let address_index_push_shards =
-        NonZeroU32::new(forced.get().min(outpoint_shards.get()).min(idx_cap).max(1))
-            .unwrap_or(NonZeroU32::MIN);
-    let idx_shards_usize = usize::try_from(address_index_push_shards.get()).unwrap_or(1);
-    let tx_cap =
-        u32::try_from(max_pair_shards.saturating_sub(idx_shards_usize).max(1)).unwrap_or(u32::MAX);
-    let address_transaction_shards =
-        NonZeroU32::new(forced.get().min(tx_cap).max(1)).unwrap_or(NonZeroU32::MIN);
-    let total_secondary_shards = idx_shards_usize
-        .saturating_add(usize::try_from(address_transaction_shards.get()).unwrap_or(1));
-    let per_reader_fan_in = (safe_fan_in / total_secondary_shards.max(1)).max(min_fan_in);
-    BuildShardPlan {
-        outpoint_shards,
-        address_index_push_shards,
-        address_index_per_shard_fan_in: per_reader_fan_in,
-        address_transaction_shards,
-        address_transaction_per_shard_fan_in: per_reader_fan_in,
-        overlap_secondary: true,
-    }
 }
 
 fn clamp_address_index_push_shards(
@@ -258,27 +208,14 @@ fn resolve_build_shard_plan_for(
     max_outpoint_sort_memory_bytes: u64,
     max_secondary_sort_memory_bytes_per_sorter: u64,
     active_fan_in: usize,
-    shard_override: Option<NonZeroU32>,
 ) -> BuildShardPlan {
     let min_fan_in = 2_usize;
     let safe_fan_in = active_fan_in.max(min_fan_in);
-    let max_fan_in_shards = u32::try_from((safe_fan_in / min_fan_in).max(1)).unwrap_or(u32::MAX);
-    if let Some(forced) = shard_override {
-        return resolve_override_shard_plan(
-            forced,
-            requested_workers,
-            safe_fan_in,
-            max_fan_in_shards,
-        );
-    }
-
     if requested_workers.get() <= 1 {
         return BuildShardPlan {
             outpoint_shards: NonZeroU32::MIN,
             address_index_push_shards: NonZeroU32::MIN,
-            address_index_per_shard_fan_in: safe_fan_in,
             address_transaction_shards: NonZeroU32::MIN,
-            address_transaction_per_shard_fan_in: safe_fan_in,
             overlap_secondary: false,
         };
     }
@@ -321,18 +258,10 @@ fn resolve_build_shard_plan_for(
     let address_transaction_shards =
         NonZeroU32::new(uncapped_tx_shards.get().min(tx_hard_cap).max(1))
             .unwrap_or(NonZeroU32::MIN);
-    let address_index_per_shard_fan_in = (idx_fd_budget
-        / usize::try_from(address_index_push_shards.get()).unwrap_or(1))
-    .max(min_fan_in);
-    let address_transaction_per_shard_fan_in = (tx_fd_budget
-        / usize::try_from(address_transaction_shards.get()).unwrap_or(1))
-    .max(min_fan_in);
     BuildShardPlan {
         outpoint_shards,
         address_index_push_shards,
-        address_index_per_shard_fan_in,
         address_transaction_shards,
-        address_transaction_per_shard_fan_in,
         overlap_secondary,
     }
 }
@@ -343,7 +272,6 @@ fn resolve_build_shard_plan(config: WalletProjectionLoadConfig<'_>) -> BuildShar
         config.max_outpoint_sort_memory_bytes,
         config.max_secondary_sort_memory_bytes_per_sorter,
         active_merge_fan_in(),
-        None,
     )
 }
 
@@ -368,54 +296,10 @@ pub(crate) struct WalletProjectionLoadConfig<'options> {
     /// while records arrive, flushes them at the end, or merges them, so the
     /// caller can observe progress.
     pub(crate) progress: Option<&'options BuildProgress<'options>>,
-    /// Held by reference so the configuration, copied into every scan and
-    /// sort step, stays small.
-    pub(crate) replay_fence: &'options ReplayFence,
-}
-
-/// Canonical fence one projection load replays through and authenticates.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReplayFence {
-    /// The source's READY visible tip, verified as the complete visible sequence.
-    #[cfg(test)]
-    CanonicalReady,
-    /// One authenticated settled checkpoint, verified as an exact prefix.
-    SettledPrefix(CanonicalSequenceCheckpoint),
-}
-
-impl ReplayFence {
-    fn replay_tip(self, slice_source: &CanonicalReplaySliceSource<'_>) -> BlockId {
-        #[cfg(not(test))]
-        let _ = slice_source;
-        match self {
-            #[cfg(test)]
-            Self::CanonicalReady => slice_source.ready_evidence().visible_tip,
-            Self::SettledPrefix(checkpoint) => checkpoint.through(),
-        }
-    }
-
-    fn verify(
-        self,
-        slice_source: &CanonicalReplaySliceSource<'_>,
-        first_retained_block: BlockId,
-        observed: ObservedCanonicalReplaySequence,
-    ) -> Result<(), RocksDbWalletError> {
-        #[cfg(not(test))]
-        let _ = slice_source;
-        match self {
-            #[cfg(test)]
-            Self::CanonicalReady => slice_source
-                .verify_complete_sequence(observed)
-                .map_err(|source| RocksDbWalletError::CanonicalReplay { source }),
-            Self::SettledPrefix(checkpoint) => {
-                verify_settled_prefix_replay(checkpoint, first_retained_block, observed)
-            }
-        }
-    }
 }
 
 /// Requires a replay to be exactly the settled prefix `checkpoint` names.
-pub(crate) fn verify_settled_prefix_replay(
+fn verify_settled_prefix_replay(
     checkpoint: CanonicalSequenceCheckpoint,
     first_retained_block: BlockId,
     observed: ObservedCanonicalReplaySequence,
@@ -440,7 +324,6 @@ pub(crate) struct WalletProjectionLoadCounters {
     pub(crate) staged_output_count: u64,
     pub(crate) staged_spend_count: u64,
     pub(crate) historical_prevout_read_count: u64,
-    pub(crate) peak_accounted_reorg_undo_bytes: u64,
     pub(crate) max_accounted_reorg_undo_bytes: u64,
 }
 
@@ -520,319 +403,6 @@ impl WalletProjectionSstEvidence {
             .logical_row_bytes
             .checked_add(branch.logical_row_bytes)
             .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-        Ok(())
-    }
-}
-
-struct RetainedUndo {
-    records: VecDeque<WalletReorgUndo>,
-    supported_depth: usize,
-    settled_tip: BlockId,
-    tracking_current_block: bool,
-    accounted_bytes: u64,
-    peak_accounted_bytes: u64,
-    max_accounted_bytes: u64,
-}
-
-impl RetainedUndo {
-    fn new(supported_depth: u32, settled_tip: BlockId, max_accounted_bytes: u64) -> Self {
-        Self {
-            records: VecDeque::new(),
-            supported_depth: usize::try_from(supported_depth).unwrap_or(usize::MAX),
-            settled_tip,
-            tracking_current_block: false,
-            accounted_bytes: 0,
-            peak_accounted_bytes: 0,
-            max_accounted_bytes,
-        }
-    }
-
-    fn begin_block(
-        &mut self,
-        block: BlockId,
-        parent_hash: BlockHash,
-        source_sequence_digest_before: CanonicalBlockFactsSequenceDigest,
-        source_sequence_digest_after: CanonicalBlockFactsSequenceDigest,
-    ) -> Result<(), RocksDbWalletError> {
-        self.tracking_current_block = false;
-        if block.height < self.settled_tip.height {
-            return Ok(());
-        }
-        if block.height == self.settled_tip.height {
-            if block != self.settled_tip {
-                return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-                    reason: "canonical replay settled-height block differs from the admitted settled tip",
-                });
-            }
-            return Ok(());
-        }
-        if self.supported_depth == 0 || self.records.len() >= self.supported_depth {
-            return Err(RocksDbWalletError::WalletProjectionRebuildRequired {
-                reason: "canonical unsettled suffix exceeds the wallet's configured undo capacity",
-            });
-        }
-        self.reserve(
-            u64::try_from(size_of::<WalletReorgUndo>())
-                .map_err(|_| RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?,
-        )?;
-        self.records.push_back(WalletReorgUndo {
-            block,
-            parent_hash,
-            source_sequence_digest_before,
-            source_sequence_digest_after,
-            created_outpoints: Vec::new(),
-            displaced_outputs: Vec::new(),
-            address_transaction_keys: Vec::new(),
-        });
-        self.tracking_current_block = true;
-        Ok(())
-    }
-
-    fn add_created_outpoint(&mut self, key: WalletOutpointKey) -> Result<(), RocksDbWalletError> {
-        if !self.tracking_current_block {
-            return Ok(());
-        }
-        self.reserve(
-            u64::try_from(size_of::<WalletOutpointKey>())
-                .map_err(|_| RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?,
-        )?;
-        self.records
-            .back_mut()
-            .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?
-            .created_outpoints
-            .push(key);
-        Ok(())
-    }
-
-    fn finish_block(&mut self) -> Result<(), RocksDbWalletError> {
-        if self.tracking_current_block {
-            self.records
-                .back_mut()
-                .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?
-                .created_outpoints
-                .sort_unstable();
-        }
-        Ok(())
-    }
-
-    fn reserve(&mut self, additional_bytes: u64) -> Result<(), RocksDbWalletError> {
-        let required_bytes = self
-            .accounted_bytes
-            .checked_add(additional_bytes)
-            .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-        if required_bytes > self.max_accounted_bytes {
-            return Err(RocksDbWalletError::AccountedReorgUndoMemoryLimit {
-                limit_bytes: self.max_accounted_bytes,
-                required_bytes,
-            });
-        }
-        self.accounted_bytes = required_bytes;
-        self.peak_accounted_bytes = self.peak_accounted_bytes.max(required_bytes);
-        Ok(())
-    }
-}
-
-const UNDO_KEY_VEC_MIN_INITIAL_CAP: usize = 8;
-
-struct RetainedUndoCollector {
-    heights: Vec<BlockHeight>,
-    slots: Vec<Mutex<Vec<WalletAddressTransactionKey>>>,
-    displaced: Vec<Mutex<Vec<StoredWalletUnspentOutput>>>,
-    accounted_bytes: AtomicU64,
-    peak_accounted_bytes: AtomicU64,
-    max_accounted_bytes: u64,
-}
-
-impl RetainedUndoCollector {
-    fn from_retained_undo(retained: &mut RetainedUndo) -> Self {
-        let mut heights = Vec::with_capacity(retained.records.len());
-        let mut slots = Vec::with_capacity(retained.records.len());
-        for undo in &mut retained.records {
-            heights.push(undo.block.height);
-            slots.push(Mutex::new(std::mem::take(
-                &mut undo.address_transaction_keys,
-            )));
-        }
-        Self {
-            displaced: (0..heights.len()).map(|_| Mutex::new(Vec::new())).collect(),
-            heights,
-            slots,
-            accounted_bytes: AtomicU64::new(retained.accounted_bytes),
-            peak_accounted_bytes: AtomicU64::new(retained.peak_accounted_bytes),
-            max_accounted_bytes: retained.max_accounted_bytes,
-        }
-    }
-
-    fn reserve_accounted_elems(
-        &self,
-        desired_delta_elems: usize,
-        elem_bytes: u64,
-    ) -> Result<(usize, u64), RocksDbWalletError> {
-        let mut current = self.accounted_bytes.load(Ordering::SeqCst);
-        loop {
-            let headroom = self.max_accounted_bytes.saturating_sub(current);
-            let max_delta_elems = usize::try_from(headroom / elem_bytes).unwrap_or(usize::MAX);
-            if max_delta_elems == 0 {
-                let required_bytes = current
-                    .checked_add(elem_bytes)
-                    .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-                return Err(RocksDbWalletError::AccountedReorgUndoMemoryLimit {
-                    limit_bytes: self.max_accounted_bytes,
-                    required_bytes,
-                });
-            }
-            let grant_elems = desired_delta_elems.min(max_delta_elems).max(1);
-            let charge_bytes = u64::try_from(grant_elems)
-                .ok()
-                .and_then(|elems| elems.checked_mul(elem_bytes))
-                .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-            let next = current
-                .checked_add(charge_bytes)
-                .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-            match self.accounted_bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => {
-                    self.peak_accounted_bytes.fetch_max(next, Ordering::AcqRel);
-                    return Ok((grant_elems, charge_bytes));
-                }
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    fn charge_overallocated_elems(
-        &self,
-        extra_elems: usize,
-        elem_bytes: u64,
-    ) -> Result<(), RocksDbWalletError> {
-        let extra_bytes = u64::try_from(extra_elems)
-            .ok()
-            .and_then(|elems| elems.checked_mul(elem_bytes))
-            .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-        let max_bytes = self.max_accounted_bytes;
-        let updated =
-            self.accounted_bytes
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                    let next = current.checked_add(extra_bytes)?;
-                    (next <= max_bytes).then_some(next)
-                });
-        match updated {
-            Ok(previous) => {
-                let next = previous.saturating_add(extra_bytes);
-                self.peak_accounted_bytes.fetch_max(next, Ordering::AcqRel);
-                Ok(())
-            }
-            Err(current) => {
-                let required_bytes = current
-                    .checked_add(extra_bytes)
-                    .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-                if required_bytes <= max_bytes {
-                    Err(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)
-                } else {
-                    Err(RocksDbWalletError::AccountedReorgUndoMemoryLimit {
-                        limit_bytes: max_bytes,
-                        required_bytes,
-                    })
-                }
-            }
-        }
-    }
-
-    fn reserve_slot_capacity<Entry>(
-        &self,
-        keys: &mut Vec<Entry>,
-    ) -> Result<(), RocksDbWalletError> {
-        if keys.len() < keys.capacity() {
-            return Ok(());
-        }
-        let elem_size = size_of::<Entry>();
-        debug_assert!(elem_size > 0);
-        let elem_bytes = u64::try_from(elem_size)
-            .map_err(|_| RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-        let old_cap = keys.capacity();
-        let needed_cap = old_cap
-            .checked_add(1)
-            .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-        let desired_cap = old_cap
-            .saturating_mul(2)
-            .max(UNDO_KEY_VEC_MIN_INITIAL_CAP)
-            .max(needed_cap);
-        let desired_delta = desired_cap.saturating_sub(old_cap);
-        let (grant_elems, charge_bytes) =
-            self.reserve_accounted_elems(desired_delta, elem_bytes)?;
-        let expected_cap = old_cap
-            .checked_add(grant_elems)
-            .ok_or(RocksDbWalletError::WalletProjectionLoadAccountingOverflow)?;
-        let additional = expected_cap.saturating_sub(keys.len());
-        if let Err(source) = keys.try_reserve_exact(additional) {
-            self.accounted_bytes
-                .fetch_sub(charge_bytes, Ordering::SeqCst);
-            return Err(BulkLoadError::MemoryAllocation {
-                operation: "wallet reorg undo address transaction keys",
-                source,
-            }
-            .into());
-        }
-        let actual_cap = keys.capacity();
-        if actual_cap > expected_cap {
-            self.charge_overallocated_elems(actual_cap.saturating_sub(expected_cap), elem_bytes)?;
-        }
-        Ok(())
-    }
-
-    fn try_collect(&self, key: WalletAddressTransactionKey) -> Result<(), RocksDbWalletError> {
-        let Ok(undo_index) = self.heights.binary_search(&key.block_height()) else {
-            return Ok(());
-        };
-        let mut keys = self.slots[undo_index].lock();
-        self.reserve_slot_capacity(&mut keys)?;
-        keys.push(key);
-        drop(keys);
-        Ok(())
-    }
-
-    fn collect_displaced(
-        &self,
-        output: StoredWalletUnspentOutput,
-        spent_height: BlockHeight,
-    ) -> Result<(), RocksDbWalletError> {
-        if output.created_at.block_height == spent_height {
-            return Ok(());
-        }
-        let Ok(index) = self.heights.binary_search(&spent_height) else {
-            return Ok(());
-        };
-        let mut outputs = self.displaced[index].lock();
-        self.reserve_slot_capacity(&mut outputs)?;
-        self.charge_overallocated_elems(output.script_pub_key.capacity(), 1)?;
-        outputs.push(output);
-        drop(outputs);
-        Ok(())
-    }
-
-    fn apply_collected(self, retained: &mut RetainedUndo) -> Result<(), RocksDbWalletError> {
-        if self.slots.len() != retained.records.len() {
-            return Err(RocksDbWalletError::WalletProjectionLoadAccountingOverflow);
-        }
-        for ((undo, slot), displaced) in retained
-            .records
-            .iter_mut()
-            .zip(self.slots)
-            .zip(self.displaced)
-        {
-            undo.address_transaction_keys = slot.into_inner();
-            undo.displaced_outputs = displaced.into_inner();
-            undo.displaced_outputs
-                .sort_unstable_by_key(|output| WalletOutpointKey::new(output.outpoint));
-        }
-        retained.accounted_bytes = self.accounted_bytes.load(Ordering::Acquire);
-        retained.peak_accounted_bytes = retained
-            .peak_accounted_bytes
-            .max(self.peak_accounted_bytes.load(Ordering::Acquire));
         Ok(())
     }
 }
@@ -964,7 +534,6 @@ struct CompletedCanonicalScan {
     first_block: BlockId,
     tip: BlockId,
     source_sequence_digest: CanonicalBlockFactsSequenceDigest,
-    retained_undo: RetainedUndo,
     scanned_block_count: u64,
     scanned_transaction_count: u64,
     staged_output_count: u64,
@@ -1220,96 +789,61 @@ fn parallel_scan_worker_count(
     NonZeroU32::new(u32::try_from(workers).unwrap_or(1)).unwrap_or(NonZeroU32::MIN)
 }
 
-/// Writes all six wallet families from a replay source, scanning the settled
-/// prefix in parallel height chunks when the source supports slices and more
-/// than one worker is active.
+/// Writes all seven wallet families from the settled prefix `checkpoint`
+/// names, scanning it in parallel height chunks when more than one worker is
+/// active, and requires the replay to be exactly that prefix.
 pub(crate) fn write_projection_ssts_from_source<Source>(
     config: WalletProjectionLoadConfig<'_>,
     canonical_store: &Source,
+    checkpoint: CanonicalSequenceCheckpoint,
 ) -> Result<PreparedWalletProjectionLoad, RocksDbWalletError>
 where
     Source: WalletProjectionReplaySource + ?Sized,
 {
     let shard_plan = resolve_build_shard_plan(config);
-    match *config.replay_fence {
-        ReplayFence::SettledPrefix(checkpoint) => {
-            let slice_source = canonical_store.wallet_projection_slice_source().ok_or(
-                RocksDbWalletError::CanonicalSourceFenceMismatch {
-                    reason: "settled-prefix builds require a sliceable canonical replay source",
-                },
-            )?;
-            let chunks = partition_settled_height_chunks(
+    let slice_source = canonical_store.wallet_projection_slice_source();
+    let chunks = partition_settled_height_chunks(
+        config.first_retained_block.height,
+        config.settled_tip.height,
+        config.scan_chunk_blocks,
+    );
+    let workers = parallel_scan_worker_count(
+        config.accumulator_hashing_workers,
+        chunks.len(),
+        config.max_outpoint_sort_memory_bytes,
+    );
+    let scanned = if workers.get() > 1 {
+        scan_canonical_replay_parallel(
+            config,
+            &slice_source,
+            chunks,
+            workers,
+            shard_plan.outpoint_shards,
+        )?
+    } else {
+        let blocks = slice_source
+            .scan_slice(BlockHeightRange::inclusive(
                 config.first_retained_block.height,
-                config.settled_tip.height,
-                config.scan_chunk_blocks,
-            );
-            let workers = parallel_scan_worker_count(
-                config.accumulator_hashing_workers,
-                chunks.len(),
-                config.max_outpoint_sort_memory_bytes,
-            );
-            if workers.get() > 1 {
-                let scanned = scan_canonical_replay_parallel(
-                    config,
-                    &slice_source,
-                    chunks,
-                    workers,
-                    shard_plan.outpoint_shards,
-                )?;
-                return finish_projection_ssts_with_plan(config, scanned, shard_plan);
-            }
-            let blocks = slice_source
-                .scan_slice(BlockHeightRange::inclusive(
-                    config.first_retained_block.height,
-                    checkpoint.through().height,
-                ))
-                .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
-            let scanned = scan_canonical_replay_serial(config, blocks, shard_plan.outpoint_shards)?;
-            verify_settled_prefix_replay(
-                checkpoint,
-                config.first_retained_block,
-                ObservedCanonicalReplaySequence {
-                    first_block: scanned.first_block,
-                    tip: scanned.tip,
-                    block_count: scanned.scanned_block_count,
-                    sequence_digest: scanned.source_sequence_digest,
-                },
-            )?;
-            finish_projection_ssts_with_plan(config, scanned, shard_plan)
-        }
-        #[cfg(test)]
-        ReplayFence::CanonicalReady => {
-            if let Some(slice_source) = canonical_store.wallet_projection_slice_source() {
-                let chunks = partition_settled_height_chunks(
-                    config.first_retained_block.height,
-                    config.settled_tip.height,
-                    config.scan_chunk_blocks,
-                );
-                let workers = parallel_scan_worker_count(
-                    config.accumulator_hashing_workers,
-                    chunks.len(),
-                    config.max_outpoint_sort_memory_bytes,
-                );
-                if workers.get() > 1 {
-                    let scanned = scan_canonical_replay_parallel(
-                        config,
-                        &slice_source,
-                        chunks,
-                        workers,
-                        shard_plan.outpoint_shards,
-                    )?;
-                    return finish_projection_ssts_with_plan(config, scanned, shard_plan);
-                }
-            }
-            let blocks = canonical_store
-                .wallet_projection_scan()
-                .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
-            write_projection_ssts_with_plan(config, blocks, shard_plan)
-        }
-    }
+                checkpoint.through().height,
+            ))
+            .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        scan_canonical_replay_serial(config, blocks, shard_plan.outpoint_shards)?
+    };
+    verify_settled_prefix_replay(
+        checkpoint,
+        config.first_retained_block,
+        ObservedCanonicalReplaySequence {
+            first_block: scanned.first_block,
+            tip: scanned.tip,
+            block_count: scanned.scanned_block_count,
+            sequence_digest: scanned.source_sequence_digest,
+        },
+    )?;
+    finish_projection_ssts_with_plan(config, scanned, shard_plan)
 }
 
-/// Writes all six wallet families from one authenticated canonical replay scan.
+/// Writes all seven wallet families from one validated replay that ends at
+/// the configured settled tip.
 #[cfg(test)]
 pub(crate) fn write_projection_ssts(
     config: WalletProjectionLoadConfig<'_>,
@@ -1333,13 +867,12 @@ struct CanonicalScanOutcome {
     first_block: BlockId,
     tip: BlockId,
     source_sequence_digest: CanonicalBlockFactsSequenceDigest,
-    retained_undo: RetainedUndo,
     counters: ScanCounters,
     scan_started: Instant,
 }
 
 fn finish_canonical_scan(
-    outcome: CanonicalScanOutcome,
+    outcome: &CanonicalScanOutcome,
     outpoint_sorter: ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     block_hash_sink: BlockHashStageSink<'_>,
 ) -> Result<CompletedCanonicalScan, RocksDbWalletError> {
@@ -1358,7 +891,6 @@ fn finish_canonical_scan(
         first_block: outcome.first_block,
         tip: outcome.tip,
         source_sequence_digest: outcome.source_sequence_digest,
-        retained_undo: outcome.retained_undo,
         scanned_block_count: outcome.counters.blocks,
         scanned_transaction_count: outcome.counters.transactions,
         staged_output_count: outcome.counters.staged_outputs,
@@ -1392,11 +924,6 @@ fn scan_canonical_replay_serial(
         config.max_temporary_file_bytes_per_sorter,
     )?
     .with_progress(bulk_load_progress(config.progress));
-    let mut retained_undo = RetainedUndo::new(
-        config.supported_reorg_depth,
-        config.settled_tip,
-        config.max_accounted_reorg_undo_bytes,
-    );
     let mut sequence_digest =
         CanonicalBlockFactsSequenceDigestBuilder::new(CanonicalBlockFactsSequenceDigestVersion::V1);
     let mut block_hash_sink = BlockHashStageSink::new(config)?;
@@ -1408,28 +935,36 @@ fn scan_canonical_replay_serial(
     for replay in blocks {
         check_build_cancelled(config.progress)?;
         let replay = replay.map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
-        let block = stage_serial_block(
-            config,
-            replay,
-            &mut first_block,
+        let reference_digest = replay.reference_digest();
+        let facts = replay.into_facts();
+        let block = BlockId::new(facts.block_header.height, facts.block_header.block_hash);
+        validate_next_block(
+            config.first_retained_block,
             previous_block,
-            &mut sequence_digest,
-            &mut retained_undo,
-            &mut block_hash_sink,
-            &mut outpoint_writer,
-            &mut counters,
+            block,
+            facts.block_header.parent_hash,
         )?;
+        first_block.get_or_insert(block);
+        block_hash_sink.append_block(block)?;
+        record_progress(config.progress);
+        sequence_digest.try_append(reference_digest)?;
+        counters.blocks = increment(counters.blocks)?;
+        stage_block_transactions(&facts, block, &mut outpoint_writer, &mut counters)?;
         previous_block = Some(block);
     }
     outpoint_writer.flush()?;
     let first_block = first_block.ok_or(RocksDbWalletError::EmptyCanonicalHistory)?;
     let tip = previous_block.ok_or(RocksDbWalletError::EmptyCanonicalHistory)?;
+    if tip != config.settled_tip {
+        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+            reason: "canonical replay settled-height block differs from the admitted settled tip",
+        });
+    }
     finish_canonical_scan(
-        CanonicalScanOutcome {
+        &CanonicalScanOutcome {
             first_block,
             tip,
             source_sequence_digest: sequence_digest.finish(),
-            retained_undo,
             counters,
             scan_started,
         },
@@ -1460,15 +995,10 @@ fn scan_canonical_replay_parallel(
         config.max_temporary_file_bytes_per_sorter,
     )?
     .with_progress(bulk_load_progress(config.progress));
-    let mut retained_undo = RetainedUndo::new(
-        config.supported_reorg_depth,
-        config.settled_tip,
-        config.max_accounted_reorg_undo_bytes,
-    );
     let mut sequence_digest =
         CanonicalBlockFactsSequenceDigestBuilder::new(CanonicalBlockFactsSequenceDigestVersion::V1);
     let mut block_hash_sink = BlockHashStageSink::new(config)?;
-    let mut settled = run_parallel_settled_chunks(
+    let settled = run_parallel_settled_chunks(
         config,
         &outpoint_sorter,
         slice_source,
@@ -1481,17 +1011,6 @@ fn scan_canonical_replay_parallel(
             reason: "canonical replay settled-height block differs from the admitted settled tip",
         });
     }
-    scan_unsettled_suffix(
-        config,
-        slice_source,
-        &outpoint_sorter,
-        (
-            &mut settled,
-            &mut sequence_digest,
-            &mut retained_undo,
-            &mut block_hash_sink,
-        ),
-    )?;
     let ParallelSettledScan {
         first_block,
         previous_block,
@@ -1499,74 +1018,17 @@ fn scan_canonical_replay_parallel(
     } = settled;
     let first_block = first_block.ok_or(RocksDbWalletError::EmptyCanonicalHistory)?;
     let tip = previous_block.ok_or(RocksDbWalletError::EmptyCanonicalHistory)?;
-    let final_sequence_digest = sequence_digest.finish();
-    config.replay_fence.verify(
-        slice_source,
-        config.first_retained_block,
-        ObservedCanonicalReplaySequence {
-            first_block,
-            tip,
-            block_count: counters.blocks,
-            sequence_digest: final_sequence_digest,
-        },
-    )?;
     finish_canonical_scan(
-        CanonicalScanOutcome {
+        &CanonicalScanOutcome {
             first_block,
             tip,
-            source_sequence_digest: final_sequence_digest,
-            retained_undo,
+            source_sequence_digest: sequence_digest.finish(),
             counters,
             scan_started,
         },
         outpoint_sorter,
         block_hash_sink,
     )
-}
-
-fn scan_unsettled_suffix(
-    config: WalletProjectionLoadConfig<'_>,
-    slice_source: &CanonicalReplaySliceSource<'_>,
-    outpoint_sorter: &ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
-    suffix_state: (
-        &mut ParallelSettledScan,
-        &mut CanonicalBlockFactsSequenceDigestBuilder,
-        &mut RetainedUndo,
-        &mut BlockHashStageSink<'_>,
-    ),
-) -> Result<(), RocksDbWalletError> {
-    let (settled, sequence_digest, retained_undo, block_hash_sink) = suffix_state;
-    let visible_tip = config.replay_fence.replay_tip(slice_source);
-    let Some(suffix_start) = config.settled_tip.height.next() else {
-        return Ok(());
-    };
-    if suffix_start > visible_tip.height {
-        return Ok(());
-    }
-    let mut suffix_writer = outpoint_sorter.writer(NonZeroU32::MIN);
-    let suffix_scan = slice_source
-        .scan_slice(BlockHeightRange::inclusive(
-            suffix_start,
-            visible_tip.height,
-        ))
-        .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
-    for replay in suffix_scan {
-        let replay = replay.map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
-        let block = stage_serial_block(
-            config,
-            replay,
-            &mut settled.first_block,
-            settled.previous_block,
-            sequence_digest,
-            retained_undo,
-            block_hash_sink,
-            &mut suffix_writer,
-            &mut settled.counters,
-        )?;
-        settled.previous_block = Some(block);
-    }
-    suffix_writer.flush()?;
-    Ok(())
 }
 
 #[allow(
@@ -1740,7 +1202,7 @@ fn scan_one_settled_chunk(
         })?;
         digests.push(reference_digest);
         counters.blocks = increment(counters.blocks)?;
-        stage_settled_block_transactions(&facts, block, sink, &mut counters)?;
+        stage_block_transactions(&facts, block, sink, &mut counters)?;
         record_progress(window.progress);
     }
     hashes_writer
@@ -1809,7 +1271,8 @@ fn verify_completed_chunks(
     Ok((first_block, previous_block, counters))
 }
 
-fn stage_settled_block_transactions(
+/// Stages one block's transparent spends and outputs as outpoint events.
+fn stage_block_transactions(
     facts: &CanonicalBlockFacts,
     block: BlockId,
     sink: &mut ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES>,
@@ -1871,106 +1334,6 @@ fn stage_settled_block_transactions(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "serial block staging updates sequence digest, retained undo, block hashes, outpoint sink, and counters together"
-)]
-#[allow(
-    clippy::too_many_lines,
-    reason = "serial block staging keeps input/output validation and undo accounting in one loop"
-)]
-fn stage_serial_block(
-    config: WalletProjectionLoadConfig<'_>,
-    replay: ValidatedCanonicalBlockReplay,
-    first_block: &mut Option<BlockId>,
-    previous_block: Option<BlockId>,
-    sequence_digest: &mut CanonicalBlockFactsSequenceDigestBuilder,
-    retained_undo: &mut RetainedUndo,
-    block_hash_sink: &mut BlockHashStageSink<'_>,
-    sink: &mut ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES>,
-    counters: &mut ScanCounters,
-) -> Result<BlockId, RocksDbWalletError> {
-    let reference_digest = replay.reference_digest();
-    let facts = replay.into_facts();
-    let block = BlockId::new(facts.block_header.height, facts.block_header.block_hash);
-    validate_next_block(
-        config.first_retained_block,
-        previous_block,
-        block,
-        facts.block_header.parent_hash,
-    )?;
-    first_block.get_or_insert(block);
-    block_hash_sink.append_block(block)?;
-    record_progress(config.progress);
-    let source_sequence_digest_before = sequence_digest.clone().finish();
-    sequence_digest.try_append(reference_digest)?;
-    let source_sequence_digest_after = sequence_digest.clone().finish();
-    counters.blocks = increment(counters.blocks)?;
-
-    retained_undo.begin_block(
-        block,
-        facts.block_header.parent_hash,
-        source_sequence_digest_before,
-        source_sequence_digest_after,
-    )?;
-    for (transaction_index, transaction) in facts.transactions.iter().enumerate() {
-        let tx_index_in_block = u32::try_from(transaction_index)
-            .map_err(|_| WalletProjectionContractError::FactIndexOverflow)?;
-        counters.transactions = increment(counters.transactions)?;
-        let transaction_position = WalletStoredTransactionPosition::new(
-            transaction.public_facts.transaction_id,
-            tx_index_in_block,
-            block.height,
-        );
-        for (input_position, input) in transaction.transparent_inputs.iter().enumerate() {
-            let expected_input_index = u32::try_from(input_position)
-                .map_err(|_| WalletProjectionContractError::FactIndexOverflow)?;
-            if input.input_index != expected_input_index {
-                return Err(WalletProjectionContractError::FactIndexMismatch.into());
-            }
-            if input.spent_outpoint.is_coinbase_sentinel() {
-                continue;
-            }
-            let outpoint_key = WalletOutpointKey::new(input.spent_outpoint);
-            sink.push(
-                outpoint_event_key(outpoint_key, SPEND_EVENT_TAG),
-                &encode_spend_trailer(StagedSpend {
-                    spent_at: transaction_position,
-                    input_index: input.input_index,
-                }),
-            )?;
-            counters.staged_spends = increment(counters.staged_spends)?;
-        }
-        for (output_position, output) in transaction.transparent_outputs.iter().enumerate() {
-            let expected_output_index = u32::try_from(output_position)
-                .map_err(|_| WalletProjectionContractError::FactIndexOverflow)?;
-            if output.output_index != expected_output_index {
-                return Err(WalletProjectionContractError::FactIndexMismatch.into());
-            }
-            let outpoint = zinder_core::TransparentOutPoint::new(
-                transaction.public_facts.transaction_id,
-                output.output_index,
-            );
-            let outpoint_key = WalletOutpointKey::new(outpoint);
-            let wallet_output = StoredWalletUnspentOutput::new(
-                outpoint,
-                output.address_script_hash,
-                output.value_zat,
-                output.script_pub_key.clone(),
-                transaction_position,
-            )?;
-            sink.push(
-                outpoint_event_key(outpoint_key, OUTPUT_EVENT_TAG),
-                &wallet_output.encode_value()?,
-            )?;
-            counters.staged_outputs = increment(counters.staged_outputs)?;
-            retained_undo.add_created_outpoint(outpoint_key)?;
-        }
-    }
-    retained_undo.finish_block()?;
-    Ok(block)
-}
-
 #[derive(Default)]
 struct PreparedFamilyFiles {
     paths: Vec<PathBuf>,
@@ -2028,12 +1391,6 @@ struct OutpointDrainShardOutput {
     evidence: WalletProjectionSstEvidence,
 }
 
-enum OutpointShardOutcome {
-    Completed(Box<OutpointDrainShardOutput>),
-    SiblingAborted,
-    Failed(RocksDbWalletError),
-}
-
 struct OutpointDrainSummary {
     unspent_files: PreparedFamilyFiles,
     spent_files: PreparedFamilyFiles,
@@ -2057,7 +1414,6 @@ fn finish_projection_ssts_with_plan(
         first_block,
         tip,
         source_sequence_digest,
-        mut retained_undo,
         scanned_block_count,
         scanned_transaction_count,
         staged_output_count,
@@ -2111,16 +1467,11 @@ fn finish_projection_ssts_with_plan(
         ConstructionAccumulators::start(config.network, config.accumulator_hashing_workers)?;
     accumulators.combine_branch(&block_hash_accumulators)?;
     let branch_pool = accumulators.take_branch_hashing_pool()?;
-    let undo_collector = RetainedUndoCollector::from_retained_undo(&mut retained_undo);
     check_build_cancelled(config.progress)?;
     let outpoint_summary = drain_outpoint_shards(
         config,
         sorted_outpoints,
-        (
-            &address_index_sorter,
-            &address_transaction_sorter,
-            &undo_collector,
-        ),
+        (&address_index_sorter, &address_transaction_sorter),
         branch_pool.as_ref(),
         &mut accumulators,
     )?;
@@ -2137,39 +1488,12 @@ fn finish_projection_ssts_with_plan(
             address_index: address_index_sorter,
             address_transaction: address_transaction_sorter,
         },
-        &undo_collector,
         SecondaryAccumulators {
             branch_pool: branch_pool.as_ref(),
             accumulators: &mut accumulators,
             sst_evidence: &mut sst_evidence,
         },
     )?;
-    undo_collector.apply_collected(&mut retained_undo)?;
-    if let Some(pool) = branch_pool {
-        accumulators.restore_branch_hashing_pool(pool);
-    }
-
-    let step_started = Instant::now();
-    let mut reorg_undo_writer = ordered_writer(
-        config,
-        WalletProjectionRowFamily::ReorgUndo,
-        "wallet-reorg-undo",
-    )?;
-    for mut undo in retained_undo.records {
-        undo.address_transaction_keys.sort_unstable();
-        let key = undo.encode_key();
-        let encoded_value = undo.encode_value()?;
-        append_row(
-            &mut reorg_undo_writer,
-            &mut accumulators,
-            &mut sst_evidence,
-            WalletProjectionRowFamily::ReorgUndo,
-            &key,
-            &encoded_value,
-        )?;
-    }
-    let (reorg_undo_files, reorg_undo_write) = reorg_undo_writer.finish()?;
-    let reorg_undo_write_step = step_started.elapsed();
     let secondary_row_derivation = phase_started.elapsed();
 
     let phase_started = Instant::now();
@@ -2198,10 +1522,9 @@ fn finish_projection_ssts_with_plan(
             TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY,
             PreparedFamilyFiles::from(secondary.address_balance_files),
         ),
-        (
-            REORG_UNDO_COLUMN_FAMILY,
-            PreparedFamilyFiles::from(reorg_undo_files),
-        ),
+        // Settled-prefix builds retain no undo; publication replays the live
+        // tail through the incremental transition, which writes undo rows.
+        (REORG_UNDO_COLUMN_FAMILY, PreparedFamilyFiles::default()),
         (
             BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY,
             PreparedFamilyFiles::from(block_hash_files),
@@ -2229,8 +1552,7 @@ fn finish_projection_ssts_with_plan(
             staged_output_count,
             staged_spend_count,
             historical_prevout_read_count: 0,
-            peak_accounted_reorg_undo_bytes: retained_undo.peak_accounted_bytes,
-            max_accounted_reorg_undo_bytes: retained_undo.max_accounted_bytes,
+            max_accounted_reorg_undo_bytes: config.max_accounted_reorg_undo_bytes,
         },
         phase_durations: WalletProjectionLoadPhaseDurations {
             canonical_scan,
@@ -2243,7 +1565,7 @@ fn finish_projection_ssts_with_plan(
                 address_transaction_sort: secondary.address_transaction_sort,
                 address_transaction_drain: secondary.address_transaction_drain,
                 concurrent_address_derivation: secondary.concurrent_address_derivation,
-                reorg_undo_write: reorg_undo_write_step,
+                reorg_undo_write: Duration::ZERO,
             },
             sst_write: WalletSstWriteDurations {
                 primary_outputs: outpoint_summary
@@ -2253,7 +1575,7 @@ fn finish_projection_ssts_with_plan(
                     .address_index_write
                     .saturating_add(secondary.address_balance_write),
                 address_transaction: secondary.address_transaction_write,
-                reorg_undo: reorg_undo_write,
+                reorg_undo: Duration::ZERO,
             },
             logical_evidence,
         },
@@ -2282,141 +1604,39 @@ fn drain_outpoint_shards(
     secondary_sorters: (
         &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
         &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
-        &RetainedUndoCollector,
     ),
     branch_pool: Option<&crate::accumulator_hashing::BranchHashingPool>,
     accumulators: &mut ConstructionAccumulators,
 ) -> Result<OutpointDrainSummary, RocksDbWalletError> {
     let shards = sorted_outpoints.into_shards();
     let shard_count = shards.len();
+    let branch_hashing = branch_pool.map_or_else(Vec::new, |pool| pool.split_many(shard_count));
     let aborted = AtomicBool::new(false);
-    if shard_count <= 1 {
-        let Some(stream) = shards.into_iter().next() else {
-            return Err(RocksDbWalletError::CanonicalScanWorkerStopped);
-        };
-        let branch_hashing = branch_pool.and_then(|pool| pool.split_many(1).pop().flatten());
-        let output = match drain_single_outpoint_shard(
-            config,
-            stream,
-            OutpointShardSpec {
-                shard_index: 0,
-                shard_count: 1,
-                branch_hashing,
-            },
-            secondary_sorters,
-            &aborted,
-        ) {
-            OutpointShardOutcome::Completed(completed) => *completed,
-            OutpointShardOutcome::Failed(error) => return Err(error),
-            OutpointShardOutcome::SiblingAborted => {
-                return Err(RocksDbWalletError::CanonicalScanWorkerStopped);
-            }
-        };
-        return combine_outpoint_shard_outputs(config, vec![output], accumulators);
-    }
-
-    let branch_hashing = branch_pool.map_or_else(
-        || (0..shard_count).map(|_| None).collect(),
-        |pool| pool.split_many(shard_count),
-    );
-    let outcomes =
-        run_parallel_outpoint_shards(config, shards, secondary_sorters, branch_hashing, &aborted)?;
-    combine_outpoint_shard_outputs(config, outcomes, accumulators)
-}
-
-fn run_parallel_outpoint_shards(
-    config: WalletProjectionLoadConfig<'_>,
-    shards: Vec<SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>>,
-    secondary_sorters: (
-        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
-        &RetainedUndoCollector,
-    ),
-    branch_hashing: Vec<Option<crate::accumulator_hashing::BranchHashingConfig>>,
-    aborted: &AtomicBool,
-) -> Result<Vec<OutpointDrainShardOutput>, RocksDbWalletError> {
-    let shard_count = shards.len();
-    let shard_configs = branch_hashing
-        .into_iter()
-        .chain(std::iter::repeat_with(|| None));
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(shard_count);
-        let mut start_error = None;
-        for (shard_index, (stream, shard_hashing)) in
-            shards.into_iter().zip(shard_configs).enumerate()
-        {
-            match std::thread::Builder::new()
-                .name(format!("zinder-outpoint-{shard_index}"))
-                .spawn_scoped(scope, move || {
-                    drain_single_outpoint_shard(
-                        config,
-                        stream,
-                        OutpointShardSpec {
-                            shard_index,
-                            shard_count,
-                            branch_hashing: shard_hashing,
-                        },
-                        secondary_sorters,
-                        aborted,
-                    )
-                }) {
-                Ok(handle) => handles.push(handle),
-                Err(source) => {
-                    aborted.store(true, Ordering::Release);
-                    start_error = Some(RocksDbWalletError::CanonicalScanThreadUnavailable {
-                        reason: source.to_string(),
-                    });
-                    break;
-                }
-            }
-        }
-        let mut completed = Vec::with_capacity(shard_count);
-        let mut first_error = start_error;
-        let mut worker_stopped = false;
-        for handle in handles {
-            match handle.join() {
-                Ok(OutpointShardOutcome::Completed(output)) => completed.push(*output),
-                Ok(OutpointShardOutcome::Failed(error)) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                Ok(OutpointShardOutcome::SiblingAborted) | Err(_) => worker_stopped = true,
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if worker_stopped {
-            return Err(RocksDbWalletError::CanonicalScanWorkerStopped);
-        }
-        Ok(completed)
-    })
-}
-
-fn drain_single_outpoint_shard(
-    config: WalletProjectionLoadConfig<'_>,
-    stream: SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>,
-    shard_spec: OutpointShardSpec,
-    secondary_sorters: (
-        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
-        &RetainedUndoCollector,
-    ),
-    aborted: &AtomicBool,
-) -> OutpointShardOutcome {
-    let _abort_on_unwind = SetAbortOnUnwind(aborted);
-    if aborted.load(Ordering::Acquire) {
-        return OutpointShardOutcome::SiblingAborted;
-    }
-    match run_outpoint_shard_pipeline(config, stream, shard_spec, secondary_sorters, aborted) {
-        Ok(Some(completed)) => OutpointShardOutcome::Completed(Box::new(completed)),
-        Ok(None) => OutpointShardOutcome::SiblingAborted,
-        Err(error) => {
-            aborted.store(true, Ordering::Release);
-            OutpointShardOutcome::Failed(error)
-        }
-    }
+    let outputs = run_sharded_drain(
+        shards,
+        branch_hashing,
+        &aborted,
+        ShardThreadErrors {
+            thread_name: "zinder-outpoint",
+            unavailable: |reason| RocksDbWalletError::CanonicalScanThreadUnavailable { reason },
+            stopped: || RocksDbWalletError::CanonicalScanWorkerStopped,
+        },
+        |shard_index, stream, branch_hashing| {
+            run_outpoint_shard_pipeline(
+                config,
+                stream,
+                OutpointShardSpec {
+                    shard_index,
+                    shard_count,
+                    branch_hashing,
+                },
+                secondary_sorters,
+                &aborted,
+            )
+        },
+    )?
+    .ok_or(RocksDbWalletError::CanonicalScanWorkerStopped)?;
+    combine_outpoint_shard_outputs(outputs, accumulators)
 }
 
 fn run_outpoint_shard_pipeline(
@@ -2426,7 +1646,6 @@ fn run_outpoint_shard_pipeline(
     secondary_sorters: (
         &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
         &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
-        &RetainedUndoCollector,
     ),
     aborted: &AtomicBool,
 ) -> Result<Option<OutpointDrainShardOutput>, RocksDbWalletError> {
@@ -2435,7 +1654,7 @@ fn run_outpoint_shard_pipeline(
         shard_count,
         branch_hashing,
     } = shard_spec;
-    let (address_index_sorter, address_transaction_sorter, undo_collector) = secondary_sorters;
+    let (address_index_sorter, address_transaction_sorter) = secondary_sorters;
     let shard_staging =
         shard_staging_path(config.staging_path, "outpoint", shard_index, shard_count)?;
     let active_writers = shard_count.saturating_mul(2);
@@ -2472,7 +1691,6 @@ fn run_outpoint_shard_pipeline(
         utxo_count: &mut utxo_count,
         total_value_zat: &mut total_value_zat,
         aborted,
-        undo_collector,
         progress: config.progress,
     };
     if !drain_outpoint_events(&mut stream, &mut targets)? {
@@ -2496,7 +1714,6 @@ fn run_outpoint_shard_pipeline(
 }
 
 fn combine_outpoint_shard_outputs(
-    _config: WalletProjectionLoadConfig<'_>,
     outputs: Vec<OutpointDrainShardOutput>,
     accumulators: &mut ConstructionAccumulators,
 ) -> Result<OutpointDrainSummary, RocksDbWalletError> {
@@ -2590,12 +1807,6 @@ struct SecondaryAddressDerivationArtifacts {
     address_transaction_write: Duration,
 }
 
-enum SecondaryBranchOutcome<T> {
-    Completed(Box<T>),
-    SiblingAborted,
-    Failed(RocksDbWalletError),
-}
-
 struct SetAbortOnUnwind<'a>(&'a AtomicBool);
 
 impl Drop for SetAbortOnUnwind<'_> {
@@ -2604,6 +1815,104 @@ impl Drop for SetAbortOnUnwind<'_> {
             self.0.store(true, Ordering::Release);
         }
     }
+}
+
+/// Runs one drain that returns `Ok(None)` once a sibling sets `aborted`.
+///
+/// It sets `aborted` itself when it fails or unwinds, so its siblings stop at
+/// their next row.
+fn run_abortable<T>(
+    aborted: &AtomicBool,
+    drain: impl FnOnce() -> Result<Option<T>, RocksDbWalletError>,
+) -> Result<Option<T>, RocksDbWalletError> {
+    let _abort_on_unwind = SetAbortOnUnwind(aborted);
+    if aborted.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let outcome = drain();
+    if outcome.is_err() {
+        aborted.store(true, Ordering::Release);
+    }
+    outcome
+}
+
+/// Errors one sharded drain reports for its worker threads.
+#[derive(Clone, Copy)]
+struct ShardThreadErrors {
+    thread_name: &'static str,
+    unavailable: fn(String) -> RocksDbWalletError,
+    stopped: fn() -> RocksDbWalletError,
+}
+
+/// Drains every shard through `drain`, on the calling thread when there is
+/// one shard and on one scoped thread per shard otherwise, and returns the
+/// outputs in shard order.
+///
+/// Shard `i` receives `hashing[i]`, or `None` past its end. The first failure
+/// wins over a shard that stopped because it unwound, which wins over a
+/// sibling abort, reported as `Ok(None)`.
+fn run_sharded_drain<Shard, Hashing, Output>(
+    shards: Vec<Shard>,
+    hashing: Vec<Option<Hashing>>,
+    aborted: &AtomicBool,
+    errors: ShardThreadErrors,
+    drain: impl Fn(usize, Shard, Option<Hashing>) -> Result<Option<Output>, RocksDbWalletError> + Sync,
+) -> Result<Option<Vec<Output>>, RocksDbWalletError>
+where
+    Shard: Send,
+    Hashing: Send,
+    Output: Send,
+{
+    let run_shard = |shard_index: usize, shard: Shard, hashing: Option<Hashing>| {
+        run_abortable(aborted, || drain(shard_index, shard, hashing))
+    };
+    let shard_count = shards.len();
+    let mut hashing = hashing.into_iter().chain(std::iter::repeat_with(|| None));
+    if shard_count <= 1 {
+        let shard = shards.into_iter().next().ok_or_else(errors.stopped)?;
+        let output = run_shard(0, shard, hashing.next().flatten())?;
+        return Ok(output.map(|output| vec![output]));
+    }
+    std::thread::scope(|scope| {
+        let run_shard = &run_shard;
+        let mut handles = Vec::with_capacity(shard_count);
+        let mut first_error = None;
+        for (shard_index, (shard, shard_hashing)) in shards.into_iter().zip(hashing).enumerate() {
+            match std::thread::Builder::new()
+                .name(format!("{}-{shard_index}", errors.thread_name))
+                .spawn_scoped(scope, move || run_shard(shard_index, shard, shard_hashing))
+            {
+                Ok(handle) => handles.push(handle),
+                Err(source) => {
+                    aborted.store(true, Ordering::Release);
+                    first_error = Some((errors.unavailable)(source.to_string()));
+                    break;
+                }
+            }
+        }
+        let mut completed = Vec::with_capacity(handles.len());
+        let mut worker_stopped = false;
+        let mut sibling_aborted = false;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(Some(output))) => completed.push(output),
+                Ok(Ok(None)) => sibling_aborted = true,
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(_) => worker_stopped = true,
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        if worker_stopped {
+            return Err((errors.stopped)());
+        }
+        Ok((!sibling_aborted).then_some(completed))
+    })
 }
 
 struct SecondaryAccumulators<'a> {
@@ -2698,7 +2007,6 @@ struct AddressTxShardSpec {
 fn derive_secondary_address_artifacts(
     config: WalletProjectionLoadConfig<'_>,
     sorters: SecondaryDerivationSorters<'_>,
-    undo_collector: &RetainedUndoCollector,
     shared: SecondaryAccumulators<'_>,
 ) -> Result<SecondaryAddressDerivationArtifacts, RocksDbWalletError> {
     let SecondaryAccumulators {
@@ -2726,7 +2034,6 @@ fn derive_secondary_address_artifacts(
         run_concurrent_secondary_branches(
             config,
             sorters,
-            undo_collector,
             ConcurrentSecondaryHashing {
                 index: index_hashing,
                 tx: tx_hashing,
@@ -2739,7 +2046,6 @@ fn derive_secondary_address_artifacts(
         run_sequential_secondary_branches(
             config,
             sorters,
-            undo_collector,
             (tx_shards_usize, secondary_fan_in),
             &aborted,
         )?
@@ -2771,18 +2077,11 @@ fn derive_secondary_address_artifacts(
 fn run_sequential_secondary_branches(
     config: WalletProjectionLoadConfig<'_>,
     sorters: SecondaryDerivationSorters<'_>,
-    undo_collector: &RetainedUndoCollector,
     tx_budget: (usize, SecondaryPhaseFanIn),
     aborted: &AtomicBool,
-) -> Result<
-    (
-        Box<AddressIndexBranchOutput>,
-        Box<AddressTransactionBranchOutput>,
-    ),
-    RocksDbWalletError,
-> {
+) -> Result<(AddressIndexBranchOutput, AddressTransactionBranchOutput), RocksDbWalletError> {
     let (tx_shards_usize, secondary_fan_in) = tx_budget;
-    let index_branch = match run_address_index_branch(
+    let index_branch = run_address_index_branch(
         config,
         sorters.address_index,
         AddressIndexBranchBudget {
@@ -2791,46 +2090,28 @@ fn run_sequential_secondary_branches(
             merge_fan_in: secondary_fan_in.address_index_per_shard_fan_in,
         },
         aborted,
-    ) {
-        SecondaryBranchOutcome::Completed(completed) => completed,
-        SecondaryBranchOutcome::Failed(error) => return Err(error),
-        SecondaryBranchOutcome::SiblingAborted => {
-            return Err(RocksDbWalletError::SecondaryDerivationWorkerStopped);
-        }
-    };
-    let tx_branch = match run_address_transaction_branch(
+    )?
+    .ok_or(RocksDbWalletError::SecondaryDerivationWorkerStopped)?;
+    let tx_branch = run_address_transaction_branch(
         config,
         sorters.address_transaction,
-        undo_collector,
         AddressTxHashingBudget {
             configs: (0..tx_shards_usize).map(|_| None).collect(),
             active_writers: tx_shards_usize,
             merge_fan_in: secondary_fan_in.address_transaction_per_shard_fan_in,
         },
         aborted,
-    ) {
-        SecondaryBranchOutcome::Completed(completed) => completed,
-        SecondaryBranchOutcome::Failed(error) => return Err(error),
-        SecondaryBranchOutcome::SiblingAborted => {
-            return Err(RocksDbWalletError::SecondaryDerivationWorkerStopped);
-        }
-    };
+    )?
+    .ok_or(RocksDbWalletError::SecondaryDerivationWorkerStopped)?;
     Ok((index_branch, tx_branch))
 }
 
 fn run_concurrent_secondary_branches(
     config: WalletProjectionLoadConfig<'_>,
     sorters: SecondaryDerivationSorters<'_>,
-    undo_collector: &RetainedUndoCollector,
     hashing: ConcurrentSecondaryHashing,
     aborted: &AtomicBool,
-) -> Result<
-    (
-        Box<AddressIndexBranchOutput>,
-        Box<AddressTransactionBranchOutput>,
-    ),
-    RocksDbWalletError,
-> {
+) -> Result<(AddressIndexBranchOutput, AddressTransactionBranchOutput), RocksDbWalletError> {
     let ConcurrentSecondaryHashing {
         index: index_hashing,
         tx: tx_hashing,
@@ -2844,7 +2125,6 @@ fn run_concurrent_secondary_branches(
                 run_address_transaction_branch(
                     config,
                     sorters.address_transaction,
-                    undo_collector,
                     AddressTxHashingBudget {
                         configs: tx_hashing,
                         active_writers,
@@ -2873,26 +2153,18 @@ fn run_concurrent_secondary_branches(
     })
 }
 
+type BranchOutcome<T> = Result<Option<T>, RocksDbWalletError>;
+
+/// Keeps the root failure of either branch over a sibling's resulting stop.
 fn resolve_secondary_branch_outcomes(
-    index_outcome: SecondaryBranchOutcome<AddressIndexBranchOutput>,
-    tx_join: std::thread::Result<SecondaryBranchOutcome<AddressTransactionBranchOutput>>,
-) -> Result<
-    (
-        Box<AddressIndexBranchOutput>,
-        Box<AddressTransactionBranchOutput>,
-    ),
-    RocksDbWalletError,
-> {
+    index_outcome: BranchOutcome<AddressIndexBranchOutput>,
+    tx_join: std::thread::Result<BranchOutcome<AddressTransactionBranchOutput>>,
+) -> Result<(AddressIndexBranchOutput, AddressTransactionBranchOutput), RocksDbWalletError> {
     match (index_outcome, tx_join) {
-        (SecondaryBranchOutcome::Failed(error), _)
-        | (_, Ok(SecondaryBranchOutcome::Failed(error))) => Err(error),
+        (Err(error), _) | (_, Ok(Err(error))) => Err(error),
         (_, Err(_)) => Err(RocksDbWalletError::SecondaryDerivationWorkerStopped),
-        (
-            SecondaryBranchOutcome::Completed(index_branch),
-            Ok(SecondaryBranchOutcome::Completed(tx_branch)),
-        ) => Ok((index_branch, tx_branch)),
-        (SecondaryBranchOutcome::SiblingAborted, Ok(_))
-        | (_, Ok(SecondaryBranchOutcome::SiblingAborted)) => {
+        (Ok(Some(index_branch)), Ok(Ok(Some(tx_branch)))) => Ok((index_branch, tx_branch)),
+        (Ok(None), Ok(Ok(_))) | (_, Ok(Ok(None))) => {
             Err(RocksDbWalletError::SecondaryDerivationWorkerStopped)
         }
     }
@@ -2903,19 +2175,10 @@ fn run_address_index_branch(
     sorter: ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
     budget: AddressIndexBranchBudget,
     aborted: &AtomicBool,
-) -> SecondaryBranchOutcome<AddressIndexBranchOutput> {
-    let _abort_on_unwind = SetAbortOnUnwind(aborted);
-    if aborted.load(Ordering::Acquire) {
-        return SecondaryBranchOutcome::SiblingAborted;
-    }
-    match run_address_index_branch_inner(config, sorter, budget, aborted) {
-        Ok(Some(completed)) => SecondaryBranchOutcome::Completed(Box::new(completed)),
-        Ok(None) => SecondaryBranchOutcome::SiblingAborted,
-        Err(error) => {
-            aborted.store(true, Ordering::Release);
-            SecondaryBranchOutcome::Failed(error)
-        }
-    }
+) -> BranchOutcome<AddressIndexBranchOutput> {
+    run_abortable(aborted, || {
+        run_address_index_branch_inner(config, sorter, budget, aborted)
+    })
 }
 
 fn run_address_index_branch_inner(
@@ -2986,250 +2249,110 @@ fn run_address_index_branch_inner(
     }))
 }
 
-struct AddressTxShardRunMeta {
-    hashing_configs: Vec<Option<crate::accumulator_hashing::BranchHashingConfig>>,
-    active_writers: usize,
-    sort_evidence: VariableValueSortEvidence,
-    sort_durations: VariableValueSortDurations,
-    sort_duration: Duration,
-    drain_started: Instant,
-}
-
 fn run_address_transaction_branch(
     config: WalletProjectionLoadConfig<'_>,
     sorter: ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
-    undo_collector: &RetainedUndoCollector,
     hashing_budget: AddressTxHashingBudget,
     aborted: &AtomicBool,
-) -> SecondaryBranchOutcome<AddressTransactionBranchOutput> {
-    let _abort_on_unwind = SetAbortOnUnwind(aborted);
-    if aborted.load(Ordering::Acquire) {
-        return SecondaryBranchOutcome::SiblingAborted;
-    }
-    let AddressTxHashingBudget {
-        configs: hashing_configs,
-        active_writers,
-        merge_fan_in,
-    } = hashing_budget;
-    let sort_started = Instant::now();
-    let sorted_rows = match sorter.finish_with_per_shard_merge_fan_in(merge_fan_in) {
-        Ok(finished_rows) => finished_rows,
-        Err(error) => {
-            aborted.store(true, Ordering::Release);
-            return SecondaryBranchOutcome::Failed(error.into());
-        }
-    };
-    let sort_evidence = sorted_rows.evidence();
-    let sort_durations = sorted_rows.durations();
-    let sort_duration = sort_started.elapsed();
-    if aborted.load(Ordering::Acquire) {
-        return SecondaryBranchOutcome::SiblingAborted;
-    }
-    let drain_started = Instant::now();
-    let shards = sorted_rows.into_shards();
-    let shard_count = shards.len();
-    if shard_count <= 1 {
-        let Some(stream) = shards.into_iter().next() else {
-            return SecondaryBranchOutcome::Failed(
-                RocksDbWalletError::SecondaryDerivationWorkerStopped,
-            );
-        };
-        let branch_hashing = hashing_configs.into_iter().next().flatten();
-        return match drain_single_address_tx_shard(
-            config,
-            stream,
-            undo_collector,
-            AddressTxShardSpec {
-                shard_index: 0,
-                shard_count: 1,
-                active_writers,
-                branch_hashing,
-            },
-            aborted,
-        ) {
-            SecondaryBranchOutcome::Completed(shard_out) => {
-                let drain_duration = drain_started.elapsed();
-                SecondaryBranchOutcome::Completed(Box::new(AddressTransactionBranchOutput {
-                    sort_evidence,
-                    sort_durations,
-                    sort_duration,
-                    drain_duration,
-                    transaction_files: PreparedFamilyFiles::from(shard_out.transaction_files),
-                    transaction_write: shard_out.transaction_write,
-                    accumulators: shard_out.accumulators,
-                    evidence: shard_out.evidence,
-                }))
-            }
-            SecondaryBranchOutcome::SiblingAborted => SecondaryBranchOutcome::SiblingAborted,
-            SecondaryBranchOutcome::Failed(error) => {
-                aborted.store(true, Ordering::Release);
-                SecondaryBranchOutcome::Failed(error)
-            }
-        };
-    }
-
-    run_parallel_address_tx_shards(
-        config,
-        shards,
-        undo_collector,
-        AddressTxShardRunMeta {
-            hashing_configs,
+) -> BranchOutcome<AddressTransactionBranchOutput> {
+    run_abortable(aborted, || {
+        let AddressTxHashingBudget {
+            configs: hashing_configs,
             active_writers,
+            merge_fan_in,
+        } = hashing_budget;
+        let sort_started = Instant::now();
+        let sorted_rows = sorter.finish_with_per_shard_merge_fan_in(merge_fan_in)?;
+        let sort_evidence = sorted_rows.evidence();
+        let sort_durations = sorted_rows.durations();
+        let sort_duration = sort_started.elapsed();
+        if aborted.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let drain_started = Instant::now();
+        let shards = sorted_rows.into_shards();
+        let shard_count = shards.len();
+        let Some(outputs) = run_sharded_drain(
+            shards,
+            hashing_configs,
+            aborted,
+            ShardThreadErrors {
+                thread_name: "zinder-addr-tx",
+                unavailable: |reason| RocksDbWalletError::SecondaryDerivationThreadUnavailable {
+                    reason,
+                },
+                stopped: || RocksDbWalletError::SecondaryDerivationWorkerStopped,
+            },
+            |shard_index, stream, branch_hashing| {
+                drain_address_tx_shard(
+                    config,
+                    stream,
+                    AddressTxShardSpec {
+                        shard_index,
+                        shard_count,
+                        active_writers,
+                        branch_hashing,
+                    },
+                    aborted,
+                )
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        merge_address_tx_shard_outputs(
+            config,
+            outputs,
             sort_evidence,
             sort_durations,
-            sort_duration,
-            drain_started,
-        },
-        aborted,
-    )
-}
-
-fn run_parallel_address_tx_shards(
-    config: WalletProjectionLoadConfig<'_>,
-    shards: Vec<SortedVariableValues<ADDRESS_TRANSACTION_KEY_BYTES>>,
-    undo_collector: &RetainedUndoCollector,
-    meta: AddressTxShardRunMeta,
-    aborted: &AtomicBool,
-) -> SecondaryBranchOutcome<AddressTransactionBranchOutput> {
-    let shard_count = shards.len();
-    let active_writers = meta.active_writers;
-    let shard_configs = meta
-        .hashing_configs
-        .into_iter()
-        .chain(std::iter::repeat_with(|| None));
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(shard_count);
-        let mut start_error = None;
-        for (shard_index, (stream, branch_hashing)) in
-            shards.into_iter().zip(shard_configs).enumerate()
-        {
-            match std::thread::Builder::new()
-                .name(format!("zinder-addr-tx-{shard_index}"))
-                .spawn_scoped(scope, move || {
-                    drain_single_address_tx_shard(
-                        config,
-                        stream,
-                        undo_collector,
-                        AddressTxShardSpec {
-                            shard_index,
-                            shard_count,
-                            active_writers,
-                            branch_hashing,
-                        },
-                        aborted,
-                    )
-                }) {
-                Ok(handle) => handles.push(handle),
-                Err(source) => {
-                    aborted.store(true, Ordering::Release);
-                    start_error = Some(RocksDbWalletError::SecondaryDerivationThreadUnavailable {
-                        reason: source.to_string(),
-                    });
-                    break;
-                }
-            }
-        }
-        let mut completed = Vec::with_capacity(shard_count);
-        let mut first_error = start_error;
-        let mut sibling_aborted = false;
-        for handle in handles {
-            match handle.join() {
-                Ok(SecondaryBranchOutcome::Completed(output)) => completed.push(*output),
-                Ok(SecondaryBranchOutcome::Failed(error)) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                Ok(SecondaryBranchOutcome::SiblingAborted) => sibling_aborted = true,
-                Err(_) => {
-                    aborted.store(true, Ordering::Release);
-                    if first_error.is_none() {
-                        first_error = Some(RocksDbWalletError::SecondaryDerivationWorkerStopped);
-                    }
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            return SecondaryBranchOutcome::Failed(error);
-        }
-        if sibling_aborted {
-            return SecondaryBranchOutcome::SiblingAborted;
-        }
-        let drain_duration = meta.drain_started.elapsed();
-        match merge_address_tx_shard_outputs(
-            config,
-            completed,
-            meta.sort_evidence,
-            meta.sort_durations,
-            (meta.sort_duration, drain_duration),
-        ) {
-            Ok(merged) => SecondaryBranchOutcome::Completed(Box::new(merged)),
-            Err(error) => {
-                aborted.store(true, Ordering::Release);
-                SecondaryBranchOutcome::Failed(error)
-            }
-        }
+            (sort_duration, drain_started.elapsed()),
+        )
+        .map(Some)
     })
 }
 
-fn drain_single_address_tx_shard(
+fn drain_address_tx_shard(
     config: WalletProjectionLoadConfig<'_>,
     mut stream: SortedVariableValues<ADDRESS_TRANSACTION_KEY_BYTES>,
-    undo_collector: &RetainedUndoCollector,
     shard_spec: AddressTxShardSpec,
     aborted: &AtomicBool,
-) -> SecondaryBranchOutcome<AddressTransactionShardOutput> {
-    let _abort_on_unwind = SetAbortOnUnwind(aborted);
-    if aborted.load(Ordering::Acquire) {
-        return SecondaryBranchOutcome::SiblingAborted;
-    }
+) -> Result<Option<AddressTransactionShardOutput>, RocksDbWalletError> {
     let AddressTxShardSpec {
         shard_index,
         shard_count,
         active_writers,
         branch_hashing,
     } = shard_spec;
-    let outcome = (|| -> Result<Option<AddressTransactionShardOutput>, RocksDbWalletError> {
-        let shard_staging =
-            shard_staging_path(config.staging_path, "address-tx", shard_index, shard_count)?;
-        let mut writer = shard_projection_writer(
-            config,
-            &shard_staging,
-            WalletProjectionRowFamily::TransparentAddressTransaction,
-            "wallet-address-transaction",
-            active_writers,
-        )?;
-        let mut branch_accumulators =
-            ConstructionAccumulators::start_optional_branch(config.network, branch_hashing);
-        let mut branch_evidence = WalletProjectionSstEvidence::default();
-        let mut targets = AddressTransactionTargets {
-            writer: &mut writer,
-            undo_collector,
-            progress: config.progress,
-            accumulators: &mut branch_accumulators,
-            evidence: &mut branch_evidence,
-            aborted,
-        };
-        if !drain_address_transactions(&mut stream, &mut targets)? {
-            return Ok(None);
-        }
-        let finished_accumulators = branch_accumulators.finish_branch()?;
-        let (transaction_files, transaction_write) = writer.finish()?;
-        Ok(Some(AddressTransactionShardOutput {
-            transaction_files,
-            transaction_write,
-            accumulators: finished_accumulators,
-            evidence: branch_evidence,
-        }))
-    })();
-    match outcome {
-        Ok(Some(completed)) => SecondaryBranchOutcome::Completed(Box::new(completed)),
-        Ok(None) => SecondaryBranchOutcome::SiblingAborted,
-        Err(error) => {
-            aborted.store(true, Ordering::Release);
-            SecondaryBranchOutcome::Failed(error)
-        }
+    let shard_staging =
+        shard_staging_path(config.staging_path, "address-tx", shard_index, shard_count)?;
+    let mut writer = shard_projection_writer(
+        config,
+        &shard_staging,
+        WalletProjectionRowFamily::TransparentAddressTransaction,
+        "wallet-address-transaction",
+        active_writers,
+    )?;
+    let mut branch_accumulators =
+        ConstructionAccumulators::start_optional_branch(config.network, branch_hashing);
+    let mut branch_evidence = WalletProjectionSstEvidence::default();
+    let mut targets = AddressTransactionTargets {
+        writer: &mut writer,
+        progress: config.progress,
+        accumulators: &mut branch_accumulators,
+        evidence: &mut branch_evidence,
+        aborted,
+    };
+    if !drain_address_transactions(&mut stream, &mut targets)? {
+        return Ok(None);
     }
+    let finished_accumulators = branch_accumulators.finish_branch()?;
+    let (transaction_files, transaction_write) = writer.finish()?;
+    Ok(Some(AddressTransactionShardOutput {
+        transaction_files,
+        transaction_write,
+        accumulators: finished_accumulators,
+        evidence: branch_evidence,
+    }))
 }
 
 fn merge_address_tx_shard_outputs(
@@ -3293,7 +2416,6 @@ struct OutpointDrainTargets<'a, 'options, 'sorter> {
     utxo_count: &'a mut u64,
     total_value_zat: &'a mut u64,
     aborted: &'a AtomicBool,
-    undo_collector: &'a RetainedUndoCollector,
     progress: Option<&'a BuildProgress<'a>>,
 }
 
@@ -3338,7 +2460,7 @@ fn drain_outpoint_events(
             if !precedes(output.created_at, spend.spent_at) {
                 return Err(WalletProjectionContractError::MissingTransparentPredecessor.into());
             }
-            write_spent_output(outpoint_key, output, spend, targets)?;
+            write_spent_output(outpoint_key, &output, spend, targets)?;
         } else {
             let address_key = WalletAddressUnspentOutputKey::from_parts(
                 output.address_script_hash,
@@ -3370,7 +2492,7 @@ fn drain_outpoint_events(
 
 fn write_spent_output(
     outpoint_key: WalletOutpointKey,
-    output: StoredWalletUnspentOutput,
+    output: &StoredWalletUnspentOutput,
     spend: StagedSpend,
     targets: &mut OutpointDrainTargets<'_, '_, '_>,
 ) -> Result<(), RocksDbWalletError> {
@@ -3380,9 +2502,6 @@ fn write_spent_output(
         spent_output.spent_at,
         targets.address_transaction_writer,
     )?;
-    targets
-        .undo_collector
-        .collect_displaced(output, spend.spent_at.block_height)?;
     let encoded_value = spent_output.encode_value();
     append_row(
         targets.spent_writer,
@@ -3438,7 +2557,6 @@ struct AddressIndexTargets<'a, 'options> {
 
 struct AddressTransactionTargets<'a, 'options> {
     writer: &'a mut TimedSstWriter<'options>,
-    undo_collector: &'a RetainedUndoCollector,
     progress: Option<&'a BuildProgress<'a>>,
     accumulators: &'a mut ConstructionAccumulators,
     evidence: &'a mut WalletProjectionSstEvidence,
@@ -3560,7 +2678,6 @@ fn drain_address_transactions(
         }
         let key = WalletAddressTransactionKey::decode(&first.key)?;
         WalletAddressTransaction::decode_stored_value(key, &canonical_value)?;
-        targets.undo_collector.try_collect(key)?;
         append_row(
             targets.writer,
             targets.accumulators,
@@ -3841,78 +2958,6 @@ mod tests {
                 temporary_files_per_sorter: TEST_TEMPORARY_FILE_BYTES,
             }
         }
-    }
-
-    #[test]
-    fn retained_undo_accounting_bounds_a_thousand_block_unsettled_suffix()
-    -> Result<(), Box<dyn Error>> {
-        const DEPTH: u32 = 1_000;
-        // The projector's default `build.max_accounted_reorg_undo_bytes`.
-        const DEFAULT_UNDO_CAP_BYTES: u64 = 512 * 1024 * 1024;
-        // Created and spent outpoints per block in a transparent-heavy suffix.
-        const OUTPOINTS_PER_BLOCK: u32 = 64;
-        let settled_tip = BlockId::new(BlockHeight::new(10_000), BlockHash::from_bytes([1; 32]));
-        let digest = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-            CanonicalBlockFactsSequenceDigestVersion::V1,
-            1,
-            [2; 32],
-        );
-        let fill = |undo: &mut RetainedUndo, block_count: u32| {
-            for offset in 1..=block_count {
-                let height = BlockHeight::new(settled_tip.height.value() + offset);
-                let hash = BlockHash::from_bytes([u8::try_from(offset % 251).unwrap_or(0); 32]);
-                undo.begin_block(BlockId::new(height, hash), hash, digest, digest)?;
-                for output_index in 0..OUTPOINTS_PER_BLOCK {
-                    let mut transaction_id = [0; 32];
-                    transaction_id[..4].copy_from_slice(&offset.to_be_bytes());
-                    undo.add_created_outpoint(WalletOutpointKey::new(TransparentOutPoint::new(
-                        TransactionId::from_bytes(transaction_id),
-                        output_index,
-                    )))?;
-                }
-                undo.finish_block()?;
-            }
-            Ok::<_, RocksDbWalletError>(())
-        };
-        let per_block_bytes = u64::try_from(
-            size_of::<WalletReorgUndo>()
-                + usize::try_from(OUTPOINTS_PER_BLOCK)? * size_of::<WalletOutpointKey>(),
-        )?;
-        let suffix_bytes = u64::from(DEPTH) * per_block_bytes;
-
-        let mut undo = RetainedUndo::new(DEPTH, settled_tip, DEFAULT_UNDO_CAP_BYTES);
-        fill(&mut undo, DEPTH)?;
-        assert_eq!(undo.records.len(), usize::try_from(DEPTH)?);
-        assert_eq!(undo.accounted_bytes, suffix_bytes);
-        assert_eq!(undo.peak_accounted_bytes, suffix_bytes);
-        assert!(suffix_bytes < DEFAULT_UNDO_CAP_BYTES / 64);
-        let next_height = BlockHeight::new(settled_tip.height.value() + DEPTH + 1);
-        assert!(matches!(
-            undo.begin_block(
-                BlockId::new(next_height, BlockHash::from_bytes([0xfe; 32])),
-                BlockHash::from_bytes([0xfd; 32]),
-                digest,
-                digest,
-            ),
-            Err(RocksDbWalletError::WalletProjectionRebuildRequired { .. })
-        ));
-
-        // A cap below the complete suffix fails closed instead of growing.
-        let mut capped = RetainedUndo::new(DEPTH, settled_tip, suffix_bytes - 1);
-        let error = fill(&mut capped, DEPTH)
-            .err()
-            .ok_or("a suffix above the accounting cap must be refused")?;
-        assert!(
-            matches!(
-                error,
-                RocksDbWalletError::AccountedReorgUndoMemoryLimit {
-                    limit_bytes,
-                    required_bytes,
-                } if limit_bytes == suffix_bytes - 1 && required_bytes == suffix_bytes
-            ),
-            "{error:?}"
-        );
-        Ok(())
     }
 
     #[test]
@@ -4434,7 +3479,6 @@ mod tests {
             accumulator_hashing_workers: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
             scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
             progress: None,
-            replay_fence: &ReplayFence::CanonicalReady,
         }
     }
 
@@ -4803,13 +3847,14 @@ mod tests {
     }
 
     #[test]
-    fn parallel_canonical_scan_matches_serial_with_settled_and_unsettled_suffix()
+    fn parallel_canonical_scan_matches_serial_through_the_settled_checkpoint()
     -> Result<(), Box<dyn Error>> {
         let temporary = TempDir::new()?;
         let blocks = multi_chunk_canonical_blocks();
         let canonical =
             build_ready_test_canonical_store(&temporary.path().join("canonical"), &blocks, 11, 5)?;
         let ready = canonical.ready_evidence();
+        let checkpoint = ready.sequence_checkpoint;
         let options = test_column_family_options();
         let serial_staging = TempDir::new()?;
         let mut serial_config = test_config_with_bounds(
@@ -4817,11 +3862,11 @@ mod tests {
             &options,
             TestByteLimits::default(),
             ready.first_retained_block,
-            ready.sequence_checkpoint.through(),
+            checkpoint.through(),
         );
         serial_config.supported_reorg_depth = 5;
         serial_config.accumulator_hashing_workers = NonZeroU32::MIN;
-        let serial = write_projection_ssts_from_source(serial_config, &canonical)?;
+        let serial = write_projection_ssts_from_source(serial_config, &canonical, checkpoint)?;
 
         for workers in [2_u32, 4, 8] {
             for chunk_blocks in [2_u32, 3, 5] {
@@ -4830,7 +3875,7 @@ mod tests {
                 config.staging_path = staging.path();
                 config.accumulator_hashing_workers = NonZeroU32::new(workers).ok_or("zero")?;
                 config.scan_chunk_blocks = NonZeroU32::new(chunk_blocks).ok_or("zero")?;
-                let parallel = write_projection_ssts_from_source(config, &canonical)?;
+                let parallel = write_projection_ssts_from_source(config, &canonical, checkpoint)?;
                 assert_eq!(parallel.first_block, serial.first_block);
                 assert_eq!(parallel.tip, serial.tip);
                 assert_eq!(
@@ -4846,8 +3891,13 @@ mod tests {
                 assert_eq!(parallel.utxo_summary, serial.utxo_summary);
                 assert_eq!(parallel.counters, serial.counters);
                 assert_eq!(parallel.logical_row_bytes, serial.logical_row_bytes);
+                assert_eq!(parallel.tip, checkpoint.through());
                 assert_eq!(
-                    parallel.row_counts.reorg_undo_count, 3,
+                    parallel.source_sequence_digest,
+                    checkpoint.sequence_digest()
+                );
+                assert_eq!(
+                    parallel.row_counts.reorg_undo_count, 0,
                     "workers={workers} chunk={chunk_blocks}"
                 );
             }
@@ -4886,9 +3936,7 @@ mod tests {
             );
             serial_config.supported_reorg_depth = 5;
             serial_config.accumulator_hashing_workers = NonZeroU32::MIN;
-            let settled_prefix = ReplayFence::SettledPrefix(checkpoint);
-            serial_config.replay_fence = &settled_prefix;
-            let serial = write_projection_ssts_from_source(serial_config, &canonical)?;
+            let serial = write_projection_ssts_from_source(serial_config, &canonical, checkpoint)?;
             assert_eq!(serial.tip, checkpoint.through());
             assert_eq!(serial.source_sequence_digest, checkpoint.sequence_digest());
             assert_eq!(serial.row_counts.reorg_undo_count, 0);
@@ -4899,7 +3947,8 @@ mod tests {
                     config.staging_path = staging.path();
                     config.accumulator_hashing_workers = NonZeroU32::new(workers).ok_or("zero")?;
                     config.scan_chunk_blocks = NonZeroU32::new(chunk_blocks).ok_or("zero")?;
-                    let parallel = write_projection_ssts_from_source(config, &canonical)?;
+                    let parallel =
+                        write_projection_ssts_from_source(config, &canonical, checkpoint)?;
                     assert_eq!(parallel.tip, serial.tip);
                     assert_eq!(
                         parallel.source_sequence_digest,
@@ -4917,16 +3966,14 @@ mod tests {
             let forged = other.settled_prefix_checkpoint(BlockHeight::new(fence_height))?;
             assert_eq!(forged.through(), checkpoint.through());
             assert_ne!(forged.sequence_digest(), checkpoint.sequence_digest());
-            let forged_prefix = ReplayFence::SettledPrefix(forged);
             for workers in [1_u32, 4] {
                 let staging = TempDir::new()?;
                 let mut config = serial_config;
                 config.staging_path = staging.path();
                 config.accumulator_hashing_workers = NonZeroU32::new(workers).ok_or("zero")?;
                 config.scan_chunk_blocks = NonZeroU32::new(2).ok_or("zero")?;
-                config.replay_fence = &forged_prefix;
                 assert!(matches!(
-                    write_projection_ssts_from_source(config, &canonical),
+                    write_projection_ssts_from_source(config, &canonical, forged),
                     Err(RocksDbWalletError::CanonicalSourceFenceMismatch { .. })
                 ));
             }
@@ -4942,6 +3989,7 @@ mod tests {
         let canonical =
             build_ready_test_canonical_store(&temporary.path().join("canonical"), &blocks, 11, 5)?;
         let ready = canonical.ready_evidence();
+        let checkpoint = ready.sequence_checkpoint;
         let options = test_column_family_options();
         for refused_index in [0_usize, 1, 3] {
             let staging = TempDir::new()?;
@@ -4950,13 +3998,13 @@ mod tests {
                 &options,
                 TestByteLimits::default(),
                 ready.first_retained_block,
-                ready.sequence_checkpoint.through(),
+                checkpoint.through(),
             );
             config.supported_reorg_depth = 5;
             config.accumulator_hashing_workers = NonZeroU32::new(4).ok_or("zero")?;
             config.scan_chunk_blocks = NonZeroU32::new(2).ok_or("zero")?;
             REFUSED_CANONICAL_SCAN_THREAD.set(Some(refused_index));
-            let outcome = write_projection_ssts_from_source(config, &canonical);
+            let outcome = write_projection_ssts_from_source(config, &canonical, checkpoint);
             REFUSED_CANONICAL_SCAN_THREAD.set(None);
             assert!(
                 matches!(
@@ -4980,6 +4028,7 @@ mod tests {
         let canonical =
             build_ready_test_canonical_store(&temporary.path().join("canonical"), &blocks, 12, 5)?;
         let ready = canonical.ready_evidence();
+        let checkpoint = ready.sequence_checkpoint;
         let options = test_column_family_options();
         let staging = TempDir::new()?;
         let mut config = test_config_with_bounds(
@@ -4987,13 +4036,13 @@ mod tests {
             &options,
             TestByteLimits::default(),
             ready.first_retained_block,
-            ready.sequence_checkpoint.through(),
+            checkpoint.through(),
         );
         config.supported_reorg_depth = 5;
         config.accumulator_hashing_workers = NonZeroU32::new(2).ok_or("zero")?;
         config.scan_chunk_blocks = NonZeroU32::MIN;
         let _panic_guard = arm_next_window_panic_chunk(0);
-        let outcome = write_projection_ssts_from_source(config, &canonical);
+        let outcome = write_projection_ssts_from_source(config, &canonical, checkpoint);
         assert!(
             matches!(outcome, Err(RocksDbWalletError::CanonicalScanWorkerStopped)),
             "expected CanonicalScanWorkerStopped after worker unwind, got {:?}",
@@ -5014,6 +4063,7 @@ mod tests {
         let canonical =
             build_ready_test_canonical_store(&temporary.path().join("canonical"), &blocks, 12, 5)?;
         let ready = canonical.ready_evidence();
+        let checkpoint = ready.sequence_checkpoint;
         let options = test_column_family_options();
         let limits = TestByteLimits {
             outpoint_sort: 256 * 1024,
@@ -5025,18 +4075,18 @@ mod tests {
             &options,
             limits,
             ready.first_retained_block,
-            ready.sequence_checkpoint.through(),
+            checkpoint.through(),
         );
         serial_config.supported_reorg_depth = 5;
         serial_config.accumulator_hashing_workers = NonZeroU32::MIN;
-        let serial = write_projection_ssts_from_source(serial_config, &canonical)?;
+        let serial = write_projection_ssts_from_source(serial_config, &canonical, checkpoint)?;
 
         let parallel_staging = TempDir::new()?;
         let mut parallel_config = serial_config;
         parallel_config.staging_path = parallel_staging.path();
         parallel_config.accumulator_hashing_workers = NonZeroU32::new(4).ok_or("zero")?;
         parallel_config.scan_chunk_blocks = NonZeroU32::new(3).ok_or("zero")?;
-        let parallel = write_projection_ssts_from_source(parallel_config, &canonical)?;
+        let parallel = write_projection_ssts_from_source(parallel_config, &canonical, checkpoint)?;
         assert_eq!(parallel.projection_digest, serial.projection_digest);
         assert_eq!(
             parallel.projection_accumulator,
@@ -5135,6 +4185,7 @@ mod tests {
         let canonical =
             build_ready_test_canonical_store(&temporary.path().join("canonical"), &blocks, 11, 5)?;
         let ready = canonical.ready_evidence();
+        let checkpoint = ready.sequence_checkpoint;
         let options = test_column_family_options();
         let serial_staging = TempDir::new()?;
         let mut serial_config = test_config_with_bounds(
@@ -5142,19 +4193,19 @@ mod tests {
             &options,
             TestByteLimits::default(),
             ready.first_retained_block,
-            ready.sequence_checkpoint.through(),
+            checkpoint.through(),
         );
         serial_config.supported_reorg_depth = 5;
         serial_config.sst_target_logical_bytes = 256;
         serial_config.accumulator_hashing_workers = NonZeroU32::MIN;
-        let serial = write_projection_ssts_from_source(serial_config, &canonical)?;
+        let serial = write_projection_ssts_from_source(serial_config, &canonical, checkpoint)?;
 
         for workers in [2_u32, 3, 4] {
             let staging = TempDir::new()?;
             let mut config = serial_config;
             config.staging_path = staging.path();
             config.accumulator_hashing_workers = NonZeroU32::new(workers).ok_or("zero")?;
-            let parallel = write_projection_ssts_from_source(config, &canonical)?;
+            let parallel = write_projection_ssts_from_source(config, &canonical, checkpoint)?;
 
             assert_eq!(parallel.projection_digest, serial.projection_digest);
             assert_eq!(
@@ -5242,8 +4293,8 @@ mod tests {
     #[test]
     fn resolve_secondary_branch_outcomes_preserves_root_failure() {
         let index_failed = resolve_secondary_branch_outcomes(
-            SecondaryBranchOutcome::Failed(RocksDbWalletError::EmptyCanonicalHistory),
-            Ok(SecondaryBranchOutcome::SiblingAborted),
+            Err(RocksDbWalletError::EmptyCanonicalHistory),
+            Ok(Ok(None)),
         );
         assert!(matches!(
             index_failed,
@@ -5251,20 +4302,15 @@ mod tests {
         ));
 
         let tx_failed = resolve_secondary_branch_outcomes(
-            SecondaryBranchOutcome::SiblingAborted,
-            Ok(SecondaryBranchOutcome::Failed(
-                RocksDbWalletError::AddressTransactionConflict,
-            )),
+            Ok(None),
+            Ok(Err(RocksDbWalletError::AddressTransactionConflict)),
         );
         assert!(matches!(
             tx_failed,
             Err(RocksDbWalletError::AddressTransactionConflict)
         ));
 
-        let tx_stopped = resolve_secondary_branch_outcomes(
-            SecondaryBranchOutcome::SiblingAborted,
-            Err(Box::new(())),
-        );
+        let tx_stopped = resolve_secondary_branch_outcomes(Ok(None), Err(Box::new(())));
         assert!(matches!(
             tx_stopped,
             Err(RocksDbWalletError::SecondaryDerivationWorkerStopped)
@@ -5278,8 +4324,8 @@ mod tests {
         let tx_low = TransactionId::from_bytes([0x01; 32]);
         let tx_mid = TransactionId::from_bytes([0x82; 32]);
         let tx_high = TransactionId::from_bytes([0xfe; 32]);
-        let tx_unsettled = TransactionId::from_bytes([0x40; 32]);
-        let tx_spend_unsettled = TransactionId::from_bytes([0xc0; 32]);
+        let tx_late = TransactionId::from_bytes([0x40; 32]);
+        let tx_spend_late = TransactionId::from_bytes([0xc0; 32]);
         vec![
             block_facts(
                 1,
@@ -5319,7 +4365,7 @@ mod tests {
                 [0xc2; 32],
                 [0xc3; 32],
                 vec![transaction_facts(
-                    tx_unsettled,
+                    tx_late,
                     Vec::new(),
                     vec![TransparentOutputFact::new(0, 50, [0x55], addr_high)],
                 )],
@@ -5329,7 +4375,7 @@ mod tests {
                 [0xc3; 32],
                 [0xc4; 32],
                 vec![transaction_facts(
-                    tx_spend_unsettled,
+                    tx_spend_late,
                     vec![TransparentInputFact::new(
                         0,
                         TransparentOutPoint::new(tx_high, 0),
@@ -5353,10 +4399,7 @@ mod tests {
         assert_eq!(sharded.row_counts, serial.row_counts);
         assert_eq!(sharded.utxo_summary, serial.utxo_summary);
         assert_eq!(sharded.logical_row_bytes, serial.logical_row_bytes);
-        assert_eq!(
-            sharded.counters.peak_accounted_reorg_undo_bytes,
-            serial.counters.peak_accounted_reorg_undo_bytes
-        );
+        assert_eq!(sharded.counters, serial.counters);
         assert_eq!(sharded.families.len(), serial.families.len());
         for (serial_family, sharded_family) in serial.families.iter().zip(sharded.families.iter()) {
             assert_eq!(serial_family.name, sharded_family.name);
@@ -5395,7 +4438,7 @@ mod tests {
         let options = test_column_family_options();
         let blocks = sharded_parity_test_blocks();
         let first = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0xc1; 32]));
-        let settled_tip = BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([0xc2; 32]));
+        let settled_tip = BlockId::new(BlockHeight::new(4), BlockHash::from_bytes([0xc4; 32]));
         let mut serial_cfg = test_config_with_bounds(
             temporary.path(),
             &options,
@@ -5412,7 +4455,6 @@ mod tests {
                 serial_cfg.max_outpoint_sort_memory_bytes,
                 serial_cfg.max_secondary_sort_memory_bytes_per_sorter,
                 active_merge_fan_in(),
-                Some(NonZeroU32::MIN),
             ),
         )?;
 
@@ -5430,35 +4472,45 @@ mod tests {
             sharded_cfg.supported_reorg_depth = 5;
             sharded_cfg.accumulator_hashing_workers =
                 NonZeroU32::new(4).ok_or("nonzero workers")?;
-            let plan = resolve_build_shard_plan_for(
-                sharded_cfg.accumulator_hashing_workers,
-                sharded_cfg.max_outpoint_sort_memory_bytes,
-                sharded_cfg.max_secondary_sort_memory_bytes_per_sorter,
-                active_merge_fan_in(),
-                Some(forced),
-            );
             let sharded = write_projection_ssts_with_plan(
                 sharded_cfg,
                 canonical_scan(validated_replays(&blocks)?),
-                plan,
+                forced_shard_plan(forced),
             )?;
             assert_prepared_load_ingests_match_serial(&serial, &sharded, shard_target)?;
         }
         Ok(())
     }
 
+    /// Every drain stage uses the same shard count, so the sharded drains
+    /// run without the automatic plan's memory and fan-in clamps.
+    const fn forced_shard_plan(shards: NonZeroU32) -> BuildShardPlan {
+        BuildShardPlan {
+            outpoint_shards: shards,
+            address_index_push_shards: shards,
+            address_transaction_shards: shards,
+            overlap_secondary: true,
+        }
+    }
+
     fn assert_total_secondary_fan_in(
         plan: BuildShardPlan,
         active_fan_in: usize,
     ) -> Result<(), Box<dyn Error>> {
+        let fan_in = resolve_secondary_phase_fan_in(
+            plan.address_index_push_shards,
+            plan.address_transaction_shards,
+            plan.overlap_secondary,
+            active_fan_in,
+        )?;
         let idx_readers = usize::try_from(plan.address_index_push_shards.get())?;
         let tx_readers = usize::try_from(plan.address_transaction_shards.get())?;
-        let total = if plan.overlap_secondary {
-            idx_readers * plan.address_index_per_shard_fan_in
-                + tx_readers * plan.address_transaction_per_shard_fan_in
+        let total = if fan_in.overlap_secondary {
+            idx_readers * fan_in.address_index_per_shard_fan_in
+                + tx_readers * fan_in.address_transaction_per_shard_fan_in
         } else {
-            (idx_readers * plan.address_index_per_shard_fan_in)
-                .max(tx_readers * plan.address_transaction_per_shard_fan_in)
+            (idx_readers * fan_in.address_index_per_shard_fan_in)
+                .max(tx_readers * fan_in.address_transaction_per_shard_fan_in)
         };
         assert!(
             total <= active_fan_in,
@@ -5475,7 +4527,7 @@ mod tests {
         let workers_eight = NonZeroU32::new(8).ok_or("nonzero")?;
         let workers_one = NonZeroU32::MIN;
 
-        let sync_plan = resolve_build_shard_plan_for(workers_one, 4 * GIB, GIB, 256, None);
+        let sync_plan = resolve_build_shard_plan_for(workers_one, 4 * GIB, GIB, 256);
         assert_eq!(sync_plan.outpoint_shards.get(), 1);
         assert_eq!(sync_plan.address_transaction_shards.get(), 1);
         assert!(!sync_plan.overlap_secondary);
@@ -5487,7 +4539,7 @@ mod tests {
         // 2 GiB container clamps shards safely below MIN_PRODUCTION_SHARD_SORT_MEMORY_BYTES.
         let out_2g = scaled_budget(2 * GIB, 40, 64 * MIB, 4 * GIB);
         let sec_2g = scaled_budget(2 * GIB, 10, 32 * MIB, GIB);
-        let plan_2g = resolve_build_shard_plan_for(workers_eight, out_2g, sec_2g, 256, None);
+        let plan_2g = resolve_build_shard_plan_for(workers_eight, out_2g, sec_2g, 256);
         assert_eq!(plan_2g.outpoint_shards.get(), 3);
         assert_eq!(plan_2g.address_transaction_shards.get(), 1);
         assert!(plan_2g.overlap_secondary);
@@ -5497,7 +4549,7 @@ mod tests {
         for container in [6 * GIB, 10 * GIB] {
             let out_mem = scaled_budget(container, 40, 64 * MIB, 4 * GIB);
             let sec_mem = scaled_budget(container, 10, 32 * MIB, GIB);
-            let plan = resolve_build_shard_plan_for(workers_eight, out_mem, sec_mem, 256, None);
+            let plan = resolve_build_shard_plan_for(workers_eight, out_mem, sec_mem, 256);
             assert!(plan.outpoint_shards.get() <= MAX_KEY_PREFIX_DRAIN_SHARDS);
             assert!(plan.address_transaction_shards.get() <= MAX_KEY_PREFIX_DRAIN_SHARDS);
             assert!(
@@ -5507,16 +4559,15 @@ mod tests {
             assert_total_secondary_fan_in(plan, 256)?;
         }
 
-        // Low NOFILE budget and forced shard overrides bound concurrent readers strictly <= safe_fan_in.
-        let tight_nofile = resolve_build_shard_plan_for(workers_eight, 4 * GIB, GIB, 6, None);
+        // A low NOFILE budget bounds concurrent readers to at most safe_fan_in.
+        let tight_nofile = resolve_build_shard_plan_for(workers_eight, 4 * GIB, GIB, 6);
         assert_eq!(tight_nofile.outpoint_shards.get(), 1);
         assert_eq!(tight_nofile.address_index_push_shards.get(), 1);
         assert_eq!(tight_nofile.address_transaction_shards.get(), 1);
         assert_total_secondary_fan_in(tight_nofile, 6)?;
 
-        let capped_override =
-            resolve_build_shard_plan_for(workers_eight, 4 * GIB, GIB, 16, Some(workers_eight));
-        assert_total_secondary_fan_in(capped_override, 16)?;
+        let small_fan_in = resolve_build_shard_plan_for(workers_eight, 4 * GIB, GIB, 16);
+        assert_total_secondary_fan_in(small_fan_in, 16)?;
 
         // Cumulative SST pipeline queue stays <= 16 MiB across any writer count.
         for open_writers in [1_usize, 2, 4, 8, 16, 64] {
@@ -5619,25 +4670,18 @@ mod tests {
                 .map_err(|err| Box::new(err) as Box<dyn Error>)
         };
 
-        let serial_plan = resolve_build_shard_plan_for(
-            NonZeroU32::MIN,
-            4 * GIB,
-            GIB,
-            initial_fan_in,
-            Some(NonZeroU32::MIN),
-        );
+        let serial_plan =
+            resolve_build_shard_plan_for(NonZeroU32::MIN, 4 * GIB, GIB, initial_fan_in);
         let serial = run_with_plan("serial", NonZeroU32::MIN, serial_plan)?;
         assert!(serial.outpoint_sort_evidence.initial_run_count >= 16);
 
         let w_four = NonZeroU32::new(4).ok_or("nonzero workers")?;
-        let prod_plan = resolve_build_shard_plan_for(w_four, 4 * GIB, GIB, initial_fan_in, None);
+        let prod_plan = resolve_build_shard_plan_for(w_four, 4 * GIB, GIB, initial_fan_in);
         let prod = run_with_plan("prod", w_four, prod_plan)?;
         assert_eq!(prod.projection_digest, serial.projection_digest);
 
         let three = NonZeroU32::new(3).ok_or("nonzero shards")?;
-        let sharded_plan =
-            resolve_build_shard_plan_for(w_four, 4 * GIB, GIB, initial_fan_in, Some(three));
-        let sharded = run_with_plan("sharded", w_four, sharded_plan)?;
+        let sharded = run_with_plan("sharded", w_four, forced_shard_plan(three))?;
         assert_eq!(sharded.projection_digest, serial.projection_digest);
         Ok(())
     }
@@ -5667,140 +4711,6 @@ mod tests {
             .status()?;
         assert!(status.success(), "child process failed with {status}");
         Ok(())
-    }
-
-    fn build_test_retained_undo_suffix(
-        settled_tip: BlockId,
-        limit_bytes: u64,
-    ) -> Result<RetainedUndo, Box<dyn Error>> {
-        let digest = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-            CanonicalBlockFactsSequenceDigestVersion::V1,
-            1,
-            [2; 32],
-        );
-        let mut undo = RetainedUndo::new(4, settled_tip, limit_bytes);
-        for offset in 1..=4_u32 {
-            let height = BlockHeight::new(settled_tip.height.value() + offset);
-            let hash = BlockHash::from_bytes([u8::try_from(offset)?; 32]);
-            undo.begin_block(BlockId::new(height, hash), hash, digest, digest)?;
-            undo.finish_block()?;
-        }
-        Ok(undo)
-    }
-
-    fn assert_tight_undo_collector_budget_clamp_and_refusal(
-        settled_tip: BlockId,
-        key_bytes: u64,
-    ) -> Result<(), Box<dyn Error>> {
-        let base_only = 4 * u64::try_from(size_of::<WalletReorgUndo>())?;
-        let tight_limit = base_only + 3 * key_bytes;
-        let mut tight_retained = build_test_retained_undo_suffix(settled_tip, tight_limit)?;
-        let tight_collector = RetainedUndoCollector::from_retained_undo(&mut tight_retained);
-        let height = BlockHeight::new(settled_tip.height.value() + 1);
-        for seq in 0..3_u32 {
-            tight_collector.try_collect(WalletAddressTransactionKey::new(
-                TransparentAddressScriptHash::from_bytes([0x44; 32]),
-                height,
-                seq,
-            ))?;
-        }
-        {
-            let first_slot = tight_collector.slots[0].lock();
-            assert_eq!(first_slot.len(), 3);
-            assert_eq!(first_slot.capacity(), 3);
-        }
-        assert_eq!(
-            tight_collector.accounted_bytes.load(Ordering::Acquire),
-            tight_limit
-        );
-        let refused = tight_collector.try_collect(WalletAddressTransactionKey::new(
-            TransparentAddressScriptHash::from_bytes([0x44; 32]),
-            height,
-            3,
-        ));
-        assert!(matches!(
-            refused,
-            Err(RocksDbWalletError::AccountedReorgUndoMemoryLimit {
-                limit_bytes,
-                required_bytes,
-            }) if limit_bytes == tight_limit && required_bytes == tight_limit + key_bytes
-        ));
-        let first_slot = tight_collector.slots[0].lock();
-        assert_eq!(first_slot.len(), 3);
-        assert_eq!(first_slot.capacity(), 3);
-        drop(first_slot);
-        tight_collector.apply_collected(&mut tight_retained)?;
-        assert_eq!(tight_retained.peak_accounted_bytes, tight_limit);
-        Ok(())
-    }
-
-    #[test]
-    fn retained_undo_collector_accounts_capacity_without_overlap() -> Result<(), Box<dyn Error>> {
-        let settled_tip = BlockId::new(BlockHeight::new(100), BlockHash::from_bytes([1; 32]));
-        let mut retained = build_test_retained_undo_suffix(settled_tip, 1024 * 1024)?;
-        let base_bytes = retained.accounted_bytes;
-        let collector = RetainedUndoCollector::from_retained_undo(&mut retained);
-        let key_bytes = u64::try_from(size_of::<WalletAddressTransactionKey>())?;
-
-        std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
-            let mut handles = Vec::new();
-            for worker_id in 0..4_u32 {
-                let collector_ref = &collector;
-                handles.push(scope.spawn(move || -> Result<(), RocksDbWalletError> {
-                    for offset in 1..=4_u32 {
-                        let height = BlockHeight::new(settled_tip.height.value() + offset);
-                        for seq in 0..10_u32 {
-                            let tx_index = worker_id * 10 + seq;
-                            let mut addr = [0_u8; 32];
-                            addr[0] = u8::try_from(offset).unwrap_or(0);
-                            addr[1] = u8::try_from(worker_id).unwrap_or(0);
-                            collector_ref.try_collect(WalletAddressTransactionKey::new(
-                                TransparentAddressScriptHash::from_bytes(addr),
-                                height,
-                                tx_index,
-                            ))?;
-                        }
-                    }
-                    collector_ref.try_collect(WalletAddressTransactionKey::new(
-                        TransparentAddressScriptHash::from_bytes([0xff; 32]),
-                        settled_tip.height,
-                        worker_id,
-                    ))
-                }));
-            }
-            for handle in handles {
-                handle.join().map_err(|_| "collector worker panicked")??;
-            }
-            Ok(())
-        })?;
-
-        let mut slot_cap_bytes = 0_u64;
-        let mut slot_layouts = Vec::with_capacity(collector.slots.len());
-        for slot_lock in &collector.slots {
-            let slot = slot_lock.lock();
-            slot_cap_bytes =
-                slot_cap_bytes.saturating_add(u64::try_from(slot.capacity())? * key_bytes);
-            slot_layouts.push((slot.as_ptr(), slot.len(), slot.capacity()));
-        }
-        assert_eq!(
-            collector.accounted_bytes.load(Ordering::Acquire),
-            base_bytes + slot_cap_bytes
-        );
-        let peak_before_apply = collector.peak_accounted_bytes.load(Ordering::Acquire);
-        assert_eq!(peak_before_apply, base_bytes + slot_cap_bytes);
-        assert!(peak_before_apply <= retained.max_accounted_bytes);
-
-        collector.apply_collected(&mut retained)?;
-        assert_eq!(retained.peak_accounted_bytes, peak_before_apply);
-        assert_eq!(retained.accounted_bytes, base_bytes + slot_cap_bytes);
-        for (undo, (ptr, len, cap)) in retained.records.iter().zip(slot_layouts) {
-            assert_eq!(undo.address_transaction_keys.as_ptr(), ptr);
-            assert_eq!(undo.address_transaction_keys.len(), len);
-            assert_eq!(undo.address_transaction_keys.capacity(), cap);
-            assert_eq!(len, 40);
-        }
-
-        assert_tight_undo_collector_budget_clamp_and_refusal(settled_tip, key_bytes)
     }
 
     #[test]
@@ -5859,11 +4769,10 @@ mod tests {
         .finish();
         let scan_started = Instant::now();
         let completed = finish_canonical_scan(
-            CanonicalScanOutcome {
+            &CanonicalScanOutcome {
                 first_block: first,
                 tip: settled_tip,
                 source_sequence_digest: digest,
-                retained_undo: RetainedUndo::new(0, settled_tip, TEST_REORG_UNDO_BYTES),
                 counters: ScanCounters::default(),
                 scan_started,
             },
