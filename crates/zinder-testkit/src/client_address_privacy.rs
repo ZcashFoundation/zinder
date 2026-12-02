@@ -261,7 +261,7 @@ fn label_values(sample: &str) -> Vec<&str> {
 pub enum RequestParameter {
     /// A height or range bound, matched as a whole number token anywhere in a
     /// value, so `103`, `height=103`, `BlockHeight(103)`, and `103..107` all
-    /// carry 103. See [`number_tokens`] for what counts as a token.
+    /// carry 103, while `1103`, `0x103`, and `1.103ms` do not.
     Height(u64),
     /// A transaction ID, address, or script, matched anywhere in a value.
     Text(String),
@@ -303,10 +303,12 @@ fn number_tokens(recorded: &str) -> impl Iterator<Item = &str> {
     };
     let mut tokens = Vec::new();
     let mut begin = 0;
-    for (index, byte) in bytes.iter().copied().enumerate() {
-        if !joins(index, byte) {
+    // Step by character, so a split never falls inside a multi-byte one.
+    for (index, character) in recorded.char_indices() {
+        let joined = u8::try_from(character).is_ok_and(|byte| joins(index, byte));
+        if !joined {
             tokens.push(&recorded[begin..index]);
-            begin = index + 1;
+            begin = index + character.len_utf8();
         }
     }
     tokens.push(&recorded[begin..]);
@@ -481,4 +483,15 @@ mod tests {
         }
         assert!(RequestParameter::Text("ab".to_owned()).is_in("xaby"));
     }
+
+    #[test]
+    fn a_height_matches_beside_non_ascii_text() {
+        let height = RequestParameter::Height(103);
+        assert!(height.is_in("é height=103"));
+        assert!(height.is_in("hauteur demandée: 103 ✓"));
+        assert!(height.is_in("103é"));
+        assert!(!height.is_in("é1103"));
+        assert!(!height.is_in("ü1.103ms"));
+    }
+
 }
