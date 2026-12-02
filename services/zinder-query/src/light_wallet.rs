@@ -10,9 +10,10 @@ use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
 use zinder_store::BlockHashLookup;
 
 use crate::{
-    CanonicalReader, QueryError, RocksDbCanonicalReader, ServedTreeStateHex, SubtreeRoots,
-    TreeState,
+    CanonicalReader, IntoArcServedReader, QueryError, ServedCanonicalReader, ServedTreeStateHex,
+    SubtreeRoots, TreeState,
     broadcast_byte_budget::BroadcastByteBudget,
+    served_canonical_reader::WeakServedReader,
     tree_state_replay_limit::{
         ReaderGeneration, ReadyState, ReplayKey, Selection, TreeStateReplayLimit,
         read_missing_height,
@@ -21,6 +22,24 @@ use crate::{
         canonical_latest_tree_state_checkpoint, canonical_subtree_roots, tree_state_response,
     },
 };
+
+/// Exposes a borrowed [`CanonicalReader`] across direct references and `Arc` handles.
+pub trait AsCanonicalReader {
+    /// Borrows the underlying canonical reader as a trait object.
+    fn as_canonical_reader(&self) -> &dyn CanonicalReader;
+}
+
+impl<T: CanonicalReader> AsCanonicalReader for T {
+    fn as_canonical_reader(&self) -> &dyn CanonicalReader {
+        self
+    }
+}
+
+impl<T: CanonicalReader> AsCanonicalReader for Arc<T> {
+    fn as_canonical_reader(&self) -> &dyn CanonicalReader {
+        self.as_ref()
+    }
+}
 
 /// The canonical fence and upgrade schedule of one captured reader, which a
 /// forwarded read requires the node to serve.
@@ -36,13 +55,14 @@ impl VerifiedNodeTarget {
     ///
     /// Returns [`SourceError::SourceProtocolMismatch`] when the reader has no
     /// writer-admitted upgrade schedule.
-    pub fn of(reader: &RocksDbCanonicalReader) -> Result<Self, SourceError> {
-        crate::node_broadcast::VerificationTarget::from_canonical(reader).map(Self)
+    pub fn of<R: AsCanonicalReader + ?Sized>(reader: &R) -> Result<Self, SourceError> {
+        crate::node_broadcast::VerificationTarget::from_canonical(reader.as_canonical_reader())
+            .map(Self)
     }
 }
 
-type ReaderCapture = Arc<dyn Fn() -> Arc<RocksDbCanonicalReader> + Send + Sync>;
-type CurrentReaderCheck = Arc<dyn Fn(&Arc<RocksDbCanonicalReader>) -> bool + Send + Sync>;
+type ReaderCapture = Arc<dyn Fn() -> Arc<ServedCanonicalReader> + Send + Sync>;
+type CurrentReaderCheck = Arc<dyn Fn(&Arc<ServedCanonicalReader>) -> bool + Send + Sync>;
 
 /// Reads for a node-backed lightwalletd server with one canonical store and one node.
 #[derive(Clone)]
@@ -57,14 +77,14 @@ pub struct LightWalletNodeQuery {
 impl LightWalletNodeQuery {
     /// Uses the primary node for forwarding and the wallet replay bounds for canonical reads.
     #[must_use]
-    pub fn new(
-        capture: impl Fn() -> Arc<RocksDbCanonicalReader> + Send + Sync + 'static,
+    pub fn new<R: IntoArcServedReader + 'static>(
+        capture: impl Fn() -> R + Send + Sync + 'static,
         source: ZebraJsonRpcSource,
         wait: Duration,
         waiters_per_slot: NonZeroU32,
     ) -> Self {
         Self {
-            capture: Arc::new(capture),
+            capture: Arc::new(move || capture().into_arc_served_reader()),
             is_current: None,
             source,
             verification: Arc::default(),
@@ -79,7 +99,7 @@ impl LightWalletNodeQuery {
     #[must_use]
     pub fn with_current_reader_check(
         mut self,
-        is_current: impl Fn(&Arc<RocksDbCanonicalReader>) -> bool + Send + Sync + 'static,
+        is_current: impl Fn(&Arc<ServedCanonicalReader>) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.is_current = Some(Arc::new(is_current));
         self
@@ -236,14 +256,13 @@ impl LightWalletNodeQuery {
 
     fn live_generation(
         &self,
-        reader: &Arc<RocksDbCanonicalReader>,
-    ) -> (std::sync::Weak<RocksDbCanonicalReader>, ReaderGeneration) {
-        let generation = Arc::downgrade(reader);
+        reader: &ServedCanonicalReader,
+    ) -> (WeakServedReader, ReaderGeneration) {
+        let generation = reader.downgrade_generation();
         let capture = Arc::clone(&self.capture);
         let weak_for_check = generation.clone();
-        let cache_generation = ReaderGeneration::live(&generation, move || {
-            std::sync::Weak::ptr_eq(&weak_for_check, &Arc::downgrade(&capture()))
-        });
+        let cache_generation =
+            reader.live_generation(move || weak_for_check.same_generation(&capture()));
         (generation, cache_generation)
     }
 
@@ -251,13 +270,13 @@ impl LightWalletNodeQuery {
         &self,
         height: BlockHeight,
         visible_tip_height: BlockHeight,
-        reader: &Arc<RocksDbCanonicalReader>,
+        reader: &Arc<ServedCanonicalReader>,
     ) -> Option<ReadyState> {
         self.replays
-            .cached_for_reader(height, visible_tip_height, reader)
+            .cached_for_generation_addr(height, visible_tip_height, reader.generation_addr())
             .filter(|_| {
                 self.is_current.as_ref().map_or_else(
-                    || Arc::ptr_eq(reader, &(self.capture)()),
+                    || reader.same_generation(&(self.capture)()),
                     |check| check(reader),
                 )
             })
@@ -265,7 +284,7 @@ impl LightWalletNodeQuery {
 
     async fn ready_or_select(
         &self,
-        reader: &Arc<RocksDbCanonicalReader>,
+        reader: &Arc<ServedCanonicalReader>,
         (key, cache_generation): (&ReplayKey, &ReaderGeneration),
         request_deadline: tokio::time::Instant,
         carried: &mut Option<crate::tree_state_replay_limit::TakeReplayPermit>,
@@ -301,9 +320,10 @@ impl LightWalletNodeQuery {
     /// `GetTreeState`, reusing pre-encoded hex strings on settled cache hits.
     pub async fn tree_state_hex(
         &self,
-        reader: Arc<RocksDbCanonicalReader>,
+        reader: impl IntoArcServedReader,
         height: Option<BlockHeight>,
     ) -> Result<ServedTreeStateHex, QueryError> {
+        let reader = reader.into_arc_served_reader();
         if let Some(height) = height {
             let epoch = reader.chain_epoch();
             if let Some(ready) =
@@ -319,9 +339,10 @@ impl LightWalletNodeQuery {
     /// Reads a stored or reconstructed frontier at a height, or the latest checkpoint when unset.
     pub async fn tree_state(
         &self,
-        mut reader: Arc<RocksDbCanonicalReader>,
+        reader: impl IntoArcServedReader,
         height: Option<BlockHeight>,
     ) -> Result<TreeState, QueryError> {
+        let mut reader = reader.into_arc_served_reader();
         let Some(height) = height else {
             return latest_checkpoint(reader.as_ref()).await;
         };
@@ -352,7 +373,7 @@ impl LightWalletNodeQuery {
             let subscription = match selected {
                 Selection::Ready(state) => {
                     let current = (self.capture)();
-                    if !retains_block(&current, epoch, expected).await? {
+                    if !retains_block(current.as_ref(), epoch, expected).await? {
                         return Err(QueryError::BlockNotInBestChain);
                     }
                     if ReplayKey::new(height, current.as_ref()) == key {
@@ -366,10 +387,10 @@ impl LightWalletNodeQuery {
             drop(reader);
             let slot = subscription.admit(&self.replays).await?;
             reader = (self.capture)();
-            if !generation.ptr_eq(&Arc::downgrade(&reader)) {
+            if !generation.same_generation(&reader) {
                 carried = subscription.carry(&slot);
                 drop((subscription, slot));
-                if !retains_block(&reader, epoch, expected).await? {
+                if !retains_block(reader.as_ref(), epoch, expected).await? {
                     return Err(QueryError::BlockNotInBestChain);
                 }
                 continue;
@@ -395,7 +416,7 @@ impl LightWalletNodeQuery {
         crate::validate_subtree_root_range(range)?;
         let reader = (self.capture)();
         let initial_tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
-        if !retains_block(&reader, epoch, initial_tip).await? {
+        if !retains_block(reader.as_ref(), epoch, initial_tip).await? {
             return Err(QueryError::ChainEpochPinUnavailable {
                 chain_epoch_id: epoch.id,
             });
@@ -404,7 +425,7 @@ impl LightWalletNodeQuery {
     }
 }
 
-async fn latest_checkpoint(reader: &RocksDbCanonicalReader) -> Result<TreeState, QueryError> {
+async fn latest_checkpoint(reader: &ServedCanonicalReader) -> Result<TreeState, QueryError> {
     let epoch = reader.chain_epoch();
     let checkpoint =
         canonical_latest_tree_state_checkpoint(reader, epoch.visible_tip_height).await?;
@@ -412,7 +433,7 @@ async fn latest_checkpoint(reader: &RocksDbCanonicalReader) -> Result<TreeState,
 }
 
 async fn retains_block(
-    reader: &RocksDbCanonicalReader,
+    reader: &ServedCanonicalReader,
     captured_epoch: ChainEpoch,
     block: BlockId,
 ) -> Result<bool, QueryError> {

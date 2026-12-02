@@ -28,3 +28,8 @@ docs/prd/
 # Python bytecode written when repository scripts run.
 __pycache__/
 *.py[cod]
+
+# Cloudflare Wrangler local cache and isolated deploy worker packages.
+.wrangler/
+deploy/cloudflare/.wrangler/
+deploy/cloudflare/node_modules/

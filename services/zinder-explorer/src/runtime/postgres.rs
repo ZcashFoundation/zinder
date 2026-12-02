@@ -1,0 +1,343 @@
+//! PostgreSQL + object-storage canonical serving runtime for `zinder-explorer`.
+
+use std::{sync::Arc, time::Duration};
+
+use arc_swap::ArcSwapOption;
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+use zinder_core::{BlockHash, ChainEpochId, wire::encode_zinder_native_chain_name};
+use zinder_postgres::{
+    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
+    PostgresStoreError, PostgresWriterFenceStatus,
+};
+use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
+use zinder_query::{
+    CanonicalReader, PostgresCanonicalReader, ServedCanonicalReader, build_postgres_pool_config,
+    build_segment_blob_store,
+};
+use zinder_runtime::{
+    ComposedReadiness, ConfigError, OpsServerError, Readiness, ReadinessCause, ReadinessInput,
+    ReadinessState, RuntimeService, StartupPhase, SupervisedRuntime, SupervisedTasks,
+    install_metrics_recorder_for_service, spawn_ops_endpoint_for,
+};
+
+use super::{
+    ExplorerConfig, ExplorerConfigError, build_grpc_adapter, spawn_upstream_observation_probe,
+};
+use crate::{
+    ExplorerQueryGrpcAdapter, describe_request_metrics,
+    grpc::{CanonicalCatchupFn, ExplorerCanonicalSource, SharedCanonicalReaderSlot},
+};
+
+struct PostgresSlotState {
+    config: PostgresReaderConfig,
+    reader: Option<PgCanonicalReader>,
+    last_epoch_key: Option<(ChainEpochId, BlockHash)>,
+}
+
+/// Runs the `zinder-explorer` gRPC runtime against PostgreSQL + object storage.
+pub(super) async fn serve_postgres_explorer(
+    explorer_config: ExplorerConfig,
+    runtime: SupervisedRuntime,
+    readiness: Readiness,
+    listener: Option<TcpListener>,
+) -> Result<(), ExplorerConfigError> {
+    let start_api_phase = StartupPhase::StartApi.start();
+    if let Err(error) = prepare_tls_and_metrics(&explorer_config) {
+        start_api_phase.fail(&error);
+        return Err(error);
+    }
+    let initial_state = match build_slot_state(&explorer_config) {
+        Ok(state) => state,
+        Err(error) => {
+            start_api_phase.fail(&error);
+            return Err(error);
+        }
+    };
+    let slot_state = Arc::new(Mutex::new(initial_state));
+    let slot: SharedCanonicalReaderSlot = Arc::new(ArcSwapOption::empty());
+    let composed_readiness =
+        ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
+
+    if let Err(error) = refresh_slot_once(&slot, &slot_state, &composed_readiness).await
+        && error.is_fatal_for_reader()
+    {
+        let wrapped = ExplorerConfigError::PostgresStore(error);
+        start_api_phase.fail(&wrapped);
+        return Err(wrapped);
+    }
+
+    let grpc_adapter =
+        build_postgres_adapter(&explorer_config, &slot, &slot_state, &composed_readiness);
+    let advertised_capabilities = grpc_adapter.advertised_capabilities();
+    let ops_handle = spawn_ops_endpoint_for(
+        RuntimeService::Explorer,
+        explorer_config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(explorer_config.network),
+        readiness.clone(),
+        Arc::from(advertised_capabilities),
+    )
+    .await?;
+    describe_request_metrics();
+    let upstream_observation =
+        spawn_upstream_observation_probe(&explorer_config, &grpc_adapter, runtime.stopping())?;
+    let refresh_handle = spawn_postgres_refresh_task(
+        slot,
+        slot_state,
+        composed_readiness.clone(),
+        explorer_config.storage.secondary_catchup_interval,
+        runtime.stopping(),
+    );
+    let mut tasks = SupervisedTasks::new()
+        .with_fallible("postgres catch-up", refresh_handle)
+        .with_operations_endpoint(ops_handle);
+    if let Some(handle) = upstream_observation {
+        tasks = tasks.with("upstream-observation probe", handle);
+    }
+
+    start_api_phase.complete();
+    StartupPhase::Ready.start().complete();
+    composed_readiness.publish_admission(ReadinessState::ready(None));
+    log_postgres_explorer_started(&explorer_config);
+
+    serve_and_supervise_postgres_explorer(
+        runtime,
+        &explorer_config,
+        grpc_adapter,
+        (&readiness, &composed_readiness),
+        (tasks, listener),
+    )
+    .await
+}
+
+async fn serve_and_supervise_postgres_explorer(
+    runtime: SupervisedRuntime,
+    explorer_config: &ExplorerConfig,
+    grpc_adapter: ExplorerQueryGrpcAdapter,
+    (readiness, composed_readiness): (&Readiness, &ComposedReadiness),
+    (tasks, listener): (SupervisedTasks, Option<TcpListener>),
+) -> Result<(), ExplorerConfigError> {
+    let router = runtime.public_grpc_router_with_transport(
+        (
+            grpc_adapter.into_server(),
+            zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
+        ),
+        explorer_config.client_address_source,
+        readiness,
+        |server| {
+            server
+                .with_tls(explorer_config.tls.clone())
+                .with_grpc_web_transport(
+                    explorer_config.grpc_web,
+                    &explorer_config.cors_origins,
+                    SERVICE_NAME,
+                )
+        },
+    )?;
+    let shutdown = runtime.grpc_server_shutdown();
+    let listen_addr = explorer_config.listen_addr;
+    let grpc_server = async move {
+        if let Some(bound) = listener {
+            router.serve_with_incoming_shutdown(bound, shutdown).await
+        } else {
+            router.serve_with_shutdown(listen_addr, shutdown).await
+        }
+    };
+    runtime
+        .supervise(grpc_server, tasks, || {
+            composed_readiness.publish_shutting_down();
+        })
+        .await?;
+    tracing::info!(
+        target: "zinder::explorer",
+        event = "explorer_stopped",
+        storage_engine = "postgres",
+        "explorer query gRPC server stopped"
+    );
+    Ok(())
+}
+
+fn prepare_tls_and_metrics(explorer_config: &ExplorerConfig) -> Result<(), ExplorerConfigError> {
+    if let Some(tls) = &explorer_config.tls {
+        tls.prepare_reload_signal()?;
+    }
+    if explorer_config.ops_listen_addr.is_some() {
+        install_metrics_recorder_for_service(
+            RuntimeService::Explorer,
+            env!("CARGO_PKG_VERSION"),
+            encode_zinder_native_chain_name(explorer_config.network),
+        )
+        .map_err(OpsServerError::from)?;
+    }
+    Ok(())
+}
+
+fn build_slot_state(
+    explorer_config: &ExplorerConfig,
+) -> Result<PostgresSlotState, ExplorerConfigError> {
+    let pg_settings =
+        explorer_config
+            .postgres_reader
+            .as_ref()
+            .ok_or(ConfigError::MissingField {
+                field: "storage.postgres.read_url",
+            })?;
+    let seg_settings = explorer_config
+        .segment_store
+        .as_ref()
+        .ok_or(ConfigError::MissingField {
+            field: "storage.segment_store.backend",
+        })?;
+    let pool_cfg = build_postgres_pool_config(pg_settings);
+    let blob_store = build_segment_blob_store(seg_settings)?;
+    let reader_cfg = PostgresReaderConfig::new(pool_cfg, blob_store, explorer_config.network);
+    PgCanonicalReader::validate_config(&reader_cfg)?;
+    Ok(PostgresSlotState {
+        config: reader_cfg,
+        reader: None,
+        last_epoch_key: None,
+    })
+}
+
+fn build_postgres_adapter(
+    explorer_config: &ExplorerConfig,
+    slot: &SharedCanonicalReaderSlot,
+    slot_state: &Arc<Mutex<PostgresSlotState>>,
+    composed_readiness: &ComposedReadiness,
+) -> ExplorerQueryGrpcAdapter {
+    let catchup_slot = Arc::clone(slot);
+    let catchup_state = Arc::clone(slot_state);
+    let catchup_readiness = composed_readiness.clone();
+    let catch_up_fn: CanonicalCatchupFn = Arc::new(move || {
+        let slot = Arc::clone(&catchup_slot);
+        let state = Arc::clone(&catchup_state);
+        let readiness = catchup_readiness.clone();
+        Box::pin(async move {
+            refresh_slot_once(&slot, &state, &readiness)
+                .await
+                .map_err(|error| tonic::Status::unavailable(error.to_string()))
+        })
+    });
+    let canonical_source =
+        ExplorerCanonicalSource::from_reader_slot(Arc::clone(slot), Some(catch_up_fn));
+    build_grpc_adapter(explorer_config, None).with_canonical_source(canonical_source)
+}
+
+fn spawn_postgres_refresh_task(
+    slot: SharedCanonicalReaderSlot,
+    slot_state: Arc<Mutex<PostgresSlotState>>,
+    composed_readiness: ComposedReadiness,
+    interval: Duration,
+    stopping: CancellationToken,
+) -> JoinHandle<Result<(), ExplorerConfigError>> {
+    tokio::spawn(async move {
+        loop {
+            if stopping
+                .run_until_cancelled(tokio::time::sleep(interval))
+                .await
+                .is_none()
+            {
+                return Ok(());
+            }
+            if let Err(error) = refresh_slot_once(&slot, &slot_state, &composed_readiness).await
+                && error.is_fatal_for_reader()
+            {
+                return Err(ExplorerConfigError::PostgresStore(error));
+            }
+        }
+    })
+}
+
+async fn refresh_slot_once(
+    slot: &SharedCanonicalReaderSlot,
+    slot_state: &Arc<Mutex<PostgresSlotState>>,
+    composed_readiness: &ComposedReadiness,
+) -> Result<(), PostgresStoreError> {
+    let outcome = {
+        let mut state = slot_state.lock().await;
+        match read_or_open_snapshot(&mut state).await {
+            Ok((snapshot, _fence)) => {
+                publish_snapshot_into_slot(slot, &mut state, composed_readiness, snapshot);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(error @ PostgresStoreError::StoreNotReady { .. }) => {
+            composed_readiness.publish_input(
+                ReadinessInput::CanonicalCatchup,
+                ReadinessCause::Syncing {
+                    lag_blocks: None,
+                    wait_reason: None,
+                },
+            );
+            Err(error)
+        }
+        Err(error @ PostgresStoreError::AdmissionRefused { .. }) => {
+            composed_readiness.publish_input(
+                ReadinessInput::CanonicalCatchup,
+                ReadinessCause::SchemaMismatch,
+            );
+            Err(error)
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::explorer",
+                event = "postgres_canonical_catchup_failed",
+                %error,
+                "PostgreSQL explorer canonical catch-up failed"
+            );
+            composed_readiness.publish_input(
+                ReadinessInput::CanonicalCatchup,
+                ReadinessCause::StorageUnavailable,
+            );
+            Err(error)
+        }
+    }
+}
+
+async fn read_or_open_snapshot(
+    state: &mut PostgresSlotState,
+) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError> {
+    if let Some(reader) = state.reader.as_ref() {
+        return reader.refresh_snapshot().await;
+    }
+    let (reader, snapshot, fence) = PgCanonicalReader::open(state.config.clone()).await?;
+    state.reader = Some(reader);
+    Ok((snapshot, fence))
+}
+
+fn publish_snapshot_into_slot(
+    slot: &SharedCanonicalReaderSlot,
+    state: &mut PostgresSlotState,
+    composed_readiness: &ComposedReadiness,
+    snapshot: PostgresCanonicalSnapshot,
+) {
+    let epoch = snapshot.chain_epoch();
+    let epoch_key = (epoch.id, epoch.visible_tip_hash);
+    if state.last_epoch_key != Some(epoch_key) {
+        state.last_epoch_key = Some(epoch_key);
+        let reader_impl: Arc<dyn CanonicalReader> = Arc::new(ServedCanonicalReader::Postgres(
+            Arc::new(PostgresCanonicalReader::new(snapshot)),
+        ));
+        slot.store(Some(Arc::new(reader_impl)));
+        composed_readiness
+            .runtime_readiness()
+            .set_served_chain_epoch(&epoch);
+    }
+    composed_readiness.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
+}
+
+fn log_postgres_explorer_started(explorer_config: &ExplorerConfig) {
+    tracing::info!(
+        target: "zinder::explorer",
+        event = "explorer_started",
+        storage_engine = "postgres",
+        network = encode_zinder_native_chain_name(explorer_config.network),
+        listen_addr = %explorer_config.listen_addr,
+        "explorer query gRPC server started against PostgreSQL + segment store"
+    );
+}

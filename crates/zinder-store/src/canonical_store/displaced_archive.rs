@@ -442,6 +442,48 @@ pub struct DisplacedRootCursor {
     protocol: Option<ShieldedProtocol>,
 }
 
+impl DisplacedRootCursor {
+    /// Reconstructs a displaced commitment-root cursor from its position fields.
+    #[must_use]
+    pub const fn from_position(
+        event_sequence: u64,
+        height: BlockHeight,
+        block_hash: BlockHash,
+        protocol: Option<ShieldedProtocol>,
+    ) -> Self {
+        Self {
+            event_sequence,
+            height,
+            block_hash,
+            protocol,
+        }
+    }
+
+    /// Returns the displacement event sequence represented by this cursor.
+    #[must_use]
+    pub const fn event_sequence(self) -> u64 {
+        self.event_sequence
+    }
+
+    /// Returns the block height represented by this cursor.
+    #[must_use]
+    pub const fn height(self) -> BlockHeight {
+        self.height
+    }
+
+    /// Returns the block hash represented by this cursor.
+    #[must_use]
+    pub const fn block_hash(self) -> BlockHash {
+        self.block_hash
+    }
+
+    /// Returns the optional shielded protocol discriminator represented by this cursor.
+    #[must_use]
+    pub const fn protocol(self) -> Option<ShieldedProtocol> {
+        self.protocol
+    }
+}
+
 /// Bounded newest-first page of displaced final-root candidates.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisplacedFinalRootPage {

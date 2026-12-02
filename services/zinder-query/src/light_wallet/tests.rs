@@ -8,7 +8,7 @@ use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
 use super::{LightWalletNodeQuery, TreeStateReplayLimit};
-use crate::{CanonicalReader as _, QueryError, RocksDbCanonicalReader};
+use crate::{CanonicalReader as _, IntoArcServedReader as _, QueryError, RocksDbCanonicalReader};
 
 fn reader(
     chain: &ChainFixture,
@@ -102,7 +102,7 @@ async fn a_cached_reader_recaptures_once_and_rejects_a_replacement_fork() -> Res
     let current = Arc::clone(&slot);
     query.capture = Arc::new(move || {
         observed.fetch_add(1, Ordering::Relaxed);
-        current.load_full()
+        current.load_full().into_arc_served_reader()
     });
     assert_eq!(
         query.tree_state(Arc::clone(&original), height).await?,

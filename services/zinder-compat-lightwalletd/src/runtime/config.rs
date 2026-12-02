@@ -17,14 +17,17 @@ pub use zinder_runtime::CompatServing;
 use zinder_runtime::{
     BearerToken, BearerTokenError, ClientAddressSource, CompatSection, ConfigError, ConfigLoader,
     CorsOrigins, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
-    GrpcProxyProtocol, IngestControlSection, NetworkSection, OpsSection, PublicGrpcTls,
-    RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
-    ResolvedIngestControlReader, ResponseCompression, RuntimeService, SecuritySection,
-    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
+    GrpcProxyProtocol, IngestControlSection, NetworkSection, OpsSection, PostgresStorageSection,
+    PublicGrpcTls, RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
+    ResolvedIngestControlReader, ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings,
+    ResponseCompression, RuntimeService, SecuritySection, SegmentStoreSection, StorageEngine,
+    StorageRoleSection, StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
     derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
     guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr, require_field,
-    resolve_allow_public_bind, resolve_canonical_secondary_storage, resolve_ingest_control_reader,
-    resolve_ops_listen_addr, resolve_wallet_projection_reader_rocksdb_budget,
+    resolve_allow_public_bind, resolve_canonical_reader_rocksdb_budget,
+    resolve_canonical_secondary_storage, resolve_ingest_control_reader,
+    resolve_manual_raw_blob_retention, resolve_ops_listen_addr, resolve_postgres_reader_storage,
+    resolve_segment_store_settings, resolve_wallet_projection_reader_rocksdb_budget,
     section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
@@ -47,8 +50,16 @@ pub struct LightwalletdConfig {
     pub network: Network,
     /// Compatibility serving mode.
     pub serving: CompatServing,
+    /// Canonical storage engine backend.
+    pub storage_engine: StorageEngine,
     /// Canonical secondary storage paths and reader tuning.
     pub storage: ResolvedCanonicalSecondaryStorage,
+    /// PostgreSQL read pool settings when `storage_engine == StorageEngine::Postgres`.
+    pub postgres_reader: Option<ResolvedPostgresPoolSettings>,
+    /// External settled-segment store settings when `storage_engine == StorageEngine::Postgres`.
+    pub segment_store: Option<ResolvedSegmentStoreSettings>,
+    postgres_section: PostgresStorageSection,
+    segment_store_section: SegmentStoreSection,
     /// Wallet primary store path when serving full wallet reads.
     pub wallet_primary_path: Option<PathBuf>,
     /// Wallet secondary root directory when serving full wallet reads.
@@ -184,6 +195,14 @@ pub enum LightwalletdConfigError {
     /// Light-wallet canonical secondary lifecycle failure.
     #[error(transparent)]
     LightWalletServing(#[from] super::light_wallet_serving::LightWalletServingError),
+
+    /// PostgreSQL canonical or mempool store failure.
+    #[error(transparent)]
+    PostgresStore(#[from] zinder_postgres::PostgresStoreError),
+
+    /// External segment object store failure.
+    #[error(transparent)]
+    SegmentStore(#[from] zinder_segment_store::SegmentBlobError),
 
     /// Upstream node source initialization failed.
     #[error("node source initialization failed: {0}")]
@@ -327,6 +346,32 @@ pub fn lightwalletd_config_toml(
     if config.profile.is_some() {
         storage.raw_blob_policy = None;
     }
+    if config.storage_engine == StorageEngine::Postgres {
+        storage.data_dir = None;
+        storage.path = None;
+        storage.secondary_path = None;
+        storage.canonical = StorageRoleSection::default();
+        storage.engine = Some(StorageEngine::Postgres);
+        storage.postgres = config.postgres_reader.as_ref().map_or_default(|resolved| {
+            PostgresStorageSection::from_resolved_redacted(
+                resolved,
+                &config.postgres_section,
+                false,
+            )
+        });
+        storage.segment_store = config.segment_store.as_ref().map_or_default(|resolved| {
+            SegmentStoreSection::from_resolved_redacted(resolved, &config.segment_store_section)
+        });
+    }
+    let ingest_control = if config.storage_engine == StorageEngine::Postgres {
+        IngestControlSection::default()
+    } else {
+        IngestControlSection::from_reader(&ResolvedIngestControlReader {
+            addr: config.ingest_control_addr.clone(),
+            bearer_token_path: config.ingest_control_bearer_token_path.clone(),
+            bearer_token: config.ingest_control_bearer_token.clone(),
+        })
+    };
     let toml_config = ZinderConfig {
         deployment: DeploymentSection::from_resolved(config.profile),
         network: NetworkSection::from_network(config.network),
@@ -342,11 +387,7 @@ pub fn lightwalletd_config_toml(
             .map_or_default(|((path, secondary_path), rocksdb)| {
                 WalletSection::from_resolved_reader(path.clone(), secondary_path.clone(), rocksdb)
             }),
-        ingest_control: IngestControlSection::from_reader(&ResolvedIngestControlReader {
-            addr: config.ingest_control_addr.clone(),
-            bearer_token_path: config.ingest_control_bearer_token_path.clone(),
-            bearer_token: config.ingest_control_bearer_token.clone(),
-        }),
+        ingest_control,
         compat: build_compat_section(config),
         node: config
             .broadcaster
@@ -451,6 +492,13 @@ pub fn resolve_lightwalletd_config_from_raw(
     mut config: ZinderConfig,
 ) -> Result<LightwalletdConfig, LightwalletdConfigError> {
     let serving = resolve_serving(&mut config)?;
+    let storage_engine = config.storage.engine.unwrap_or_default();
+    if storage_engine == StorageEngine::Postgres && serving == CompatServing::Wallet {
+        return Err(ConfigError::invalid(
+            "storage.engine = \"postgres\" does not support compat.serving = \"wallet\"; select \"light-wallet\"",
+        )
+        .into());
+    }
     let wallet_present = !config.wallet.is_empty();
     if serving != CompatServing::Wallet && wallet_present {
         return Err(ConfigError::invalid(format!(
@@ -460,13 +508,13 @@ pub fn resolve_lightwalletd_config_from_raw(
     }
     let mut wallet = config.wallet;
     let network = config.network.resolve()?;
-    derive_storage_paths(
-        serving,
-        &mut config.storage,
-        (serving == CompatServing::Wallet).then_some(&mut wallet),
-    )?;
-    let full_blocks = config.storage.full_blocks;
-    let storage = resolve_canonical_secondary_storage(config.storage)?;
+    let (storage, postgres_reader, segment_store, postgres_section, segment_store_section) =
+        resolve_compat_storage_backend(
+            storage_engine,
+            serving,
+            &mut config.storage,
+            (serving == CompatServing::Wallet).then_some(&mut wallet),
+        )?;
     let (wallet_primary_path, wallet_secondary_root, wallet_rocksdb_budget) =
         resolve_wallet_storage(serving, wallet, &storage)?;
     let (tree_state_replay_wait, tree_state_replay_waiters_per_slot) =
@@ -478,7 +526,7 @@ pub fn resolve_lightwalletd_config_from_raw(
         addr: ingest_control_addr,
         bearer_token_path: ingest_control_bearer_token_path,
         bearer_token: ingest_control_bearer_token,
-    } = resolve_ingest_control_reader(config.ingest_control)?;
+    } = resolve_compat_ingest_control(storage_engine, config.ingest_control)?;
     let canonical_reorg_policy = resolve_reorg_policy(&config.compat)?;
     let listen_addr_string = config
         .compat
@@ -502,6 +550,7 @@ pub fn resolve_lightwalletd_config_from_raw(
     let stale_tip_limit = resolve_stale_tip_limit(config.compat.stale_tip_limit_ms)?;
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
     let node = (!config.node.is_empty()).then_some(config.node);
+    let full_blocks = storage.full_blocks;
     let (broadcaster, node_fallbacks) =
         resolve_node_list(serving, network, node, config.node_fallbacks)?;
 
@@ -553,7 +602,12 @@ pub fn resolve_lightwalletd_config_from_raw(
         profile: config.deployment.profile,
         network,
         serving,
+        storage_engine,
         storage,
+        postgres_reader,
+        segment_store,
+        postgres_section,
+        segment_store_section,
         wallet_primary_path,
         wallet_secondary_root,
         wallet_rocksdb_budget,
@@ -892,4 +946,242 @@ fn normalized_storage_path_identity(path: &Path) -> Result<PathBuf, ConfigError>
         }
     }
     Ok(normalized)
+}
+
+type ResolvedCompatStorageBackend = (
+    ResolvedCanonicalSecondaryStorage,
+    Option<ResolvedPostgresPoolSettings>,
+    Option<ResolvedSegmentStoreSettings>,
+    PostgresStorageSection,
+    SegmentStoreSection,
+);
+
+fn resolve_compat_storage_backend(
+    storage_engine: StorageEngine,
+    serving: CompatServing,
+    storage_section: &mut StorageSection,
+    wallet_section: Option<&mut WalletSection>,
+) -> Result<ResolvedCompatStorageBackend, ConfigError> {
+    if storage_engine == StorageEngine::Rocksdb {
+        let taken = std::mem::take(storage_section);
+        let mut owned = taken;
+        derive_storage_paths(serving, &mut owned, wallet_section)?;
+        let resolved = resolve_canonical_secondary_storage(owned)?;
+        return Ok((
+            resolved,
+            None,
+            None,
+            PostgresStorageSection::default(),
+            SegmentStoreSection::default(),
+        ));
+    }
+    let postgres_section = std::mem::take(&mut storage_section.postgres);
+    let segment_store_section = std::mem::take(&mut storage_section.segment_store);
+    let postgres_reader = resolve_postgres_reader_storage(&postgres_section)?;
+    let segment_store = resolve_segment_store_settings(&segment_store_section, false)?;
+    let resolved = resolve_postgres_secondary_timing(storage_section)?;
+    Ok((
+        resolved,
+        Some(postgres_reader),
+        Some(segment_store),
+        postgres_section,
+        segment_store_section,
+    ))
+}
+
+fn resolve_postgres_secondary_timing(
+    section: &StorageSection,
+) -> Result<ResolvedCanonicalSecondaryStorage, ConfigError> {
+    let expected_raw_blob_retention =
+        resolve_manual_raw_blob_retention(section.full_blocks, section.raw_blob_policy)?
+            .unwrap_or(zinder_store::RawBlobRetention::None);
+    let catchup_ms = positive_storage_u64_or(
+        section.secondary_catchup_interval_ms,
+        1_000,
+        "storage.secondary_catchup_interval_ms must be greater than zero",
+    )?;
+    let initial_catchup_ms = positive_storage_u64_or(
+        section.initial_catchup_timeout_ms,
+        30_000,
+        "storage.initial_catchup_timeout_ms must be greater than zero",
+    )?;
+    let staleness_ceiling_ms = positive_storage_u64_or(
+        section.serving_pair_staleness_ceiling_ms,
+        300_000,
+        "storage.serving_pair_staleness_ceiling_ms must be greater than zero",
+    )?;
+    let canonical_rocksdb_budget =
+        resolve_canonical_reader_rocksdb_budget(section.canonical.rocksdb.clone())?;
+    Ok(ResolvedCanonicalSecondaryStorage {
+        data_dir: None,
+        path: PathBuf::new(),
+        secondary_path: PathBuf::new(),
+        full_blocks: section.full_blocks,
+        expected_raw_blob_retention,
+        secondary_catchup_interval: Duration::from_millis(catchup_ms),
+        initial_catchup_timeout: Duration::from_millis(initial_catchup_ms),
+        secondary_replica_lag_threshold_chain_epochs: section
+            .secondary_replica_lag_threshold_chain_epochs
+            .unwrap_or(4),
+        serving_pair_staleness_ceiling: Duration::from_millis(staleness_ceiling_ms),
+        canonical_rocksdb_budget,
+    })
+}
+
+fn positive_storage_u64_or(
+    configured: Option<u64>,
+    default_ms: u64,
+    zero_error: &'static str,
+) -> Result<u64, ConfigError> {
+    let resolved = configured.unwrap_or(default_ms);
+    if resolved == 0 {
+        return Err(ConfigError::invalid(zero_error));
+    }
+    Ok(resolved)
+}
+
+fn resolve_compat_ingest_control(
+    storage_engine: StorageEngine,
+    section: IngestControlSection,
+) -> Result<ResolvedIngestControlReader, ConfigError> {
+    if storage_engine == StorageEngine::Rocksdb {
+        return resolve_ingest_control_reader(section);
+    }
+    let has_any = section.addr.is_some()
+        || section.bearer_token.is_some()
+        || section.bearer_token_path.is_some()
+        || section.checkpoint_bearer_token.is_some()
+        || section.checkpoint_bearer_token_path.is_some();
+    if has_any {
+        return Err(ConfigError::invalid(
+            "storage.engine = \"postgres\" does not use ingest_control; remove [ingest_control] settings",
+        ));
+    }
+    Ok(ResolvedIngestControlReader {
+        addr: String::new(),
+        bearer_token_path: None,
+        bearer_token: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        missing_docs,
+        reason = "Unit test names describe the behavior under test."
+    )]
+
+    use super::*;
+
+    #[test]
+    fn postgres_storage_resolves_light_wallet_and_redacts_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = [
+            (
+                "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                "light-wallet".to_owned(),
+            ),
+            (
+                "ZINDER_NETWORK__NAME".to_owned(),
+                "zcash-testnet".to_owned(),
+            ),
+            (
+                "ZINDER_NODE__JSON_RPC_ADDR".to_owned(),
+                "http://127.0.0.1:18232".to_owned(),
+            ),
+            ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
+            (
+                "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
+                "postgres://reader:readsecret@127.0.0.1:5432/zinder".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__POSTGRES__SSL_MODE".to_owned(),
+                "disable".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BACKEND".to_owned(),
+                "s3".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT".to_owned(),
+                "https://r2-acct.example.invalid".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BUCKET".to_owned(),
+                "zinder-segments".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID".to_owned(),
+                "key-secret-id".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY".to_owned(),
+                "key-secret-val".to_owned(),
+            ),
+        ];
+        let loaded =
+            load_lightwalletd_config_with_env(None, LightwalletdConfigOverrides::default(), env)?;
+        assert_eq!(loaded.storage_engine, StorageEngine::Postgres);
+        assert_eq!(loaded.serving, CompatServing::LightWallet);
+        assert!(loaded.postgres_reader.is_some());
+        assert!(loaded.segment_store.is_some());
+        assert_eq!(loaded.ingest_control_addr, "");
+
+        let rendered = lightwalletd_config_toml(&loaded)?;
+        assert!(!rendered.contains("readsecret"), "{rendered}");
+        assert!(!rendered.contains("key-secret-id"), "{rendered}");
+        assert!(!rendered.contains("key-secret-val"), "{rendered}");
+        assert!(rendered.contains("engine = \"postgres\""), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_storage_rejects_wallet_serving_and_explicit_ingest_control() {
+        let base_env = [
+            (
+                "ZINDER_NETWORK__NAME".to_owned(),
+                "zcash-testnet".to_owned(),
+            ),
+            ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
+            (
+                "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
+                "postgres://reader:pw@127.0.0.1:5432/zinder".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BACKEND".to_owned(),
+                "http".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL".to_owned(),
+                "https://pub-r2.example.invalid".to_owned(),
+            ),
+        ];
+
+        let mut wallet_env = base_env.to_vec();
+        wallet_env.push(("ZINDER_COMPAT__SERVING".to_owned(), "wallet".to_owned()));
+        let wallet_err = load_lightwalletd_config_with_env(
+            None,
+            LightwalletdConfigOverrides::default(),
+            wallet_env,
+        )
+        .err()
+        .map_or_default(|error| error.to_string());
+        assert!(wallet_err.contains("light-wallet"), "{wallet_err}");
+
+        let mut ic_env = base_env.to_vec();
+        ic_env.push(("ZINDER_COMPAT__SERVING".to_owned(), "light-wallet".to_owned()));
+        ic_env.push((
+            "ZINDER_NODE__JSON_RPC_ADDR".to_owned(),
+            "http://127.0.0.1:18232".to_owned(),
+        ));
+        ic_env.push((
+            "ZINDER_INGEST_CONTROL__ADDR".to_owned(),
+            "http://127.0.0.1:9100".to_owned(),
+        ));
+        let ic_err =
+            load_lightwalletd_config_with_env(None, LightwalletdConfigOverrides::default(), ic_env)
+                .err()
+                .map_or_default(|error| error.to_string());
+        assert!(ic_err.contains("ingest_control"), "{ic_err}");
+    }
 }

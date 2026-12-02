@@ -51,6 +51,9 @@ pub enum SupervisorError {
     /// Failed to read canonical store readiness before launching readers.
     #[error("canonical startup readiness probe failed: {0}")]
     CanonicalStoreProbe(#[from] CanonicalStoreError),
+    /// Failed to probe PostgreSQL store readiness before launching readers.
+    #[error("postgresql startup readiness probe failed: {0}")]
+    PostgresStoreProbe(#[from] zinder_postgres::PostgresStoreError),
     /// Failed to read wallet store readiness before launching readers.
     #[error("wallet startup readiness probe failed: {0}")]
     WalletStoreProbe(#[from] RocksDbWalletError),
@@ -378,6 +381,9 @@ async fn wait_for_reader_stores(
     shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
+    if plan.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        return wait_for_postgres_store_ready(plan, cancel).await;
+    }
     let canonical_path = plan.canonical_path.clone();
     wait_for_store_ready(cancel, move || {
         Ok(RocksDbCanonicalStore::read_ready_summary(&canonical_path)?.is_some())
@@ -399,6 +405,45 @@ async fn wait_for_reader_stores(
         .await?;
     }
     Ok(())
+}
+
+async fn wait_for_postgres_store_ready(
+    plan: &SupervisionPlan,
+    cancel: &CancellationToken,
+) -> Result<(), SupervisorError> {
+    let pool_settings = plan.postgres_reader_pool.as_ref().ok_or_else(|| {
+        SupervisorError::Setup(io::Error::other(
+            "missing postgres reader pool config for readers-only startup",
+        ))
+    })?;
+    let pool_config = zinder_query::build_postgres_pool_config(pool_settings);
+    let network = plan.network;
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        match zinder_postgres::probe_ready_store(&pool_config, network).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(
+                error @ (zinder_postgres::PostgresStoreError::Config { .. }
+                | zinder_postgres::PostgresStoreError::Tls { .. }
+                | zinder_postgres::PostgresStoreError::AdmissionRefused { .. }),
+            ) => return Err(SupervisorError::PostgresStoreProbe(error)),
+            Err(error) => {
+                tracing::debug!(
+                    target: "zinder::supervisor",
+                    %error,
+                    "transient PostgreSQL readiness probe error; retrying"
+                );
+            }
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            () = tokio::time::sleep(STORE_POLL_INTERVAL) => {}
+        }
+    }
 }
 
 async fn wait_for_store_ready(

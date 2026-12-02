@@ -1,0 +1,1322 @@
+//! PostgreSQL + object-storage canonical writer and live mempool coordinator.
+
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use futures_util::StreamExt as _;
+use tokio::{
+    sync::watch,
+    task::JoinHandle,
+    time::{Instant as TokioInstant, MissedTickBehavior},
+};
+use tokio_util::sync::CancellationToken;
+use zinder_core::{
+    BlockHash, BlockHeight, BlockId, ChainEpoch, CommitmentTreeCheckpoint, MempoolEntry,
+    NetworkUpgradeActivations, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
+};
+use zinder_postgres::{
+    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
+    PostgresMempoolDelta, PostgresMempoolWriter, PostgresPoolConfig, PostgresReaderConfig,
+    PostgresSslMode, PostgresStoreError, PostgresWriterConfig, probe_ready_store,
+};
+use zinder_runtime::{
+    ComposedReadiness, IngestPhase, PostgresSslModeSetting, ReadinessState,
+    ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings, S3AddressingStyleSetting,
+};
+use zinder_segment_store::{
+    FsSegmentBlobStore, S3AddressingStyle, S3SegmentBlobStore, S3SegmentBlobStoreConfig,
+    SegmentBlobStore,
+};
+use zinder_source::{
+    MempoolSource, MempoolSourceEvent, MempoolSourceEventStream, NodeSet, NodeSource, SourceBlock,
+    SourceError,
+};
+use zinder_store::{CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage};
+
+use crate::{
+    CanonicalFollowError, CanonicalWriterConfig, CanonicalWriterError, HistoricalWorkGate,
+    IngestError, MempoolReadySignal, NodeEndpointMonitor, build_mempool_entry,
+    configured_first_available_height, mempool_ready_channel,
+    runtime::{IngestCommandConfig, IngestConfigError, IngestNodeEndpoint},
+    source_recovery::{
+        SourceOutage, SourceRecoveryDecision, decide_recovery, default_recovery_backoff,
+    },
+    spawn_node_endpoint_monitor,
+    writer::{
+        construction::{
+            ConstructionBatchStreamInput, FreshCanonicalLoadOptions,
+            progress::ConstructionProgress, stream_fresh_canonical_block_batches,
+            verify_subtree_roots_against_source,
+        },
+        follow::{
+            ReplacementMemory, confirm_live_subtree_roots, follow_readiness, next_settled_height,
+            prepare_live_block, prepared_replacement_bytes, publish_follow_readiness,
+            reorg_window_exceeded, source_block_bytes, source_request,
+        },
+        require_archive_construction_source, resolve_construction_range,
+        validate_first_available_height,
+    },
+};
+
+const MAX_POSTGRES_MEMPOOL_RETAINED_EVENTS: u64 = 16_384;
+const MEMPOOL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
+pub(crate) fn build_postgres_pool_config(
+    settings: &ResolvedPostgresPoolSettings,
+) -> PostgresPoolConfig {
+    let ssl_mode = match settings.ssl_mode {
+        PostgresSslModeSetting::Disable => PostgresSslMode::Disable,
+        PostgresSslModeSetting::Require => PostgresSslMode::Require,
+        PostgresSslModeSetting::VerifyCa => PostgresSslMode::VerifyCa,
+        PostgresSslModeSetting::VerifyFull => PostgresSslMode::VerifyFull,
+    };
+    PostgresPoolConfig {
+        database_url: settings.database_url.clone(),
+        schema_name: settings.schema_name.clone(),
+        ssl_mode,
+        ca_cert_pem: settings.ca_cert_pem.clone(),
+        max_connections: settings.max_connections,
+        connect_timeout: settings.connect_timeout,
+        acquire_timeout: settings.connect_timeout,
+        statement_timeout: settings.statement_timeout,
+    }
+}
+
+pub(crate) fn build_writable_segment_blob_store(
+    settings: &ResolvedSegmentStoreSettings,
+) -> Result<Arc<dyn SegmentBlobStore>, CanonicalWriterError> {
+    match settings {
+        ResolvedSegmentStoreSettings::Fs { path } => Ok(Arc::new(
+            FsSegmentBlobStore::open(path).map_err(CanonicalWriterError::SegmentStore)?,
+        )),
+        ResolvedSegmentStoreSettings::S3 {
+            endpoint,
+            bucket,
+            region,
+            prefix,
+            addressing_style,
+            access_key_id,
+            secret_access_key,
+            request_timeout,
+        } => {
+            let mut s3_cfg = S3SegmentBlobStoreConfig::cloudflare_r2(
+                endpoint.clone(),
+                bucket.clone(),
+                access_key_id.clone(),
+                secret_access_key.clone(),
+            );
+            s3_cfg.region.clone_from(region);
+            s3_cfg.prefix.clone_from(prefix);
+            s3_cfg.addressing = match addressing_style {
+                S3AddressingStyleSetting::Path => S3AddressingStyle::PathStyle,
+                S3AddressingStyleSetting::VirtualHosted => S3AddressingStyle::VirtualHosted,
+            };
+            s3_cfg.request_timeout = *request_timeout;
+            Ok(Arc::new(
+                S3SegmentBlobStore::new(s3_cfg).map_err(CanonicalWriterError::SegmentStore)?,
+            ))
+        }
+        ResolvedSegmentStoreSettings::Http { .. } => {
+            Err(PostgresStoreError::Config {
+                reason: "storage.segment_store.backend = \"http\" is read-only and cannot be used by ingest writers".to_owned(),
+            }
+            .into())
+        }
+    }
+}
+
+pub(crate) async fn probe_postgres_ready_tip(
+    runtime_config: &crate::IngestRuntimeConfig,
+) -> Result<Option<u32>, IngestConfigError> {
+    let pg_settings = runtime_config.postgres_writer.as_ref().ok_or(
+        zinder_runtime::ConfigError::MissingField {
+            field: "storage.postgres.write_url",
+        },
+    )?;
+    let seg_settings =
+        runtime_config
+            .segment_store
+            .as_ref()
+            .ok_or(zinder_runtime::ConfigError::MissingField {
+                field: "storage.segment_store.backend",
+            })?;
+    let pool_cfg = build_postgres_pool_config(pg_settings);
+    let ready = probe_ready_store(&pool_cfg, runtime_config.node.network)
+        .await
+        .map_err(CanonicalWriterError::from)?;
+    if !ready {
+        return Ok(None);
+    }
+    let blob_store = build_writable_segment_blob_store(seg_settings)?;
+    let (_reader, snapshot, _fence) = PostgresCanonicalReader::open(PostgresReaderConfig::new(
+        pool_cfg,
+        blob_store,
+        runtime_config.node.network,
+    ))
+    .await
+    .map_err(CanonicalWriterError::from)?;
+    Ok(Some(snapshot.chain_epoch().visible_tip_height.value()))
+}
+
+pub(crate) struct PostgresRunParams<'a> {
+    pub(crate) command_config: &'a IngestCommandConfig,
+    pub(crate) nodes: &'a NodeSet<IngestNodeEndpoint>,
+    pub(crate) activations: Arc<NetworkUpgradeActivations>,
+    pub(crate) writer_config: CanonicalWriterConfig,
+    pub(crate) readiness: &'a ComposedReadiness,
+    pub(crate) cancel: &'a CancellationToken,
+    pub(crate) endpoint_monitor: Option<NodeEndpointMonitor<IngestNodeEndpoint>>,
+}
+
+pub(crate) async fn run_postgres_ingest(
+    params: PostgresRunParams<'_>,
+) -> (Result<(), CanonicalWriterError>, Option<JoinHandle<()>>) {
+    let pg_writer_cfg = match resolve_postgres_writer_config(params.command_config) {
+        Ok(cfg) => cfg,
+        Err(error) => return (Err(error), None),
+    };
+    let admission = admit_or_construct_postgres_writer(
+        params.nodes,
+        &params.activations,
+        &params.writer_config,
+        pg_writer_cfg,
+        (params.readiness, params.cancel),
+    )
+    .await;
+    let writer = match admission {
+        Ok(writer) => writer,
+        Err(CanonicalWriterError::Cancelled) => return (Ok(()), None),
+        Err(error) => return (Err(error), None),
+    };
+    let mut params = params;
+    let monitor_handle = params.endpoint_monitor.take().map(|monitor| {
+        spawn_node_endpoint_monitor(
+            monitor,
+            Arc::new(writer.activation_schedule().activations().clone()),
+            params.cancel.clone(),
+        )
+    });
+    let outcome = Box::pin(run_postgres_live_loop(writer, params)).await;
+    (outcome, monitor_handle)
+}
+
+fn resolve_postgres_writer_config(
+    command_config: &IngestCommandConfig,
+) -> Result<PostgresWriterConfig, CanonicalWriterError> {
+    let pg_settings = command_config
+        .runtime_config
+        .postgres_writer
+        .as_ref()
+        .ok_or_else(|| PostgresStoreError::Config {
+            reason: "missing storage.postgres writer settings".to_owned(),
+        })?;
+    let seg_settings = command_config
+        .runtime_config
+        .segment_store
+        .as_ref()
+        .ok_or_else(|| PostgresStoreError::Config {
+            reason: "missing storage.segment_store settings".to_owned(),
+        })?;
+    let blob_store = build_writable_segment_blob_store(seg_settings)?;
+    let pool_cfg = build_postgres_pool_config(pg_settings);
+    let mut random_suffix = [0_u8; 16];
+    getrandom::fill(&mut random_suffix).map_err(|source| PostgresStoreError::Config {
+        reason: format!("failed to generate postgres writer owner_id: {source}"),
+    })?;
+    let owner_id = format!(
+        "zinder-ingest-{}-{}",
+        std::process::id(),
+        hex::encode(random_suffix)
+    );
+    Ok(PostgresWriterConfig::new(pool_cfg, blob_store, owner_id))
+}
+
+async fn run_postgres_live_loop(
+    mut writer: PostgresCanonicalWriter,
+    params: PostgresRunParams<'_>,
+) -> Result<(), CanonicalWriterError> {
+    let mempool_writer = writer.open_mempool_writer().await?;
+    let (mempool_ready_signal, mempool_ready_gate) = mempool_ready_channel();
+    let mempool_ready_signal =
+        mempool_ready_signal.following_node_endpoints(params.nodes.subscribe_switches());
+    let (epoch_tx, epoch_rx) = watch::channel(writer.visible_epoch());
+    let mempool_source = params.nodes.mempool_source(
+        params
+            .command_config
+            .runtime_config
+            .mempool
+            .source_admission_limits,
+    );
+    let mut mempool_handle = tokio::spawn(run_postgres_mempool_worker(
+        mempool_source,
+        mempool_writer,
+        mempool_ready_signal,
+        epoch_rx,
+        params.cancel.clone(),
+    ));
+    let _gate = HistoricalWorkGate::new(params.readiness.clone());
+    let mut follow_cfg = params.writer_config.follow;
+    follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
+    let follow_outcome = tokio::select! {
+        outcome = follow_postgres_writer(
+            &mut writer,
+            params.nodes,
+            follow_cfg,
+            (&params.activations, params.readiness, params.cancel, &epoch_tx),
+        ) => {
+            mempool_handle.abort();
+            let _ = mempool_handle.await;
+            outcome
+        }
+        mempool_exit = &mut mempool_handle => {
+            finish_early_mempool_exit(mempool_exit, params.cancel)?
+        }
+    };
+    match follow_outcome {
+        Ok(()) | Err(CanonicalFollowError::Cancelled) => Ok(()),
+        Err(error) => Err(CanonicalWriterError::from(error)),
+    }
+}
+
+fn finish_early_mempool_exit(
+    mempool_exit: Result<Result<(), PostgresStoreError>, tokio::task::JoinError>,
+    cancel: &CancellationToken,
+) -> Result<Result<(), CanonicalFollowError>, CanonicalWriterError> {
+    match mempool_exit {
+        Ok(Ok(())) if cancel.is_cancelled() => Ok(Ok(())),
+        Ok(Ok(())) => Err(CanonicalWriterError::PostgresStore(
+            PostgresStoreError::Config {
+                reason: "postgres mempool worker exited unexpectedly".to_owned(),
+            },
+        )),
+        Ok(Err(error)) => Err(CanonicalWriterError::PostgresStore(error)),
+        Err(join_err) => Err(CanonicalWriterError::PostgresStore(
+            PostgresStoreError::Config {
+                reason: format!("postgres mempool worker panicked or aborted: {join_err}"),
+            },
+        )),
+    }
+}
+
+async fn admit_or_construct_postgres_writer(
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    activations: &NetworkUpgradeActivations,
+    writer_config: &CanonicalWriterConfig,
+    pg_writer_cfg: PostgresWriterConfig,
+    (readiness, cancel): (&ComposedReadiness, &CancellationToken),
+) -> Result<PostgresCanonicalWriter, CanonicalWriterError> {
+    let network = activations.network();
+    let reorg_policy = CanonicalReorgPolicy::new(writer_config.reorg_window_blocks)?;
+    let is_ready = cancel
+        .run_until_cancelled(probe_ready_store(&pg_writer_cfg.pool, network))
+        .await
+        .ok_or(CanonicalWriterError::Cancelled)??;
+    if is_ready {
+        let writer = PostgresCanonicalWriter::open_ready(
+            pg_writer_cfg,
+            network,
+            writer_config.raw_blob_retention,
+            reorg_policy,
+            activations,
+        )
+        .await?;
+        validate_first_available_height(
+            writer.history_bounds().first_available_height(),
+            configured_first_available_height(writer_config.checkpoint_height),
+        )?;
+        readiness
+            .runtime_readiness()
+            .set_served_chain_epoch(&writer.visible_epoch());
+        tracing::info!(
+            target: "zinder::ingest",
+            event = "postgres_canonical_writer_admitted",
+            network = encode_zinder_native_chain_name(network),
+            visible_tip_height = writer.visible_epoch().visible_tip_height.value(),
+            lease_term = writer.lease_term(),
+            "admitted existing READY PostgreSQL canonical store"
+        );
+        return Ok(writer);
+    }
+
+    construct_postgres_baseline(
+        nodes,
+        activations,
+        writer_config,
+        pg_writer_cfg,
+        (readiness, cancel),
+    )
+    .await
+}
+
+async fn construct_postgres_baseline(
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    activations: &NetworkUpgradeActivations,
+    writer_config: &CanonicalWriterConfig,
+    pg_writer_cfg: PostgresWriterConfig,
+    (readiness, cancel): (&ComposedReadiness, &CancellationToken),
+) -> Result<PostgresCanonicalWriter, CanonicalWriterError> {
+    cancel
+        .run_until_cancelled(require_archive_construction_source(
+            nodes,
+            writer_config.construction.request_timeout,
+        ))
+        .await
+        .ok_or(CanonicalWriterError::Cancelled)??;
+
+    readiness.publish_admission(
+        ReadinessState::syncing(None, None, None).with_phase(IngestPhase::BulkCatchup),
+    );
+    let range = cancel
+        .run_until_cancelled(resolve_construction_range(
+            nodes,
+            activations,
+            writer_config,
+        ))
+        .await
+        .ok_or(CanonicalWriterError::Cancelled)??;
+
+    let mut cursor_auth_key = [0_u8; 32];
+    getrandom::fill(&mut cursor_auth_key).map_err(|source| PostgresStoreError::Config {
+        reason: format!("failed to generate cursor auth key: {source}"),
+    })?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        pg_writer_cfg,
+        range.build_plan.clone(),
+        cursor_auth_key,
+    )
+    .await?;
+
+    let progress = ConstructionProgress::start(&range.build_plan, Some(readiness.clone()));
+    let stream_outcome = stream_fresh_canonical_block_batches(
+        ConstructionBatchStreamInput {
+            build_plan: &range.build_plan,
+            source: nodes,
+            config: &writer_config.construction,
+            options: FreshCanonicalLoadOptions {
+                cancel,
+                progress: Some(progress),
+                known_source_tip_height: Some(range.source_tip.height),
+                node_failover: writer_config.follow.node_failover.as_ref(),
+            },
+            checkpoint_selection: writer_config.tree_state_checkpoint_selection,
+        },
+        &mut builder,
+        |pg_builder, batch| {
+            Box::pin(async move {
+                pg_builder
+                    .bulk_load_blocks(batch, Vec::new())
+                    .await
+                    .map_err(CanonicalWriterError::from)
+            })
+        },
+    )
+    .await?;
+
+    publish_postgres_baseline(
+        builder,
+        &range,
+        stream_outcome,
+        nodes,
+        writer_config,
+        (activations, readiness),
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "baseline publication finishes builder verification and readiness update in one linear call"
+)]
+async fn publish_postgres_baseline(
+    mut builder: PostgresCanonicalBuilder,
+    range: &crate::writer::ResolvedConstructionRange,
+    stream_outcome: crate::writer::construction::ConstructionStreamOutcome,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    writer_config: &CanonicalWriterConfig,
+    (activations, readiness): (&NetworkUpgradeActivations, &ComposedReadiness),
+) -> Result<PostgresCanonicalWriter, CanonicalWriterError> {
+    let ranges = range.build_plan.subtree_root_ranges(
+        CanonicalSubtreeRootLoadCoverage::RetainedRange,
+        stream_outcome.tip_metadata,
+    )?;
+    let _tip_checkpoint = verify_subtree_roots_against_source(
+        nodes,
+        &writer_config.construction,
+        writer_config.follow.node_failover.as_ref(),
+        (
+            range.build_tip,
+            &ranges,
+            &stream_outcome.derived_subtree_roots,
+        ),
+    )
+    .await
+    .map_err(CanonicalWriterError::Construction)?;
+
+    builder
+        .bulk_load_blocks(Vec::new(), stream_outcome.derived_subtree_roots)
+        .await?;
+    let (writer, fence) = builder
+        .finish_baseline(range.build_tip, UnixTimestampMillis::now(), activations)
+        .await?;
+    readiness
+        .runtime_readiness()
+        .set_served_chain_epoch(&writer.visible_epoch());
+    tracing::info!(
+        target: "zinder::ingest",
+        event = "postgres_canonical_fresh_construction_ready",
+        visible_tip_height = fence.visible_tip().height.value(),
+        chain_epoch = fence.chain_epoch_id().value(),
+        "published PostgreSQL + segment-store canonical baseline"
+    );
+    Ok(writer)
+}
+
+struct PostgresFollowState {
+    tip_checkpoint: CommitmentTreeCheckpoint,
+    source_outage: Option<SourceOutage>,
+    lease_renew_interval: Duration,
+    last_lease_renewal: Instant,
+    next_event_retention_check: TokioInstant,
+}
+
+async fn follow_postgres_writer(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: crate::CanonicalFollowConfig,
+    (activations, readiness, cancel, epoch_tx): (
+        &NetworkUpgradeActivations,
+        &ComposedReadiness,
+        &CancellationToken,
+        &watch::Sender<ChainEpoch>,
+    ),
+) -> Result<(), CanonicalFollowError> {
+    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    let mut state = PostgresFollowState {
+        tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
+        source_outage: None,
+        lease_renew_interval: (writer.lease_ttl() / 3).max(Duration::from_secs(1)),
+        last_lease_renewal: Instant::now(),
+        next_event_retention_check: TokioInstant::now(),
+    };
+    while !cancel.is_cancelled() {
+        maybe_prune_postgres_events(writer, &config, &mut state.next_event_retention_check).await?;
+        if state.last_lease_renewal.elapsed() >= state.lease_renew_interval {
+            writer.renew_lease().await?;
+            state.last_lease_renewal = Instant::now();
+        }
+        let observed_tip =
+            match source_request(config.request_timeout, cancel, nodes.tip_id()).await {
+                Ok(tip) => tip,
+                Err(CanonicalFollowError::Cancelled) => return Ok(()),
+                Err(CanonicalFollowError::Source(source_err)) => {
+                    if !recover_postgres_source_failure(
+                        writer,
+                        source_err,
+                        &mut state.source_outage,
+                        (readiness, &config, cancel),
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                    state.last_lease_renewal = Instant::now();
+                    continue;
+                }
+                Err(other) => return Err(other),
+            };
+        state.source_outage = None;
+        if !step_postgres_follow_iteration(
+            writer,
+            nodes,
+            &config,
+            observed_tip,
+            (&mut state, activations, readiness, cancel, epoch_tx),
+        )
+        .await?
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+async fn maybe_prune_postgres_events(
+    writer: &mut PostgresCanonicalWriter,
+    config: &crate::CanonicalFollowConfig,
+    next_check: &mut TokioInstant,
+) -> Result<(), CanonicalFollowError> {
+    let Some(window) = config.event_retention_window else {
+        return Ok(());
+    };
+    let now_instant = TokioInstant::now();
+    if now_instant < *next_check {
+        return Ok(());
+    }
+    let now_ms = UnixTimestampMillis::now().value();
+    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    let cutoff = UnixTimestampMillis::new(now_ms.saturating_sub(window_ms));
+    writer.prune_events_older_than(cutoff).await?;
+    *next_check = now_instant + config.event_retention_check_interval;
+    Ok(())
+}
+
+async fn step_postgres_follow_iteration(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    observed_tip: BlockId,
+    (state, activations, readiness, cancel, epoch_tx): (
+        &mut PostgresFollowState,
+        &NetworkUpgradeActivations,
+        &ComposedReadiness,
+        &CancellationToken,
+        &watch::Sender<ChainEpoch>,
+    ),
+) -> Result<bool, CanonicalFollowError> {
+    let visible_tip = writer.event_fence().visible_tip();
+    if observed_tip.height < visible_tip.height
+        || (observed_tip.height == visible_tip.height && observed_tip.hash != visible_tip.hash)
+    {
+        state.tip_checkpoint = apply_postgres_replacement(
+            writer,
+            nodes,
+            config,
+            (activations, cancel),
+            (observed_tip, None),
+        )
+        .await?;
+        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+        state.last_lease_renewal = Instant::now();
+        return Ok(true);
+    }
+    let effective_target = config.target_height.map_or(observed_tip.height, |target| {
+        target.min(observed_tip.height)
+    });
+    if effective_target <= visible_tip.height {
+        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+        return wait_postgres_tip_or_cancel(
+            writer,
+            config.poll_interval,
+            state.lease_renew_interval,
+            &mut state.last_lease_renewal,
+            cancel,
+        )
+        .await;
+    }
+    let Some(source_block) = fetch_next_postgres_block(
+        writer,
+        nodes,
+        visible_tip,
+        config,
+        (state, readiness, cancel),
+    )
+    .await?
+    else {
+        return Ok(true);
+    };
+    if source_block.parent_hash != visible_tip.hash {
+        state.tip_checkpoint = apply_postgres_replacement(
+            writer,
+            nodes,
+            config,
+            (activations, cancel),
+            (observed_tip, Some(source_block)),
+        )
+        .await?;
+        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+        state.last_lease_renewal = Instant::now();
+        return Ok(true);
+    }
+    commit_postgres_live_append(
+        writer,
+        nodes,
+        source_block,
+        observed_tip,
+        (state, config, activations, readiness, cancel, epoch_tx),
+    )
+    .await?;
+    Ok(true)
+}
+
+fn publish_postgres_follow_epoch(
+    writer: &PostgresCanonicalWriter,
+    observed_tip: BlockId,
+    config: &crate::CanonicalFollowConfig,
+    readiness: &ComposedReadiness,
+    epoch_tx: &watch::Sender<ChainEpoch>,
+) {
+    let updated_epoch = writer.visible_epoch();
+    readiness
+        .runtime_readiness()
+        .set_served_chain_epoch(&updated_epoch);
+    let _ = epoch_tx.send(updated_epoch);
+    let ready_state = follow_readiness(
+        writer.event_fence().visible_tip(),
+        Some(observed_tip),
+        config.lag_threshold_blocks,
+        config.mempool_ready_gate.as_ref(),
+    );
+    publish_follow_readiness(readiness, ready_state);
+}
+
+async fn fetch_next_postgres_block(
+    writer: &PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    visible_tip: BlockId,
+    config: &crate::CanonicalFollowConfig,
+    (state, readiness, cancel): (
+        &mut PostgresFollowState,
+        &ComposedReadiness,
+        &CancellationToken,
+    ),
+) -> Result<Option<SourceBlock>, CanonicalFollowError> {
+    let next_height = visible_tip
+        .height
+        .next()
+        .ok_or(CanonicalFollowError::ReorgRequired {
+            local_tip: visible_tip,
+            source_tip: visible_tip,
+        })?;
+    match source_request(
+        config.request_timeout,
+        cancel,
+        nodes.fetch_block_at(next_height),
+    )
+    .await
+    {
+        Ok(block) => Ok(Some(block)),
+        Err(CanonicalFollowError::Cancelled) => Err(CanonicalFollowError::Cancelled),
+        Err(CanonicalFollowError::Source(source_err)) => {
+            if !recover_postgres_source_failure(
+                writer,
+                source_err,
+                &mut state.source_outage,
+                (readiness, config, cancel),
+            )
+            .await?
+            {
+                return Err(CanonicalFollowError::Cancelled);
+            }
+            Ok(None)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "append step updates writer, epoch watch, readiness, and checkpoint together"
+)]
+async fn commit_postgres_live_append(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    source_block: SourceBlock,
+    observed_tip: BlockId,
+    (state, config, activations, readiness, cancel, epoch_tx): (
+        &mut PostgresFollowState,
+        &crate::CanonicalFollowConfig,
+        &NetworkUpgradeActivations,
+        &ComposedReadiness,
+        &CancellationToken,
+        &watch::Sender<ChainEpoch>,
+    ),
+) -> Result<(), CanonicalFollowError> {
+    let next_height = source_block.height;
+    let next_id = BlockId::new(next_height, source_block.hash);
+    let source_checkpoint = source_request(
+        config.request_timeout,
+        cancel,
+        nodes.fetch_chain_checkpoint_for_block(next_id, activations),
+    )
+    .await?;
+    let prepared = prepare_live_block(
+        &source_block,
+        &state.tip_checkpoint,
+        &source_checkpoint,
+        activations,
+        writer.raw_blob_retention(),
+    )?;
+    let subtree_roots = confirm_live_subtree_roots(
+        nodes,
+        config.request_timeout,
+        cancel,
+        activations,
+        &prepared,
+    )
+    .await?;
+    let settled_tip = resolve_append_settled_tip(writer, next_height, source_block.hash).await?;
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: prepared.block,
+                subtree_roots,
+                settled_tip,
+                created_at: UnixTimestampMillis::now(),
+            },
+            activations,
+        )
+        .await?;
+    state.tip_checkpoint = source_checkpoint;
+    state.last_lease_renewal = Instant::now();
+    publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+    Ok(())
+}
+
+async fn resolve_writer_tip_checkpoint(
+    writer: &PostgresCanonicalWriter,
+) -> Result<CommitmentTreeCheckpoint, CanonicalFollowError> {
+    let tip = writer.event_fence().visible_tip();
+    let cp = writer
+        .tree_state_checkpoint_at_or_before(tip.height)
+        .await?;
+    if let Some(found) = cp.filter(|found| found.block_id == tip) {
+        return Ok(found);
+    }
+    Ok(CommitmentTreeCheckpoint::new(
+        tip,
+        0,
+        writer.visible_tip_frontiers().clone(),
+    ))
+}
+
+async fn resolve_append_settled_tip(
+    writer: &PostgresCanonicalWriter,
+    next_visible_height: BlockHeight,
+    next_visible_hash: BlockHash,
+) -> Result<BlockId, CanonicalFollowError> {
+    let epoch = writer.visible_epoch();
+    let selected_h = next_settled_height(
+        writer.history_bounds().first_available_height(),
+        epoch.settled_tip_height,
+        next_visible_height,
+        writer.reorg_policy().reorg_window_blocks(),
+    );
+    if selected_h == epoch.settled_tip_height {
+        return Ok(BlockId::new(
+            epoch.settled_tip_height,
+            epoch.settled_tip_hash,
+        ));
+    }
+    if selected_h == next_visible_height {
+        return Ok(BlockId::new(selected_h, next_visible_hash));
+    }
+    let hash = writer
+        .block_hash_at_height(selected_h)
+        .await?
+        .ok_or_else(|| CanonicalFollowError::ReorgRequired {
+            local_tip: writer.event_fence().visible_tip(),
+            source_tip: BlockId::new(next_visible_height, next_visible_hash),
+        })?;
+    Ok(BlockId::new(selected_h, hash))
+}
+
+async fn apply_postgres_replacement(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    (activations, cancel): (&NetworkUpgradeActivations, &CancellationToken),
+    (observed_tip, prefetched): (BlockId, Option<SourceBlock>),
+) -> Result<CommitmentTreeCheckpoint, CanonicalFollowError> {
+    let mut memory = ReplacementMemory::new(config.max_replacement_bytes);
+    let (common_parent, mut source_blocks) = discover_postgres_fork(
+        writer,
+        nodes,
+        config,
+        cancel,
+        (observed_tip, prefetched, &mut memory),
+    )
+    .await?;
+    let local_tip = writer.event_fence().visible_tip();
+    let first_replaced_height =
+        common_parent
+            .height
+            .next()
+            .ok_or(CanonicalFollowError::ReorgRequired {
+                local_tip,
+                source_tip: observed_tip,
+            })?;
+    let mut predecessor_cp = writer
+        .tree_state_checkpoint_at_or_before(common_parent.height)
+        .await?
+        .filter(|cp| cp.block_id == common_parent)
+        .ok_or(CanonicalFollowError::ReorgRequired {
+            local_tip,
+            source_tip: observed_tip,
+        })?;
+    let replacement_tip_height = config.target_height.map_or(observed_tip.height, |target| {
+        target.min(observed_tip.height)
+    });
+    let (pairs, final_cp) = prepare_postgres_replacement_suffix(
+        nodes,
+        config,
+        activations,
+        cancel,
+        &mut memory,
+        (
+            first_replaced_height,
+            replacement_tip_height,
+            writer.raw_blob_retention(),
+            &mut predecessor_cp,
+            &mut source_blocks,
+        ),
+    )
+    .await?;
+    writer
+        .commit_live_replacement(
+            first_replaced_height,
+            pairs,
+            activations,
+            UnixTimestampMillis::now(),
+        )
+        .await?;
+    Ok(final_cp)
+}
+
+async fn discover_postgres_fork(
+    writer: &PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    cancel: &CancellationToken,
+    (observed_tip, prefetched, memory): (BlockId, Option<SourceBlock>, &mut ReplacementMemory),
+) -> Result<(BlockId, BTreeMap<BlockHeight, SourceBlock>), CanonicalFollowError> {
+    let epoch = writer.visible_epoch();
+    let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
+    let local_tip = writer.event_fence().visible_tip();
+    let configured_window = writer.reorg_policy().reorg_window_blocks();
+    let mut source_blocks = BTreeMap::new();
+    if let Some(block) = prefetched {
+        memory.retain_source(&block);
+        if memory.exceeded() {
+            return Err(memory.exceeded_error(1, 0));
+        }
+        source_blocks.insert(block.height, block);
+    }
+
+    let mut search_height = Some(local_tip.height.min(observed_tip.height));
+    let mut common_parent = None;
+    let mut discovered_blocks = 0_u32;
+    while let Some(height) = search_height.filter(|h| *h > settled_tip.height) {
+        let src_blk =
+            source_request(config.request_timeout, cancel, nodes.fetch_block_at(height)).await?;
+        let local_hash = writer.block_hash_at_height(height).await?.ok_or(
+            CanonicalFollowError::ReorgRequired {
+                local_tip,
+                source_tip: observed_tip,
+            },
+        )?;
+        if src_blk.hash == local_hash {
+            common_parent = Some(BlockId::new(height, src_blk.hash));
+            break;
+        }
+        discovered_blocks = discovered_blocks.saturating_add(1);
+        memory.retain_source(&src_blk);
+        if memory.exceeded() {
+            return Err(memory.exceeded_error(discovered_blocks, 0));
+        }
+        let found_settled_parent = height.value() == settled_tip.height.value().saturating_add(1)
+            && src_blk.parent_hash == settled_tip.hash;
+        source_blocks.insert(height, src_blk);
+        if found_settled_parent {
+            common_parent = Some(settled_tip);
+            break;
+        }
+        search_height = height.value().checked_sub(1).map(BlockHeight::new);
+    }
+
+    let common_parent = common_parent.ok_or_else(|| {
+        reorg_window_exceeded(local_tip, observed_tip, settled_tip, configured_window)
+    })?;
+    Ok((common_parent, source_blocks))
+}
+
+type ReplacementPair = (
+    zinder_store::CanonicalBuildBlock,
+    Vec<zinder_store::CanonicalBuildSubtreeRoot>,
+);
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reuses shared ReplacementMemory budget across bounded suffix preparation"
+)]
+async fn prepare_postgres_replacement_suffix(
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    activations: &NetworkUpgradeActivations,
+    cancel: &CancellationToken,
+    memory: &mut ReplacementMemory,
+    (first_h, tip_h, raw_retention, predecessor_cp, source_blocks): (
+        BlockHeight,
+        BlockHeight,
+        zinder_store::RawBlobRetention,
+        &mut CommitmentTreeCheckpoint,
+        &mut BTreeMap<BlockHeight, SourceBlock>,
+    ),
+) -> Result<(Vec<ReplacementPair>, CommitmentTreeCheckpoint), CanonicalFollowError> {
+    let mut pairs = Vec::new();
+    let replacement_depth = tip_h
+        .value()
+        .saturating_sub(first_h.value())
+        .saturating_add(1);
+    let mut height = Some(first_h);
+    while let Some(current_h) = height.filter(|h| *h <= tip_h) {
+        let src_blk = if let Some(blk) = source_blocks.remove(&current_h) {
+            memory.release(source_block_bytes(&blk));
+            blk
+        } else {
+            source_request(
+                config.request_timeout,
+                cancel,
+                nodes.fetch_block_at(current_h),
+            )
+            .await?
+        };
+        if src_blk.parent_hash != predecessor_cp.block_id.hash {
+            return Err(CanonicalFollowError::Source(
+                SourceError::BlockReorgDuringFetch {
+                    height: current_h,
+                    reason: "replacement suffix changed during bounded fork discovery",
+                },
+            ));
+        }
+        let src_cp = source_request(
+            config.request_timeout,
+            cancel,
+            nodes.fetch_chain_checkpoint_for_block(
+                BlockId::new(current_h, src_blk.hash),
+                activations,
+            ),
+        )
+        .await?;
+        let prepared = prepare_live_block(
+            &src_blk,
+            predecessor_cp,
+            &src_cp,
+            activations,
+            raw_retention,
+        )?;
+        let roots = confirm_live_subtree_roots(
+            nodes,
+            config.request_timeout,
+            cancel,
+            activations,
+            &prepared,
+        )
+        .await?;
+        memory.hold(prepared_replacement_bytes(&prepared.block));
+        if memory.exceeded() {
+            let prepared_blocks = u32::try_from(pairs.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
+            return Err(memory.exceeded_error(replacement_depth, prepared_blocks));
+        }
+        pairs.push((prepared.block, roots));
+        *predecessor_cp = src_cp;
+        height = current_h.next();
+    }
+    Ok((pairs, predecessor_cp.clone()))
+}
+
+async fn recover_postgres_source_failure(
+    writer: &PostgresCanonicalWriter,
+    source_err: SourceError,
+    source_outage: &mut Option<SourceOutage>,
+    (readiness, config, cancel): (
+        &ComposedReadiness,
+        &crate::CanonicalFollowConfig,
+        &CancellationToken,
+    ),
+) -> Result<bool, CanonicalFollowError> {
+    let ingest_error = IngestError::from(source_err);
+    let SourceRecoveryDecision::Recover {
+        failure_class,
+        last_reason,
+        backoff,
+    } = decide_recovery(&ingest_error, default_recovery_backoff())
+    else {
+        return Err(CanonicalFollowError::SourceRecoveryRejected);
+    };
+    let outage = SourceOutage::record(source_outage.take(), failure_class, last_reason);
+    let detail = outage.detail.clone();
+    let same_class = outage.consecutive_same_class;
+    let visible_height = writer.event_fence().visible_tip().height.value();
+    *source_outage = Some(outage);
+    readiness.publish_admission(ReadinessState::node_unavailable_with_detail(
+        detail,
+        Some(visible_height),
+    ));
+    if let Some(failover) = config.node_failover.as_ref() {
+        let switched = tokio::select! {
+            () = cancel.cancelled() => return Ok(false),
+            switch = failover.switch_after_failures(failure_class, same_class) => switch,
+        };
+        if switched.is_some() {
+            *source_outage = None;
+            return Ok(true);
+        }
+    }
+    let renew_cadence = (writer.lease_ttl() / 3).max(Duration::from_secs(1));
+    let mut last_renewal = Instant::now();
+    wait_postgres_tip_or_cancel(writer, backoff, renew_cadence, &mut last_renewal, cancel).await
+}
+
+async fn wait_postgres_tip_or_cancel(
+    writer: &PostgresCanonicalWriter,
+    wait_duration: Duration,
+    renew_cadence: Duration,
+    last_renewal: &mut Instant,
+    cancel: &CancellationToken,
+) -> Result<bool, CanonicalFollowError> {
+    let deadline = TokioInstant::now() + wait_duration;
+    let mut renew_tick = tokio::time::interval(renew_cadence);
+    renew_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    renew_tick.tick().await;
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return Ok(false),
+            () = tokio::time::sleep_until(deadline) => return Ok(true),
+            _ = renew_tick.tick() => {
+                writer.renew_lease().await?;
+                *last_renewal = Instant::now();
+            }
+        }
+    }
+}
+
+async fn run_postgres_mempool_worker(
+    source: Arc<dyn MempoolSource>,
+    mut mempool_writer: PostgresMempoolWriter,
+    ready_signal: MempoolReadySignal,
+    epoch_rx: watch::Receiver<ChainEpoch>,
+    cancel: CancellationToken,
+) -> Result<(), PostgresStoreError> {
+    while !cancel.is_cancelled() {
+        let observed_endpoint = ready_signal.observe_node_endpoint();
+        let subscription = tokio::select! {
+            () = cancel.cancelled() => return Ok(()),
+            sub = source.events() => sub,
+        };
+        let mut stream = match subscription {
+            Ok(stream) => stream,
+            Err(error) => {
+                ready_signal.withdraw_certification();
+                tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_subscribe_failed", %error, "mempool subscribe failed");
+                if crate::runtime_config::sleep_or_cancel(MEMPOOL_RECONNECT_BACKOFF, &cancel).await
+                {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        drive_postgres_mempool_generation(
+            &mut stream,
+            &mut mempool_writer,
+            &ready_signal,
+            observed_endpoint,
+            (&epoch_rx, &cancel),
+        )
+        .await?;
+        if crate::runtime_config::sleep_or_cancel(MEMPOOL_RECONNECT_BACKOFF, &cancel).await {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+async fn drive_postgres_mempool_generation(
+    stream: &mut MempoolSourceEventStream,
+    mempool_writer: &mut PostgresMempoolWriter,
+    ready_signal: &MempoolReadySignal,
+    observed_endpoint: crate::ObservedNodeEndpoint,
+    (epoch_rx, cancel): (&watch::Receiver<ChainEpoch>, &CancellationToken),
+) -> Result<(), PostgresStoreError> {
+    let mut hydrated = false;
+    let mut staged: Vec<MempoolEntry> = Vec::new();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return Ok(()),
+            _ = heartbeat.tick() => {
+                if let Err(error) = mempool_writer.refresh_heartbeat().await {
+                    tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
+                    ready_signal.withdraw_certification();
+                    if error.is_fatal_for_writer() {
+                        return Err(error);
+                    }
+                    return Ok(());
+                }
+            }
+            next_ev = stream.next() => {
+                let current_epoch = *epoch_rx.borrow();
+                let keep_going = handle_postgres_mempool_event(
+                    next_ev,
+                    mempool_writer,
+                    ready_signal,
+                    &observed_endpoint,
+                    (current_epoch, &mut hydrated, &mut staged),
+                )
+                .await?;
+                if !keep_going {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "MempoolSourceEvent is #[non_exhaustive]"
+)]
+async fn handle_postgres_mempool_event(
+    next_ev: Option<Result<MempoolSourceEvent, SourceError>>,
+    mempool_writer: &mut PostgresMempoolWriter,
+    ready_signal: &MempoolReadySignal,
+    observed_endpoint: &crate::ObservedNodeEndpoint,
+    (visible_epoch, hydrated, staged): (ChainEpoch, &mut bool, &mut Vec<MempoolEntry>),
+) -> Result<bool, PostgresStoreError> {
+    match next_ev {
+        None | Some(Ok(MempoolSourceEvent::SourceTipChanged { .. })) => {
+            ready_signal.withdraw_certification();
+            Ok(false)
+        }
+        Some(Err(error)) => {
+            tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_stream_failed", %error, "mempool stream failed");
+            ready_signal.withdraw_certification();
+            Ok(false)
+        }
+        Some(Ok(MempoolSourceEvent::InitialSnapshotComplete { source_tip })) => {
+            complete_postgres_mempool_snapshot(
+                mempool_writer,
+                ready_signal,
+                observed_endpoint,
+                (source_tip, hydrated, staged),
+            )
+            .await
+        }
+        Some(Ok(MempoolSourceEvent::Added(src_entry))) => {
+            add_postgres_mempool_entry(
+                src_entry,
+                visible_epoch,
+                (*hydrated, staged),
+                mempool_writer,
+                ready_signal,
+            )
+            .await
+        }
+        Some(Ok(MempoolSourceEvent::Invalidated {
+            transaction_id,
+            reason,
+        })) if *hydrated => {
+            apply_pg_mempool_delta(
+                mempool_writer,
+                ready_signal,
+                PostgresMempoolDelta {
+                    added: Vec::new(),
+                    invalidated: vec![(transaction_id, reason, UnixTimestampMillis::now())],
+                    mined: Vec::new(),
+                },
+            )
+            .await
+        }
+        Some(Ok(MempoolSourceEvent::Mined {
+            transaction_id,
+            mined_height,
+            block_hash,
+        })) if *hydrated => {
+            apply_pg_mempool_delta(
+                mempool_writer,
+                ready_signal,
+                PostgresMempoolDelta {
+                    added: Vec::new(),
+                    invalidated: Vec::new(),
+                    mined: vec![(
+                        transaction_id,
+                        BlockId::new(mined_height, block_hash),
+                        UnixTimestampMillis::now(),
+                    )],
+                },
+            )
+            .await
+        }
+        Some(Ok(MempoolSourceEvent::Invalidated { .. } | MempoolSourceEvent::Mined { .. } | _)) => {
+            Ok(true)
+        }
+    }
+}
+
+async fn complete_postgres_mempool_snapshot(
+    mempool_writer: &mut PostgresMempoolWriter,
+    ready_signal: &MempoolReadySignal,
+    observed_endpoint: &crate::ObservedNodeEndpoint,
+    (source_tip, hydrated, staged): (BlockId, &mut bool, &mut Vec<MempoolEntry>),
+) -> Result<bool, PostgresStoreError> {
+    if let Err(error) = mempool_writer
+        .replace_snapshot(staged, UnixTimestampMillis::now())
+        .await
+    {
+        tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_snapshot_failed", %error, "mempool snapshot persist failed");
+        ready_signal.withdraw_certification();
+        if error.is_fatal_for_writer() {
+            return Err(error);
+        }
+        return Ok(false);
+    }
+    staged.clear();
+    *hydrated = true;
+    ready_signal.certify_source_tip(source_tip, observed_endpoint.clone());
+    Ok(true)
+}
+
+async fn add_postgres_mempool_entry(
+    src_entry: zinder_source::MempoolSourceEntry,
+    visible_epoch: ChainEpoch,
+    (hydrated, staged): (bool, &mut Vec<MempoolEntry>),
+    mempool_writer: &mut PostgresMempoolWriter,
+    ready_signal: &MempoolReadySignal,
+) -> Result<bool, PostgresStoreError> {
+    match build_mempool_entry(src_entry, visible_epoch) {
+        Ok(entry) if !hydrated => {
+            staged.push(entry);
+            Ok(true)
+        }
+        Ok(entry) => {
+            apply_pg_mempool_delta(
+                mempool_writer,
+                ready_signal,
+                PostgresMempoolDelta {
+                    added: vec![(entry, UnixTimestampMillis::now())],
+                    invalidated: Vec::new(),
+                    mined: Vec::new(),
+                },
+            )
+            .await
+        }
+        Err(error) => {
+            tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_entry_rejected", %error, "skipping invalid mempool transaction");
+            Ok(true)
+        }
+    }
+}
+
+async fn apply_pg_mempool_delta(
+    mempool_writer: &mut PostgresMempoolWriter,
+    ready_signal: &MempoolReadySignal,
+    delta: PostgresMempoolDelta,
+) -> Result<bool, PostgresStoreError> {
+    if let Err(error) = mempool_writer
+        .apply_delta(&delta, MAX_POSTGRES_MEMPOOL_RETAINED_EVENTS)
+        .await
+    {
+        tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_delta_failed", %error, "mempool delta persist failed");
+        ready_signal.withdraw_certification();
+        if error.is_fatal_for_writer() {
+            return Err(error);
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}

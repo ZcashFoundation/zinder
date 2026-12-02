@@ -10,11 +10,15 @@ use zinder_core::Network;
 use zinder_runtime::{
     BearerToken, BearerTokenError, ClientAddressSource, ConfigError, ConfigLoader, CorsOrigins,
     DEFAULT_ALLOW_PUBLIC_BIND, ExplorerSection, NetworkSection, OpsSection, OpsServerError,
-    PublicGrpcTls, RedactedUrl, ResolvedSecondaryStorage, ResponseCompression, RuntimeService,
-    SecretInput, SecuritySection, StorageSection, Toggle, ZinderConfig, derive_canonical_path,
-    derive_explorer_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
-    parse_socket_addr, resolve_allow_public_bind, resolve_ops_listen_addr,
-    resolve_optional_bearer_token, resolve_secondary_storage,
+    PostgresStorageSection, PublicGrpcTls, RedactedUrl, ResolvedPostgresPoolSettings,
+    ResolvedSecondaryStorage, ResolvedSegmentStoreSettings, ResponseCompression, RuntimeService,
+    SecretInput, SecuritySection, SegmentStoreSection, StorageEngine, StorageRoleSection,
+    StorageSection, Toggle, ZinderConfig, derive_canonical_path, derive_explorer_secondary_path,
+    guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr,
+    resolve_allow_public_bind, resolve_canonical_reader_rocksdb_budget,
+    resolve_materialized_view_reader_rocksdb_budget, resolve_ops_listen_addr,
+    resolve_optional_bearer_token, resolve_postgres_reader_storage, resolve_secondary_storage,
+    resolve_segment_store_settings,
     section_defaults::{DEFAULT_DATA_DIR, DEFAULT_GRPC_WEB},
     validate_optional_data_dir, validate_optional_path,
 };
@@ -27,8 +31,16 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:9068";
 pub struct ExplorerConfig {
     /// Target Zcash network.
     pub network: Network,
+    /// Canonical storage engine backend.
+    pub storage_engine: StorageEngine,
     /// Canonical primary and explorer secondary storage configuration.
     pub storage: ResolvedSecondaryStorage,
+    /// PostgreSQL read pool settings when `storage_engine == StorageEngine::Postgres`.
+    pub postgres_reader: Option<ResolvedPostgresPoolSettings>,
+    /// External settled-segment store settings when `storage_engine == StorageEngine::Postgres`.
+    pub segment_store: Option<ResolvedSegmentStoreSettings>,
+    postgres_section: PostgresStorageSection,
+    segment_store_section: SegmentStoreSection,
     /// Listen address for the `ExplorerQuery` gRPC endpoint.
     pub listen_addr: SocketAddr,
     /// Validated TLS identity for the public gRPC listener.
@@ -128,6 +140,14 @@ pub enum ExplorerConfigError {
     /// Upstream node source client construction failed.
     #[error("failed to build upstream node source: {0}")]
     NodeSource(#[from] zinder_source::SourceError),
+
+    /// PostgreSQL canonical store error.
+    #[error(transparent)]
+    PostgresStore(#[from] zinder_postgres::PostgresStoreError),
+
+    /// External settled-segment store error.
+    #[error(transparent)]
+    SegmentStore(#[from] zinder_segment_store::SegmentBlobError),
 }
 
 /// Loads and validates explorer configuration from defaults, file, environment, and CLI overrides.
@@ -192,12 +212,31 @@ fn load_explorer_config_from_loader(
 
 /// Renders a resolved explorer configuration as TOML for `--print-config`.
 pub fn explorer_config_toml(config: &ExplorerConfig) -> Result<String, ExplorerConfigError> {
+    let mut storage = StorageSection::from_secondary(&config.storage);
+    if config.storage_engine == StorageEngine::Postgres {
+        storage.data_dir = None;
+        storage.path = None;
+        storage.secondary_path = None;
+        storage.canonical = StorageRoleSection::default();
+        storage.materialized_views = StorageRoleSection::default();
+        storage.engine = Some(StorageEngine::Postgres);
+        storage.postgres = config.postgres_reader.as_ref().map_or_default(|resolved| {
+            PostgresStorageSection::from_resolved_redacted(
+                resolved,
+                &config.postgres_section,
+                false,
+            )
+        });
+        storage.segment_store = config.segment_store.as_ref().map_or_default(|resolved| {
+            SegmentStoreSection::from_resolved_redacted(resolved, &config.segment_store_section)
+        });
+    }
     let toml_config = ZinderConfig {
         network: NetworkSection::from_network(config.network),
         ops: OpsSection::from_resolved(config.ops_listen_addr),
         observability: config.observability.clone(),
         security: SecuritySection::from_resolved(config.allow_public_bind),
-        storage: StorageSection::from_secondary(&config.storage),
+        storage,
         explorer: ExplorerSection {
             listen_addr: Some(config.listen_addr.to_string()),
             tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
@@ -229,19 +268,9 @@ pub fn resolve_explorer_config_from_raw(
     mut raw: ZinderConfig,
 ) -> Result<ExplorerConfig, ExplorerConfigError> {
     let network = raw.network.resolve()?;
-    raw.storage.data_dir = validate_optional_data_dir(raw.storage.data_dir)?;
-    let data_dir = raw.storage.data_dir.as_deref();
-    let canonical_root = data_dir.unwrap_or_else(|| Path::new(DEFAULT_DATA_DIR));
-    raw.storage
-        .path
-        .get_or_insert_with(|| derive_canonical_path(canonical_root));
-    raw.storage.secondary_path.get_or_insert_with(|| {
-        data_dir.map_or_else(
-            || PathBuf::from("/var/lib/zinder/explorer/secondary"),
-            derive_explorer_secondary_path,
-        )
-    });
-    let storage = resolve_secondary_storage(raw.storage)?;
+    let storage_engine = raw.storage.engine.unwrap_or_default();
+    let (storage, postgres_reader, segment_store, postgres_section, segment_store_section) =
+        resolve_explorer_storage_backend(storage_engine, &mut raw.storage)?;
     let listen_addr_text = raw
         .explorer
         .listen_addr
@@ -287,7 +316,12 @@ pub fn resolve_explorer_config_from_raw(
     NodeTarget::require_primary_for_fallbacks(node.as_ref(), &node_fallbacks)?;
     Ok(ExplorerConfig {
         network,
+        storage_engine,
         storage,
+        postgres_reader,
+        segment_store,
+        postgres_section,
+        segment_store_section,
         listen_addr,
         tls,
         grpc_web: raw.explorer.grpc_web.unwrap_or(DEFAULT_GRPC_WEB),
@@ -338,4 +372,186 @@ fn resolve_listener_tls(
         tls.as_ref(),
     )?;
     Ok((client_address_source, tls))
+}
+
+type ResolvedExplorerStorageBackend = (
+    ResolvedSecondaryStorage,
+    Option<ResolvedPostgresPoolSettings>,
+    Option<ResolvedSegmentStoreSettings>,
+    PostgresStorageSection,
+    SegmentStoreSection,
+);
+
+fn resolve_explorer_storage_backend(
+    storage_engine: StorageEngine,
+    storage_section: &mut StorageSection,
+) -> Result<ResolvedExplorerStorageBackend, ConfigError> {
+    if storage_engine == StorageEngine::Rocksdb {
+        let mut owned = std::mem::take(storage_section);
+        owned.data_dir = validate_optional_data_dir(owned.data_dir)?;
+        let data_dir = owned.data_dir.as_deref();
+        let canonical_root = data_dir.unwrap_or_else(|| Path::new(DEFAULT_DATA_DIR));
+        owned
+            .path
+            .get_or_insert_with(|| derive_canonical_path(canonical_root));
+        owned.secondary_path.get_or_insert_with(|| {
+            data_dir.map_or_else(
+                || PathBuf::from("/var/lib/zinder/explorer/secondary"),
+                derive_explorer_secondary_path,
+            )
+        });
+        let storage = resolve_secondary_storage(owned)?;
+        return Ok((
+            storage,
+            None,
+            None,
+            PostgresStorageSection::default(),
+            SegmentStoreSection::default(),
+        ));
+    }
+    if !storage_section.materialized_views.rocksdb.is_empty() {
+        return Err(ConfigError::invalid(
+            "storage.engine = \"postgres\" Slice 1 serves canonical ExplorerQuery without RocksDB materialized views",
+        ));
+    }
+    let postgres_section = std::mem::take(&mut storage_section.postgres);
+    let segment_store_section = std::mem::take(&mut storage_section.segment_store);
+    let postgres_reader = resolve_postgres_reader_storage(&postgres_section)?;
+    let segment_store = resolve_segment_store_settings(&segment_store_section, false)?;
+    let catchup_ms = positive_explorer_u64_or(
+        storage_section.secondary_catchup_interval_ms,
+        1_000,
+        "storage.secondary_catchup_interval_ms must be greater than zero",
+    )?;
+    let initial_catchup_ms = positive_explorer_u64_or(
+        storage_section.initial_catchup_timeout_ms,
+        30_000,
+        "storage.initial_catchup_timeout_ms must be greater than zero",
+    )?;
+    let storage = ResolvedSecondaryStorage {
+        data_dir: None,
+        path: PathBuf::new(),
+        secondary_path: PathBuf::new(),
+        secondary_catchup_interval: std::time::Duration::from_millis(catchup_ms),
+        initial_catchup_timeout: std::time::Duration::from_millis(initial_catchup_ms),
+        secondary_replica_lag_threshold_chain_epochs: storage_section
+            .secondary_replica_lag_threshold_chain_epochs
+            .unwrap_or(4),
+        canonical_rocksdb_budget: resolve_canonical_reader_rocksdb_budget(
+            storage_section.canonical.rocksdb.clone(),
+        )?,
+        materialized_view_rocksdb_budget: resolve_materialized_view_reader_rocksdb_budget(
+            storage_section.materialized_views.rocksdb.clone(),
+        )?,
+    };
+    Ok((
+        storage,
+        Some(postgres_reader),
+        Some(segment_store),
+        postgres_section,
+        segment_store_section,
+    ))
+}
+
+fn positive_explorer_u64_or(
+    configured: Option<u64>,
+    default_ms: u64,
+    zero_error: &'static str,
+) -> Result<u64, ConfigError> {
+    let resolved = configured.unwrap_or(default_ms);
+    if resolved == 0 {
+        return Err(ConfigError::invalid(zero_error));
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        missing_docs,
+        reason = "Unit test names describe the behavior under test."
+    )]
+
+    use super::*;
+
+    #[test]
+    fn postgres_storage_resolves_and_redacts_secrets() -> Result<(), Box<dyn std::error::Error>> {
+        let env = [
+            (
+                "ZINDER_NETWORK__NAME".to_owned(),
+                "zcash-testnet".to_owned(),
+            ),
+            ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
+            (
+                "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
+                "postgres://reader:readsecret@127.0.0.1:5432/zinder".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__POSTGRES__SSL_MODE".to_owned(),
+                "disable".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BACKEND".to_owned(),
+                "s3".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT".to_owned(),
+                "https://r2-acct.example.invalid".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BUCKET".to_owned(),
+                "zinder-segments".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID".to_owned(),
+                "key-secret-id".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY".to_owned(),
+                "key-secret-val".to_owned(),
+            ),
+        ];
+        let loaded = load_explorer_config_with_env(None, ExplorerConfigOverrides::default(), env)?;
+        assert_eq!(loaded.storage_engine, StorageEngine::Postgres);
+        assert!(loaded.postgres_reader.is_some());
+        assert!(loaded.segment_store.is_some());
+
+        let rendered = explorer_config_toml(&loaded)?;
+        assert!(!rendered.contains("readsecret"), "{rendered}");
+        assert!(!rendered.contains("key-secret-id"), "{rendered}");
+        assert!(!rendered.contains("key-secret-val"), "{rendered}");
+        assert!(rendered.contains("engine = \"postgres\""), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_storage_rejects_materialized_view_rocksdb_overrides() {
+        let env = [
+            (
+                "ZINDER_NETWORK__NAME".to_owned(),
+                "zcash-testnet".to_owned(),
+            ),
+            ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
+            (
+                "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
+                "postgres://reader:pw@127.0.0.1:5432/zinder".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BACKEND".to_owned(),
+                "http".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL".to_owned(),
+                "https://pub-r2.example.invalid".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__MATERIALIZED_VIEWS__ROCKSDB__MAX_OPEN_FILES".to_owned(),
+                "64".to_owned(),
+            ),
+        ];
+        let err_msg = load_explorer_config_with_env(None, ExplorerConfigOverrides::default(), env)
+            .err()
+            .map_or_default(|error| error.to_string());
+        assert!(err_msg.contains("materialized views"), "{err_msg}");
+    }
 }

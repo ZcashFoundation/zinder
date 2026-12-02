@@ -145,7 +145,18 @@ fn merge_subtable(combined: &mut toml::Table, section: &str, incoming: TomlValue
     let TomlValue::Table(target) = entry else {
         return;
     };
-    for (field, field_val) in incoming_tbl {
-        target.entry(field).or_insert(field_val);
+    merge_toml_tables(target, incoming_tbl);
+}
+
+fn merge_toml_tables(target: &mut toml::Table, incoming: toml::Table) {
+    for (field, field_val) in incoming {
+        match (target.get_mut(&field), field_val) {
+            (Some(TomlValue::Table(existing)), TomlValue::Table(sub_incoming)) => {
+                merge_toml_tables(existing, sub_incoming);
+            }
+            (_, other) => {
+                target.entry(field).or_insert(other);
+            }
+        }
     }
 }

@@ -144,7 +144,9 @@ impl CanonicalStoreBuildPlan {
         stored_set
     }
 
-    pub(super) fn subtree_root_ranges(
+    /// Computes the subtree root ranges required to cover `coverage` up to
+    /// `tip`.
+    pub fn subtree_root_ranges(
         &self,
         coverage: CanonicalSubtreeRootLoadCoverage,
         tip: ChainTipMetadata,

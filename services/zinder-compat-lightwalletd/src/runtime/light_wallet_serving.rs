@@ -198,6 +198,7 @@ pub(crate) struct LightWalletPublisher {
     writer_status: CanonicalWriterStatusClient,
     readiness: LightWalletServingReadiness,
     slot: CanonicalReaderSlot,
+    active: Arc<RocksDbCanonicalReader>,
     active_generation: usize,
     retired: Option<Arc<RocksDbCanonicalReader>>,
     stored_set_retry_at: Option<Instant>,
@@ -270,6 +271,7 @@ impl LightWalletPublisher {
             writer_status,
             readiness,
             slot: slot.clone(),
+            active: reader,
             active_generation: 0,
             retired: None,
             stored_set_retry_at: None,
@@ -331,7 +333,7 @@ impl LightWalletPublisher {
         reason = "Replacement admission keeps writer attestation, generation leasing, and readiness transitions together."
     )]
     async fn refresh_once(&mut self, shutdown: &CancellationToken) {
-        let active = self.slot.capture();
+        let active = Arc::clone(&self.active);
         self.readiness
             .begin_refresh(&mut self.writer_attestation, &active);
         let status = tokio::select! {
@@ -534,7 +536,8 @@ impl LightWalletPublisher {
         };
         self.stored_set_retry_at = None;
         let reader = Arc::new(reader);
-        self.retired = Some(self.slot.publish(Arc::clone(&reader)));
+        drop(self.slot.publish(Arc::clone(&reader)));
+        self.retired = Some(std::mem::replace(&mut self.active, Arc::clone(&reader)));
         self.active_generation = candidate_generation;
         self.readiness.publish_served_epoch(&reader);
         // The writer can park between the first fetch and the one that
@@ -565,7 +568,7 @@ impl LightWalletPublisher {
         if !self.instance_memory_throttle.should_sample() {
             return;
         }
-        let active = self.slot.capture();
+        let active = Arc::clone(&self.active);
         let retired = self.retired.clone();
         #[cfg(test)]
         let metrics_recorder = self.metrics_recorder.clone();

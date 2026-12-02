@@ -17,13 +17,15 @@ use zinder_runtime::{
     IngestConstructionSection, IngestControlSection, IngestFollowSection, IngestMempoolSection,
     IngestPhaseClassificationSection, IngestRunOverridesSection, IngestSection,
     IngestTreeStateDensificationSection, IngestTreeStateVerificationSection, NetworkSection,
-    OpsSection, OpsServerError, ResolvedIngestControlWriter, ResolvedRetention, RetentionSection,
-    RuntimeService, SecuritySection, StorageRoleSection, StorageSection, TreeStateSelectionName,
+    OpsSection, OpsServerError, PostgresStorageSection, ResolvedIngestControlWriter,
+    ResolvedRetention, RetentionSection, RuntimeService, SecuritySection, SegmentStoreSection,
+    StorageEngine, StorageRoleSection, StorageSection, Toggle, TreeStateSelectionName,
     ZinderConfig, derive_canonical_path, duration_as_millis_u64, guard_optional_serving_bind,
     require_field, resolve_allow_public_bind, resolve_canonical_writer_rocksdb_budget,
     resolve_ingest_control_writer_with_data_dir, resolve_manual_raw_blob_retention,
-    resolve_ops_listen_addr, resolve_retention, section_defaults::DEFAULT_DATA_DIR,
-    validate_optional_data_dir, validate_optional_path,
+    resolve_ops_listen_addr, resolve_postgres_writer_storage, resolve_retention,
+    resolve_segment_store_settings, section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir,
+    validate_optional_path,
 };
 use zinder_source::{
     DEFAULT_MEMPOOL_MAX_TOTAL_RAW_TRANSACTION_BYTES, DEFAULT_MEMPOOL_MAX_TRANSACTION_COUNT,
@@ -57,6 +59,10 @@ pub struct IngestCommandConfig {
     pub storage_data_dir: Option<PathBuf>,
     /// Configured `storage.full_blocks` override, when set.
     pub storage_full_blocks: Option<bool>,
+    /// Configured `storage.postgres` section preserved for `--print-config`.
+    pub storage_postgres: PostgresStorageSection,
+    /// Configured `storage.segment_store` section preserved for `--print-config`.
+    pub storage_segment_store: SegmentStoreSection,
     /// Resolved core ingest runtime configuration.
     pub runtime_config: IngestRuntimeConfig,
     /// Selected bootstrap coverage policy.
@@ -311,13 +317,39 @@ pub fn redacted_ingest_config_toml(
         node_fallbacks: NodeFallbackSections::from_resolved(&runtime_config.node_fallbacks),
         storage: StorageSection {
             data_dir: config.storage_data_dir.clone(),
-            path: Some(runtime_config.storage_path.clone()),
+            path: (runtime_config.storage_engine == StorageEngine::Rocksdb)
+                .then(|| runtime_config.storage_path.clone()),
             full_blocks: config.storage_full_blocks,
             raw_blob_policy: config
                 .profile
                 .is_none()
                 .then_some(runtime_config.raw_blob_policy.to_retention()),
-            canonical: StorageRoleSection::from_resolved(runtime_config.canonical_rocksdb_budget),
+            canonical: if runtime_config.storage_engine == StorageEngine::Rocksdb {
+                StorageRoleSection::from_resolved(runtime_config.canonical_rocksdb_budget)
+            } else {
+                StorageRoleSection::default()
+            },
+            engine: (runtime_config.storage_engine != StorageEngine::default())
+                .then_some(runtime_config.storage_engine),
+            postgres: runtime_config
+                .postgres_writer
+                .as_ref()
+                .map_or_default(|resolved| {
+                    PostgresStorageSection::from_resolved_redacted(
+                        resolved,
+                        &config.storage_postgres,
+                        true,
+                    )
+                }),
+            segment_store: runtime_config
+                .segment_store
+                .as_ref()
+                .map_or_default(|resolved| {
+                    SegmentStoreSection::from_resolved_redacted(
+                        resolved,
+                        &config.storage_segment_store,
+                    )
+                }),
             ..StorageSection::default()
         },
         ingest: IngestSection {
@@ -566,7 +598,17 @@ fn validate_node_source_target(
 pub fn resolve_ingest_config_from_raw(
     mut config: ZinderConfig,
 ) -> Result<IngestCommandConfig, IngestConfigError> {
+    let storage_engine = config.storage.engine.unwrap_or_default();
     apply_deployment_profile(&mut config)?;
+    if storage_engine == StorageEngine::Postgres
+        && let Some(profile @ DeploymentProfile::Wallet) = config.deployment.profile
+    {
+        return Err(ConfigError::invalid(format!(
+            "storage.engine = \"postgres\" does not support deployment.profile = \"{}\"; select `light-wallet` or `explorer`",
+            profile.as_str(),
+        ))
+        .into());
+    }
     let network = config.network.resolve()?;
     let node_target = NodeTarget::resolve(network, config.node).map_err(ConfigError::from)?;
     let node_fallbacks =
@@ -579,7 +621,16 @@ pub fn resolve_ingest_config_from_raw(
     if matches!(coverage, IngestCoverage::WalletServing) && !explorer_profile {
         densification.during_construction.get_or_insert(true);
     }
-    let tree_state_densification = resolve_tree_state_densification(densification)?;
+    let mut tree_state_densification = resolve_tree_state_densification(densification)?;
+    if storage_engine == StorageEngine::Postgres {
+        if config.ingest.tree_state_densification.enabled == Some(true) {
+            return Err(ConfigError::invalid(
+                "ingest.tree_state_densification.enabled is unsupported when storage.engine = \"postgres\"",
+            )
+            .into());
+        }
+        tree_state_densification.enabled = false;
+    }
     let detected_logical_cores = detected_logical_core_count();
     let logical_core_count =
         detected_logical_cores.unwrap_or_else(|| NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN));
@@ -754,6 +805,34 @@ pub fn resolve_ingest_config_from_raw(
         .into());
     }
 
+    let storage_postgres = config.storage.postgres.clone();
+    let storage_segment_store = config.storage.segment_store.clone();
+    let (postgres_writer, segment_store) = if storage_engine == StorageEngine::Postgres {
+        (
+            Some(resolve_postgres_writer_storage(&config.storage.postgres)?),
+            Some(resolve_segment_store_settings(
+                &config.storage.segment_store,
+                true,
+            )?),
+        )
+    } else {
+        (None, None)
+    };
+    if storage_engine == StorageEngine::Postgres {
+        match config.ingest_control.listen_addr {
+            Toggle::Enabled(_) => {
+                return Err(ConfigError::invalid(
+                    "ingest_control.listen_addr is not supported when storage.engine = \"postgres\"",
+                )
+                .into());
+            }
+            Toggle::Defaulted => {
+                config.ingest_control.listen_addr = Toggle::Disabled;
+            }
+            Toggle::Disabled => {}
+        }
+    }
+
     let ResolvedIngestControlWriter {
         listen_addr: ingest_control_listen_addr,
         bearer_token_path: ingest_control_bearer_token_path,
@@ -766,8 +845,17 @@ pub fn resolve_ingest_config_from_raw(
         storage_data_dir.as_deref(),
     )?;
     let retention = resolve_retention(config.retention)?;
-    let tree_state_verification =
+    let mut tree_state_verification =
         resolve_tree_state_verification(config.ingest.tree_state_verification)?;
+    if storage_engine == StorageEngine::Postgres {
+        if config.ingest.tree_state_verification.enabled == Some(true) {
+            return Err(ConfigError::invalid(
+                "ingest.tree_state_verification.enabled is unsupported when storage.engine = \"postgres\"",
+            )
+            .into());
+        }
+        tree_state_verification.enabled = false;
+    }
     let ops_listen_addr = resolve_ops_listen_addr(config.ops)?;
     let allow_public_bind = resolve_allow_public_bind(SecuritySection {
         allow_public_bind: Some(
@@ -806,6 +894,9 @@ pub fn resolve_ingest_config_from_raw(
         node_source,
         storage_path,
         canonical_rocksdb_budget,
+        storage_engine,
+        postgres_writer,
+        segment_store,
         raw_blob_policy,
         reorg_window_blocks,
         phase_classification: PhaseClassificationConfig {
@@ -831,6 +922,8 @@ pub fn resolve_ingest_config_from_raw(
         profile: config.deployment.profile,
         storage_data_dir,
         storage_full_blocks,
+        storage_postgres,
+        storage_segment_store,
         runtime_config,
         coverage,
         ingest_control_listen_addr,
@@ -1214,5 +1307,103 @@ mod tests {
             "{tls_error}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn postgres_storage_resolves_light_wallet_redacts_secrets_and_rejects_unsupported()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = [
+            (
+                "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                "light-wallet".to_owned(),
+            ),
+            (
+                "ZINDER_NETWORK__NAME".to_owned(),
+                "zcash-testnet".to_owned(),
+            ),
+            (
+                "ZINDER_NODE__JSON_RPC_ADDR".to_owned(),
+                "http://127.0.0.1:18232".to_owned(),
+            ),
+            ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
+            (
+                "ZINDER_STORAGE__POSTGRES__WRITE_URL".to_owned(),
+                "postgres://writer:supersecret@127.0.0.1:5432/zinder".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__POSTGRES__SSL_MODE".to_owned(),
+                "disable".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BACKEND".to_owned(),
+                "s3".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT".to_owned(),
+                "https://r2-acct.example.invalid".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BUCKET".to_owned(),
+                "zinder-segments".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID".to_owned(),
+                "key-secret-id".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY".to_owned(),
+                "key-secret-val".to_owned(),
+            ),
+        ];
+        let loaded = load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)?;
+        assert_eq!(
+            loaded.runtime_config.storage_engine,
+            StorageEngine::Postgres
+        );
+        assert!(loaded.runtime_config.postgres_writer.is_some());
+        assert!(loaded.runtime_config.segment_store.is_some());
+        assert!(loaded.ingest_control_listen_addr.is_none());
+        assert!(!loaded.tree_state_densification.enabled);
+        assert!(!loaded.tree_state_verification.enabled);
+
+        let rendered = redacted_ingest_config_toml(&loaded)?;
+        assert!(!rendered.contains("supersecret"), "{rendered}");
+        assert!(!rendered.contains("key-secret-id"), "{rendered}");
+        assert!(!rendered.contains("key-secret-val"), "{rendered}");
+        assert!(rendered.contains("engine = \"postgres\""), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_storage_rejects_wallet_profile() {
+        let wallet_env = [
+            ("ZINDER_DEPLOYMENT__PROFILE".to_owned(), "wallet".to_owned()),
+            (
+                "ZINDER_NETWORK__NAME".to_owned(),
+                "zcash-testnet".to_owned(),
+            ),
+            (
+                "ZINDER_NODE__JSON_RPC_ADDR".to_owned(),
+                "http://127.0.0.1:18232".to_owned(),
+            ),
+            ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
+            (
+                "ZINDER_STORAGE__POSTGRES__WRITE_URL".to_owned(),
+                "postgres://writer:pw@127.0.0.1:5432/zinder".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BACKEND".to_owned(),
+                "fs".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__PATH".to_owned(),
+                "/tmp/segments".to_owned(),
+            ),
+        ];
+        let wallet_err =
+            load_ingest_config_with_env(None, IngestConfigOverrides::default(), wallet_env)
+                .err()
+                .map_or_default(|err| err.to_string());
+        assert!(wallet_err.contains("light-wallet"), "{wallet_err}");
     }
 }

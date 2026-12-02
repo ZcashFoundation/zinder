@@ -210,6 +210,18 @@ pub struct StorageSection {
     /// Materialized-view store role budget.
     #[serde(default, skip_serializing_if = "StorageRoleSection::is_empty")]
     pub materialized_views: StorageRoleSection,
+    /// Canonical storage engine (`rocksdb` default or `postgres`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<super::StorageEngine>,
+    /// PostgreSQL live-tail storage settings when `engine = "postgres"`.
+    #[serde(
+        default,
+        skip_serializing_if = "super::PostgresStorageSection::is_empty"
+    )]
+    pub postgres: super::PostgresStorageSection,
+    /// External settled-segment object store settings when `engine = "postgres"`.
+    #[serde(default, skip_serializing_if = "super::SegmentStoreSection::is_empty")]
+    pub segment_store: super::SegmentStoreSection,
 }
 
 impl StorageSection {
@@ -227,6 +239,9 @@ impl StorageSection {
             && self.serving_pair_staleness_ceiling_ms.is_none()
             && self.canonical.is_empty()
             && self.materialized_views.is_empty()
+            && self.engine.is_none()
+            && self.postgres.is_empty()
+            && self.segment_store.is_empty()
     }
 
     /// Builds a `[storage]` projection from a resolved secondary configuration.
@@ -277,6 +292,7 @@ impl StorageSection {
             )),
             canonical: StorageRoleSection::from_resolved(resolved.canonical_rocksdb_budget),
             materialized_views: StorageRoleSection::default(),
+            ..Self::default()
         }
     }
 }

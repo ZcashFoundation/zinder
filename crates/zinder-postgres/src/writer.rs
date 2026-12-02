@@ -1,0 +1,2547 @@
+//! Fenced PostgreSQL canonical builder (`PostgresCanonicalBuilder`) and live writer (`PostgresCanonicalWriter`).
+
+use std::time::Duration;
+
+use tokio_postgres::Transaction;
+use tokio_postgres::types::Type;
+use zinder_core::{
+    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, ChainEpoch,
+    ChainEpochId, ChainTipMetadata, Network, NetworkUpgradeActivations, ShieldedProtocol,
+    UnixTimestampMillis, decode_canonical_block_replay,
+};
+use zinder_segment_store::SegmentBlobStore;
+use zinder_store::{
+    ArtifactFamily, CanonicalActivationSchedule, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
+    CanonicalEventFence, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
+    DEFAULT_SETTLED_SEGMENT_BLOCKS, RawBlobRetention,
+};
+
+use crate::PostgresStoreError;
+use crate::connection::{PostgresClientPool, PostgresPoolConfig};
+use crate::encoding::{
+    EVENT_KIND_COMMITTED, EVENT_KIND_REVERTED, PersistedActivationJournal,
+    PersistedChainEventRecord, PersistedDisplacedDetail, PersistedDisplacedSummary,
+    decode_frontiers_bytes, decode_raw_blob_retention, encode_block_header_bytes,
+    encode_chain_tip_metadata_bytes, encode_frontiers_bytes, encode_raw_blob_retention, i64_to_u32,
+    i64_to_u64, protocol_to_i16, slice_to_array32, u32_to_i32, u64_to_i64,
+};
+use crate::schema::{
+    CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, validate_schema_name,
+};
+use crate::segment_sealer::{
+    DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBundle, SettledSegmentBlock,
+    seal_settled_segments, upload_sealed_bundles,
+};
+use crate::writer_mempool::PostgresMempoolWriter;
+use crate::writer_sql::{
+    PreparedBlockRows, extract_and_decode_live_tail_rows, insert_prepared_block_batches,
+    insert_settled_segment_bundles, prepare_build_block, seal_live_tail_range,
+};
+
+const CURRENT_ARTIFACT_SCHEMA: ArtifactSchemaVersion = ArtifactSchemaVersion::new(1);
+const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+
+/// Configuration for `PostgresCanonicalBuilder` and `PostgresCanonicalWriter`.
+#[derive(Clone, Debug)]
+pub struct PostgresWriterConfig {
+    /// Pool and TLS configuration pointing to the primary/pooler write endpoint.
+    pub pool: PostgresPoolConfig,
+    /// Shared immutable blob store (`S3`/`R2` or `Fs`) receiving settled `.zseg` blobs.
+    pub blob_store: std::sync::Arc<dyn SegmentBlobStore>,
+    /// Unique identifier for this writer instance stored in `canonical_writer_fence`.
+    pub owner_id: String,
+    /// Lease duration renewed with `clock_timestamp()` on every transaction.
+    pub lease_ttl: Duration,
+    /// Target number of blocks per settled segment bundle.
+    pub segment_blocks: u32,
+    /// Maximum byte size per `.zseg` blob before splitting.
+    pub max_segment_bytes: u64,
+}
+
+impl PostgresWriterConfig {
+    /// Constructs default writer config for `pool`, `blob_store`, and `owner_id`.
+    #[must_use]
+    pub fn new(
+        pool: PostgresPoolConfig,
+        blob_store: std::sync::Arc<dyn SegmentBlobStore>,
+        owner_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            pool,
+            blob_store,
+            owner_id: owner_id.into(),
+            lease_ttl: DEFAULT_LEASE_TTL,
+            segment_blocks: DEFAULT_SETTLED_SEGMENT_BLOCKS,
+            max_segment_bytes: DEFAULT_MAX_SETTLED_SEGMENT_BYTES,
+        }
+    }
+}
+
+struct LeaseHeartbeatGuard {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LeaseHeartbeatGuard {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        self.handle.abort();
+    }
+}
+
+fn spawn_lease_heartbeat(
+    pool: PostgresClientPool,
+    owner_id: String,
+    lease_term: u64,
+    lease_ttl: Duration,
+) -> LeaseHeartbeatGuard {
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let interval = (lease_ttl / 3).max(Duration::from_millis(250));
+    let handle = tokio::spawn(async move {
+        let schema = pool.schema_name().to_owned();
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => return,
+                () = tokio::time::sleep(interval) => {}
+            }
+            let renew_res =
+                renew_fence_once(&pool, &schema, &owner_id, lease_term, lease_ttl).await;
+            if let Err(err) = renew_res {
+                tracing::warn!(
+                    target: "zinder::postgres",
+                    event = "writer_lease_heartbeat_failed",
+                    lease_term,
+                    %err,
+                    "background writer lease renewal stopped"
+                );
+                if matches!(err, PostgresStoreError::WriterFenceLost { .. }) {
+                    return;
+                }
+            }
+        }
+    });
+    LeaseHeartbeatGuard { stop_tx, handle }
+}
+
+async fn renew_fence_once(
+    pool: &PostgresClientPool,
+    schema: &str,
+    owner_id: &str,
+    lease_term: u64,
+    lease_ttl: Duration,
+) -> Result<(), PostgresStoreError> {
+    let schema = schema.to_owned();
+    let owner_id = owner_id.to_owned();
+    pool.with_write_transaction("renewing canonical_writer_fence lease", move |txn| {
+        Box::pin(async move {
+            verify_and_renew_fence_txn(&txn, &schema, &owner_id, lease_term, lease_ttl).await?;
+            Ok((txn, ()))
+        })
+    })
+    .await
+}
+
+/// Cold construction builder loading initial history into PostgreSQL + R2/S3/FS segments.
+pub struct PostgresCanonicalBuilder {
+    pool: PostgresClientPool,
+    blob_store: std::sync::Arc<dyn SegmentBlobStore>,
+    owner_id: String,
+    lease_ttl: Duration,
+    lease_term: u64,
+    heartbeat: Option<LeaseHeartbeatGuard>,
+    segment_blocks: u32,
+    max_segment_bytes: u64,
+    build_plan: CanonicalStoreBuildPlan,
+    reorg_policy: CanonicalReorgPolicy,
+    cursor_auth_key: [u8; 32],
+    next_unsealed_height: BlockHeight,
+    sequence_digest: CanonicalBlockFactsSequenceDigest,
+    last_loaded_tip: Option<(BlockHeight, BlockHash, ChainTipMetadata, Vec<u8>)>,
+    ancestors: Vec<(u32, [u8; 32])>,
+}
+
+impl PostgresCanonicalBuilder {
+    /// Initializes schema and acquires an exclusive writer fence for cold baseline construction.
+    pub async fn begin_construction(
+        config: PostgresWriterConfig,
+        build_plan: CanonicalStoreBuildPlan,
+        cursor_auth_key: [u8; 32],
+    ) -> Result<Self, PostgresStoreError> {
+        let pool = PostgresClientPool::new_async(config.pool).await?;
+        ensure_schema_initialized(&pool).await?;
+        let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
+        reset_for_fresh_construction(
+            &pool,
+            &FreshConstructionInit {
+                owner_id: &config.owner_id,
+                lease_term,
+                lease_ttl: config.lease_ttl,
+                plan: &build_plan,
+                segment_blocks: config.segment_blocks,
+                cursor_auth_key,
+            },
+        )
+        .await?;
+        let heartbeat = Some(spawn_lease_heartbeat(
+            pool.clone(),
+            config.owner_id.clone(),
+            lease_term,
+            config.lease_ttl,
+        ));
+
+        let first_h = build_plan.history_bounds().first_available_height();
+        let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+        )
+        .finish();
+        Ok(Self {
+            pool,
+            blob_store: config.blob_store,
+            owner_id: config.owner_id,
+            lease_ttl: config.lease_ttl,
+            lease_term,
+            heartbeat,
+            segment_blocks: config.segment_blocks.max(1),
+            max_segment_bytes: config.max_segment_bytes.max(1024),
+            reorg_policy: build_plan.reorg_policy(),
+            build_plan,
+            cursor_auth_key,
+            next_unsealed_height: first_h,
+            sequence_digest: initial_seq,
+            last_loaded_tip: None,
+            ancestors: Vec::new(),
+        })
+    }
+
+    /// Validates, inserts, and opportunistically seals a contiguous chunk of historical blocks.
+    pub async fn bulk_load_blocks(
+        &mut self,
+        blocks: Vec<CanonicalBuildBlock>,
+        subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    ) -> Result<(), PostgresStoreError> {
+        let raw_ret = self.build_plan.raw_blob_retention();
+        let mut prepared = Vec::with_capacity(blocks.len());
+        let mut prev_h_opt = self.last_loaded_tip.as_ref().map(|t| (t.0, t.1));
+        for blk in &blocks {
+            let row = prepare_build_block(blk, raw_ret)?;
+            validate_block_linkage(&self.build_plan, prev_h_opt, &row)?;
+            prev_h_opt = Some((row.height, row.block_hash));
+            prepared.push(row);
+        }
+
+        if let Some(last_row) = prepared.last() {
+            let last_blk = blocks
+                .last()
+                .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                    reason: "empty prepared batch".to_owned(),
+                })?;
+            let frontiers_bytes = encode_frontiers_bytes(
+                &last_blk
+                    .tree_state_checkpoint
+                    .as_ref()
+                    .map_or_else(Default::default, |cp| cp.frontiers.clone()),
+            );
+            for p in &prepared {
+                if p.height.value().is_multiple_of(32)
+                    || p.height == self.build_plan.build_tip().height
+                {
+                    self.ancestors
+                        .push((p.height.value(), p.block_hash.as_bytes()));
+                }
+            }
+            self.last_loaded_tip = Some((
+                last_row.height,
+                last_row.block_hash,
+                last_blk.tip_metadata,
+                frontiers_bytes,
+            ));
+        }
+
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        self.pool
+            .with_write_transaction("loading construction block batch", move |txn| {
+                Box::pin(async move {
+                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    insert_prepared_block_batches(&txn, &schema, &prepared, &subtree_roots).await?;
+                    Ok((txn, ()))
+                })
+            })
+            .await?;
+
+        self.eagerly_seal_settled_chunks().await
+    }
+
+    async fn eagerly_seal_settled_chunks(&mut self) -> Result<(), PostgresStoreError> {
+        let Some((tip_h, _, _, _)) = &self.last_loaded_tip else {
+            return Ok(());
+        };
+        let keep_tail = self
+            .reorg_policy
+            .reorg_window_blocks()
+            .saturating_add(self.segment_blocks);
+        let safe_seal_limit = tip_h.value().saturating_sub(keep_tail);
+        if safe_seal_limit < self.next_unsealed_height.value() {
+            return Ok(());
+        }
+        let available = safe_seal_limit - self.next_unsealed_height.value() + 1;
+        let full_chunks = (available / self.segment_blocks) * self.segment_blocks;
+        if full_chunks == 0 {
+            return Ok(());
+        }
+        let seal_end = BlockHeight::new(self.next_unsealed_height.value() + full_chunks - 1);
+        self.seal_up_to_height(seal_end).await
+    }
+
+    async fn seal_up_to_height(
+        &mut self,
+        end_height: BlockHeight,
+    ) -> Result<(), PostgresStoreError> {
+        if end_height < self.next_unsealed_height {
+            return Ok(());
+        }
+        let params = SealBatchParams {
+            network: self.build_plan.network(),
+            raw_blob_retention: self.build_plan.raw_blob_retention(),
+            segment_blocks: self.segment_blocks,
+            max_segment_bytes: self.max_segment_bytes,
+            preceding_sequence_digest: self.sequence_digest,
+        };
+        let (bundles, next_digest) = seal_live_tail_range(
+            &self.pool,
+            &self.blob_store,
+            params,
+            self.next_unsealed_height,
+            end_height,
+        )
+        .await?;
+
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        let end_i64 = i64::from(end_height.value());
+        let bundles_for_txn = bundles;
+        self.pool
+            .with_write_transaction("committing sealed baseline segments", move |txn| {
+                Box::pin(async move {
+                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    insert_settled_segment_bundles(&txn, &schema, &bundles_for_txn).await?;
+                    txn.execute_typed(
+                        &format!("DELETE FROM {schema}.live_tail_block WHERE height <= $1"),
+                        &[(&end_i64, Type::INT8)],
+                    )
+                    .await
+                    .map_err(|err| {
+                        PostgresStoreError::sql("pruning sealed live_tail_block", &err)
+                    })?;
+                    Ok((txn, ()))
+                })
+            })
+            .await?;
+
+        self.sequence_digest = next_digest;
+        if let Some(next) = end_height.next() {
+            self.next_unsealed_height = next;
+        }
+        Ok(())
+    }
+
+    /// Seals the baseline through `settled_tip`, records epoch 1, and transitions the store to READY.
+    pub async fn finish_baseline(
+        mut self,
+        settled_tip: BlockId,
+        created_at: UnixTimestampMillis,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<(PostgresCanonicalWriter, CanonicalEventFence), PostgresStoreError> {
+        let (tip_h, tip_hash, tip_meta, tip_frontiers) =
+            self.last_loaded_tip
+                .clone()
+                .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                    reason: "cannot finish baseline before loading blocks".to_owned(),
+                })?;
+        let visible_tip = BlockId::new(tip_h, tip_hash);
+        if visible_tip != self.build_plan.build_tip() {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "loaded tip {} does not match build plan tip {}",
+                    visible_tip.height.value(),
+                    self.build_plan.build_tip().height.value()
+                ),
+            });
+        }
+        validate_settled_tip_bounds(
+            visible_tip.height,
+            settled_tip,
+            self.build_plan.history_bounds().first_available_height(),
+            self.reorg_policy,
+        )?;
+        if settled_tip.height >= self.next_unsealed_height {
+            self.seal_up_to_height(settled_tip.height).await?;
+        }
+
+        let (visible_epoch, journal, schedule, schedule_json) = self.prepare_baseline_epoch(
+            (visible_tip, settled_tip),
+            created_at,
+            tip_meta,
+            activations,
+        )?;
+        let event_payload =
+            self.encode_baseline_event(visible_tip, settled_tip, created_at, tip_meta)?;
+
+        let _heartbeat = self.heartbeat.take();
+        commit_baseline_ready_txn(
+            &self.pool,
+            &self.owner_id,
+            self.lease_term,
+            self.lease_ttl,
+            BaselineReadyCommit {
+                visible_epoch,
+                tip_frontiers_bytes: tip_frontiers.clone(),
+                sequence_digest: self.sequence_digest,
+                schedule_json,
+                event_payload,
+            },
+        )
+        .await?;
+
+        let fence =
+            CanonicalEventFence::new(visible_epoch.id, 1, visible_tip, self.sequence_digest);
+        let tip_frontiers_typed =
+            decode_frontiers_bytes(&tip_frontiers, ArtifactFamily::TreeState)?;
+        let writer = PostgresCanonicalWriter {
+            pool: self.pool,
+            blob_store: self.blob_store,
+            owner_id: self.owner_id,
+            lease_ttl: self.lease_ttl,
+            lease_term: self.lease_term,
+            segment_blocks: self.segment_blocks,
+            max_segment_bytes: self.max_segment_bytes,
+            network: self.build_plan.network(),
+            raw_blob_retention: self.build_plan.raw_blob_retention(),
+            reorg_policy: self.reorg_policy,
+            history_bounds: self.build_plan.history_bounds(),
+            journal,
+            schedule,
+            cursor_auth_key: self.cursor_auth_key,
+            visible_epoch,
+            visible_tip_frontiers: tip_frontiers_typed,
+            sequence_digest: self.sequence_digest,
+            visible_event_sequence: 1,
+            oldest_retained_event_sequence: 1,
+        };
+        Ok((writer, fence))
+    }
+
+    fn prepare_baseline_epoch(
+        &self,
+        tips: (BlockId, BlockId),
+        created_at: UnixTimestampMillis,
+        tip_meta: ChainTipMetadata,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<BaselineEpochSetup, PostgresStoreError> {
+        let (visible_tip, settled_tip) = tips;
+        let journal = PersistedActivationJournal::from_activations(
+            self.build_plan.network_upgrade_activations_fingerprint(),
+            visible_tip,
+            activations,
+        );
+        let schedule = journal
+            .to_schedule(self.build_plan.network())?
+            .ok_or_else(|| PostgresStoreError::admission("missing initial schedule revision"))?;
+        let schedule_json = serde_json::to_string(&journal)
+            .map_err(|err| PostgresStoreError::config(format!("schedule json: {err}")))?;
+
+        let visible_epoch = ChainEpoch {
+            id: ChainEpochId::new(1),
+            network: self.build_plan.network(),
+            visible_tip_height: visible_tip.height,
+            visible_tip_hash: visible_tip.hash,
+            settled_tip_height: settled_tip.height,
+            settled_tip_hash: settled_tip.hash,
+            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            tip_metadata: tip_meta,
+            created_at,
+        };
+        Ok((visible_epoch, journal, schedule, schedule_json))
+    }
+
+    fn encode_baseline_event(
+        &self,
+        visible_tip: BlockId,
+        settled_tip: BlockId,
+        created_at: UnixTimestampMillis,
+        tip_meta: ChainTipMetadata,
+    ) -> Result<Vec<u8>, PostgresStoreError> {
+        let mut locator = vec![(visible_tip.height.value(), visible_tip.hash.as_bytes())];
+        for &(h, hash) in self.ancestors.iter().rev().take(16) {
+            if h < visible_tip.height.value() {
+                locator.push((h, hash));
+            }
+        }
+        PersistedChainEventRecord {
+            event_kind: EVENT_KIND_COMMITTED,
+            visible_epoch_id: 1,
+            visible_tip_height: visible_tip.height.value(),
+            visible_tip_hash: visible_tip.hash.as_bytes(),
+            settled_tip_height: settled_tip.height.value(),
+            settled_tip_hash: settled_tip.hash.as_bytes(),
+            created_at_ms: created_at.value(),
+            sapling_tree_size: tip_meta.sapling_commitment_tree_size,
+            orchard_tree_size: tip_meta.orchard_commitment_tree_size,
+            ironwood_tree_size: tip_meta.ironwood_commitment_tree_size,
+            range_start: self
+                .build_plan
+                .history_bounds()
+                .first_available_height()
+                .value(),
+            range_end: visible_tip.height.value(),
+            locator_entries: locator,
+            reverted_epoch_id: None,
+            reverted_tip_height: None,
+            reverted_tip_hash: None,
+            reverted_settled_height: None,
+            reverted_settled_hash: None,
+            reverted_created_at_ms: None,
+            reverted_sapling_size: None,
+            reverted_orchard_size: None,
+            reverted_ironwood_size: None,
+            reverted_range_end: None,
+        }
+        .encode_json()
+    }
+}
+
+/// Parameters for committing one contiguous live append onto [`PostgresCanonicalWriter`].
+#[derive(Debug)]
+pub struct LiveAppendCommit {
+    /// Block artifacts and checkpoint frontiers for the appended block.
+    pub block: CanonicalBuildBlock,
+    /// Subtree roots completed within the appended block.
+    pub subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    /// Cumulative settled tip after this append completes.
+    pub settled_tip: BlockId,
+    /// Commit wall-clock timestamp recorded on the resulting [`ChainEpoch`].
+    pub created_at: UnixTimestampMillis,
+}
+
+struct BaselineReadyCommit {
+    visible_epoch: ChainEpoch,
+    tip_frontiers_bytes: Vec<u8>,
+    sequence_digest: CanonicalBlockFactsSequenceDigest,
+    schedule_json: String,
+    event_payload: Vec<u8>,
+}
+
+async fn commit_baseline_ready_txn(
+    pool: &PostgresClientPool,
+    owner_id: &str,
+    lease_term: u64,
+    lease_ttl: Duration,
+    ready: BaselineReadyCommit,
+) -> Result<(), PostgresStoreError> {
+    let schema = pool.schema_name().to_owned();
+    let owner_owned = owner_id.to_owned();
+    let epoch = ready.visible_epoch;
+    let tip_hash = epoch.visible_tip_hash.as_bytes();
+    let settled_hash = epoch.settled_tip_hash.as_bytes();
+    let seq_digest = ready.sequence_digest.as_bytes();
+    let seq_ver = i32::from(ready.sequence_digest.version().value());
+    let seq_cnt = u64_to_i64(ready.sequence_digest.block_count(), "sequence_block_count")?;
+    let tip_meta_bytes = encode_chain_tip_metadata_bytes(epoch.tip_metadata);
+    let created_ms = u64_to_i64(epoch.created_at.value(), "created_at_ms")?;
+
+    pool.with_write_transaction("publishing postgres READY canonical baseline", move |txn| Box::pin(async move {
+        verify_and_renew_fence_txn(&txn, &schema, &owner_owned, lease_term, lease_ttl).await?;
+        let epoch_sql = format!(
+            "INSERT INTO {schema}.chain_epoch \
+             (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers) \
+             VALUES (1, $1, $2, $3, $4, 1, $5, $6)"
+        );
+        txn.execute_typed(
+            &epoch_sql,
+            &[
+                (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
+                (&tip_hash.as_slice(), Type::BYTEA),
+                (&i64::from(epoch.settled_tip_height.value()), Type::INT8),
+                (&settled_hash.as_slice(), Type::BYTEA),
+                (&created_ms, Type::INT8),
+                (&ready.tip_frontiers_bytes.as_slice(), Type::BYTEA),
+            ],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("inserting baseline chain_epoch", &err))?;
+
+        let evt_sql = format!(
+            "INSERT INTO {schema}.chain_event (event_sequence, event_kind, epoch_id, payload_bytes) \
+             VALUES (1, 1, 1, $1)"
+        );
+        txn.execute_typed(&evt_sql, &[(&ready.event_payload.as_slice(), Type::BYTEA)])
+            .await
+            .map_err(|err| PostgresStoreError::sql("inserting baseline chain_event", &err))?;
+
+        let meta_sql = format!(
+            "UPDATE {schema}.store_metadata SET \
+                 activation_schedule_json = $1, ready = TRUE, visible_epoch_id = 1, \
+                 visible_tip_height = $2, visible_tip_hash = $3, \
+                 visible_tip_commitment_sizes = $4, visible_tip_frontiers = $5, \
+                 visible_event_sequence = 1, settled_tip_height = $6, settled_tip_hash = $7, \
+                 sequence_digest_version = $8, sequence_block_count = $9, sequence_digest = $10, \
+                 oldest_retained_event_sequence = 1, epoch_created_at_ms = $11, updated_at = clock_timestamp() \
+             WHERE id = 1"
+        );
+        txn.execute_typed(
+            &meta_sql,
+            &[
+                (&ready.schedule_json, Type::TEXT),
+                (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
+                (&tip_hash.as_slice(), Type::BYTEA),
+                (&tip_meta_bytes.as_slice(), Type::BYTEA),
+                (&ready.tip_frontiers_bytes.as_slice(), Type::BYTEA),
+                (&i64::from(epoch.settled_tip_height.value()), Type::INT8),
+                (&settled_hash.as_slice(), Type::BYTEA),
+                (&seq_ver, Type::INT4),
+                (&seq_cnt, Type::INT8),
+                (&seq_digest.as_slice(), Type::BYTEA),
+                (&created_ms, Type::INT8),
+            ],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("marking store_metadata READY", &err))?;
+        Ok((txn, ()))
+    }))
+    .await
+}
+
+/// Fenced writer handle owning READY canonical state on PostgreSQL + external segment blobs.
+pub struct PostgresCanonicalWriter {
+    pool: PostgresClientPool,
+    blob_store: std::sync::Arc<dyn SegmentBlobStore>,
+    owner_id: String,
+    lease_ttl: Duration,
+    lease_term: u64,
+    segment_blocks: u32,
+    max_segment_bytes: u64,
+    network: Network,
+    raw_blob_retention: RawBlobRetention,
+    reorg_policy: CanonicalReorgPolicy,
+    history_bounds: zinder_core::CanonicalHistoryBounds,
+    journal: PersistedActivationJournal,
+    schedule: CanonicalActivationSchedule,
+    cursor_auth_key: [u8; 32],
+    visible_epoch: ChainEpoch,
+    visible_tip_frontiers: zinder_core::CommitmentTreeFrontiers,
+    sequence_digest: CanonicalBlockFactsSequenceDigest,
+    visible_event_sequence: u64,
+    oldest_retained_event_sequence: u64,
+}
+
+impl PostgresCanonicalWriter {
+    /// Opens an already READY PostgreSQL canonical store as its fenced active writer.
+    pub async fn open_ready(
+        config: PostgresWriterConfig,
+        network: Network,
+        expected_raw_retention: RawBlobRetention,
+        expected_reorg_policy: CanonicalReorgPolicy,
+        observed_activations: &NetworkUpgradeActivations,
+    ) -> Result<Self, PostgresStoreError> {
+        let pool = PostgresClientPool::new_async(config.pool).await?;
+        ensure_schema_initialized(&pool).await?;
+        let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
+        let mut writer = load_ready_writer(ReadyWriterOpenParams {
+            pool,
+            blob_store: config.blob_store,
+            owner_id: config.owner_id,
+            lease_ttl: config.lease_ttl,
+            lease_term,
+            segment_blocks: config.segment_blocks.max(1),
+            max_segment_bytes: config.max_segment_bytes.max(1024),
+            expected_network: network,
+            expected_retention: expected_raw_retention,
+            expected_reorg: expected_reorg_policy,
+        })
+        .await?;
+        writer
+            .admit_network_upgrade_schedule(observed_activations)
+            .await?;
+        Ok(writer)
+    }
+
+    /// Opens a fenced live mempool writer backed by the same PostgreSQL schema and auth key.
+    pub async fn open_mempool_writer(&self) -> Result<PostgresMempoolWriter, PostgresStoreError> {
+        PostgresMempoolWriter::acquire(
+            self.pool.clone(),
+            self.network,
+            self.owner_id.clone(),
+            self.lease_ttl,
+            self.cursor_auth_key,
+        )
+        .await
+    }
+
+    /// Returns the active event fence visible at this writer's latest commit.
+    #[must_use]
+    pub fn event_fence(&self) -> CanonicalEventFence {
+        CanonicalEventFence::new(
+            self.visible_epoch.id,
+            self.visible_event_sequence,
+            BlockId::new(
+                self.visible_epoch.visible_tip_height,
+                self.visible_epoch.visible_tip_hash,
+            ),
+            self.sequence_digest,
+        )
+    }
+
+    /// Returns the writer's admitted settled sequence digest.
+    #[must_use]
+    pub const fn sequence_digest(&self) -> CanonicalBlockFactsSequenceDigest {
+        self.sequence_digest
+    }
+
+    /// Returns the durable history bounds committed by this store.
+    #[must_use]
+    pub const fn history_bounds(&self) -> zinder_core::CanonicalHistoryBounds {
+        self.history_bounds
+    }
+
+    /// Returns the writer's active lease term number.
+    #[must_use]
+    pub const fn lease_term(&self) -> u64 {
+        self.lease_term
+    }
+
+    /// Returns the writer's admitted network-upgrade activation schedule.
+    #[must_use]
+    pub const fn activation_schedule(&self) -> &CanonicalActivationSchedule {
+        &self.schedule
+    }
+
+    /// Returns the blockchain network configured for this store.
+    #[must_use]
+    pub const fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Returns the immutable raw-blob retention policy admitted by this store.
+    #[must_use]
+    pub const fn raw_blob_retention(&self) -> RawBlobRetention {
+        self.raw_blob_retention
+    }
+
+    /// Returns the bounded live reorg window depth enforced by this writer.
+    #[must_use]
+    pub const fn reorg_policy(&self) -> CanonicalReorgPolicy {
+        self.reorg_policy
+    }
+
+    /// Returns the writer fence lease TTL renewed on every write transaction.
+    #[must_use]
+    pub const fn lease_ttl(&self) -> Duration {
+        self.lease_ttl
+    }
+
+    /// Returns the latest committed [`ChainEpoch`] at the writer's visible tip.
+    #[must_use]
+    pub const fn visible_epoch(&self) -> ChainEpoch {
+        self.visible_epoch
+    }
+
+    /// Returns the commitment-tree frontiers persisted at the visible tip.
+    #[must_use]
+    pub const fn visible_tip_frontiers(&self) -> &zinder_core::CommitmentTreeFrontiers {
+        &self.visible_tip_frontiers
+    }
+
+    /// Reads the canonical block hash committed at `height`, if present in `block_header`.
+    pub async fn block_hash_at_height(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<BlockHash>, PostgresStoreError> {
+        let schema = self.pool.schema_name();
+        let h_i64 = i64::from(height.value());
+        let sql = format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1");
+        let Some(row) = self
+            .pool
+            .query_typed_opt(
+                "reading block_header hash by height",
+                &sql,
+                &[(&h_i64, Type::INT8)],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let hash_bytes = slice_to_array32(row.get(0), ArtifactFamily::BlockHeader, "block_hash")?;
+        Ok(Some(BlockHash::from_bytes(hash_bytes)))
+    }
+
+    /// Reads the newest persisted [`zinder_core::CommitmentTreeCheckpoint`] at or below `height`.
+    pub async fn tree_state_checkpoint_at_or_before(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<zinder_core::CommitmentTreeCheckpoint>, PostgresStoreError> {
+        let schema = self.pool.schema_name();
+        let clamp_h = height.min(self.visible_epoch.visible_tip_height);
+        let h_i64 = i64::from(clamp_h.value());
+        let sql = format!(
+            "SELECT height, block_hash, block_time, frontiers_bytes \
+             FROM {schema}.tree_state_checkpoint \
+             WHERE height <= $1 ORDER BY height DESC LIMIT 1"
+        );
+        let Some(row) = self
+            .pool
+            .query_typed_opt(
+                "reading writer tree_state_checkpoint at or before height",
+                &sql,
+                &[(&h_i64, Type::INT8)],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let cp_height =
+            BlockHeight::new(i64_to_u32(row.get(0), ArtifactFamily::TreeState, "height")?);
+        let hash_bytes = slice_to_array32(row.get(1), ArtifactFamily::TreeState, "block_hash")?;
+        let time_secs = i64_to_u32(row.get(2), ArtifactFamily::TreeState, "block_time")?;
+        let frontiers = decode_frontiers_bytes(row.get(3), ArtifactFamily::TreeState)?;
+        Ok(Some(zinder_core::CommitmentTreeCheckpoint::new(
+            BlockId::new(cp_height, BlockHash::from_bytes(hash_bytes)),
+            time_secs,
+            frontiers,
+        )))
+    }
+
+    /// Renews the fenced lease heartbeat via database `clock_timestamp()`.
+    pub async fn renew_lease(&self) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        self.pool
+            .with_write_transaction("renewing canonical_writer_fence lease", move |txn| {
+                Box::pin(async move {
+                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    Ok((txn, ()))
+                })
+            })
+            .await
+    }
+
+    /// Monotonically admits a newer `NetworkUpgradeActivations` revision if changed above visible tip.
+    pub async fn admit_network_upgrade_schedule(
+        &mut self,
+        observed_activations: &NetworkUpgradeActivations,
+    ) -> Result<(), PostgresStoreError> {
+        if observed_activations.network() != self.network {
+            return Err(PostgresStoreError::admission(format!(
+                "network upgrade activations network {:?} disagrees with {:?}",
+                observed_activations.network(),
+                self.network
+            )));
+        }
+        if observed_activations == self.schedule.activations() {
+            return Ok(());
+        }
+        let tip = BlockId::new(
+            self.visible_epoch.visible_tip_height,
+            self.visible_epoch.visible_tip_hash,
+        );
+        let next_schedule = self
+            .schedule
+            .next_revision(tip, observed_activations.clone())
+            .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
+        let mut next_journal = self.journal.clone();
+        next_journal.push_revision(tip, observed_activations);
+        let schedule_json = serde_json::to_string(&next_journal)
+            .map_err(|err| PostgresStoreError::config(format!("schedule json: {err}")))?;
+
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        self.pool
+            .with_write_transaction("updating activation_schedule_json", move |txn| Box::pin(async move {
+                verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                txn.execute_typed(
+                    &format!(
+                        "UPDATE {schema}.store_metadata SET activation_schedule_json = $1, updated_at = clock_timestamp() WHERE id = 1"
+                    ),
+                    &[(&schedule_json, Type::TEXT)],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("updating activation schedule", &err))?;
+                Ok((txn, ()))
+            }))
+            .await?;
+
+        self.journal = next_journal;
+        self.schedule = next_schedule;
+        Ok(())
+    }
+
+    /// Appends one contiguous block above the visible tip, advancing the settled tip if requested.
+    pub async fn commit_live_append(
+        &mut self,
+        commit: LiveAppendCommit,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<CanonicalEventFence, PostgresStoreError> {
+        self.admit_network_upgrade_schedule(activations).await?;
+        let prepared = prepare_build_block(&commit.block, self.raw_blob_retention)?;
+        self.validate_live_append_target(&prepared, commit.settled_tip)?;
+
+        let new_settled_bundles_and_digest =
+            if commit.settled_tip.height > self.visible_epoch.settled_tip_height {
+                self.seal_appended_settlement(&prepared, commit.settled_tip)
+                    .await?
+            } else {
+                None
+            };
+
+        let next_epoch_id = self.visible_epoch.id.value().saturating_add(1);
+        let next_event_seq = self.visible_event_sequence.saturating_add(1);
+        let next_frontiers = commit.block.tree_state_checkpoint.as_ref().map_or_else(
+            || self.visible_tip_frontiers.clone(),
+            |cp| cp.frontiers.clone(),
+        );
+        let next_epoch = ChainEpoch {
+            id: ChainEpochId::new(next_epoch_id),
+            network: self.network,
+            visible_tip_height: prepared.height,
+            visible_tip_hash: prepared.block_hash,
+            settled_tip_height: commit.settled_tip.height,
+            settled_tip_hash: commit.settled_tip.hash,
+            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            tip_metadata: commit.block.tip_metadata,
+            created_at: commit.created_at,
+        };
+        let event_payload = self.encode_committed_append_event(&next_epoch, &prepared)?;
+
+        let next_seq_digest = new_settled_bundles_and_digest
+            .as_ref()
+            .map_or(self.sequence_digest, |(_, d)| *d);
+        let bundles = new_settled_bundles_and_digest.map_or_else(Vec::new, |(b, _)| b);
+
+        self.apply_live_append_txn(LiveAppendTxnInput {
+            prepared,
+            subtree_roots: commit.subtree_roots,
+            bundles,
+            next_epoch,
+            next_event_seq,
+            next_frontiers_bytes: encode_frontiers_bytes(&next_frontiers),
+            next_seq_digest,
+            event_payload,
+        })
+        .await?;
+
+        self.visible_epoch = next_epoch;
+        self.visible_tip_frontiers = next_frontiers;
+        self.visible_event_sequence = next_event_seq;
+        self.sequence_digest = next_seq_digest;
+        Ok(self.event_fence())
+    }
+
+    fn validate_live_append_target(
+        &self,
+        prepared: &PreparedBlockRows,
+        settled_tip: BlockId,
+    ) -> Result<(), PostgresStoreError> {
+        let expected_next = self
+            .visible_epoch
+            .visible_tip_height
+            .next()
+            .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                reason: "visible tip height overflow".to_owned(),
+            })?;
+        if prepared.height != expected_next
+            || prepared.parent_hash != self.visible_epoch.visible_tip_hash
+        {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "live append block {} (parent {:?}) does not extend visible tip {}",
+                    prepared.height.value(),
+                    prepared.parent_hash,
+                    self.visible_epoch.visible_tip_height.value()
+                ),
+            });
+        }
+        validate_settled_tip_bounds(
+            prepared.height,
+            settled_tip,
+            self.history_bounds.first_available_height(),
+            self.reorg_policy,
+        )?;
+        if settled_tip.height < self.visible_epoch.settled_tip_height {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: "settled_tip cannot move backwards".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn encode_committed_append_event(
+        &self,
+        next_epoch: &ChainEpoch,
+        prepared: &PreparedBlockRows,
+    ) -> Result<Vec<u8>, PostgresStoreError> {
+        PersistedChainEventRecord {
+            event_kind: EVENT_KIND_COMMITTED,
+            visible_epoch_id: next_epoch.id.value(),
+            visible_tip_height: prepared.height.value(),
+            visible_tip_hash: prepared.block_hash.as_bytes(),
+            settled_tip_height: next_epoch.settled_tip_height.value(),
+            settled_tip_hash: next_epoch.settled_tip_hash.as_bytes(),
+            created_at_ms: next_epoch.created_at.value(),
+            sapling_tree_size: next_epoch.tip_metadata.sapling_commitment_tree_size,
+            orchard_tree_size: next_epoch.tip_metadata.orchard_commitment_tree_size,
+            ironwood_tree_size: next_epoch.tip_metadata.ironwood_commitment_tree_size,
+            range_start: prepared.height.value(),
+            range_end: prepared.height.value(),
+            locator_entries: vec![
+                (prepared.height.value(), prepared.block_hash.as_bytes()),
+                (
+                    self.visible_epoch.visible_tip_height.value(),
+                    self.visible_epoch.visible_tip_hash.as_bytes(),
+                ),
+            ],
+            reverted_epoch_id: None,
+            reverted_tip_height: None,
+            reverted_tip_hash: None,
+            reverted_settled_height: None,
+            reverted_settled_hash: None,
+            reverted_created_at_ms: None,
+            reverted_sapling_size: None,
+            reverted_orchard_size: None,
+            reverted_ironwood_size: None,
+            reverted_range_end: None,
+        }
+        .encode_json()
+    }
+
+    async fn seal_appended_settlement(
+        &self,
+        new_block: &PreparedBlockRows,
+        settled_tip: BlockId,
+    ) -> Result<
+        Option<(Vec<SealedSegmentBundle>, CanonicalBlockFactsSequenceDigest)>,
+        PostgresStoreError,
+    > {
+        let Some(seal_start) = self.visible_epoch.settled_tip_height.next() else {
+            return Ok(None);
+        };
+        let _heartbeat = spawn_lease_heartbeat(
+            self.pool.clone(),
+            self.owner_id.clone(),
+            self.lease_term,
+            self.lease_ttl,
+        );
+        let params = SealBatchParams {
+            network: self.network,
+            raw_blob_retention: self.raw_blob_retention,
+            segment_blocks: self.segment_blocks,
+            max_segment_bytes: self.max_segment_bytes,
+            preceding_sequence_digest: self.sequence_digest,
+        };
+        if settled_tip.height < new_block.height {
+            let res = seal_live_tail_range(
+                &self.pool,
+                &self.blob_store,
+                params,
+                seal_start,
+                settled_tip.height,
+            )
+            .await?;
+            return Ok(Some(res));
+        }
+        // When settled_tip == new_block.height, read any existing tail before new_block, append new_block, and seal together.
+        let mut combined_blocks = if self.visible_epoch.visible_tip_height >= seal_start {
+            read_live_tail_segment_blocks(
+                &self.pool,
+                seal_start,
+                self.visible_epoch.visible_tip_height,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        combined_blocks.push(new_block.settled_block.clone());
+        let (bundles, next_digest) = seal_settled_segments(params, combined_blocks).await?;
+        upload_sealed_bundles(&self.blob_store, &bundles).await?;
+        Ok(Some((bundles, next_digest)))
+    }
+
+    async fn apply_live_append_txn(
+        &self,
+        input: LiveAppendTxnInput,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        let settled_i64 = i64::from(input.next_epoch.settled_tip_height.value());
+        let visible_h_i64 = i64::from(input.next_epoch.visible_tip_height.value());
+        let visible_hash = input.next_epoch.visible_tip_hash.as_bytes();
+        let settled_hash = input.next_epoch.settled_tip_hash.as_bytes();
+        let epoch_i64 = u64_to_i64(input.next_epoch.id.value(), "epoch_id")?;
+        let evt_seq_i64 = u64_to_i64(input.next_event_seq, "event_sequence")?;
+        let created_ms = u64_to_i64(input.next_epoch.created_at.value(), "created_at_ms")?;
+        let meta_sizes = encode_chain_tip_metadata_bytes(input.next_epoch.tip_metadata);
+        let seq_ver = i32::from(input.next_seq_digest.version().value());
+        let seq_cnt = u64_to_i64(input.next_seq_digest.block_count(), "sequence_block_count")?;
+        let seq_bytes = input.next_seq_digest.as_bytes();
+        let new_blk = input.prepared;
+
+        self.pool
+            .with_write_transaction("committing postgres canonical live append", move |txn| {
+                Box::pin(async move {
+                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    insert_prepared_block_batches(&txn, &schema, &[new_blk], &input.subtree_roots)
+                        .await?;
+                    if !input.bundles.is_empty() {
+                        insert_settled_segment_bundles(&txn, &schema, &input.bundles).await?;
+                        txn.execute_typed(
+                            &format!("DELETE FROM {schema}.live_tail_block WHERE height <= $1"),
+                            &[(&settled_i64, Type::INT8)],
+                        )
+                        .await
+                        .map_err(|err| {
+                            PostgresStoreError::sql("pruning settled live_tail_block", &err)
+                        })?;
+                    }
+                    insert_epoch_and_event_txn(
+                        &txn,
+                        &schema,
+                        EpochEventTxnRow {
+                            epoch_i64,
+                            visible_h_i64,
+                            visible_hash,
+                            settled_i64,
+                            settled_hash,
+                            evt_seq_i64,
+                            created_ms,
+                            event_kind: EVENT_KIND_COMMITTED,
+                            frontiers_bytes: input.next_frontiers_bytes,
+                            meta_sizes,
+                            event_payload: input.event_payload,
+                            seq_ver,
+                            seq_cnt,
+                            seq_bytes,
+                        },
+                    )
+                    .await?;
+                    Ok((txn, ()))
+                })
+            })
+            .await
+    }
+
+    /// Replaces the unsettled canonical suffix starting at `first_replaced_height` and archives displaced blocks.
+    pub async fn commit_live_replacement(
+        &mut self,
+        first_replaced_height: BlockHeight,
+        replacement: Vec<(CanonicalBuildBlock, Vec<CanonicalBuildSubtreeRoot>)>,
+        activations: &NetworkUpgradeActivations,
+        created_at: UnixTimestampMillis,
+    ) -> Result<CanonicalEventFence, PostgresStoreError> {
+        self.admit_network_upgrade_schedule(activations).await?;
+        self.validate_replacement_bounds(first_replaced_height, &replacement)?;
+        let (first_parent_hash, prepared_blocks, all_roots, next_epoch, next_frontiers) =
+            self.prepare_replacement_state(first_replaced_height, &replacement, created_at)?;
+        let next_event_seq = self.visible_event_sequence.saturating_add(1);
+        let next_frontiers_bytes = encode_frontiers_bytes(&next_frontiers);
+        let event_payload = self.encode_reorg_event_payload(first_replaced_height, &next_epoch)?;
+
+        self.execute_live_replacement_txn(LiveReplacementTxnInput {
+            first_replaced_height,
+            first_parent_hash,
+            prepared_blocks,
+            all_roots,
+            next_epoch,
+            next_event_seq,
+            next_frontiers_bytes,
+            event_payload,
+            created_at,
+        })
+        .await?;
+
+        self.visible_epoch = next_epoch;
+        self.visible_tip_frontiers = next_frontiers;
+        self.visible_event_sequence = next_event_seq;
+        Ok(self.event_fence())
+    }
+
+    async fn execute_live_replacement_txn(
+        &self,
+        input: LiveReplacementTxnInput,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        let first_h = input.first_replaced_height;
+        let first_parent_hash = input.first_parent_hash;
+        let first_i64 = i64::from(first_h.value());
+        let evt_seq_i64 = u64_to_i64(input.next_event_seq, "displacement_event_sequence")?;
+        let epoch_i64 = u64_to_i64(input.next_epoch.id.value(), "epoch_id")?;
+        let created_ms = u64_to_i64(input.created_at.value(), "displaced_at_ms")?;
+        let seq_digest = self.sequence_digest;
+        let next_epoch = input.next_epoch;
+        let prepared_blocks = input.prepared_blocks;
+        let all_roots = input.all_roots;
+        let next_frontiers_bytes = input.next_frontiers_bytes;
+        let event_payload = input.event_payload;
+
+        self.pool
+            .with_write_transaction(
+                "committing postgres canonical live replacement",
+                move |txn| {
+                    Box::pin(async move {
+                        verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                        verify_replacement_parent_txn(&txn, &schema, first_h, first_parent_hash)
+                            .await?;
+                        archive_displaced_rows_txn(
+                            &txn,
+                            &schema,
+                            DisplacementArchiveTarget {
+                                first_replaced_height: first_i64,
+                                displacement_seq: evt_seq_i64,
+                                displacement_epoch_id: next_epoch.id.value(),
+                                displaced_at_ms: created_ms,
+                            },
+                        )
+                        .await?;
+                        delete_suffix_from_height_txn(&txn, &schema, first_i64).await?;
+                        insert_prepared_block_batches(&txn, &schema, &prepared_blocks, &all_roots)
+                            .await?;
+                        insert_epoch_and_event_txn(
+                            &txn,
+                            &schema,
+                            EpochEventTxnRow {
+                                epoch_i64,
+                                visible_h_i64: i64::from(next_epoch.visible_tip_height.value()),
+                                visible_hash: next_epoch.visible_tip_hash.as_bytes(),
+                                settled_i64: i64::from(next_epoch.settled_tip_height.value()),
+                                settled_hash: next_epoch.settled_tip_hash.as_bytes(),
+                                evt_seq_i64,
+                                created_ms,
+                                event_kind: EVENT_KIND_REVERTED,
+                                frontiers_bytes: next_frontiers_bytes,
+                                meta_sizes: encode_chain_tip_metadata_bytes(
+                                    next_epoch.tip_metadata,
+                                ),
+                                event_payload,
+                                seq_ver: i32::from(seq_digest.version().value()),
+                                seq_cnt: u64_to_i64(
+                                    seq_digest.block_count(),
+                                    "sequence_block_count",
+                                )?,
+                                seq_bytes: seq_digest.as_bytes(),
+                            },
+                        )
+                        .await?;
+                        Ok((txn, ()))
+                    })
+                },
+            )
+            .await
+    }
+
+    fn validate_replacement_bounds(
+        &self,
+        first_replaced_height: BlockHeight,
+        replacement: &[(CanonicalBuildBlock, Vec<CanonicalBuildSubtreeRoot>)],
+    ) -> Result<(), PostgresStoreError> {
+        if replacement.is_empty() {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: "live replacement must contain at least one block".to_owned(),
+            });
+        }
+        let settled_h = self.visible_epoch.settled_tip_height;
+        if first_replaced_height <= settled_h
+            || first_replaced_height > self.visible_epoch.visible_tip_height
+        {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "replacement start {} must be in ({}..={})",
+                    first_replaced_height.value(),
+                    settled_h.value(),
+                    self.visible_epoch.visible_tip_height.value()
+                ),
+            });
+        }
+        let displaced_count =
+            self.visible_epoch.visible_tip_height.value() - first_replaced_height.value() + 1;
+        if displaced_count > self.reorg_policy.reorg_window_blocks() {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "displaced suffix ({displaced_count} blocks) exceeds reorg_window_blocks {}",
+                    self.reorg_policy.reorg_window_blocks()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn prepare_replacement_state(
+        &self,
+        first_replaced_height: BlockHeight,
+        replacement: &[(CanonicalBuildBlock, Vec<CanonicalBuildSubtreeRoot>)],
+        created_at: UnixTimestampMillis,
+    ) -> Result<PreparedReplacementState, PostgresStoreError> {
+        let (prepared_blocks, all_roots) = prepare_replacement_block_rows(
+            first_replaced_height,
+            replacement,
+            self.raw_blob_retention,
+        )?;
+        let first_parent_hash = prepared_blocks
+            .first()
+            .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                reason: "empty prepared replacement".to_owned(),
+            })?
+            .parent_hash;
+        let last_rep =
+            prepared_blocks
+                .last()
+                .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                    reason: "empty prepared replacement".to_owned(),
+                })?;
+        let last_blk = &replacement
+            .last()
+            .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                reason: "empty replacement".to_owned(),
+            })?
+            .0;
+        let next_frontiers = last_blk
+            .tree_state_checkpoint
+            .as_ref()
+            .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "live replacement tip {} requires a tree_state_checkpoint",
+                    last_rep.height.value()
+                ),
+            })?
+            .frontiers
+            .clone();
+        let next_epoch = ChainEpoch {
+            id: ChainEpochId::new(self.visible_epoch.id.value().saturating_add(1)),
+            network: self.network,
+            visible_tip_height: last_rep.height,
+            visible_tip_hash: last_rep.block_hash,
+            settled_tip_height: self.visible_epoch.settled_tip_height,
+            settled_tip_hash: self.visible_epoch.settled_tip_hash,
+            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            tip_metadata: last_blk.tip_metadata,
+            created_at,
+        };
+        Ok((
+            first_parent_hash,
+            prepared_blocks,
+            all_roots,
+            next_epoch,
+            next_frontiers,
+        ))
+    }
+
+    fn encode_reorg_event_payload(
+        &self,
+        first_replaced_height: BlockHeight,
+        next_epoch: &ChainEpoch,
+    ) -> Result<Vec<u8>, PostgresStoreError> {
+        let old_tip_h = self.visible_epoch.visible_tip_height;
+        PersistedChainEventRecord {
+            event_kind: EVENT_KIND_REVERTED,
+            visible_epoch_id: next_epoch.id.value(),
+            visible_tip_height: next_epoch.visible_tip_height.value(),
+            visible_tip_hash: next_epoch.visible_tip_hash.as_bytes(),
+            settled_tip_height: next_epoch.settled_tip_height.value(),
+            settled_tip_hash: next_epoch.settled_tip_hash.as_bytes(),
+            created_at_ms: next_epoch.created_at.value(),
+            sapling_tree_size: next_epoch.tip_metadata.sapling_commitment_tree_size,
+            orchard_tree_size: next_epoch.tip_metadata.orchard_commitment_tree_size,
+            ironwood_tree_size: next_epoch.tip_metadata.ironwood_commitment_tree_size,
+            range_start: first_replaced_height.value(),
+            range_end: next_epoch.visible_tip_height.value(),
+            locator_entries: vec![(
+                next_epoch.visible_tip_height.value(),
+                next_epoch.visible_tip_hash.as_bytes(),
+            )],
+            reverted_epoch_id: Some(self.visible_epoch.id.value()),
+            reverted_tip_height: Some(old_tip_h.value()),
+            reverted_tip_hash: Some(self.visible_epoch.visible_tip_hash.as_bytes()),
+            reverted_settled_height: Some(self.visible_epoch.settled_tip_height.value()),
+            reverted_settled_hash: Some(self.visible_epoch.settled_tip_hash.as_bytes()),
+            reverted_created_at_ms: Some(self.visible_epoch.created_at.value()),
+            reverted_sapling_size: Some(
+                self.visible_epoch.tip_metadata.sapling_commitment_tree_size,
+            ),
+            reverted_orchard_size: Some(
+                self.visible_epoch.tip_metadata.orchard_commitment_tree_size,
+            ),
+            reverted_ironwood_size: Some(
+                self.visible_epoch
+                    .tip_metadata
+                    .ironwood_commitment_tree_size,
+            ),
+            reverted_range_end: Some(old_tip_h.value()),
+        }
+        .encode_json()
+    }
+
+    /// Prunes retained chain events strictly below `new_oldest_retained_sequence`.
+    pub async fn prune_events_before(
+        &mut self,
+        new_oldest_retained_sequence: u64,
+    ) -> Result<(), PostgresStoreError> {
+        let floor = new_oldest_retained_sequence.min(self.visible_event_sequence.max(1));
+        if floor <= self.oldest_retained_event_sequence {
+            return Ok(());
+        }
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        let floor_i64 = u64_to_i64(floor, "oldest_retained_event_sequence")?;
+        self.pool
+            .with_write_transaction("pruning canonical chain_event rows", move |txn| Box::pin(async move {
+                verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                for (table, col) in [
+                    ("chain_event", "event_sequence"),
+                    ("displaced_block", "displacement_event_sequence"),
+                    ("displaced_root", "displacement_event_sequence"),
+                ] {
+                    txn.execute_typed(
+                        &format!("DELETE FROM {schema}.{table} WHERE {col} < $1"),
+                        &[(&floor_i64, Type::INT8)],
+                    )
+                    .await
+                    .map_err(|err| PostgresStoreError::sql("deleting pruned chain_event rows", &err))?;
+                }
+                txn.execute_typed(
+                    &format!(
+                        "UPDATE {schema}.store_metadata SET oldest_retained_event_sequence = $1, updated_at = clock_timestamp() WHERE id = 1"
+                    ),
+                    &[(&floor_i64, Type::INT8)],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("updating event retention floor", &err))?;
+                Ok((txn, ()))
+            }))
+            .await?;
+        self.oldest_retained_event_sequence = floor;
+        Ok(())
+    }
+
+    /// Prunes retained chain events whose committed epoch predates `cutoff`.
+    pub async fn prune_events_older_than(
+        &mut self,
+        cutoff: UnixTimestampMillis,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name();
+        let cutoff_ms = u64_to_i64(cutoff.value(), "event_retention_cutoff_ms")?;
+        let sql = format!(
+            "SELECT COALESCE(MAX(ce.event_sequence), 0) \
+             FROM {schema}.chain_event ce \
+             JOIN {schema}.chain_epoch ep ON ep.epoch_id = ce.epoch_id \
+             WHERE ep.created_at_ms < $1"
+        );
+        let Some(row) = self
+            .pool
+            .query_typed_opt(
+                "finding expired chain_event retention floor",
+                &sql,
+                &[(&cutoff_ms, Type::INT8)],
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let expired_max = i64_to_u64(
+            row.get(0),
+            ArtifactFamily::BlockHeader,
+            "expired_event_sequence",
+        )?;
+        if expired_max > 0 {
+            self.prune_events_before(expired_max.saturating_add(1))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+struct LiveReplacementTxnInput {
+    first_replaced_height: BlockHeight,
+    first_parent_hash: BlockHash,
+    prepared_blocks: Vec<PreparedBlockRows>,
+    all_roots: Vec<CanonicalBuildSubtreeRoot>,
+    next_epoch: ChainEpoch,
+    next_event_seq: u64,
+    next_frontiers_bytes: Vec<u8>,
+    event_payload: Vec<u8>,
+    created_at: UnixTimestampMillis,
+}
+
+async fn verify_replacement_parent_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    first_replaced_height: BlockHeight,
+    expected_parent_hash: BlockHash,
+) -> Result<(), PostgresStoreError> {
+    let pred_h = first_replaced_height.value().saturating_sub(1);
+    let stored_hash = if pred_h == 0 {
+        let row = txn
+            .query_typed_opt(
+                &format!(
+                    "SELECT history_predecessor_hash FROM {schema}.store_metadata WHERE id = 1"
+                ),
+                &[],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql("reading predecessor hash for reorg", &err))?
+            .ok_or_else(|| PostgresStoreError::StoreNotReady {
+                schema: schema.to_owned(),
+            })?;
+        slice_to_array32(
+            row.get::<_, &[u8]>(0),
+            ArtifactFamily::BlockHeader,
+            "history_predecessor_hash",
+        )?
+    } else {
+        let pred_i64 = i64::from(pred_h);
+        let row = txn
+            .query_typed_opt(
+                &format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1"),
+                &[(&pred_i64, Type::INT8)],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql("reading parent header for reorg", &err))?
+            .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                reason: format!("missing canonical parent header at height {pred_h} for reorg"),
+            })?;
+        slice_to_array32(
+            row.get::<_, &[u8]>(0),
+            ArtifactFamily::BlockHeader,
+            "block_hash",
+        )?
+    };
+    if stored_hash != expected_parent_hash.as_bytes() {
+        return Err(PostgresStoreError::InvalidRequest {
+            reason: format!(
+                "replacement start {} parent {:?} != canonical parent hash {:?}",
+                first_replaced_height.value(),
+                expected_parent_hash,
+                BlockHash::from_bytes(stored_hash)
+            ),
+        });
+    }
+    Ok(())
+}
+
+struct LiveAppendTxnInput {
+    prepared: PreparedBlockRows,
+    subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    bundles: Vec<SealedSegmentBundle>,
+    next_epoch: ChainEpoch,
+    next_event_seq: u64,
+    next_frontiers_bytes: Vec<u8>,
+    next_seq_digest: CanonicalBlockFactsSequenceDigest,
+    event_payload: Vec<u8>,
+}
+
+struct EpochEventTxnRow {
+    epoch_i64: i64,
+    visible_h_i64: i64,
+    visible_hash: [u8; 32],
+    settled_i64: i64,
+    settled_hash: [u8; 32],
+    evt_seq_i64: i64,
+    created_ms: i64,
+    event_kind: u8,
+    frontiers_bytes: Vec<u8>,
+    meta_sizes: Vec<u8>,
+    event_payload: Vec<u8>,
+    seq_ver: i32,
+    seq_cnt: i64,
+    seq_bytes: [u8; 32],
+}
+
+async fn insert_epoch_and_event_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    row: EpochEventTxnRow,
+) -> Result<(), PostgresStoreError> {
+    let epoch_sql = format!(
+        "INSERT INTO {schema}.chain_epoch \
+         (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"
+    );
+    txn.execute_typed(
+        &epoch_sql,
+        &[
+            (&row.epoch_i64, Type::INT8),
+            (&row.visible_h_i64, Type::INT8),
+            (&row.visible_hash.as_slice(), Type::BYTEA),
+            (&row.settled_i64, Type::INT8),
+            (&row.settled_hash.as_slice(), Type::BYTEA),
+            (&row.evt_seq_i64, Type::INT8),
+            (&row.created_ms, Type::INT8),
+            (&row.frontiers_bytes.as_slice(), Type::BYTEA),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("inserting chain_epoch", &err))?;
+
+    let event_sql = format!(
+        "INSERT INTO {schema}.chain_event (event_sequence, event_kind, epoch_id, payload_bytes) VALUES ($1,$2,$3,$4)"
+    );
+    txn.execute_typed(
+        &event_sql,
+        &[
+            (&row.evt_seq_i64, Type::INT8),
+            (&i16::from(row.event_kind), Type::INT2),
+            (&row.epoch_i64, Type::INT8),
+            (&row.event_payload.as_slice(), Type::BYTEA),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("inserting chain_event", &err))?;
+
+    let meta_sql = format!(
+        "UPDATE {schema}.store_metadata SET \
+             visible_epoch_id = $1, visible_tip_height = $2, visible_tip_hash = $3, \
+             visible_tip_commitment_sizes = $4, visible_tip_frontiers = $5, \
+             visible_event_sequence = $6, settled_tip_height = $7, settled_tip_hash = $8, \
+             sequence_digest_version = $9, sequence_block_count = $10, sequence_digest = $11, \
+             epoch_created_at_ms = $12, updated_at = clock_timestamp() \
+         WHERE id = 1"
+    );
+    txn.execute_typed(
+        &meta_sql,
+        &[
+            (&row.epoch_i64, Type::INT8),
+            (&row.visible_h_i64, Type::INT8),
+            (&row.visible_hash.as_slice(), Type::BYTEA),
+            (&row.meta_sizes.as_slice(), Type::BYTEA),
+            (&row.frontiers_bytes.as_slice(), Type::BYTEA),
+            (&row.evt_seq_i64, Type::INT8),
+            (&row.settled_i64, Type::INT8),
+            (&row.settled_hash.as_slice(), Type::BYTEA),
+            (&row.seq_ver, Type::INT4),
+            (&row.seq_cnt, Type::INT8),
+            (&row.seq_bytes.as_slice(), Type::BYTEA),
+            (&row.created_ms, Type::INT8),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("updating store_metadata epoch", &err))?;
+    Ok(())
+}
+
+type PreparedReplacementState = (
+    BlockHash,
+    Vec<PreparedBlockRows>,
+    Vec<CanonicalBuildSubtreeRoot>,
+    ChainEpoch,
+    zinder_core::CommitmentTreeFrontiers,
+);
+
+#[derive(Clone, Copy)]
+struct DisplacementArchiveTarget {
+    first_replaced_height: i64,
+    displacement_seq: i64,
+    displacement_epoch_id: u64,
+    displaced_at_ms: i64,
+}
+
+async fn archive_displaced_rows_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    target: DisplacementArchiveTarget,
+) -> Result<(), PostgresStoreError> {
+    let sql = format!(
+        "SELECT l.height, l.block_hash, l.canonical_replay_bytes, l.raw_block_bytes, c.frontiers_bytes \
+         FROM {schema}.live_tail_block l \
+         LEFT JOIN {schema}.tree_state_checkpoint c ON c.height = l.height \
+         WHERE l.height >= $1 ORDER BY l.height ASC"
+    );
+    let rows = txn
+        .query_typed(&sql, &[(&target.first_replaced_height, Type::INT8)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading displaced live_tail rows", &err))?;
+
+    let displaced_at_u64 = i64_to_u64(
+        target.displaced_at_ms,
+        ArtifactFamily::CompactBlock,
+        "displaced_at_ms",
+    )?;
+    for row in rows {
+        archive_single_displaced_row_txn(
+            txn,
+            schema,
+            &row,
+            target.displacement_seq,
+            (target.displacement_epoch_id, displaced_at_u64),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn archive_single_displaced_row_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    row: &tokio_postgres::Row,
+    displacement_seq: i64,
+    epoch_and_time_ms: (u64, u64),
+) -> Result<(), PostgresStoreError> {
+    let (displacement_epoch_id, displaced_at_u64) = epoch_and_time_ms;
+    let height_i64: i64 = row.get(0);
+    let height = BlockHeight::new(i64_to_u32(
+        height_i64,
+        ArtifactFamily::CompactBlock,
+        "height",
+    )?);
+    let block_hash = slice_to_array32(
+        row.get::<_, &[u8]>(1),
+        ArtifactFamily::CompactBlock,
+        "block_hash",
+    )?;
+    let (summary_bytes, detail_bytes, final_roots) = encode_displaced_row_payloads(
+        row,
+        height,
+        block_hash,
+        displacement_epoch_id,
+        displaced_at_u64,
+    )?;
+
+    txn.execute_typed(
+        &format!(
+            "INSERT INTO {schema}.displaced_block \
+             (displacement_event_sequence, block_height, block_hash, summary_payload, detail_payload) \
+             VALUES ($1,$2,$3,$4,$5)"
+        ),
+        &[
+            (&displacement_seq, Type::INT8),
+            (&height_i64, Type::INT8),
+            (&block_hash.as_slice(), Type::BYTEA),
+            (&summary_bytes.as_slice(), Type::BYTEA),
+            (&detail_bytes.as_slice(), Type::BYTEA),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("inserting displaced_block archive", &err))?;
+
+    if let Some(roots) = final_roots {
+        insert_displaced_roots_txn(txn, schema, displacement_seq, height_i64, roots).await?;
+    }
+    Ok(())
+}
+
+type BaselineEpochSetup = (
+    ChainEpoch,
+    PersistedActivationJournal,
+    CanonicalActivationSchedule,
+    String,
+);
+
+type DisplacedPayloads = (
+    Vec<u8>,
+    Vec<u8>,
+    Option<zinder_core::BlockFinalNoteCommitmentRoots>,
+);
+
+fn encode_displaced_row_payloads(
+    row: &tokio_postgres::Row,
+    height: BlockHeight,
+    block_hash: [u8; 32],
+    displacement_epoch_id: u64,
+    displaced_at_u64: u64,
+) -> Result<DisplacedPayloads, PostgresStoreError> {
+    let replay_bytes: Vec<u8> = row.get(2);
+    let raw_block_bytes: Option<Vec<u8>> = row.get(3);
+    let frontiers_bytes: Option<Vec<u8>> = row.get(4);
+    let facts = decode_canonical_block_replay(&replay_bytes)
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))?
+        .into_facts();
+
+    let final_roots = frontiers_bytes
+        .as_deref()
+        .map(|b| decode_frontiers_bytes(b, ArtifactFamily::CompactBlock))
+        .transpose()?
+        .map(|f| {
+            f.final_note_commitment_roots(BlockId::new(height, BlockHash::from_bytes(block_hash)))
+        });
+
+    let coinbase_outputs = facts.transactions.first().map_or_else(Vec::new, |cb| {
+        cb.transparent_outputs
+            .iter()
+            .map(|out| (out.output_index, out.value_zat, out.script_pub_key.clone()))
+            .collect()
+    });
+    let tx_ids = facts
+        .transactions
+        .iter()
+        .map(|tx| tx.public_facts.transaction_id.as_bytes())
+        .collect();
+
+    let summary_bytes = serde_json::to_vec(&PersistedDisplacedSummary {
+        block_hash,
+        header_bytes: encode_block_header_bytes(&facts.block_header),
+        transaction_ids: tx_ids,
+        coinbase_outputs,
+        displacement_epoch_id,
+        displaced_at_ms: displaced_at_u64,
+    })
+    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))?;
+
+    let raw_roots = final_roots.map(|r| {
+        (
+            r.block_hash.as_bytes(),
+            r.sapling
+                .map(zinder_core::FinalNoteCommitmentRoot::as_bytes),
+            r.orchard
+                .map(zinder_core::FinalNoteCommitmentRoot::as_bytes),
+            r.ironwood
+                .map(zinder_core::FinalNoteCommitmentRoot::as_bytes),
+        )
+    });
+    let detail_bytes = serde_json::to_vec(&PersistedDisplacedDetail {
+        canonical_replay_bytes: replay_bytes,
+        raw_block_bytes,
+        final_roots: raw_roots,
+        displacement_epoch_id,
+        displaced_at_ms: displaced_at_u64,
+    })
+    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))?;
+    Ok((summary_bytes, detail_bytes, final_roots))
+}
+
+async fn insert_displaced_roots_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    displacement_seq: i64,
+    height_i64: i64,
+    roots: zinder_core::BlockFinalNoteCommitmentRoots,
+) -> Result<(), PostgresStoreError> {
+    let block_hash = roots.block_hash.as_bytes();
+    for (proto, root_opt) in [
+        (ShieldedProtocol::Sapling, roots.sapling),
+        (ShieldedProtocol::Orchard, roots.orchard),
+        (ShieldedProtocol::Ironwood, roots.ironwood),
+    ] {
+        if let Some(root) = root_opt {
+            let p_i16 = protocol_to_i16(proto)?;
+            let r_bytes = root.as_bytes();
+            txn.execute_typed(
+                &format!(
+                    "INSERT INTO {schema}.displaced_root \
+                     (final_root_bytes, protocol, displacement_event_sequence, block_height, block_hash) \
+                     VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING"
+                ),
+                &[
+                    (&r_bytes.as_slice(), Type::BYTEA),
+                    (&p_i16, Type::INT2),
+                    (&displacement_seq, Type::INT8),
+                    (&height_i64, Type::INT8),
+                    (&block_hash.as_slice(), Type::BYTEA),
+                ],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql("inserting displaced_root index", &err))?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_suffix_from_height_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    from_height: i64,
+) -> Result<(), PostgresStoreError> {
+    for table in [
+        "live_tail_block",
+        "block_header",
+        "transaction_location",
+        "tree_state_checkpoint",
+    ] {
+        let col = if table == "transaction_location" {
+            "block_height"
+        } else {
+            "height"
+        };
+        txn.execute_typed(
+            &format!("DELETE FROM {schema}.{table} WHERE {col} >= $1"),
+            &[(&from_height, Type::INT8)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("deleting displaced suffix", &err))?;
+    }
+    txn.execute_typed(
+        &format!("DELETE FROM {schema}.subtree_root WHERE completing_height >= $1"),
+        &[(&from_height, Type::INT8)],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("deleting displaced subtree_roots", &err))?;
+    Ok(())
+}
+
+async fn acquire_writer_fence(
+    pool: &PostgresClientPool,
+    owner_id: &str,
+    lease_ttl: Duration,
+) -> Result<u64, PostgresStoreError> {
+    let schema = validate_schema_name(pool.schema_name())?.to_owned();
+    let owner_owned = owner_id.to_owned();
+    let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
+    pool.with_write_transaction("acquiring canonical_writer_fence lease", move |txn| Box::pin(async move {
+        let sql = format!(
+            "INSERT INTO {schema}.canonical_writer_fence (id, owner_id, lease_term, lease_expires_at, fenced_at) \
+             VALUES (1, $1, 1, clock_timestamp() + make_interval(secs => $2), clock_timestamp()) \
+             ON CONFLICT (id) DO UPDATE SET \
+                 lease_term = {schema}.canonical_writer_fence.lease_term + 1, \
+                 owner_id = EXCLUDED.owner_id, \
+                 lease_expires_at = clock_timestamp() + make_interval(secs => $2), \
+                 fenced_at = clock_timestamp() \
+             WHERE {schema}.canonical_writer_fence.owner_id = EXCLUDED.owner_id \
+                OR {schema}.canonical_writer_fence.lease_expires_at < clock_timestamp() \
+             RETURNING lease_term"
+        );
+        let row = txn
+            .query_typed_opt(&sql, &[(&owner_owned, Type::TEXT), (&ttl_secs, Type::FLOAT8)])
+            .await
+            .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
+            .ok_or_else(|| PostgresStoreError::WriterFenceLost {
+                expected_term: 0,
+                reason: "canonical writer fence is currently held by another owner".to_owned(),
+            })?;
+        let term = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")?;
+        Ok((txn, term))
+    }))
+    .await
+}
+
+async fn verify_and_renew_fence_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    owner_id: &str,
+    lease_term: u64,
+    lease_ttl: Duration,
+) -> Result<(), PostgresStoreError> {
+    let term_i64 = u64_to_i64(lease_term, "lease_term")?;
+    let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
+    let sql = format!(
+        "UPDATE {schema}.canonical_writer_fence \
+         SET lease_expires_at = clock_timestamp() + make_interval(secs => $1), \
+             fenced_at = clock_timestamp() \
+         WHERE id = 1 AND owner_id = $2 AND lease_term = $3 \
+           AND lease_expires_at >= clock_timestamp()"
+    );
+    let updated = txn
+        .execute_typed(
+            &sql,
+            &[
+                (&ttl_secs, Type::FLOAT8),
+                (&owner_id, Type::TEXT),
+                (&term_i64, Type::INT8),
+            ],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("verifying writer fence", &err))?;
+    if updated == 0 {
+        return Err(PostgresStoreError::WriterFenceLost {
+            expected_term: lease_term,
+            reason: "canonical writer fence expired or was preempted".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+struct FreshConstructionInit<'a> {
+    owner_id: &'a str,
+    lease_term: u64,
+    lease_ttl: Duration,
+    plan: &'a CanonicalStoreBuildPlan,
+    segment_blocks: u32,
+    cursor_auth_key: [u8; 32],
+}
+
+async fn reset_for_fresh_construction(
+    pool: &PostgresClientPool,
+    init: &FreshConstructionInit<'_>,
+) -> Result<(), PostgresStoreError> {
+    let schema = pool.schema_name().to_owned();
+    let owner_owned = init.owner_id.to_owned();
+    let lease_term = init.lease_term;
+    let lease_ttl = init.lease_ttl;
+    let net_name =
+        zinder_core::wire::encode_zinder_native_chain_name(init.plan.network()).to_owned();
+    let ret_str = encode_raw_blob_retention(init.plan.raw_blob_retention()).to_owned();
+    let reorg_i32 = u32_to_i32(
+        init.plan.reorg_policy().reorg_window_blocks(),
+        "reorg_window_blocks",
+    )?;
+    let first_h = i64::from(init.plan.history_bounds().first_available_height().value());
+    let pred = init.plan.history_predecessor();
+    let pred_h = i64::from(pred.block_id.height.value());
+    let pred_hash = pred.block_id.hash.as_bytes();
+    let pred_time = i64::from(pred.block_time_seconds);
+    let pred_seed = encode_frontiers_bytes(&pred.frontiers);
+    let pred_digest = init.plan.history_predecessor_digest();
+    let seg_blocks_i32 = u32_to_i32(init.segment_blocks.max(1), "segment_blocks")?;
+    let cursor_auth_key = init.cursor_auth_key;
+
+    pool.with_write_transaction("initializing store_metadata for construction", move |txn| {
+        Box::pin(async move {
+            verify_and_renew_fence_txn(&txn, &schema, &owner_owned, lease_term, lease_ttl).await?;
+            clear_canonical_tables_txn(&txn, &schema).await?;
+            upsert_initial_metadata_txn(
+                &txn,
+                &schema,
+                InitialMetadataRow {
+                    net_name,
+                    ret_str,
+                    reorg_i32,
+                    first_h,
+                    pred_h,
+                    pred_hash,
+                    pred_time,
+                    pred_seed,
+                    pred_digest,
+                    cursor_auth_key,
+                    seg_blocks_i32,
+                },
+            )
+            .await?;
+            Ok((txn, ()))
+        })
+    })
+    .await
+}
+
+struct InitialMetadataRow {
+    net_name: String,
+    ret_str: String,
+    reorg_i32: i32,
+    first_h: i64,
+    pred_h: i64,
+    pred_hash: [u8; 32],
+    pred_time: i64,
+    pred_seed: Vec<u8>,
+    pred_digest: [u8; 32],
+    cursor_auth_key: [u8; 32],
+    seg_blocks_i32: i32,
+}
+
+async fn clear_canonical_tables_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    for table in [
+        "chain_epoch",
+        "settled_segment_catalog",
+        "block_header",
+        "live_tail_block",
+        "transaction_location",
+        "subtree_root",
+        "tree_state_checkpoint",
+        "chain_event",
+        "displaced_block",
+        "displaced_root",
+    ] {
+        txn.execute_typed(&format!("DELETE FROM {schema}.{table}"), &[])
+            .await
+            .map_err(|err| PostgresStoreError::sql("clearing incomplete table state", &err))?;
+    }
+    Ok(())
+}
+
+async fn upsert_initial_metadata_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    row: InitialMetadataRow,
+) -> Result<(), PostgresStoreError> {
+    let zero_sizes = encode_chain_tip_metadata_bytes(ChainTipMetadata::new(0, 0, 0));
+    let zero_hash = [0_u8; 32];
+    let init_seq =
+        CanonicalBlockFactsSequenceDigestBuilder::new(CanonicalBlockFactsSequenceDigestVersion::V1)
+            .finish();
+    let seq_ver = i32::from(init_seq.version().value());
+    let seq_bytes = init_seq.as_bytes();
+    let meta_sql = format!(
+        "INSERT INTO {schema}.store_metadata ( \
+             id, canonical_identity, schema_version, network, raw_blob_retention, reorg_window_blocks, \
+             history_first_height, history_predecessor_height, history_predecessor_hash, \
+             history_predecessor_timestamp, history_predecessor_seed, history_predecessor_digest, \
+             construction_manifest_version, construction_manifest_sha256, cursor_auth_key, \
+             activation_schedule_json, segment_blocks, ready, visible_epoch_id, visible_tip_height, \
+             visible_tip_hash, visible_tip_time, visible_tip_commitment_sizes, visible_tip_frontiers, \
+             visible_event_sequence, settled_tip_height, settled_tip_hash, \
+             sequence_digest_version, sequence_block_count, sequence_digest, \
+             oldest_retained_event_sequence, epoch_created_at_ms \
+         ) VALUES ( \
+             1,'canonical',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0 \
+         ) ON CONFLICT (id) DO UPDATE SET \
+             schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
+             raw_blob_retention = EXCLUDED.raw_blob_retention, \
+             reorg_window_blocks = EXCLUDED.reorg_window_blocks, \
+             history_first_height = EXCLUDED.history_first_height, \
+             history_predecessor_height = EXCLUDED.history_predecessor_height, \
+             history_predecessor_hash = EXCLUDED.history_predecessor_hash, \
+             history_predecessor_timestamp = EXCLUDED.history_predecessor_timestamp, \
+             history_predecessor_seed = EXCLUDED.history_predecessor_seed, \
+             history_predecessor_digest = EXCLUDED.history_predecessor_digest, \
+             cursor_auth_key = EXCLUDED.cursor_auth_key, \
+             activation_schedule_json = NULL, segment_blocks = EXCLUDED.segment_blocks, ready = FALSE, \
+             updated_at = clock_timestamp()"
+    );
+    txn.execute_typed(
+        &meta_sql,
+        &[
+            (&CANONICAL_SCHEMA_FORMAT_VERSION, Type::INT4),
+            (&row.net_name, Type::TEXT),
+            (&row.ret_str, Type::TEXT),
+            (&row.reorg_i32, Type::INT4),
+            (&row.first_h, Type::INT8),
+            (&row.pred_h, Type::INT8),
+            (&row.pred_hash.as_slice(), Type::BYTEA),
+            (&row.pred_time, Type::INT8),
+            (&row.pred_seed.as_slice(), Type::BYTEA),
+            (&row.pred_digest.as_slice(), Type::BYTEA),
+            (&zero_hash.as_slice(), Type::BYTEA),
+            (&row.cursor_auth_key.as_slice(), Type::BYTEA),
+            (&row.seg_blocks_i32, Type::INT4),
+            (&zero_hash.as_slice(), Type::BYTEA),
+            (&zero_sizes.as_slice(), Type::BYTEA),
+            (&seq_ver, Type::INT4),
+            (&seq_bytes.as_slice(), Type::BYTEA),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("upserting construction store_metadata", &err))?;
+
+    if row.pred_h > 0 {
+        txn.execute_typed(
+            &format!(
+                "INSERT INTO {schema}.tree_state_checkpoint (height, block_hash, block_time, frontiers_bytes) VALUES ($1,$2,$3,$4)"
+            ),
+            &[
+                (&row.pred_h, Type::INT8),
+                (&row.pred_hash.as_slice(), Type::BYTEA),
+                (&row.pred_time, Type::INT8),
+                (&row.pred_seed.as_slice(), Type::BYTEA),
+            ],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("inserting predecessor tree_state_checkpoint", &err))?;
+    }
+    Ok(())
+}
+
+fn validate_block_linkage(
+    plan: &CanonicalStoreBuildPlan,
+    prev: Option<(BlockHeight, BlockHash)>,
+    row: &PreparedBlockRows,
+) -> Result<(), PostgresStoreError> {
+    match prev {
+        None => {
+            if row.height != plan.history_bounds().first_available_height()
+                || row.parent_hash != plan.history_predecessor().block_id.hash
+            {
+                return Err(PostgresStoreError::InvalidRequest {
+                    reason: format!(
+                        "first block {} (parent {:?}) disagrees with build plan floor {}",
+                        row.height.value(),
+                        row.parent_hash,
+                        plan.history_bounds().first_available_height().value()
+                    ),
+                });
+            }
+        }
+        Some((prev_h, prev_hash)) => {
+            let expected = prev_h
+                .next()
+                .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                    reason: "block height overflow".to_owned(),
+                })?;
+            if row.height != expected || row.parent_hash != prev_hash {
+                return Err(PostgresStoreError::InvalidRequest {
+                    reason: format!(
+                        "non-contiguous block {} after {}",
+                        row.height.value(),
+                        prev_h.value()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_settled_tip_bounds(
+    visible_height: BlockHeight,
+    settled_tip: BlockId,
+    first_height: BlockHeight,
+    reorg_policy: CanonicalReorgPolicy,
+) -> Result<(), PostgresStoreError> {
+    let min_settled = first_height.value().saturating_sub(1);
+    if settled_tip.height.value() < min_settled || settled_tip.height > visible_height {
+        return Err(PostgresStoreError::InvalidRequest {
+            reason: format!(
+                "settled_tip {} outside valid range [{}..={}]",
+                settled_tip.height.value(),
+                min_settled,
+                visible_height.value()
+            ),
+        });
+    }
+    let lag = visible_height.value() - settled_tip.height.value();
+    if lag > reorg_policy.reorg_window_blocks() {
+        return Err(PostgresStoreError::InvalidRequest {
+            reason: format!(
+                "unsettled suffix ({lag} blocks) exceeds reorg_window_blocks {}",
+                reorg_policy.reorg_window_blocks()
+            ),
+        });
+    }
+    Ok(())
+}
+
+struct ReadyWriterOpenParams {
+    pool: PostgresClientPool,
+    blob_store: std::sync::Arc<dyn SegmentBlobStore>,
+    owner_id: String,
+    lease_ttl: Duration,
+    lease_term: u64,
+    segment_blocks: u32,
+    max_segment_bytes: u64,
+    expected_network: Network,
+    expected_retention: RawBlobRetention,
+    expected_reorg: CanonicalReorgPolicy,
+}
+
+async fn load_ready_writer(
+    params: ReadyWriterOpenParams,
+) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
+    let schema = params.pool.schema_name().to_owned();
+    let row = params
+        .pool
+        .query_typed_opt(
+            "reading READY store_metadata for writer reopen",
+            &format!(
+                "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
+                        history_predecessor_height, history_predecessor_hash, cursor_auth_key, \
+                        activation_schedule_json, ready, visible_epoch_id, visible_tip_height, \
+                        visible_tip_hash, visible_tip_commitment_sizes, visible_tip_frontiers, \
+                        visible_event_sequence, settled_tip_height, settled_tip_hash, \
+                        sequence_digest_version, sequence_block_count, sequence_digest, \
+                        oldest_retained_event_sequence, epoch_created_at_ms \
+                 FROM {schema}.store_metadata WHERE id = 1"
+            ),
+            &[],
+        )
+        .await?
+        .ok_or_else(|| PostgresStoreError::StoreNotReady {
+            schema: schema.clone(),
+        })?;
+
+    let effective_reorg = admit_ready_metadata_policy(&params, &schema, &row).await?;
+    decode_ready_writer_from_row(params, effective_reorg, &row)
+}
+
+fn prepare_replacement_block_rows(
+    first_replaced_height: BlockHeight,
+    replacement: &[(CanonicalBuildBlock, Vec<CanonicalBuildSubtreeRoot>)],
+    raw_blob_retention: RawBlobRetention,
+) -> Result<(Vec<PreparedBlockRows>, Vec<CanonicalBuildSubtreeRoot>), PostgresStoreError> {
+    let mut prepared_blocks = Vec::with_capacity(replacement.len());
+    let mut all_roots = Vec::new();
+    let mut expected_height = Some(first_replaced_height);
+    let mut expected_prev_hash: Option<BlockHash> = None;
+    for (blk, roots) in replacement {
+        let row = prepare_build_block(blk, raw_blob_retention)?;
+        let expected_h = expected_height.ok_or_else(|| PostgresStoreError::InvalidRequest {
+            reason: "replacement block height overflow".to_owned(),
+        })?;
+        if row.height != expected_h {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "replacement block height {} != expected {}",
+                    row.height.value(),
+                    expected_h.value()
+                ),
+            });
+        }
+        if let Some(prev_hash) = expected_prev_hash
+            && row.parent_hash != prev_hash
+        {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "replacement block {} parent {:?} != prior hash {prev_hash:?}",
+                    row.height.value(),
+                    row.parent_hash
+                ),
+            });
+        }
+        expected_height = expected_h.next();
+        expected_prev_hash = Some(row.block_hash);
+        prepared_blocks.push(row);
+        all_roots.extend_from_slice(roots);
+    }
+    Ok((prepared_blocks, all_roots))
+}
+
+async fn admit_ready_metadata_policy(
+    params: &ReadyWriterOpenParams,
+    schema: &str,
+    row: &tokio_postgres::Row,
+) -> Result<CanonicalReorgPolicy, PostgresStoreError> {
+    if !row.get::<_, bool>(8) {
+        return Err(PostgresStoreError::StoreNotReady {
+            schema: schema.to_owned(),
+        });
+    }
+    let schema_ver: i32 = row.get(0);
+    if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
+        return Err(PostgresStoreError::admission(format!(
+            "unsupported schema_version {schema_ver}"
+        )));
+    }
+    let stored_network = zinder_core::wire::decode_zinder_native_chain_name(row.get::<_, &str>(1))
+        .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
+    if stored_network != params.expected_network {
+        return Err(PostgresStoreError::admission(format!(
+            "stored network {stored_network:?} != {:?}",
+            params.expected_network
+        )));
+    }
+    let stored_retention = decode_raw_blob_retention(row.get::<_, &str>(2))?;
+    if stored_retention != params.expected_retention {
+        return Err(PostgresStoreError::admission(format!(
+            "stored raw_blob_retention {stored_retention:?} != {:?}",
+            params.expected_retention
+        )));
+    }
+    let stored_reorg_u32 = i64_to_u32(
+        i64::from(row.get::<_, i32>(3)),
+        ArtifactFamily::BlockHeader,
+        "reorg_window_blocks",
+    )?;
+    match params
+        .expected_reorg
+        .reorg_window_blocks()
+        .cmp(&stored_reorg_u32)
+    {
+        std::cmp::Ordering::Greater => {
+            raise_reorg_window_blocks_txn(
+                params,
+                schema,
+                params.expected_reorg.reorg_window_blocks(),
+            )
+            .await?;
+            Ok(params.expected_reorg)
+        }
+        std::cmp::Ordering::Less => Err(PostgresStoreError::admission(format!(
+            "configured reorg window {} < stored {stored_reorg_u32}",
+            params.expected_reorg.reorg_window_blocks()
+        ))),
+        std::cmp::Ordering::Equal => Ok(params.expected_reorg),
+    }
+}
+
+async fn raise_reorg_window_blocks_txn(
+    params: &ReadyWriterOpenParams,
+    schema: &str,
+    raised_window: u32,
+) -> Result<(), PostgresStoreError> {
+    let raised_i32 = u32_to_i32(raised_window, "reorg_window_blocks")?;
+    let schema_owned = schema.to_owned();
+    let owner_owned = params.owner_id.clone();
+    let lease_term = params.lease_term;
+    let lease_ttl = params.lease_ttl;
+    params
+        .pool
+        .with_write_transaction("raising reorg_window_blocks", move |txn| {
+            Box::pin(async move {
+                verify_and_renew_fence_txn(
+                    &txn,
+                    &schema_owned,
+                    &owner_owned,
+                    lease_term,
+                    lease_ttl,
+                )
+                .await?;
+                txn.execute_typed(
+                    &format!(
+                        "UPDATE {schema_owned}.store_metadata SET reorg_window_blocks = $1 WHERE id = 1"
+                    ),
+                    &[(&raised_i32, Type::INT4)],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("raising reorg_window_blocks", &err))?;
+                Ok((txn, ()))
+            })
+        })
+        .await
+}
+
+fn decode_ready_writer_from_row(
+    params: ReadyWriterOpenParams,
+    effective_reorg: CanonicalReorgPolicy,
+    row: &tokio_postgres::Row,
+) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
+    let pred_h: i64 = row.get(4);
+    let history_bounds = if pred_h > 0 {
+        let pred_hash = slice_to_array32(
+            row.get::<_, &[u8]>(5),
+            ArtifactFamily::BlockHeader,
+            "pred_hash",
+        )?;
+        zinder_core::CanonicalHistoryBounds::checkpointed(BlockId::new(
+            BlockHeight::new(i64_to_u32(pred_h, ArtifactFamily::BlockHeader, "pred_h")?),
+            BlockHash::from_bytes(pred_hash),
+        ))
+        .map_err(|err| PostgresStoreError::admission(err.to_string()))?
+    } else {
+        zinder_core::CanonicalHistoryBounds::complete()
+    };
+
+    let cursor_auth_key = slice_to_array32(
+        row.get::<_, &[u8]>(6),
+        ArtifactFamily::BlockHeader,
+        "cursor_auth_key",
+    )?;
+    let sched_json: Option<String> = row.get(7);
+    let journal: PersistedActivationJournal = serde_json::from_str(
+        sched_json
+            .as_deref()
+            .ok_or_else(|| PostgresStoreError::admission("missing activation_schedule_json"))?,
+    )
+    .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
+    let schedule = journal
+        .to_schedule(params.expected_network)?
+        .ok_or_else(|| PostgresStoreError::admission("empty schedule journal"))?;
+
+    let visible_epoch = decode_ready_epoch(row, params.expected_network)?;
+    let visible_tip_frontiers =
+        decode_frontiers_bytes(row.get::<_, &[u8]>(13), ArtifactFamily::TreeState)?;
+    let visible_event_sequence = i64_to_u64(
+        row.get(14),
+        ArtifactFamily::BlockHeader,
+        "visible_event_sequence",
+    )?;
+    let seq_cnt = i64_to_u64(
+        row.get(18),
+        ArtifactFamily::CompactBlock,
+        "sequence_block_count",
+    )?;
+    let seq_bytes = slice_to_array32(
+        row.get::<_, &[u8]>(19),
+        ArtifactFamily::CompactBlock,
+        "sequence_digest",
+    )?;
+    let oldest_retained_event_sequence = i64_to_u64(
+        row.get(20),
+        ArtifactFamily::BlockHeader,
+        "oldest_retained_event_sequence",
+    )?;
+    let sequence_digest =
+        zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+            seq_cnt,
+            seq_bytes,
+        );
+
+    Ok(PostgresCanonicalWriter {
+        pool: params.pool,
+        blob_store: params.blob_store,
+        owner_id: params.owner_id,
+        lease_ttl: params.lease_ttl,
+        lease_term: params.lease_term,
+        segment_blocks: params.segment_blocks,
+        max_segment_bytes: params.max_segment_bytes,
+        network: params.expected_network,
+        raw_blob_retention: params.expected_retention,
+        reorg_policy: effective_reorg,
+        history_bounds,
+        journal,
+        schedule,
+        cursor_auth_key,
+        visible_epoch,
+        visible_tip_frontiers,
+        sequence_digest,
+        visible_event_sequence,
+        oldest_retained_event_sequence,
+    })
+}
+
+fn decode_ready_epoch(
+    row: &tokio_postgres::Row,
+    network: Network,
+) -> Result<ChainEpoch, PostgresStoreError> {
+    let visible_epoch_id = i64_to_u64(row.get(9), ArtifactFamily::BlockHeader, "visible_epoch_id")?;
+    let visible_tip_height = BlockHeight::new(i64_to_u32(
+        row.get(10),
+        ArtifactFamily::BlockHeader,
+        "visible_tip_height",
+    )?);
+    let visible_tip_hash = BlockHash::from_bytes(slice_to_array32(
+        row.get::<_, &[u8]>(11),
+        ArtifactFamily::BlockHeader,
+        "visible_tip_hash",
+    )?);
+    let tip_metadata = crate::encoding::decode_chain_tip_metadata_bytes(
+        row.get::<_, &[u8]>(12),
+        ArtifactFamily::BlockHeader,
+    )?;
+    let settled_tip_height = BlockHeight::new(i64_to_u32(
+        row.get(15),
+        ArtifactFamily::BlockHeader,
+        "settled_tip_height",
+    )?);
+    let settled_tip_hash = BlockHash::from_bytes(slice_to_array32(
+        row.get::<_, &[u8]>(16),
+        ArtifactFamily::BlockHeader,
+        "settled_tip_hash",
+    )?);
+    let created_ms = i64_to_u64(
+        row.get(21),
+        ArtifactFamily::BlockHeader,
+        "epoch_created_at_ms",
+    )?;
+    Ok(ChainEpoch {
+        id: ChainEpochId::new(visible_epoch_id),
+        network,
+        visible_tip_height,
+        visible_tip_hash,
+        settled_tip_height,
+        settled_tip_hash,
+        artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+        tip_metadata,
+        created_at: UnixTimestampMillis::new(created_ms),
+    })
+}
+
+async fn read_live_tail_segment_blocks(
+    pool: &PostgresClientPool,
+    start_height: BlockHeight,
+    end_height: BlockHeight,
+) -> Result<Vec<SettledSegmentBlock>, PostgresStoreError> {
+    let schema = pool.schema_name();
+    let sql = format!(
+        "SELECT height, compact_block_bytes, canonical_replay_bytes, raw_block_bytes, raw_tx_slices_bytes \
+         FROM {schema}.live_tail_block WHERE height >= $1 AND height <= $2 ORDER BY height ASC"
+    );
+    let rows = pool
+        .query_typed(
+            "reading live_tail_block prefix for settlement",
+            &sql,
+            &[
+                (&i64::from(start_height.value()), Type::INT8),
+                (&i64::from(end_height.value()), Type::INT8),
+            ],
+        )
+        .await?;
+    extract_and_decode_live_tail_rows(rows, None).await
+}

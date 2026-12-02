@@ -77,6 +77,12 @@ pub struct IngestRuntimeConfig {
     pub storage_path: PathBuf,
     /// Bounded `RocksDB` resource budget for the canonical store.
     pub canonical_rocksdb_budget: zinder_store::RocksDbResourceBudget,
+    /// Selected canonical storage engine (`rocksdb` or `postgres`).
+    pub storage_engine: zinder_runtime::StorageEngine,
+    /// Resolved writer-role PostgreSQL connection settings when `storage_engine == Postgres`.
+    pub postgres_writer: Option<zinder_runtime::ResolvedPostgresPoolSettings>,
+    /// Resolved external settled-segment store settings when `storage_engine == Postgres`.
+    pub segment_store: Option<zinder_runtime::ResolvedSegmentStoreSettings>,
     /// Optional raw-byte blob write policy for canonical ingest.
     pub raw_blob_policy: RawBlobPolicy,
     /// Number of near-tip blocks the canonical store keeps replaceable by a

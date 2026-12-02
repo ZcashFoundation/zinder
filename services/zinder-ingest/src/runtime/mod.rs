@@ -258,24 +258,27 @@ async fn run_probe(
         .map_err(IngestError::from)?
         .height
         .value();
-    let store = zinder_store::RocksDbCanonicalStore::open_ready(
-        &runtime_config.storage_path,
-        &activations,
-        runtime_config.raw_blob_policy.to_retention(),
-        zinder_store::CanonicalReorgPolicy::new(runtime_config.reorg_window_blocks)
-            .map_err(crate::CanonicalWriterError::from)?,
-        runtime_config.canonical_rocksdb_budget,
-    )
-    .map_err(crate::CanonicalWriterError::from)
-    .map_err(IngestConfigError::from)?;
-    let store_tip_height = store.event_fence().visible_tip().height.value();
-    let store_tip = Some(store_tip_height);
+    let store_tip = if runtime_config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        crate::writer::postgres_writer::probe_postgres_ready_tip(&runtime_config).await?
+    } else {
+        let store = zinder_store::RocksDbCanonicalStore::open_ready(
+            &runtime_config.storage_path,
+            &activations,
+            runtime_config.raw_blob_policy.to_retention(),
+            zinder_store::CanonicalReorgPolicy::new(runtime_config.reorg_window_blocks)
+                .map_err(crate::CanonicalWriterError::from)?,
+            runtime_config.canonical_rocksdb_budget,
+        )
+        .map_err(crate::CanonicalWriterError::from)
+        .map_err(IngestConfigError::from)?;
+        Some(store.event_fence().visible_tip().height.value())
+    };
     let phase = classify_phase(
         store_tip,
         upstream_tip,
         runtime_config.phase_classification.catchup_threshold_blocks,
     );
-    let gap_blocks = i64::from(upstream_tip).saturating_sub(i64::from(store_tip_height));
+    let gap_blocks = i64::from(upstream_tip).saturating_sub(i64::from(store_tip.unwrap_or(0)));
     let upstream_health = match source.poll_upstream_health().await {
         Ok(snapshot) => format!("{}/{}", snapshot.source, snapshot.reason),
         Err(error) => format!("unavailable ({error})"),
@@ -369,8 +372,13 @@ async fn execute_ingest(
     let historical_work_gate = HistoricalWorkGate::new(writer_readiness.clone());
     // Created before the control plane answers, so a restart over a store
     // ingest found damaged reports that damage from its first writer status.
-    let store_damage =
-        CanonicalStoreDamageSignal::recorded_in(&command_config.runtime_config.storage_path);
+    let store_damage = if command_config.runtime_config.storage_engine
+        == zinder_runtime::StorageEngine::Postgres
+    {
+        CanonicalStoreDamageSignal::default()
+    } else {
+        CanonicalStoreDamageSignal::recorded_in(&command_config.runtime_config.storage_path)
+    };
     let mut worker_tasks = IngestWorkerTaskHandles {
         upstream_health_probe: spawn_upstream_health_probe_for(
             &command_config,
@@ -400,6 +408,36 @@ async fn execute_ingest(
     let mut writer_config =
         canonical_writer_config(&command_config, Arc::clone(&network_upgrade_activations));
     writer_config.follow.node_failover = node_failover;
+    if command_config.runtime_config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        log_canonical_writer_start(&command_config, &writer_config);
+        let (writer_outcome, monitor_handle) =
+            Box::pin(crate::writer::postgres_writer::run_postgres_ingest(
+                crate::writer::postgres_writer::PostgresRunParams {
+                    command_config: &command_config,
+                    nodes: &nodes,
+                    activations: network_upgrade_activations,
+                    writer_config,
+                    readiness: &writer_readiness,
+                    cancel: &worker_cancel,
+                    endpoint_monitor: node_endpoint_monitor,
+                },
+            ))
+            .await;
+        worker_tasks.node_endpoint_monitor = monitor_handle;
+        let empty_control_tasks = control_tasks_without_listener(false);
+        return coordinate_canonical_writer_lifecycle(
+            writer_outcome,
+            &termination,
+            &writer_readiness,
+            shutdown_ingest_worker_tasks(&worker_cancel, empty_control_tasks, worker_tasks),
+            async move {
+                control_server_cancel.cancel();
+                shutdown_ops_endpoint(ops_handle).await
+            },
+        )
+        .await;
+    }
+
     let mut canonical_control_tasks = spawn_canonical_control_tasks(
         &command_config,
         &nodes,
@@ -1212,10 +1250,16 @@ async fn admit_node_endpoints(
         zinder_store::CanonicalReorgPolicy::new(command_config.runtime_config.reorg_window_blocks)
             .map_err(crate::CanonicalWriterError::from)?;
     let storage_path = &command_config.runtime_config.storage_path;
-    let store = crate::read_ready_store_summary(storage_path)?
-        .map(|store| store.opened_with_reorg_policy(storage_path, configured_reorg_policy))
-        .transpose()
-        .map_err(crate::CanonicalWriterError::from)?;
+    let store = if command_config.runtime_config.storage_engine
+        == zinder_runtime::StorageEngine::Postgres
+    {
+        None
+    } else {
+        crate::read_ready_store_summary(storage_path)?
+            .map(|store| store.opened_with_reorg_policy(storage_path, configured_reorg_policy))
+            .transpose()
+            .map_err(crate::CanonicalWriterError::from)?
+    };
     if !nodes.has_fallbacks() {
         ensure_node_capabilities(
             &nodes,
@@ -1353,7 +1397,7 @@ fn log_endpoint_admissions(admissions: &NodeEndpointAdmissions) {
 }
 
 #[derive(Clone)]
-enum IngestNodeEndpoint {
+pub(crate) enum IngestNodeEndpoint {
     ZebraJsonRpc(ZebraJsonRpcSource),
     ZebraIndexerGrpc(ZebraIndexerBlockSource),
 }

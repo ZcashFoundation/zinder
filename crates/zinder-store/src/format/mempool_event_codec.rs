@@ -18,7 +18,8 @@ use crate::{
 
 use super::StoreKey;
 
-pub(crate) fn encode_mempool_event_envelope(
+/// Encodes a [`MempoolEventEnvelope`] into canonical protobuf bytes.
+pub fn encode_mempool_event_envelope(
     event_envelope: &MempoolEventEnvelope,
 ) -> Result<Vec<u8>, StoreError> {
     Ok(MempoolEventEnvelopeRecord {
@@ -27,6 +28,17 @@ pub(crate) fn encode_mempool_event_envelope(
         event: Some(mempool_event_record(&event_envelope.event)?),
     }
     .encode_to_vec())
+}
+
+/// Decodes a [`MempoolEventEnvelope`] stored at `event_sequence`.
+pub fn decode_mempool_event_envelope_for_sequence(
+    event_sequence: u64,
+    record_bytes: &[u8],
+    network: Network,
+    cursor_auth_key: [u8; 32],
+) -> Result<MempoolEventEnvelope, StoreError> {
+    let key = StoreKey::mempool_event(event_sequence);
+    decode_mempool_event_envelope(&key, record_bytes, network, cursor_auth_key)
 }
 
 pub(crate) fn decode_mempool_event_envelope(
@@ -191,6 +203,24 @@ fn decode_mempool_event_record(
             })
         }
     }
+}
+
+/// Encodes a [`MempoolEntry`] into canonical protobuf bytes.
+#[must_use]
+pub fn encode_mempool_entry(entry: &MempoolEntry) -> Vec<u8> {
+    mempool_entry_record(entry).encode_to_vec()
+}
+
+/// Decodes a [`MempoolEntry`] from canonical protobuf bytes.
+pub fn decode_mempool_entry(record_bytes: &[u8]) -> Result<MempoolEntry, StoreError> {
+    let key = StoreKey::mempool_event(0);
+    let record =
+        MempoolEntryRecord::decode(record_bytes).map_err(|_| StoreError::ArtifactCorrupt {
+            family: ArtifactFamily::MempoolEvent,
+            key: key.clone().into(),
+            reason: "mempool entry record is not valid protobuf",
+        })?;
+    decode_mempool_entry_record(&key, record)
 }
 
 fn mempool_entry_record(entry: &MempoolEntry) -> MempoolEntryRecord {

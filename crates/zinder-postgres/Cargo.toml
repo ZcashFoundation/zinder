@@ -1,0 +1,47 @@
+[package]
+name = "zinder-postgres"
+version.workspace = true
+description = "PostgreSQL + object-storage canonical data plane backend for Zinder"
+edition.workspace = true
+readme = "../../README.md"
+keywords = ["zcash", "indexer", "postgres", "r2", "canonical"]
+categories = ["database", "network-programming"]
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+parking_lot.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+secrecy.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-postgres.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+zinder-core.workspace = true
+zinder-proto.workspace = true
+zinder-segment-store.workspace = true
+zinder-segments.workspace = true
+zinder-store.workspace = true
+
+[dev-dependencies]
+eyre.workspace = true
+rcgen.workspace = true
+secrecy.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-postgres.workspace = true
+zinder-testkit.workspace = true
+
+[lints]
+workspace = true

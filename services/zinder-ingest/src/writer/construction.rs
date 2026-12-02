@@ -53,6 +53,7 @@ use crate::{
 };
 use progress::ConstructionProgress;
 pub use source_families::load_fresh_canonical_source_families;
+pub(crate) use source_families::verify_subtree_roots_against_source;
 use source_fetch::{
     CanonicalSourceFetchConfig, ConstructionFailover, SourceBlockChunk, SourceSegmentSizer,
     build_source_block_stream,
@@ -557,6 +558,158 @@ where
         },
     ))
     .await
+}
+
+/// Inputs for streaming positioned [`CanonicalBuildBlock`] batches during fresh construction.
+pub(crate) struct ConstructionBatchStreamInput<'a, Source> {
+    pub(crate) build_plan: &'a zinder_store::CanonicalStoreBuildPlan,
+    pub(crate) source: &'a Source,
+    pub(crate) config: &'a CanonicalConstructionConfig,
+    pub(crate) options: FreshCanonicalLoadOptions<'a>,
+    pub(crate) checkpoint_selection: Option<TreeStateCheckpointSelection>,
+}
+
+/// Completed block-stream outputs used for subtree-root verification and baseline seal.
+pub(crate) struct ConstructionStreamOutcome {
+    pub(crate) tip_metadata: ChainTipMetadata,
+    pub(crate) derived_subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+}
+
+/// Streams fresh constructed [`CanonicalBuildBlock`] chunks into an async storage sink.
+pub(crate) async fn stream_fresh_canonical_block_batches<Source, State, OnBatch>(
+    input: ConstructionBatchStreamInput<'_, Source>,
+    state: &mut State,
+    mut on_batch: OnBatch,
+) -> Result<ConstructionStreamOutcome, crate::CanonicalWriterError>
+where
+    Source: NodeSource + Clone,
+    OnBatch: for<'s> FnMut(
+        &'s mut State,
+        Vec<CanonicalBuildBlock>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::CanonicalWriterError>> + Send + 's>,
+    >,
+{
+    let started_at = Instant::now();
+    register_prohibited_read_metrics();
+    validate_construction_identity(input.build_plan, input.config)
+        .map_err(crate::CanonicalWriterError::Construction)?;
+    let prepare_concurrency =
+        usize::try_from(input.config.pipeline_limits.block_prepare_concurrency.get())
+            .unwrap_or(usize::MAX)
+            .max(1);
+    let block_queue_capacity = if input.config.pipeline_limits.tree_hashing_workers.get() > 1 {
+        prepare_concurrency.max(MAX_COMMITMENT_BATCH_BLOCKS)
+    } else {
+        prepare_concurrency
+    };
+    let prepared_blocks = build_prepared_block_stream(
+        input.source,
+        input.build_plan,
+        input.config,
+        input.build_plan.raw_blob_retention(),
+        &input.options,
+    );
+    let progress = input
+        .options
+        .progress
+        .unwrap_or_else(|| ConstructionProgress::start(input.build_plan, None));
+    let cancel = input.options.cancel.clone();
+    let tree_hashers = TreeHashers::start(input.config.pipeline_limits.tree_hashing_workers)
+        .map_err(crate::CanonicalWriterError::Construction)?;
+    let loader_stop = cancel.child_token();
+    let (block_sender, block_receiver) = mpsc::channel(block_queue_capacity);
+    let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<CanonicalBuildBlock>>(2);
+    let receiver_config = BuildBlockReceiverConfig {
+        runtime: tokio::runtime::Handle::current(),
+        network_upgrade_activations: Arc::clone(&input.config.network_upgrade_activations),
+        checkpoint_selection: input.checkpoint_selection,
+        cancel: cancel.clone(),
+        loader_stop: loader_stop.clone(),
+        progress,
+    };
+    let plan_for_loader = input.build_plan.clone();
+    let cancel_for_consumer = cancel.clone();
+    let loader_task = tokio::task::spawn_blocking(move || {
+        run_block_stream_loader(
+            &plan_for_loader,
+            block_receiver,
+            tree_hashers,
+            receiver_config,
+            move |block_iter| forward_block_batches(block_iter, &batch_tx, &cancel_for_consumer),
+        )
+    });
+    let sink_stop = loader_stop.clone();
+    let forward_fut =
+        loader_stop.run_until_cancelled(forward_prepared_blocks(prepared_blocks, block_sender));
+    let sink_fut = async move {
+        while let Some(batch) = batch_rx.recv().await {
+            if let Err(err) = on_batch(state, batch).await {
+                sink_stop.cancel();
+                drop(batch_rx);
+                return Err(err);
+            }
+        }
+        Ok(())
+    };
+    let (_, sink_outcome) = tokio::join!(forward_fut, sink_fut);
+    let loaded = loader_task.await;
+    finish_construction_block_stream(input.build_plan, &cancel, sink_outcome, loaded, started_at)
+}
+
+type BlockLoaderTaskOutput =
+    Result<(Option<ChainTipMetadata>, Vec<CanonicalBuildSubtreeRoot>), CanonicalConstructionError>;
+
+fn finish_construction_block_stream(
+    build_plan: &zinder_store::CanonicalStoreBuildPlan,
+    cancel: &CancellationToken,
+    sink_outcome: Result<(), crate::CanonicalWriterError>,
+    loaded: Result<BlockLoaderTaskOutput, tokio::task::JoinError>,
+    started_at: Instant,
+) -> Result<ConstructionStreamOutcome, crate::CanonicalWriterError> {
+    if cancel.is_cancelled() {
+        record_construction_cancelled("block_stream");
+        return Err(crate::CanonicalWriterError::Cancelled);
+    }
+    sink_outcome?;
+    let (tip_opt, mut derived_subtree_roots) = loaded
+        .map_err(|source| CanonicalConstructionError::LoaderTaskFailed {
+            reason: source.to_string(),
+        })
+        .map_err(crate::CanonicalWriterError::Construction)?
+        .map_err(crate::CanonicalWriterError::Construction)?;
+    derived_subtree_roots.sort_by_key(|root| (root.protocol.id(), root.subtree_index.value()));
+    record_construction_phase("block_load", started_at);
+    Ok(ConstructionStreamOutcome {
+        tip_metadata: tip_opt.unwrap_or_else(|| build_plan.history_predecessor().tip_metadata()),
+        derived_subtree_roots,
+    })
+}
+
+fn forward_block_batches(
+    block_iter: &mut dyn Iterator<Item = Result<CanonicalBuildBlock, CanonicalConstructionError>>,
+    batch_tx: &mpsc::Sender<Vec<CanonicalBuildBlock>>,
+    cancel: &CancellationToken,
+) -> Result<Option<ChainTipMetadata>, CanonicalConstructionError> {
+    const POSTGRES_BUILD_BATCH_BLOCKS: usize = 32;
+    let mut last_tip_metadata = None;
+    let mut batch = Vec::with_capacity(POSTGRES_BUILD_BATCH_BLOCKS);
+    for next_block in block_iter {
+        let block = next_block?;
+        last_tip_metadata = Some(block.tip_metadata);
+        batch.push(block);
+        if batch.len() >= POSTGRES_BUILD_BATCH_BLOCKS {
+            let full =
+                std::mem::replace(&mut batch, Vec::with_capacity(POSTGRES_BUILD_BATCH_BLOCKS));
+            if batch_tx.blocking_send(full).is_err() || cancel.is_cancelled() {
+                return Err(CanonicalConstructionError::Cancelled);
+            }
+        }
+    }
+    if !batch.is_empty() && batch_tx.blocking_send(batch).is_err() {
+        return Err(CanonicalConstructionError::Cancelled);
+    }
+    Ok(last_tip_metadata)
 }
 
 /// Loads every source family until `options.cancel` fires.
@@ -1156,7 +1309,43 @@ fn run_block_loader(
     tree_hashers: Option<TreeHashers>,
     receiver_config: BuildBlockReceiverConfig,
 ) -> Result<CanonicalBlockLoadOutcome, CanonicalConstructionError> {
-    let predecessor = builder.build_plan().history_predecessor();
+    let build_plan = builder.build_plan().clone();
+    let activations = Arc::clone(&receiver_config.network_upgrade_activations);
+    let (evidence, mut derived_subtree_roots) = run_block_stream_loader(
+        &build_plan,
+        block_receiver,
+        tree_hashers,
+        receiver_config,
+        |block_iter| {
+            builder
+                .bulk_load_blocks(&activations, block_iter)
+                .map_err(canonical_build_error)
+        },
+    )?;
+    builder.record_resource_gauges();
+    // Blocks complete different pools' subtrees in any order, while the
+    // node's ranges and the store's keys list one pool after another.
+    derived_subtree_roots.sort_by_key(|root| (root.protocol.id(), root.subtree_index.value()));
+    Ok(CanonicalBlockLoadOutcome {
+        builder,
+        evidence,
+        derived_subtree_roots,
+    })
+}
+
+fn run_block_stream_loader<Out, Consume>(
+    build_plan: &zinder_store::CanonicalStoreBuildPlan,
+    block_receiver: mpsc::Receiver<Result<QueuedPreparedBlock, CanonicalConstructionError>>,
+    tree_hashers: Option<TreeHashers>,
+    receiver_config: BuildBlockReceiverConfig,
+    consume: Consume,
+) -> Result<(Out, Vec<CanonicalBuildSubtreeRoot>), CanonicalConstructionError>
+where
+    Consume: FnOnce(
+        &mut dyn Iterator<Item = Result<CanonicalBuildBlock, CanonicalConstructionError>>,
+    ) -> Result<Out, CanonicalConstructionError>,
+{
+    let predecessor = build_plan.history_predecessor();
     let predecessor_tip_metadata = predecessor.tip_metadata();
     let commitment_tree_accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
         predecessor.block_id.height,
@@ -1167,7 +1356,7 @@ fn run_block_loader(
         height: predecessor.block_id.height,
         source,
     })?;
-    let build_tip_height = builder.build_plan().build_tip().height;
+    let build_tip_height = build_plan.build_tip().height;
     let build_blocks = CanonicalBuildBlockReceiver {
         receiver: block_receiver,
         runtime: receiver_config.runtime,
@@ -1189,39 +1378,28 @@ fn run_block_loader(
         #[cfg(test)]
         parallel_batch_sizes: Vec::new(),
     };
-    let (evidence, mut derived_subtree_roots) = load_blocks_into_builder(
-        &mut builder,
-        &receiver_config.network_upgrade_activations,
-        build_blocks,
-        receiver_config.progress,
-    )?;
-    builder.record_resource_gauges();
-    // Blocks complete different pools' subtrees in any order, while the
-    // node's ranges and the store's keys list one pool after another.
-    derived_subtree_roots.sort_by_key(|root| (root.protocol.id(), root.subtree_index.value()));
-    Ok(CanonicalBlockLoadOutcome {
-        builder,
-        evidence,
-        derived_subtree_roots,
-    })
+    load_blocks_into_consumer(build_blocks, receiver_config.progress, consume)
 }
 
 #[allow(
     clippy::significant_drop_tightening,
     reason = "finish_and_join consumes pipelined and drops its active memory permit before returning"
 )]
-fn load_blocks_into_builder(
-    builder: &mut RocksDbCanonicalBuilder,
-    activations: &NetworkUpgradeActivations,
+fn load_blocks_into_consumer<Out, Consume>(
     mut build_blocks: CanonicalBuildBlockReceiver,
     progress: ConstructionProgress,
-) -> Result<(CanonicalBlockLoadEvidence, Vec<CanonicalBuildSubtreeRoot>), CanonicalConstructionError>
+    consume: Consume,
+) -> Result<(Out, Vec<CanonicalBuildSubtreeRoot>), CanonicalConstructionError>
+where
+    Consume: FnOnce(
+        &mut dyn Iterator<Item = Result<CanonicalBuildBlock, CanonicalConstructionError>>,
+    ) -> Result<Out, CanonicalConstructionError>,
 {
     if build_blocks.tree_hashers.is_none() {
         build_blocks.progress = Some(progress);
-        let load_outcome = builder.bulk_load_blocks(activations, &mut build_blocks);
+        let load_outcome = consume(&mut build_blocks);
         build_blocks.loader_stop.cancel();
-        let evidence = load_outcome.map_err(canonical_build_error)?;
+        let evidence = load_outcome?;
         if let Some(tracked_progress) = &mut build_blocks.progress {
             tracked_progress.finish();
         }
@@ -1237,10 +1415,10 @@ fn load_blocks_into_builder(
         loader_stop,
         MAX_COMMITMENT_BATCH_BLOCKS,
     )?;
-    let load_outcome = builder.bulk_load_blocks(activations, &mut pipelined);
+    let load_outcome = consume(&mut pipelined);
     let (mut tracked_progress, derived_subtree_roots) =
         pipelined.finish_and_join(load_outcome.is_ok())?;
-    let evidence = load_outcome.map_err(canonical_build_error)?;
+    let evidence = load_outcome?;
     tracked_progress.finish();
     Ok((evidence, derived_subtree_roots))
 }

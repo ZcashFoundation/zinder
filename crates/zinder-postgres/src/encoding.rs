@@ -1,0 +1,705 @@
+//! Deterministic binary and JSON record codecs shared by `zinder-postgres` writer and reader paths.
+
+use serde::{Deserialize, Serialize};
+use zinder_core::{
+    ArtifactSchemaVersion, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact,
+    BlockHeight, BlockId, CanonicalBlockFacts, ChainEpoch, ChainEpochId, ChainTipMetadata,
+    CommitmentTreeFrontier, CommitmentTreeFrontiers, ConsensusBranchId, FinalNoteCommitmentRoot,
+    Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
+    NetworkUpgradeActivationsFingerprint, ShieldedProtocol, UnixTimestampMillis,
+    decode_canonical_block_replay,
+};
+use zinder_segments::RawBlockTransactionSlice;
+use zinder_store::{
+    ArtifactFamily, CanonicalActivationSchedule, ChainEpochCommitted, ChainEvent,
+    ChainEventCursorAnchor, ChainEventEnvelope, ChainEventLocator, ChainEventStreamFamily,
+    ChainRangeReverted, RawBlobRetention, StreamCursorTokenV1,
+};
+
+use crate::PostgresStoreError;
+
+pub(crate) const RAW_RETENTION_NONE: &str = "none";
+pub(crate) const RAW_RETENTION_ALL: &str = "all";
+
+pub(crate) const MODULE_SHIELDED: i32 = 1 << 0;
+pub(crate) const MODULE_SUPPLEMENT: i32 = 1 << 1;
+pub(crate) const MODULE_RAW_BLOCK: i32 = 1 << 2;
+
+const HEADER_RECORD_LEN: usize = 188;
+
+struct ByteCursor<'a> {
+    remaining: &'a [u8],
+    family: ArtifactFamily,
+}
+
+impl<'a> ByteCursor<'a> {
+    const fn new(bytes: &'a [u8], family: ArtifactFamily) -> Self {
+        Self {
+            remaining: bytes,
+            family,
+        }
+    }
+
+    fn take(&mut self, len: usize, label: &'static str) -> Result<&'a [u8], PostgresStoreError> {
+        if self.remaining.len() < len {
+            return Err(PostgresStoreError::corrupt(
+                self.family,
+                format!(
+                    "truncated field '{label}': need {len} bytes, left {}",
+                    self.remaining.len()
+                ),
+            ));
+        }
+        let (head, tail) = self.remaining.split_at(len);
+        self.remaining = tail;
+        Ok(head)
+    }
+
+    fn read_u8(&mut self, label: &'static str) -> Result<u8, PostgresStoreError> {
+        Ok(self.take(1, label)?[0])
+    }
+
+    fn read_u32_be(&mut self, label: &'static str) -> Result<u32, PostgresStoreError> {
+        let slice = self.take(4, label)?;
+        let arr: [u8; 4] = slice.try_into().map_err(|_| {
+            PostgresStoreError::corrupt(self.family, format!("invalid u32 width for '{label}'"))
+        })?;
+        Ok(u32::from_be_bytes(arr))
+    }
+
+    fn read_u64_be(&mut self, label: &'static str) -> Result<u64, PostgresStoreError> {
+        let slice = self.take(8, label)?;
+        let arr: [u8; 8] = slice.try_into().map_err(|_| {
+            PostgresStoreError::corrupt(self.family, format!("invalid u64 width for '{label}'"))
+        })?;
+        Ok(u64::from_be_bytes(arr))
+    }
+
+    fn read_i64_be(&mut self, label: &'static str) -> Result<i64, PostgresStoreError> {
+        let slice = self.take(8, label)?;
+        let arr: [u8; 8] = slice.try_into().map_err(|_| {
+            PostgresStoreError::corrupt(self.family, format!("invalid i64 width for '{label}'"))
+        })?;
+        Ok(i64::from_be_bytes(arr))
+    }
+
+    fn read_array32(&mut self, label: &'static str) -> Result<[u8; 32], PostgresStoreError> {
+        let slice = self.take(32, label)?;
+        slice.try_into().map_err(|_| {
+            PostgresStoreError::corrupt(self.family, format!("invalid 32-byte field '{label}'"))
+        })
+    }
+
+    fn read_len_prefixed(&mut self, label: &'static str) -> Result<Vec<u8>, PostgresStoreError> {
+        let len = usize::try_from(self.read_u32_be(label)?).map_err(|_| {
+            PostgresStoreError::corrupt(self.family, format!("length overflow for '{label}'"))
+        })?;
+        Ok(self.take(len, label)?.to_vec())
+    }
+
+    fn finish(self, label: &'static str) -> Result<(), PostgresStoreError> {
+        if !self.remaining.is_empty() {
+            return Err(PostgresStoreError::corrupt(
+                self.family,
+                format!("trailing {} bytes after '{label}'", self.remaining.len()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_raw_blob_retention(retention: RawBlobRetention) -> &'static str {
+    match retention {
+        RawBlobRetention::None => RAW_RETENTION_NONE,
+        RawBlobRetention::All => RAW_RETENTION_ALL,
+    }
+}
+
+pub(crate) fn decode_raw_blob_retention(raw: &str) -> Result<RawBlobRetention, PostgresStoreError> {
+    match raw {
+        RAW_RETENTION_NONE => Ok(RawBlobRetention::None),
+        RAW_RETENTION_ALL => Ok(RawBlobRetention::All),
+        other => Err(PostgresStoreError::AdmissionRefused {
+            reason: format!("unknown raw_blob_retention '{other}' in postgres store_metadata"),
+        }),
+    }
+}
+
+pub(crate) fn u32_to_i32(uint_val: u32, label: &'static str) -> Result<i32, PostgresStoreError> {
+    i32::try_from(uint_val).map_err(|_| PostgresStoreError::InvalidRequest {
+        reason: format!("{label} exceeds PostgreSQL INT4 bounds: {uint_val}"),
+    })
+}
+
+pub(crate) fn u64_to_i64(uint_val: u64, label: &'static str) -> Result<i64, PostgresStoreError> {
+    i64::try_from(uint_val).map_err(|_| PostgresStoreError::InvalidRequest {
+        reason: format!("{label} exceeds PostgreSQL INT8 bounds: {uint_val}"),
+    })
+}
+
+pub(crate) fn i64_to_u32(
+    raw: i64,
+    family: ArtifactFamily,
+    label: &'static str,
+) -> Result<u32, PostgresStoreError> {
+    u32::try_from(raw).map_err(|_| {
+        PostgresStoreError::corrupt(family, format!("{label} is out of u32 range: {raw}"))
+    })
+}
+
+pub(crate) fn i64_to_u64(
+    raw: i64,
+    family: ArtifactFamily,
+    label: &'static str,
+) -> Result<u64, PostgresStoreError> {
+    u64::try_from(raw).map_err(|_| {
+        PostgresStoreError::corrupt(family, format!("{label} is out of u64 range: {raw}"))
+    })
+}
+
+pub(crate) fn slice_to_array32(
+    bytes: &[u8],
+    family: ArtifactFamily,
+    label: &'static str,
+) -> Result<[u8; 32], PostgresStoreError> {
+    <[u8; 32]>::try_from(bytes).map_err(|_| {
+        PostgresStoreError::corrupt(
+            family,
+            format!("{label} expected 32 bytes, found {}", bytes.len()),
+        )
+    })
+}
+
+pub(crate) fn slice_to_opt_array32(
+    bytes: Option<&[u8]>,
+    family: ArtifactFamily,
+    label: &'static str,
+) -> Result<Option<[u8; 32]>, PostgresStoreError> {
+    bytes
+        .map(|raw| slice_to_array32(raw, family, label))
+        .transpose()
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "ShieldedProtocol is #[non_exhaustive] across crates"
+)]
+pub(crate) fn protocol_to_i16(protocol: ShieldedProtocol) -> Result<i16, PostgresStoreError> {
+    match protocol {
+        ShieldedProtocol::Sapling => Ok(1),
+        ShieldedProtocol::Orchard => Ok(2),
+        ShieldedProtocol::Ironwood => Ok(3),
+        other => Err(PostgresStoreError::InvalidRequest {
+            reason: format!("unsupported shielded protocol variant: {other:?}"),
+        }),
+    }
+}
+
+pub(crate) fn i16_to_protocol(
+    raw: i16,
+    family: ArtifactFamily,
+) -> Result<ShieldedProtocol, PostgresStoreError> {
+    match raw {
+        1 => Ok(ShieldedProtocol::Sapling),
+        2 => Ok(ShieldedProtocol::Orchard),
+        3 => Ok(ShieldedProtocol::Ironwood),
+        other => Err(PostgresStoreError::corrupt(
+            family,
+            format!("unknown shielded protocol id {other}"),
+        )),
+    }
+}
+
+pub(crate) fn encode_block_header_bytes(header: &BlockHeaderArtifact) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_RECORD_LEN);
+    buf.extend_from_slice(&header.height.value().to_be_bytes());
+    buf.extend_from_slice(&header.block_hash.as_bytes());
+    buf.extend_from_slice(&header.parent_hash.as_bytes());
+    buf.extend_from_slice(&header.merkle_root_hash);
+    buf.extend_from_slice(&header.commitment_bytes);
+    buf.extend_from_slice(&header.block_time.to_be_bytes());
+    buf.extend_from_slice(&header.bits.to_be_bytes());
+    buf.extend_from_slice(&header.nonce);
+    buf.extend_from_slice(&header.version.to_be_bytes());
+    buf.extend_from_slice(&header.block_size_bytes.to_be_bytes());
+    buf
+}
+
+pub(crate) fn decode_block_header_bytes(
+    bytes: &[u8],
+) -> Result<BlockHeaderArtifact, PostgresStoreError> {
+    if bytes.len() != HEADER_RECORD_LEN {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "block header record length {} != {HEADER_RECORD_LEN}",
+                bytes.len()
+            ),
+        ));
+    }
+    let mut cursor = ByteCursor::new(bytes, ArtifactFamily::BlockHeader);
+    let height = BlockHeight::new(cursor.read_u32_be("height")?);
+    let block_hash = BlockHash::from_bytes(cursor.read_array32("block_hash")?);
+    let parent_hash = BlockHash::from_bytes(cursor.read_array32("parent_hash")?);
+    let merkle_root_hash = cursor.read_array32("merkle_root_hash")?;
+    let commitment_bytes = cursor.read_array32("commitment_bytes")?;
+    let block_time = cursor.read_i64_be("block_time")?;
+    let bits = cursor.read_u32_be("bits")?;
+    let nonce = cursor.read_array32("nonce")?;
+    let version = cursor.read_u32_be("version")?;
+    let block_size_bytes = cursor.read_u64_be("block_size_bytes")?;
+    cursor.finish("block_header")?;
+    Ok(BlockHeaderArtifact::new(
+        height,
+        block_hash,
+        parent_hash,
+        merkle_root_hash,
+        commitment_bytes,
+        block_time,
+        bits,
+        nonce,
+        version,
+        block_size_bytes,
+    ))
+}
+
+pub(crate) fn encode_chain_tip_metadata_bytes(metadata: ChainTipMetadata) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(12);
+    buf.extend_from_slice(&metadata.sapling_commitment_tree_size.to_be_bytes());
+    buf.extend_from_slice(&metadata.orchard_commitment_tree_size.to_be_bytes());
+    buf.extend_from_slice(&metadata.ironwood_commitment_tree_size.to_be_bytes());
+    buf
+}
+
+pub(crate) fn decode_chain_tip_metadata_bytes(
+    bytes: &[u8],
+    family: ArtifactFamily,
+) -> Result<ChainTipMetadata, PostgresStoreError> {
+    let mut cursor = ByteCursor::new(bytes, family);
+    let sapling = cursor.read_u32_be("sapling_tree_size")?;
+    let orchard = cursor.read_u32_be("orchard_tree_size")?;
+    let ironwood = cursor.read_u32_be("ironwood_tree_size")?;
+    cursor.finish("chain_tip_metadata")?;
+    Ok(ChainTipMetadata::new(sapling, orchard, ironwood))
+}
+
+pub(crate) fn encode_frontiers_bytes(frontiers: &CommitmentTreeFrontiers) -> Vec<u8> {
+    let mut out = Vec::with_capacity(512);
+    for pool in [
+        frontiers.sapling(),
+        frontiers.orchard(),
+        frontiers.ironwood(),
+    ] {
+        match pool {
+            Some(frontier) => {
+                out.push(1);
+                out.extend_from_slice(&frontier.final_root().as_bytes());
+                let state = frontier.final_state_bytes();
+                let len_u32 = u32::try_from(state.len()).unwrap_or(u32::MAX);
+                out.extend_from_slice(&len_u32.to_be_bytes());
+                out.extend_from_slice(state);
+            }
+            None => out.push(0),
+        }
+    }
+    out
+}
+
+pub(crate) fn decode_frontiers_bytes(
+    bytes: &[u8],
+    family: ArtifactFamily,
+) -> Result<CommitmentTreeFrontiers, PostgresStoreError> {
+    let mut cursor = ByteCursor::new(bytes, family);
+    let sapling = decode_optional_frontier(&mut cursor, ShieldedProtocol::Sapling, family)?;
+    let orchard = decode_optional_frontier(&mut cursor, ShieldedProtocol::Orchard, family)?;
+    let ironwood = decode_optional_frontier(&mut cursor, ShieldedProtocol::Ironwood, family)?;
+    cursor.finish("frontiers")?;
+    CommitmentTreeFrontiers::from_validated_parts(sapling, orchard, ironwood)
+        .map_err(|err| PostgresStoreError::corrupt(family, err.to_string()))
+}
+
+fn decode_optional_frontier(
+    cursor: &mut ByteCursor<'_>,
+    protocol: ShieldedProtocol,
+    family: ArtifactFamily,
+) -> Result<Option<CommitmentTreeFrontier>, PostgresStoreError> {
+    match cursor.read_u8("frontier_present")? {
+        0 => Ok(None),
+        1 => {
+            let root = FinalNoteCommitmentRoot::from_bytes(cursor.read_array32("final_root")?);
+            let state = cursor.read_len_prefixed("final_state")?;
+            let frontier =
+                CommitmentTreeFrontier::from_canonical_final_state(protocol, root, state)
+                    .map_err(|err| PostgresStoreError::corrupt(family, err.to_string()))?;
+            Ok(Some(frontier))
+        }
+        other => Err(PostgresStoreError::corrupt(
+            family,
+            format!("invalid frontier presence flag {other}"),
+        )),
+    }
+}
+
+pub(crate) fn encode_raw_tx_slices_bytes(slices: &[RawBlockTransactionSlice]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + slices.len() * 8);
+    let count = u32::try_from(slices.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&count.to_be_bytes());
+    for slice in slices {
+        out.extend_from_slice(&slice.offset.to_be_bytes());
+        out.extend_from_slice(&slice.len.to_be_bytes());
+    }
+    out
+}
+
+pub(crate) fn decode_raw_tx_slices_bytes(
+    bytes: &[u8],
+) -> Result<Vec<RawBlockTransactionSlice>, PostgresStoreError> {
+    let mut cursor = ByteCursor::new(bytes, ArtifactFamily::BlockBlob);
+    let count = usize::try_from(cursor.read_u32_be("tx_slice_count")?).map_err(|_| {
+        PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, "tx_slice_count overflows usize")
+    })?;
+    let mut out = Vec::with_capacity(count.min(65_536));
+    for _ in 0..count {
+        let offset = cursor.read_u32_be("tx_offset")?;
+        let len = cursor.read_u32_be("tx_len")?;
+        out.push(RawBlockTransactionSlice::new(offset, len));
+    }
+    cursor.finish("raw_tx_slices")?;
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct PersistedActivationRevision {
+    pub(crate) admitted_height: u32,
+    pub(crate) admitted_hash: [u8; 32],
+    pub(crate) entries: Vec<PersistedActivationEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct PersistedActivationEntry {
+    pub(crate) branch_id: u32,
+    pub(crate) name: String,
+    pub(crate) activation_height: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct PersistedActivationJournal {
+    pub(crate) construction_fingerprint: [u8; 32],
+    pub(crate) revisions: Vec<PersistedActivationRevision>,
+}
+
+impl PersistedActivationJournal {
+    pub(crate) fn from_activations(
+        construction_fingerprint: NetworkUpgradeActivationsFingerprint,
+        admitted_tip: BlockId,
+        activations: &NetworkUpgradeActivations,
+    ) -> Self {
+        Self {
+            construction_fingerprint: construction_fingerprint.as_bytes(),
+            revisions: vec![PersistedActivationRevision::from_activations(
+                admitted_tip,
+                activations,
+            )],
+        }
+    }
+
+    pub(crate) fn push_revision(
+        &mut self,
+        admitted_tip: BlockId,
+        activations: &NetworkUpgradeActivations,
+    ) {
+        self.revisions
+            .push(PersistedActivationRevision::from_activations(
+                admitted_tip,
+                activations,
+            ));
+    }
+
+    pub(crate) fn to_schedule(
+        &self,
+        network: Network,
+    ) -> Result<Option<CanonicalActivationSchedule>, PostgresStoreError> {
+        let Some(first_rev) = self.revisions.first() else {
+            return Ok(None);
+        };
+        let construction_fp = NetworkUpgradeActivationsFingerprint::from_bytes(
+            zinder_core::NetworkUpgradeActivationsFingerprintVersion::V1,
+            self.construction_fingerprint,
+        );
+        let mut schedule = CanonicalActivationSchedule::first_revision(
+            first_rev.to_activations(network)?,
+            construction_fp,
+            first_rev.admitted_tip(),
+        )
+        .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
+        for rev in &self.revisions[1..] {
+            schedule = schedule
+                .next_revision(rev.admitted_tip(), rev.to_activations(network)?)
+                .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
+        }
+        Ok(Some(schedule))
+    }
+}
+
+impl PersistedActivationRevision {
+    fn from_activations(admitted_tip: BlockId, activations: &NetworkUpgradeActivations) -> Self {
+        Self {
+            admitted_height: admitted_tip.height.value(),
+            admitted_hash: admitted_tip.hash.as_bytes(),
+            entries: activations
+                .activations()
+                .iter()
+                .map(|entry| PersistedActivationEntry {
+                    branch_id: entry.branch_id.value(),
+                    name: entry.name.clone(),
+                    activation_height: entry.activation_height.value(),
+                })
+                .collect(),
+        }
+    }
+
+    const fn admitted_tip(&self) -> BlockId {
+        BlockId::new(
+            BlockHeight::new(self.admitted_height),
+            BlockHash::from_bytes(self.admitted_hash),
+        )
+    }
+
+    fn to_activations(
+        &self,
+        network: Network,
+    ) -> Result<NetworkUpgradeActivations, PostgresStoreError> {
+        let activations: Vec<NetworkUpgradeActivation> = self
+            .entries
+            .iter()
+            .map(|entry| NetworkUpgradeActivation {
+                branch_id: ConsensusBranchId::new(entry.branch_id),
+                activation_height: BlockHeight::new(entry.activation_height),
+                name: entry.name.clone(),
+            })
+            .collect();
+        NetworkUpgradeActivations::new(network, activations)
+            .map_err(|err| PostgresStoreError::admission(err.to_string()))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PersistedChainEventRecord {
+    pub(crate) event_kind: u8,
+    pub(crate) visible_epoch_id: u64,
+    pub(crate) visible_tip_height: u32,
+    pub(crate) visible_tip_hash: [u8; 32],
+    pub(crate) settled_tip_height: u32,
+    pub(crate) settled_tip_hash: [u8; 32],
+    pub(crate) created_at_ms: u64,
+    pub(crate) sapling_tree_size: u32,
+    pub(crate) orchard_tree_size: u32,
+    pub(crate) ironwood_tree_size: u32,
+    pub(crate) range_start: u32,
+    pub(crate) range_end: u32,
+    pub(crate) locator_entries: Vec<(u32, [u8; 32])>,
+    #[serde(default)]
+    pub(crate) reverted_epoch_id: Option<u64>,
+    #[serde(default)]
+    pub(crate) reverted_tip_height: Option<u32>,
+    #[serde(default)]
+    pub(crate) reverted_tip_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub(crate) reverted_settled_height: Option<u32>,
+    #[serde(default)]
+    pub(crate) reverted_settled_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub(crate) reverted_created_at_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) reverted_sapling_size: Option<u32>,
+    #[serde(default)]
+    pub(crate) reverted_orchard_size: Option<u32>,
+    #[serde(default)]
+    pub(crate) reverted_ironwood_size: Option<u32>,
+    #[serde(default)]
+    pub(crate) reverted_range_end: Option<u32>,
+}
+
+pub(crate) const EVENT_KIND_COMMITTED: u8 = 1;
+pub(crate) const EVENT_KIND_REVERTED: u8 = 2;
+
+pub(crate) struct ChainEventDecodeContext {
+    pub(crate) network: Network,
+    pub(crate) cursor_auth_key: [u8; 32],
+    pub(crate) family: ChainEventStreamFamily,
+    pub(crate) artifact_schema_version: ArtifactSchemaVersion,
+}
+
+impl PersistedChainEventRecord {
+    pub(crate) fn encode_json(&self) -> Result<Vec<u8>, PostgresStoreError> {
+        serde_json::to_vec(self).map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string())
+        })
+    }
+
+    pub(crate) fn to_envelope(
+        &self,
+        event_sequence: u64,
+        ctx: &ChainEventDecodeContext,
+    ) -> Result<ChainEventEnvelope, PostgresStoreError> {
+        let epoch = self.decode_visible_epoch(ctx.network, ctx.artifact_schema_version);
+        let range = zinder_core::BlockHeightRange::inclusive(
+            BlockHeight::new(self.range_start),
+            BlockHeight::new(self.range_end),
+        );
+        let anchors: Vec<ChainEventCursorAnchor> = self
+            .locator_entries
+            .iter()
+            .map(|&(height, hash)| ChainEventCursorAnchor {
+                height: BlockHeight::new(height),
+                hash: BlockHash::from_bytes(hash),
+            })
+            .collect();
+        let locator = ChainEventLocator::new(anchors).map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string())
+        })?;
+        let cursor = StreamCursorTokenV1::chain_event(
+            ctx.network,
+            ctx.family,
+            event_sequence,
+            &locator,
+            ctx.cursor_auth_key,
+        )
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string()))?;
+        let event = match self.event_kind {
+            EVENT_KIND_COMMITTED => ChainEvent::ChainCommitted {
+                committed: ChainEpochCommitted::new(epoch, range),
+            },
+            EVENT_KIND_REVERTED => {
+                let rev_epoch =
+                    self.decode_reverted_epoch(ctx.network, ctx.artifact_schema_version);
+                let rev_end = self.reverted_range_end.unwrap_or(self.range_start);
+                let rev_range = zinder_core::BlockHeightRange::inclusive(
+                    BlockHeight::new(self.range_start),
+                    BlockHeight::new(rev_end),
+                );
+                ChainEvent::ChainReorged {
+                    reverted: ChainRangeReverted::new(rev_epoch, rev_range),
+                    committed: ChainEpochCommitted::new(epoch, range),
+                }
+            }
+            other => {
+                return Err(PostgresStoreError::corrupt(
+                    ArtifactFamily::BlockHeader,
+                    format!("unknown chain event kind {other}"),
+                ));
+            }
+        };
+        Ok(ChainEventEnvelope::new(
+            cursor,
+            event_sequence,
+            epoch,
+            epoch.settled_tip_height,
+            event,
+        ))
+    }
+
+    fn decode_visible_epoch(
+        &self,
+        network: Network,
+        artifact_schema_version: ArtifactSchemaVersion,
+    ) -> ChainEpoch {
+        ChainEpoch {
+            id: ChainEpochId::new(self.visible_epoch_id),
+            network,
+            visible_tip_height: BlockHeight::new(self.visible_tip_height),
+            visible_tip_hash: BlockHash::from_bytes(self.visible_tip_hash),
+            settled_tip_height: BlockHeight::new(self.settled_tip_height),
+            settled_tip_hash: BlockHash::from_bytes(self.settled_tip_hash),
+            artifact_schema_version,
+            tip_metadata: ChainTipMetadata::new(
+                self.sapling_tree_size,
+                self.orchard_tree_size,
+                self.ironwood_tree_size,
+            ),
+            created_at: UnixTimestampMillis::new(self.created_at_ms),
+        }
+    }
+
+    fn decode_reverted_epoch(
+        &self,
+        network: Network,
+        artifact_schema_version: ArtifactSchemaVersion,
+    ) -> ChainEpoch {
+        ChainEpoch {
+            id: ChainEpochId::new(
+                self.reverted_epoch_id
+                    .unwrap_or_else(|| self.visible_epoch_id.saturating_sub(1)),
+            ),
+            network,
+            visible_tip_height: BlockHeight::new(
+                self.reverted_tip_height.unwrap_or(self.range_start),
+            ),
+            visible_tip_hash: BlockHash::from_bytes(self.reverted_tip_hash.unwrap_or([0; 32])),
+            settled_tip_height: BlockHeight::new(
+                self.reverted_settled_height
+                    .unwrap_or(self.settled_tip_height),
+            ),
+            settled_tip_hash: BlockHash::from_bytes(
+                self.reverted_settled_hash.unwrap_or(self.settled_tip_hash),
+            ),
+            artifact_schema_version,
+            tip_metadata: ChainTipMetadata::new(
+                self.reverted_sapling_size.unwrap_or(0),
+                self.reverted_orchard_size.unwrap_or(0),
+                self.reverted_ironwood_size.unwrap_or(0),
+            ),
+            created_at: UnixTimestampMillis::new(
+                self.reverted_created_at_ms.unwrap_or(self.created_at_ms),
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PersistedDisplacedSummary {
+    pub(crate) block_hash: [u8; 32],
+    pub(crate) header_bytes: Vec<u8>,
+    pub(crate) transaction_ids: Vec<[u8; 32]>,
+    pub(crate) coinbase_outputs: Vec<(u32, u64, Vec<u8>)>,
+    pub(crate) displacement_epoch_id: u64,
+    pub(crate) displaced_at_ms: u64,
+}
+
+pub(crate) type DisplacedFinalRootsTuple = (
+    [u8; 32],
+    Option<[u8; 32]>,
+    Option<[u8; 32]>,
+    Option<[u8; 32]>,
+);
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PersistedDisplacedDetail {
+    pub(crate) canonical_replay_bytes: Vec<u8>,
+    pub(crate) raw_block_bytes: Option<Vec<u8>>,
+    pub(crate) final_roots: Option<DisplacedFinalRootsTuple>,
+    pub(crate) displacement_epoch_id: u64,
+    pub(crate) displaced_at_ms: u64,
+}
+
+pub(crate) fn decode_displaced_roots_tuple(
+    height: BlockHeight,
+    raw: Option<DisplacedFinalRootsTuple>,
+) -> Option<BlockFinalNoteCommitmentRoots> {
+    let (hash, sapling, orchard, ironwood) = raw?;
+    Some(BlockFinalNoteCommitmentRoots::new(
+        height,
+        BlockHash::from_bytes(hash),
+        sapling.map(FinalNoteCommitmentRoot::from_bytes),
+        orchard.map(FinalNoteCommitmentRoot::from_bytes),
+        ironwood.map(FinalNoteCommitmentRoot::from_bytes),
+    ))
+}
+
+pub(crate) fn decode_canonical_replay_for_block(
+    bytes: &[u8],
+) -> Result<CanonicalBlockFacts, PostgresStoreError> {
+    decode_canonical_block_replay(bytes)
+        .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
+        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
+}

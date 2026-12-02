@@ -33,7 +33,7 @@ pub const SNAPSHOT_PAGE_CURSOR_LEN: usize = CURSOR_BODY_LEN + 32 + AUTH_TAG_LEN;
 /// The cap bounds both the recoverable reorg depth and the cursor size:
 /// entries are exponentially back-spaced from the tip, so 32 entries reach
 /// roughly 2^31 blocks of fork depth.
-pub(crate) const CHAIN_EVENT_LOCATOR_MAX: usize = 32;
+pub const CHAIN_EVENT_LOCATOR_MAX: usize = 32;
 
 /// Byte length of one locator entry: a big-endian `u32` height followed by a
 /// 32-byte block hash.
@@ -120,9 +120,11 @@ pub struct SnapshotPageCursorPayload {
 
 /// One `(height, hash)` pair in a chain-event cursor locator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ChainEventCursorAnchor {
-    pub(crate) height: BlockHeight,
-    pub(crate) hash: BlockHash,
+pub struct ChainEventCursorAnchor {
+    /// Block height in the chain locator.
+    pub height: BlockHeight,
+    /// Block hash at `height`.
+    pub hash: BlockHash,
 }
 
 /// Back-spaced `(height, hash)` pairs that let the server resolve a fork point
@@ -132,7 +134,7 @@ pub(crate) struct ChainEventCursorAnchor {
 /// later entries reach exponentially further back. Always carries at least the
 /// tip entry and at most [`CHAIN_EVENT_LOCATOR_MAX`] entries.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ChainEventLocator {
+pub struct ChainEventLocator {
     entries: Vec<ChainEventCursorAnchor>,
 }
 
@@ -142,7 +144,11 @@ impl ChainEventLocator {
     /// The first entry is the tip; callers supply the back-spaced ancestors in
     /// descending-height order after it. Rejects an empty list or one that
     /// exceeds [`CHAIN_EVENT_LOCATOR_MAX`].
-    pub(crate) fn new(entries: Vec<ChainEventCursorAnchor>) -> Result<Self, StreamCursorError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamCursorError::InvalidLocatorLength`] if `entries` is empty or exceeds [`CHAIN_EVENT_LOCATOR_MAX`].
+    pub fn new(entries: Vec<ChainEventCursorAnchor>) -> Result<Self, StreamCursorError> {
         if entries.is_empty() || entries.len() > CHAIN_EVENT_LOCATOR_MAX {
             return Err(StreamCursorError::InvalidLocatorLength {
                 entry_count: entries.len(),
@@ -152,7 +158,8 @@ impl ChainEventLocator {
     }
 
     /// Returns the locator's tip entry, the most recent position it bookmarks.
-    pub(crate) fn tip(&self) -> ChainEventCursorAnchor {
+    #[must_use]
+    pub fn tip(&self) -> ChainEventCursorAnchor {
         // The constructor rejects an empty entry list, so the first entry is
         // always present.
         self.entries
@@ -165,17 +172,21 @@ impl ChainEventLocator {
     }
 
     /// Returns the locator entries, ordered tip-first.
-    pub(crate) fn entries(&self) -> &[ChainEventCursorAnchor] {
+    #[must_use]
+    pub fn entries(&self) -> &[ChainEventCursorAnchor] {
         &self.entries
     }
 }
 
 /// Cursor payload decoded from a chain-event stream cursor.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ChainEventCursorPayload {
-    pub(crate) family: ChainEventStreamFamily,
-    pub(crate) event_sequence: u64,
-    pub(crate) locator: ChainEventLocator,
+pub struct ChainEventCursorPayload {
+    /// Stream family recorded in this cursor token.
+    pub family: ChainEventStreamFamily,
+    /// Monotonic event sequence number.
+    pub event_sequence: u64,
+    /// Tip-first chain locator carried in the token.
+    pub locator: ChainEventLocator,
 }
 
 /// Fixed-layout cursor token for resumable streams.
@@ -183,7 +194,12 @@ pub(crate) struct ChainEventCursorPayload {
 pub struct StreamCursorTokenV1(Vec<u8>);
 
 impl StreamCursorTokenV1 {
-    pub(crate) fn chain_event(
+    /// Builds a chain-event cursor token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamCursorError`] when locator length exceeds protocol bounds or HMAC signing fails.
+    pub fn chain_event(
         network: Network,
         family: ChainEventStreamFamily,
         event_sequence: u64,
@@ -223,7 +239,12 @@ impl StreamCursorTokenV1 {
         Ok(Self(cursor_bytes))
     }
 
-    pub(crate) fn decode_chain_event(
+    /// Decodes a chain-event cursor token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamCursorError`] on invalid length, network/family mismatch, or HMAC verification failure.
+    pub fn decode_chain_event(
         &self,
         expected_network: Network,
         cursor_auth_key: [u8; 32],

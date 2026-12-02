@@ -101,6 +101,12 @@ impl ZinderConfig {
         if self.projector_control.bearer_token_path.is_some() {
             forbidden.push("projector_control.bearer_token_path".to_owned());
         }
+        if self.storage.postgres.write_url.is_some() {
+            forbidden.push("storage.postgres.write_url".to_owned());
+        }
+        if self.storage.postgres.write_url_path.is_some() {
+            forbidden.push("storage.postgres.write_url_path".to_owned());
+        }
         if self.node.indexer_tls.client_key_pem.is_some() {
             forbidden.push("node.indexer_tls.client_key_pem".to_owned());
         }
@@ -151,6 +157,7 @@ impl ZinderConfig {
         extract_control_secrets(&mut non_secret, &mut secret_env);
         extract_role_secrets(&mut non_secret, &mut secret_env);
         extract_listener_tls_secrets(&mut non_secret, &mut secret_env);
+        extract_storage_secrets(&mut non_secret, &mut secret_env);
         (non_secret, secret_env)
     }
 }
@@ -369,6 +376,72 @@ fn extract_role_secrets(
     );
 }
 
+fn extract_storage_secrets(
+    non_secret: &mut ZinderConfig,
+    secret_env: &mut BTreeMap<String, SecretString>,
+) {
+    extract_secret_input(
+        &mut non_secret.storage.postgres.read_url,
+        "ZINDER_STORAGE__POSTGRES__READ_URL",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.storage.postgres.read_url_path,
+        "ZINDER_STORAGE__POSTGRES__READ_URL_PATH".to_owned(),
+        secret_env,
+    );
+    extract_secret_input(
+        &mut non_secret.storage.postgres.write_url,
+        "ZINDER_STORAGE__POSTGRES__WRITE_URL",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.storage.postgres.write_url_path,
+        "ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH".to_owned(),
+        secret_env,
+    );
+    extract_secret_input(
+        &mut non_secret.storage.postgres.ssl_root_cert_pem,
+        "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.storage.postgres.ssl_root_cert_path,
+        "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH".to_owned(),
+        secret_env,
+    );
+    extract_redacted_url(
+        &mut non_secret.storage.segment_store.public_base_url,
+        "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL",
+        secret_env,
+    );
+    extract_redacted_url(
+        &mut non_secret.storage.segment_store.endpoint,
+        "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT",
+        secret_env,
+    );
+    extract_secret_input(
+        &mut non_secret.storage.segment_store.access_key_id,
+        "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.storage.segment_store.access_key_id_path,
+        "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID_PATH".to_owned(),
+        secret_env,
+    );
+    extract_secret_input(
+        &mut non_secret.storage.segment_store.secret_access_key,
+        "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.storage.segment_store.secret_access_key_path,
+        "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY_PATH".to_owned(),
+        secret_env,
+    );
+}
+
 fn extract_secret_input(
     slot: &mut Option<SecretInput>,
     env_key: &str,
@@ -498,7 +571,7 @@ mod tests {
     #[test]
     fn reject_writer_only_secrets_catches_every_writer_secret_field() -> Result<(), ConfigError> {
         type SecretFieldCase = (&'static str, fn(&mut ZinderConfig));
-        let cases: [SecretFieldCase; 8] = [
+        let cases: [SecretFieldCase; 10] = [
             ("ingest_control.checkpoint_bearer_token", |cfg| {
                 cfg.ingest_control.checkpoint_bearer_token =
                     SecretInput::new("secret-cp-token").ok();
@@ -532,6 +605,14 @@ mod tests {
                     Some(std::path::PathBuf::from("/etc/zinder/fb-client.key"));
                 cfg.node_fallbacks = NodeFallbackSections::from_positions([(1, fb)].into());
             }),
+            ("storage.postgres.write_url", |cfg| {
+                cfg.storage.postgres.write_url =
+                    SecretInput::new("postgres://writer:secret@db.internal:5432/zinder").ok();
+            }),
+            ("storage.postgres.write_url_path", |cfg| {
+                cfg.storage.postgres.write_url_path =
+                    Some(std::path::PathBuf::from("/etc/zinder/pg-write.url"));
+            }),
         ];
 
         for (expected_field, mutate) in cases {
@@ -558,9 +639,7 @@ mod tests {
         .map(|admission| admission.trusted_aggregator_cidrs)
     }
 
-    #[test]
-    fn extract_secrets_for_launch_scrubs_toml_and_round_trips()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn sample_secret_round_trip_config() -> Result<ZinderConfig, Box<dyn std::error::Error>> {
         let mut cfg = ZinderConfig::default();
         cfg.network.name = Some("zcash-regtest".to_owned());
         cfg.observability.otlp_endpoint = Some("https://collector.internal:4317".parse()?);
@@ -599,6 +678,30 @@ mod tests {
             Some(RedactedUrl::new("https://price:secret@api.example/now")?);
         cfg.cipherscan.historical_price_endpoint_template =
             Some(RedactedUrl::new("https://hist:secret@api.example/{date}")?);
+        cfg.storage.engine = Some(crate::StorageEngine::Postgres);
+        cfg.storage.postgres.read_url = Some(SecretInput::new(
+            "postgres://reader:pg-read-secret@db.internal:5432/zinder",
+        )?);
+        cfg.storage.postgres.write_url = Some(SecretInput::new(
+            "postgres://writer:pg-write-secret@db.internal:5432/zinder",
+        )?);
+        cfg.storage.postgres.ssl_root_cert_pem = Some(SecretInput::new("pg-ca-pem-secret")?);
+        cfg.storage.segment_store.backend = Some("s3".to_owned());
+        cfg.storage.segment_store.endpoint =
+            Some(RedactedUrl::new("https://s3seg:secret@r2.example.com")?);
+        cfg.storage.segment_store.public_base_url =
+            Some(RedactedUrl::new("https://pubseg:secret@cdn.example.com")?);
+        cfg.storage.segment_store.bucket = Some("zinder-segments".to_owned());
+        cfg.storage.segment_store.access_key_id = Some(SecretInput::new("s3-key-secret")?);
+        cfg.storage.segment_store.secret_access_key_path =
+            Some(std::path::PathBuf::from("/etc/zinder/s3.secret"));
+        Ok(cfg)
+    }
+
+    #[test]
+    fn extract_secrets_for_launch_scrubs_toml_and_round_trips()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = sample_secret_round_trip_config()?;
         let (non_secret, secret_env) = cfg.extract_secrets_for_launch();
         let toml_text = toml::to_string_pretty(&non_secret)?;
         assert!(!toml_text.contains(REDACTED_PLACEHOLDER), "{toml_text}");
@@ -612,6 +715,13 @@ mod tests {
             "pc-bearer-secret",
             "exp-bearer-secret",
             "cs-bearer-secret",
+            "pg-read-secret",
+            "pg-write-secret",
+            "pg-ca-pem-secret",
+            "r2.example.com",
+            "cdn.example.com",
+            "s3-key-secret",
+            "/etc/zinder/s3.secret",
             "10.0.0.0/8",
             "192.168.0.0/16",
             "/run/zebra/.cookie",

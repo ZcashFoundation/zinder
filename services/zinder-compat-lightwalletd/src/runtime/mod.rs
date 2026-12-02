@@ -3,6 +3,7 @@
 mod config;
 mod light_wallet_serving;
 pub(crate) mod listener;
+mod postgres_serving;
 mod supervision;
 
 pub(crate) use listener::unary_deadline::UnaryResponseDeadline;
@@ -429,6 +430,15 @@ async fn execute_light_wallet(
     readiness: Readiness,
     handle_signals: bool,
 ) -> Result<(), LightwalletdConfigError> {
+    if lightwalletd_config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        return Box::pin(postgres_serving::run_postgres_canonical(
+            lightwalletd_config,
+            runtime,
+            readiness,
+            handle_signals,
+        ))
+        .await;
+    }
     let target = lightwalletd_config.broadcaster.as_ref().ok_or_else(|| {
         zinder_runtime::ConfigError::invalid("light-wallet serving requires [node]")
     })?;
@@ -623,7 +633,7 @@ fn spawn_configured_node_tip_witness(
 
 /// Builds the tip wait from configuration, ended by a graceful shutdown. A
 /// zero wait disables it.
-fn configured_tip_wait(
+pub(super) fn configured_tip_wait(
     lightwalletd_config: &LightwalletdConfig,
     shutdown: &CancellationToken,
 ) -> TipWait {
@@ -638,7 +648,7 @@ fn configured_tip_wait(
     .with_shutdown(shutdown.clone())
 }
 
-fn configured_ping(
+pub(super) fn configured_ping(
     lightwalletd_config: &LightwalletdConfig,
     shutdown: &CancellationToken,
 ) -> LightwalletdPing {

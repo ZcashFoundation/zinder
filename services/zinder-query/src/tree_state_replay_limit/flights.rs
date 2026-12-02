@@ -417,12 +417,21 @@ impl TreeStateReplayLimit {
         visible_tip_height: BlockHeight,
         reader: &Arc<T>,
     ) -> Option<ReadyState> {
+        self.cached_for_generation_addr(height, visible_tip_height, Arc::as_ptr(reader).addr())
+    }
+
+    pub(crate) fn cached_for_generation_addr(
+        &self,
+        height: BlockHeight,
+        visible_tip_height: BlockHeight,
+        generation_addr: usize,
+    ) -> Option<ReadyState> {
         if height > visible_tip_height {
             return None;
         }
         self.settled
             .read()
-            .cached_for_tracked_generation(Arc::as_ptr(reader).addr(), height)
+            .cached_for_tracked_generation(generation_addr, height)
             .map(ReadyState::Cached)
     }
 
