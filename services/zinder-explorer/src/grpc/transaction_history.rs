@@ -13,6 +13,7 @@ use std::{
 
 use prost::Message as _;
 use thiserror::Error;
+use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
 use zinder_core::wire::{
     decode_height_key_descending, decode_in_block_position, decode_rpc_block_hash_hex,
@@ -1210,16 +1211,16 @@ async fn read_intrinsic_value_balances_at_heights(
     let Some((reader, _)) = store.try_resolve_pinned_reader(epoch_id.value()).await? else {
         return Ok(HashMap::new());
     };
-    let facts_batch = match reader.block_replay_facts_at_heights(heights).await {
-        Ok(batch) => batch,
-        Err(zinder_query::StorageReadError::ReaderInvalidated { .. }) => {
-            return Ok(HashMap::new());
-        }
-        Err(error) => return Err(internal_storage_error(error)),
-    };
-
     let mut balances_by_key = HashMap::with_capacity(requested_txs.len());
-    for (&requested_height, maybe_facts) in heights.iter().zip(facts_batch) {
+    let mut stream = reader.stream_block_replay_facts_at_heights(heights.to_vec());
+    while let Some(next_facts) = stream.next().await {
+        let (requested_height, maybe_facts) = match next_facts {
+            Ok(pair) => pair,
+            Err(zinder_query::StorageReadError::ReaderInvalidated { .. }) => {
+                return Ok(HashMap::new());
+            }
+            Err(error) => return Err(internal_storage_error(error)),
+        };
         let Some(facts) = maybe_facts else {
             continue;
         };

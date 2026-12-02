@@ -94,6 +94,9 @@ impl ExplorerCanonicalSource {
             }
             CanonicalSourceBacking::RocksDbSecondary(secondary) => {
                 let guard = secondary.try_read()?;
+                if !guard.has_admitted_view() {
+                    return None;
+                }
                 let bounds = guard.history_bounds();
                 let epoch = guard.chain_epoch().ok()?;
                 drop(guard);
@@ -112,12 +115,21 @@ impl ExplorerCanonicalSource {
             CanonicalSourceBacking::RocksDbSecondary(secondary) => {
                 let store = Arc::clone(secondary);
                 tokio::task::spawn_blocking(move || {
-                    store.read().network_upgrade_schedule().is_some()
+                    let guard = store.read();
+                    if !guard.has_admitted_view() {
+                        return Err(ExplorerError::unsatisfied_precondition(
+                            "canonical secondary has no admitted READY view",
+                        )
+                        .into());
+                    }
+                    Ok(guard.network_upgrade_schedule().is_some())
                 })
                 .await
                 .map_err(|error| {
-                    ExplorerError::internal(format!("canonical read task failed: {error}")).into()
-                })
+                    Status::from(ExplorerError::internal(format!(
+                        "canonical read task failed: {error}"
+                    )))
+                })?
             }
         }
     }
@@ -230,14 +242,17 @@ fn maybe_catch_up_for_epoch(
     store: &SharedCanonicalSecondary,
     at_epoch_id: Option<u64>,
 ) -> Result<(), Status> {
-    let Some(requested_epoch_id) = at_epoch_id else {
-        return Ok(());
+    let (has_admitted_view, current_epoch_id) = {
+        let guard = store.read();
+        let epoch_id = guard
+            .chain_epoch()
+            .map_err(internal_canonical_error)?
+            .id
+            .value();
+        (guard.has_admitted_view(), epoch_id)
     };
-    let current_epoch = store
-        .read()
-        .chain_epoch()
-        .map_err(internal_canonical_error)?;
-    if requested_epoch_id <= current_epoch.id.value() {
+    let needs_advance = at_epoch_id.is_some_and(|requested| requested > current_epoch_id);
+    if has_admitted_view && !needs_advance {
         return Ok(());
     }
     store
@@ -437,5 +452,89 @@ pub(crate) const fn encode_intrinsic_value_balances(
         sapling_zat: balances.sapling_zat,
         orchard_zat: balances.orchard_zat,
         ironwood_zat: balances.ironwood_zat,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+    use tokio_stream::StreamExt as _;
+    use zinder_core::{BlockHeight, Network, TransactionId};
+    use zinder_store::{
+        CanonicalReorgPolicy, CanonicalStoreRequirements, RocksDbCanonicalSecondary,
+        RocksDbCanonicalStore, RocksDbResourceBudget,
+    };
+    use zinder_testkit::{
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
+        sample_regtest_upgrade_activations,
+    };
+
+    use super::*;
+
+    fn chain_with_coinbase_at_tip(base: ChainFixture, tx_byte: u8) -> Result<ChainFixture, String> {
+        let height = base.tip_height().ok_or("missing tip height")?;
+        let hash = base.tip_hash().ok_or("missing tip hash")?;
+        Ok(base.with_transaction_rows(FixtureTransactionRows::coinbase(
+            TransactionId::from_bytes([tx_byte; 32]),
+            height,
+            hash,
+            b"cb".to_vec(),
+        )))
+    }
+
+    #[tokio::test]
+    async fn failed_catch_up_across_reorg_invalidates_readers_and_refuses_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let h1 = chain_with_coinbase_at_tip(
+            ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
+            0x11,
+        )?;
+        let chain = chain_with_coinbase_at_tip(h1.extend_blocks(1), 0x22)?;
+        let activations = sample_regtest_upgrade_activations();
+        let mut fixture = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(1)),
+            &activations,
+        )?;
+        let secondary_dir = tempdir()?;
+        let secondary = RocksDbCanonicalSecondary::open_ready(
+            fixture.canonical_primary_path(),
+            secondary_dir.path(),
+            &activations,
+            CanonicalStoreRequirements::for_blob_retention(chain.raw_blob_retention()),
+            CanonicalReorgPolicy::new(100)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let shared = Arc::new(RwLock::new(secondary));
+        let source = ExplorerCanonicalSource::from_rocksdb_secondary(Arc::clone(&shared));
+        let (locked_reader, _) = source.resolve_pinned_reader(None).await?;
+
+        let fork_chain =
+            chain_with_coinbase_at_tip(chain.fork_at(BlockHeight::new(2))?.extend_blocks(1), 0x33)?;
+        fixture.replace_live_blocks(&fork_chain, BlockHeight::new(2))?;
+        drop(fixture.take_canonical_primary()?);
+        let _raised_primary = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+            fixture.canonical_primary_path(),
+            &activations,
+            chain.raw_blob_retention(),
+            CanonicalReorgPolicy::new(200)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+
+        assert!(shared.write().try_catch_up().is_err());
+        assert!(!shared.read().has_admitted_view());
+        assert!(source.try_snapshot_bounds_and_epoch().is_none());
+        assert!(source.has_local_network_upgrade_schedule().await.is_err());
+        assert!(matches!(
+            locked_reader.block_header_at(BlockHeight::new(2)).await,
+            Err(StorageReadError::ReaderInvalidated { .. })
+        ));
+        let mut stream =
+            locked_reader.stream_block_replay_facts_at_heights(vec![BlockHeight::new(1)]);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(StorageReadError::ReaderInvalidated { .. }))
+        ));
+        assert!(source.resolve_pinned_reader(None).await.is_err());
+        Ok(())
     }
 }

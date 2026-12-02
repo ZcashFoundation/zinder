@@ -50,6 +50,18 @@ use zinder_wallet_projection::{
 
 use crate::ArtifactKey;
 
+/// Bounded asynchronous stream of `(height, Option<CanonicalBlockFacts>)`
+/// pairs yielded in request height order without buffering every decoded block
+/// in memory at once.
+pub type CanonicalReplayFactsStream<'a> = std::pin::Pin<
+    Box<
+        dyn futures_util::Stream<
+                Item = Result<(BlockHeight, Option<CanonicalBlockFacts>), StorageReadError>,
+            > + Send
+            + 'a,
+    >,
+>;
+
 /// Outcome of reading a pre-encoded unary compact block from storage.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EncodedCompactBlockLookup {
@@ -383,16 +395,23 @@ pub trait CanonicalReader: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Reads canonical replay facts for each requested height in request order.
-    async fn block_replay_facts_at_heights(
+    /// Streams canonical replay facts for each height in `heights` in request
+    /// order without buffering every decoded block in memory at once.
+    fn stream_block_replay_facts_at_heights(
         &self,
-        heights: &[BlockHeight],
-    ) -> Result<Vec<Option<CanonicalBlockFacts>>, StorageReadError> {
-        let mut batch = Vec::with_capacity(heights.len());
-        for &height in heights {
-            batch.push(self.block_replay_facts_at(height).await?);
-        }
-        Ok(batch)
+        heights: Vec<BlockHeight>,
+    ) -> CanonicalReplayFactsStream<'_> {
+        Box::pin(futures_util::stream::unfold(
+            (heights, 0usize),
+            move |(heights, index)| async move {
+                let height = *heights.get(index)?;
+                let facts_result = self
+                    .block_replay_facts_at(height)
+                    .await
+                    .map(|facts| (height, facts));
+                Some((facts_result, (heights, index + 1)))
+            },
+        ))
     }
 
     /// Reads stored final note commitment roots across `range` under

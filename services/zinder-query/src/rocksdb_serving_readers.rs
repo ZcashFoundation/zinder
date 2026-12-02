@@ -42,8 +42,8 @@ use zinder_wallet_projection::{
 use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
-    ArtifactKey, CanonicalReader, EncodedCompactBlockLookup, IndexedTransaction,
-    SpendStatusReadEnd, StorageReadError, WalletProjectionReader,
+    ArtifactKey, CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup,
+    IndexedTransaction, SpendStatusReadEnd, StorageReadError, WalletProjectionReader,
     serving_readers::drives_blocking_read,
 };
 
@@ -230,6 +230,7 @@ impl RocksDbLockedCanonicalReader {
         secondary: Arc<RwLock<RocksDbCanonicalSecondary>>,
         guard: &RocksDbCanonicalSecondary,
     ) -> Result<Self, StorageReadError> {
+        ensure_admitted_view(guard)?;
         let chain_epoch = guard.chain_epoch().map_err(canonical_read_error)?;
         Ok(Self {
             network: guard.network(),
@@ -297,10 +298,20 @@ impl RocksDbLockedCanonicalReader {
     }
 }
 
+fn ensure_admitted_view(guard: &RocksDbCanonicalSecondary) -> Result<(), StorageReadError> {
+    if !guard.has_admitted_view() {
+        return Err(StorageReadError::ReaderInvalidated {
+            source: Box::new(UnadmittedSecondaryView),
+        });
+    }
+    Ok(())
+}
+
 fn ensure_locked_epoch_intact(
     guard: &RocksDbCanonicalSecondary,
     epoch_guard: LockedEpochGuard,
 ) -> Result<(), StorageReadError> {
+    ensure_admitted_view(guard)?;
     match epoch_guard {
         LockedEpochGuard::Exact(pinned_epoch) => {
             let current = guard.chain_epoch().map_err(canonical_read_error)?;
@@ -347,6 +358,96 @@ fn ensure_locked_epoch_intact(
 #[derive(Debug, thiserror::Error)]
 #[error("pinned canonical epoch {0} was superseded by a concurrent reorg")]
 struct SupersededCanonicalEpoch(u64);
+
+#[derive(Debug, thiserror::Error)]
+#[error("canonical secondary has no admitted READY view after catch-up failure")]
+struct UnadmittedSecondaryView;
+
+const REPLAY_FACT_STREAM_BUFFER: usize = 2;
+
+type ReplayFactStreamItem = Result<(BlockHeight, Option<CanonicalBlockFacts>), StorageReadError>;
+
+enum ReplayVisitStop {
+    Store(CanonicalStoreError),
+    ReceiverClosed,
+}
+
+impl From<CanonicalStoreError> for ReplayVisitStop {
+    fn from(error: CanonicalStoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+fn single_block_unfold_stream<R: CanonicalReader + Sync>(
+    reader: &R,
+    heights: Vec<BlockHeight>,
+) -> CanonicalReplayFactsStream<'_> {
+    Box::pin(futures_util::stream::unfold(
+        (heights, 0usize),
+        move |(heights, index)| async move {
+            let height = *heights.get(index)?;
+            let next_fact = reader
+                .block_replay_facts_at(height)
+                .await
+                .map(|facts| (height, facts));
+            Some((next_fact, (heights, index + 1)))
+        },
+    ))
+}
+
+fn stream_secondary_replay_facts(
+    secondary: &RocksDbCanonicalSecondary,
+    heights: &[BlockHeight],
+    tx: &tokio::sync::mpsc::Sender<ReplayFactStreamItem>,
+) {
+    let visit_outcome = secondary.visit_block_replay_facts_at_heights(heights, |idx, facts| {
+        let Some(&height) = heights.get(idx) else {
+            return Err(ReplayVisitStop::ReceiverClosed);
+        };
+        tx.blocking_send(Ok((height, facts)))
+            .map_err(|_| ReplayVisitStop::ReceiverClosed)
+    });
+    if let Err(ReplayVisitStop::Store(error)) = visit_outcome {
+        drop(tx.blocking_send(Err(canonical_read_error(error))));
+    }
+}
+
+fn stream_locked_replay_facts(
+    secondary: &RwLock<RocksDbCanonicalSecondary>,
+    epoch_guard: LockedEpochGuard,
+    heights: &[BlockHeight],
+    tx: &tokio::sync::mpsc::Sender<ReplayFactStreamItem>,
+) {
+    for chunk in heights.chunks(REPLAY_FACT_STREAM_BUFFER) {
+        let batch_res = (|| {
+            let guard = secondary.read();
+            ensure_locked_epoch_intact(&guard, epoch_guard)?;
+            let mut items = vec![None; chunk.len()];
+            guard
+                .visit_block_replay_facts_at_heights(chunk, |idx, facts| {
+                    if let Some(slot) = items.get_mut(idx) {
+                        *slot = facts;
+                    }
+                    Ok::<(), CanonicalStoreError>(())
+                })
+                .map_err(canonical_read_error)?;
+            drop(guard);
+            Ok(items)
+        })();
+        let items = match batch_res {
+            Ok(items) => items,
+            Err(error) => {
+                drop(tx.blocking_send(Err(error)));
+                return;
+            }
+        };
+        for (&height, facts) in chunk.iter().zip(items) {
+            if tx.blocking_send(Ok((height, facts))).is_err() {
+                return;
+            }
+        }
+    }
+}
 
 macro_rules! impl_rocksdb_canonical_reader_ops {
     ($ty:ty, { $($sync_methods:item)* }) => {
@@ -658,28 +759,11 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
                 .await
         }
 
-        async fn block_replay_facts_at_heights(
+        fn stream_block_replay_facts_at_heights(
             &self,
-            heights: &[BlockHeight],
-        ) -> Result<Vec<Option<CanonicalBlockFacts>>, StorageReadError> {
-            if heights.is_empty() {
-                return Ok(Vec::new());
-            }
-            let heights_owned = heights.to_vec();
-            self.read(move |secondary| {
-                let mut batch = vec![None; heights_owned.len()];
-                secondary.visit_block_replay_facts_at_heights(
-                    &heights_owned,
-                    |idx, maybe_facts| {
-                        if let Some(slot) = batch.get_mut(idx) {
-                            *slot = maybe_facts;
-                        }
-                        Ok::<(), CanonicalStoreError>(())
-                    },
-                )?;
-                Ok(batch)
-            })
-            .await
+            heights: Vec<BlockHeight>,
+        ) -> CanonicalReplayFactsStream<'_> {
+            self.stream_replay_facts(heights)
         }
 
         async fn stored_final_note_commitment_roots_in_range(
@@ -776,6 +860,22 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
 }
 
 impl RocksDbCanonicalReader {
+    fn stream_replay_facts(&self, heights: Vec<BlockHeight>) -> CanonicalReplayFactsStream<'_> {
+        if heights.is_empty() {
+            return Box::pin(futures_util::stream::empty());
+        }
+        if drives_blocking_read() {
+            return single_block_unfold_stream(self, heights);
+        }
+        let secondary = Arc::clone(&self.secondary);
+        let span = tracing::Span::current();
+        let (tx, rx) = tokio::sync::mpsc::channel(REPLAY_FACT_STREAM_BUFFER);
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| stream_secondary_replay_facts(&secondary, &heights, &tx));
+        });
+        Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
+    }
+
     async fn read_with_activations<Output>(
         &self,
         read: impl FnOnce(
@@ -798,6 +898,25 @@ impl RocksDbCanonicalReader {
 }
 
 impl RocksDbLockedCanonicalReader {
+    fn stream_replay_facts(&self, heights: Vec<BlockHeight>) -> CanonicalReplayFactsStream<'_> {
+        if heights.is_empty() {
+            return Box::pin(futures_util::stream::empty());
+        }
+        if drives_blocking_read() {
+            return single_block_unfold_stream(self, heights);
+        }
+        let secondary = Arc::clone(&self.secondary);
+        let epoch_guard = self.epoch_guard;
+        let span = tracing::Span::current();
+        let (tx, rx) = tokio::sync::mpsc::channel(REPLAY_FACT_STREAM_BUFFER);
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| {
+                stream_locked_replay_facts(&secondary, epoch_guard, &heights, &tx);
+            });
+        });
+        Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
+    }
+
     async fn read_with_activations<Output>(
         &self,
         read: impl FnOnce(

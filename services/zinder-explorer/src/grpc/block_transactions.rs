@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
@@ -345,15 +346,13 @@ async fn resolve_block_prevouts_bounded(
         let (sub_reader, _) = canonical_store
             .resolve_pinned_reader(Some(initial.epoch.id.value()))
             .await?;
-        let facts_batch = sub_reader
-            .block_replay_facts_at_heights(height_chunk)
-            .await
-            .map_err(internal_storage_error)?;
-        for (idx, maybe_parent_facts) in facts_batch.into_iter().enumerate() {
+        let mut stream = sub_reader.stream_block_replay_facts_at_heights(height_chunk.to_vec());
+        while let Some(next_facts) = stream.next().await {
+            let (parent_height, maybe_parent_facts) = next_facts.map_err(internal_storage_error)?;
             let Some(parent_facts) = maybe_parent_facts else {
                 continue;
             };
-            if let Some(height_outpoints) = external_by_height.get(&height_chunk[idx]) {
+            if let Some(height_outpoints) = external_by_height.get(&parent_height) {
                 for &(block_hash, txid, tx_idx, out_idx) in height_outpoints {
                     if parent_facts.block_header.block_hash == block_hash {
                         insert_prevout_from_facts(

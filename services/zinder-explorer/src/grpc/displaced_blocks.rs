@@ -5,6 +5,7 @@ use std::{
     num::NonZeroU32,
 };
 
+use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
 use zinder_core::{
     BlockHash, BlockHeight, ChainEpoch, DisplacedBlock, DisplacedBlockArchiveCoverage,
@@ -243,12 +244,10 @@ async fn read_canonical_counterparts(
     if heights.is_empty() {
         return Ok(HashMap::new());
     }
-    let facts_batch = reader
-        .block_replay_facts_at_heights(heights)
-        .await
-        .map_err(internal_storage_error)?;
     let mut counterparts = HashMap::with_capacity(heights.len());
-    for (&height, maybe_facts) in heights.iter().zip(facts_batch) {
+    let mut stream = reader.stream_block_replay_facts_at_heights(heights.to_vec());
+    while let Some(next_facts) = stream.next().await {
+        let (height, maybe_facts) = next_facts.map_err(internal_storage_error)?;
         if let Some(facts) = maybe_facts {
             let encoded = encode_canonical_counterpart(&facts)?;
             counterparts.insert(height, encoded);

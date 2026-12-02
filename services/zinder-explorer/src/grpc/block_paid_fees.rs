@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use tokio_stream::StreamExt as _;
 use tonic::Status;
 use zinder_core::{
     BlockHash, BlockHeight, CanonicalTransactionFacts, ChainEpoch, TransactionId,
@@ -321,15 +322,15 @@ async fn hydrate_subbatch(
         .iter()
         .map(|(height, _, _, _)| *height)
         .collect();
-    let facts_batch = reader
-        .block_replay_facts_at_heights(&heights)
-        .await
-        .map_err(internal_storage_error)?;
     let mut block_fee_inputs: Vec<Option<BlockFeeInputs>> = Vec::with_capacity(chunk_matched.len());
     block_fee_inputs.resize_with(chunk_matched.len(), || None);
 
-    for (idx, maybe_facts) in facts_batch.into_iter().enumerate() {
+    let mut stream = reader.stream_block_replay_facts_at_heights(heights);
+    let mut idx = 0usize;
+    while let Some(next_facts) = stream.next().await {
+        let (_, maybe_facts) = next_facts.map_err(internal_storage_error)?;
         let Some(facts) = maybe_facts else {
+            idx += 1;
             continue;
         };
         let Some((_, expected_hash, _, _)) = chunk_matched.get(idx) else {
@@ -349,6 +350,7 @@ async fn hydrate_subbatch(
         {
             block_fee_inputs[idx] = Some(fee_inputs);
         }
+        idx += 1;
     }
 
     let external_prevouts = resolve_subbatch_external_prevouts(
@@ -459,18 +461,13 @@ async fn replay_selected_parent_blocks(
 ) -> Result<HashMap<TransparentOutPoint, u64>, Status> {
     let parent_heights: Vec<BlockHeight> = parent_hashes_by_height.keys().copied().collect();
     let mut resolved = HashMap::with_capacity(needed_outpoints.len().min(parent_heights.len() * 8));
-    let facts_batch = reader
-        .block_replay_facts_at_heights(&parent_heights)
-        .await
-        .map_err(internal_storage_error)?;
-    for (idx, maybe_facts) in facts_batch.into_iter().enumerate() {
+    let mut stream = reader.stream_block_replay_facts_at_heights(parent_heights);
+    while let Some(next_facts) = stream.next().await {
+        let (parent_height, maybe_facts) = next_facts.map_err(internal_storage_error)?;
         let Some(facts) = maybe_facts else {
             continue;
         };
-        let Some(parent_height) = parent_heights.get(idx) else {
-            return Err(ExplorerError::internal("parent replay height index out of bounds").into());
-        };
-        if parent_hashes_by_height.get(parent_height) != Some(&facts.block_header.block_hash) {
+        if parent_hashes_by_height.get(&parent_height) != Some(&facts.block_header.block_hash) {
             return Err(ExplorerError::unsatisfied_precondition(
                 "canonical parent replay block hash disagrees with transaction location",
             )

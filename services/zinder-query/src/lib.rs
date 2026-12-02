@@ -85,8 +85,8 @@ pub use rocksdb_serving_readers::{
     RocksDbWalletReader, map_canonical_store_error,
 };
 pub use serving_readers::{
-    CanonicalReader, EncodedCompactBlockLookup, IndexedTransaction, SpendStatusReadEnd,
-    StorageReadError, WalletProjectionReader, read_on_blocking_thread,
+    CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup, IndexedTransaction,
+    SpendStatusReadEnd, StorageReadError, WalletProjectionReader, read_on_blocking_thread,
 };
 pub use transparent_unspent_output_stream::{
     TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransparentAddressUnspentOutputs,

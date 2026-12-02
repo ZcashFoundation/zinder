@@ -247,6 +247,29 @@ impl S3SegmentBlobStore {
         Ok(header_map)
     }
 
+    async fn skip_verified_existing_object(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+    ) -> Result<bool, SegmentBlobError> {
+        match self.head(key).await {
+            Ok(Some(len)) if len == expected_len => match self.verify(key, expected_len).await {
+                Ok(()) => Ok(true),
+                // Overwrite corrupted same-length objects; fall through to PUT if read permission is absent.
+                Err(
+                    SegmentBlobError::DigestMismatch { .. }
+                    | SegmentBlobError::LengthMismatch { .. }
+                    | SegmentBlobError::Missing { .. }
+                    | SegmentBlobError::Auth { .. },
+                ) => Ok(false),
+                Err(err) => Err(err),
+            },
+            // Write-only credentials without `s3:ListBucket` get 403 on missing HEAD; proceed to PUT.
+            Ok(Some(_) | None) | Err(SegmentBlobError::Auth { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn send_put_once(
         &self,
         key: SegmentBlobKey,
@@ -287,14 +310,21 @@ impl S3SegmentBlobStore {
 #[async_trait]
 impl SegmentBlobStore for S3SegmentBlobStore {
     async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
-        verify_put_digest(key, &content)?;
+        let verify_content = content.clone();
+        tokio::task::spawn_blocking(move || verify_put_digest(key, &verify_content))
+            .await
+            .map_err(|err| SegmentBlobError::Transport {
+                operation: "PUT",
+                reason: format!("segment digest check task failed: {err}"),
+                retryable: false,
+            })??;
         let expected_len = u64::try_from(content.len())
             .map_err(|_| SegmentBlobError::config("segment payload length overflow"))?;
-        match self.head(key).await {
-            Ok(Some(len)) if len == expected_len => return Ok(()),
-            // Write-only credentials without `s3:ListBucket` get 403 on missing HEAD; proceed to PUT.
-            Ok(Some(_) | None) | Err(SegmentBlobError::Auth { .. }) => {}
-            Err(err) => return Err(err),
+        if self
+            .skip_verified_existing_object(key, expected_len)
+            .await?
+        {
+            return Ok(());
         }
         let url = self.object_url(key)?;
         let payload_sha256_hex = key.to_hex();

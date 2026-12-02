@@ -357,6 +357,54 @@ async fn s3_retries_transient_503_and_fails_closed_on_missing_mismatch_and_auth(
 }
 
 #[tokio::test]
+async fn s3_put_overwrites_same_length_corrupted_object_before_returning()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await?;
+    let store = S3SegmentBlobStore::new(r2_test_config(server.base_url()?, ""))?;
+    let payload = Bytes::from_static(b"authentic-settled-segment-bytes-0001");
+    let key = SegmentBlobKey::of_content(&payload);
+    let total_len = u64::try_from(payload.len())?;
+
+    let mut corrupted = payload.to_vec();
+    corrupted[0] ^= 0xff;
+    let expected_path = format!("/zinder-testnet-segments/{}", key.relative_path());
+    server.state.lock().objects.insert(
+        expected_path.clone(),
+        StoredObject {
+            bytes: Bytes::from(corrupted),
+            cache_control: None,
+            content_type: None,
+        },
+    );
+
+    assert_eq!(store.head(key).await?, Some(total_len));
+    assert!(matches!(
+        store.verify(key, total_len).await,
+        Err(SegmentBlobError::DigestMismatch { .. })
+    ));
+
+    // A retried put must detect the same-length corruption via verify() and overwrite it.
+    store.put(key, payload.clone()).await?;
+    store.verify(key, total_len).await?;
+
+    let guard = server.state.lock();
+    let put_count = guard
+        .requests
+        .iter()
+        .filter(|req| req.method == "PUT")
+        .count();
+    assert_eq!(put_count, 1);
+    assert_eq!(
+        guard
+            .objects
+            .get(&expected_path)
+            .map(|obj| obj.bytes.clone()),
+        Some(payload)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn http_range_reads_public_endpoint_and_rejects_put() -> Result<(), Box<dyn std::error::Error>>
 {
     let server = MockServer::start().await?;

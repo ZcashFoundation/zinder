@@ -30,8 +30,8 @@ use zinder_store::{
 };
 
 use crate::{
-    CanonicalReader, EncodedCompactBlockLookup, IndexedTransaction, RocksDbCanonicalReader,
-    StorageReadError,
+    CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup, IndexedTransaction,
+    RocksDbCanonicalReader, StorageReadError,
 };
 
 /// A [`CanonicalReader`] that counts its storage reads and can hold replays.
@@ -398,11 +398,11 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.count().block_replay_facts_at(height).await
     }
 
-    async fn block_replay_facts_at_heights(
+    fn stream_block_replay_facts_at_heights(
         &self,
-        heights: &[BlockHeight],
-    ) -> Result<Vec<Option<CanonicalBlockFacts>>, StorageReadError> {
-        self.count().block_replay_facts_at_heights(heights).await
+        heights: Vec<BlockHeight>,
+    ) -> CanonicalReplayFactsStream<'_> {
+        self.count().stream_block_replay_facts_at_heights(heights)
     }
 
     async fn stored_final_note_commitment_roots_in_range(
