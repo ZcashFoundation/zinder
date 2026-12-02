@@ -39,7 +39,9 @@ pub use chain_index::{
 };
 #[cfg(feature = "remote")]
 pub use compact_block_sync::SyncedCompactBlock;
-pub use compact_block_sync_checkpoint::CompactBlockSyncCheckpoint;
+pub use compact_block_sync_checkpoint::{
+    CompactBlockSyncCheckpoint, LegacyCompactBlockSyncCheckpoint,
+};
 pub use error::{ChainEventCursorRecovery, IndexerError, RetryPolicy};
 pub use error_reason::ErrorReason;
 #[cfg(feature = "remote")]

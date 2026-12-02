@@ -50,6 +50,26 @@ pub struct CompactBlockSyncCheckpoint {
     ancestors: Vec<BlockId>,
 }
 
+/// Fields of a checkpoint saved by `zinder-client` 0.31 or 0.32, when
+/// [`CompactBlockSyncCheckpoint`] was a struct with public fields.
+///
+/// Use it only to migrate stored progress with
+/// [`CompactBlockSyncCheckpoint::from_legacy_parts`], then persist the token
+/// [`CompactBlockSyncCheckpoint::to_bytes`] returns.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LegacyCompactBlockSyncCheckpoint {
+    /// First requested height.
+    pub range_start: BlockHeight,
+    /// Last compact block applied by the wallet.
+    pub block: BlockId,
+    /// Settlement cutoff saved with the block.
+    pub settled_tip: BlockId,
+    /// Identity of the applied block's parent, when saved.
+    pub previous_block: Option<BlockId>,
+    /// Identity of the block immediately before the range, when saved.
+    pub range_parent: Option<BlockId>,
+}
+
 impl CompactBlockSyncCheckpoint {
     /// Largest encoded token, in bytes, so a wallet can size its storage.
     pub const MAX_ENCODED_LEN: usize =
@@ -78,6 +98,46 @@ impl CompactBlockSyncCheckpoint {
     #[must_use]
     pub const fn settled_tip(&self) -> BlockId {
         self.settled_tip
+    }
+
+    /// Builds a version-1 token from a checkpoint saved by an SDK release
+    /// whose checkpoint had public fields.
+    ///
+    /// The token records the saved block and, when it is that block's parent,
+    /// `previous_block`. After a deeper reorg it rewinds to the settled anchor
+    /// or the block before the range, as those releases did. Each block the
+    /// sync delivers afterwards extends the locator, so later reorgs rewind
+    /// to the fork point. A `previous_block` or `range_parent` at a height
+    /// those releases would not have verified is dropped, as they ignored it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::InvalidRequest`] when `block` is more than one
+    /// height below `range_start`, which no release could resume either.
+    pub fn from_legacy_parts(
+        network: Network,
+        legacy: LegacyCompactBlockSyncCheckpoint,
+    ) -> Result<Self, IndexerError> {
+        let floor = legacy.range_start.value().saturating_sub(1);
+        let checkpoint = Self {
+            network,
+            range_start: legacy.range_start,
+            settled_tip: legacy.settled_tip,
+            range_parent: legacy
+                .range_parent
+                .filter(|parent| parent.height.next() == Some(legacy.range_start)),
+            block: legacy.block,
+            ancestors: legacy
+                .previous_block
+                .filter(|parent| {
+                    parent.height.next() == Some(legacy.block.height)
+                        && parent.height.value() >= floor
+                })
+                .into_iter()
+                .collect(),
+        };
+        checkpoint.validate()?;
+        Ok(checkpoint)
     }
 
     /// Encodes the checkpoint as its versioned token bytes.
@@ -353,7 +413,10 @@ impl TokenReader<'_> {
 mod tests {
     use zinder_core::{BlockHash, BlockHeight, BlockId, Network};
 
-    use super::{CHECKSUM_LEN, CompactBlockSyncCheckpoint, LOCATOR_MAX_ENTRIES, token_checksum};
+    use super::{
+        CHECKSUM_LEN, CompactBlockSyncCheckpoint, LOCATOR_MAX_ENTRIES,
+        LegacyCompactBlockSyncCheckpoint, token_checksum,
+    };
     use crate::IndexerError;
 
     /// Regtest sync of heights 10 through 12 with settlement at height 5.
@@ -589,6 +652,47 @@ mod tests {
         let token = checkpoint.to_bytes();
         assert!(token.len() <= CompactBlockSyncCheckpoint::MAX_ENCODED_LEN);
         assert_eq!(CompactBlockSyncCheckpoint::from_bytes(&token)?, checkpoint);
+        Ok(())
+    }
+
+    #[test]
+    fn a_legacy_checkpoint_keeps_only_the_blocks_it_could_verify() -> Result<(), IndexerError> {
+        let legacy = LegacyCompactBlockSyncCheckpoint {
+            range_start: BlockHeight::new(10),
+            block: block(12, 12),
+            settled_tip: block(5, 0x55),
+            previous_block: Some(block(11, 11)),
+            range_parent: Some(block(9, 9)),
+        };
+        let migrated =
+            CompactBlockSyncCheckpoint::from_legacy_parts(Network::ZcashRegtest, legacy)?;
+        assert_eq!(migrated.block(), block(12, 12));
+        assert_eq!(migrated.applied_ancestors(), [block(11, 11)]);
+        assert_eq!(migrated.range_parent(), Some(block(9, 9)));
+        assert_eq!(
+            CompactBlockSyncCheckpoint::from_bytes(&migrated.to_bytes())?,
+            migrated
+        );
+
+        let unverifiable = LegacyCompactBlockSyncCheckpoint {
+            previous_block: Some(block(10, 10)),
+            range_parent: Some(block(8, 8)),
+            ..legacy
+        };
+        let migrated =
+            CompactBlockSyncCheckpoint::from_legacy_parts(Network::ZcashRegtest, unverifiable)?;
+        assert_eq!(migrated.applied_ancestors(), []);
+        assert_eq!(migrated.range_parent(), None);
+
+        let below_range = LegacyCompactBlockSyncCheckpoint {
+            range_start: BlockHeight::new(14),
+            ..legacy
+        };
+        assert!(matches!(
+            CompactBlockSyncCheckpoint::from_legacy_parts(Network::ZcashRegtest, below_range),
+            Err(IndexerError::InvalidRequest { reason })
+                if reason == "compact-block sync checkpoint records a block below its range"
+        ));
         Ok(())
     }
 

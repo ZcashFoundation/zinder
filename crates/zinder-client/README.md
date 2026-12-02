@@ -80,6 +80,13 @@ version, and the sync rejects a checkpoint from another network or range start
 before it reads anything. Each is an `InvalidRequest` that changes nothing, so
 keep the wallet state and restore a trusted token or starting state.
 
+Wallets that saved checkpoint fields with `zinder-client` 0.31 or 0.32 can
+migrate them: build a `LegacyCompactBlockSyncCheckpoint` from the saved
+`range_start`, `block`, `settled_tip`, `previous_block`, and `range_parent`,
+pass it with the network to `CompactBlockSyncCheckpoint::from_legacy_parts`,
+and persist the returned token. A migrated checkpoint rewinds as those
+releases did until the sync delivers new blocks into its locator.
+
 The SDK refreshes expired pins and retryable interruptions. It verifies the last
 applied hash against the new epoch before continuing. If the block was displaced,
 roll back to the checkpoint in `CompactBlockSyncRewindRequired`. The checkpoint

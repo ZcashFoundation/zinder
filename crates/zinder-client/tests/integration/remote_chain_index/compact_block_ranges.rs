@@ -26,8 +26,8 @@ use tonic::{
 };
 use zinder_client::{
     BOUNDED_RANGE_MAX_BLOCKS, BlockHeight, BlockHeightRange, ChainEpochId, ChainIndex,
-    CompactBlockSyncCheckpoint, CompactRangeQuery, IndexerError, Network, RemoteChainIndex,
-    RemoteOpenOptions, SyncedCompactBlock,
+    CompactBlockSyncCheckpoint, CompactRangeQuery, IndexerError, LegacyCompactBlockSyncCheckpoint,
+    Network, RemoteChainIndex, RemoteOpenOptions, SyncedCompactBlock,
 };
 use zinder_proto::{
     capabilities::{
@@ -1986,5 +1986,64 @@ async fn compact_block_sync_rejects_a_checkpoint_from_another_network_before_rea
         zinder_client::RetryPolicy::ClientError
     );
     assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_resumes_a_migrated_legacy_checkpoint_as_before() -> Result<()> {
+    // A one-block reorg keeps the saved parent; a two-block reorg displaces
+    // it, so the migrated checkpoint rewinds to the anchor as 0.32 did.
+    assert_legacy_rewind(1, 2_999).await?;
+    assert_legacy_rewind(2, DEEP_REORG_TIPS.settled).await
+}
+
+async fn assert_legacy_rewind(depth: u32, expected_rewind: u32) -> Result<()> {
+    let chain = TestChain {
+        fork_start: Some(VISIBLE_TIP - depth + 1),
+        opening: DEEP_REORG_TIPS,
+        after: DEEP_REORG_TIPS,
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain.clone()).await?;
+    let first = 2_801;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(VISIBLE_TIP));
+    // The fields a 0.32 wallet saved after applying the whole range.
+    let legacy = LegacyCompactBlockSyncCheckpoint {
+        range_start: range.start,
+        block: chain.block_id(VISIBLE_TIP, EPOCH_ID)?,
+        settled_tip: chain.block_id(DEEP_REORG_TIPS.settled, EPOCH_ID)?,
+        previous_block: Some(chain.block_id(VISIBLE_TIP - 1, EPOCH_ID)?),
+        range_parent: Some(chain.block_id(first - 1, EPOCH_ID)?),
+    };
+    let saved = CompactBlockSyncCheckpoint::from_legacy_parts(Network::ZcashRegtest, legacy)?;
+    chain.publish();
+
+    let rewind = index
+        .sync_compact_blocks(range, Some(saved))
+        .next()
+        .await
+        .ok_or_eyre("missing rewind")?
+        .err()
+        .ok_or_eyre("a displaced legacy checkpoint was accepted")?;
+    let IndexerError::CompactBlockSyncRewindRequired {
+        rewind_to: Some(rewind_to),
+        ..
+    } = rewind
+    else {
+        eyre::bail!("expected a rewind checkpoint, got {rewind:?}");
+    };
+    assert_eq!(
+        rewind_to.block(),
+        chain.block_id(expected_rewind, EPOCH_ID + 1)?
+    );
+    let replacement: Vec<_> = index
+        .sync_compact_blocks(range, Some(*rewind_to))
+        .try_collect()
+        .await?;
+    assert_chain(&chain, &replacement, expected_rewind + 1)?;
+    assert_eq!(
+        recorded(&mut requests),
+        [(expected_rewind + 1, VISIBLE_TIP, Some(EPOCH_ID + 1))]
+    );
     Ok(())
 }
