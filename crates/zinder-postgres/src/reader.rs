@@ -164,6 +164,7 @@ struct PostgresCanonicalShared {
     require_raw_blobs: bool,
     min_reorg_window_blocks: u32,
     history_bounds: CanonicalHistoryBounds,
+    history_predecessor: CommitmentTreeCheckpoint,
     history_predecessor_digest: [u8; 32],
     cursor_auth_key: [u8; 32],
 }
@@ -228,6 +229,7 @@ impl PostgresCanonicalReader {
             require_raw_blobs: config.require_raw_blobs,
             min_reorg_window_blocks: config.min_reorg_window_blocks,
             history_bounds: init.history_bounds,
+            history_predecessor: init.history_predecessor,
             history_predecessor_digest: init.history_predecessor_digest,
             cursor_auth_key: init.cursor_auth_key,
         });
@@ -1120,7 +1122,8 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<ServedTreeState>, PostgresStoreError> {
-        if !self.height_in_retained_window(height) {
+        let pred_h = self.shared.history_predecessor.block_id.height;
+        if height < pred_h || height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
         let schema = self.schema().to_owned();
@@ -1151,7 +1154,12 @@ impl PostgresCanonicalSnapshot {
             })
             .await?;
 
-        row_opt
+        let cp_opt = match row_opt {
+            Some(cp) => Some(cp),
+            None if height == pred_h => Some(self.shared.history_predecessor.clone()),
+            None => None,
+        };
+        cp_opt
             .map(|cp| {
                 ServedTreeState::from_stored_final_states(
                     cp.block_id,
@@ -1178,11 +1186,7 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<TreeStateLookup>, PostgresStoreError> {
-        let pred_h = self
-            .shared
-            .history_bounds
-            .preceding_checkpoint()
-            .map_or(0, |b| b.height.value());
+        let pred_h = self.shared.history_predecessor.block_id.height.value();
         if height.value() < pred_h || height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
@@ -1224,11 +1228,7 @@ impl PostgresCanonicalSnapshot {
             return Err(PostgresStoreError::Cancelled);
         }
         let target_h = replay.height();
-        let pred_h = self
-            .shared
-            .history_bounds
-            .preceding_checkpoint()
-            .map_or(0, |b| b.height.value());
+        let pred_h = self.shared.history_predecessor.block_id.height.value();
         if target_h.value() < pred_h || target_h > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
@@ -1828,6 +1828,10 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<CommitmentTreeCheckpoint>, PostgresStoreError> {
+        let pred_cp = self.shared.history_predecessor.clone();
+        if height < pred_cp.block_id.height {
+            return Ok(None);
+        }
         let schema = self.schema().to_owned();
         let pinned_tip = self.pinned_tip();
         let pinned_epoch = self.chain_epoch.id.value();
@@ -1851,7 +1855,7 @@ impl PostgresCanonicalSnapshot {
                             PostgresStoreError::sql("querying checkpoint at or before", &err)
                         })?
                     else {
-                        return Ok((txn, None));
+                        return Ok((txn, Some(pred_cp)));
                     };
                     let parsed_h = BlockHeight::new(i64_to_u32(
                         row.get(0),
@@ -1887,6 +1891,7 @@ struct AdmittedStoreState {
     raw_blob_retention: RawBlobRetention,
     reorg_window_blocks: u32,
     history_bounds: CanonicalHistoryBounds,
+    history_predecessor: CommitmentTreeCheckpoint,
     history_predecessor_digest: [u8; 32],
     cursor_auth_key: [u8; 32],
     oldest_retained_event_sequence: u64,
@@ -1911,7 +1916,8 @@ async fn load_admitted_state(
                         settled_tip_height, settled_tip_hash, oldest_retained_event_sequence, \
                         epoch_created_at_ms, \
                         GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - updated_at)) * 1000.0)::FLOAT8, \
-                        sequence_digest_version, sequence_block_count, sequence_digest \
+                        sequence_digest_version, sequence_block_count, sequence_digest, \
+                        history_predecessor_timestamp, history_predecessor_seed \
                  FROM {schema_owned}.store_metadata WHERE id = 1"
             );
             let row = txn
@@ -1937,6 +1943,7 @@ struct DecodedAdmittedMetadata {
     raw_blob_retention: RawBlobRetention,
     reorg_window_blocks: u32,
     history_bounds: CanonicalHistoryBounds,
+    history_predecessor: CommitmentTreeCheckpoint,
     history_predecessor_digest: [u8; 32],
     cursor_auth_key: [u8; 32],
     oldest_retained_event_sequence: u64,
@@ -1945,6 +1952,45 @@ struct DecodedAdmittedMetadata {
     visible_event_sequence: u64,
     sequence_digest: CanonicalBlockFactsSequenceDigest,
     epoch: ChainEpoch,
+}
+
+fn decode_history_predecessor_row(
+    row: &tokio_postgres::Row,
+) -> Result<(CanonicalHistoryBounds, CommitmentTreeCheckpoint, [u8; 32]), PostgresStoreError> {
+    let pred_h = BlockHeight::new(i64_to_u32(
+        row.get(5),
+        ArtifactFamily::BlockHeader,
+        "history_predecessor_height",
+    )?);
+    let pred_hash = BlockHash::from_bytes(slice_to_array32(
+        row.get(6),
+        ArtifactFamily::BlockHeader,
+        "history_predecessor_hash",
+    )?);
+    let pred_time = i64_to_u32(
+        row.get(24),
+        ArtifactFamily::TreeState,
+        "history_predecessor_timestamp",
+    )?;
+    let pred_frontiers = decode_frontiers_bytes(row.get(25), ArtifactFamily::TreeState)?;
+    let pred_id = BlockId::new(pred_h, pred_hash);
+    let history_bounds = if pred_h.value() == 0 {
+        CanonicalHistoryBounds::complete()
+    } else {
+        CanonicalHistoryBounds::checkpointed(pred_id).map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string())
+        })?
+    };
+    let history_predecessor_digest = slice_to_array32(
+        row.get(7),
+        ArtifactFamily::BlockHeader,
+        "history_predecessor_digest",
+    )?;
+    Ok((
+        history_bounds,
+        CommitmentTreeCheckpoint::new(pred_id, pred_time, pred_frontiers),
+        history_predecessor_digest,
+    ))
 }
 
 fn decode_admitted_metadata_row(
@@ -1971,28 +2017,8 @@ fn decode_admitted_metadata_row(
         ArtifactFamily::BlockHeader,
         "reorg_window_blocks",
     )?;
-    let pred_h = BlockHeight::new(i64_to_u32(
-        row.get(5),
-        ArtifactFamily::BlockHeader,
-        "history_predecessor_height",
-    )?);
-    let pred_hash = BlockHash::from_bytes(slice_to_array32(
-        row.get(6),
-        ArtifactFamily::BlockHeader,
-        "history_predecessor_hash",
-    )?);
-    let history_bounds = if pred_h.value() == 0 {
-        CanonicalHistoryBounds::complete()
-    } else {
-        CanonicalHistoryBounds::checkpointed(BlockId::new(pred_h, pred_hash)).map_err(|err| {
-            PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string())
-        })?
-    };
-    let history_predecessor_digest = slice_to_array32(
-        row.get(7),
-        ArtifactFamily::BlockHeader,
-        "history_predecessor_digest",
-    )?;
+    let (history_bounds, history_predecessor, history_predecessor_digest) =
+        decode_history_predecessor_row(row)?;
     let cursor_auth_key =
         slice_to_array32(row.get(8), ArtifactFamily::BlockHeader, "cursor_auth_key")?;
     let schedule_json: Option<String> = row.get(9);
@@ -2023,6 +2049,7 @@ fn decode_admitted_metadata_row(
         raw_blob_retention,
         reorg_window_blocks,
         history_bounds,
+        history_predecessor,
         history_predecessor_digest,
         cursor_auth_key,
         oldest_retained_event_sequence,
@@ -2160,6 +2187,7 @@ fn build_admitted_store_state(
         raw_blob_retention: meta.raw_blob_retention,
         reorg_window_blocks: meta.reorg_window_blocks,
         history_bounds: meta.history_bounds,
+        history_predecessor: meta.history_predecessor,
         history_predecessor_digest: meta.history_predecessor_digest,
         cursor_auth_key: meta.cursor_auth_key,
         oldest_retained_event_sequence: meta.oldest_retained_event_sequence,
@@ -2823,6 +2851,16 @@ fn replay_compact_blocks_sync(
                 PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string())
             })?;
         expected_prev = cb.block_hash();
+    }
+    if expected_prev != target_header.block_hash {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::TreeState,
+            format!(
+                "replayed compact blocks did not reach target block {} ({:?})",
+                target_header.height.value(),
+                target_header.block_hash
+            ),
+        ));
     }
     let frontiers = acc
         .cross_checked_frontiers()

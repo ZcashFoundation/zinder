@@ -70,7 +70,20 @@ pub(crate) async fn ensure_schema_initialized(
         return Ok(());
     }
 
-    let ddl = render_schema_ddl(schema);
+    let schema_exists: bool = pool
+        .query_typed_opt(
+            "checking postgres schema namespace existence",
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            &[(&schema, Type::TEXT)],
+        )
+        .await?
+        .is_some_and(|row| row.get(0));
+
+    let ddl = if schema_exists {
+        render_tables_ddl(schema)
+    } else {
+        render_schema_ddl(schema)
+    };
     pool.batch_execute("initializing postgres canonical schema DDL", &ddl)
         .await
 }
@@ -108,6 +121,13 @@ async fn verify_required_tables_present(
 #[must_use]
 pub fn render_schema_ddl(schema: &str) -> String {
     format!(
+        "\nCREATE SCHEMA IF NOT EXISTS {schema};\n{}",
+        render_tables_ddl(schema),
+    )
+}
+
+fn render_tables_ddl(schema: &str) -> String {
+    format!(
         "{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
@@ -118,8 +138,6 @@ pub fn render_schema_ddl(schema: &str) -> String {
 fn render_metadata_and_header_ddl(schema: &str) -> String {
     format!(
         r"
-CREATE SCHEMA IF NOT EXISTS {schema};
-
 CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     canonical_identity TEXT NOT NULL,

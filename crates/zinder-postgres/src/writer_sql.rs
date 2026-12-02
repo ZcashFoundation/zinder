@@ -1,6 +1,5 @@
 //! SQL batch insertion, block preparation, and settlement helpers for `PostgresCanonicalWriter`.
 
-use sha2::{Digest as _, Sha256};
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::{
@@ -216,18 +215,25 @@ fn extract_raw_and_tx_locations(
     for (idx, tx_fact) in tx_facts.iter().enumerate() {
         let public = &tx_fact.public_facts;
         let tx_index = u32_to_i32(u32::try_from(idx).unwrap_or(u32::MAX), "tx_index")?;
-        let (raw_offset, raw_len, serialized_digest) =
-            match (&raw_slices, block.transaction_blobs.get(idx)) {
-                (Some(slices), Some(tx_blob)) => {
-                    let slice = slices[idx];
-                    (
-                        i64::from(slice.offset),
-                        i64::from(slice.len),
-                        Some(Sha256::digest(&tx_blob.raw_transaction_bytes).to_vec()),
-                    )
+        let expected_digest = tx_fact.serialized_bytes_digest;
+        let (raw_offset, raw_len) = match (&raw_slices, block.transaction_blobs.get(idx)) {
+            (Some(slices), Some(tx_blob)) => {
+                if SerializedBytesDigest::from_serialized_bytes(&tx_blob.raw_transaction_bytes)
+                    != expected_digest
+                {
+                    return Err(PostgresStoreError::InvalidRequest {
+                        reason: format!(
+                            "raw transaction digest disagrees with canonical facts at height {} index {}",
+                            header.height.value(),
+                            idx
+                        ),
+                    });
                 }
-                _ => (0_i64, 0_i64, None),
-            };
+                let slice = slices[idx];
+                (i64::from(slice.offset), i64::from(slice.len))
+            }
+            _ => (0_i64, 0_i64),
+        };
         tx_locations.push(PreparedTxLocationRow {
             transaction_id: public.transaction_id.as_bytes(),
             block_height: height_i64,
@@ -236,7 +242,7 @@ fn extract_raw_and_tx_locations(
             is_coinbase: public.is_coinbase,
             raw_offset,
             raw_len,
-            serialized_digest,
+            serialized_digest: Some(expected_digest.as_bytes().to_vec()),
         });
     }
 

@@ -2121,21 +2121,19 @@ async fn upsert_initial_metadata_txn(
     .await
     .map_err(|err| PostgresStoreError::sql("upserting construction store_metadata", &err))?;
 
-    if row.pred_h > 0 {
-        txn.execute_typed(
-            &format!(
-                "INSERT INTO {schema}.tree_state_checkpoint (height, block_hash, block_time, frontiers_bytes) VALUES ($1,$2,$3,$4)"
-            ),
-            &[
-                (&row.pred_h, Type::INT8),
-                (&row.pred_hash.as_slice(), Type::BYTEA),
-                (&row.pred_time, Type::INT8),
-                (&row.pred_seed.as_slice(), Type::BYTEA),
-            ],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql("inserting predecessor tree_state_checkpoint", &err))?;
-    }
+    txn.execute_typed(
+        &format!(
+            "INSERT INTO {schema}.tree_state_checkpoint (height, block_hash, block_time, frontiers_bytes) VALUES ($1,$2,$3,$4)"
+        ),
+        &[
+            (&row.pred_h, Type::INT8),
+            (&row.pred_hash.as_slice(), Type::BYTEA),
+            (&row.pred_time, Type::INT8),
+            (&row.pred_seed.as_slice(), Type::BYTEA),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("inserting predecessor tree_state_checkpoint", &err))?;
     Ok(())
 }
 

@@ -9,12 +9,13 @@ use tokio_postgres::NoTls;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlockArtifact,
-    CompactChainMetadata, CompactTransactionData, LockTime, MempoolEntry, MempoolEvictionReason,
-    MempoolObservation, Network, PrivacyShape, RawTransactionBytes, SerializedBytesDigest,
-    TransactionBlobArtifact, TransactionComponentCounts, TransactionIntrinsicValueBalances,
-    TransactionLocation, TransactionPublicFacts, TransactionVersion, UnixTimestampMillis,
-    UnsupportedSection, encode_canonical_block_replay,
+    ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+    CompactBlockArtifact, CompactChainMetadata, CompactTransactionData, LockTime, MempoolEntry,
+    MempoolEvictionReason, MempoolObservation, Network, NetworkUpgradeActivations, PrivacyShape,
+    RawTransactionBytes, SerializedBytesDigest, ShieldedProtocol, TransactionBlobArtifact,
+    TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionLocation,
+    TransactionPublicFacts, TransactionVersion, UnixTimestampMillis, UnsupportedSection,
+    encode_canonical_block_replay,
 };
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
@@ -27,7 +28,7 @@ use zinder_store::{
     CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
     ChainEventStreamFamily, CompactBlockSpliceSelection, EncodedCompactBlockOutput,
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
-    ShieldedProjectionSelection,
+    ShieldedProjectionSelection, TreeStateLookup, TreeStateReplayOutcome,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
@@ -841,5 +842,238 @@ async fn verify_mempool_lifecycle(
         expired_snap,
         Err(PostgresStoreError::MempoolUnavailable)
     ));
+    Ok(())
+}
+
+fn build_none_retention_block(
+    height_val: u32,
+    salt: u8,
+    parent_hash: BlockHash,
+    checkpoint_frontiers: Option<CommitmentTreeFrontiers>,
+) -> CanonicalBuildBlock {
+    let mut blk = build_synthetic_block(height_val, salt, parent_hash, true);
+    blk.block_blob = None;
+    blk.transaction_blobs.clear();
+    blk.tree_state_checkpoint = checkpoint_frontiers.map(|frontiers| {
+        CommitmentTreeCheckpoint::new(
+            BlockId::new(
+                BlockHeight::new(height_val),
+                blk.facts.block_header.block_hash,
+            ),
+            height_val.saturating_add(1_700_000_000),
+            frontiers,
+        )
+    });
+    blk
+}
+
+fn empty_frontiers_after_height(
+    height_val: u32,
+    activations: &NetworkUpgradeActivations,
+) -> Result<CommitmentTreeFrontiers> {
+    let mut acc = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(0),
+        &CommitmentTreeFrontiers::default(),
+        activations,
+    )?;
+    for step in 1..=height_val {
+        acc.append_block_commitments(BlockHeight::new(step), &[], &[], &[])?;
+    }
+    Ok(acc.cross_checked_frontiers()?)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn none_retention_preserves_tx_digests_and_replays_early_tree_state() -> Result<()> {
+    let env = PostgresTestEnv::setup("none_early_replay").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let cp5 = empty_frontiers_after_height(5, &activations)?;
+    let cp6 = empty_frontiers_after_height(6, &activations)?;
+    let mut parent = network.genesis_hash();
+    let mut blocks = Vec::with_capacity(5);
+    for h in 1..=5 {
+        let cp = (h == 5).then(|| cp5.clone());
+        let blk = build_none_retention_block(h, 7, parent, cp);
+        parent = blk.facts.block_header.block_hash;
+        blocks.push(blk);
+    }
+    let build_tip = BlockId::new(BlockHeight::new(5), parent);
+    let settled_tip = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-none", 4, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (mut writer, _fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+    let blk6 = build_none_retention_block(6, 7, parent, Some(cp6));
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: blk6,
+                subtree_roots: Vec::new(),
+                settled_tip,
+                created_at: UnixTimestampMillis::new(1_700_000_011_000),
+            },
+            &activations,
+        )
+        .await?;
+    let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    assert_none_tx_digests_and_early_tree(&snap, network.genesis_hash()).await?;
+    env.cleanup().await
+}
+
+async fn assert_none_tx_digests_and_early_tree(
+    snap: &zinder_postgres::PostgresCanonicalSnapshot,
+    genesis_hash: BlockHash,
+) -> Result<()> {
+    let ids = [make_tx_id(2, 7), make_tx_id(6, 7)];
+    let mined = snap.mined_transactions(&ids).await?;
+    let locs = snap.transaction_locations(&ids).await?;
+    for (idx, h) in [2_u32, 6_u32].into_iter().enumerate() {
+        let raw_tx = vec![0x01, 0x02, 0x03, u8::try_from(h % 251).unwrap_or(1), 7];
+        let want_digest = SerializedBytesDigest::from_serialized_bytes(&raw_tx).as_bytes();
+        let entry = mined[idx]
+            .as_ref()
+            .ok_or_else(|| eyre!("missing mined tx"))?;
+        assert!(entry.transaction_blob.is_none());
+        assert_eq!(entry.location.serialized_bytes_sha256, Some(want_digest));
+        let loc_only = locs[idx].ok_or_else(|| eyre!("missing tx location"))?;
+        assert_eq!(loc_only.serialized_bytes_sha256, Some(want_digest));
+    }
+    let zero_state = snap
+        .stored_tree_state_at(BlockHeight::new(0))
+        .await?
+        .ok_or_else(|| eyre!("missing genesis predecessor tree state"))?;
+    assert_eq!(zero_state.block_id().hash, genesis_hash);
+    let lookup = snap
+        .tree_state_lookup(BlockHeight::new(3))
+        .await?
+        .ok_or_else(|| eyre!("missing tree_state_lookup(3)"))?;
+    let TreeStateLookup::Replay(replay) = lookup else {
+        return Err(eyre!("expected replay for sparse height 3"));
+    };
+    assert_eq!(replay.seed().block_id.height, BlockHeight::new(0));
+    let outcome = snap
+        .replay_tree_state(&replay, None)
+        .await?
+        .ok_or_else(|| eyre!("missing replay outcome"))?;
+    let TreeStateReplayOutcome::Replayed { tree_state, .. } = outcome else {
+        return Err(eyre!("expected replayed outcome"));
+    };
+    assert_eq!(tree_state.block_id().height, BlockHeight::new(3));
+    assert!(
+        tree_state
+            .final_state_bytes(ShieldedProtocol::Sapling)
+            .is_some()
+    );
+    Ok(())
+}
+
+fn replace_postgres_credentials(base_url: &str, role: &str, pass: &str) -> Result<SecretString> {
+    let (scheme, rest) = base_url
+        .split_once("://")
+        .ok_or_else(|| eyre!("postgres url missing scheme"))?;
+    let (_old_auth, host_and_db) = rest
+        .split_once('@')
+        .ok_or_else(|| eyre!("postgres url missing @ authority separator"))?;
+    Ok(SecretString::from(format!(
+        "{scheme}://{role}:{pass}@{host_and_db}"
+    )))
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn precreated_empty_schema_initializes_without_database_create_privilege() -> Result<()> {
+    let env = PostgresTestEnv::setup("precreated_schema").await?;
+    let role = format!("zpg_lim_{}", std::process::id());
+    let pass = "local_test_pass_only_1";
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let setup_sql = format!(
+        "DROP ROLE IF EXISTS \"{role}\"; \
+         CREATE ROLE \"{role}\" LOGIN PASSWORD '{pass}' NOSUPERUSER NOCREATEDB NOCREATEROLE; \
+         GRANT CONNECT ON DATABASE \"{}\" TO \"{role}\"; \
+         CREATE SCHEMA \"{}\" AUTHORIZATION \"{role}\";",
+        db_name_from_client(&client).await?,
+        env.schema_name
+    );
+    client.batch_execute(&setup_sql).await?;
+    let priv_row = client
+        .query_one(
+            "SELECT has_database_privilege($1, current_database(), 'CREATE')",
+            &[&role],
+        )
+        .await?;
+    assert!(!priv_row.get::<_, bool>(0));
+
+    let limited_url = replace_postgres_credentials(env.write_url.expose_secret(), &role, pass)?;
+    let outcome = run_precreated_schema_construction(&env, limited_url).await;
+    let cleanup_sql = format!(
+        "DROP SCHEMA IF EXISTS \"{}\" CASCADE; DROP ROLE IF EXISTS \"{role}\";",
+        env.schema_name
+    );
+    let _ = client.batch_execute(&cleanup_sql).await;
+    drop(client);
+    driver.abort();
+    outcome
+}
+
+async fn db_name_from_client(client: &tokio_postgres::Client) -> Result<String> {
+    let row = client.query_one("SELECT current_database()", &[]).await?;
+    Ok(row.get(0))
+}
+
+async fn run_precreated_schema_construction(
+    env: &PostgresTestEnv,
+    limited_url: SecretString,
+) -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let initial = build_synthetic_chain(activations.network(), 2, 3, false);
+    let tip = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut pool_cfg = PostgresPoolConfig::new(limited_url, &env.schema_name);
+    pool_cfg.ssl_mode = PostgresSslMode::Prefer;
+    pool_cfg.max_connections = NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN);
+    let mut writer_cfg = PostgresWriterConfig::new(pool_cfg, Arc::clone(&env.blob_store), "lim-1");
+    writer_cfg.segment_blocks = 2;
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(writer_cfg, plan, CURSOR_AUTH_KEY).await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (_writer, fence) = builder
+        .finish_baseline(
+            tip,
+            UnixTimestampMillis::new(1_700_000_005_000),
+            &activations,
+        )
+        .await?;
+    assert_eq!(fence.visible_tip(), tip);
     Ok(())
 }
