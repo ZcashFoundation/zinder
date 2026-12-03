@@ -138,12 +138,10 @@ async fn drop_schema_if_exists(url: &str, schema_name: &str) -> Result<()> {
     let driver = tokio::spawn(async move {
         let _ = connection.await;
     });
-    client
-        .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema_name}\" CASCADE;"))
-        .await?;
+    let dropped = zinder_testkit::postgres::drop_test_schema(&client, schema_name).await;
     drop(client);
     driver.abort();
-    Ok(())
+    dropped.map_err(Into::into)
 }
 
 fn synthetic_hash(height: u32, salt: u8) -> BlockHash {
@@ -2048,7 +2046,7 @@ async fn tail_prune_shrinks_after_timeout_and_drains_a_backlog_after_reopen() ->
     let env = PostgresTestEnv::setup("prune_backlog").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 8, 11, false);
+    let mut blocks = build_synthetic_chain(network, 10, 11, false);
     let initial: Vec<_> = blocks.drain(..3).collect();
     let tip3 = BlockId::new(
         BlockHeight::new(3),
@@ -2069,21 +2067,14 @@ async fn tail_prune_shrinks_after_timeout_and_drains_a_backlog_after_reopen() ->
          SELECT stale.height, block_hash, previous_block_hash, compact_block_bytes, compact_block_proto,
                 canonical_replay_bytes, raw_block_bytes, raw_tx_slices_bytes
          FROM {namespace}.live_tail_block CROSS JOIN generate_series(-350, -1) AS stale(height)
-         WHERE {namespace}.live_tail_block.height = 3;
-         CREATE FUNCTION {namespace}.slow_prune() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             IF (SELECT count(*) FROM pruned) > 32 THEN PERFORM pg_sleep(3); END IF;
-             RETURN NULL;
-         END $$;
-         CREATE TRIGGER slow_prune AFTER DELETE ON {namespace}.live_tail_block
-         REFERENCING OLD TABLE AS pruned FOR EACH STATEMENT
-         EXECUTE FUNCTION {namespace}.slow_prune()"
+         WHERE {namespace}.live_tail_block.height = 3"
     )).await?;
+    slow_prune_trigger(&client, namespace, 32).await?;
 
     let mut blocks = blocks.into_iter();
     let mut visible = tip3;
     let stale_count = "SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 0";
-    for expected in [350, 318] {
+    for expected in [318, 286] {
         let block = blocks.next().ok_or_else(|| eyre!("missing block"))?;
         visible = append_prune_test_block(&mut writer, &activations, visible, block).await?;
         assert_eq!(env.count_query(stale_count).await?, expected);
@@ -2103,13 +2094,76 @@ async fn tail_prune_shrinks_after_timeout_and_drains_a_backlog_after_reopen() ->
     )
     .await?;
 
-    for (block, expected) in blocks.zip([254, 126, 0]) {
+    for (block, expected) in blocks.zip([222, 158, 94, 30, 0]) {
         visible = append_prune_test_block(&mut reopened, &activations, visible, block).await?;
         assert_eq!(env.count_query(stale_count).await?, expected);
     }
-    assert_eq!(visible.height, BlockHeight::new(8));
+    assert_eq!(visible.height, BlockHeight::new(10));
     driver.abort();
     env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn live_tail_remains_bounded_when_only_single_row_prunes_fit() -> Result<()> {
+    let env = PostgresTestEnv::setup("single_row_prunes").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let mut blocks = build_synthetic_chain(activations.network(), 36, 11, false);
+    let initial: Vec<_> = blocks.drain(..3).collect();
+    let mut visible = BlockId::new(
+        BlockHeight::new(3),
+        initial[2].facts.block_header.block_hash,
+    );
+    let settled = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let mut writer =
+        build_buffered_sealing_baseline(&env, &activations, initial, visible, settled).await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    slow_prune_trigger(&client, &env.schema_name, 1).await?;
+
+    let mut largest_warmup_tail = 0;
+    for block in blocks {
+        visible = append_prune_test_block(&mut writer, &activations, visible, block).await?;
+        let rows = env
+            .count_query("SELECT COUNT(*) FROM {schema}.live_tail_block")
+            .await?;
+        if visible.height.value() <= 18 {
+            largest_warmup_tail = largest_warmup_tail.max(rows);
+        } else {
+            assert!(
+                rows <= largest_warmup_tail,
+                "tail grew to {rows} at height {}",
+                visible.height.value()
+            );
+        }
+    }
+    assert_eq!(visible.height.value(), 36);
+    driver.abort();
+    env.cleanup().await
+}
+
+async fn slow_prune_trigger(
+    client: &tokio_postgres::Client,
+    namespace: &str,
+    max_fast_rows: u32,
+) -> Result<()> {
+    client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {namespace}.slow_prune() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF (SELECT count(*) FROM pruned) > {max_fast_rows} THEN PERFORM pg_sleep(3); END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER slow_prune AFTER DELETE ON {namespace}.live_tail_block
+         REFERENCING OLD TABLE AS pruned FOR EACH STATEMENT
+         EXECUTE FUNCTION {namespace}.slow_prune()"
+        ))
+        .await?;
+    Ok(())
 }
 
 async fn append_prune_test_block(

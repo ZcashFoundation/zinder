@@ -152,7 +152,7 @@ junit = { path = "target/nextest/perf.xml" }
 default-filter = """
 test(/^integration::postgres::/)
 | test(/^integration::postgres_canonical_store::/)
-| (package(=zinder-ingest) & test(=runtime::postgres_ingest_tests::postgres_ingest_releases_leases_on_target_completion_and_shutdown))
+| (package(=zinder-ingest) & test(/^runtime::postgres_ingest_tests::/))
 | test(=integration::light_wallet::postgres_standard_fee::postgres_standard_fee_uses_only_a_current_publication)
 | (package(=zinder-postgres) & (
     test(=connection::tests::unnamed_read_retries_serialization_failure_once)

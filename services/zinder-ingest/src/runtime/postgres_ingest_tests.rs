@@ -14,41 +14,79 @@ async fn postgres_ingest_releases_leases_on_target_completion_and_shutdown() -> 
     Ok(())
 }
 
-async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
-    use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
-    use zinder_postgres::PostgresCanonicalWriter;
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_reopens_a_store_published_after_its_startup_probe() -> eyre::Result<()> {
+    use zebra_chain::serialization::ZcashSerialize as _;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
-    let PostgresIngestFixture {
-        command_config,
-        nodes,
-        cancel,
-        _temporary,
-        _server,
-    } = postgres_ingest_test_context(target)?;
+    let genesis = zebra_chain::block::genesis::regtest_genesis_block().zcash_serialize_to_vec()?;
+    let probe_completed = Arc::new(tokio::sync::Notify::new());
+    let archive_query = Arc::clone(&probe_completed);
+    let (published_tx, published_rx) = std::sync::mpsc::sync_channel(1);
+    let publication = parking_lot::Mutex::new(published_rx);
+    let server = JsonRpcTestServer::start([
+        method("getblockchaininfo").reply_with(move |_| {
+            archive_query.notify_one();
+            if publication
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .is_err()
+            {
+                return RpcReply::error("fixture did not publish its canonical store");
+            }
+            RpcReply::result(serde_json::json!({"blocks": 1, "pruned": false}))
+        }),
+        method("getbestblockheightandhash").reply(RpcReply::result(
+            serde_json::json!({"height": 1, "hash": vec![1_u8; 32]}),
+        )),
+        method("getblock").reply(RpcReply::result(serde_json::Value::String(hex::encode(
+            genesis,
+        )))),
+    ])?;
+    let fixture =
+        postgres_ingest_fixture(Some(1), "stale_probe", CancellationToken::new(), server)?;
     let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
-    let writer_config = super::canonical_writer_config(&command_config, Arc::clone(&activations));
-    let fixture_config = postgres_ingest_test_writer_config(&command_config)?;
-    let reorg = zinder_store::CanonicalReorgPolicy::new(writer_config.reorg_window_blocks)?;
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
+    let publish = Box::pin(async {
+        probe_completed.notified().await;
+        publish_postgres_ingest_test_baseline(config.clone(), reorg, &activations).await?;
+        published_tx.send(())?;
+        Ok(())
+    });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::try_join!(Box::pin(fixture.run(Arc::clone(&activations))), publish)
+    })
+    .await??;
+    assert_successor_can_acquire(config, reorg, &activations).await
+}
+
+async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
+    let fixture = postgres_ingest_test_context(target)?;
+    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
+    let fixture_config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
     publish_postgres_ingest_test_baseline(fixture_config.clone(), reorg, &activations).await?;
-
-    let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
-    let (outcome, monitor) = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(8),
-        Box::pin(run_postgres_ingest(PostgresRunParams {
-            command_config: &command_config,
-            nodes: &nodes,
-            activations: Arc::clone(&activations),
-            writer_config,
-            readiness: &readiness,
-            cancel: &cancel,
-            endpoint_monitor: None,
-        })),
+        Box::pin(fixture.run(Arc::clone(&activations))),
     )
-    .await?;
-    outcome?;
-    assert!(monitor.is_none());
-    assert_eq!(cancel.is_cancelled(), target.is_none());
+    .await??;
+    assert_eq!(fixture.cancel.is_cancelled(), target.is_none());
+    assert_successor_can_acquire(fixture_config, reorg, &activations).await
+}
 
+async fn assert_successor_can_acquire(
+    fixture_config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: &zinder_core::NetworkUpgradeActivations,
+) -> eyre::Result<()> {
+    use zinder_postgres::PostgresCanonicalWriter;
     let mut successor = fixture_config;
     successor.owner_id = "fixture-successor".to_owned();
     let writer = PostgresCanonicalWriter::open_ready(
@@ -56,7 +94,7 @@ async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
         activations.network(),
         zinder_store::RawBlobRetention::None,
         reorg,
-        &activations,
+        activations,
     )
     .await?;
     assert_eq!(writer.event_fence().visible_tip().height.value(), 1);
@@ -68,14 +106,10 @@ async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
     )
     .await?;
     let driver = tokio::spawn(connection);
-    client
-        .batch_execute(&format!(
-            "DROP SCHEMA {} CASCADE",
-            successor.pool.schema_name
-        ))
-        .await?;
+    let dropped =
+        zinder_testkit::postgres::drop_test_schema(&client, &successor.pool.schema_name).await;
     driver.abort();
-    Ok(())
+    dropped.map_err(Into::into)
 }
 
 struct PostgresIngestFixture {
@@ -84,6 +118,32 @@ struct PostgresIngestFixture {
     cancel: CancellationToken,
     _temporary: tempfile::TempDir,
     _server: zinder_testkit::JsonRpcTestServer,
+}
+
+impl PostgresIngestFixture {
+    async fn run(
+        &self,
+        activations: Arc<zinder_core::NetworkUpgradeActivations>,
+    ) -> eyre::Result<()> {
+        use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
+
+        let writer_config =
+            super::canonical_writer_config(&self.command_config, Arc::clone(&activations));
+        let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+        let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
+            command_config: &self.command_config,
+            nodes: &self.nodes,
+            activations,
+            writer_config,
+            readiness: &readiness,
+            cancel: &self.cancel,
+            endpoint_monitor: None,
+        }))
+        .await;
+        outcome?;
+        assert!(monitor.is_none());
+        Ok(())
+    }
 }
 
 fn postgres_ingest_test_context(target: Option<u32>) -> eyre::Result<PostgresIngestFixture> {
@@ -98,8 +158,22 @@ fn postgres_ingest_test_context(target: Option<u32>) -> eyre::Result<PostgresIng
             }
             RpcReply::result(serde_json::json!({"height": 1, "hash": vec![1_u8; 32]}))
         })])?;
+    let label = if target.is_some() {
+        "target"
+    } else {
+        "shutdown"
+    };
+    postgres_ingest_fixture(target, label, cancel, server)
+}
+
+fn postgres_ingest_fixture(
+    target: Option<u32>,
+    label: &str,
+    cancel: CancellationToken,
+    server: zinder_testkit::JsonRpcTestServer,
+) -> eyre::Result<PostgresIngestFixture> {
     let temporary = tempfile::tempdir()?;
-    let schema = format!("zpg_ingest_{}_{}", std::process::id(), target.is_some());
+    let schema = format!("zpg_ingest_{}_{label}", std::process::id());
     let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
     let env = [
         ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet".to_owned()),
@@ -140,12 +214,13 @@ fn postgres_ingest_test_context(target: Option<u32>) -> eyre::Result<PostgresIng
     })
 }
 
-fn postgres_ingest_test_writer_config(
-    config: &super::IngestCommandConfig,
+fn fixture_writer_config(
+    fixture: &PostgresIngestFixture,
 ) -> eyre::Result<zinder_postgres::PostgresWriterConfig> {
     use crate::writer::postgres_writer::{
         build_postgres_pool_config, build_writable_segment_blob_store,
     };
+    let config = &fixture.command_config;
     let pool = config
         .runtime_config
         .postgres_writer

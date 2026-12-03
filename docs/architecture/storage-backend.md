@@ -630,11 +630,12 @@ When a live append seals new segments, PostgreSQL commits the segment catalog
 with the new epoch. It keeps the newest sealed span in `live_tail_block` and
 prunes older rows in separate transactions of up to 256 rows with a two-second
 statement timeout. The writer skips locked rows and retries them on a later
-append. A timeout reduces the next batch size, and a full batch can increase
-it again. Compact point and range reads use the overlap when it contains every
-requested height in the newest segment. Older heights and incomplete overlaps
-use the immutable segments. A read that crosses the boundary visits each
-height once.
+append. If the delete times out, the writer halves the batch and can retry
+once within a five-second cleanup budget for the append. Eight consecutive
+full deletes taking at most 250 ms each increase the batch size by one row.
+Compact point and range reads use the overlap when it contains every requested
+height in the newest segment. Older heights and incomplete overlaps use the
+immutable segments. A read that crosses the boundary visits each height once.
 
 Fresh construction stages only the blocks it may leave unsealed in
 `live_tail_block`. It seals every full segment chunk that ends at or below
@@ -645,9 +646,14 @@ the build metadata in one transaction, with a five-second lock timeout and a
 two-minute statement timeout for the reset. Under the writer fence, the
 reset checks the stored network, schema version, and READY flag before it
 changes any rows. A separate writer role needs the `TRUNCATE` privilege on
-those tables, which the reset checks before issuing the command. Construction batch writes use
-`synchronous_commit = off`. The synchronous ready commit flushes every earlier
+those tables, which the reset checks before issuing the command. Construction
+batch writes use `synchronous_commit = off`. The synchronous ready commit flushes every earlier
 commit before readers see the store.
+
+On orderly shutdown or when ingest reaches its target height, the writer stops
+the mempool worker and attempts to release both leases within two seconds. If
+the writer future is dropped, its mempool task is aborted and any remaining
+leases expire at their recorded deadlines.
 
 Each PostgreSQL reader shares a 32 MiB FIFO cache of verified segment byte
 ranges across its snapshots. Concurrent fills of the same object range share

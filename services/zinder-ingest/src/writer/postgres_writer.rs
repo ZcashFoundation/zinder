@@ -12,7 +12,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant as TokioInstant, MissedTickBehavior},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, ChainEpoch, CommitmentTreeCheckpoint, MempoolEntry,
     NetworkUpgradeActivations, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
@@ -267,13 +267,13 @@ async fn run_postgres_live_loop(
             .source_admission_limits,
     );
     let mempool_cancel = params.cancel.child_token();
-    let mut mempool_handle = tokio::spawn(run_postgres_mempool_worker(
+    let mut mempool_handle = AbortOnDropHandle::new(tokio::spawn(run_postgres_mempool_worker(
         mempool_source,
         mempool_writer,
         mempool_ready_signal,
         epoch_rx.clone(),
         mempool_cancel.clone(),
-    ));
+    )));
     let _gate = HistoricalWorkGate::new(params.readiness.clone());
     let mut follow_cfg = params.writer_config.follow;
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
