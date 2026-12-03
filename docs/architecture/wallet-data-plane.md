@@ -124,7 +124,14 @@ Full blocks exist only when ingest writes raw block segments, which requires `st
 
 `TreeStateAtHeight(height, at_epoch_id)` returns the Sapling, Orchard, and Ironwood note commitment tree states after the block at exactly `height`. The response height always equals the requested height. The server never asks the node.
 
-A wallet-serving first sync stores a tree-state checkpoint at every height by default, so reads at every constructed height use a stored checkpoint as soon as the store reaches READY. Explorer and `explicit` coverage default to sparse construction, which stores one every 100 blocks and at the build tip. Live following stores one per block, and the background pass fills missing settled checkpoints according to the selected policy. [Chain ingestion](chain-ingestion.md#tree-state-densification) describes the settings and tradeoff.
+RocksDB first sync stores a checkpoint at every height by default with
+`wallet-serving` coverage and Explorer views off. PostgreSQL writes a
+checkpoint at every constructed height with the `light-wallet` deployment
+profile. PostgreSQL Explorer and ingest without a deployment profile, and
+RocksDB with Explorer views or `explicit` coverage, default to checkpoints
+every 100 blocks and at the build tip. Live following stores one per block.
+The RocksDB background pass fills missing settled checkpoints according to
+the selected policy. See [Chain ingestion](chain-ingestion.md#tree-state-densification).
 
 A height with a checkpoint is read directly: the stored frontier bytes are served as written, with only their framing checked, no hashing, and the stored roots left unread. Every checkpoint is validated when it is written: each frontier is a canonical encoding, derives its stored root, and belongs to the pool it is stored for. The bytes and root cannot show that last binding on their own, because every empty tree encodes as the same bytes and Orchard and Ironwood trees share a hash function. RocksDB block checksums detect corruption at rest, and ingest checks every settled row again in the background, as [Chain ingestion](chain-ingestion.md#tree-state-verification) describes. PostgreSQL exact reads rely on write-time validation and database page checksums when enabled. The background tree-state verification pass is disabled on PostgreSQL. Any other height is rebuilt from the nearest checkpoint below it and the stored compact blocks in between, which replays at most 99 blocks. A rebuild parses that seed checkpoint in full and re-derives its roots before it appends to it.
 
@@ -136,7 +143,7 @@ The query hands each tree state to its adapters as typed per-pool frontier bytes
 | --- | --- |
 | Height above the visible tip, or below the parent of the store's first retained block | `NOT_FOUND`, `BLOCK_NOT_IN_BEST_CHAIN` |
 | A request needs reconstruction and its admission deadline expires, or every waiting place is taken | `RESOURCE_EXHAUSTED`, `TREE_STATE_REPLAY_LIMIT_REACHED` |
-| A seed checkpoint is missing, or replayed history does not link or reach the recorded tree sizes | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
+| A required seed checkpoint or retained header is missing, or replayed history does not link or reach the recorded tree sizes | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
 
 Stored checkpoints and settled cache hits bypass rebuild admission. Each process has one rebuild slot per available CPU. The default wait for a slot is 2 seconds, with a maximum setting of 5 seconds. The same deadline applies across reader replacements. Set `query.tree_state_replay_wait_ms` for native query or `compat.tree_state_replay_wait_ms` for wallet-serving lightwalletd.
 

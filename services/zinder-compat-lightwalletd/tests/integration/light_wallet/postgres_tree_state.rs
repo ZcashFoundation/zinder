@@ -53,6 +53,7 @@ async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> R
         DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
         ForwardedReadLimit::default(),
     );
+    assert_missing_target_header_unavailable(&client, &schema, &adapter).await?;
     assert_eq!(
         adapter
             .get_tree_state(tree_state_request())
@@ -74,6 +75,32 @@ fn tree_state_request() -> Request<lightwalletd::BlockId> {
         height: u64::from(TARGET_HEIGHT),
         hash: Vec::new(),
     })
+}
+
+async fn assert_missing_target_header_unavailable(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    adapter: &LightwalletdGrpcAdapter<NodeBackedLightWallet>,
+) -> Result<()> {
+    let table = format!("{schema}.block_header");
+    client
+        .batch_execute(&format!(
+            "CREATE TEMP TABLE saved_tree_state_header AS
+                 SELECT * FROM {table} WHERE height = {TARGET_HEIGHT};
+             DELETE FROM {table} WHERE height = {TARGET_HEIGHT};"
+        ))
+        .await?;
+    assert_storage_unavailable(
+        adapter.get_tree_state(tree_state_request()).await,
+        "block header at height 101 is absent",
+    )?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {table} SELECT * FROM saved_tree_state_header;
+             DROP TABLE saved_tree_state_header;"
+        ))
+        .await?;
+    Ok(())
 }
 
 async fn assert_damaged_replays_unavailable(

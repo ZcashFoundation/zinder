@@ -100,6 +100,7 @@ async fn postgres_abandoned_hash_waiters_release_both_preparation_slots() -> eyr
     assert!(first_wait.await.is_err());
     assert!(second_wait.await.is_err());
     assert_eq!(disconnected.elapsed(), Duration::ZERO);
+    let preparation_deadline = limit.deadline();
     let preparation = preparation.with_wait(Duration::ZERO);
     let cancellation = tokio_util::sync::CancellationToken::new();
     let mut third_wait =
@@ -108,8 +109,11 @@ async fn postgres_abandoned_hash_waiters_release_both_preparation_slots() -> eyr
     // The third waiter still owns its slot, so this takes the other released slot.
     drop(preparation.admit().await?);
 
-    // Hash admission starts a new wait after the preparation deadline has elapsed.
-    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(futures_util::poll!(&mut third_wait).is_pending());
+    // The preparation deadline expires while the fresh hashing wait is still active.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(tokio::time::Instant::now() >= preparation_deadline);
     assert!(futures_util::poll!(&mut third_wait).is_pending());
     drop(cpu_slot);
     third_wait

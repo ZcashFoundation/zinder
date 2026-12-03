@@ -11,7 +11,7 @@ use zinder_store::BlockHashLookup;
 
 use crate::{
     CanonicalReader, IntoArcServedReader, QueryError, ServedCanonicalReader, ServedTreeStateHex,
-    SubtreeRoots, TreeState,
+    StorageReadError, SubtreeRoots, TreeState,
     broadcast_byte_budget::BroadcastByteBudget,
     served_canonical_reader::WeakServedReader,
     tree_state_replay_limit::{
@@ -22,6 +22,10 @@ use crate::{
         canonical_latest_tree_state_checkpoint, canonical_subtree_roots, tree_state_response,
     },
 };
+
+#[derive(Debug, thiserror::Error)]
+#[error("block header at height {} is absent", .0.value())]
+struct MissingRetainedHeader(BlockHeight);
 
 /// Exposes a borrowed [`CanonicalReader`] across direct references and `Arc` handles.
 pub trait AsCanonicalReader {
@@ -314,11 +318,21 @@ impl LightWalletNodeQuery {
             }
             None => {
                 let height = key.height();
-                let block = reader
+                let Some(block) = reader
                     .block_header_at(height)
                     .await
                     .map_err(QueryError::canonical_read)?
-                    .ok_or(QueryError::BlockNotInBestChain)?;
+                else {
+                    if (reader.history_bounds().first_available_height()
+                        ..=reader.chain_epoch().visible_tip_height)
+                        .contains(&height)
+                    {
+                        return Err(QueryError::canonical_read(StorageReadError::Unavailable {
+                            source: Box::new(MissingRetainedHeader(height)),
+                        }));
+                    }
+                    return Err(QueryError::BlockNotInBestChain);
+                };
                 let selected = if reader.is_postgres() {
                     self.replays.for_preparation().select(
                         key,
