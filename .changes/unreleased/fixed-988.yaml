@@ -1,7 +1,0 @@
-kind: fixed
-body: PostgreSQL light-wallet serving refuses far fewer `GetTreeState` requests. A fresh build with the `light-wallet` profile stores a tree-state checkpoint at every height, and heights without one replay only shielded commitments, with storage reads and Merkle hashing admitted separately. Damaged or missing replay inputs now return `UNAVAILABLE` with `STORAGE_UNAVAILABLE` on both backends. PostgreSQL rejects RocksDB-only `ingest.tree_state_densification` overrides other than `enabled = false`, and existing stores stay sparse until rebuilt from block 1.
-time: 2026-12-03T21:00:00Z
-custom:
-    Bump: patch
-    PR: "988"
-    Upgrade: compatible

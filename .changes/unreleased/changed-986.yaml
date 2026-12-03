@@ -1,7 +1,0 @@
-kind: changed
-body: A fresh PostgreSQL build seals settled segments while it keeps loading blocks, instead of pausing for each seal. A full Mainnet build took 2,461 s instead of 2,872 s, with stored data unchanged. The new `zinder_store_postgres_construction_stage_duration_seconds` histogram reports where construction time goes, by stage.
-time: 2026-12-03T14:00:00Z
-custom:
-    Bump: patch
-    PR: "986"
-    Upgrade: compatible

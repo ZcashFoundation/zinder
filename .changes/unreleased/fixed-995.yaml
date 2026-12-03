@@ -1,7 +1,0 @@
-kind: fixed
-body: Lightwalletd `GetTreeState` reads that lose their pinned tip to a reorg now return `UNAVAILABLE` with `SERVED_TIP_MISMATCH` and a short retry delay instead of `STORAGE_UNAVAILABLE`, so wallets retry the same server and operators can tell reorgs from store damage. Wallet-serving `GetTreeState` returns the same status where it previously returned `FAILED_PRECONDITION`. Damaged or missing replay inputs still return `STORAGE_UNAVAILABLE`.
-time: 2026-12-03T23:45:00Z
-custom:
-    Bump: patch
-    PR: "995"
-    Upgrade: compatible
