@@ -1,0 +1,7 @@
+kind: security
+body: Ingest now checks each block's transactions against the Merkle root in its header and rejects a block that lists a transaction twice, so a node or proxy that serves a valid header with altered transactions stops ingest before anything is written. Every Mainnet block passes, and the check adds about 2 µs per block.
+time: 2026-12-03T14:00:00Z
+custom:
+    Bump: patch
+    PR: "985"
+    Upgrade: compatible

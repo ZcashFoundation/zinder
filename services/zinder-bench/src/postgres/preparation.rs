@@ -1252,7 +1252,7 @@ pub fn verify_derived_subtree_roots(
 mod tests {
     use super::*;
     use zinder_core::Network;
-    use zinder_testkit::sample_regtest_upgrade_activations;
+    use zinder_testkit::{recompute_block_merkle_root, sample_regtest_upgrade_activations};
 
     const REGTEST_BLOCK_1: &str =
         include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
@@ -1281,6 +1281,8 @@ mod tests {
                 .get_mut(COINBASE_HEIGHT_OPCODE_OFFSET)
                 .ok_or_else(|| candidate_error("fixture coinbase height opcode out of bounds"))?;
             *opcode_slot = 0x50_u8.saturating_add(u8::try_from(height_num).unwrap_or(0));
+            let block_bytes = recompute_block_merkle_root(&block_bytes)
+                .map_err(|err| candidate_error(format!("recompute merkle root: {err}")))?;
             let source_block = SourceBlock::from_raw_block_bytes(
                 Network::ZcashRegtest,
                 BlockHeight::new(height_num),

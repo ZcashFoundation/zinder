@@ -39,6 +39,7 @@ zcash_address = { workspace = true, features = ["std"] }
 zcash_primitives = { workspace = true, features = ["circuits", "transparent-inputs", "std", "test-dependencies"] }
 zcash_protocol = { workspace = true, features = ["local-consensus", "std"] }
 zcash_transparent = { workspace = true, features = ["transparent-inputs", "std"] }
+zebra-chain.workspace = true
 zinder-core.workspace = true
 zinder-materialized-views.workspace = true
 zinder-proto.workspace = true
@@ -48,6 +49,7 @@ zinder-wallet-rocksdb.workspace = true
 zip32.workspace = true
 
 [dev-dependencies]
+hex.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 tokio-stream.workspace = true
 

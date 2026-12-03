@@ -33,7 +33,7 @@ use zinder_source::{
     SourceChainSegmentLimits, SourceError, decode_rpc_block_hash,
 };
 use zinder_store::{RawBlobRetention, RocksDbResourceBudget};
-use zinder_testkit::sample_regtest_upgrade_activations;
+use zinder_testkit::{recompute_block_merkle_root, sample_regtest_upgrade_activations};
 
 type DynError = Box<dyn std::error::Error>;
 
@@ -295,7 +295,7 @@ pub(crate) fn chained_source_block(
     }
     let mut block: ZebraBlock = raw_block_bytes.as_slice().zcash_deserialize_into()?;
     block.transactions.extend(extra_transactions);
-    let raw_block_bytes = block.zcash_serialize_to_vec()?;
+    let raw_block_bytes = recompute_block_merkle_root(&block.zcash_serialize_to_vec()?)?;
     Ok(SourceBlock::from_raw_block_bytes(
         Network::ZcashRegtest,
         height,

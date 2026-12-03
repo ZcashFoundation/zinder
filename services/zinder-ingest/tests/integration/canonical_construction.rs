@@ -41,7 +41,7 @@ use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreBuildPlan, CanonicalStoreError, RawBlobRetention,
     RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget, TreeStateLookup,
 };
-use zinder_testkit::{MockNodeSource, frontier_from_note_commitments};
+use zinder_testkit::{MockNodeSource, frontier_from_note_commitments, recompute_block_merkle_root};
 
 use crate::common::construction_fixture::{
     GatedConstructionSource, MultiBlockConstructionSource, gated_construction_writer_config,
@@ -1432,7 +1432,7 @@ fn coinbase_only_source_block(
         .ok_or("missing v5 lock time")?
         .copy_from_slice(&lock_height.to_le_bytes());
     parsed_block.transactions = vec![Arc::new(bytes.as_slice().zcash_deserialize_into()?)];
-    let raw_bytes = parsed_block.zcash_serialize_to_vec()?;
+    let raw_bytes = recompute_block_merkle_root(&parsed_block.zcash_serialize_to_vec()?)?;
     Ok(SourceBlock::from_raw_block_bytes(
         Network::ZcashRegtest,
         source_block.height,

@@ -35,10 +35,14 @@ use crate::segment_sealer::{
 };
 use crate::writer_mempool::PostgresMempoolWriter;
 use crate::writer_sql::{
-    PreparedBlockRows, extract_and_decode_live_tail_rows, insert_prepared_block_batches,
-    insert_prepared_block_batches_staging_above, insert_settled_segment_bundles,
-    prepare_build_block, seal_live_tail_range,
+    LiveTailEncoding, PreparedBlockRows, extract_and_decode_live_tail_rows,
+    insert_prepared_block_batches, insert_prepared_block_batches_staging_above,
+    insert_settled_segment_bundles, prepare_build_block, seal_live_tail_range,
 };
+
+mod construction_seal;
+
+use construction_seal::{ConstructionLease, ConstructionStageTimers, InFlightSeal, MemorySealJob};
 
 const CURRENT_ARTIFACT_SCHEMA: ArtifactSchemaVersion = ArtifactSchemaVersion::new(1);
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -219,6 +223,12 @@ pub struct PostgresCanonicalBuilder {
     // the ones `finish_baseline` would seal from staged rows.
     memory_seal_limit: Option<BlockHeight>,
     pending_seal: Vec<SettledSegmentBlock>,
+    // At most one memory seal runs beside the next batch inserts. `next_unsealed_height` already
+    // counts its blocks; `sequence_digest` and `sealed_tip_height` advance when it is joined,
+    // because its digest is the next seal's preceding digest.
+    in_flight_seal: Option<InFlightSeal>,
+    seal_failed: bool,
+    stage_timers: ConstructionStageTimers,
 }
 
 /// Lets a construction transaction commit before its WAL reaches disk.
@@ -320,6 +330,9 @@ impl PostgresCanonicalBuilder {
             ancestors: Vec::new(),
             memory_seal_limit,
             pending_seal: Vec::new(),
+            in_flight_seal: None,
+            seal_failed: false,
+            stage_timers: ConstructionStageTimers::register(),
         })
     }
 
@@ -330,16 +343,73 @@ impl PostgresCanonicalBuilder {
     }
 
     /// Validates, inserts, and opportunistically seals a contiguous chunk of historical blocks.
+    ///
+    /// A settled chunk sealed from memory is encoded, uploaded, and recorded in the segment
+    /// catalog while later batches load. A failed seal is returned by a later call to this
+    /// method, or by [`Self::finish_baseline`] at the latest, and the builder then refuses
+    /// further batches and publication.
     pub async fn bulk_load_blocks(
         &mut self,
         blocks: Vec<CanonicalBuildBlock>,
         subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
     ) -> Result<(), PostgresStoreError> {
+        let started_at = Instant::now();
+        let loaded = self.load_block_batch(blocks, subtree_roots).await;
+        self.stage_timers.bulk_load.record(started_at.elapsed());
+        loaded
+    }
+
+    async fn load_block_batch(
+        &mut self,
+        blocks: Vec<CanonicalBuildBlock>,
+        subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    ) -> Result<(), PostgresStoreError> {
+        self.ensure_no_failed_seal()?;
+        if self
+            .in_flight_seal
+            .as_ref()
+            .is_some_and(InFlightSeal::is_finished)
+        {
+            self.join_in_flight_seal().await?;
+        }
+
+        let started_at = Instant::now();
+        let prepared = self.prepare_block_batch(&blocks)?;
+        self.stage_timers.prepare.record(started_at.elapsed());
+
+        let started_at = Instant::now();
+        let prepared = self.insert_block_batch(prepared, subtree_roots).await?;
+        self.stage_timers.batch_insert.record(started_at.elapsed());
+
+        if let Some(limit) = self.memory_seal_limit {
+            self.pending_seal.extend(
+                prepared
+                    .into_iter()
+                    .filter(|row| row.height <= limit)
+                    .map(|row| row.settled_block),
+            );
+            return self.seal_pending_memory_chunks().await;
+        }
+        self.eagerly_seal_settled_chunks().await
+    }
+
+    fn prepare_block_batch(
+        &mut self,
+        blocks: &[CanonicalBuildBlock],
+    ) -> Result<Vec<PreparedBlockRows>, PostgresStoreError> {
         let raw_ret = self.build_plan.raw_blob_retention();
         let mut prepared = Vec::with_capacity(blocks.len());
         let mut prev_h_opt = self.last_loaded_tip.as_ref().map(|t| (t.0, t.1));
-        for blk in &blocks {
-            let row = prepare_build_block(blk, raw_ret)?;
+        for blk in blocks {
+            let live_tail_encoding = if self
+                .memory_seal_limit
+                .is_some_and(|limit| blk.facts.block_header.height <= limit)
+            {
+                LiveTailEncoding::Skip
+            } else {
+                LiveTailEncoding::Encode
+            };
+            let row = prepare_build_block(blk, raw_ret, live_tail_encoding)?;
             validate_block_linkage(&self.build_plan, prev_h_opt, &row)?;
             prev_h_opt = Some((row.height, row.block_hash));
             prepared.push(row);
@@ -372,18 +442,29 @@ impl PostgresCanonicalBuilder {
                 frontiers_bytes,
             ));
         }
+        Ok(prepared)
+    }
 
+    async fn insert_block_batch(
+        &self,
+        prepared: Vec<PreparedBlockRows>,
+        subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    ) -> Result<Vec<PreparedBlockRows>, PostgresStoreError> {
         let schema = self.pool.schema_name().to_owned();
-        let owner_id = self.owner_id.clone();
-        let term = self.lease_term;
-        let ttl = self.lease_ttl;
+        let lease = self.construction_lease();
         let memory_seal_limit = self.memory_seal_limit;
-        let prepared = self
-            .pool
+        self.pool
             .with_write_transaction("loading construction block batch", move |txn| {
                 Box::pin(async move {
                     defer_construction_commit_flush(&txn).await?;
-                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    verify_and_renew_fence_txn(
+                        &txn,
+                        &schema,
+                        &lease.owner_id,
+                        lease.term,
+                        lease.ttl,
+                    )
+                    .await?;
                     insert_prepared_block_batches_staging_above(
                         &txn,
                         &schema,
@@ -395,23 +476,49 @@ impl PostgresCanonicalBuilder {
                     Ok((txn, prepared))
                 })
             })
-            .await?;
+            .await
+    }
 
-        if let Some(limit) = memory_seal_limit {
-            self.pending_seal.extend(
-                prepared
-                    .into_iter()
-                    .filter(|row| row.height <= limit)
-                    .map(|row| row.settled_block),
-            );
-            return self.seal_pending_memory_chunks().await;
+    fn construction_lease(&self) -> ConstructionLease {
+        ConstructionLease {
+            owner_id: self.owner_id.clone(),
+            term: self.lease_term,
+            ttl: self.lease_ttl,
         }
-        self.eagerly_seal_settled_chunks().await
+    }
+
+    fn ensure_no_failed_seal(&self) -> Result<(), PostgresStoreError> {
+        if self.seal_failed {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: "an earlier settled segment seal failed; construction must restart"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Waits for the running memory seal and advances to the catalog position it committed.
+    async fn join_in_flight_seal(&mut self) -> Result<(), PostgresStoreError> {
+        let Some(in_flight) = self.in_flight_seal.take() else {
+            return Ok(());
+        };
+        // Cancelling this future drops and aborts the seal, so the builder counts as failed
+        // until the seal completes; a later seal must never build past a missing chunk.
+        self.seal_failed = true;
+        let started_at = Instant::now();
+        let joined = in_flight.join().await;
+        self.stage_timers.seal_wait.record(started_at.elapsed());
+        let outcome = joined?;
+        self.sequence_digest = outcome.next_digest;
+        self.sealed_tip_height = outcome.end_height;
+        self.seal_failed = false;
+        Ok(())
     }
 
     async fn seal_pending_memory_chunks(&mut self) -> Result<(), PostgresStoreError> {
         let chunk = usize::try_from(self.segment_blocks).unwrap_or(usize::MAX);
         while self.pending_seal.len() >= chunk {
+            self.join_in_flight_seal().await?;
             let blocks: Vec<SettledSegmentBlock> = self.pending_seal.drain(..chunk).collect();
             let first = blocks
                 .first()
@@ -438,24 +545,16 @@ impl PostgresCanonicalBuilder {
                 max_segment_bytes: self.max_segment_bytes,
                 preceding_sequence_digest: self.sequence_digest,
             };
-            let (bundles, next_digest) = seal_settled_segments(params, blocks).await?;
-            upload_sealed_bundles(&self.blob_store, &bundles).await?;
-            let schema = self.pool.schema_name().to_owned();
-            let owner_id = self.owner_id.clone();
-            let term = self.lease_term;
-            let ttl = self.lease_ttl;
-            self.pool
-                .with_write_transaction("committing memory-sealed baseline segments", move |txn| {
-                    Box::pin(async move {
-                        defer_construction_commit_flush(&txn).await?;
-                        verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
-                        insert_settled_segment_bundles(&txn, &schema, &bundles).await?;
-                        Ok((txn, ()))
-                    })
-                })
-                .await?;
-            self.sequence_digest = next_digest;
-            self.sealed_tip_height = end_height;
+            let job = MemorySealJob {
+                pool: self.pool.clone(),
+                blob_store: std::sync::Arc::clone(&self.blob_store),
+                lease: self.construction_lease(),
+                params,
+                blocks,
+                end_height,
+                timers: self.stage_timers.clone(),
+            };
+            self.in_flight_seal = Some(job.spawn());
             if let Some(next) = end_height.next() {
                 self.next_unsealed_height = next;
             }
@@ -565,6 +664,21 @@ impl PostgresCanonicalBuilder {
         Ok(())
     }
 
+    /// Joins the running memory seal, then seals the staged blocks through `settled_tip`.
+    async fn seal_through_settled_tip(
+        &mut self,
+        settled_tip: BlockHeight,
+    ) -> Result<(), PostgresStoreError> {
+        self.ensure_no_failed_seal()?;
+        self.join_in_flight_seal().await?;
+        if settled_tip >= self.next_unsealed_height {
+            let started_at = Instant::now();
+            self.seal_up_to_height(settled_tip).await?;
+            self.stage_timers.tail_seal.record(started_at.elapsed());
+        }
+        Ok(())
+    }
+
     /// Seals the baseline through `settled_tip`, records epoch 1, and transitions the store to READY.
     pub async fn finish_baseline(
         self,
@@ -587,6 +701,7 @@ impl PostgresCanonicalBuilder {
         created_at: UnixTimestampMillis,
         activations: &NetworkUpgradeActivations,
     ) -> Result<(PostgresCanonicalWriter, CanonicalEventFence), PostgresStoreError> {
+        self.ensure_no_failed_seal()?;
         let (tip_h, tip_hash, tip_meta, tip_frontiers) =
             self.last_loaded_tip
                 .clone()
@@ -609,9 +724,7 @@ impl PostgresCanonicalBuilder {
             self.build_plan.history_bounds().first_available_height(),
             self.reorg_policy,
         )?;
-        if settled_tip.height >= self.next_unsealed_height {
-            self.seal_up_to_height(settled_tip.height).await?;
-        }
+        self.seal_through_settled_tip(settled_tip.height).await?;
 
         let (visible_epoch, journal, schedule, schedule_json) = self.prepare_baseline_epoch(
             (visible_tip, settled_tip),
@@ -1133,7 +1246,11 @@ impl PostgresCanonicalWriter {
         activations: &NetworkUpgradeActivations,
     ) -> Result<CanonicalEventFence, PostgresStoreError> {
         self.admit_network_upgrade_schedule(activations).await?;
-        let prepared = prepare_build_block(&commit.block, self.raw_blob_retention)?;
+        let prepared = prepare_build_block(
+            &commit.block,
+            self.raw_blob_retention,
+            LiveTailEncoding::Encode,
+        )?;
         self.validate_live_append_target(&prepared, commit.settled_tip)?;
 
         let sealed_outcome = self
@@ -2858,7 +2975,7 @@ fn prepare_replacement_block_rows(
     let mut expected_height = Some(first_replaced_height);
     let mut expected_prev_hash: Option<BlockHash> = None;
     for (blk, roots) in replacement {
-        let row = prepare_build_block(blk, raw_blob_retention)?;
+        let row = prepare_build_block(blk, raw_blob_retention, LiveTailEncoding::Encode)?;
         let expected_h = expected_height.ok_or_else(|| PostgresStoreError::InvalidRequest {
             reason: "replacement block height overflow".to_owned(),
         })?;

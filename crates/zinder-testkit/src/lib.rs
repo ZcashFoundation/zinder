@@ -50,6 +50,7 @@
 //! against this one.
 
 pub mod binary_path;
+pub mod block_merkle_root;
 pub mod canonical_writer_fixture;
 pub mod chain_fixture;
 pub mod commitment_tree_fixtures;
@@ -77,6 +78,7 @@ pub mod standard_fee;
 pub mod transparent_signer;
 pub mod wallet_serving_store_fixture;
 
+pub use block_merkle_root::recompute_block_merkle_root;
 pub use canonical_writer_fixture::{CanonicalBaseline, CanonicalWriterFixture};
 pub use chain_fixture::{
     ChainFixture, FixtureBlock, FixtureTransactionRows, build_fixture_transaction_rows,
