@@ -1961,6 +1961,58 @@ mod tests {
 
     type TestOutcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    /// Encodes a shielded payload whose transactions carry `indexes`, each
+    /// with one Sapling output whose commitment is filled with its index.
+    fn replay_payload_with_indexes(indexes: &[u64]) -> Vec<u8> {
+        use prost::Message as _;
+        use zinder_proto::compat::lightwalletd::{
+            ChainMetadata, CompactBlock, CompactSaplingOutput, CompactTx,
+        };
+        CompactBlock {
+            height: 7,
+            hash: vec![1; 32],
+            prev_hash: vec![2; 32],
+            vtx: indexes
+                .iter()
+                .map(|&index| CompactTx {
+                    index,
+                    outputs: vec![CompactSaplingOutput {
+                        cmu: vec![u8::try_from(index).unwrap_or(u8::MAX); 32],
+                        ..CompactSaplingOutput::default()
+                    }],
+                    ..CompactTx::default()
+                })
+                .collect(),
+            chain_metadata: Some(ChainMetadata::default()),
+            ..CompactBlock::default()
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn replay_decoder_rejects_reversed_and_duplicate_transaction_indexes() {
+        for indexes in [&[3, 1][..], &[2, 2][..]] {
+            let decoded = super::ReplayBlockCommitments::from_shielded_payload(
+                &replay_payload_with_indexes(indexes),
+            );
+            assert!(
+                matches!(&decoded, Err(err) if err.to_string().contains("not strictly ascending")),
+                "indexes {indexes:?} must be refused",
+            );
+        }
+    }
+
+    #[test]
+    fn replay_decoder_keeps_noncontiguous_transactions_in_block_order() -> TestOutcome {
+        let decoded =
+            super::ReplayBlockCommitments::from_shielded_payload(&replay_payload_with_indexes(&[
+                0, 3, 7,
+            ]))?;
+        assert_eq!(decoded.sapling, vec![[0; 32], [3; 32], [7; 32]]);
+        assert!(decoded.orchard.is_empty() && decoded.ironwood.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn verified_range_cache_evicts_by_bytes_and_skips_oversized_entries() {
         let cache = super::RangeCache::new(5);
