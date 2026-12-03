@@ -755,7 +755,20 @@ mod tests {
         let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
             zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
         );
-        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        let schedule = zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashRegtest,
+            zinder_testkit::sample_regtest_upgrade_activations()
+                .activations()
+                .iter()
+                .zip(1..)
+                .map(
+                    |(activation, height)| zinder_core::NetworkUpgradeActivation {
+                        activation_height: BlockHeight::new(height),
+                        ..activation.clone()
+                    },
+                )
+                .collect(),
+        )?;
         let reader_cfg =
             PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
         assert!(matches!(
@@ -766,6 +779,7 @@ mod tests {
         let config = zinder_postgres::PostgresWriterConfig::new(pool, blobs, "mempool-tip");
         let mut writer = build_slot_store(config, &schedule).await?;
         let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
+        verify_stale_mempool_lookup(&writer, &reader, opening.clone(), &schedule).await?;
         verify_mempool_tip_transition(&mut writer, &reader, opening, &schedule).await?;
         verify_mempool_stream_during_reorg(&mut writer, &reader, &schedule).await?;
         verify_mempool_stream_during_pagination(&mut writer, &reader, &schedule).await?;
@@ -775,6 +789,74 @@ mod tests {
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;
         driver.abort();
+        Ok(())
+    }
+
+    async fn verify_stale_mempool_lookup(
+        writer: &zinder_postgres::PostgresCanonicalWriter,
+        reader: &PgCanonicalReader,
+        opening: PostgresCanonicalSnapshot,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        use serde_json::json;
+        use zinder_core::wire::{encode_branch_id_hex, encode_rpc_block_hash_hex};
+        use zinder_proto::compat::lightwalletd::{
+            TxFilter, compact_tx_streamer_server::CompactTxStreamer,
+        };
+
+        use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+        let upgrades: serde_json::Map<_, _> = schedule
+            .activations()
+            .iter()
+            .map(|activation| {
+                (
+                    encode_branch_id_hex(activation.branch_id),
+                    json!({
+                        "name": activation.name,
+                        "activationheight": activation.activation_height.value(),
+                        "status": "active",
+                    }),
+                )
+            })
+            .collect();
+        let tip_hash = encode_rpc_block_hash_hex(opening.chain_epoch().visible_tip_hash);
+        let node = JsonRpcTestServer::start([
+            method("rpc.discover").reply_with(|_| {
+                RpcReply::result(json!({"methods": [{"name": "sendrawtransaction"}]}))
+            }),
+            method("getblockchaininfo")
+                .reply_with(move |_| RpcReply::result(json!({"upgrades": upgrades}))),
+            method("getblockhash").reply_with(move |_| RpcReply::result(json!(tip_hash))),
+        ])?;
+
+        let mempool = writer.open_mempool_writer().await?;
+        mempool.refresh_heartbeat().await?;
+        let cancel = CancellationToken::new();
+        let (surface, poller) =
+            PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
+        let (_tip_tx, tip_rx) = watch::channel(opening.chain_epoch().id.value());
+        let adapter = fixture_mempool_adapter(opening, surface, tip_rx, &node.url())?;
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            adapter.get_transaction(tonic::Request::new(TxFilter {
+                hash: vec![0x99; 32],
+                ..TxFilter::default()
+            })),
+        )
+        .await;
+        cancel.cancel();
+        poller.await?;
+        let Err(status) = response? else {
+            return Err(eyre::eyre!(
+                "an uncertified mempool cannot settle a canonical miss"
+            ));
+        };
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(
+            status.message().contains("awaiting certification"),
+            "{status}"
+        );
         Ok(())
     }
 
@@ -1015,14 +1097,28 @@ mod tests {
         use zinder_proto::compat::lightwalletd::{
             Empty, compact_tx_streamer_server::CompactTxStreamer,
         };
+        Ok(
+            fixture_mempool_adapter(opening, surface, tip_rx, "http://127.0.0.1:1")?
+                .get_mempool_stream(tonic::Request::new(Empty {}))
+                .await?
+                .into_inner(),
+        )
+    }
+
+    fn fixture_mempool_adapter(
+        opening: PostgresCanonicalSnapshot,
+        surface: PostgresMempoolSurface,
+        tip_rx: watch::Receiver<u64>,
+        node_endpoint: &str,
+    ) -> eyre::Result<LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>> {
         let node = ZebraJsonRpcSource::new(
             opening.chain_epoch().network,
-            "http://127.0.0.1:1",
+            node_endpoint,
             zinder_source::NodeAuth::None,
             Duration::from_secs(1),
         )?;
         let slot = CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(opening)));
-        let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+        Ok(LightwalletdGrpcAdapter::for_light_wallet(
             slot,
             node,
             Duration::from_secs(1),
@@ -1030,11 +1126,7 @@ mod tests {
             ForwardedReadLimit::default(),
         )
         .with_mempool_surface(Arc::new(surface))
-        .with_tip_change_watcher(Arc::new(WatchTipChangeWatcher::new(tip_rx)));
-        Ok(adapter
-            .get_mempool_stream(tonic::Request::new(Empty {}))
-            .await?
-            .into_inner())
+        .with_tip_change_watcher(Arc::new(WatchTipChangeWatcher::new(tip_rx))))
     }
 
     async fn build_slot_store(

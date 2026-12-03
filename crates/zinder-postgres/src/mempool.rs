@@ -2,6 +2,7 @@
 
 use std::{future::Future, num::NonZeroU32, sync::Arc, time::Duration};
 
+use tokio::{sync::Mutex, time::Instant};
 use tokio_postgres::types::Type;
 use zinder_core::{ChainEpochId, MempoolEntry, Network, TransactionId};
 use zinder_store::{
@@ -67,6 +68,7 @@ pub struct PostgresMempoolReader {
     network: Network,
     cursor_auth_key: [u8; 32],
     store_generation: Arc<str>,
+    tip_certification: Arc<TipCertificationWait>,
 }
 
 impl PostgresMempoolReader {
@@ -122,12 +124,12 @@ impl PostgresMempoolReader {
             })
             .await?;
 
-        Ok(Self {
+        Ok(Self::from_admitted(
             pool,
-            network: config.expected_network,
-            cursor_auth_key: key,
+            config.expected_network,
+            key,
             store_generation,
-        })
+        ))
     }
 
     /// Wraps an already-admitted [`PostgresClientPool`], cursor key, and store generation.
@@ -143,6 +145,7 @@ impl PostgresMempoolReader {
             network,
             cursor_auth_key,
             store_generation,
+            tip_certification: Arc::default(),
         }
     }
 
@@ -253,14 +256,18 @@ impl PostgresMempoolReader {
         })
     }
 
-    /// Reads the first snapshot page, allowing a live writer up to five seconds
-    /// to certify the visible tip. Dropping the future cancels the wait.
+    /// Reads the first snapshot page, waiting for certification only within
+    /// five seconds of the visible epoch's creation.
     pub async fn snapshot_page_waiting_for_tip(
         &self,
         max_entries: NonZeroU32,
         max_encoded_bytes: usize,
     ) -> Result<PostgresMempoolSnapshotPage, PostgresStoreError> {
-        wait_for_tip_certification(|| self.snapshot_page(None, max_entries, max_encoded_bytes))
+        self.tip_certification
+            .read(
+                || self.observe_tip_certification(),
+                || self.snapshot_page(None, max_entries, max_encoded_bytes),
+            )
             .await
     }
 
@@ -288,7 +295,7 @@ impl PostgresMempoolReader {
                  AND event.event_sequence = state.latest_sequence AND state.latest_sequence > 0
              UNION ALL
              SELECT pending.transaction_id, pending.entry_bytes,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
              FROM state CROSS JOIN LATERAL (
                  SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx
                  WHERE state.alive AND state.network = $3 AND state.certified
@@ -337,12 +344,46 @@ impl PostgresMempoolReader {
     }
 
     /// Looks up a transaction in a live snapshot certified for the visible tip,
-    /// waiting up to five seconds for certification during an ordinary tip transition.
+    /// waiting for certification only within five seconds of the visible epoch's creation.
     pub async fn transaction_lookup(
         &self,
         txid: TransactionId,
     ) -> Result<PostgresMempoolTransactionLookup, PostgresStoreError> {
-        wait_for_tip_certification(|| self.transaction_lookup_once(txid)).await
+        self.tip_certification
+            .read(
+                || self.observe_tip_certification(),
+                || self.transaction_lookup_once(txid),
+            )
+            .await
+    }
+
+    async fn observe_tip_certification(&self) -> Result<Option<Instant>, PostgresStoreError> {
+        let schema = self.pool.schema_name();
+        let sql = live_mempool_state_sql(schema, 1);
+        let started_at = Instant::now();
+        let rows = self
+            .pool
+            .read_typed(
+                "observing postgres mempool tip certification",
+                &sql,
+                &[
+                    (&self.cursor_auth_key.as_slice(), Type::BYTEA),
+                    (&self.store_generation.as_ref(), Type::TEXT),
+                ],
+            )
+            .await?;
+        let row = rows.first().ok_or(PostgresStoreError::MempoolUnavailable)?;
+        let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.network);
+        match decode_live_mempool_state(row, expected_net, 0)?.require_snapshot(None) {
+            Ok(()) => Ok(None),
+            Err(PostgresStoreError::MempoolTipCertificationPending) => {
+                let remaining_ms: i64 = row.get("tip_wait_remaining_ms");
+                Ok(Some(
+                    started_at + Duration::from_millis(remaining_ms.cast_unsigned()),
+                ))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn transaction_lookup_once(
@@ -528,30 +569,84 @@ impl PostgresMempoolReader {
     }
 }
 
-async fn wait_for_tip_certification<T, Read>(
-    mut read: impl FnMut() -> Read,
-) -> Result<T, PostgresStoreError>
-where
-    Read: Future<Output = Result<T, PostgresStoreError>>,
-{
-    let first_page = read().await;
-    if !matches!(
-        first_page,
-        Err(PostgresStoreError::MempoolTipCertificationPending)
-    ) {
-        return first_page;
-    }
-    tokio::time::timeout(MEMPOOL_TIP_TRANSITION_READ_WAIT, async {
-        loop {
-            tokio::time::sleep(MEMPOOL_TIP_TRANSITION_POLL_INTERVAL).await;
-            match read().await {
-                Err(PostgresStoreError::MempoolTipCertificationPending) => {}
-                outcome => return outcome,
-            }
+#[derive(Debug, Default)]
+struct TipCertificationWait {
+    observation: Mutex<Option<TipCertificationObservation>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TipCertificationObservation {
+    next_poll: Instant,
+    pending_until: Option<Instant>,
+}
+
+impl TipCertificationWait {
+    async fn observe<Probe>(
+        &self,
+        probe: &(impl Fn() -> Probe + Sync),
+    ) -> Result<TipCertificationObservation, PostgresStoreError>
+    where
+        Probe: Future<Output = Result<Option<Instant>, PostgresStoreError>> + Send,
+    {
+        // Hold the lock only through a status read. The elected caller can be
+        // cancelled, and other waiters can then take over without a background task.
+        let mut cached = self.observation.lock().await;
+        if let Some(observation) = *cached
+            && observation.next_poll > Instant::now()
+        {
+            return Ok(observation);
         }
-    })
-    .await
-    .unwrap_or(first_page)
+
+        let pending_until = probe().await?;
+        let observation = TipCertificationObservation {
+            next_poll: Instant::now() + MEMPOOL_TIP_TRANSITION_POLL_INTERVAL,
+            pending_until,
+        };
+        *cached = Some(observation);
+        drop(cached);
+        Ok(observation)
+    }
+
+    async fn read<T, Probe, Read>(
+        &self,
+        probe: impl Fn() -> Probe + Send + Sync,
+        read: impl Fn() -> Read + Send,
+    ) -> Result<T, PostgresStoreError>
+    where
+        Probe: Future<Output = Result<Option<Instant>, PostgresStoreError>> + Send,
+        Read: Future<Output = Result<T, PostgresStoreError>> + Send,
+    {
+        let mut observation = self.observe(&probe).await?;
+        let mut wait_deadline = None;
+        loop {
+            if observation.pending_until.is_none() {
+                // SQL still verifies store identity and certification at the payload read.
+                let outcome = match wait_deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, read())
+                        .await
+                        .unwrap_or(Err(PostgresStoreError::MempoolTipCertificationPending)),
+                    None => read().await,
+                };
+                match outcome {
+                    Err(PostgresStoreError::MempoolTipCertificationPending) => {}
+                    outcome => return outcome,
+                }
+            }
+
+            let now = Instant::now();
+            let deadline = *wait_deadline.get_or_insert(now + MEMPOOL_TIP_TRANSITION_READ_WAIT);
+            let deadline = observation.pending_until.unwrap_or(deadline).min(deadline);
+            if now >= deadline {
+                return Err(PostgresStoreError::MempoolTipCertificationPending);
+            }
+            observation = tokio::time::timeout_at(deadline, async {
+                tokio::time::sleep_until(observation.next_poll).await;
+                self.observe(&probe).await
+            })
+            .await
+            .map_err(|_| PostgresStoreError::MempoolTipCertificationPending)??;
+        }
+    }
 }
 
 struct LiveMempoolState {
@@ -615,6 +710,7 @@ async fn read_live_mempool_state(
 fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
     let generation = store_generation_sql(schema);
     let generation_param = key_param + 1;
+    let wait_ms = MEMPOOL_TIP_TRANSITION_READ_WAIT.as_millis();
     format!(
         "SELECT m.latest_sequence, m.oldest_retained_sequence, m.network, \
                 (m.heartbeat_expires_at > clock_timestamp()) AS alive, \
@@ -627,7 +723,9 @@ fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
                      THEN EXISTS (SELECT 1 FROM {schema}.chain_event chain \
                                   WHERE chain.event_sequence = s.visible_event_sequence \
                                     AND chain.event_kind = {EVENT_KIND_REVERTED}) \
-                     ELSE FALSE END AS tip_reverted \
+                     ELSE FALSE END AS tip_reverted, \
+                LEAST({wait_ms}, GREATEST(0, s.epoch_created_at_ms \
+                    - EXTRACT(EPOCH FROM clock_timestamp()) * 1000 + {wait_ms}))::INT8 AS tip_wait_remaining_ms \
          FROM {schema}.store_metadata s \
          LEFT JOIN {schema}.mempool_writer_state m ON m.id = 1 \
          WHERE s.id = 1 AND s.ready \
@@ -784,54 +882,67 @@ const fn snapshot_cursor_error(_: StreamCursorError) -> PostgresStoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::{pending, ready};
-    use tokio::time::Instant;
+    use std::{
+        future::{pending, ready},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::task::JoinSet;
 
     #[tokio::test(start_paused = true)]
-    async fn tip_wait_retries_only_pending_certification() {
-        for pending_reads in [0, 1] {
+    async fn concurrent_waiters_share_certification_reads() {
+        for waiters in [1, 200] {
+            let wait = Arc::new(TipCertificationWait::default());
             let start = Instant::now();
-            let mut reads = 0;
-            let outcome = wait_for_tip_certification(|| {
-                reads += 1;
-                ready(Err::<(), _>(if reads <= pending_reads {
-                    PostgresStoreError::MempoolTipCertificationPending
-                } else {
-                    PostgresStoreError::MempoolUnavailable
-                }))
-            })
-            .await;
-            assert!(matches!(
-                outcome,
-                Err(PostgresStoreError::MempoolUnavailable)
-            ));
-            assert_eq!(reads, pending_reads + 1);
-            assert_eq!(
-                start.elapsed(),
-                MEMPOOL_TIP_TRANSITION_POLL_INTERVAL * pending_reads
-            );
+            let deadline = start + MEMPOOL_TIP_TRANSITION_READ_WAIT;
+            let probes = Arc::new(AtomicUsize::new(0));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let mut requests = JoinSet::new();
+            for _ in 0..waiters {
+                let (wait, probes, reads) =
+                    (Arc::clone(&wait), Arc::clone(&probes), Arc::clone(&reads));
+                requests.spawn(async move {
+                    wait.read(
+                        || async {
+                            probes.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            let still_pending =
+                                start.elapsed() < MEMPOOL_TIP_TRANSITION_POLL_INTERVAL * 3;
+                            Ok(still_pending.then_some(deadline))
+                        },
+                        || {
+                            reads.fetch_add(1, Ordering::Relaxed);
+                            ready(Ok(()))
+                        },
+                    )
+                    .await
+                });
+            }
+            while let Some(outcome) = requests.join_next().await {
+                assert!(matches!(outcome, Ok(Ok(()))));
+            }
+            assert_eq!(probes.load(Ordering::Relaxed), 4);
+            assert_eq!(reads.load(Ordering::Relaxed), waiters);
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn tip_wait_bounds_in_flight_reads() {
+    async fn tip_wait_ends_at_the_visible_epoch_deadline() {
         let start = Instant::now();
-        let mut first = true;
-        let outcome = wait_for_tip_certification(|| {
-            let first = std::mem::take(&mut first);
-            async move {
-                if first {
-                    Err(PostgresStoreError::MempoolTipCertificationPending)
-                } else {
-                    pending::<Result<(), PostgresStoreError>>().await
-                }
-            }
-        })
-        .await;
-        assert!(matches!(
-            outcome,
-            Err(PostgresStoreError::MempoolTipCertificationPending)
-        ));
-        assert_eq!(start.elapsed(), MEMPOOL_TIP_TRANSITION_READ_WAIT);
+        let remaining = Duration::from_millis(100);
+        let wait = TipCertificationWait::default();
+        for _ in 0..2 {
+            let outcome = wait
+                .read(
+                    || ready(Ok(Some(start + remaining))),
+                    pending::<Result<(), PostgresStoreError>>,
+                )
+                .await;
+            assert!(matches!(
+                outcome,
+                Err(PostgresStoreError::MempoolTipCertificationPending)
+            ));
+            assert_eq!(start.elapsed(), remaining);
+        }
     }
 }

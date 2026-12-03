@@ -863,7 +863,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
                 block: block4,
                 subtree_roots: Vec::new(),
                 settled_tip,
-                created_at: UnixTimestampMillis::new(1_700_000_001_000),
+                created_at: UnixTimestampMillis::now(),
             },
             &activations,
         )
@@ -2883,13 +2883,12 @@ async fn verify_mempool_publication_gap(
     ));
     let mut new_writer = rebuilt.open_mempool_writer().await?;
     assert!(current.live_heartbeat_age().await?.is_some());
-    let lookup = current.transaction_lookup(txid);
-    tokio::pin!(lookup);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut lookup)
-            .await
-            .is_err()
-    );
+    let lookup =
+        tokio::time::timeout(Duration::from_secs(1), current.transaction_lookup(txid)).await?;
+    assert!(matches!(
+        lookup,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
+    ));
     assert!(matches!(
         current.events_after(None, NonZeroU32::MIN).await,
         Err(PostgresStoreError::MempoolTipCertificationPending)
@@ -2901,10 +2900,6 @@ async fn verify_mempool_publication_gap(
             rebuilt.event_fence().visible_tip(),
         )
         .await?;
-    assert!(matches!(
-        lookup.await?,
-        PostgresMempoolTransactionLookup::Pending(_)
-    ));
     Ok(txid)
 }
 
