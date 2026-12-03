@@ -53,7 +53,7 @@ use crate::reader_segments::{
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
 
-const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = 256;
+const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = usize::MAX;
 
 /// Configuration for opening [`PostgresCanonicalReader`].
 #[derive(Clone, Debug)]
@@ -68,7 +68,9 @@ pub struct PostgresReaderConfig {
     pub require_raw_blobs: bool,
     /// Minimum canonical reorg retention window required at admission.
     pub min_reorg_window_blocks: u32,
-    /// Bounded in-memory cache capacity for admitted segment indexes per segment kind.
+    /// Optional entry ceiling per segment kind, in addition to the reader's byte budget.
+    ///
+    /// Defaults to no entry ceiling. A value of zero retains one entry per kind.
     pub index_cache_entries: usize,
 }
 
@@ -171,6 +173,7 @@ pub async fn probe_ready_store_summary(
         pool.schema_name(),
         expected_network,
         zinder_core::wire::encode_zinder_native_chain_name(expected_network),
+        None,
     )
     .await?;
     if !state.ready {
@@ -200,11 +203,46 @@ pub async fn probe_ready_store_summary(
     ))
 }
 
+struct SettledSegmentCatalog {
+    sealed_tip: i64,
+    descriptors: Vec<SettledSegmentDescriptor>,
+}
+
+impl Default for SettledSegmentCatalog {
+    fn default() -> Self {
+        Self {
+            sealed_tip: -1,
+            descriptors: Vec::new(),
+        }
+    }
+}
+
+impl SettledSegmentCatalog {
+    fn historical_plan(&self, range: BlockHeightRange) -> Option<CompactReadPlan> {
+        let newest = self.descriptors.last()?;
+        if range.end >= newest.start_height {
+            return None;
+        }
+        let first = self
+            .descriptors
+            .partition_point(|desc| desc.end_height < range.start);
+        let end = self
+            .descriptors
+            .partition_point(|desc| desc.start_height <= range.end);
+        Some((
+            newest.end_height,
+            self.descriptors[first..end].to_vec(),
+            Vec::new(),
+        ))
+    }
+}
+
 struct PostgresCanonicalShared {
     pool: PostgresClientPool,
     blob_store: Arc<dyn SegmentBlobStore>,
     index_cache: Arc<SegmentIndexCache>,
     warmed_segment: Arc<tokio::sync::Mutex<i64>>,
+    catalog: tokio::sync::Mutex<Arc<SettledSegmentCatalog>>,
     tail_cache_store_id: u64,
     network: Network,
     raw_blob_retention: RawBlobRetention,
@@ -250,8 +288,14 @@ impl PostgresCanonicalReader {
             return Err(PostgresStoreError::StoreNotReady { schema });
         }
 
-        let init =
-            load_admitted_state(&pool, &schema, config.expected_network, expected_net).await?;
+        let init = load_admitted_state(
+            &pool,
+            &schema,
+            config.expected_network,
+            expected_net,
+            Some(Arc::default()),
+        )
+        .await?;
         if !init.ready {
             return Err(PostgresStoreError::StoreNotReady { schema });
         }
@@ -270,8 +314,9 @@ impl PostgresCanonicalReader {
         let shared = Arc::new(PostgresCanonicalShared {
             pool,
             blob_store: config.blob_store,
-            index_cache: Arc::new(SegmentIndexCache::new(config.index_cache_entries.max(1))),
-            warmed_segment: Arc::default(),
+            index_cache: Arc::new(SegmentIndexCache::new(config.index_cache_entries)),
+            warmed_segment: Arc::new(tokio::sync::Mutex::new(-1)),
+            catalog: tokio::sync::Mutex::new(Arc::clone(&init.catalog)),
             tail_cache_store_id: NEXT_TAIL_CACHE_STORE_ID.fetch_add(1, Ordering::Relaxed),
             network: config.expected_network,
             raw_blob_retention: init.raw_blob_retention,
@@ -283,6 +328,7 @@ impl PostgresCanonicalReader {
             cursor_auth_key: init.cursor_auth_key,
         });
         let snapshot = PostgresCanonicalSnapshot {
+            catalog: init.catalog,
             shared: Arc::clone(&shared),
             chain_epoch: init.fence_status.epoch,
             event_fence: init.fence_status.fence,
@@ -299,11 +345,13 @@ impl PostgresCanonicalReader {
     ) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError> {
         let schema = self.shared.pool.schema_name().to_owned();
         let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.shared.network);
+        let mut catalog = self.shared.catalog.lock().await;
         let state = load_admitted_state(
             &self.shared.pool,
             &schema,
             self.shared.network,
             expected_net,
+            Some(Arc::clone(&catalog)),
         )
         .await?;
         if !state.ready {
@@ -320,7 +368,12 @@ impl PostgresCanonicalReader {
                 state.reorg_window_blocks, self.shared.min_reorg_window_blocks
             )));
         }
+        if state.catalog.sealed_tip >= catalog.sealed_tip {
+            *catalog = Arc::clone(&state.catalog);
+        }
+        drop(catalog);
         let snapshot = PostgresCanonicalSnapshot {
+            catalog: state.catalog,
             shared: Arc::clone(&self.shared),
             chain_epoch: state.fence_status.epoch,
             event_fence: state.fence_status.fence,
@@ -346,6 +399,7 @@ impl PostgresCanonicalReader {
 #[derive(Clone)]
 pub struct PostgresCanonicalSnapshot {
     shared: Arc<PostgresCanonicalShared>,
+    catalog: Arc<SettledSegmentCatalog>,
     chain_epoch: ChainEpoch,
     event_fence: CanonicalEventFence,
     activation_schedule: Option<CanonicalActivationSchedule>,
@@ -1904,45 +1958,29 @@ impl PostgresCanonicalSnapshot {
     }
 
     async fn warm_segment_indexes(&self, sealed_tip: i64) -> Result<(), PostgresStoreError> {
-        let schema = self.schema();
-        let sql = format!(
-            "SELECT {SEGMENT_DESCRIPTOR_COLUMNS} FROM {schema}.settled_segment_catalog
-             WHERE end_height = $3"
-        );
-        let rows = self
-            .read_pinned(
-                "loading newest sealed segment",
-                &sql,
-                &[(&sealed_tip, Type::INT8)],
-            )
-            .await?;
-        let row = rows
-            .first()
-            .filter(|row| row.get::<_, Option<i64>>("end_height").is_some());
-        let Some(row) = row else {
+        let Some(desc) = self
+            .catalog
+            .descriptors
+            .last()
+            .filter(|desc| i64::from(desc.end_height.value()) == sealed_tip)
+        else {
             return Ok(());
         };
-        let desc = parse_segment_descriptor_row(row)?;
         let shared = &self.shared;
         let cache = &shared.index_cache;
         let store = shared.blob_store.as_ref();
         let network = shared.network;
         tokio::try_join!(
-            async {
-                cache
-                    .shielded_index(store, network, &desc)
-                    .await
-                    .map(|_| ())
-            },
+            async { cache.shielded_index(store, network, desc).await.map(|_| ()) },
             async {
                 if desc.supplement_pin(network).is_some() {
-                    let _ = cache.supplement_index(store, network, &desc).await?;
+                    let _ = cache.supplement_index(store, network, desc).await?;
                 }
                 Ok(())
             },
             async {
                 if desc.raw_block_pin().is_some() {
-                    let _ = cache.raw_block_index(store, network, &desc).await?;
+                    let _ = cache.raw_block_index(store, network, desc).await?;
                 }
                 Ok(())
             },
@@ -1951,6 +1989,20 @@ impl PostgresCanonicalSnapshot {
     }
 
     async fn load_compact_read_plan(
+        &self,
+        target: CompactReadTarget,
+    ) -> Result<(Option<BlockHeight>, CompactReadPlan), PostgresStoreError> {
+        // A later catalog can only extend this immutable prefix. Keep the newest
+        // segment on the SQL path because it may still overlap the live tail.
+        if let CompactReadTarget::Range(range) = target
+            && let Some(plan) = self.catalog.historical_plan(range)
+        {
+            return Ok((Some(range.start), plan));
+        }
+        self.query_compact_read_plan(target).await
+    }
+
+    async fn query_compact_read_plan(
         &self,
         target: CompactReadTarget,
     ) -> Result<(Option<BlockHeight>, CompactReadPlan), PostgresStoreError> {
@@ -2284,6 +2336,7 @@ fn encode_live_unary_compact_block(
 
 struct AdmittedStoreState {
     sealed_tip: i64,
+    catalog: Arc<SettledSegmentCatalog>,
     ready: bool,
     raw_blob_retention: RawBlobRetention,
     reorg_window_blocks: u32,
@@ -2300,9 +2353,11 @@ async fn load_admitted_state(
     schema: &str,
     expected_network: Network,
     expected_net_name: &'static str,
+    catalog: Option<Arc<SettledSegmentCatalog>>,
 ) -> Result<AdmittedStoreState, PostgresStoreError> {
     let schema_owned = schema.to_owned();
     pool.with_read_transaction("reading postgres canonical admission state", move |txn| {
+        let catalog = catalog.clone();
         Box::pin(async move {
             let meta_sql = format!(
                 "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
@@ -2315,7 +2370,7 @@ async fn load_admitted_state(
                         GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - updated_at)) * 1000.0)::FLOAT8, \
                         sequence_digest_version, sequence_block_count, sequence_digest, \
                         history_predecessor_timestamp, history_predecessor_seed, \
-                        (SELECT COALESCE(MAX(end_height), 0) FROM {schema_owned}.settled_segment_catalog) \
+                        (SELECT COALESCE(MAX(end_height), -1) FROM {schema_owned}.settled_segment_catalog) \
                             AS sealed_tip \
                  FROM {schema_owned}.store_metadata WHERE id = 1"
             );
@@ -2332,10 +2387,55 @@ async fn load_admitted_state(
             })?;
             let decoded =
                 decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
-            Ok((txn, build_admitted_store_state(decoded, fence, row.get("sealed_tip"))))
+            let sealed_tip = row.get("sealed_tip");
+            let mut state = build_admitted_store_state(decoded, fence, sealed_tip);
+            if state.ready && let Some(catalog) = catalog {
+                state.catalog = refresh_segment_catalog(&txn, &schema_owned, catalog, sealed_tip).await?;
+            }
+            Ok((txn, state))
         })
     })
     .await
+}
+
+async fn refresh_segment_catalog(
+    txn: &Transaction<'_>,
+    schema: &str,
+    catalog: Arc<SettledSegmentCatalog>,
+    sealed_tip: i64,
+) -> Result<Arc<SettledSegmentCatalog>, PostgresStoreError> {
+    match sealed_tip.cmp(&catalog.sealed_tip) {
+        std::cmp::Ordering::Equal => return Ok(catalog),
+        std::cmp::Ordering::Less => {
+            let end = catalog
+                .descriptors
+                .partition_point(|desc| i64::from(desc.end_height.value()) <= sealed_tip);
+            return Ok(Arc::new(SettledSegmentCatalog {
+                sealed_tip,
+                descriptors: catalog.descriptors[..end].to_vec(),
+            }));
+        }
+        std::cmp::Ordering::Greater => {}
+    }
+    let sql = format!(
+        "SELECT {SEGMENT_DESCRIPTOR_COLUMNS} FROM {schema}.settled_segment_catalog
+         WHERE end_height > $1 AND end_height <= $2 ORDER BY start_height"
+    );
+    let rows = txn
+        .query_typed(
+            &sql,
+            &[(&catalog.sealed_tip, Type::INT8), (&sealed_tip, Type::INT8)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("refreshing settled segment catalog", &err))?;
+    let mut descriptors = catalog.descriptors.clone();
+    for row in &rows {
+        descriptors.push(parse_segment_descriptor_row(row)?);
+    }
+    Ok(Arc::new(SettledSegmentCatalog {
+        sealed_tip,
+        descriptors,
+    }))
 }
 
 struct DecodedAdmittedMetadata {
@@ -2585,6 +2685,7 @@ fn build_admitted_store_state(
     );
     AdmittedStoreState {
         sealed_tip,
+        catalog: Arc::default(),
         ready: meta.ready,
         raw_blob_retention: meta.raw_blob_retention,
         reorg_window_blocks: meta.reorg_window_blocks,

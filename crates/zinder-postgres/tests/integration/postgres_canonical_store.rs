@@ -12,12 +12,12 @@ use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
     ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
-    CompactBlockArtifact, CompactChainMetadata, CompactTransactionData, LockTime, MempoolEntry,
-    MempoolEvictionReason, MempoolObservation, Network, NetworkUpgradeActivations, PrivacyShape,
-    RawTransactionBytes, SerializedBytesDigest, ShieldedProtocol, StandardFee,
-    TransactionBlobArtifact, TransactionComponentCounts, TransactionIntrinsicValueBalances,
-    TransactionLocation, TransactionPublicFacts, TransactionVersion, UnixTimestampMillis,
-    UnsupportedSection, encode_canonical_block_replay,
+    CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend, CompactTransaction,
+    CompactTransactionData, LockTime, MempoolEntry, MempoolEvictionReason, MempoolObservation,
+    Network, NetworkUpgradeActivations, PrivacyShape, RawTransactionBytes, SerializedBytesDigest,
+    ShieldedProtocol, StandardFee, TransactionBlobArtifact, TransactionComponentCounts,
+    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    TransactionVersion, UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
 };
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
@@ -2007,7 +2007,35 @@ impl SegmentBlobStore for SegmentRangeProbe {
 async fn build_prefetch_baseline(env: &PostgresTestEnv) -> Result<(Network, Vec<SegmentBlobKey>)> {
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let blocks = build_synthetic_chain(network, 8, 21, false);
+    let mut blocks = build_synthetic_chain(network, 8, 21, false);
+    for block in &mut blocks {
+        let compact = &block.compact_block;
+        let txid = make_tx_id(compact.height().value(), 21);
+        block.compact_block = CompactBlockArtifact::new(
+            BlockId::new(compact.height(), compact.block_hash()),
+            compact.previous_block_hash(),
+            compact.time(),
+            vec![CompactTransaction {
+                index: 0,
+                transaction_id: txid,
+                data: CompactTransactionData {
+                    sapling_spends: vec![CompactSaplingSpend {
+                        nullifier: [u8::try_from(compact.height().value())?; 32],
+                    }],
+                    ..CompactTransactionData::default()
+                },
+            }],
+            compact.chain_metadata(),
+        )?;
+        let mut facts = CanonicalTransactionFactsBuilder::sample(txid, &[0]);
+        facts.public_facts.counts.sapling_spend_count = 1;
+        block.facts.transactions.push(facts);
+        block.replay_envelope = encode_canonical_block_replay(
+            &block.facts,
+            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockFactsDigestVersion::V1,
+        );
+    }
     let tip = BlockId::new(BlockHeight::new(8), blocks[7].facts.block_header.block_hash);
     let plan = CanonicalStoreBuildPlan::complete(
         &activations,
@@ -2132,7 +2160,36 @@ async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<
         .await?
         .ok_or_else(|| eyre!("missing first settled block"))?;
     assert_eq!(encoded_heights(first)?, vec![1]);
+    assert_historical_plan_skips_sql(&env, &snap, request).await?;
     env.cleanup().await
+}
+
+async fn assert_historical_plan_skips_sql(
+    env: &PostgresTestEnv,
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    request: EncodedCompactBlockRangeRequest,
+) -> Result<()> {
+    let (client, conn) = tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(conn);
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {}.settled_segment_catalog RENAME TO unavailable_catalog",
+            env.schema_name,
+        ))
+        .await?;
+    let history = snapshot
+        .encoded_compact_block_range_up_to(request, None)
+        .await?;
+    assert_eq!(
+        encoded_heights(history.ok_or_else(|| eyre!("missing historical range"))?)?,
+        vec![1, 2, 3, 4, 5, 6]
+    );
+    assert!(matches!(
+        snapshot.encoded_compact_block_range_up_to(encoded_range_request(7, HeightOrder::Ascending), None).await,
+        Err(PostgresStoreError::Sql { code: Some(code), .. }) if code == "42P01"
+    ));
+    driver.abort();
+    Ok(())
 }
 
 async fn assert_prefetch_cancels(
@@ -2150,7 +2207,7 @@ async fn assert_prefetch_cancels(
             }
         }) => overlap?,
     }
-    assert!(probe.calls[0].load(Ordering::SeqCst) >= 3);
+    assert_eq!(probe.calls[0].load(Ordering::SeqCst), 3);
     assert_eq!(probe.calls[1].load(Ordering::SeqCst), 1);
     assert_eq!(probe.calls[2].load(Ordering::SeqCst), 0);
     cancel.store(true, Ordering::SeqCst);

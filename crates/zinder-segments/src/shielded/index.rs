@@ -108,9 +108,9 @@ impl VerifiedShieldedIndexSlice<'_> {
 
 /// Fetched byte slices supplying one [`ShieldedReadStep`] to sans-I/O decoding.
 #[derive(Clone, Debug, Default)]
-pub struct ShieldedFetchedSlab<'a> {
+pub struct ShieldedFetchedSlab<'a, B = Vec<u8>> {
     /// Raw `Slab 0` bytes for `step.slab_byte_range()`, if any.
-    pub slab_bytes: Option<Vec<u8>>,
+    pub slab_bytes: Option<B>,
     /// Authenticated on-disk index view from [`SettledShieldedSegmentIndex::authenticate_index_slice`], if needed.
     pub verified_index: Option<VerifiedShieldedIndexSlice<'a>>,
 }
@@ -129,13 +129,27 @@ impl<'a> ShieldedFetchedSlab<'a> {
     }
 }
 
+impl<'a> ShieldedFetchedSlab<'a, Bytes> {
+    /// Bundles a shared slab byte slice and optional authenticated index view.
+    #[must_use]
+    pub const fn from_shared(
+        slab_bytes: Option<Bytes>,
+        verified_index: Option<VerifiedShieldedIndexSlice<'a>>,
+    ) -> Self {
+        Self {
+            slab_bytes,
+            verified_index,
+        }
+    }
+}
+
 /// Sans-I/O request for verifying and streaming one [`ShieldedReadStep`] into
 /// an [`EncodedBlockBatcher`].
-pub struct ShieldedSlabDecodeRequest<'a> {
+pub struct ShieldedSlabDecodeRequest<'a, B = Vec<u8>> {
     /// Planned step to decode.
     pub step: &'a ShieldedReadStep,
     /// Fetched slab and index bytes matching `step`.
-    pub fetched: ShieldedFetchedSlab<'a>,
+    pub fetched: ShieldedFetchedSlab<'a, B>,
     /// Shielded pool and redaction projection to emit.
     pub selection: ShieldedProjectionSelection,
     /// Output emission order across the rows in `step`.
@@ -309,6 +323,7 @@ impl ShieldedRangePlan {
 pub struct SettledShieldedSegmentIndex {
     identity: ShieldedSegmentIdentity,
     integrity: IndexPageIntegrity,
+    reverify_payloads: bool,
     latch_failed_rows: bool,
     slab_offset: u64,
     slab_len: u32,
@@ -319,6 +334,30 @@ pub struct SettledShieldedSegmentIndex {
 }
 
 impl SettledShieldedSegmentIndex {
+    /// Authenticates the resident index and checks payload digests on every read.
+    ///
+    /// Supply subsequent index slices from the same immutable bytes admitted here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header, index, or trailer fails admission.
+    pub fn decode_index_with_resident_pages(
+        header_bytes: &[u8; HEADER_LEN],
+        index_and_trailer: &[u8],
+        expected: &ShieldedSegmentIdentity,
+        total_len: u64,
+    ) -> Result<Self, SettledShieldedSegmentError> {
+        let mut index = Self::decode_index_with_integrity(
+            header_bytes,
+            index_and_trailer,
+            expected,
+            total_len,
+            IndexPageIntegrity::ExternallyAuthenticated,
+        )?;
+        index.reverify_payloads = true;
+        Ok(index)
+    }
+
     /// Authenticates and decodes a `ZSHRNG02` header, raw `80`-byte row index, and
     /// trailing `32`-byte SHA-256 trailer in `O(index)` without reading `Slab 0`,
     /// pinning every `64`-row page with portable SHA-256 digests.
@@ -378,6 +417,7 @@ impl SettledShieldedSegmentIndex {
         Ok(Self {
             identity: *expected,
             integrity,
+            reverify_payloads: matches!(integrity, IndexPageIntegrity::PortablePageDigests),
             latch_failed_rows: true,
             slab_offset: header.slab_offset,
             slab_len,
@@ -911,7 +951,7 @@ impl SettledShieldedSegmentIndex {
         let any_unvalidated = self.rows[row_range.clone()]
             .iter()
             .any(|row| row.validation_state() != VALIDATION_VALID);
-        let index_byte_range = if !self.externally_authenticated() || any_unvalidated {
+        let index_byte_range = if self.reverify_payloads || any_unvalidated {
             Some(self.step_index_byte_range(row_range.clone())?)
         } else {
             None
@@ -1044,13 +1084,46 @@ impl SettledShieldedSegmentIndex {
         scratch: &mut ShieldedReadScratch,
         accumulator: &mut ShieldedBlocksAccumulator,
     ) -> Result<(), SettledShieldedSegmentError> {
+        let backing_bytes = request.fetched.slab_bytes.as_ref().map_or(0, Vec::capacity);
+        self.verify_and_decode_shared_slab_into_blocks(
+            ShieldedSlabDecodeRequest {
+                step: request.step,
+                fetched: ShieldedFetchedSlab::from_shared(
+                    request.fetched.slab_bytes.map(Bytes::from),
+                    request.fetched.verified_index,
+                ),
+                selection: request.selection,
+                order: request.order,
+            },
+            backing_bytes,
+            scratch,
+            accumulator,
+        )
+    }
+
+    /// Verifies and appends a slab backed by shared bytes, without copying it.
+    /// Pass the full backing allocation size for output memory accounting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on range, integrity, or framing failures.
+    pub fn verify_and_decode_shared_slab_into_blocks(
+        &self,
+        request: ShieldedSlabDecodeRequest<'_, Bytes>,
+        backing_bytes: usize,
+        scratch: &mut ShieldedReadScratch,
+        accumulator: &mut ShieldedBlocksAccumulator,
+    ) -> Result<(), SettledShieldedSegmentError> {
         let mut sink = StepOutputSink::Blocks {
             packed_out: &mut accumulator.packed_out,
             out: &mut accumulator.out,
         };
         let params = StepEmitParams {
             step: request.step,
-            slab_bytes: request.fetched.slab_bytes,
+            slab: request
+                .fetched
+                .slab_bytes
+                .map(|bytes| (bytes, backing_bytes)),
             verified_index: request.fetched.verified_index,
             selection: request.selection,
             order: request.order,
@@ -1075,7 +1148,10 @@ impl SettledShieldedSegmentIndex {
         let mut sink = StepOutputSink::Batcher(batcher);
         let params = StepEmitParams {
             step: request.step,
-            slab_bytes: request.fetched.slab_bytes,
+            slab: request.fetched.slab_bytes.map(|bytes| {
+                let capacity = bytes.capacity();
+                (Bytes::from(bytes), capacity)
+            }),
             verified_index: request.fetched.verified_index,
             selection: request.selection,
             order: request.order,
@@ -1114,14 +1190,14 @@ impl SettledShieldedSegmentIndex {
             }
         }
         let Some(expected_slab_range) = params.step.slab_byte_range else {
-            if params.slab_bytes.is_some() {
+            if params.slab.is_some() {
                 return Err(SettledShieldedSegmentError::InvalidFormat(
                     "unexpected slab buffer passed to synthesized step".to_owned(),
                 ));
             }
             return self.emit_synthesized_step(&params, scratch, sink);
         };
-        let slab_bytes = params.slab_bytes.ok_or_else(|| {
+        let (slab_bytes, alloc_len) = params.slab.ok_or_else(|| {
             SettledShieldedSegmentError::InvalidFormat(
                 "missing slab bytes for slab-backed read step".to_owned(),
             )
@@ -1135,7 +1211,7 @@ impl SettledShieldedSegmentIndex {
         emit_verified_slab_rows(
             self,
             params.step,
-            slab_bytes,
+            (slab_bytes, alloc_len),
             &mut EmitBuffers {
                 order: params.order,
                 selection: params.selection,
@@ -1186,7 +1262,7 @@ impl SettledShieldedSegmentIndex {
                 ));
             }
             let state = self.rows[idx].validation_state();
-            if !self.externally_authenticated() || state != VALIDATION_VALID {
+            if self.reverify_payloads || state != VALIDATION_VALID {
                 let index_view = verified_index.ok_or_else(|| {
                     SettledShieldedSegmentError::InvalidFormat(
                         "missing index slice for shielded frame verification".to_owned(),
@@ -1221,7 +1297,7 @@ impl SettledShieldedSegmentIndex {
             ));
         }
         let payload = &frame[FRAME_PREFIX_LEN..];
-        let need_index_checks = !self.externally_authenticated() || state != VALIDATION_VALID;
+        let need_index_checks = self.reverify_payloads || state != VALIDATION_VALID;
         if !need_index_checks {
             return Ok(());
         }
@@ -1494,7 +1570,7 @@ struct EmitBuffers<'s, 'b> {
 
 struct StepEmitParams<'a> {
     step: &'a ShieldedReadStep,
-    slab_bytes: Option<Vec<u8>>,
+    slab: Option<(Bytes, usize)>,
     verified_index: Option<VerifiedShieldedIndexSlice<'a>>,
     selection: ShieldedProjectionSelection,
     order: HeightOrder,
@@ -1554,14 +1630,14 @@ struct ShortOrProjectedRow<'a> {
 fn emit_verified_slab_rows(
     index: &SettledShieldedSegmentIndex,
     step: &ShieldedReadStep,
-    slab_bytes: Vec<u8>,
+    (slab_bytes, alloc_len): (Bytes, usize),
     buffers: &mut EmitBuffers<'_, '_>,
 ) -> Result<(), SettledShieldedSegmentError> {
     let selection = buffers.selection;
     if step.isolated_large_row && step.row_range.len() == 1 {
         let row_idx = step.row_range.start;
         if can_pass_through_zero_copy(index.rows[row_idx].pool_presence, selection) {
-            return emit_zero_copy_isolated_row(slab_bytes, buffers.sink);
+            return emit_zero_copy_isolated_row(slab_bytes, alloc_len, buffers.sink);
         }
     }
     let first_rel = index.rows[step.row_range.start].slab_rel_offset;
@@ -1597,17 +1673,15 @@ fn emit_verified_slab_rows(
 }
 
 fn emit_zero_copy_isolated_row(
-    slab_bytes: Vec<u8>,
+    slab_bytes: Bytes,
+    alloc_len: usize,
     sink: &mut StepOutputSink<'_>,
 ) -> Result<(), SettledShieldedSegmentError> {
-    let alloc_len = slab_bytes.capacity();
-    let block = EncodedBlock::from_length_prefixed_in(Bytes::from(slab_bytes), alloc_len).map_err(
-        |_| {
-            SettledShieldedSegmentError::InvalidFormat(
-                "shielded frame is not valid gRPC message".to_owned(),
-            )
-        },
-    )?;
+    let block = EncodedBlock::from_length_prefixed_in(slab_bytes, alloc_len).map_err(|_| {
+        SettledShieldedSegmentError::InvalidFormat(
+            "shielded frame is not valid gRPC message".to_owned(),
+        )
+    })?;
     match sink {
         StepOutputSink::Batcher(batcher) => {
             batcher.push_block(block);

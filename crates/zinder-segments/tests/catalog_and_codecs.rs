@@ -426,6 +426,53 @@ fn build_two_entry_catalog(
 }
 
 #[test]
+fn resident_shielded_pages_still_verify_every_slab_fetch() -> Result<()> {
+    let block = make_shielded_and_transparent_block(10)?;
+    let (fixture, identity) = build_shielded_segment(Network::ZcashMainnet, &[block])?;
+    let total_len = u64::try_from(fixture.bytes.len())?;
+    let header = ShieldedSegmentHeader::decode(&fixture.header_bytes, &identity, total_len)?;
+    let index = SettledShieldedSegmentIndex::decode_index_with_resident_pages(
+        &fixture.header_bytes,
+        slice_byte_range(&fixture.bytes, header.index_and_trailer_range()?)?,
+        &identity,
+        total_len,
+    )?;
+    let range = BlockHeightRange::inclusive(identity.start_height, identity.end_block.height);
+    let selection = ShieldedProjectionSelection::DEFAULT_SHIELDED;
+    let read = |tamper: bool| -> Result<_> {
+        let plan = index.plan_block_range(range, selection)?;
+        let step = plan.steps().first().context("missing slab step")?;
+        let rows = step
+            .index_byte_range()
+            .context("missing resident index range")?;
+        let verified = index.authenticate_index_slice(ShieldedIndexSlice::new(
+            rows.offset,
+            slice_byte_range(&fixture.bytes, rows)?,
+        ))?;
+        let mut slab = slice_byte_range(
+            &fixture.bytes,
+            step.slab_byte_range().context("missing slab range")?,
+        )?
+        .to_vec();
+        if tamper {
+            slab[5] ^= 1;
+        }
+        Ok(index.verify_and_decode_slab(
+            step,
+            ShieldedFetchedSlab::new(Some(slab), Some(verified)),
+            selection,
+            HeightOrder::Ascending,
+        ))
+    };
+    assert_eq!(read(false)??.len(), 1);
+    assert!(matches!(
+        read(true)?,
+        Err(SettledShieldedSegmentError::PayloadIntegrity(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn shielded_sans_io_plan_bounded_and_nullifier_projection() -> Result<()> {
     let b1 = make_shielded_and_transparent_block(10)?;
     let b2 = make_shielded_and_transparent_block(11)?;

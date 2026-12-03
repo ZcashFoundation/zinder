@@ -401,8 +401,12 @@ Explicit PostgreSQL read transactions apply this value with
 
 Eligible reads can use a single statement when the executing backend already
 enforces a positive timeout at or below the Zinder setting. If the backend
-fails this check, the pool falls back to explicit transactions with
-`SET LOCAL statement_timeout`.
+fails this check, the pool logs a warning and uses pipelined read
+transactions with `SET LOCAL statement_timeout`. The
+`zinder_postgres_read_transaction_fallbacks_total` counter reports each
+fallback by reason. A `backend_timeout` indicates an absent or excessive
+backend timeout. A `remaining_budget` indicates that the backend timeout
+exceeded the time left for that read attempt.
 
 Set a default for the reader login to provide that guard and to limit SQL
 executed outside explicit Zinder transactions. Replace `<reader>` with

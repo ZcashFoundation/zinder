@@ -122,6 +122,7 @@ struct PoolInner {
     acquire_timeout: Duration,
     statement_timeout: Duration,
     use_unnamed_reads: AtomicBool,
+    warned_on_read_budget_fallback: AtomicBool,
     permits: Arc<Semaphore>,
     idle: Mutex<Vec<PooledClient>>,
 }
@@ -213,6 +214,7 @@ impl PostgresClientPool {
                 acquire_timeout: config.acquire_timeout,
                 statement_timeout: config.statement_timeout,
                 use_unnamed_reads: AtomicBool::new(true),
+                warned_on_read_budget_fallback: AtomicBool::new(false),
                 permits: Arc::new(Semaphore::new(usize::from(config.max_connections.get()))),
                 idle: Mutex::new(Vec::new()),
             }),
@@ -229,6 +231,7 @@ impl PostgresClientPool {
                 acquire_timeout: self.inner.acquire_timeout,
                 statement_timeout: self.inner.statement_timeout,
                 use_unnamed_reads: AtomicBool::new(true),
+                warned_on_read_budget_fallback: AtomicBool::new(false),
                 permits: Arc::new(Semaphore::new(1)),
                 idle: Mutex::new(Vec::new()),
             }),
@@ -539,7 +542,11 @@ impl PostgresClientPool {
                 Err(err) => Err(err),
             }
         };
-        if tx_outcome.is_ok() {
+        // The transaction's Drop queues ROLLBACK before this probe. Wait for the
+        // server to finish processing it before handing the connection to another read.
+        if tx_outcome.is_ok()
+            || (deadline.is_some() && conn.client()?.batch_execute("").await.is_ok())
+        {
             conn.mark_discard_on_drop(false);
         }
         drop(conn);
@@ -636,7 +643,7 @@ impl PostgresClientPool {
         deadline: ReadDeadline,
     ) -> Result<Vec<Row>, PostgresStoreError> {
         let mut conn = self.acquire_for_read(operation, deadline).await?;
-        if self.inner.use_unnamed_reads.load(Ordering::Relaxed) {
+        let fallback_reason = if self.inner.use_unnamed_reads.load(Ordering::Relaxed) {
             let remaining = deadline.remaining(operation)?;
             let remaining_ms =
                 u64::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
@@ -666,24 +673,66 @@ impl PostgresClientPool {
                 .and_then(|row| row.get::<_, Option<bool>>(row.len() - 1))
             {
                 Some(true) => return Ok(rows),
-                Some(false) => self.inner.use_unnamed_reads.store(false, Ordering::Relaxed),
-                None => {}
+                Some(false) => {
+                    if self.inner.use_unnamed_reads.swap(false, Ordering::Relaxed) {
+                        tracing::warn!(
+                            target: "zinder::postgres",
+                            "postgres backend statement_timeout is missing or exceeds the configured limit; using pipelined read transactions"
+                        );
+                    }
+                    "backend_timeout"
+                }
+                None => {
+                    if !self
+                        .inner
+                        .warned_on_read_budget_fallback
+                        .swap(true, Ordering::Relaxed)
+                    {
+                        tracing::warn!(
+                            target: "zinder::postgres",
+                            "postgres backend statement_timeout exceeds the remaining read budget; using a pipelined read transaction"
+                        );
+                    }
+                    "remaining_budget"
+                }
             }
-        }
+        } else {
+            "backend_timeout"
+        };
 
-        let txn = self
-            .start_transaction(&mut conn, operation, Some(deadline))
-            .await?;
-        let rows = txn
-            .query_typed(statement, params)
-            .await
-            .map_err(|err| PostgresStoreError::sql(operation, &err))?;
-        txn.commit()
-            .await
-            .map_err(|err| PostgresStoreError::sql(operation, &err))?;
+        let timeout_ms = statement_timeout_ms(deadline.remaining(operation)?);
+        metrics::counter!(
+            "zinder_postgres_read_transaction_fallbacks_total", "reason" => fallback_reason
+        )
+        .increment(1);
+        Self::read_typed_in_pipeline(conn, operation, statement, params, timeout_ms).await
+    }
+
+    async fn read_typed_in_pipeline(
+        mut conn: PooledConnection,
+        operation: &'static str,
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        timeout_ms: u64,
+    ) -> Result<Vec<Row>, PostgresStoreError> {
+        conn.mark_discard_on_drop(true);
+        let client = conn.client()?;
+        let begin_sql = format!(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+             SET LOCAL statement_timeout = '{timeout_ms}ms'"
+        );
+        // First polls enqueue requests in server execution order. Drain COMMIT
+        // even on query failure, when it rolls back the failed transaction.
+        let (begin, rows, end) = tokio::join!(
+            biased;
+            client.batch_execute(&begin_sql),
+            client.query_typed(statement, params),
+            client.batch_execute("COMMIT"),
+        );
+        end.map_err(|err| PostgresStoreError::sql(operation, &err))?;
         conn.mark_discard_on_drop(false);
-        drop(conn);
-        Ok(rows)
+        begin.map_err(|err| PostgresStoreError::sql(operation, &err))?;
+        rows.map_err(|err| PostgresStoreError::sql(operation, &err))
     }
 }
 
@@ -862,6 +911,39 @@ mod tests {
             .query_typed("checking transaction timeout was local", sql, &[])
             .await?;
         assert_eq!(rows[0].get::<_, i64>(0), 0);
+        let backend_pid = |rows: &[Row]| rows[0].get::<_, i32>(0);
+        let pid = pool
+            .query_typed("checking backend", "SELECT pg_backend_pid()", &[])
+            .await?;
+        let read_error = pool
+            .read_typed("failing a pipelined read", "SELECT 1 / 0", &[])
+            .await;
+        assert!(
+            matches!(read_error, Err(PostgresStoreError::Sql { code: Some(code), .. }) if code == "22012")
+        );
+        let domain_error = pool
+            .with_read_transaction("failing a domain read", |txn| {
+                Box::pin(async move {
+                    txn.batch_execute("SELECT 1")
+                        .await
+                        .map_err(|err| PostgresStoreError::sql("test read", &err))?;
+                    Err::<(Transaction<'_>, ()), _>(PostgresStoreError::MempoolUnavailable)
+                })
+            })
+            .await;
+        assert!(matches!(
+            domain_error,
+            Err(PostgresStoreError::MempoolUnavailable)
+        ));
+        let reused = pool
+            .query_typed(
+                "checking backend reuse",
+                "SELECT pg_backend_pid(), current_setting('transaction_read_only')",
+                &[],
+            )
+            .await?;
+        assert_eq!(backend_pid(&pid), backend_pid(&reused));
+        assert_eq!(reused[0].get::<_, &str>(1), "off");
         Ok(())
     }
 

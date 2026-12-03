@@ -631,6 +631,9 @@ span in `live_tail_block` and prunes rows older than that span in the same
 transaction. Compact point and range reads use the overlap when it contains
 every requested height in the newest segment. Older heights and incomplete
 overlaps use the immutable segments. A read that crosses the boundary visits each height once.
+The reader appends newly sealed descriptors to its cached catalog when the
+sealed tip advances. Compact ranges strictly below the newest cached segment
+use that catalog without querying PostgreSQL.
 
 Fresh construction stages only the blocks it may leave unsealed in
 `live_tail_block`. It seals every full segment chunk that ends at or below
@@ -641,7 +644,10 @@ match staged sealing. Construction transactions commit with
 empty tables, and the synchronous ready commit flushes every earlier commit
 before readers see the store.
 
-Each PostgreSQL reader shares a 32 MiB FIFO cache of verified segment byte
+The reader keeps up to 100 MiB of authenticated index bytes and decoded
+descriptors across three least-recently-used caches for shielded, supplement,
+and raw-block indexes. Reads reuse the index bytes and verify fetched payloads.
+Each PostgreSQL reader also shares a 32 MiB FIFO cache of verified segment byte
 ranges across its snapshots. Concurrent fills of the same object range share
 one fetch. The reader warms the newest sealed indexes in the background on
 open and refresh. An encoded range read can fetch one upcoming segment while

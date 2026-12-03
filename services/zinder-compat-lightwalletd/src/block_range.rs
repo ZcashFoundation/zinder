@@ -320,14 +320,16 @@ pub(crate) struct BlockRangeStreamLimit {
 }
 
 const ENCODED_RANGE_READERS: usize = 16;
+const ENCODED_RANGE_CHUNK_MIN_BYTES: usize = 512 * 1024;
 
 impl BlockRangeStreamLimit {
     pub(crate) fn encoded_range_chunk_budget(&self, offered: usize) -> usize {
         let capacity = (self.max_streams.get() as usize).min(Semaphore::MAX_PERMITS);
         let active = capacity.saturating_sub(self.slots.available_permits());
         offered.min(
-            (ENCODED_RANGE_READERS * BLOCK_RANGE_CHUNK_MAX_BYTES)
-                / active.max(ENCODED_RANGE_READERS),
+            ((ENCODED_RANGE_READERS * BLOCK_RANGE_CHUNK_MAX_BYTES)
+                / active.max(ENCODED_RANGE_READERS))
+            .max(ENCODED_RANGE_CHUNK_MIN_BYTES),
         )
     }
 
@@ -1253,6 +1255,20 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn encoded_chunk_budget_has_a_floor_when_stream_slots_are_busy() -> eyre::Result<()> {
+        let capacity = NonZeroU32::new(1024).ok_or_else(|| eyre::eyre!("invalid capacity"))?;
+        let limit = BlockRangeStreamLimit::new(capacity);
+        assert_eq!(
+            limit.encoded_range_chunk_budget(usize::MAX),
+            BLOCK_RANGE_CHUNK_MAX_BYTES
+        );
+        let _busy = limit.slots.try_acquire_many(capacity.get())?;
+        assert_eq!(limit.encoded_range_chunk_budget(usize::MAX), 512 * 1024);
+        assert_eq!(limit.encoded_range_chunk_budget(256 * 1024), 256 * 1024);
+        Ok(())
     }
 
     fn view(visible_tip_height: u32) -> ChainEpoch {

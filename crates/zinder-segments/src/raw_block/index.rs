@@ -276,6 +276,7 @@ impl RawBlockTxDigestsPlan {
 pub struct SettledRawBlockSegmentIndex {
     identity: RawBlockSegmentIdentity,
     integrity: IndexPageIntegrity,
+    reverify_payloads: bool,
     slab_offset: u64,
     slab_len: u32,
     tx_table_offset: u64,
@@ -288,6 +289,36 @@ pub struct SettledRawBlockSegmentIndex {
 }
 
 impl SettledRawBlockSegmentIndex {
+    /// Returns the heap bytes retained by the decoded tables, excluding page digests.
+    #[must_use]
+    pub fn decoded_tables_heap_bytes(&self) -> usize {
+        size_of_val(self.rows.as_ref())
+    }
+
+    /// Authenticates the resident index and checks payload digests on every read.
+    ///
+    /// Supply subsequent index slices from the same immutable bytes admitted here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header, index, or trailer fails admission.
+    pub fn decode_index_with_resident_pages(
+        header_bytes: &[u8; HEADER_LEN],
+        index_and_trailer: &[u8],
+        expected: &RawBlockSegmentIdentity,
+        total_len: u64,
+    ) -> Result<Self, SettledRawBlockSegmentError> {
+        let mut index = Self::decode_index_with_integrity(
+            header_bytes,
+            index_and_trailer,
+            expected,
+            total_len,
+            IndexPageIntegrity::ExternallyAuthenticated,
+        )?;
+        index.reverify_payloads = true;
+        Ok(index)
+    }
+
     /// Authenticates and decodes a `ZSBLKB01` index using portable `64`-row and
     /// `256`-tx-entry SHA-256 page digests.
     ///
@@ -374,6 +405,7 @@ impl SettledRawBlockSegmentIndex {
         Ok(Self {
             identity: *expected,
             integrity,
+            reverify_payloads: matches!(integrity, IndexPageIntegrity::PortablePageDigests),
             slab_offset: header.slab_offset,
             slab_len,
             tx_table_offset: header.tx_table_offset,
@@ -925,8 +957,7 @@ impl SettledRawBlockSegmentIndex {
                     "fetched raw block row descriptor disagrees with admitted index".to_owned(),
                 ));
             }
-            let verify_digests = matches!(self.integrity, IndexPageIntegrity::PortablePageDigests)
-                || state != VALIDATION_VALID;
+            let verify_digests = self.reverify_payloads || state != VALIDATION_VALID;
             decode_and_verify_frame(&row_entry, frame, self.identity.codec, verify_digests)
         })();
         match decode_attempt {
