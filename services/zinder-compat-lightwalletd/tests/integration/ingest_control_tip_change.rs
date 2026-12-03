@@ -52,7 +52,8 @@ use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::SourceBlock;
 use zinder_store::RocksDbResourceBudget;
 use zinder_testkit::{
-    MockMempoolSource, MockMempoolSourceControl, MockNodeSource, sample_regtest_upgrade_activations,
+    MockMempoolSource, MockMempoolSourceControl, MockNodeSource, recompute_block_merkle_root,
+    sample_regtest_upgrade_activations,
 };
 
 use super::mempool_compat::single_block_serving_query;
@@ -634,8 +635,11 @@ fn build_parseable_chain(block_count: u32) -> eyre::Result<BTreeMap<BlockHeight,
             u8::try_from(height_value)
                 .map_err(|_| eyre::eyre!("fixture height must fit one opcode"))?,
         );
-        let block =
-            SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, raw_block_bytes)?;
+        let block = SourceBlock::from_raw_block_bytes(
+            Network::ZcashRegtest,
+            height,
+            recompute_block_merkle_root(&raw_block_bytes)?,
+        )?;
         parent_hash = block.hash;
         blocks.insert(height, block);
     }

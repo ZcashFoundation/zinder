@@ -47,7 +47,9 @@ use zinder_store::{
     MempoolEventEnvelope, MempoolEventRetentionConfig, MempoolEventRetentionStepBudget,
     RocksDbCanonicalBuilder, RocksDbResourceBudget,
 };
-use zinder_testkit::{frontier_of_size, sample_regtest_upgrade_activations};
+use zinder_testkit::{
+    frontier_of_size, recompute_block_merkle_root, sample_regtest_upgrade_activations,
+};
 
 use crate::common::construction_fixture::{
     chained_source_block, pool_commitments, shielded_transactions,
@@ -3760,8 +3762,11 @@ pub(super) fn parseable_chain(
         raw_block_bytes[COINBASE_HEIGHT_OPCODE_OFFSET] = 0x50_u8.saturating_add(
             u8::try_from(height.value()).map_err(|_| "fixture height must fit one opcode")?,
         );
-        let block =
-            SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, raw_block_bytes)?;
+        let block = SourceBlock::from_raw_block_bytes(
+            Network::ZcashRegtest,
+            height,
+            recompute_block_merkle_root(&raw_block_bytes)?,
+        )?;
         let parsed: ZebraBlock = block.raw_block_bytes.as_slice().zcash_deserialize_into()?;
         assert_eq!(
             parsed
@@ -3806,8 +3811,11 @@ pub(super) fn forked_parseable_chain(
         raw_block_bytes[COINBASE_HEIGHT_OPCODE_OFFSET] = 0x50_u8.saturating_add(
             u8::try_from(height.value()).map_err(|_| "fixture height must fit one opcode")?,
         );
-        let block =
-            SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, raw_block_bytes)?;
+        let block = SourceBlock::from_raw_block_bytes(
+            Network::ZcashRegtest,
+            height,
+            recompute_block_merkle_root(&raw_block_bytes)?,
+        )?;
         let parsed: ZebraBlock = block.raw_block_bytes.as_slice().zcash_deserialize_into()?;
         assert_eq!(
             parsed
