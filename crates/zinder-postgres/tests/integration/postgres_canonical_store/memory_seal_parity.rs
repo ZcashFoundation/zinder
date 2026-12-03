@@ -114,3 +114,61 @@ async fn memory_sealed_construction_matches_live_tail_sealing() -> Result<()> {
     }
     Ok(())
 }
+
+/// Loads the first 12 blocks of the parity chain, sealing chunks from memory, and drops the
+/// builder without publishing, as a writer crash during construction would.
+async fn abandon_construction(env: &PostgresTestEnv) -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let blocks = build_synthetic_chain(activations.network(), 23, 7, true);
+    let tip_hash = blocks
+        .last()
+        .map(|block| block.facts.block_header.block_hash)
+        .ok_or_else(|| eyre!("missing tip"))?;
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        BlockId::new(BlockHeight::new(23), tip_hash),
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(5)?,
+    )?;
+    let cfg = env.writer_config("abandoned", 4, Duration::from_secs(1));
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(cfg, plan, CURSOR_AUTH_KEY).await?;
+    let mut remaining = blocks.into_iter();
+    for _ in 0..4 {
+        let batch: Vec<CanonicalBuildBlock> = remaining.by_ref().take(3).collect();
+        builder.bulk_load_blocks(batch, Vec::new()).await?;
+    }
+    drop(builder);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn abandoned_construction_stays_unready_and_rebuilds_identically() -> Result<()> {
+    let network = sample_regtest_upgrade_activations().network();
+    let rebuilt_env = PostgresTestEnv::setup("seal_abandoned").await?;
+    abandon_construction(&rebuilt_env).await?;
+    let sealed_segments = rebuilt_env
+        .count_query("SELECT COUNT(*) FROM {schema}.settled_segment_catalog")
+        .await?;
+    assert_eq!(
+        sealed_segments, 3,
+        "the abandoned build sealed chunks from memory"
+    );
+    assert!(!probe_ready_store(&rebuilt_env.read_pool_config(), network).await?);
+
+    // Let the abandoned writer's lease expire, then construct over its rows and blobs.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let rebuilt = build_store(&rebuilt_env, 5, 23, 21).await?;
+    let rebuilt_blobs = blob_listing(&rebuilt_env)?;
+    assert!(probe_ready_store(&rebuilt_env.read_pool_config(), network).await?);
+
+    let fresh_env = PostgresTestEnv::setup("seal_fresh").await?;
+    let fresh = build_store(&fresh_env, 5, 23, 21).await?;
+    let fresh_blobs = blob_listing(&fresh_env)?;
+    assert_eq!(rebuilt, fresh);
+    assert_eq!(rebuilt_blobs, fresh_blobs);
+    rebuilt_env.cleanup().await?;
+    fresh_env.cleanup().await
+}
