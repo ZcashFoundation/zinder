@@ -272,6 +272,12 @@ pub struct SettledSupplementSegmentIndex {
 }
 
 impl SettledSupplementSegmentIndex {
+    /// Returns the heap bytes retained by the decoded tables, excluding page digests.
+    #[must_use]
+    pub fn decoded_tables_heap_bytes(&self) -> usize {
+        size_of_val(self.rows.as_ref()) + size_of_val(self.chunks.as_ref())
+    }
+
     /// Authenticates and decodes a `ZSTSUP01` index using portable `64`-row
     /// SHA-256 page digests.
     ///

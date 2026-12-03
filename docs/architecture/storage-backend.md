@@ -642,6 +642,53 @@ Compact point and range reads use the overlap when it contains every requested
 height in the newest segment. Older heights and incomplete overlaps use the
 immutable segments. A read that crosses the boundary visits each height once.
 
+The reader appends newly sealed descriptors to its cached catalog when the
+sealed tip advances. It reloads the catalog on an epoch regression or a
+discontinuity at the append boundary within the admitted generation. Compact
+ranges strictly below the newest cached segment plan from that catalog.
+
+A reader stays bound to its admitted store generation and cursor key. A
+confirmed ready replacement generation or cursor key rotation permanently
+refuses further reads and refreshes through that reader. The serving
+process exits with an admission error and the supervisor or deployment
+platform restarts it. Lightwalletd serves operational probes and reports
+syncing while it waits for a building store to become ready. Lightwalletd
+and Explorer exit during admission if the configured schema has no
+`store_metadata` relation.
+
+Send fresh admissions to the primary or to a physical standby that has
+replayed the primary's latest rebuild. An endpoint that alternates between
+the rebuilt primary and a standby still serving the previous construction
+can cause repeated exits until replay catches up.
+
+A reader records the WAL position at admission. A physical standby that
+reports a different generation remains retryably unready until it has
+replayed through that position. Once replay reaches the admission position,
+a ready replacement generation also requires restart when observed on a
+standby. Compare WAL positions only within one WAL history. Restart readers
+after failover or any timeline change, and route fresh admissions to endpoints
+that follow the same WAL history. See [PostgreSQL timelines](https://www.postgresql.org/docs/18/continuous-archiving.html#BACKUP-TIMELINES)
+and [WAL position functions](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-BACKUP).
+
+SQL-backed and cached snapshot reads check readiness, the opening tip, and
+store generation in the same PostgreSQL view as any queried data. Retained
+mempool handles check readiness, generation, and cursor key before reading.
+Mempool snapshot, point, and event reads require certification for the
+current canonical tip. During an ordinary tip change, point lookups and
+initial snapshot pages wait up to five seconds for certification. Existing
+lightwalletd streams keep waiting for the tip notification. Construction
+revokes the previous writer's mempool certification before publishing a
+replacement store. Mempool lease acquisition checks the current canonical
+owner and lease term in the same transaction.
+
+The generation combines the construction identity with the transaction ID
+(`xmin`) of its opening epoch row. Comparisons are valid within a primary
+and its physical replicas. Logical replication and dump/restore use local
+transaction IDs. A changed `xmin` requires fresh admission. Keep a publisher
+and its logical subscriber in separate reader pools.
+See [PostgreSQL system columns](https://www.postgresql.org/docs/18/ddl-system-columns.html)
+and [replication modes](https://www.postgresql.org/docs/18/logical-replication.html).
+
 Fresh construction stages only the blocks it may leave unsealed in
 `live_tail_block`. It seals every full segment chunk that ends at or below
 `build tip − reorg window` from the blocks it holds in memory, so those blocks
@@ -673,7 +720,10 @@ A construction builder stops its in-flight seal before releasing its lease. If
 the writer future is dropped, its mempool task is aborted and any remaining
 leases expire at their recorded deadlines.
 
-Each PostgreSQL reader shares a 32 MiB FIFO cache of verified segment byte
+The reader keeps up to 100 MiB of authenticated index bytes and decoded
+descriptors across three least-recently-used caches for shielded, supplement,
+and raw-block indexes. Reads reuse the index bytes and verify fetched payloads.
+Each PostgreSQL reader also shares a 32 MiB FIFO cache of verified segment byte
 ranges across its snapshots. Concurrent fills of the same object range share
 one fetch. The reader warms the newest sealed indexes in the background on
 open and refresh. An encoded range read can fetch one upcoming segment while

@@ -426,6 +426,53 @@ fn build_two_entry_catalog(
 }
 
 #[test]
+fn resident_shielded_pages_still_verify_every_slab_fetch() -> Result<()> {
+    let block = make_shielded_and_transparent_block(10)?;
+    let (fixture, identity) = build_shielded_segment(Network::ZcashMainnet, &[block])?;
+    let total_len = u64::try_from(fixture.bytes.len())?;
+    let header = ShieldedSegmentHeader::decode(&fixture.header_bytes, &identity, total_len)?;
+    let index = SettledShieldedSegmentIndex::decode_index_with_resident_pages(
+        &fixture.header_bytes,
+        slice_byte_range(&fixture.bytes, header.index_and_trailer_range()?)?,
+        &identity,
+        total_len,
+    )?;
+    let range = BlockHeightRange::inclusive(identity.start_height, identity.end_block.height);
+    let selection = ShieldedProjectionSelection::DEFAULT_SHIELDED;
+    let read = |tamper: bool| -> Result<_> {
+        let plan = index.plan_block_range(range, selection)?;
+        let step = plan.steps().first().context("missing slab step")?;
+        let rows = step
+            .index_byte_range()
+            .context("missing resident index range")?;
+        let verified = index.authenticate_index_slice(ShieldedIndexSlice::new(
+            rows.offset,
+            slice_byte_range(&fixture.bytes, rows)?,
+        ))?;
+        let mut slab = slice_byte_range(
+            &fixture.bytes,
+            step.slab_byte_range().context("missing slab range")?,
+        )?
+        .to_vec();
+        if tamper {
+            slab[5] ^= 1;
+        }
+        Ok(index.verify_and_decode_slab(
+            step,
+            ShieldedFetchedSlab::new(Some(slab), Some(verified)),
+            selection,
+            HeightOrder::Ascending,
+        ))
+    };
+    assert_eq!(read(false)??.len(), 1);
+    assert!(matches!(
+        read(true)?,
+        Err(SettledShieldedSegmentError::PayloadIntegrity(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn shielded_sans_io_plan_bounded_and_nullifier_projection() -> Result<()> {
     let b1 = make_shielded_and_transparent_block(10)?;
     let b2 = make_shielded_and_transparent_block(11)?;
@@ -595,6 +642,40 @@ fn raw_block_sans_io_verify_decode_and_tx_slice() -> Result<()> {
     ensure!(decoded_block == expected_raw[1]);
     let tx_bytes = index.verify_and_decode_tx_from_block(&tx_plan, &decoded_block, verified_txs)?;
     ensure!(tx_bytes == expected_raw[1][4..]);
+    Ok(())
+}
+
+#[test]
+fn resident_raw_block_pages_still_verify_every_slab_fetch() -> Result<()> {
+    let block = make_shielded_and_transparent_block(30)?;
+    let (fixture, identity, expected) =
+        build_uncompressed_raw_segment(Network::ZcashMainnet, &[block])?;
+    let total_len = u64::try_from(fixture.bytes.len())?;
+    let header = RawBlockSegmentHeader::decode(&fixture.header_bytes, &identity, total_len)?;
+    let index = SettledRawBlockSegmentIndex::decode_index_with_resident_pages(
+        &fixture.header_bytes,
+        slice_byte_range(&fixture.bytes, header.index_and_trailer_range()?)?,
+        &identity,
+        total_len,
+    )?;
+    let plan = index.plan_block_read(BlockHeight::new(30))?;
+    let rows = plan.row_index_byte_range();
+    let verified = index.authenticate_row_index_slice(RawBlockRowIndexSlice::new(
+        rows.offset,
+        slice_byte_range(&fixture.bytes, rows)?,
+    ))?;
+    let frame = slice_byte_range(&fixture.bytes, plan.slab_byte_range())?;
+    assert_eq!(
+        index.verify_and_decode_block(&plan, verified, frame)?,
+        expected[0]
+    );
+    let mut tampered = frame.to_vec();
+    let last = tampered.last_mut().context("missing raw payload")?;
+    *last ^= 1;
+    assert!(matches!(
+        index.verify_and_decode_block(&plan, verified, &tampered),
+        Err(zinder_segments::SettledRawBlockSegmentError::PayloadIntegrity(_))
+    ));
     Ok(())
 }
 

@@ -48,7 +48,7 @@ impl PostgresMempoolWriter {
     pub(crate) async fn acquire(
         pool: PostgresClientPool,
         network: Network,
-        writer_identity: String,
+        (writer_identity, canonical_term): (String, u64),
         lease_ttl: Duration,
         cursor_auth_key: [u8; 32],
     ) -> Result<Self, PostgresStoreError> {
@@ -59,6 +59,9 @@ impl PostgresMempoolWriter {
 
         let (writer_term, snapshot_epoch, latest_sequence, oldest_retained_sequence) = pool
             .with_write_transaction("acquiring mempool_writer_state lease", move |txn| Box::pin(async move {
+                crate::writer::verify_and_renew_fence_txn(
+                    &txn, &schema, &owner_for_txn, canonical_term, lease_ttl,
+                ).await?;
                 let sql = format!(
                     "INSERT INTO {schema}.mempool_writer_state \
                      (id, writer_term, writer_identity, snapshot_epoch, latest_sequence, oldest_retained_sequence, heartbeat_expires_at, network, updated_at) \

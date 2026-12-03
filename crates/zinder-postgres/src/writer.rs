@@ -1033,7 +1033,7 @@ impl PostgresCanonicalWriter {
         PostgresMempoolWriter::acquire(
             self.pool.clone(),
             self.network,
-            self.owner_id.clone(),
+            (self.owner_id.clone(), self.lease_term),
             self.lease_ttl,
             self.cursor_auth_key,
         )
@@ -2295,7 +2295,7 @@ async fn acquire_writer_fence(
     .await
 }
 
-async fn verify_and_renew_fence_txn(
+pub(crate) async fn verify_and_renew_fence_txn(
     txn: &Transaction<'_>,
     schema: &str,
     owner_id: &str,
@@ -2687,6 +2687,19 @@ async fn reset_for_fresh_construction(
             )
             .await?;
             check_construction_reset(&txn, &schema, &net_name).await?;
+            txn.execute_typed(
+                &format!(
+                    "UPDATE {schema}.mempool_writer_state
+                     SET certified_tip_height = NULL, certified_tip_hash = NULL,
+                         heartbeat_expires_at = '-infinity'
+                     WHERE id = 1"
+                ),
+                &[],
+            )
+            .await
+            .map_err(|err| {
+                PostgresStoreError::sql("revoking mempool certification for construction", &err)
+            })?;
             clear_canonical_tables_txn(&txn, &schema).await?;
             upsert_initial_metadata_txn(
                 &txn,
@@ -2818,8 +2831,9 @@ async fn upsert_initial_metadata_txn(
              sequence_digest_version, sequence_block_count, sequence_digest, \
              oldest_retained_event_sequence, epoch_created_at_ms \
          ) VALUES ( \
-             1,'canonical',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0 \
+             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0 \
          ) ON CONFLICT (id) DO UPDATE SET \
+             canonical_identity = EXCLUDED.canonical_identity, \
              schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
              raw_blob_retention = EXCLUDED.raw_blob_retention, \
              reorg_window_blocks = EXCLUDED.reorg_window_blocks, \

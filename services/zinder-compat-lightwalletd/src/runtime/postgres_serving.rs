@@ -46,8 +46,27 @@ pub(super) async fn run_postgres_canonical(
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
     let cancel = runtime.stopping();
-    let (pg_reader, initial_snapshot, initial_fence) =
-        open_initial_postgres_reader(&config, &serving_readiness, &cancel).await?;
+    let mut ops_handle = spawn_ops_endpoint_for(
+        RuntimeService::CompatLightwalletd,
+        config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(config.network),
+        serving_readiness.runtime(),
+        Arc::from([]),
+    )
+    .await?;
+    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
+    let opening = open_initial_postgres_reader(&config, &serving_readiness);
+    let (pg_reader, initial_snapshot, initial_fence) = tokio::select! {
+        () = cancel.cancelled() => return Ok(()),
+        opened = opening => opened?,
+        stopped = wait_for_ops_endpoint(ops_handle.as_mut()) => {
+            stopped?;
+            return Err(LightwalletdConfigError::LightWalletServing(
+                LightWalletServingError::Runtime("operations endpoint stopped during startup".to_owned()),
+            ));
+        }
+    };
     let last_active_lease_at = initial_fence.lease_active.then(Instant::now);
     let initial_epoch = initial_snapshot.chain_epoch();
     let pg_reader_view = Arc::new(PostgresCanonicalReader::new(initial_snapshot));
@@ -65,16 +84,6 @@ pub(super) async fn run_postgres_canonical(
     open_storage_phase.complete();
 
     let (incoming, listen_addr) = listener::bind(config.listen_addr)?;
-    let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
-        config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(config.network),
-        serving_readiness.runtime(),
-        Arc::from([]),
-    )
-    .await?;
-    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
 
     let (tip_tx, tip_rx) = watch::channel(initial_epoch.id.value());
     let poll_interval = node_poll_interval(&config);
@@ -221,10 +230,18 @@ fn node_poll_interval(config: &LightwalletdConfig) -> Duration {
         )
 }
 
+async fn wait_for_ops_endpoint(
+    endpoint: Option<&mut zinder_runtime::OpsEndpointHandle>,
+) -> Result<(), zinder_runtime::OpsServerError> {
+    match endpoint {
+        Some(endpoint) => endpoint.wait().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn open_initial_postgres_reader(
     config: &LightwalletdConfig,
     serving_readiness: &LightWalletServingReadiness,
-    cancel: &CancellationToken,
 ) -> Result<
     (
         PgCanonicalReader,
@@ -252,38 +269,37 @@ async fn open_initial_postgres_reader(
     reader_cfg.require_raw_blobs =
         config.storage.expected_raw_blob_retention != RawBlobRetention::None;
 
-    let deadline = tokio::time::Instant::now() + config.storage.initial_catchup_timeout;
+    wait_for_ready_store(&reader_cfg, serving_readiness).await
+}
+
+async fn wait_for_ready_store(
+    reader_cfg: &PostgresReaderConfig,
+    serving_readiness: &LightWalletServingReadiness,
+) -> Result<
+    (
+        PgCanonicalReader,
+        PostgresCanonicalSnapshot,
+        PostgresWriterFenceStatus,
+    ),
+    LightwalletdConfigError,
+> {
+    let mut first_wait = true;
     loop {
-        match cancel
-            .run_until_cancelled(PgCanonicalReader::open(reader_cfg.clone()))
-            .await
-        {
-            None => {
-                return Err(LightwalletdConfigError::LightWalletServing(
-                    LightWalletServingError::Runtime(
-                        "cancelled while waiting for READY PostgreSQL canonical store".to_owned(),
-                    ),
-                ));
-            }
-            Some(Ok(opened)) => return Ok(opened),
-            Some(Err(PostgresStoreError::StoreNotReady { .. }))
-                if tokio::time::Instant::now() < deadline =>
-            {
-                serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
-                if cancel
-                    .run_until_cancelled(tokio::time::sleep(OPEN_RETRY_INTERVAL))
-                    .await
-                    .is_none()
-                {
-                    return Err(LightwalletdConfigError::LightWalletServing(
-                        LightWalletServingError::Runtime(
-                            "cancelled while waiting for READY PostgreSQL canonical store"
-                                .to_owned(),
-                        ),
-                    ));
+        match PgCanonicalReader::open(reader_cfg.clone()).await {
+            Ok(opened) => return Ok(opened),
+            Err(PostgresStoreError::StoreNotReady { schema }) => {
+                if first_wait {
+                    tracing::info!(
+                        target: "zinder::compat_lightwalletd",
+                        %schema,
+                        "waiting for PostgreSQL canonical construction to become ready"
+                    );
+                    first_wait = false;
                 }
+                serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
+                tokio::time::sleep(OPEN_RETRY_INTERVAL).await;
             }
-            Some(Err(error)) => return Err(LightwalletdConfigError::PostgresStore(error)),
+            Err(error) => return Err(LightwalletdConfigError::PostgresStore(error)),
         }
     }
 }
@@ -375,6 +391,9 @@ fn spawn_postgres_refresh_task(
                         &mempool_reader,
                     ));
                     params.within_attestation(&serving_readiness, probe).await;
+                }
+                Err(PostgresStoreError::StoreNotReady { .. }) => {
+                    serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
                 }
                 Err(error) if error.is_fatal_for_reader() => {
                     serving_readiness
@@ -638,6 +657,451 @@ mod tests {
         assert!(matches!(floor.advance(reorg), Ok(true)));
         assert!(floor.advance(published).is_err());
         assert_eq!(floor.0, reorg);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_serving_refresh_exits_after_an_equal_epoch_rebuild() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_slot_rebuild_{}", std::process::id());
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
+            zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
+        );
+        let config = zinder_postgres::PostgresWriterConfig::new(
+            pool.clone(),
+            Arc::clone(&blobs),
+            "slot-rebuild",
+        );
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        build_slot_store(config.clone(), &schedule).await?;
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = FALSE"))
+            .await?;
+        let reader_cfg = PostgresReaderConfig::new(pool, blobs, schedule.network());
+        let starting = LightWalletServingReadiness::new(Readiness::default());
+        let wait = wait_for_ready_store(&reader_cfg, &starting);
+        tokio::pin!(wait);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    opened = &mut wait => return Err(eyre::eyre!("startup completed early: {:?}", opened.err())),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if matches!(starting.runtime().report().cause, ReadinessCause::Syncing { .. }) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }).await??;
+        client
+            .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = TRUE"))
+            .await?;
+        let (reader, opening, fence) = tokio::time::timeout(Duration::from_secs(5), wait).await??;
+        let epoch = opening.chain_epoch();
+        let slot =
+            CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(opening.clone())));
+        let retired = slot.capture();
+
+        client
+            .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = FALSE"))
+            .await?;
+        build_slot_store(config, &schedule).await?;
+        let (tip_tx, _) = watch::channel(epoch.id.value());
+        let task = spawn_postgres_refresh_task(
+            reader,
+            slot.clone(),
+            LightWalletServingReadiness::new(Readiness::default()),
+            tip_tx,
+            RefreshTaskParams {
+                epoch_floor: EpochFloor(epoch),
+                last_active_lease_at: fence.lease_active.then(Instant::now),
+                catchup_interval: Duration::from_millis(5),
+                staleness_ceiling: Duration::from_secs(30),
+                cancel: CancellationToken::new(),
+            },
+        );
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await??;
+        assert!(matches!(
+            stopped,
+            Err(LightwalletdConfigError::PostgresStore(
+                PostgresStoreError::AdmissionRefused { .. }
+            ))
+        ));
+        assert!(slot.is_current(&retired));
+        assert!(matches!(
+            opening.validate_pin().await,
+            Err(PostgresStoreError::AdmissionRefused { .. })
+        ));
+
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        driver.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_mempool_stream_closes_cleanly_during_tip_recertification() -> eyre::Result<()>
+    {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_mempool_tip_{}", std::process::id());
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
+            zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
+        );
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        let reader_cfg =
+            PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
+        assert!(matches!(
+            wait_for_ready_store(&reader_cfg, &LightWalletServingReadiness::new(Readiness::default())).await,
+            Err(LightwalletdConfigError::PostgresStore(PostgresStoreError::AdmissionRefused { reason }))
+                if reason.contains(&schema)
+        ));
+        let config = zinder_postgres::PostgresWriterConfig::new(pool, blobs, "mempool-tip");
+        let mut writer = build_slot_store(config, &schedule).await?;
+        let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
+        verify_mempool_tip_transition(&mut writer, &reader, opening, &schedule).await?;
+        verify_mempool_stream_during_reorg(&mut writer, &reader, &schedule).await?;
+        verify_mempool_stream_during_pagination(&mut writer, &reader, &schedule).await?;
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        driver.abort();
+        Ok(())
+    }
+
+    async fn verify_mempool_tip_transition(
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        reader: &PgCanonicalReader,
+        opening: PostgresCanonicalSnapshot,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        use tokio_stream::StreamExt as _;
+
+        use crate::{MempoolSurface as _, MempoolTransactionLookup};
+
+        let epoch = opening.chain_epoch();
+        let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+        let mut mempool_writer = writer.open_mempool_writer().await?;
+        let entry = fixture_mempool_entry(epoch, 7)?;
+        let txid = entry.transaction_id();
+        mempool_writer
+            .replace_snapshot(
+                std::slice::from_ref(&entry),
+                UnixTimestampMillis::now(),
+                tip,
+            )
+            .await?;
+
+        let cancel = CancellationToken::new();
+        let (surface, poller) =
+            PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
+        let (tip_tx, tip_rx) = watch::channel(epoch.id.value());
+        let mut stream = open_fixture_mempool_stream(opening, surface.clone(), tip_rx).await?;
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await?
+            .ok_or_else(|| eyre::eyre!("opening snapshot was empty"))??;
+        assert_eq!(first.data, 7_u32.to_be_bytes().repeat(4));
+
+        mempool_writer.withdraw_snapshot_certification().await?;
+        let fence = append_fixture_mempool_tip(writer, schedule, tip).await?;
+
+        let lookup = surface.mempool_transaction(txid);
+        tokio::pin!(lookup);
+        let (stream_wait, lookup_wait) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(750), stream.next()),
+            tokio::time::timeout(Duration::from_millis(500), &mut lookup),
+        );
+        assert!(
+            stream_wait.is_err(),
+            "the stream ended before reader refresh"
+        );
+        assert!(
+            lookup_wait.is_err(),
+            "the point lookup completed before certification"
+        );
+        let next_entry = fixture_mempool_entry(writer.visible_epoch(), 8)?;
+        mempool_writer
+            .replace_snapshot(
+                &[entry, next_entry],
+                UnixTimestampMillis::now(),
+                fence.visible_tip(),
+            )
+            .await?;
+        assert!(matches!(
+            lookup.await?,
+            MempoolTransactionLookup::Pending(_)
+        ));
+        assert!(matches!(
+            reader
+                .mempool_reader()
+                .stream_events_after(Some(0), std::num::NonZeroU32::MIN, epoch.id,)
+                .await,
+            Err(PostgresStoreError::MempoolStreamEpochChanged)
+        ));
+        assert_mempool_stream_waits_for_tip(&mut stream, reader, &tip_tx).await?;
+        cancel.cancel();
+        poller.await?;
+        Ok(())
+    }
+
+    async fn assert_mempool_stream_waits_for_tip(
+        stream: &mut crate::grpc::GrpcStream<zinder_proto::compat::lightwalletd::RawTransaction>,
+        reader: &PgCanonicalReader,
+        tip_tx: &watch::Sender<u64>,
+    ) -> eyre::Result<()> {
+        use tokio_stream::StreamExt as _;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(650), stream.next())
+                .await
+                .is_err(),
+            "old stream emitted data or ended before the tip watcher fired",
+        );
+        let (refreshed, _) = reader.refresh_snapshot().await?;
+        tip_tx.send_replace(refreshed.chain_epoch().id.value());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    async fn verify_mempool_stream_during_reorg(
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        reader: &PgCanonicalReader,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        use tokio_stream::StreamExt as _;
+        let (opening, _) = reader.refresh_snapshot().await?;
+        let epoch = opening.chain_epoch();
+        let cancel = CancellationToken::new();
+        let (surface, poller) =
+            PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
+        let (tip_tx, tip_rx) = watch::channel(epoch.id.value());
+        let mut stream = open_fixture_mempool_stream(opening, surface, tip_rx).await?;
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await?
+                .ok_or_else(|| eyre::eyre!("opening snapshot ended early"))??;
+        }
+
+        let chain = zinder_testkit::ChainFixture::new(schedule.network()).extend_blocks(2);
+        let mut replacement = chain
+            .block_at(epoch.visible_tip_height)
+            .ok_or_else(|| eyre::eyre!("missing fixture block"))?
+            .clone();
+        replacement.hash = BlockHash::from_bytes([99; 32]);
+        writer
+            .commit_live_replacement(
+                replacement.height,
+                vec![(
+                    fixture_build_block(&replacement, epoch.settled_tip_hash),
+                    Vec::new(),
+                )],
+                schedule,
+                UnixTimestampMillis::now(),
+            )
+            .await?;
+
+        assert_mempool_stream_waits_for_tip(&mut stream, reader, &tip_tx).await?;
+        cancel.cancel();
+        poller.await?;
+        Ok(())
+    }
+
+    async fn verify_mempool_stream_during_pagination(
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        reader: &PgCanonicalReader,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        use tokio_stream::StreamExt as _;
+
+        let (opening, _) = reader.refresh_snapshot().await?;
+        let epoch = opening.chain_epoch();
+        let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+        let mut mempool = writer.open_mempool_writer().await?;
+        let entries = (0..=1024)
+            .map(|number| fixture_mempool_entry(epoch, number))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        mempool
+            .replace_snapshot(&entries, UnixTimestampMillis::now(), tip)
+            .await?;
+        let cancel = CancellationToken::new();
+        let (surface, poller) =
+            PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
+        let (tip_tx, tip_rx) = watch::channel(epoch.id.value());
+        let mut stream = open_fixture_mempool_stream(opening, surface, tip_rx).await?;
+        tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await?
+            .ok_or_else(|| eyre::eyre!("opening snapshot ended early"))??;
+
+        // The first page exceeds both stream buffers, so the second page has
+        // not been requested when the append commits.
+        append_fixture_mempool_tip(writer, schedule, tip).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for number in 1_u32..1024 {
+                let item = stream
+                    .next()
+                    .await
+                    .ok_or_else(|| eyre::eyre!("opening snapshot ended early"))??;
+                assert_eq!(item.data, number.to_be_bytes().repeat(4));
+            }
+            Ok::<(), eyre::Report>(())
+        })
+        .await??;
+        assert_mempool_stream_waits_for_tip(&mut stream, reader, &tip_tx).await?;
+        cancel.cancel();
+        poller.await?;
+        Ok(())
+    }
+
+    async fn append_fixture_mempool_tip(
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+        tip: BlockId,
+    ) -> eyre::Result<CanonicalEventFence> {
+        let height = tip.height.value() + 1;
+        let chain = zinder_testkit::ChainFixture::new(schedule.network()).extend_blocks(height);
+        let block = chain
+            .block_at(BlockHeight::new(height))
+            .ok_or_else(|| eyre::eyre!("missing fixture block"))?;
+        Ok(writer
+            .commit_live_append(
+                zinder_postgres::LiveAppendCommit {
+                    block: fixture_build_block(block, tip.hash),
+                    subtree_roots: Vec::new(),
+                    settled_tip: tip,
+                    created_at: UnixTimestampMillis::now(),
+                },
+                schedule,
+            )
+            .await?)
+    }
+
+    fn fixture_mempool_entry(
+        epoch: ChainEpoch,
+        number: u32,
+    ) -> eyre::Result<zinder_core::MempoolEntry> {
+        let mut txid = [0; 32];
+        txid[..4].copy_from_slice(&number.to_be_bytes());
+        Ok(zinder_core::MempoolEntry::new(
+            zinder_core::TransactionId::from_bytes(txid),
+            None,
+            zinder_core::RawTransactionBytes::new(number.to_be_bytes().repeat(4)),
+            zinder_core::CompactTransactionData::default(),
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::now(),
+                first_seen_chain_epoch: epoch,
+            },
+        )?)
+    }
+
+    async fn open_fixture_mempool_stream(
+        opening: PostgresCanonicalSnapshot,
+        surface: PostgresMempoolSurface,
+        tip_rx: watch::Receiver<u64>,
+    ) -> eyre::Result<crate::grpc::GrpcStream<zinder_proto::compat::lightwalletd::RawTransaction>>
+    {
+        use zinder_proto::compat::lightwalletd::{
+            Empty, compact_tx_streamer_server::CompactTxStreamer,
+        };
+        let node = ZebraJsonRpcSource::new(
+            opening.chain_epoch().network,
+            "http://127.0.0.1:1",
+            zinder_source::NodeAuth::None,
+            Duration::from_secs(1),
+        )?;
+        let slot = CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(opening)));
+        let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+            slot,
+            node,
+            Duration::from_secs(1),
+            std::num::NonZeroU32::MIN,
+            ForwardedReadLimit::default(),
+        )
+        .with_mempool_surface(Arc::new(surface))
+        .with_tip_change_watcher(Arc::new(WatchTipChangeWatcher::new(tip_rx)));
+        Ok(adapter
+            .get_mempool_stream(tonic::Request::new(Empty {}))
+            .await?
+            .into_inner())
+    }
+
+    async fn build_slot_store(
+        config: zinder_postgres::PostgresWriterConfig,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<zinder_postgres::PostgresCanonicalWriter> {
+        let network = schedule.network();
+        let chain = zinder_testkit::ChainFixture::new(network).extend_blocks(1);
+        let block = chain
+            .blocks()
+            .first()
+            .ok_or_else(|| eyre::eyre!("missing fixture block"))?;
+        let tip = BlockId::new(block.height, block.hash);
+        let build_block = fixture_build_block(block, network.genesis_hash());
+        let plan = zinder_store::CanonicalStoreBuildPlan::complete(
+            schedule,
+            0,
+            tip,
+            RawBlobRetention::None,
+            zinder_store::CanonicalReorgPolicy::new(1)?,
+        )?;
+        let mut builder =
+            zinder_postgres::PostgresCanonicalBuilder::begin_construction(config, plan, [42; 32])
+                .await?;
+        builder
+            .bulk_load_blocks(vec![build_block], Vec::new())
+            .await?;
+        let (writer, _) = builder
+            .finish_baseline(tip, UnixTimestampMillis::new(1), schedule)
+            .await?;
+        Ok(writer)
+    }
+
+    fn fixture_build_block(
+        block: &zinder_testkit::FixtureBlock,
+        parent_hash: BlockHash,
+    ) -> zinder_store::CanonicalBuildBlock {
+        let tip = BlockId::new(block.height, block.hash);
+        let mut header = block.block_header_artifact();
+        header.parent_hash = parent_hash;
+        let facts = zinder_core::CanonicalBlockFacts {
+            block_header: header,
+            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]),
+            transactions: Vec::new(),
+        };
+        zinder_store::CanonicalBuildBlock {
+            replay_envelope: zinder_core::encode_canonical_block_replay(
+                &facts,
+                zinder_core::CanonicalBlockReplayFormatVersion::V1,
+                zinder_core::CanonicalBlockFactsDigestVersion::V1,
+            ),
+            compact_block: zinder_core::CompactBlockArtifact::empty(
+                tip,
+                facts.block_header.parent_hash,
+                block.block_time_seconds,
+                block.compact_block_artifact().chain_metadata(),
+            ),
+            facts,
+            tip_metadata: ChainTipMetadata::empty(),
+            tree_state_checkpoint: Some(zinder_core::CommitmentTreeCheckpoint::new(
+                tip,
+                block.block_time_seconds,
+                zinder_core::CommitmentTreeFrontiers::default(),
+            )),
+            transaction_blobs: Vec::new(),
+            block_blob: None,
+        }
     }
 
     #[test]

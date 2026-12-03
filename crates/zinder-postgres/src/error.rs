@@ -220,6 +220,10 @@ pub enum PostgresStoreError {
     #[error("mempool snapshot is awaiting certification at the visible tip")]
     MempoolTipCertificationPending,
 
+    /// The canonical tip changed after a compatibility mempool stream opened.
+    #[error("postgres mempool stream opening epoch has changed")]
+    MempoolStreamEpochChanged,
+
     /// Malformed or out-of-range reader/writer argument.
     #[error("invalid postgres request: {reason}")]
     InvalidRequest {

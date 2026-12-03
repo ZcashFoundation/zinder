@@ -3,7 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwapOption;
-use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle, time::Instant};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHash, ChainEpochId, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
@@ -108,8 +113,14 @@ pub(super) async fn serve_postgres_explorer(
         return Err(wrapped);
     }
 
-    let grpc_adapter =
-        build_postgres_adapter(&explorer_config, &slot, &slot_state, &composed_readiness);
+    let (fatal_tx, fatal_rx) = mpsc::channel(1);
+    let grpc_adapter = build_postgres_adapter(
+        &explorer_config,
+        &slot,
+        &slot_state,
+        &composed_readiness,
+        fatal_tx,
+    );
     let advertised_capabilities = grpc_adapter.advertised_capabilities();
     let ops_handle = spawn_ops_endpoint_for(
         RuntimeService::Explorer,
@@ -131,7 +142,7 @@ pub(super) async fn serve_postgres_explorer(
             .storage
             .secondary_catchup_interval
             .min(explorer_config.postgres_staleness_ceiling / 2),
-        runtime.stopping(),
+        (runtime.stopping(), fatal_rx),
     );
     let mut tasks = SupervisedTasks::new()
         .with_fallible("postgres catch-up", refresh_handle)
@@ -251,6 +262,7 @@ fn build_postgres_adapter(
     slot: &SharedCanonicalReaderSlot,
     slot_state: &Arc<Mutex<PostgresSlotState>>,
     composed_readiness: &ComposedReadiness,
+    fatal_tx: mpsc::Sender<PostgresStoreError>,
 ) -> ExplorerQueryGrpcAdapter {
     let catchup_slot = Arc::clone(slot);
     let catchup_state = Arc::clone(slot_state);
@@ -259,10 +271,17 @@ fn build_postgres_adapter(
         let slot = Arc::clone(&catchup_slot);
         let state = Arc::clone(&catchup_state);
         let readiness = catchup_readiness.clone();
+        let fatal_tx = fatal_tx.clone();
         Box::pin(async move {
             refresh_slot_once(&slot, &state, &readiness)
                 .await
-                .map_err(|error| tonic::Status::unavailable(error.to_string()))
+                .map_err(|error| {
+                    let status = tonic::Status::unavailable(error.to_string());
+                    if error.is_fatal_for_reader() {
+                        let _ = fatal_tx.try_send(error);
+                    }
+                    status
+                })
         })
     });
     let canonical_source =
@@ -275,7 +294,7 @@ fn spawn_postgres_refresh_task(
     slot_state: Arc<Mutex<PostgresSlotState>>,
     composed_readiness: ComposedReadiness,
     interval: Duration,
-    stopping: CancellationToken,
+    (stopping, mut fatal_rx): (CancellationToken, mpsc::Receiver<PostgresStoreError>),
 ) -> JoinHandle<Result<(), ExplorerConfigError>> {
     tokio::spawn(async move {
         loop {
@@ -283,12 +302,11 @@ fn spawn_postgres_refresh_task(
             let wait = deadline.map_or(interval, |deadline| {
                 interval.min(deadline.saturating_duration_since(Instant::now()))
             });
-            if stopping
-                .run_until_cancelled(tokio::time::sleep(wait))
-                .await
-                .is_none()
-            {
-                return Ok(());
+            tokio::select! {
+                biased;
+                Some(error) = fatal_rx.recv() => return Err(ExplorerConfigError::PostgresStore(error)),
+                () = stopping.cancelled() => return Ok(()),
+                () = tokio::time::sleep(wait) => {}
             }
             if let Err(error) = refresh_slot_once(&slot, &slot_state, &composed_readiness).await
                 && error.is_fatal_for_reader()

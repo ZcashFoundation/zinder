@@ -154,6 +154,8 @@ test(/^integration::postgres::/)
 | test(/^integration::postgres_canonical_store::/)
 | (package(=zinder-ingest) & test(/^runtime::postgres_ingest_tests::/))
 | test(=integration::light_wallet::postgres_standard_fee::postgres_standard_fee_uses_only_a_current_publication)
+| test(=runtime::postgres_serving::tests::postgres_serving_refresh_exits_after_an_equal_epoch_rebuild)
+| test(=runtime::postgres_serving::tests::postgres_mempool_stream_closes_cleanly_during_tip_recertification)
 | test(=integration::light_wallet::postgres_tree_state::postgres_tree_state_reports_replay_damage_as_storage_unavailable)
 | (package(=zinder-postgres) & (
     test(=connection::tests::unnamed_read_retries_serialization_failure_once)

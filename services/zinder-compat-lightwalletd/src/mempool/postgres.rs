@@ -9,7 +9,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use zinder_core::TransactionId;
+use zinder_core::{ChainEpochId, TransactionId};
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolReader, PostgresMempoolSnapshotPage,
     PostgresMempoolTransactionLookup, PostgresStoreError,
@@ -41,12 +41,18 @@ impl PostgresMempoolSurface {
         let poll_reader = reader.clone();
         let task = tokio::spawn(async move {
             let _ = cancel
-                .run_until_cancelled(poll_events(requests, |after| {
-                    poll_reader.events_after(
-                        after,
-                        NonZeroU32::new(POSTGRES_MEMPOOL_EVENT_BATCH_LIMIT)
-                            .unwrap_or(NonZeroU32::MIN),
-                    )
+                .run_until_cancelled(poll_events(requests, |after, opening_epoch| {
+                    let poll_reader = &poll_reader;
+                    async move {
+                        let limit = NonZeroU32::new(POSTGRES_MEMPOOL_EVENT_BATCH_LIMIT)
+                            .unwrap_or(NonZeroU32::MIN);
+                        match opening_epoch {
+                            Some(epoch) => {
+                                poll_reader.stream_events_after(after, limit, epoch).await
+                            }
+                            None => poll_reader.events_after(after, limit).await,
+                        }
+                    }
                 }))
                 .await;
         });
@@ -95,6 +101,28 @@ impl MempoolSurface for PostgresMempoolSurface {
         Ok(compat_snapshot_page(page))
     }
 
+    async fn mempool_stream_snapshot_page(
+        &self,
+        max_entries: u32,
+        cursor: Vec<u8>,
+        opening_epoch: ChainEpochId,
+    ) -> Result<MempoolSnapshotPage, MempoolSurfaceError> {
+        let page = self
+            .reader
+            .stream_snapshot_page(
+                &StreamCursorTokenV1::from_bytes(cursor),
+                NonZeroU32::new(max_entries).unwrap_or(NonZeroU32::MAX),
+                DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+                opening_epoch,
+            )
+            .await;
+        match page {
+            Err(PostgresStoreError::MempoolStreamEpochChanged) => std::future::pending().await,
+            Ok(page) => Ok(compat_snapshot_page(page)),
+            Err(error) => Err(map_pg_mempool_error(&error)),
+        }
+    }
+
     async fn open_mempool_stream(
         &self,
         max_entries: u32,
@@ -115,7 +143,7 @@ impl MempoolSurface for PostgresMempoolSurface {
         if after_sequence == Some(u64::MAX) {
             return Err(MempoolSurfaceError::CursorInvalid);
         }
-        Ok(event_stream(self.events.clone(), after_sequence))
+        Ok(event_stream(self.events.clone(), after_sequence, None))
     }
 
     async fn mempool_transaction(
@@ -144,7 +172,11 @@ fn open_snapshot_stream(
 ) -> (MempoolSnapshotPage, MempoolEventEnvelopeStream) {
     // A cursor token can be absent even when the log has advanced.
     // Carry the database sequence so pruning during the walk is detected.
-    let events = event_stream(requests, Some(page.latest_sequence));
+    let events = event_stream(
+        requests,
+        Some(page.latest_sequence),
+        Some(page.chain_epoch_id),
+    );
     (compat_snapshot_page(page), events)
 }
 
@@ -160,10 +192,12 @@ fn compat_snapshot_page(page: PostgresMempoolSnapshotPage) -> MempoolSnapshotPag
 fn event_stream(
     requests: mpsc::Sender<EventRequest>,
     after_sequence: Option<u64>,
+    opening_epoch: Option<ChainEpochId>,
 ) -> MempoolEventEnvelopeStream {
     let state = EventPollState {
         requests,
         after_sequence,
+        opening_epoch,
         batch: Arc::from([]),
         offset: 0,
     };
@@ -173,6 +207,7 @@ fn event_stream(
 type EventBatch = Arc<[MempoolEventEnvelope]>;
 
 struct EventRequest {
+    opening_epoch: Option<ChainEpochId>,
     after: Option<u64>,
     reply: oneshot::Sender<Result<EventBatch, MempoolSurfaceError>>,
 }
@@ -180,6 +215,7 @@ struct EventRequest {
 struct EventPollState {
     requests: mpsc::Sender<EventRequest>,
     after_sequence: Option<u64>,
+    opening_epoch: Option<ChainEpochId>,
     batch: EventBatch,
     offset: usize,
 }
@@ -194,6 +230,7 @@ async fn next_polled_mempool_event(
             .requests
             .send(EventRequest {
                 after: state.after_sequence,
+                opening_epoch: state.opening_epoch,
                 reply,
             })
             .await
@@ -219,7 +256,7 @@ fn poller_unavailable() -> MempoolSurfaceError {
 
 async fn poll_events<Read, Batch>(mut requests: mpsc::Receiver<EventRequest>, mut read: Read)
 where
-    Read: FnMut(Option<u64>) -> Batch,
+    Read: FnMut(Option<u64>, Option<ChainEpochId>) -> Batch,
     Batch: Future<Output = Result<Vec<MempoolEventEnvelope>, PostgresStoreError>>,
 {
     let mut pending = VecDeque::new();
@@ -241,55 +278,75 @@ where
                 pending.push_back(request);
             }
         }
-        poll_anchored(&mut pending, &mut read).await;
-        // An unanchored replay cannot validate any explicit cursor.
-        if pending.iter().any(|request| request.after.is_none()) {
-            poll_batch(&mut pending, None, &mut read).await;
+        let scopes = pending
+            .iter()
+            .map(|request| request.opening_epoch)
+            .collect::<std::collections::BTreeSet<_>>();
+        for opening_epoch in scopes {
+            poll_anchored(&mut pending, opening_epoch, &mut read).await;
+            // An unanchored replay cannot validate any explicit cursor.
+            if pending
+                .iter()
+                .any(|request| request.opening_epoch == opening_epoch && request.after.is_none())
+            {
+                poll_batch(&mut pending, None, opening_epoch, &mut read).await;
+            }
         }
         tokio::time::sleep(POSTGRES_MEMPOOL_POLL_INTERVAL).await;
     }
 }
 
-async fn poll_anchored<Read, Batch>(pending: &mut VecDeque<EventRequest>, read: &mut Read)
-where
-    Read: FnMut(Option<u64>) -> Batch,
+async fn poll_anchored<Read, Batch>(
+    pending: &mut VecDeque<EventRequest>,
+    opening_epoch: Option<ChainEpochId>,
+    read: &mut Read,
+) where
+    Read: FnMut(Option<u64>, Option<ChainEpochId>) -> Batch,
     Batch: Future<Output = Result<Vec<MempoolEventEnvelope>, PostgresStoreError>>,
 {
-    let Some(oldest) = pending.iter().filter_map(|request| request.after).min() else {
+    let Some(oldest) = pending
+        .iter()
+        .filter(|request| request.opening_epoch == opening_epoch)
+        .filter_map(|request| request.after)
+        .min()
+    else {
         return;
     };
-    let Some(covered_through) = poll_batch(pending, Some(oldest), read).await else {
+    let Some(covered_through) = poll_batch(pending, Some(oldest), opening_epoch, read).await else {
         return;
     };
     // One extra read per tick gives cursors beyond the first batch a turn.
     if let Some(position) = pending.iter().position(|request| {
-        !request.reply.is_closed() && request.after.is_some_and(|after| after >= covered_through)
+        request.opening_epoch == opening_epoch
+            && !request.reply.is_closed()
+            && request.after.is_some_and(|after| after >= covered_through)
     }) {
         let after = pending[position].after;
         pending.rotate_left(position + 1);
-        poll_batch(pending, after, read).await;
+        poll_batch(pending, after, opening_epoch, read).await;
     }
 }
 
 async fn poll_batch<Read, Batch>(
     pending: &mut VecDeque<EventRequest>,
     after: Option<u64>,
+    opening_epoch: Option<ChainEpochId>,
     read: &mut Read,
 ) -> Option<u64>
 where
-    Read: FnMut(Option<u64>) -> Batch,
+    Read: FnMut(Option<u64>, Option<ChainEpochId>) -> Batch,
     Batch: Future<Output = Result<Vec<MempoolEventEnvelope>, PostgresStoreError>>,
 {
     let subscribers_gone = join_all(
         pending
             .iter_mut()
-            .filter(|request| request.can_use_batch(after))
+            .filter(|request| request.can_use_batch(after, opening_epoch))
             .map(|request| request.reply.closed()),
     );
     let fetched = tokio::select! {
         biased;
         _ = subscribers_gone => return None,
-        fetched = read_with_retry(after, read) => fetched.map(EventBatch::from),
+        fetched = read_with_retry(after, opening_epoch, read) => fetched.map(EventBatch::from),
     };
     let covered_through = match &fetched {
         Ok(events) if events.len() == POSTGRES_MEMPOOL_EVENT_BATCH_LIMIT as usize => {
@@ -308,7 +365,7 @@ where
         if request.reply.is_closed() {
             continue;
         }
-        let reply = if request.can_use_batch(after) {
+        let reply = if request.can_use_batch(after, opening_epoch) {
             event_reply(request.after, &fetched)
         } else {
             None
@@ -323,20 +380,23 @@ where
 }
 
 impl EventRequest {
-    fn can_use_batch(&self, after: Option<u64>) -> bool {
-        self.after.is_some() == after.is_some() && self.after >= after
+    fn can_use_batch(&self, after: Option<u64>, opening_epoch: Option<ChainEpochId>) -> bool {
+        self.opening_epoch == opening_epoch
+            && self.after.is_some() == after.is_some()
+            && self.after >= after
     }
 }
 
 async fn read_with_retry<Read, Batch>(
     after: Option<u64>,
+    opening_epoch: Option<ChainEpochId>,
     read: &mut Read,
 ) -> Result<Vec<MempoolEventEnvelope>, PostgresStoreError>
 where
-    Read: FnMut(Option<u64>) -> Batch,
+    Read: FnMut(Option<u64>, Option<ChainEpochId>) -> Batch,
     Batch: Future<Output = Result<Vec<MempoolEventEnvelope>, PostgresStoreError>>,
 {
-    match read(after).await {
+    match read(after, opening_epoch).await {
         Err(error)
             if !error.is_fatal_for_reader()
                 && !matches!(
@@ -344,6 +404,8 @@ where
                     PostgresStoreError::EventCursorExpired { .. }
                         | PostgresStoreError::EventCursorInvalid { .. }
                         | PostgresStoreError::MempoolUnavailable
+                        | PostgresStoreError::MempoolTipCertificationPending
+                        | PostgresStoreError::MempoolStreamEpochChanged
                         | PostgresStoreError::InvalidRequest { .. }
                         // The pool owns the serialization retry and read deadline.
                         | PostgresStoreError::SerializationFailure { .. }
@@ -351,7 +413,7 @@ where
                         | PostgresStoreError::Cancelled
                 ) =>
         {
-            read(after).await
+            read(after, opening_epoch).await
         }
         outcome => outcome,
     }
@@ -369,7 +431,11 @@ fn event_reply(
         {
             Some(Ok(Arc::clone(events)))
         }
-        Ok(_) => None,
+        Ok(_)
+        | Err(
+            PostgresStoreError::MempoolTipCertificationPending
+            | PostgresStoreError::MempoolStreamEpochChanged,
+        ) => None,
         Err(PostgresStoreError::EventCursorExpired {
             oldest_retained_sequence,
             ..
@@ -409,12 +475,14 @@ mod tests {
         let (second, second_batch) = oneshot::channel();
         requests
             .send(EventRequest {
+                opening_epoch: None,
                 after: Some(2),
                 reply: first,
             })
             .await?;
         requests
             .send(EventRequest {
+                opening_epoch: None,
                 after: Some(3),
                 reply: second,
             })
@@ -422,7 +490,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let reads = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let read_cursors = Arc::clone(&reads);
-        let task = tokio::spawn(poll_events(receiver, move |after| {
+        let task = tokio::spawn(poll_events(receiver, move |after, _| {
             read_cursors.lock().push(after);
             std::future::ready(Ok(vec![event(3), event(4)]))
         }));
@@ -435,6 +503,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO);
 
         let state = |after_sequence| EventPollState {
+            opening_epoch: None,
             requests: requests.clone(),
             after_sequence: Some(after_sequence),
             offset: a.partition_point(|event| event.event_sequence <= after_sequence),
@@ -464,6 +533,7 @@ mod tests {
         let batch: EventBatch = Arc::from([event(3)]);
         let previous = Arc::downgrade(&batch);
         let state = EventPollState {
+            opening_epoch: None,
             requests,
             after_sequence: Some(2),
             batch,
@@ -493,6 +563,7 @@ mod tests {
         let (reply, batch) = oneshot::channel();
         requests
             .send(EventRequest {
+                opening_epoch: None,
                 after: Some(2),
                 reply,
             })
@@ -500,7 +571,7 @@ mod tests {
         let (started, read_started) = oneshot::channel();
         let (cancelled, read_cancelled) = oneshot::channel::<()>();
         let mut hooks = Some((started, cancelled));
-        let task = tokio::spawn(poll_events(receiver, move |_| {
+        let task = tokio::spawn(poll_events(receiver, move |_, _| {
             let hooks = hooks.take();
             async move {
                 let _cancelled = hooks.map(|(started, cancelled)| {
@@ -542,7 +613,7 @@ mod tests {
             assert_eq!(started.elapsed(), Duration::ZERO);
 
             // Simulate pruning while a snapshot consumer was paused.
-            let task = tokio::spawn(poll_events(receiver, move |after| {
+            let task = tokio::spawn(poll_events(receiver, move |after, _| {
                 assert_eq!(after, Some(anchor));
                 std::future::ready(Err(PostgresStoreError::EventCursorExpired {
                     event_sequence: anchor,
@@ -570,6 +641,7 @@ mod tests {
                 let (reply, batch) = oneshot::channel();
                 requests
                     .send(EventRequest {
+                        opening_epoch: None,
                         after: Some(after),
                         reply,
                     })
@@ -579,7 +651,7 @@ mod tests {
             Ok::<_, eyre::Report>(replies)
         };
         let mut replies = enqueue_pair(old, tip).await?;
-        let task = tokio::spawn(poll_events(receiver, |after| {
+        let task = tokio::spawn(poll_events(receiver, |after, _| {
             let after = after.unwrap_or_default();
             let limit = if after < 10_000 {
                 u64::from(POSTGRES_MEMPOOL_EVENT_BATCH_LIMIT)
@@ -626,7 +698,7 @@ mod tests {
         };
         for recover in [true, false] {
             let mut calls = 0;
-            let retried = read_with_retry(Some(10), &mut |after| {
+            let retried = read_with_retry(Some(10), None, &mut |after, _| {
                 assert_eq!(after, Some(10));
                 calls += 1;
                 std::future::ready(if recover && calls == 2 {
@@ -654,7 +726,7 @@ mod tests {
             &deadline,
         ] {
             let mut calls = 0;
-            let outcome = read_with_retry(Some(10), &mut |_| {
+            let outcome = read_with_retry(Some(10), None, &mut |_, _| {
                 calls += 1;
                 std::future::ready(Err(error()))
             })

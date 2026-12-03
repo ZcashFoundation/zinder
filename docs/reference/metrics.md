@@ -548,6 +548,12 @@ Any runtime that calls a node exports these series. `source` is
 | `zinder_node_source_segment_offending_range_retry_blocks_total` | counter | `source`, `reason` | Blocks requested again after those splits. |
 | `zinder_transport_reconnect_total` | counter | `peer`, `event`, `reason` | Node transport reconnects. |
 
+## PostgreSQL
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `zinder_postgres_read_transaction_fallbacks_total` | counter | `reason` | Eligible reads that use a pipelined transaction to enforce the statement timeout. `backend_timeout` records an absent or excessive backend timeout. `remaining_budget` records a backend timeout that exceeds the time left for the read attempt. |
+
 ## Storage
 
 The `store_role` label identifies the RocksDB handle or shared serving cache

@@ -101,6 +101,17 @@ pub trait MempoolSurface: Send + Sync + 'static {
         from_cursor: Option<Vec<u8>>,
     ) -> Result<MempoolSnapshotPage, MempoolSurfaceError>;
 
+    /// Reads a continuation for an open stream. A tip change may leave the
+    /// read pending until the stream's tip watcher cancels it.
+    async fn mempool_stream_snapshot_page(
+        &self,
+        max_entries: u32,
+        cursor: Vec<u8>,
+        _opening_epoch: ChainEpochId,
+    ) -> Result<MempoolSnapshotPage, MempoolSurfaceError> {
+        self.mempool_snapshot_page(max_entries, Some(cursor)).await
+    }
+
     /// Opens a snapshot walk and its event stream from the same opening anchor.
     async fn open_mempool_stream(
         &self,

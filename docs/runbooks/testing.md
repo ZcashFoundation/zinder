@@ -121,6 +121,11 @@ PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
 invocation runs the `zinder-query` regression for tree-state cache reads
 after a reorg.
 
+To exercise reader admission against a lagging replica, include
+`-p zinder-postgres` and set `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` to
+the same database on a disposable physical standby. The test pauses and
+resumes WAL replay, so the standby connection must permit both operations.
+
 ### Heavy probes
 
 Coverage and mutation testing are slow. Scheduled CI runs them weekly. The
