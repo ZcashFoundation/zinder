@@ -124,9 +124,16 @@ Full blocks exist only when ingest writes raw block segments, which requires `st
 
 `TreeStateAtHeight(height, at_epoch_id)` returns the Sapling, Orchard, and Ironwood note commitment tree states after the block at exactly `height`. The response height always equals the requested height. The server never asks the node.
 
-A wallet-serving first sync stores a tree-state checkpoint at every height by default, so reads at every constructed height use a stored checkpoint as soon as the store reaches READY. Explorer and `explicit` coverage default to sparse construction, which stores one every 100 blocks and at the build tip. Live following stores one per block, and the background pass fills missing settled checkpoints according to the selected policy. [Chain ingestion](chain-ingestion.md#tree-state-densification) describes the settings and tradeoff.
+RocksDB first sync stores a checkpoint at every height by default with
+`wallet-serving` coverage and Explorer views off. PostgreSQL writes a
+checkpoint at every constructed height with the `light-wallet` deployment
+profile. PostgreSQL Explorer and ingest without a deployment profile, and
+RocksDB with Explorer views or `explicit` coverage, default to checkpoints
+every 100 blocks and at the build tip. Live following stores one per block.
+The RocksDB background pass fills missing settled checkpoints according to
+the selected policy. See [Chain ingestion](chain-ingestion.md#tree-state-densification).
 
-A height with a checkpoint is read directly: the stored frontier bytes are served as written, with only their framing checked, no hashing, and the stored roots left unread. Every checkpoint is validated when it is written: each frontier is a canonical encoding, derives its stored root, and belongs to the pool it is stored for. The bytes and root cannot show that last binding on their own, because every empty tree encodes as the same bytes and Orchard and Ironwood trees share a hash function. RocksDB block checksums detect corruption at rest, and ingest checks every settled row again in the background, as [Chain ingestion](chain-ingestion.md#tree-state-verification) describes. Any other height is rebuilt from the nearest checkpoint below it and the stored compact blocks in between, which replays at most 99 blocks. A rebuild parses that seed checkpoint in full and re-derives its roots before it appends to it.
+A height with a checkpoint is read directly: the stored frontier bytes are served as written, with only their framing checked, no hashing, and the stored roots left unread. Every checkpoint is validated when it is written: each frontier is a canonical encoding, derives its stored root, and belongs to the pool it is stored for. The bytes and root cannot show that last binding on their own, because every empty tree encodes as the same bytes and Orchard and Ironwood trees share a hash function. RocksDB block checksums detect corruption at rest, and ingest checks every settled row again in the background, as [Chain ingestion](chain-ingestion.md#tree-state-verification) describes. PostgreSQL exact reads rely on write-time validation and database page checksums when enabled. The background tree-state verification pass is disabled on PostgreSQL. Any other height is rebuilt from the nearest checkpoint below it and the stored compact blocks in between, which replays at most 99 blocks. A rebuild parses that seed checkpoint in full and re-derives its roots before it appends to it.
 
 Two reads that replay the same number of blocks can use different amounts of CPU. Each shielded note commitment updates its pool's Merkle tree, so blocks with more commitments take more hashing. Before serving the result, the reader decodes each canonical frontier and compares its position, leaf, and other frontier nodes with the tree it just rebuilt. Wallet responses carry only the frontier bytes, so this check requires no final root computation. Concurrent requests for the same height on one reader generation can share this work, including verification of the seed checkpoint. A replacement reader rebuilds against its own storage. The reader can also reuse up to 1,024 settled answers within an 8 MiB budget via a settled-chain LRU cache that survives tip appends with one canonical header check on settled-tip advance and resets on forks, schedule revisions, or retention changes.
 
@@ -136,11 +143,19 @@ The query hands each tree state to its adapters as typed per-pool frontier bytes
 | --- | --- |
 | Height above the visible tip, or below the parent of the store's first retained block | `NOT_FOUND`, `BLOCK_NOT_IN_BEST_CHAIN` |
 | A request needs reconstruction and its admission deadline expires, or every waiting place is taken | `RESOURCE_EXHAUSTED`, `TREE_STATE_REPLAY_LIMIT_REACHED` |
-| A seed checkpoint is missing, or replayed history does not link or reach the recorded tree sizes | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
+| A required seed checkpoint or retained header is missing, or replayed history does not link or reach the recorded tree sizes | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
 
 Stored checkpoints and settled cache hits bypass rebuild admission. Each process has one rebuild slot per available CPU. The default wait for a slot is 2 seconds, with a maximum setting of 5 seconds. The same deadline applies across reader replacements. Set `query.tree_state_replay_wait_ms` for native query or `compat.tree_state_replay_wait_ms` for wallet-serving lightwalletd.
 
-Up to 64 requests can wait per slot by default. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `query.tree_state_replay_waiters_per_slot` or `compat.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
+On PostgreSQL light-wallet deployments, preparation admits one replay per
+available CPU, with a minimum of two slots to overlap reads with hashing.
+Preparation reads the target header and projects shielded commitments without
+reading transparent supplements. A prepared replay gets a fresh wait of
+`compat.tree_state_replay_wait_ms` for a hashing slot. It releases its
+preparation slot when the hashing worker starts or when its last caller
+disconnects while it waits for hashing.
+
+The default waiting capacity is 64 requests per hashing slot. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `query.tree_state_replay_waiters_per_slot` or `compat.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
 
 A single rebuild in dense history can exceed the default 2-second wait. Retry a refused request after a short delay. `zinder_query_tree_state_replay_refusals_total` counts refusals by reason.
 

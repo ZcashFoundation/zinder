@@ -6734,6 +6734,7 @@ dependencies = [
  "eyre",
  "metrics",
  "parking_lot 0.13.0",
+ "prost",
  "rcgen",
  "rustls",
  "rustls-native-certs",
