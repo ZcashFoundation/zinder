@@ -101,6 +101,10 @@ impl LogCapture {
         };
         let subscriber = Registry::default().with(layer);
         let guard = tracing::subscriber::set_default(subscriber);
+        // Interest a callsite cached while no capture was installed, as
+        // another test thread can do, would hide its events from this
+        // capture, so recompute interest now that this subscriber is live.
+        tracing::callsite::rebuild_interest_cache();
         Self {
             events,
             target_filter,
