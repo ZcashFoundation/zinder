@@ -1,7 +1,0 @@
-kind: changed
-body: A fresh PostgreSQL build hashes note-commitment trees on up to 8 threads by default and seals settled segments without staging every block in the database. A full Mainnet build took 2,841 s instead of 7,925 s and wrote 11 GB of WAL instead of 107 GB. Stored data is unchanged. Set `ingest.construction.tree_hashing_workers` to leave CPUs for a node or database on the same host.
-time: 2026-12-03T07:30:00Z
-custom:
-    Bump: patch
-    PR: "983"
-    Upgrade: compatible

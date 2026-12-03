@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.33.1] - 2026-12-03
+
+**Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
+
+**Upgrading from v0.33.0:** Restart against your existing data. The canonical store, wallet projection, and Explorer views keep their formats. If you are upgrading directly from v0.32.0, follow the [v0.33.0 wallet rebuild instructions](https://github.com/ZcashFoundation/zinder/releases/tag/v0.33.0).
+
+### Faster initial indexing on PostgreSQL
+
+When the experimental PostgreSQL backend builds a store from scratch, it hashes note-commitment trees in parallel and seals settled blocks into segments directly from memory. The writer stages the unsealed tail in PostgreSQL and skips that write for complete segments outside the reorg window.
+
+In a full Mainnet comparison on PostgreSQL 18.7, the writer and database shared eight CPUs. Writer time fell from 2 h 12 min to 47 min, and write-ahead log volume fell from 106.7 GB to 11.2 GB. Each configuration ran once. These figures describe initial construction. [Benchmark setup and results](https://github.com/ZcashFoundation/zinder/pull/983)
+
+Fresh PostgreSQL builds now use up to eight hashing threads by default. If ingest shares CPUs with your node or database, lower `ingest.construction.tree_hashing_workers` to reserve capacity for them. [Construction tuning guide](https://github.com/ZcashFoundation/zinder/blob/v0.33.1/docs/runbooks/bulk-catchup-resource-tuning.md)
+
+
 ## [0.33.0] - 2026-12-03
 
 **Upgrade class:** `canonical-layout` — Requires a fresh rebuild of the canonical store and dependent projections; see release entries below for layout changes and rollback steps.
