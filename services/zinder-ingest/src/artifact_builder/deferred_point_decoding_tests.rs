@@ -340,12 +340,12 @@ fn assert_prepared_blocks_match(block: &FixtureBlock) -> TestResult {
     Ok(())
 }
 
-#[test]
-fn deferred_point_decoding_matches_eager_decoding_for_every_fixture_block() -> TestResult {
-    let blocks = all_fixture_blocks()?;
+/// Checks that every block parses and prepares identically in both modes, and
+/// returns the shielded points those blocks carry.
+fn assert_modes_match(blocks: &[FixtureBlock]) -> TestResult<(usize, ShieldedPointCounts)> {
     let mut totals = ShieldedPointCounts::default();
     let mut shielded_blocks = 0_usize;
-    for block in &blocks {
+    for block in blocks {
         assert_parses_match(block).map_err(|error| format!("{}: {error}", block.label))?;
         assert_prepared_blocks_match(block)?;
         let counts = shielded_point_counts(&parse(&block.source_block, EAGER)?.block);
@@ -357,14 +357,35 @@ fn deferred_point_decoding_matches_eager_decoding_for_every_fixture_block() -> T
         totals.orchard_actions += counts.orchard_actions;
         totals.ironwood_actions += counts.ironwood_actions;
     }
+    Ok((shielded_blocks, totals))
+}
+
+#[test]
+fn deferred_point_decoding_matches_eager_decoding_for_every_repository_fixture() -> TestResult {
+    let blocks = repository_blocks()?;
+    assert_eq!(blocks.len(), REPOSITORY_FIXTURES.len());
+    let (shielded_blocks, totals) = assert_modes_match(&blocks)?;
+    assert!(shielded_blocks > 0);
+    assert!(totals.sapling_spends > 0 && totals.sapling_outputs > 0);
+    assert!(totals.orchard_actions > 0 && totals.ironwood_actions > 0);
+    Ok(())
+}
+
+/// The CI test runners extract a nextest archive without a cargo registry, so
+/// this reads the vectors only where `zebra-test` 6.0.0 has been fetched or
+/// `ZINDER_TEST_ZEBRA_VECTORS_DIR` points at them.
+#[test]
+#[ignore = "reads zebra-test 6.0.0 block vectors from the local cargo registry"]
+fn deferred_point_decoding_matches_eager_decoding_for_every_zebra_test_vector() -> TestResult {
+    let blocks = zebra_test_blocks()?;
     // zebra-test 6.0.0 holds 42 Mainnet and 47 Testnet block vectors.
-    assert_eq!(blocks.len(), 42 + 47 + REPOSITORY_FIXTURES.len());
+    assert_eq!(blocks.len(), 42 + 47);
+    let (shielded_blocks, totals) = assert_modes_match(&blocks)?;
     assert!(
         shielded_blocks > 20,
         "only {shielded_blocks} shielded blocks"
     );
     assert!(totals.sapling_spends > 0 && totals.sapling_outputs > 0);
-    assert!(totals.orchard_actions > 0 && totals.ironwood_actions > 0);
     Ok(())
 }
 
