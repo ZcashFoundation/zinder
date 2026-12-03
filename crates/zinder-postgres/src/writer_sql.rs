@@ -29,14 +29,29 @@ pub(crate) struct PreparedBlockRows {
     pub(crate) parent_hash: BlockHash,
     pub(crate) block_time: i64,
     pub(crate) header_bytes: Vec<u8>,
+    /// `None` for a construction block sealed from memory, which never enters `live_tail_block`.
+    pub(crate) live_tail: Option<LiveTailColumns>,
+    pub(crate) tx_locations: Vec<PreparedTxLocationRow>,
+    pub(crate) checkpoint_frontiers_bytes: Option<Vec<u8>>,
+    pub(crate) settled_block: SettledSegmentBlock,
+}
+
+/// Encoded `live_tail_block` columns for one block.
+pub(crate) struct LiveTailColumns {
     pub(crate) compact_block_bytes: Vec<u8>,
     pub(crate) compact_block_proto: Vec<u8>,
     pub(crate) canonical_replay_bytes: Vec<u8>,
     pub(crate) raw_block_bytes: Option<Vec<u8>>,
     pub(crate) raw_tx_slices_bytes: Option<Vec<u8>>,
-    pub(crate) tx_locations: Vec<PreparedTxLocationRow>,
-    pub(crate) checkpoint_frontiers_bytes: Option<Vec<u8>>,
-    pub(crate) settled_block: SettledSegmentBlock,
+}
+
+/// Whether [`prepare_build_block`] encodes the block's `live_tail_block` columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveTailEncoding {
+    /// The block may be written to `live_tail_block`.
+    Encode,
+    /// The block is sealed from memory and never written to `live_tail_block`.
+    Skip,
 }
 
 pub(crate) struct PreparedTxLocationRow {
@@ -54,6 +69,7 @@ pub(crate) struct PreparedTxLocationRow {
 pub(crate) fn prepare_build_block(
     block: &CanonicalBuildBlock,
     raw_retention: RawBlobRetention,
+    live_tail_encoding: LiveTailEncoding,
 ) -> Result<PreparedBlockRows, PostgresStoreError> {
     let header = &block.facts.block_header;
     if block.compact_block.height() != header.height
@@ -80,18 +96,14 @@ pub(crate) fn prepare_build_block(
 
     let (raw_block_bytes, raw_slices, tx_locations) =
         extract_raw_and_tx_locations(block, raw_retention)?;
-
-    let compact_block_bytes = encode_compact_block_artifact(&block.compact_block);
-    let shielded =
-        encode_default_shielded_block_with_options(&block.compact_block, true).map_err(|err| {
-            PostgresStoreError::SegmentCodec {
-                reason: format!(
-                    "encoding compact block proto at height {}: {err}",
-                    header.height.value()
-                ),
-            }
-        })?;
-    let raw_tx_slices_bytes = raw_slices.as_deref().map(encode_raw_tx_slices_bytes);
+    let live_tail = match live_tail_encoding {
+        LiveTailEncoding::Encode => Some(encode_live_tail_columns(
+            block,
+            raw_block_bytes.clone(),
+            raw_slices.as_deref(),
+        )?),
+        LiveTailEncoding::Skip => None,
+    };
     let checkpoint_frontiers_bytes = block
         .tree_state_checkpoint
         .as_ref()
@@ -100,27 +112,45 @@ pub(crate) fn prepare_build_block(
     let block_digest = block
         .facts
         .digest(zinder_core::CanonicalBlockFactsDigestVersion::V1);
-    let raw_block_copy = raw_block_bytes.clone();
     Ok(PreparedBlockRows {
         height: header.height,
         block_hash: header.block_hash,
         parent_hash: header.parent_hash,
         block_time: header.block_time,
         header_bytes: encode_block_header_bytes(header),
-        compact_block_bytes,
-        compact_block_proto: shielded.payload,
-        canonical_replay_bytes: block.replay_envelope.as_bytes().to_vec(),
-        raw_block_bytes,
-        raw_tx_slices_bytes,
+        live_tail,
         tx_locations,
         checkpoint_frontiers_bytes,
         settled_block: SettledSegmentBlock {
             facts: block.facts.clone(),
             compact_block: block.compact_block.clone(),
             block_digest,
-            raw_block_bytes: raw_block_copy,
+            raw_block_bytes,
             raw_tx_slices: raw_slices,
         },
+    })
+}
+
+fn encode_live_tail_columns(
+    block: &CanonicalBuildBlock,
+    raw_block_bytes: Option<Vec<u8>>,
+    raw_slices: Option<&[RawBlockTransactionSlice]>,
+) -> Result<LiveTailColumns, PostgresStoreError> {
+    let shielded =
+        encode_default_shielded_block_with_options(&block.compact_block, true).map_err(|err| {
+            PostgresStoreError::SegmentCodec {
+                reason: format!(
+                    "encoding compact block proto at height {}: {err}",
+                    block.facts.block_header.height.value()
+                ),
+            }
+        })?;
+    Ok(LiveTailColumns {
+        compact_block_bytes: encode_compact_block_artifact(&block.compact_block),
+        compact_block_proto: shielded.payload,
+        canonical_replay_bytes: block.replay_envelope.as_bytes().to_vec(),
+        raw_block_bytes,
+        raw_tx_slices_bytes: raw_slices.map(encode_raw_tx_slices_bytes),
     })
 }
 
@@ -341,10 +371,21 @@ async fn insert_headers_and_live_tail(
     stage_live_tail_above: Option<BlockHeight>,
 ) -> Result<(), PostgresStoreError> {
     insert_block_headers(txn, schema, blocks).await?;
-    let staged: Vec<&PreparedBlockRows> = blocks
+    let staged = blocks
         .iter()
         .filter(|blk| stage_live_tail_above.is_none_or(|limit| blk.height > limit))
-        .collect();
+        .map(|blk| {
+            blk.live_tail
+                .as_ref()
+                .map(|columns| (blk, columns))
+                .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                    reason: format!(
+                        "block {} is staged in live_tail_block without encoded live-tail columns",
+                        blk.height.value()
+                    ),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if staged.is_empty() {
         return Ok(());
     }
@@ -395,38 +436,41 @@ async fn insert_block_headers(
 async fn insert_live_tail_rows(
     txn: &Transaction<'_>,
     schema: &str,
-    blocks: &[&PreparedBlockRows],
+    blocks: &[(&PreparedBlockRows, &LiveTailColumns)],
 ) -> Result<(), PostgresStoreError> {
     let heights: Vec<i64> = blocks
         .iter()
-        .map(|blk| i64::from(blk.height.value()))
+        .map(|(blk, _)| i64::from(blk.height.value()))
         .collect();
-    let hashes: Vec<[u8; 32]> = blocks.iter().map(|blk| blk.block_hash.as_bytes()).collect();
+    let hashes: Vec<[u8; 32]> = blocks
+        .iter()
+        .map(|(blk, _)| blk.block_hash.as_bytes())
+        .collect();
     let parents: Vec<[u8; 32]> = blocks
         .iter()
-        .map(|blk| blk.parent_hash.as_bytes())
+        .map(|(blk, _)| blk.parent_hash.as_bytes())
         .collect();
     let hash_slices: Vec<&[u8]> = hashes.iter().map(AsRef::as_ref).collect();
     let parent_slices: Vec<&[u8]> = parents.iter().map(AsRef::as_ref).collect();
     let compact_bytes: Vec<&[u8]> = blocks
         .iter()
-        .map(|blk| blk.compact_block_bytes.as_slice())
+        .map(|(_, cols)| cols.compact_block_bytes.as_slice())
         .collect();
     let compact_protos: Vec<&[u8]> = blocks
         .iter()
-        .map(|blk| blk.compact_block_proto.as_slice())
+        .map(|(_, cols)| cols.compact_block_proto.as_slice())
         .collect();
     let replays: Vec<&[u8]> = blocks
         .iter()
-        .map(|blk| blk.canonical_replay_bytes.as_slice())
+        .map(|(_, cols)| cols.canonical_replay_bytes.as_slice())
         .collect();
     let raw_blocks: Vec<Option<&[u8]>> = blocks
         .iter()
-        .map(|blk| blk.raw_block_bytes.as_deref())
+        .map(|(_, cols)| cols.raw_block_bytes.as_deref())
         .collect();
     let raw_slices: Vec<Option<&[u8]>> = blocks
         .iter()
-        .map(|blk| blk.raw_tx_slices_bytes.as_deref())
+        .map(|(_, cols)| cols.raw_tx_slices_bytes.as_deref())
         .collect();
 
     let lt_sql = format!(
