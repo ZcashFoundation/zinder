@@ -39,6 +39,7 @@ use zinder_store::{
 use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod fee_commit_proxy;
+mod memory_seal_parity;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
@@ -46,7 +47,7 @@ struct PostgresTestEnv {
     write_url: SecretString,
     read_url: SecretString,
     schema_name: String,
-    _segment_dir: TempDir,
+    segment_dir: TempDir,
     blob_store: Arc<dyn SegmentBlobStore>,
 }
 
@@ -67,7 +68,7 @@ impl PostgresTestEnv {
             write_url: SecretString::from(write_raw),
             read_url: SecretString::from(read_raw),
             schema_name,
-            _segment_dir: segment_dir,
+            segment_dir,
             blob_store,
         })
     }

@@ -639,7 +639,11 @@ pub fn resolve_ingest_config_from_raw(
         logical_core_count,
         largest_node_response_bytes,
     );
-    if tree_state_densification.construction_selection().is_some() {
+    // PostgreSQL construction keeps sparse checkpoints, but its single loader thread spends most
+    // of a full build hashing, so it takes the multi-threaded default as well.
+    if tree_state_densification.construction_selection().is_some()
+        || storage_engine == StorageEngine::Postgres
+    {
         resolved_pipeline_limits =
             resolved_pipeline_limits.with_checkpoint_hashing(detected_logical_cores);
     }
@@ -1365,6 +1369,16 @@ mod tests {
         assert!(loaded.ingest_control_listen_addr.is_none());
         assert!(!loaded.tree_state_densification.enabled);
         assert!(!loaded.tree_state_verification.enabled);
+        let expected_hashers = detected_logical_core_count().map_or(1, |cpus| cpus.get().min(8));
+        assert_eq!(
+            loaded
+                .runtime_config
+                .construction
+                .pipeline_limits
+                .tree_hashing_workers
+                .get(),
+            expected_hashers
+        );
 
         let rendered = redacted_ingest_config_toml(&loaded)?;
         assert!(!rendered.contains("supersecret"), "{rendered}");
