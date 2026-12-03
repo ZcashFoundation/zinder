@@ -229,13 +229,13 @@ enum SealFailureSurface {
     FinishBaseline,
 }
 
-/// Builds the parity chain through a blob store that fails one put, and reports which builder
-/// call returned the failure.
-async fn build_with_failing_put(
+/// A construction over the 23-block failure chain whose blob store fails put `fail_at`,
+/// after waiting for `release` when one is given.
+async fn begin_failing_construction(
     env: &PostgresTestEnv,
     fail_at: usize,
-    hold_until_publication: bool,
-) -> Result<SealFailureSurface> {
+    release: Option<Arc<tokio::sync::Notify>>,
+) -> Result<(PostgresCanonicalBuilder, Vec<CanonicalBuildBlock>, BlockId)> {
     let activations = sample_regtest_upgrade_activations();
     let blocks = build_synthetic_chain(activations.network(), 23, 7, true);
     let hash_at = |height: u32| -> Result<BlockHash> {
@@ -253,16 +253,28 @@ async fn build_with_failing_put(
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(5)?,
     )?;
-    let release = hold_until_publication.then(|| Arc::new(tokio::sync::Notify::new()));
     let mut cfg = env.writer_config("failing", 4, Duration::from_secs(1));
     cfg.blob_store = Arc::new(FailingPutStore {
         inner: Arc::clone(&env.blob_store),
         puts: AtomicUsize::new(0),
         fail_at,
-        release: release.clone(),
+        release,
     });
-    let mut builder =
-        PostgresCanonicalBuilder::begin_construction(cfg, plan, CURSOR_AUTH_KEY).await?;
+    let builder = PostgresCanonicalBuilder::begin_construction(cfg, plan, CURSOR_AUTH_KEY).await?;
+    Ok((builder, blocks, settled))
+}
+
+/// Builds the parity chain through a blob store that fails one put, and reports which builder
+/// call returned the failure.
+async fn build_with_failing_put(
+    env: &PostgresTestEnv,
+    fail_at: usize,
+    hold_until_publication: bool,
+) -> Result<SealFailureSurface> {
+    let activations = sample_regtest_upgrade_activations();
+    let release = hold_until_publication.then(|| Arc::new(tokio::sync::Notify::new()));
+    let (mut builder, blocks, settled) =
+        begin_failing_construction(env, fail_at, release.clone()).await?;
     let mut remaining = blocks.into_iter().peekable();
     while remaining.peek().is_some() {
         let batch: Vec<CanonicalBuildBlock> = remaining.by_ref().take(3).collect();
@@ -301,7 +313,8 @@ async fn refuses_work_after_failed_seal(
 ) -> Result<()> {
     if !remaining.is_empty() {
         match builder.bulk_load_blocks(remaining, Vec::new()).await {
-            Err(PostgresStoreError::InvalidRequest { .. }) => {}
+            Err(PostgresStoreError::InvalidRequest { reason })
+                if reason.contains("seal failed") => {}
             other => {
                 return Err(eyre!(
                     "builder loaded a batch after a failed seal: {other:?}"
@@ -317,12 +330,48 @@ async fn refuses_work_after_failed_seal(
         )
         .await
     {
-        Err(PostgresStoreError::InvalidRequest { .. }) => Ok(()),
+        Err(PostgresStoreError::InvalidRequest { reason }) if reason.contains("seal failed") => {
+            Ok(())
+        }
         Ok(_) => Err(eyre!("builder published after a failed seal")),
         Err(other) => Err(eyre!(
             "unexpected publication error after a failed seal: {other}"
         )),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn cancelled_seal_wait_refuses_further_work() -> Result<()> {
+    let env = PostgresTestEnv::setup("seal_cancel").await?;
+    // Put 4 starts the second chunk and never returns, so the batch that must start the third
+    // chunk's seal waits on it until the timeout cancels that call and aborts the seal.
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (mut builder, blocks, settled) = begin_failing_construction(&env, 4, Some(release)).await?;
+    let mut remaining = blocks.into_iter().peekable();
+    let mut cancelled = false;
+    while remaining.peek().is_some() {
+        let batch: Vec<CanonicalBuildBlock> = remaining.by_ref().take(3).collect();
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            builder.bulk_load_blocks(batch, Vec::new()),
+        )
+        .await
+        {
+            Ok(loaded) => loaded?,
+            Err(_elapsed) => {
+                cancelled = true;
+                break;
+            }
+        }
+    }
+    if !cancelled {
+        return Err(eyre!("no batch waited on the held seal"));
+    }
+    refuses_work_after_failed_seal(builder, remaining.collect(), settled).await?;
+    let network = sample_regtest_upgrade_activations().network();
+    assert!(!probe_ready_store(&env.read_pool_config(), network).await?);
+    env.cleanup().await
 }
 
 #[tokio::test]

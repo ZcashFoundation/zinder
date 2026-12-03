@@ -467,20 +467,17 @@ impl PostgresCanonicalBuilder {
         let Some(in_flight) = self.in_flight_seal.take() else {
             return Ok(());
         };
+        // Cancelling this future drops and aborts the seal, so the builder counts as failed
+        // until the seal completes; a later seal must never build past a missing chunk.
+        self.seal_failed = true;
         let started_at = Instant::now();
         let joined = in_flight.join().await;
         self.stage_timers.seal_wait.record(started_at.elapsed());
-        match joined {
-            Ok(outcome) => {
-                self.sequence_digest = outcome.next_digest;
-                self.sealed_tip_height = outcome.end_height;
-                Ok(())
-            }
-            Err(err) => {
-                self.seal_failed = true;
-                Err(err)
-            }
-        }
+        let outcome = joined?;
+        self.sequence_digest = outcome.next_digest;
+        self.sealed_tip_height = outcome.end_height;
+        self.seal_failed = false;
+        Ok(())
     }
 
     async fn seal_pending_memory_chunks(&mut self) -> Result<(), PostgresStoreError> {
@@ -654,6 +651,7 @@ impl PostgresCanonicalBuilder {
         created_at: UnixTimestampMillis,
         activations: &NetworkUpgradeActivations,
     ) -> Result<(PostgresCanonicalWriter, CanonicalEventFence), PostgresStoreError> {
+        self.ensure_no_failed_seal()?;
         let (tip_h, tip_hash, tip_meta, tip_frontiers) =
             self.last_loaded_tip
                 .clone()

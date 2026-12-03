@@ -641,8 +641,9 @@ recorded in the segment catalog on a task that runs while later batches load,
 so at most one more chunk waits in memory. Each catalog row commits after its
 blobs upload and after the previous chunk's row. A failed seal fails a later
 batch, or publication at the latest, because publication joins the running
-seal before it seals the staged tail. Once a seal has failed, the builder
-refuses further batches and publication. Chunk boundaries, segment bytes, and catalog rows
+seal before it seals the staged tail. Once a seal has failed, or a call was
+cancelled while it waited on one, the builder refuses further batches and
+publication. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing. Construction transactions commit with
 `synchronous_commit = off`, because a store that is not ready is rebuilt from
 empty tables, and the synchronous ready commit flushes every earlier commit
