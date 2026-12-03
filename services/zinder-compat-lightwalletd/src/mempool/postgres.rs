@@ -344,6 +344,7 @@ where
                     PostgresStoreError::EventCursorExpired { .. }
                         | PostgresStoreError::EventCursorInvalid { .. }
                         | PostgresStoreError::MempoolUnavailable
+                        | PostgresStoreError::MempoolTipCertificationPending
                         | PostgresStoreError::InvalidRequest { .. }
                         // The pool owns the serialization retry and read deadline.
                         | PostgresStoreError::SerializationFailure { .. }
@@ -369,7 +370,7 @@ fn event_reply(
         {
             Some(Ok(Arc::clone(events)))
         }
-        Ok(_) => None,
+        Ok(_) | Err(PostgresStoreError::MempoolTipCertificationPending) => None,
         Err(PostgresStoreError::EventCursorExpired {
             oldest_retained_sequence,
             ..

@@ -652,14 +652,21 @@ A reader records the WAL position at admission. A physical standby that
 reports a different generation remains retryably unready until it has
 replayed through that position. Once replay reaches the admission position,
 a ready replacement generation also requires restart when observed on a
-standby. See [PostgreSQL WAL position functions](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-BACKUP).
+standby. Compare WAL positions only within one WAL history. Restart readers
+after failover or any timeline change, and route fresh admissions to endpoints
+that follow the same WAL history. See [PostgreSQL timelines](https://www.postgresql.org/docs/18/continuous-archiving.html#BACKUP-TIMELINES)
+and [WAL position functions](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-BACKUP).
 
 SQL-backed and cached snapshot reads check readiness, the opening tip, and
 store generation in the same PostgreSQL view as any queried data. Retained
 mempool handles check readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the
-current canonical tip. Construction revokes the previous writer's mempool
-certification before publishing a replacement store.
+current canonical tip. During an ordinary tip change, point lookups and
+initial snapshot pages wait up to five seconds for certification. Existing
+lightwalletd streams keep waiting for the tip notification. Construction
+revokes the previous writer's mempool certification before publishing a
+replacement store. Mempool lease acquisition checks the current canonical
+owner and lease term in the same transaction.
 
 The generation combines the construction identity with the transaction ID
 (`xmin`) of its opening epoch row. Comparisons are valid within a primary

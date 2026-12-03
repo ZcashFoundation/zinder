@@ -286,7 +286,9 @@ impl PostgresCanonicalReader {
             .await?
             .and_then(|row| row.get(0));
         if exists.is_none() {
-            return Err(PostgresStoreError::StoreNotReady { schema });
+            return Err(PostgresStoreError::admission(format!(
+                "canonical store relation {probe_name} is missing"
+            )));
         }
 
         let init = load_admitted_state(

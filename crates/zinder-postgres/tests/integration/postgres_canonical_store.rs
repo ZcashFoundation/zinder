@@ -1033,7 +1033,7 @@ async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() ->
     )
     .await?;
     builder.bulk_load_blocks(initial, Vec::new()).await?;
-    let (_writer_a, _fence) = builder
+    let (writer_a, _fence) = builder
         .finish_baseline(
             build_tip,
             UnixTimestampMillis::new(1_700_000_000_000),
@@ -1062,6 +1062,11 @@ async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() ->
         &activations,
     )
     .await?;
+    assert!(matches!(
+        writer_a.open_mempool_writer().await,
+        Err(PostgresStoreError::WriterFenceLost { expected_term, .. })
+            if expected_term == writer_a.lease_term()
+    ));
     tokio::time::sleep(Duration::from_millis(1_300)).await;
 
     let writer_b = PostgresCanonicalWriter::open_ready(
@@ -1073,6 +1078,13 @@ async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() ->
     )
     .await?;
     assert!(writer_b.lease_term() > short_writer_a.lease_term());
+    assert!(matches!(
+        short_writer_a.open_mempool_writer().await,
+        Err(PostgresStoreError::WriterFenceLost { expected_term, .. })
+            if expected_term == short_writer_a.lease_term()
+    ));
+    let _mempool = writer_b.open_mempool_writer().await?;
+
     assert!(matches!(
         short_writer_a.renew_lease().await,
         Err(PostgresStoreError::WriterFenceLost { .. })
@@ -1133,8 +1145,8 @@ async fn verify_mempool_lifecycle(
     let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
     let absent = zinder_core::TransactionId::from_bytes([0x99; 32]);
     assert!(matches!(
-        mp_reader.transaction_lookup(absent).await,
-        Err(PostgresStoreError::MempoolUnavailable)
+        mp_reader.events_after(None, NonZeroU32::MIN).await,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
     let entries = vec![
         make_mempool_entry(1, 700, epoch)?,
@@ -1197,7 +1209,7 @@ async fn verify_mempool_lifecycle(
         .events_after(None, NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN))
         .await?;
     assert_eq!(events.len(), 5);
-    verify_mempool_rebuild_blocks_misses(mp_writer, mp_reader, tip, absent).await?;
+    verify_mempool_recertification(mp_writer, mp_reader, tip, absent).await?;
 
     tokio::time::sleep(Duration::from_millis(1_300)).await;
     assert_mempool_unavailable_without_wait(mp_reader).await
@@ -1213,6 +1225,19 @@ async fn assert_mempool_unavailable_without_wait(
     .await?;
     assert!(matches!(
         refusal,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    let txid = zinder_core::TransactionId::from_bytes([1; 32]);
+    let (point, events) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            reader.transaction_lookup(txid),
+            reader.events_after(None, NonZeroU32::MIN)
+        )
+    })
+    .await?;
+    assert!(matches!(point, Err(PostgresStoreError::MempoolUnavailable)));
+    assert!(matches!(
+        events,
         Err(PostgresStoreError::MempoolUnavailable)
     ));
     Ok(())
@@ -1301,7 +1326,7 @@ async fn assert_snapshot_expired(
     Ok(())
 }
 
-async fn verify_mempool_rebuild_blocks_misses(
+async fn verify_mempool_recertification(
     writer: &mut zinder_postgres::PostgresMempoolWriter,
     reader: &zinder_postgres::PostgresMempoolReader,
     tip: BlockId,
@@ -1317,16 +1342,16 @@ async fn verify_mempool_rebuild_blocks_misses(
         Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
     assert!(matches!(
-        reader.transaction_lookup(missing).await,
-        Err(PostgresStoreError::MempoolUnavailable)
+        reader.events_after(None, NonZeroU32::MIN).await,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
     let different_tip = BlockId::new(tip.height, BlockHash::from_bytes([0x42; 32]));
     writer
         .replace_snapshot(&[], UnixTimestampMillis::now(), different_tip)
         .await?;
     assert!(matches!(
-        reader.transaction_lookup(missing).await,
-        Err(PostgresStoreError::MempoolUnavailable)
+        reader.events_after(None, NonZeroU32::MIN).await,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
     writer
         .replace_snapshot(&[], UnixTimestampMillis::now(), tip)
@@ -2303,13 +2328,16 @@ async fn verify_mempool_publication_gap(
     ));
     let mut new_writer = rebuilt.open_mempool_writer().await?;
     assert!(current.live_heartbeat_age().await?.is_some());
-    assert!(matches!(
-        current.transaction_lookup(txid).await,
-        Err(PostgresStoreError::MempoolUnavailable)
-    ));
+    let lookup = current.transaction_lookup(txid);
+    tokio::pin!(lookup);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut lookup)
+            .await
+            .is_err()
+    );
     assert!(matches!(
         current.events_after(None, NonZeroU32::MIN).await,
-        Err(PostgresStoreError::MempoolUnavailable)
+        Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
     new_writer
         .replace_snapshot(
@@ -2318,6 +2346,10 @@ async fn verify_mempool_publication_gap(
             rebuilt.event_fence().visible_tip(),
         )
         .await?;
+    assert!(matches!(
+        lookup.await?,
+        PostgresMempoolTransactionLookup::Pending(_)
+    ));
     Ok(txid)
 }
 
@@ -2341,6 +2373,14 @@ async fn rebuild_catalog_fixture(
     segment_blocks: u32,
     cursor_auth_key: [u8; 32],
 ) -> Result<PostgresCanonicalWriter> {
+    if env.count_query(
+        "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE oid = to_regclass('{schema}.store_metadata')",
+    ).await? != 0 {
+        env.count_query(
+            "WITH demoted AS (UPDATE {schema}.store_metadata SET ready = FALSE RETURNING id)
+             SELECT COUNT(*) FROM demoted",
+        ).await?;
+    }
     let activations = sample_regtest_upgrade_activations();
     let blocks = build_synthetic_chain(activations.network(), tip, salt, false);
     let last = blocks.last().ok_or_else(|| eyre!("missing fixture tip"))?;

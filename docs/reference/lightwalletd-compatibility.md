@@ -131,7 +131,7 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
 | `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
 
-The upgrade fields come from the network-upgrade schedule that ingest admitted, never from a node. A newly admitted upgrade shows as pending until the tip reaches it. A store without an admitted schedule is not served: the process retries until `storage.initial_catchup_timeout_ms` passes, then exits.
+The upgrade fields come from the network-upgrade schedule that ingest admitted, never from a node. A newly admitted upgrade shows as pending until the tip reaches it. With PostgreSQL, lightwalletd reports syncing while an initialized store is building and waits for it to become ready. Startup fails with the relation name if the configured schema has no `store_metadata` table.
 
 `GetLatestBlock` returns the visible tip height and its hash in internal byte order, the reverse of the hex Zebra's JSON-RPC prints. Compare hashes across servers only at equal heights.
 

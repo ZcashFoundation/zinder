@@ -970,7 +970,7 @@ impl PostgresCanonicalWriter {
         PostgresMempoolWriter::acquire(
             self.pool.clone(),
             self.network,
-            self.owner_id.clone(),
+            (self.owner_id.clone(), self.lease_term),
             self.lease_ttl,
             self.cursor_auth_key,
         )
@@ -2233,7 +2233,7 @@ async fn acquire_writer_fence(
     .await
 }
 
-async fn verify_and_renew_fence_txn(
+pub(crate) async fn verify_and_renew_fence_txn(
     txn: &Transaction<'_>,
     schema: &str,
     owner_id: &str,

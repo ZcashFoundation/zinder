@@ -194,9 +194,6 @@ impl PostgresMempoolReader {
             .partition(|row| row.get::<_, Option<&[u8]>>(0).is_some());
         let status = status.pop().ok_or(PostgresStoreError::MempoolUnavailable)?;
         let state = decode_live_mempool_state(&status, expected_net, 2)?;
-        if generation.is_none() && !state.certified && !status.get::<_, bool>("tip_reverted") {
-            return Err(PostgresStoreError::MempoolTipCertificationPending);
-        }
         state.require_snapshot(generation)?;
         entries.sort_unstable_by(|a, b| a.get::<_, &[u8]>(0).cmp(b.get::<_, &[u8]>(0)));
         let (entries, next_after_txid) = collect_bounded_mempool_rows(
@@ -254,17 +251,7 @@ impl PostgresMempoolReader {
         let sql = format!(
             "WITH state AS MATERIALIZED ({state_sql})
              SELECT NULL::BYTEA AS transaction_id, NULL::BYTEA AS entry_bytes,
-                    state.*, event.envelope_bytes,
-                    CASE WHEN $1 IS NULL AND state.alive AND state.network = $3
-                                   AND NOT state.certified
-                         THEN EXISTS (
-                             SELECT 1 FROM {schema}.chain_event chain
-                             JOIN {schema}.store_metadata meta
-                               ON meta.id = 1 AND chain.event_sequence = meta.visible_event_sequence
-                             WHERE chain.event_kind = {EVENT_KIND_REVERTED}
-                         )
-                         ELSE FALSE
-                    END AS tip_reverted
+                    state.*, event.envelope_bytes
              FROM (VALUES (1)) anchor(id) LEFT JOIN state ON true
              LEFT JOIN {schema}.mempool_event event
                  ON $1 IS NULL AND state.alive AND state.network = $3 AND state.certified
@@ -319,8 +306,16 @@ impl PostgresMempoolReader {
             .transpose()
     }
 
-    /// Looks up a transaction in a live snapshot certified for the visible tip.
+    /// Looks up a transaction in a live snapshot certified for the visible tip,
+    /// waiting up to five seconds for certification during an ordinary tip transition.
     pub async fn transaction_lookup(
+        &self,
+        txid: TransactionId,
+    ) -> Result<PostgresMempoolTransactionLookup, PostgresStoreError> {
+        wait_for_tip_certification(|| self.transaction_lookup_once(txid)).await
+    }
+
+    async fn transaction_lookup_once(
         &self,
         txid: TransactionId,
     ) -> Result<PostgresMempoolTransactionLookup, PostgresStoreError> {
@@ -509,6 +504,7 @@ struct LiveMempoolState {
     visible_epoch_id: ChainEpochId,
     snapshot_epoch: u64,
     certified: bool,
+    tip_reverted: bool,
     latest_sequence: u64,
     oldest_retained_sequence: u64,
     age_ms: u64,
@@ -527,10 +523,13 @@ impl LiveMempoolState {
         {
             return Err(PostgresStoreError::SnapshotCursorExpired);
         }
-        if !self.certified {
-            return Err(PostgresStoreError::MempoolUnavailable);
+        if self.certified {
+            Ok(())
+        } else if self.tip_reverted {
+            Err(PostgresStoreError::MempoolUnavailable)
+        } else {
+            Err(PostgresStoreError::MempoolTipCertificationPending)
         }
-        Ok(())
     }
 }
 
@@ -566,7 +565,13 @@ fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
                 GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - m.updated_at)) * 1000.0)::FLOAT8, \
                 s.visible_epoch_id, m.snapshot_epoch, \
                 COALESCE(m.certified_tip_height = s.visible_tip_height \
-                    AND m.certified_tip_hash = s.visible_tip_hash, FALSE) AS certified \
+                    AND m.certified_tip_hash = s.visible_tip_hash, FALSE) AS certified, \
+                CASE WHEN (m.certified_tip_height, m.certified_tip_hash) \
+                               IS DISTINCT FROM (s.visible_tip_height, s.visible_tip_hash) \
+                     THEN EXISTS (SELECT 1 FROM {schema}.chain_event chain \
+                                  WHERE chain.event_sequence = s.visible_event_sequence \
+                                    AND chain.event_kind = {EVENT_KIND_REVERTED}) \
+                     ELSE FALSE END AS tip_reverted \
          FROM {schema}.mempool_writer_state m \
          JOIN {schema}.store_metadata s ON s.id = 1 AND s.ready \
            AND s.cursor_auth_key = ${key_param} AND {generation} = ${generation_param} \
@@ -621,6 +626,7 @@ fn decode_live_mempool_state(
             "snapshot_epoch",
         )?,
         certified: row.get(offset + 7),
+        tip_reverted: row.get(offset + 8),
         latest_sequence,
         oldest_retained_sequence,
         age_ms,
