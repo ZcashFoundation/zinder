@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -666,7 +667,7 @@ struct PostgresFollowState {
     tip_checkpoint: CommitmentTreeCheckpoint,
     source_outage: Option<SourceOutage>,
     lease_renew_interval: Duration,
-    last_lease_renewal: Instant,
+    last_lease_renewal: TokioInstant,
     next_event_retention_check: TokioInstant,
 }
 
@@ -690,7 +691,7 @@ async fn follow_postgres_writer(
         tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
         source_outage: None,
         lease_renew_interval: (writer.lease_ttl() / 3).max(Duration::from_secs(1)),
-        last_lease_renewal: Instant::now(),
+        last_lease_renewal: TokioInstant::now(),
         next_event_retention_check: TokioInstant::now(),
     };
     while !cancel.is_cancelled() {
@@ -698,10 +699,12 @@ async fn follow_postgres_writer(
             return Ok(());
         }
         maybe_prune_postgres_events(writer, &config, &mut state.next_event_retention_check).await?;
-        if state.last_lease_renewal.elapsed() >= state.lease_renew_interval {
-            writer.renew_lease().await?;
-            state.last_lease_renewal = Instant::now();
-        }
+        renew_postgres_lease_if_due(
+            &mut state.last_lease_renewal,
+            state.lease_renew_interval,
+            writer.renew_lease(),
+        )
+        .await?;
         let observed_tip =
             match source_request(config.request_timeout, cancel, nodes.tip_id()).await {
                 Ok(tip) => tip,
@@ -717,7 +720,7 @@ async fn follow_postgres_writer(
                     {
                         return Ok(());
                     }
-                    state.last_lease_renewal = Instant::now();
+                    state.last_lease_renewal = TokioInstant::now();
                     continue;
                 }
                 Err(other) => return Err(other),
@@ -798,7 +801,7 @@ async fn step_postgres_follow_iteration(
         )
         .await?;
         publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
-        state.last_lease_renewal = Instant::now();
+        state.last_lease_renewal = TokioInstant::now();
         return Ok(true);
     }
     let effective_target = config.target_height.map_or(observed_tip.height, |target| {
@@ -836,7 +839,7 @@ async fn step_postgres_follow_iteration(
         )
         .await?;
         publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
-        state.last_lease_renewal = Instant::now();
+        state.last_lease_renewal = TokioInstant::now();
         return Ok(true);
     }
     commit_postgres_live_append(
@@ -971,8 +974,9 @@ async fn commit_postgres_live_append(
     )
     .await?;
     let settled_tip = resolve_append_settled_tip(writer, next_height, source_block.hash).await?;
-    writer
-        .commit_live_append(
+    track_postgres_append_renewal(
+        &mut state.last_lease_renewal,
+        Box::pin(writer.commit_live_append(
             LiveAppendCommit {
                 block: prepared.block,
                 subtree_roots,
@@ -980,11 +984,34 @@ async fn commit_postgres_live_append(
                 created_at: UnixTimestampMillis::now(),
             },
             activations,
-        )
-        .await?;
+        )),
+    )
+    .await?;
     state.tip_checkpoint = source_checkpoint;
-    state.last_lease_renewal = Instant::now();
     publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+    Ok(())
+}
+
+async fn track_postgres_append_renewal<T>(
+    last_renewal: &mut TokioInstant,
+    append: impl Future<Output = Result<T, PostgresStoreError>>,
+) -> Result<T, PostgresStoreError> {
+    // The append renews the lease before it commits and prunes the live tail.
+    let started = TokioInstant::now();
+    let appended = append.await?;
+    *last_renewal = started;
+    Ok(appended)
+}
+
+async fn renew_postgres_lease_if_due(
+    last_renewal: &mut TokioInstant,
+    cadence: Duration,
+    renew: impl Future<Output = Result<(), PostgresStoreError>>,
+) -> Result<(), PostgresStoreError> {
+    if last_renewal.elapsed() >= cadence {
+        renew.await?;
+        *last_renewal = TokioInstant::now();
+    }
     Ok(())
 }
 
@@ -1281,7 +1308,7 @@ async fn recover_postgres_source_failure(
         }
     }
     let renew_cadence = (writer.lease_ttl() / 3).max(Duration::from_secs(1));
-    let mut last_renewal = Instant::now();
+    let mut last_renewal = TokioInstant::now();
     wait_postgres_tip_or_cancel(writer, backoff, renew_cadence, &mut last_renewal, cancel).await
 }
 
@@ -1289,7 +1316,7 @@ async fn wait_postgres_tip_or_cancel(
     writer: &PostgresCanonicalWriter,
     wait_duration: Duration,
     renew_cadence: Duration,
-    last_renewal: &mut Instant,
+    last_renewal: &mut TokioInstant,
     cancel: &CancellationToken,
 ) -> Result<bool, CanonicalFollowError> {
     let deadline = TokioInstant::now() + wait_duration;
@@ -1302,7 +1329,7 @@ async fn wait_postgres_tip_or_cancel(
             () = tokio::time::sleep_until(deadline) => return Ok(true),
             _ = renew_tick.tick() => {
                 writer.renew_lease().await?;
-                *last_renewal = Instant::now();
+                *last_renewal = TokioInstant::now();
             }
         }
     }
@@ -1600,6 +1627,30 @@ mod tests {
     use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn follow_schedules_renewal_from_the_start_of_a_slow_postgres_append() -> eyre::Result<()>
+    {
+        let mut last_renewal = TokioInstant::now();
+        let cadence = Duration::from_secs(10);
+        track_postgres_append_renewal(&mut last_renewal, async {
+            tokio::time::sleep(Duration::from_secs(11)).await;
+            Ok(())
+        })
+        .await?;
+
+        let mut renewed = false;
+        renew_postgres_lease_if_due(&mut last_renewal, cadence, async {
+            renewed = true;
+            Ok(())
+        })
+        .await?;
+        assert!(
+            renewed,
+            "a slow append must not postpone the follow loop's renewal"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn standard_fee_observation_is_discarded_after_switching_away_and_back()

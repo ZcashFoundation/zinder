@@ -52,6 +52,7 @@ const FAST_PRUNES_BEFORE_GROWTH: u8 = 8;
 const LIVE_APPEND_PRUNE_BUDGET: Duration = Duration::from_secs(5);
 const MAX_PRUNE_STATEMENT_TIME: Duration = Duration::from_secs(2);
 const PRUNE_FINISH_MARGIN: Duration = Duration::from_millis(250);
+const MIN_PRUNE_RETRY_TIME: Duration = Duration::from_millis(100);
 const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONSTRUCTION_RESET_TABLES: [&str; 10] = [
@@ -339,6 +340,9 @@ impl PostgresCanonicalBuilder {
     /// Stops construction and releases its writer lease.
     pub async fn release_lease(mut self) -> Result<(), PostgresStoreError> {
         drop(self.heartbeat.take());
+        if let Some(seal) = self.in_flight_seal.take() {
+            seal.abort().await;
+        }
         release_writer_fence(&self.pool, &self.owner_id, self.lease_term).await
     }
 
@@ -2408,17 +2412,23 @@ impl LiveTailPrune {
         let schema = pool.schema_name().to_owned();
         let owner_id = owner_id.to_owned();
         let limit = self.batch;
+        let max_statement_time = pool.statement_timeout().min(MAX_PRUNE_STATEMENT_TIME);
         let outcome = pool
             .with_write_transaction("pruning sealed live tail", move |mut txn| {
                 Box::pin(async move {
-                    let lease_remaining = lock_prune_fence(&txn, &schema, &owner_id, term).await?;
+                    let fence = PruneFence {
+                        schema: &schema,
+                        owner: &owner_id,
+                        term,
+                    };
+                    let lease_remaining = lock_prune_fence(&txn, &fence).await?;
                     let deadline = Instant::now() + lease_remaining.min(LIVE_APPEND_PRUNE_BUDGET);
                     let batch = prune_under_fence(
                         &mut txn,
-                        &schema,
+                        &fence,
                         baseline_end_exclusive,
                         limit,
-                        (deadline, attempts),
+                        (deadline, attempts, max_statement_time),
                     )
                     .await?;
                     Ok((txn, batch))
@@ -2460,13 +2470,30 @@ impl LiveTailPrune {
     }
 }
 
+struct PruneFence<'a> {
+    schema: &'a str,
+    owner: &'a str,
+    term: u64,
+}
+
+impl PruneFence<'_> {
+    fn lost(&self) -> PostgresStoreError {
+        PostgresStoreError::WriterFenceLost {
+            expected_term: self.term,
+            reason: "canonical writer fence expired or was preempted".to_owned(),
+        }
+    }
+}
+
 async fn lock_prune_fence(
     txn: &Transaction<'_>,
-    schema: &str,
-    owner_id: &str,
-    term: u64,
+    fence: &PruneFence<'_>,
 ) -> Result<Duration, PostgresStoreError> {
-    let term_i64 = u64_to_i64(term, "lease_term")?;
+    let schema = fence.schema;
+    let term_i64 = u64_to_i64(fence.term, "lease_term")?;
+    txn.batch_execute("SET LOCAL lock_timeout = '4s'")
+        .await
+        .map_err(|error| PostgresStoreError::sql("setting live tail prune lock timeout", &error))?;
     // Check expiry after acquiring the lock. FOR SHARE excludes even non-key
     // updates, including a replacement writer's change of owner and term.
     let row = txn.query_typed_opt(
@@ -2476,14 +2503,11 @@ async fn lock_prune_fence(
         )
         SELECT GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (lease_expires_at - clock_timestamp())) * 1000))::BIGINT
         FROM locked"),
-        &[(&owner_id, Type::TEXT), (&term_i64, Type::INT8)],
+        &[(&fence.owner, Type::TEXT), (&term_i64, Type::INT8)],
     ).await.map_err(|error| PostgresStoreError::sql("locking the live tail prune fence", &error))?;
     let remaining_ms = row.map_or(0, |row| row.get::<_, i64>(0));
     if remaining_ms == 0 {
-        return Err(PostgresStoreError::WriterFenceLost {
-            expected_term: term,
-            reason: "canonical writer fence expired or was preempted".to_owned(),
-        });
+        return Err(fence.lost());
     }
     Ok(Duration::from_millis(
         u64::try_from(remaining_ms).unwrap_or(0),
@@ -2498,34 +2522,29 @@ struct PrunedLiveTail {
 
 async fn prune_under_fence(
     txn: &mut Transaction<'_>,
-    schema: &str,
+    fence: &PruneFence<'_>,
     baseline_end_exclusive: Option<i64>,
     mut batch: i64,
-    (deadline, attempts): (Instant, u8),
+    (deadline, attempts, max_statement_time): (Instant, u8, Duration),
 ) -> Result<(i64, Option<PrunedLiveTail>), PostgresStoreError> {
-    for _ in 0..attempts {
+    for attempt in 0..attempts {
         let savepoint = txn.transaction().await.map_err(|error| {
             PostgresStoreError::sql("starting live tail prune savepoint", &error)
         })?;
-        let timeout_ms = deadline
+        let remaining = deadline
             .saturating_duration_since(Instant::now())
-            .saturating_sub(PRUNE_FINISH_MARGIN)
-            .min(MAX_PRUNE_STATEMENT_TIME)
-            .as_millis();
-        if timeout_ms == 0 {
+            .saturating_sub(PRUNE_FINISH_MARGIN);
+        let timeout_ms = remaining
+            .as_millis()
+            .min(max_statement_time.as_millis().max(1));
+        if timeout_ms == 0 || (attempt > 0 && remaining < MIN_PRUNE_RETRY_TIME) {
             savepoint.rollback().await.map_err(|error| {
                 PostgresStoreError::sql("closing unused live tail prune savepoint", &error)
             })?;
             break;
         }
-        match prune_live_tail_batch(
-            &savepoint,
-            schema,
-            baseline_end_exclusive,
-            batch,
-            timeout_ms,
-        )
-        .await
+        match prune_live_tail_batch(&savepoint, fence, baseline_end_exclusive, batch, timeout_ms)
+            .await
         {
             Ok(pruned) => {
                 savepoint.commit().await.map_err(|error| {
@@ -2560,7 +2579,7 @@ async fn prune_under_fence(
 
 async fn prune_live_tail_batch(
     txn: &Transaction<'_>,
-    schema: &str,
+    fence: &PruneFence<'_>,
     baseline_end_exclusive: Option<i64>,
     limit: i64,
     timeout_ms: u128,
@@ -2570,6 +2589,8 @@ async fn prune_live_tail_batch(
         .await
         .map_err(|error| PostgresStoreError::sql("setting live tail prune timeout", &error))?;
     let started = Instant::now();
+    let schema = fence.schema;
+    let term_i64 = u64_to_i64(fence.term, "lease_term")?;
     // The pending check shares the DELETE snapshot, so exclude the rows it returns.
     let row = txn
         .query_typed_one(
@@ -2583,19 +2604,34 @@ async fn prune_live_tail_batch(
             ORDER BY height LIMIT $2 FOR UPDATE SKIP LOCKED
         ), deleted AS (
             DELETE FROM {schema}.live_tail_block AS tail
-            USING batch WHERE tail.height = batch.height
+            USING batch, {schema}.canonical_writer_fence AS fence
+            WHERE tail.height = batch.height
+              AND fence.id = 1 AND fence.owner_id = $3 AND fence.lease_term = $4
+              AND fence.lease_expires_at > clock_timestamp()
             RETURNING tail.height
+        ), removed AS MATERIALIZED (
+            SELECT COUNT(*) AS rows FROM deleted
         )
-        SELECT (SELECT COUNT(*) FROM deleted), EXISTS (
+        SELECT removed.rows, EXISTS (
             SELECT 1 FROM {schema}.live_tail_block AS tail
             WHERE tail.height < (SELECT height FROM cutoff)
               AND NOT EXISTS (SELECT 1 FROM deleted WHERE deleted.height = tail.height)
-        )"
+        ), COALESCE(fence.lease_expires_at > clock_timestamp(), FALSE)
+        FROM removed LEFT JOIN {schema}.canonical_writer_fence AS fence
+          ON fence.id = 1 AND fence.owner_id = $3 AND fence.lease_term = $4"
             ),
-            &[(&baseline_end_exclusive, Type::INT8), (&limit, Type::INT8)],
+            &[
+                (&baseline_end_exclusive, Type::INT8),
+                (&limit, Type::INT8),
+                (&fence.owner, Type::TEXT),
+                (&term_i64, Type::INT8),
+            ],
         )
         .await
         .map_err(|error| PostgresStoreError::sql(DELETE_SEALED_LIVE_TAIL, &error))?;
+    if !row.get::<_, bool>(2) {
+        return Err(fence.lost());
+    }
     Ok(PrunedLiveTail {
         removed: row.get(0),
         pending: row.get(1),
@@ -3463,33 +3499,65 @@ impl PostgresStandardFeePublisher {
 mod tests {
     use super::*;
 
+    struct PruneTestEnv {
+        schema: String,
+        pool: PostgresClientPool,
+        client: tokio_postgres::Client,
+        driver: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
+        term: u64,
+    }
+
+    impl PruneTestEnv {
+        async fn setup(label: &str, statement_timeout: Duration) -> eyre::Result<Self> {
+            let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+            let schema = format!("zpg_prune_{label}_{}", std::process::id());
+            let mut config =
+                PostgresPoolConfig::new(secrecy::SecretString::from(url.clone()), &schema);
+            config.statement_timeout = statement_timeout;
+            let pool = PostgresClientPool::new(config)?;
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+            let driver = tokio::spawn(connection);
+            ensure_schema_initialized(&pool).await?;
+            let term = acquire_writer_fence(&pool, "pruner", Duration::from_secs(30)).await?;
+            client
+                .batch_execute(&format!(
+                    "INSERT INTO {schema}.live_tail_block
+                 SELECT h, '', '', '', '', '', NULL, NULL FROM generate_series(1, 8) AS rows(h);
+                 CREATE FUNCTION {schema}.slow_prune() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF (SELECT count(*) FROM pruned) > 1 THEN PERFORM pg_sleep(3); END IF;
+                     RETURN NULL;
+                 END $$;
+                 CREATE TRIGGER slow_prune AFTER DELETE ON {schema}.live_tail_block
+                 REFERENCING OLD TABLE AS pruned FOR EACH STATEMENT
+                 EXECUTE FUNCTION {schema}.slow_prune()"
+                ))
+                .await?;
+            Ok(Self {
+                schema,
+                pool,
+                client,
+                driver,
+                term,
+            })
+        }
+
+        async fn cleanup(self) -> eyre::Result<()> {
+            let dropped =
+                zinder_testkit::postgres::drop_test_schema(&self.client, &self.schema).await;
+            self.driver.abort();
+            dropped.map_err(Into::into)
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
     async fn prune_budget_starts_after_waiting_for_the_fence() -> eyre::Result<()> {
-        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
-        let schema = format!("zpg_prune_wait_{}", std::process::id());
-        let pool = PostgresClientPool::new(PostgresPoolConfig::new(
-            secrecy::SecretString::from(url.clone()),
-            &schema,
-        ))?;
-        let (mut client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
-        let driver = tokio::spawn(connection);
-        ensure_schema_initialized(&pool).await?;
-        let term = acquire_writer_fence(&pool, "pruner", Duration::from_secs(30)).await?;
-        client
-            .batch_execute(&format!(
-                "INSERT INTO {schema}.live_tail_block
-             SELECT h, '', '', '', '', '', NULL, NULL FROM generate_series(1, 8) AS rows(h);
-             CREATE FUNCTION {schema}.slow_prune() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN
-                 IF (SELECT count(*) FROM pruned) > 1 THEN PERFORM pg_sleep(3); END IF;
-                 RETURN NULL;
-             END $$;
-             CREATE TRIGGER slow_prune AFTER DELETE ON {schema}.live_tail_block
-             REFERENCING OLD TABLE AS pruned FOR EACH STATEMENT
-             EXECUTE FUNCTION {schema}.slow_prune()"
-            ))
-            .await?;
+        let mut env = PruneTestEnv::setup("wait", Duration::from_secs(15)).await?;
+        let schema = &env.schema;
+        let pool = &env.pool;
+        let term = env.term;
+        let client = &mut env.client;
         let lock = client.transaction().await?;
         let lease_expiry_sql = format!(
             "SELECT lease_expires_at::text FROM {schema}.canonical_writer_fence WHERE id = 1"
@@ -3505,7 +3573,7 @@ mod tests {
         };
         let started = Instant::now();
         let (progress, unlock) =
-            tokio::join!(prune.step(&pool, ("pruner", term), Some(9), 2), async {
+            tokio::join!(prune.step(pool, ("pruner", term), Some(9), 2), async {
                 tokio::time::sleep(Duration::from_millis(3350)).await;
                 lock.rollback().await
             });
@@ -3523,9 +3591,61 @@ mod tests {
         assert_eq!(rows, 7);
         let expiry_after_prune: String = client.query_one(&lease_expiry_sql, &[]).await?.get(0);
         assert_eq!(expiry_after_prune, original_expiry);
-        zinder_testkit::postgres::drop_test_schema(&client, &schema).await?;
-        driver.abort();
-        Ok(())
+        env.cleanup().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn prune_rejects_a_lease_that_expired_after_locking_the_fence() -> eyre::Result<()> {
+        let mut env = PruneTestEnv::setup("expired", Duration::from_secs(15)).await?;
+        let schema = &env.schema;
+        env.client
+            .batch_execute(&format!(
+                "UPDATE {schema}.canonical_writer_fence
+             SET lease_expires_at = clock_timestamp() + INTERVAL '1 second' WHERE id = 1"
+            ))
+            .await?;
+        let txn = env.client.transaction().await?;
+        let term = env.term;
+        let fence = PruneFence {
+            schema,
+            owner: "pruner",
+            term,
+        };
+        let remaining = lock_prune_fence(&txn, &fence).await?;
+        tokio::time::sleep(remaining + Duration::from_millis(100)).await;
+
+        let outcome = prune_live_tail_batch(&txn, &fence, Some(9), 1, 2000).await;
+        assert!(matches!(outcome,
+            Err(PostgresStoreError::WriterFenceLost { expected_term, .. }) if expected_term == term
+        ));
+        let remaining_rows: i64 = txn
+            .query_one(
+                &format!("SELECT count(*) FROM {schema}.live_tail_block"),
+                &[],
+            )
+            .await?
+            .get(0);
+        assert_eq!(remaining_rows, 8);
+        txn.rollback().await?;
+        env.cleanup().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn prune_preserves_the_configured_statement_timeout() -> eyre::Result<()> {
+        let env = PruneTestEnv::setup("timeout", Duration::from_millis(100)).await?;
+        let mut prune = LiveTailPrune::default();
+        let started = Instant::now();
+        prune
+            .step(&env.pool, ("pruner", env.term), Some(9), 2)
+            .await;
+        assert_eq!(prune.batch, 16, "both slow deletes must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pruning raised the configured timeout"
+        );
+        env.cleanup().await
     }
 
     #[test]

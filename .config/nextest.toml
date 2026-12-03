@@ -160,6 +160,8 @@ test(/^integration::postgres::/)
     | test(=connection::tests::sqlstate_40001_is_retryable_on_reads)
     | test(=connection::tests::delayed_checkout_preserves_postgres_statement_timeout)
     | test(=writer::tests::prune_budget_starts_after_waiting_for_the_fence)
+    | test(=writer::tests::prune_rejects_a_lease_that_expired_after_locking_the_fence)
+    | test(=writer::tests::prune_preserves_the_configured_statement_timeout)
   ))
 """
 slow-timeout = { period = "60s", terminate-after = 1 }

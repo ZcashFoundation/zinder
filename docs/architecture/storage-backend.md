@@ -630,11 +630,14 @@ When a live append seals new segments, PostgreSQL commits the segment catalog
 with the new epoch. It keeps the newest sealed span in `live_tail_block` and
 prunes older rows in separate transactions of up to 256 rows. The writer skips
 locked rows and retries them on a later append. The five-second cleanup budget
-starts after the writer locks and verifies its fence. The prune holds that
-lock without renewing the lease. PostgreSQL limits each delete to two seconds
-or less, depending on the remaining lease and cleanup budget. A delete timeout
-halves the batch and allows one smaller retry. Eight consecutive
-full deletes taking at most 250 ms each increase the batch size by one row.
+starts after the writer locks and verifies its fence. The lock wait is
+limited to four seconds. The prune holds the lock without renewing the
+lease. PostgreSQL rechecks the lease during each
+delete and limits the statement to the configured timeout, two seconds, or
+the remaining lease and cleanup budget, whichever is shortest. A delete
+timeout halves the batch and allows one smaller retry when at least 100 ms
+of cleanup time remains. Eight consecutive full deletes taking at most
+250 ms each increase the batch size by one row.
 Compact point and range reads use the overlap when it contains every requested
 height in the newest segment. Older heights and incomplete overlaps use the
 immutable segments. A read that crosses the boundary visits each height once.
@@ -659,11 +662,13 @@ two-minute statement timeout for the reset. Under the writer fence, the
 reset checks the stored network, schema version, and READY flag before it
 changes any rows. A separate writer role needs the `TRUNCATE` privilege on
 those tables, which the reset checks before issuing the command. Construction
-batch writes use `synchronous_commit = off`. The synchronous ready commit flushes every earlier
-commit before readers see the store.
+batch writes and overlapping seal catalog commits use `synchronous_commit = off`.
+The synchronous ready commit flushes every earlier commit before readers see
+the store.
 
 On orderly shutdown or when ingest reaches its target height, the writer stops
-the mempool worker and attempts to release both leases within two seconds. If
+the mempool worker and attempts to release both leases within two seconds.
+A construction builder stops its in-flight seal before releasing its lease. If
 the writer future is dropped, its mempool task is aborted and any remaining
 leases expire at their recorded deadlines.
 
