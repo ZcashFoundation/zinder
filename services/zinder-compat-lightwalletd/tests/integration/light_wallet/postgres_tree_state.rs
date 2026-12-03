@@ -6,6 +6,7 @@ use zinder_core::{
     CompactBlockArtifact, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, SerializedBytesDigest, UnixTimestampMillis,
     encode_canonical_block_replay,
+    wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_bytes},
 };
 use zinder_postgres::{
     PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,
@@ -51,6 +52,82 @@ async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> R
         .await?;
     driver.abort();
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_hash_lookup_distinguishes_reorg_from_damage() -> Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_tree_state_hash_{}", std::process::id());
+    let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let segments = tempfile::tempdir()?;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let pool = PostgresPoolConfig::new(url.into(), &schema);
+    let schedule = one_upgrade_per_height()?;
+    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-hash");
+    build_sparse_store(config, &schedule).await?;
+    let adapter = open_adapter(pool, blobs, schedule.network()).await?;
+
+    let state = adapter
+        .get_tree_state(tree_state_request())
+        .await?
+        .into_inner();
+    let target_hash = decode_rpc_block_hash_hex(&state.hash)?;
+    assert_eq!(
+        adapter
+            .get_tree_state(tree_state_request_by_hash(target_hash))
+            .await?
+            .into_inner()
+            .height,
+        u64::from(TARGET_HEIGHT)
+    );
+    let unknown = tree_state_request_by_hash(BlockHash::from_bytes([0x99; 32]));
+    let refused = adapter
+        .get_tree_state(unknown)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("served tree state for an unknown hash"))?;
+    assert_eq!(refused.code(), Code::InvalidArgument, "{refused}");
+    assert_eq!(refused.message(), "block hash is not in the best chain");
+
+    let table = format!("{schema}.block_header");
+    client
+        .batch_execute(&format!(
+            "CREATE TEMP TABLE saved_tip_header AS SELECT * FROM {table} WHERE height = {TIP_HEIGHT};
+             DELETE FROM {table} WHERE height = {TIP_HEIGHT};"
+        ))
+        .await?;
+    assert_storage_unavailable(
+        adapter
+            .get_tree_state(tree_state_request_by_hash(target_hash))
+            .await,
+        "pinned tip height 102 no longer present",
+    )?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {table} SELECT * FROM saved_tip_header;
+             UPDATE {table} SET block_hash = decode(repeat('42', 32), 'hex') WHERE height = {TIP_HEIGHT};"
+        ))
+        .await?;
+    let reorg = adapter
+        .get_tree_state(tree_state_request_by_hash(target_hash))
+        .await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    driver.abort();
+    let status = reorg
+        .err()
+        .ok_or_else(|| eyre!("served tree state through a stale pin"))?;
+    assert_reorg_status(&status)
+}
+
+fn tree_state_request_by_hash(hash: BlockHash) -> Request<lightwalletd::BlockId> {
+    Request::new(lightwalletd::BlockId {
+        height: 0,
+        hash: encode_rpc_block_hash_bytes(hash).to_vec(),
+    })
 }
 
 #[tokio::test]

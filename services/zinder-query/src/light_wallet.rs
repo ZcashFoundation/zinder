@@ -3,8 +3,8 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, ChainEpochId, RawTransactionBytes, SubtreeRootRange,
-    TransactionBroadcastOutcome,
+    BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId, RawTransactionBytes,
+    SubtreeRootRange, TransactionBroadcastOutcome,
 };
 use zinder_postgres::{PostgresSnapshotInvalidation, PostgresStoreError};
 use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
@@ -346,6 +346,29 @@ impl LightWalletNodeQuery {
                         .select(key, cache_generation, request_deadline, carried.take())?
                 };
                 Ok(Err((selected, BlockId::new(height, block.block_hash))))
+            }
+        }
+    }
+
+    /// Resolves a tree-state hash selector against the request's captured reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::BlockNotInBestChain`] for unknown or displaced hashes
+    /// and [`QueryError::ChainEpochPinUnavailable`] if a reorg invalidates the reader.
+    pub async fn tree_state_height_by_hash(
+        reader: &ServedCanonicalReader,
+        hash: BlockHash,
+    ) -> Result<BlockHeight, QueryError> {
+        let lookup = reader
+            .block_hash_lookup(hash)
+            .await
+            .map_err(QueryError::canonical_read)
+            .map_err(tree_state_read_error)?;
+        match lookup {
+            BlockHashLookup::Resolved(id) => Ok(id.height),
+            BlockHashLookup::NotIndexed | BlockHashLookup::NotInBestChain => {
+                Err(QueryError::BlockNotInBestChain)
             }
         }
     }
