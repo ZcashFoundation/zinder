@@ -1010,12 +1010,12 @@ impl PostgresCanonicalSnapshot {
         }
         let first_h = self.history_bounds.first_available_height().value();
         let raw_retention = self.raw_blob_retention;
-        let (mut map, segs) = self
+        let (map, segs) = self
             .load_mined_transaction_rows(transaction_ids, TransactionBodyRead::Include)
             .await?;
         let mut results = Vec::with_capacity(transaction_ids.len());
         for &txid in transaction_ids {
-            let Some(entry) = map.remove(&txid) else {
+            let Some(entry) = map.get(&txid) else {
                 if first_h > 1 {
                     return Err(PostgresStoreError::CanonicalHistoryUnavailable {
                         first_available_height: BlockHeight::new(first_h),
@@ -1025,11 +1025,11 @@ impl PostgresCanonicalSnapshot {
                 continue;
             };
             let tx_blob = self
-                .resolve_located_tx_blob(&entry, &segs, raw_retention)
+                .resolve_located_tx_blob(entry, &segs, raw_retention)
                 .await?;
             results.push(Some(LocatedMinedTransaction {
                 location: entry.location,
-                block_header: entry.block_header,
+                block_header: entry.block_header.clone(),
                 transaction_blob: tx_blob,
             }));
         }
@@ -1053,12 +1053,12 @@ impl PostgresCanonicalSnapshot {
             return Ok(Vec::new());
         }
         let first_h = self.history_bounds.first_available_height().value();
-        let (mut map, _) = self
+        let (map, _) = self
             .load_mined_transaction_rows(transaction_ids, TransactionBodyRead::Skip)
             .await?;
         let mut results = Vec::with_capacity(transaction_ids.len());
         for &txid in transaction_ids {
-            let Some(entry) = map.remove(&txid) else {
+            let Some(entry) = map.get(&txid) else {
                 if first_h > 1 {
                     return Err(PostgresStoreError::CanonicalHistoryUnavailable {
                         first_available_height: BlockHeight::new(first_h),
@@ -1069,7 +1069,7 @@ impl PostgresCanonicalSnapshot {
             };
             results.push(Some(LocatedMinedTransaction {
                 location: entry.location,
-                block_header: entry.block_header,
+                block_header: entry.block_header.clone(),
                 transaction_blob: None,
             }));
         }

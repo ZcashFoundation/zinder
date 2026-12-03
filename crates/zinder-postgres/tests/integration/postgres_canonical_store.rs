@@ -700,6 +700,26 @@ async fn verify_ready_node_admission_summary(
     Ok(())
 }
 
+async fn verify_repeated_mined_transaction_ids(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+) -> Result<()> {
+    let repeated = [make_tx_id(5, 1), make_tx_id(2, 1), make_tx_id(5, 1)];
+    for answered in [
+        snapshot.mined_transactions(&repeated).await?,
+        snapshot.mined_transactions_without_body(&repeated).await?,
+    ] {
+        let [Some(first), Some(_), Some(again)] = answered.as_slice() else {
+            return Err(eyre!(
+                "expected every repeated id to be answered, got {answered:?}"
+            ));
+        };
+        assert_eq!(again.location, first.location);
+        assert_eq!(again.block_header, first.block_header);
+        assert_eq!(again.transaction_blob, first.transaction_blob);
+    }
+    Ok(())
+}
+
 async fn verify_settled_and_live_reads(
     snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
     reader: &PostgresCanonicalReader,
@@ -751,6 +771,8 @@ async fn verify_settled_and_live_reads(
         assert_eq!(bare.block_header, full.block_header);
         assert!(bare.transaction_blob.is_none());
     }
+
+    verify_repeated_mined_transaction_ids(snapshot).await?;
 
     let replay_facts = snapshot
         .block_replay_facts_batch(&[
