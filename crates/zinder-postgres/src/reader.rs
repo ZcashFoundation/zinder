@@ -26,16 +26,17 @@ use zinder_store::{
     CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
     DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
-    ServedTreeState, StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
-    decode_compact_block_artifact,
+    ServedTreeState, StreamCursorTokenV1, TREE_STATE_CHECKPOINT_STRIDE, TreeStateLookup,
+    TreeStateReplay, TreeStateReplayOutcome, decode_compact_block_artifact,
 };
 
 use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
     PersistedActivationJournal, decode_block_header_bytes, decode_canonical_replay_for_block,
-    decode_chain_tip_metadata_bytes, decode_frontiers_bytes, decode_raw_blob_retention, i64_to_u32,
-    i64_to_u64, protocol_to_i16, slice_to_array32, slice_to_opt_array32, u32_to_i32, u64_to_i64,
+    decode_chain_tip_metadata_bytes, decode_frontiers_bytes, decode_raw_blob_retention,
+    decode_served_tree_state, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32,
+    slice_to_opt_array32, u32_to_i32, u64_to_i64,
 };
 use crate::mempool::PostgresMempoolReader;
 use crate::reader_archive::{
@@ -46,10 +47,10 @@ use crate::reader_archive::{
     search_displaced_roots_page,
 };
 use crate::reader_segments::{
-    EncodedRangeAccumulator, PlannedEncodedSection, SegmentIndexCache, SegmentReadTarget,
-    SettledSegmentDescriptor, encode_live_compact_block, read_settled_block_blob,
-    read_settled_compact_blocks_section, read_settled_encoded_compact_block,
-    read_settled_replay_facts_section, read_settled_tx_blob,
+    EncodedRangeAccumulator, PlannedEncodedSection, ReplayBlockCommitments, SegmentIndexCache,
+    SegmentReadTarget, SettledSegmentDescriptor, encode_live_compact_block,
+    read_settled_block_blob, read_settled_commitments, read_settled_compact_blocks_section,
+    read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
 
@@ -698,7 +699,7 @@ impl PostgresCanonicalSnapshot {
                 height: range.start,
             });
         }
-        let (_, (settled_read_end, descriptors, live_rows)) = self
+        let (_, (settled_read_end, descriptors, live_rows), _) = self
             .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
         assemble_compact_blocks_up_to(
@@ -763,7 +764,7 @@ impl PostgresCanonicalSnapshot {
                 height: range.start,
             });
         }
-        let (_, (settled_read_end, descriptors, live_rows)) = self
+        let (_, (settled_read_end, descriptors, live_rows), _) = self
             .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
 
@@ -1085,24 +1086,11 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<ServedTreeState>, PostgresStoreError> {
-        let Some(cp) = self.read_checkpoint_row_at_or_before(height).await? else {
-            return Ok(None);
-        };
-        ServedTreeState::from_stored_final_states(
-            cp.block_id,
-            cp.block_time_seconds,
-            cp.frontiers
-                .sapling()
-                .map(|f| f.final_state_bytes().to_vec()),
-            cp.frontiers
-                .orchard()
-                .map(|f| f.final_state_bytes().to_vec()),
-            cp.frontiers
-                .ironwood()
-                .map(|f| f.final_state_bytes().to_vec()),
-        )
-        .map(Some)
-        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))
+        self.read_checkpoint_seed(height)
+            .await?
+            .as_ref()
+            .map(TreeStateSeed::serve)
+            .transpose()
     }
 
     /// Reads a stored tree-state checkpoint at exact `height` without replaying.
@@ -1126,36 +1114,12 @@ impl PostgresCanonicalSnapshot {
                 &[(&i64::from(height.value()), Type::INT8)],
             )
             .await?;
-        let row_opt = if rows[0].get::<_, Option<&[u8]>>(0).is_some() {
-            Some(parse_checkpoint_fields(height, &rows[0])?)
-        } else {
-            None
-        };
-
-        let cp_opt = match row_opt {
-            Some(cp) => Some(cp),
-            None if height == pred_h => Some(self.shared.history_predecessor.clone()),
-            None => None,
-        };
-        cp_opt
-            .map(|cp| {
-                ServedTreeState::from_stored_final_states(
-                    cp.block_id,
-                    cp.block_time_seconds,
-                    cp.frontiers
-                        .sapling()
-                        .map(|f| f.final_state_bytes().to_vec()),
-                    cp.frontiers
-                        .orchard()
-                        .map(|f| f.final_state_bytes().to_vec()),
-                    cp.frontiers
-                        .ironwood()
-                        .map(|f| f.final_state_bytes().to_vec()),
-                )
-                .map_err(|err| {
-                    PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string())
-                })
-            })
+        let row = &rows[0];
+        if row.get::<_, Option<&[u8]>>("block_hash").is_some() {
+            return serve_checkpoint_row(height, row).map(Some);
+        }
+        (height == pred_h)
+            .then(|| serve_checkpoint(&self.shared.history_predecessor))
             .transpose()
     }
 
@@ -1168,108 +1132,142 @@ impl PostgresCanonicalSnapshot {
         if height.value() < pred_h || height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
-        let Some(cp) = self.read_checkpoint_row_at_or_before(height).await? else {
+        let Some(seed) = self.read_replay_seed(height).await? else {
             return Ok(None);
         };
-        if cp.block_id.height == height {
-            let served = ServedTreeState::from_stored_final_states(
-                cp.block_id,
-                cp.block_time_seconds,
-                cp.frontiers
-                    .sapling()
-                    .map(|f| f.final_state_bytes().to_vec()),
-                cp.frontiers
-                    .orchard()
-                    .map(|f| f.final_state_bytes().to_vec()),
-                cp.frontiers
-                    .ironwood()
-                    .map(|f| f.final_state_bytes().to_vec()),
-            )
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string())
-            })?;
-            return Ok(Some(TreeStateLookup::Stored(served)));
+        if seed.height() == height {
+            return seed.serve().map(TreeStateLookup::Stored).map(Some);
         }
+        let cp = seed.into_checkpoint()?;
         let Some(replay) = TreeStateReplay::new(cp, height) else {
             return Ok(None);
         };
         Ok(Some(TreeStateLookup::Replay(replay)))
     }
 
-    /// Executes a [`TreeStateReplay`] using the admitted network upgrade schedule and compact blocks.
+    /// Reconstructs the replay height from the checkpoint and commitments in this snapshot.
+    ///
+    /// The replay may have come from another reader, so this method selects a seed
+    /// from this snapshot before reconstructing.
     pub async fn replay_tree_state(
         &self,
         replay: &TreeStateReplay,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<TreeStateReplayOutcome>, PostgresStoreError> {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err(PostgresStoreError::Cancelled);
+        match self.prepare_tree_state(replay.height(), cancel).await? {
+            Some(PreparedTreeState::Stored(state)) => {
+                Ok(Some(TreeStateReplayOutcome::Stored(state)))
+            }
+            Some(PreparedTreeState::Replay(prepared)) => {
+                check_replay_cancellation(cancel)?;
+                tokio::task::spawn_blocking(move || prepared.reconstruct(None).map(Some))
+                    .await
+                    .map_err(|err| PostgresStoreError::SegmentCodec {
+                        reason: format!("tree state replay worker failed: {err}"),
+                    })?
+            }
+            None => Ok(None),
         }
-        let target_h = replay.height();
-        let pred_h = self.shared.history_predecessor.block_id.height.value();
-        if target_h.value() < pred_h || target_h > self.chain_epoch.visible_tip_height {
+    }
+
+    /// Reads the stored state or the inputs for a replay of `height` in this snapshot.
+    ///
+    /// The replay uses the checkpoint selected by this lookup and fetches only
+    /// the shielded compact blocks and the target header. For a sparse height,
+    /// reconstruction validates the seed and hashes its new commitments on the
+    /// calling thread.
+    pub async fn prepare_tree_state(
+        &self,
+        height: BlockHeight,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<PreparedTreeState>, PostgresStoreError> {
+        check_replay_cancellation(cancel)?;
+        if height > self.chain_epoch.visible_tip_height {
             return Ok(None);
+        }
+        let Some(seed) = self.read_replay_seed(height).await? else {
+            return Ok(None);
+        };
+        if seed.height() == height {
+            return seed.serve().map(PreparedTreeState::Stored).map(Some);
         }
         let Some(schedule) = &self.activation_schedule else {
             return Err(PostgresStoreError::admission(
                 "tree state replay requires an admitted activation schedule",
             ));
         };
-        let seed_cp = match self.read_checkpoint_row_at_or_before(target_h).await? {
-            Some(cp) if cp.block_id.height == target_h => {
-                let served = ServedTreeState::from_stored_final_states(
-                    cp.block_id,
-                    cp.block_time_seconds,
-                    cp.frontiers
-                        .sapling()
-                        .map(|f| f.final_state_bytes().to_vec()),
-                    cp.frontiers
-                        .orchard()
-                        .map(|f| f.final_state_bytes().to_vec()),
-                    cp.frontiers
-                        .ironwood()
-                        .map(|f| f.final_state_bytes().to_vec()),
-                )
-                .map_err(|err| {
-                    PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string())
-                })?;
-                return Ok(Some(TreeStateReplayOutcome::Stored(served)));
-            }
-            Some(cp) => cp,
-            None => return Ok(None),
-        };
-        let Some(first_step) = seed_cp.block_id.height.next() else {
+        let Some(first_step) = seed.height().next() else {
             return Ok(None);
         };
-        let span = BlockHeightRange::inclusive(first_step, target_h);
-        let blocks = self.compact_blocks_in_range(span).await?;
-        let headers = self.block_headers_at(&[target_h]).await?;
-        let target_header = headers.into_iter().flatten().next().ok_or(
-            PostgresStoreError::ArtifactUnavailable {
-                family: ArtifactFamily::BlockHeader,
-                height: target_h,
+        if !self.height_in_retained_window(first_step) {
+            return Err(PostgresStoreError::ArtifactUnavailable {
+                family: ArtifactFamily::CompactBlock,
+                height: first_step,
+            });
+        }
+        let span = BlockHeightRange::inclusive(first_step, height);
+        let (blocks, header) = self.read_replay_commitments(span, cancel).await?;
+        Ok(Some(PreparedTreeState::Replay(Box::new(
+            PreparedTreeStateReplay {
+                seed,
+                blocks,
+                activations: schedule.activations().clone(),
+                header,
             },
-        )?;
-        let activations = schedule.activations().clone();
-        let seed_clone = seed_cp.clone();
-        let served = tokio::task::spawn_blocking(move || {
-            replay_compact_blocks_sync(&seed_clone, &blocks, &activations, &target_header)
-        })
-        .await
-        .map_err(|err| PostgresStoreError::SegmentCodec {
-            reason: format!("tree state replay worker failed: {err}"),
-        })??;
+        ))))
+    }
 
-        let effective_replay = TreeStateReplay::new(seed_cp, target_h).ok_or_else(|| {
-            PostgresStoreError::corrupt(
-                ArtifactFamily::TreeState,
-                "invalid replayed tree state seed",
-            )
+    async fn read_replay_commitments(
+        &self,
+        span: BlockHeightRange,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<ReplayBlockCommitments>, BlockHeaderArtifact), PostgresStoreError> {
+        let (_, (settled_read_end, descriptors, live_rows), header) = self
+            .load_compact_read_plan(CompactReadTarget::Replay(span))
+            .await?;
+        let header = header.ok_or_else(|| {
+            PostgresStoreError::tree_state_unavailable(format!(
+                "block header at height {} is absent",
+                span.end.value()
+            ))
         })?;
-        Ok(Some(TreeStateReplayOutcome::Replayed {
-            replay: Box::new(effective_replay),
-            tree_state: served,
-        }))
+        if header.height != span.end {
+            return Err(PostgresStoreError::tree_state_unavailable(
+                "replay target header height disagrees with its row",
+            ));
+        }
+        let mut blocks = Vec::new();
+        for desc in &descriptors {
+            check_replay_cancellation(cancel)?;
+            let start = span.start.max(desc.start_height);
+            let end = span.end.min(settled_read_end).min(desc.end_height);
+            blocks.extend(
+                read_settled_commitments(
+                    SegmentReadTarget {
+                        cache: &self.shared.index_cache,
+                        blob_store: self.shared.blob_store.as_ref(),
+                        network: self.shared.network,
+                        desc,
+                    },
+                    BlockHeightRange::inclusive(start, end),
+                )
+                .await?,
+            );
+        }
+        check_replay_cancellation(cancel)?;
+        if !live_rows.is_empty() {
+            blocks = tokio::task::spawn_blocking(move || {
+                for (_, _, proto, _) in live_rows {
+                    blocks.push(ReplayBlockCommitments::from_shielded_payload(&proto)?);
+                }
+                Ok::<_, PostgresStoreError>(blocks)
+            })
+            .await
+            .map_err(|err| PostgresStoreError::SegmentCodec {
+                reason: format!("live note commitment decode worker failed: {err}"),
+            })??;
+        }
+        Ok((blocks, header))
     }
 
     /// Reads completed subtree roots across a contiguous range bounded by `visible_tip_height`.
@@ -1853,7 +1851,7 @@ impl PostgresCanonicalSnapshot {
                 return Ok(CompactPoint::Live(cached));
             }
         }
-        let (height, (settled_read_end, descriptors, live_rows)) =
+        let (height, (settled_read_end, descriptors, live_rows), _) =
             self.load_compact_read_plan(target).await?;
         let Some(height) = height else {
             return Ok(CompactPoint::Absent);
@@ -1953,10 +1951,9 @@ impl PostgresCanonicalSnapshot {
     async fn load_compact_read_plan(
         &self,
         target: CompactReadTarget,
-    ) -> Result<(Option<BlockHeight>, CompactReadPlan), PostgresStoreError> {
-        let schema = self.schema();
+    ) -> Result<PlannedCompactRead, PostgresStoreError> {
         let (bounds, start, end, hash) = match target {
-            CompactReadTarget::Range(range) => (
+            CompactReadTarget::Range(range) | CompactReadTarget::Replay(range) => (
                 "SELECT $3 AS lo, $4 AS hi",
                 i64::from(range.start.value()),
                 i64::from(range.end.value()),
@@ -1976,47 +1973,10 @@ impl PostgresCanonicalSnapshot {
                 Some(hash),
             ),
         };
-        // Use the overlap only if it covers every requested height in the newest segment.
-        let sql = format!(
-            "WITH block_headers AS NOT MATERIALIZED (SELECT height, block_hash FROM {schema}.block_header),
-                  bounds AS ({bounds}),
-                  newest_segment AS (
-                      SELECT start_height, end_height FROM {schema}.settled_segment_catalog
-                      ORDER BY end_height DESC LIMIT 1
-                  ),
-                  catalog AS MATERIALIZED (
-                      SELECT COALESCE((
-                          SELECT CASE WHEN bounds.lo <= end_height AND bounds.hi >= start_height AND
-                              (SELECT COUNT(*) FROM {schema}.live_tail_block
-                               WHERE height BETWEEN GREATEST(start_height, bounds.lo)
-                                                AND LEAST(end_height, bounds.hi))
-                                  = LEAST(end_height, bounds.hi)
-                                      - GREATEST(start_height, bounds.lo) + 1
-                              THEN start_height - 1 ELSE end_height END
-                          FROM newest_segment
-                      ), 0)::INT8 AS settled_read_end
-                      FROM (SELECT 1) anchor LEFT JOIN bounds ON true
-                  ),
-                  tagged AS (
-                      SELECT {SEGMENT_DESCRIPTOR_COLUMNS}, 1 AS tag,
-                             NULL::INT8 AS live_height, NULL::BYTEA AS compact,
-                             NULL::BYTEA AS proto, NULL::BYTEA AS header
-                      FROM {schema}.settled_segment_catalog, bounds, catalog
-                      WHERE end_height >= lo AND start_height <= LEAST(hi, catalog.settled_read_end)
-                          AND lo <= catalog.settled_read_end AND lo >= $3
-                      UNION ALL
-                      SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                             2, live.height, live.compact_block_bytes, live.compact_block_proto,
-                             header.header_bytes
-                      FROM bounds CROSS JOIN catalog
-                      JOIN {schema}.live_tail_block live ON live.height > catalog.settled_read_end
-                      LEFT JOIN {schema}.block_header header
-                          ON lo = hi AND header.height = live.height
-                      WHERE live.height BETWEEN lo AND hi AND live.height BETWEEN $3 AND $1
-                  )
-             SELECT tagged.*, catalog.settled_read_end, bounds.lo
-             FROM catalog LEFT JOIN bounds ON true LEFT JOIN tagged ON true"
+        let sql = compact_read_plan_sql(
+            self.schema(),
+            bounds,
+            matches!(target, CompactReadTarget::Replay(_)),
         );
         let hash = hash.map(BlockHash::as_bytes);
         let hash_bytes = hash.as_ref().map(<[u8; 32]>::as_slice);
@@ -2057,12 +2017,30 @@ impl PostgresCanonicalSnapshot {
         }
     }
 
-    async fn read_checkpoint_row_at_or_before(
+    async fn read_replay_seed(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CommitmentTreeCheckpoint>, PostgresStoreError> {
-        let pred_cp = self.shared.history_predecessor.clone();
-        if height < pred_cp.block_id.height {
+    ) -> Result<Option<TreeStateSeed>, PostgresStoreError> {
+        let seed = self.read_checkpoint_seed(height).await?;
+        let cadence_height = height.value() - height.value() % TREE_STATE_CHECKPOINT_STRIDE;
+        let required = cadence_height.max(self.shared.history_predecessor.block_id.height.value());
+        if seed
+            .as_ref()
+            .is_some_and(|seed| seed.height().value() < required)
+        {
+            return Err(PostgresStoreError::tree_state_unavailable(format!(
+                "tree-state checkpoint at height {required} is absent"
+            )));
+        }
+        Ok(seed)
+    }
+
+    async fn read_checkpoint_seed(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<TreeStateSeed>, PostgresStoreError> {
+        let predecessor = &self.shared.history_predecessor;
+        if height < predecessor.block_id.height {
             return Ok(None);
         }
         let clamp_h = height.min(self.pinned_tip().height);
@@ -2080,12 +2058,16 @@ impl PostgresCanonicalSnapshot {
                 &[(&h_i64, Type::INT8)],
             )
             .await?;
-        let row = &rows[0];
-        let Some(height) = row.get::<_, Option<i64>>(0) else {
-            return Ok(Some(pred_cp));
-        };
-        let height = BlockHeight::new(i64_to_u32(height, ArtifactFamily::TreeState, "height")?);
-        Ok(Some(parse_checkpoint_at(height, row)?))
+        if let Some(row) = rows.into_iter().next()
+            && let Some(raw_height) = row.get::<_, Option<i64>>(0)
+        {
+            let height =
+                BlockHeight::new(i64_to_u32(raw_height, ArtifactFamily::TreeState, "height")?);
+            return Ok(Some(TreeStateSeed::Stored { height, row }));
+        }
+        Ok(Some(TreeStateSeed::Predecessor(Box::new(
+            predecessor.clone(),
+        ))))
     }
 }
 
@@ -2105,6 +2087,7 @@ enum CompactReadTarget {
     Height(BlockHeight),
     Hash(BlockHash),
     Range(BlockHeightRange),
+    Replay(BlockHeightRange),
 }
 
 enum CompactPoint {
@@ -2668,6 +2651,12 @@ fn verify_observed_pin(
     Ok(())
 }
 
+type PlannedCompactRead = (
+    Option<BlockHeight>,
+    CompactReadPlan,
+    Option<BlockHeaderArtifact>,
+);
+
 type CompactReadPlan = (
     BlockHeight,
     Vec<SettledSegmentDescriptor>,
@@ -2680,9 +2669,62 @@ const SEGMENT_DESCRIPTOR_COLUMNS: &str =
      supplement_content_sha256, supplement_file_sha256, supplement_index_sha256, supplement_byte_len,
      raw_block_content_sha256, raw_block_file_sha256, raw_block_index_sha256, raw_block_byte_len";
 
-fn parse_compact_read_plan(
-    rows: &[Row],
-) -> Result<(Option<BlockHeight>, CompactReadPlan), PostgresStoreError> {
+fn compact_read_plan_sql(schema: &str, bounds: &str, replay_only: bool) -> String {
+    let (compact, replay_header) = if replay_only {
+        (
+            "''::BYTEA",
+            format!(
+                "(SELECT header_bytes FROM {schema}.block_header WHERE height = $4 AND height <= $1)"
+            ),
+        )
+    } else {
+        ("live.compact_block_bytes", "NULL::BYTEA".to_owned())
+    };
+    // Use the overlap only if it covers every requested height in the newest segment.
+    format!(
+            "WITH block_headers AS NOT MATERIALIZED (SELECT height, block_hash FROM {schema}.block_header),
+                  bounds AS ({bounds}),
+                  newest_segment AS (
+                      SELECT start_height, end_height FROM {schema}.settled_segment_catalog
+                      ORDER BY end_height DESC LIMIT 1
+                  ),
+                  catalog AS MATERIALIZED (
+                      SELECT COALESCE((
+                          SELECT CASE WHEN bounds.lo <= end_height AND bounds.hi >= start_height AND
+                              (SELECT COUNT(*) FROM {schema}.live_tail_block
+                               WHERE height BETWEEN GREATEST(start_height, bounds.lo)
+                                                AND LEAST(end_height, bounds.hi))
+                                  = LEAST(end_height, bounds.hi)
+                                      - GREATEST(start_height, bounds.lo) + 1
+                              THEN start_height - 1 ELSE end_height END
+                          FROM newest_segment
+                      ), 0)::INT8 AS settled_read_end
+                      FROM (SELECT 1) anchor LEFT JOIN bounds ON true
+                  ),
+                  tagged AS (
+                      SELECT {SEGMENT_DESCRIPTOR_COLUMNS}, 1 AS tag,
+                             NULL::INT8 AS live_height, NULL::BYTEA AS compact,
+                             NULL::BYTEA AS proto, NULL::BYTEA AS header
+                      FROM {schema}.settled_segment_catalog, bounds, catalog
+                      WHERE end_height >= lo AND start_height <= LEAST(hi, catalog.settled_read_end)
+                          AND lo <= catalog.settled_read_end AND lo >= $3
+                      UNION ALL
+                      SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                             2, live.height, {compact}, live.compact_block_proto,
+                             header.header_bytes
+                      FROM bounds CROSS JOIN catalog
+                      JOIN {schema}.live_tail_block live ON live.height > catalog.settled_read_end
+                      LEFT JOIN {schema}.block_header header
+                          ON NOT {replay_only} AND lo = hi AND header.height = live.height
+                      WHERE live.height BETWEEN lo AND hi AND live.height BETWEEN $3 AND $1
+                  )
+             SELECT tagged.*, catalog.settled_read_end, bounds.lo, {replay_header} AS replay_header
+             FROM catalog LEFT JOIN bounds ON true LEFT JOIN tagged ON true"
+        )
+}
+
+fn parse_compact_read_plan(rows: &[Row]) -> Result<PlannedCompactRead, PostgresStoreError> {
     let family = ArtifactFamily::CompactBlock;
     let settled_read_end = BlockHeight::new(i64_to_u32(
         rows[0].get("settled_read_end"),
@@ -2715,7 +2757,15 @@ fn parse_compact_read_plan(
     }
     descriptors.sort_unstable_by_key(|desc| desc.start_height);
     live_rows.sort_unstable_by_key(|(height, ..)| *height);
-    Ok((start, (settled_read_end, descriptors, live_rows)))
+    let replay_header = rows[0]
+        .get::<_, Option<&[u8]>>("replay_header")
+        .map(decode_block_header_bytes)
+        .transpose()?;
+    Ok((
+        start,
+        (settled_read_end, descriptors, live_rows),
+        replay_header,
+    ))
 }
 
 async fn read_sealed_tip_in_txn(
@@ -3272,97 +3322,190 @@ fn slice_live_tx(
         })
 }
 
-fn parse_checkpoint_at(
+fn checkpoint_identity(
     height: BlockHeight,
-    row: &tokio_postgres::Row,
-) -> Result<CommitmentTreeCheckpoint, PostgresStoreError> {
+    row: &Row,
+) -> Result<(BlockId, u32), PostgresStoreError> {
+    let family = ArtifactFamily::TreeState;
     let hash = BlockHash::from_bytes(slice_to_array32(
-        row.get(1),
-        ArtifactFamily::TreeState,
+        row.get("block_hash"),
+        family,
         "block_hash",
     )?);
-    let time_secs = i64_to_u32(row.get(2), ArtifactFamily::TreeState, "block_time")?;
-    let frontiers = decode_frontiers_bytes(row.get(3), ArtifactFamily::TreeState)?;
-    Ok(CommitmentTreeCheckpoint::new(
+    Ok((
         BlockId::new(height, hash),
-        time_secs,
-        frontiers,
+        i64_to_u32(row.get("block_time"), family, "block_time")?,
     ))
 }
 
-fn parse_checkpoint_fields(
+fn serve_checkpoint_row(
     height: BlockHeight,
-    row: &tokio_postgres::Row,
-) -> Result<CommitmentTreeCheckpoint, PostgresStoreError> {
-    let hash = BlockHash::from_bytes(slice_to_array32(
-        row.get(0),
-        ArtifactFamily::TreeState,
-        "block_hash",
-    )?);
-    let time_secs = i64_to_u32(row.get(1), ArtifactFamily::TreeState, "block_time")?;
-    let frontiers = decode_frontiers_bytes(row.get(2), ArtifactFamily::TreeState)?;
-    Ok(CommitmentTreeCheckpoint::new(
-        BlockId::new(height, hash),
-        time_secs,
-        frontiers,
-    ))
+    row: &Row,
+) -> Result<ServedTreeState, PostgresStoreError> {
+    let (block, time) = checkpoint_identity(height, row)
+        .map_err(|error| PostgresStoreError::tree_state_unavailable(error.to_string()))?;
+    decode_served_tree_state(block, time, row.get("frontiers_bytes"))
+        .map_err(|error| PostgresStoreError::tree_state_unavailable(error.to_string()))
+}
+
+fn serve_checkpoint(
+    checkpoint: &CommitmentTreeCheckpoint,
+) -> Result<ServedTreeState, PostgresStoreError> {
+    ServedTreeState::from_stored_final_states(
+        checkpoint.block_id,
+        checkpoint.block_time_seconds,
+        checkpoint
+            .frontiers
+            .sapling()
+            .map(|f| f.final_state_bytes().to_vec()),
+        checkpoint
+            .frontiers
+            .orchard()
+            .map(|f| f.final_state_bytes().to_vec()),
+        checkpoint
+            .frontiers
+            .ironwood()
+            .map(|f| f.final_state_bytes().to_vec()),
+    )
+    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))
+}
+
+// Keep stored seeds encoded until the hashing worker validates their roots.
+enum TreeStateSeed {
+    Predecessor(Box<CommitmentTreeCheckpoint>),
+    Stored { height: BlockHeight, row: Row },
+}
+
+impl TreeStateSeed {
+    const fn height(&self) -> BlockHeight {
+        match self {
+            Self::Predecessor(checkpoint) => checkpoint.block_id.height,
+            Self::Stored { height, .. } => *height,
+        }
+    }
+
+    fn serve(&self) -> Result<ServedTreeState, PostgresStoreError> {
+        match self {
+            Self::Predecessor(checkpoint) => serve_checkpoint(checkpoint),
+            Self::Stored { height, row } => serve_checkpoint_row(*height, row),
+        }
+    }
+
+    fn into_checkpoint(self) -> Result<CommitmentTreeCheckpoint, PostgresStoreError> {
+        match self {
+            Self::Predecessor(checkpoint) => Ok(*checkpoint),
+            Self::Stored { height, row } => {
+                let store_failure = |error: PostgresStoreError| {
+                    PostgresStoreError::tree_state_unavailable(error.to_string())
+                };
+                let (block, time) = checkpoint_identity(height, &row).map_err(store_failure)?;
+                let frontiers =
+                    decode_frontiers_bytes(row.get("frontiers_bytes"), ArtifactFamily::TreeState)
+                        .map_err(store_failure)?;
+                Ok(CommitmentTreeCheckpoint::new(block, time, frontiers))
+            }
+        }
+    }
+}
+
+/// A stored tree state or the input needed to reconstruct it without further reads.
+pub enum PreparedTreeState {
+    /// An exact checkpoint was found.
+    Stored(ServedTreeState),
+    /// A replay whose database and segment reads are complete.
+    Replay(Box<PreparedTreeStateReplay>),
+}
+
+/// Loaded inputs for a single PostgreSQL tree-state reconstruction.
+pub struct PreparedTreeStateReplay {
+    seed: TreeStateSeed,
+    blocks: Vec<ReplayBlockCommitments>,
+    activations: NetworkUpgradeActivations,
+    header: BlockHeaderArtifact,
+}
+
+impl PreparedTreeStateReplay {
+    /// Hashes the commitments on the calling thread without reading storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if replay was cancelled or the inputs are inconsistent.
+    pub fn reconstruct(
+        self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<TreeStateReplayOutcome, PostgresStoreError> {
+        check_replay_cancellation(cancel)?;
+        let replay = TreeStateReplay::new(self.seed.into_checkpoint()?, self.header.height)
+            .ok_or_else(|| {
+                PostgresStoreError::tree_state_unavailable("invalid replay seed height")
+            })?;
+        let tree_state = replay_compact_blocks_sync(
+            replay.seed(),
+            &self.blocks,
+            &self.activations,
+            &self.header,
+            cancel,
+        )?;
+        Ok(TreeStateReplayOutcome::Replayed {
+            replay: Box::new(replay),
+            tree_state,
+        })
+    }
+}
+
+fn check_replay_cancellation(cancel: Option<&AtomicBool>) -> Result<(), PostgresStoreError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(PostgresStoreError::Cancelled);
+    }
+    Ok(())
 }
 
 fn replay_compact_blocks_sync(
     seed: &CommitmentTreeCheckpoint,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[ReplayBlockCommitments],
     activations: &NetworkUpgradeActivations,
     target_header: &BlockHeaderArtifact,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ServedTreeState, PostgresStoreError> {
     let mut acc = CommitmentTreeAccumulator::from_validated_frontiers(
         seed.block_id.height,
         &seed.frontiers,
         activations,
     )
-    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))?;
+    .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
     let mut expected_prev = seed.block_id.hash;
     for cb in blocks {
-        if cb.previous_block_hash() != expected_prev {
-            return Err(PostgresStoreError::corrupt(
-                ArtifactFamily::TreeState,
-                format!(
-                    "replayed compact block {} does not link to previous block",
-                    cb.height().value()
-                ),
-            ));
+        check_replay_cancellation(cancel)?;
+        if cb.previous_hash != expected_prev {
+            return Err(PostgresStoreError::tree_state_unavailable(format!(
+                "replayed compact block {} does not link to previous block",
+                cb.block.height.value()
+            )));
         }
-        let mut sapling = Vec::new();
-        let mut orchard = Vec::new();
-        let mut ironwood = Vec::new();
-        for tx in cb.transactions() {
-            sapling.extend(tx.data.sapling_outputs.iter().map(|out| out.commitment));
-            orchard.extend(tx.data.orchard_actions.iter().map(|act| act.commitment));
-            ironwood.extend(tx.data.ironwood_actions.iter().map(|act| act.commitment));
+        acc.append_block_commitments(cb.block.height, &cb.sapling, &cb.orchard, &cb.ironwood)
+            .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
+        if acc.tip_metadata() != cb.tree_sizes {
+            return Err(PostgresStoreError::tree_state_unavailable(format!(
+                "replayed compact block at height {} does not reach its recorded tree sizes",
+                cb.block.height.value()
+            )));
         }
-        acc.append_block_commitments(cb.height(), &sapling, &orchard, &ironwood)
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string())
-            })?;
-        expected_prev = cb.block_hash();
+        expected_prev = cb.block.hash;
     }
-    if expected_prev != target_header.block_hash {
-        return Err(PostgresStoreError::corrupt(
-            ArtifactFamily::TreeState,
-            format!(
-                "replayed compact blocks did not reach target block {} ({:?})",
-                target_header.height.value(),
-                target_header.block_hash
-            ),
-        ));
+    if expected_prev != target_header.block_hash
+        || blocks.last().map(|block| block.block.height) != Some(target_header.height)
+    {
+        return Err(PostgresStoreError::tree_state_unavailable(format!(
+            "replayed compact blocks did not reach target block {} ({:?})",
+            target_header.height.value(),
+            target_header.block_hash
+        )));
     }
     let frontiers = acc
         .cross_checked_frontiers()
-        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))?;
+        .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
     let tip_time = u32::try_from(target_header.block_time).map_err(|_| {
-        PostgresStoreError::corrupt(
-            ArtifactFamily::BlockHeader,
-            "target header block_time exceeds u32",
-        )
+        PostgresStoreError::tree_state_unavailable("target header block_time exceeds u32")
     })?;
     ServedTreeState::from_stored_final_states(
         BlockId::new(target_header.height, target_header.block_hash),
@@ -3371,7 +3514,7 @@ fn replay_compact_blocks_sync(
         frontiers.orchard().map(|f| f.final_state_bytes().to_vec()),
         frontiers.ironwood().map(|f| f.final_state_bytes().to_vec()),
     )
-    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))
+    .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))
 }
 
 #[cfg(test)]

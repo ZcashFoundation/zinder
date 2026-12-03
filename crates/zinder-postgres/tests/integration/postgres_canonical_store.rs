@@ -40,6 +40,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod fee_commit_proxy;
 mod memory_seal_parity;
+mod tree_state_replay;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
@@ -1488,12 +1489,17 @@ async fn none_retention_preserves_tx_digests_and_replays_early_tree_state() -> R
     let env = PostgresTestEnv::setup("none_early_replay").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
+    let cp1 = empty_frontiers_after_height(1, &activations)?;
     let cp5 = empty_frontiers_after_height(5, &activations)?;
     let cp6 = empty_frontiers_after_height(6, &activations)?;
     let mut parent = network.genesis_hash();
     let mut blocks = Vec::with_capacity(5);
     for h in 1..=5 {
-        let cp = (h == 5).then(|| cp5.clone());
+        let cp = match h {
+            1 => Some(cp1.clone()),
+            5 => Some(cp5.clone()),
+            _ => None,
+        };
         let blk = build_none_retention_block(h, 7, parent, cp);
         parent = blk.facts.block_header.block_hash;
         blocks.push(blk);
@@ -1568,20 +1574,35 @@ async fn assert_none_tx_digests_and_early_tree(
     let TreeStateLookup::Replay(replay) = lookup else {
         return Err(eyre!("expected replay for sparse height 3"));
     };
-    assert_eq!(replay.seed().block_id.height, BlockHeight::new(0));
-    let outcome = snap
-        .replay_tree_state(&replay, None)
+    assert_eq!(replay.seed().block_id.height, BlockHeight::new(1));
+    let prepared = snap
+        .prepare_tree_state(BlockHeight::new(3), None)
         .await?
-        .ok_or_else(|| eyre!("missing replay outcome"))?;
+        .ok_or_else(|| eyre!("missing prepared replay"))?;
+    let zinder_postgres::PreparedTreeState::Replay(prepared) = prepared else {
+        return Err(eyre!("expected prepared replay for sparse height 3"));
+    };
+    let outcome = prepared.reconstruct(None)?;
+    assert_eq!(
+        Some(&outcome),
+        snap.replay_tree_state(&replay, None).await?.as_ref()
+    );
     let TreeStateReplayOutcome::Replayed { tree_state, .. } = outcome else {
         return Err(eyre!("expected replayed outcome"));
     };
     assert_eq!(tree_state.block_id().height, BlockHeight::new(3));
-    assert!(
-        tree_state
-            .final_state_bytes(ShieldedProtocol::Sapling)
-            .is_some()
-    );
+    assert_eq!(tree_state.block_time_seconds(), 1_700_000_003);
+    let expected = empty_frontiers_after_height(3, &sample_regtest_upgrade_activations())?;
+    for (pool, frontier) in [
+        (ShieldedProtocol::Sapling, expected.sapling()),
+        (ShieldedProtocol::Orchard, expected.orchard()),
+        (ShieldedProtocol::Ironwood, expected.ironwood()),
+    ] {
+        assert_eq!(
+            tree_state.final_state_bytes(pool),
+            frontier.map(zinder_core::CommitmentTreeFrontier::final_state_bytes),
+        );
+    }
     Ok(())
 }
 

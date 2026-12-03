@@ -132,7 +132,7 @@ async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> 
     let settled_height = epoch.settled_tip_height;
     let tip_height = epoch.visible_tip_height;
     let current = Arc::clone(&captured);
-    let query = LightWalletNodeQuery::new(
+    let mut query = LightWalletNodeQuery::new(
         move || Arc::clone(&current),
         ZebraJsonRpcSource::new(
             network,
@@ -140,11 +140,30 @@ async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> 
             NodeAuth::None,
             Duration::from_secs(1),
         )?,
-        Duration::from_secs(5),
+        Duration::ZERO,
         NonZeroU32::MIN,
     );
+    query.replays = TreeStateReplayLimit::new(NonZeroU32::MIN, Duration::ZERO);
+    let replay_height = BlockHeight::new(1);
+    let held = query.replays.admit().await?;
+    let refused = query
+        .tree_state(Arc::clone(&captured), Some(replay_height))
+        .await;
+    assert!(matches!(
+        refused,
+        Err(QueryError::TreeStateReplayLimitReached { .. })
+    ));
+    query
+        .tree_state(Arc::clone(&captured), Some(settled_height))
+        .await?;
+    drop(held);
+
+    let replayed = query
+        .tree_state(Arc::clone(&captured), Some(replay_height))
+        .await?;
+    assert_eq!(replayed.height, replay_height);
+
     let height = Some(settled_height);
-    query.tree_state(Arc::clone(&captured), height).await?;
     assert!(
         query
             .replays
@@ -276,11 +295,15 @@ fn postgres_tree_state_blocks(
             facts,
             replay_envelope,
             tip_metadata: trees.tip_metadata(),
-            tree_state_checkpoint: Some(CommitmentTreeCheckpoint::new(
-                block_id,
-                block.block_time_seconds,
-                trees.cross_checked_frontiers()?,
-            )),
+            tree_state_checkpoint: if block.height == BlockHeight::new(1) {
+                None
+            } else {
+                Some(CommitmentTreeCheckpoint::new(
+                    block_id,
+                    block.block_time_seconds,
+                    trees.cross_checked_frontiers()?,
+                ))
+            },
             transaction_blobs: Vec::new(),
             block_blob: None,
         });

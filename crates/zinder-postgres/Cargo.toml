@@ -15,6 +15,7 @@ publish.workspace = true
 bytes.workspace = true
 metrics.workspace = true
 parking_lot.workspace = true
+prost.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true

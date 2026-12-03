@@ -688,7 +688,8 @@ pub fn map_postgres_store_error(error: PostgresStoreError) -> StorageReadError {
         }
         PostgresStoreError::Cancelled => StorageReadError::Cancelled,
         PostgresStoreError::SerializationFailure { .. }
-        | PostgresStoreError::ReadDeadlineElapsed { .. } => StorageReadError::Unavailable {
+        | PostgresStoreError::ReadDeadlineElapsed { .. }
+        | PostgresStoreError::TreeStateUnavailable { .. } => StorageReadError::Unavailable {
             source: Box::new(error),
         },
         other => StorageReadError::Unavailable {

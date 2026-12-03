@@ -158,6 +158,13 @@ pub enum PostgresStoreError {
         height: BlockHeight,
     },
 
+    /// The canonical store cannot serve a tree state because its stored inputs are inconsistent.
+    #[error("tree state unavailable: {reason}")]
+    TreeStateUnavailable {
+        /// Failure detail for the stored checkpoint or replay.
+        reason: String,
+    },
+
     /// Requested subtree root is missing from retained storage.
     #[error("subtree root ({protocol:?}, {subtree_index}) is unavailable")]
     SubtreeRootUnavailable {
@@ -234,6 +241,12 @@ impl PostgresStoreError {
     pub(crate) fn corrupt(family: ArtifactFamily, reason: impl Into<String>) -> Self {
         Self::ArtifactCorrupt {
             family,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn tree_state_unavailable(reason: impl Into<String>) -> Self {
+        Self::TreeStateUnavailable {
             reason: reason.into(),
         }
     }

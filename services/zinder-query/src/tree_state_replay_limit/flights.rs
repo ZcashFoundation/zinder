@@ -15,11 +15,13 @@ use tokio::{
     sync::{OwnedSemaphorePermit, watch},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest, CanonicalHistoryBounds, ChainEpoch,
     Network, NetworkUpgradeActivationsFingerprint,
 };
+use zinder_postgres::{PostgresCanonicalSnapshot, PreparedTreeState};
 use zinder_store::{ServedTreeState, TreeStateLookup, TreeStateReplayOutcome};
 
 use super::{
@@ -512,6 +514,7 @@ impl TreeStateReplayLimit {
             generation: generation.clone(),
             settled: Arc::clone(&self.settled),
             cancelled: Arc::default(),
+            cancellation: CancellationToken::new(),
             admission,
             state: Mutex::new(FlightState {
                 subscribers: SubscriberPlaces::first(place),
@@ -557,8 +560,20 @@ impl TreeStateReplayLimit {
 }
 
 pub(crate) type TakeReplayPermit = Arc<dyn Fn() -> Option<OwnedSemaphorePermit> + Send + Sync>;
-type ReplayRead =
-    watch::Receiver<Option<Result<Option<(ServedTreeState, bool)>, Arc<StorageReadError>>>>;
+type ReplayOutcome = Result<Option<(ServedTreeState, bool)>, ReplayFailure>;
+type ReplayRead = watch::Receiver<Option<ReplayOutcome>>;
+
+#[derive(Clone)]
+enum ReplayFailure {
+    Storage(Arc<StorageReadError>),
+    Admission(ReplayRefusal, std::num::NonZeroU32),
+}
+
+impl From<StorageReadError> for ReplayFailure {
+    fn from(error: StorageReadError) -> Self {
+        Self::Storage(Arc::new(error))
+    }
+}
 
 pub(crate) enum Selection {
     Ready(ReadyState),
@@ -695,6 +710,7 @@ struct Flight {
     generation: ReaderGeneration,
     settled: Arc<RwLock<SettledStates>>,
     cancelled: Arc<AtomicBool>,
+    cancellation: CancellationToken,
     admission: Admission,
     state: Mutex<FlightState>,
 }
@@ -743,6 +759,7 @@ impl Flight {
 impl Drop for Flight {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.cancellation.cancel();
     }
 }
 
@@ -821,6 +838,65 @@ impl Subscription {
             + Send
             + 'static,
     {
+        let height = self.flight.key.height;
+        self.run(take_permit, |permit, cancelled| {
+            let reading = read(cancelled);
+            async move {
+                replay_holding_slot(height, permit, reading)
+                    .await
+                    .map_err(ReplayFailure::from)
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn replay_postgres(
+        &self,
+        take_permit: TakeReplayPermit,
+        limit: &TreeStateReplayLimit,
+        snapshot: PostgresCanonicalSnapshot,
+    ) -> Result<Option<ServedTreeState>, QueryError> {
+        let height = self.flight.key.height;
+        let cancellation = self.flight.cancellation.clone();
+        let limit = limit.clone();
+        self.run(take_permit, move |prepared_slot, cancelled| async move {
+            let started_at = std::time::Instant::now();
+            let prepared = snapshot
+                .prepare_tree_state(height, Some(&cancelled))
+                .await
+                .map_err(crate::map_postgres_store_error)?;
+            drop(snapshot);
+            let replay = match prepared {
+                Some(PreparedTreeState::Stored(state)) => return Ok(Some((state, false))),
+                Some(PreparedTreeState::Replay(replay)) => replay,
+                None => return Ok(None),
+            };
+            let outcome = limit
+                .hash_prepared(&cancellation, prepared_slot, move || {
+                    replay
+                        .reconstruct(Some(&cancelled))
+                        .map_err(crate::map_postgres_store_error)
+                })
+                .await?;
+            Ok(Some(super::record_replay_outcome(
+                height,
+                started_at.elapsed(),
+                outcome,
+            )))
+        })
+        .await
+        .map(|state| state.map(ReplayedState::into_served))
+    }
+
+    async fn run<Read, Reading>(
+        &self,
+        take_permit: TakeReplayPermit,
+        read: Read,
+    ) -> Result<Option<ReplayedState>, QueryError>
+    where
+        Read: FnOnce(OwnedSemaphorePermit, Arc<AtomicBool>) -> Reading,
+        Reading: Future<Output = ReplayOutcome> + Send + 'static,
+    {
         let flight = &self.flight;
         let (mut pending, joined) = {
             let mut state = flight.state.lock();
@@ -829,16 +905,15 @@ impl Subscription {
                 Work::Running(pending) => (pending.clone(), true),
                 Work::Waiting => {
                     let (send, pending) = watch::channel(None);
-                    let work = replay_holding_slot(
-                        flight.key.height,
+                    let work = read(
                         take_permit().ok_or_else(|| QueryError::BlockingTaskFailed {
                             reason: "tree-state replay lost its slot".to_owned(),
                         })?,
-                        read(flight.cancelled.clone()),
+                        flight.cancelled.clone(),
                     );
                     tokio::spawn(
                         async move {
-                            send.send_replace(Some(work.await.map_err(Arc::new)));
+                            send.send_replace(Some(work.await));
                         }
                         .in_current_span(),
                     );
@@ -856,7 +931,10 @@ impl Subscription {
             })?
             .clone()
             .ok_or(QueryError::BlockNotInBestChain)?
-            .map_err(shared_read_error)?
+            .map_err(|error| match error {
+                ReplayFailure::Storage(error) => shared_read_error(error),
+                ReplayFailure::Admission(reason, capacity) => reason.query_error(capacity),
+            })?
             .ok_or(QueryError::BlockNotInBestChain)?;
         let source = if joined {
             "coalesced"
@@ -878,6 +956,32 @@ impl Subscription {
             }));
         }
         Ok(Some(ReplayedState::Uncached(state)))
+    }
+}
+
+impl TreeStateReplayLimit {
+    async fn hash_prepared<T: Send + 'static>(
+        &self,
+        cancellation: &CancellationToken,
+        prepared_slot: OwnedSemaphorePermit,
+        hash: impl FnOnce() -> Result<T, StorageReadError> + Send + 'static,
+    ) -> Result<T, ReplayFailure> {
+        let permit = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(StorageReadError::Cancelled.into()),
+            permit = self.admit_hashing(self.deadline()) =>
+                permit.map_err(|reason| ReplayFailure::Admission(reason, self.max_replays))?,
+        };
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            drop(prepared_slot);
+            hash()
+        })
+        .await
+        .map_err(|err| StorageReadError::ReadTaskFailed {
+            reason: err.to_string(),
+        })?
+        .map_err(ReplayFailure::from)
     }
 }
 

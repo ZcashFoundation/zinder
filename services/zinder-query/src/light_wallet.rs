@@ -11,7 +11,7 @@ use zinder_store::BlockHashLookup;
 
 use crate::{
     CanonicalReader, IntoArcServedReader, QueryError, ServedCanonicalReader, ServedTreeStateHex,
-    SubtreeRoots, TreeState,
+    StorageReadError, SubtreeRoots, TreeState,
     broadcast_byte_budget::BroadcastByteBudget,
     served_canonical_reader::WeakServedReader,
     tree_state_replay_limit::{
@@ -22,6 +22,10 @@ use crate::{
         canonical_latest_tree_state_checkpoint, canonical_subtree_roots, tree_state_response,
     },
 };
+
+#[derive(Debug, thiserror::Error)]
+#[error("block header at height {} is absent", .0.value())]
+struct MissingRetainedHeader(BlockHeight);
 
 /// Exposes a borrowed [`CanonicalReader`] across direct references and `Arc` handles.
 pub trait AsCanonicalReader {
@@ -314,14 +318,32 @@ impl LightWalletNodeQuery {
             }
             None => {
                 let height = key.height();
-                let block = reader
+                let Some(block) = reader
                     .block_header_at(height)
                     .await
                     .map_err(QueryError::canonical_read)?
-                    .ok_or(QueryError::BlockNotInBestChain)?;
-                let selected =
+                else {
+                    if (reader.history_bounds().first_available_height()
+                        ..=reader.chain_epoch().visible_tip_height)
+                        .contains(&height)
+                    {
+                        return Err(QueryError::canonical_read(StorageReadError::Unavailable {
+                            source: Box::new(MissingRetainedHeader(height)),
+                        }));
+                    }
+                    return Err(QueryError::BlockNotInBestChain);
+                };
+                let selected = if reader.is_postgres() {
+                    self.replays.for_preparation().select(
+                        key,
+                        cache_generation,
+                        request_deadline,
+                        carried.take(),
+                    )?
+                } else {
                     self.replays
-                        .select(key, cache_generation, request_deadline, carried.take())?;
+                        .select(key, cache_generation, request_deadline, carried.take())?
+                };
                 Ok(Err((selected, BlockId::new(height, block.block_hash))))
             }
         }
@@ -395,23 +417,36 @@ impl LightWalletNodeQuery {
                 }
                 Selection::Waiting(subscription) => subscription,
             };
+            let postgres = reader.is_postgres();
             drop(reader);
-            let slot = subscription.admit(&self.replays).await?;
+            let slot = if postgres {
+                subscription.admit(&self.replays.for_preparation()).await?
+            } else {
+                subscription.admit(&self.replays).await?
+            };
             reader = (self.capture)();
             if !generation.same_generation(&reader) {
-                carried = subscription.carry(&slot);
+                if postgres == reader.is_postgres() {
+                    carried = subscription.carry(&slot);
+                }
                 drop((subscription, slot));
                 if !retains_block(reader.as_ref(), epoch, expected).await? {
                     return Err(QueryError::BlockNotInBestChain);
                 }
                 continue;
             }
-            let captured = Arc::clone(&reader);
-            let replayed = subscription
-                .replay(slot, |cancelled| async move {
-                    read_missing_height(captured.as_ref(), height, cancelled).await
-                })
-                .await?;
+            let replayed = if let Some(postgres) = reader.as_postgres() {
+                subscription
+                    .replay_postgres(slot, &self.replays, postgres.snapshot().clone())
+                    .await?
+            } else {
+                let captured = Arc::clone(&reader);
+                subscription
+                    .replay(slot, |cancelled| async move {
+                        read_missing_height(captured.as_ref(), height, cancelled).await
+                    })
+                    .await?
+            };
             if let Some(state) = replayed {
                 return Ok(tree_state_response(epoch, state));
             }
