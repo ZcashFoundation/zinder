@@ -152,9 +152,10 @@ async fn abandoned_construction_stays_unready_and_rebuilds_identically() -> Resu
     let sealed_segments = rebuilt_env
         .count_query("SELECT COUNT(*) FROM {schema}.settled_segment_catalog")
         .await?;
-    assert_eq!(
-        sealed_segments, 3,
-        "the abandoned build sealed chunks from memory"
+    // The third chunk's seal may still be running when the builder drops, which aborts it.
+    assert!(
+        (2..=3).contains(&sealed_segments),
+        "the abandoned build sealed chunks from memory, found {sealed_segments}"
     );
     assert!(!probe_ready_store(&rebuilt_env.read_pool_config(), network).await?);
 
@@ -170,5 +171,207 @@ async fn abandoned_construction_stays_unready_and_rebuilds_identically() -> Resu
     assert_eq!(rebuilt, fresh);
     assert_eq!(rebuilt_blobs, fresh_blobs);
     rebuilt_env.cleanup().await?;
+    fresh_env.cleanup().await
+}
+
+/// Delegates to a real blob store but fails its `fail_at`-th put, counted from 1. With a
+/// `release` gate, the failing put waits for the gate first, so its seal is still running.
+#[derive(Debug)]
+struct FailingPutStore {
+    inner: Arc<dyn SegmentBlobStore>,
+    puts: AtomicUsize,
+    fail_at: usize,
+    release: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[async_trait::async_trait]
+impl SegmentBlobStore for FailingPutStore {
+    async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
+        if self.puts.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+            return Err(SegmentBlobError::Transport {
+                operation: "PUT",
+                reason: "injected seal upload failure".to_owned(),
+                retryable: false,
+            });
+        }
+        self.inner.put(key, content).await
+    }
+
+    async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+        self.inner.head(key).await
+    }
+
+    async fn read_range(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, SegmentBlobError> {
+        self.inner.read_range(key, expected_len, offset, len).await
+    }
+
+    async fn verify(&self, key: SegmentBlobKey, expected_len: u64) -> Result<(), SegmentBlobError> {
+        self.inner.verify(key, expected_len).await
+    }
+
+    async fn usage(&self) -> Result<Option<SegmentBlobStoreUsage>, SegmentBlobError> {
+        self.inner.usage().await
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SealFailureSurface {
+    BulkLoad,
+    FinishBaseline,
+}
+
+/// Builds the parity chain through a blob store that fails one put, and reports which builder
+/// call returned the failure.
+async fn build_with_failing_put(
+    env: &PostgresTestEnv,
+    fail_at: usize,
+    hold_until_publication: bool,
+) -> Result<SealFailureSurface> {
+    let activations = sample_regtest_upgrade_activations();
+    let blocks = build_synthetic_chain(activations.network(), 23, 7, true);
+    let hash_at = |height: u32| -> Result<BlockHash> {
+        blocks
+            .get(usize::try_from(height - 1)?)
+            .map(|block| block.facts.block_header.block_hash)
+            .ok_or_else(|| eyre!("missing block {height}"))
+    };
+    let tip = BlockId::new(BlockHeight::new(23), hash_at(23)?);
+    let settled = BlockId::new(BlockHeight::new(21), hash_at(21)?);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(5)?,
+    )?;
+    let release = hold_until_publication.then(|| Arc::new(tokio::sync::Notify::new()));
+    let mut cfg = env.writer_config("failing", 4, Duration::from_secs(1));
+    cfg.blob_store = Arc::new(FailingPutStore {
+        inner: Arc::clone(&env.blob_store),
+        puts: AtomicUsize::new(0),
+        fail_at,
+        release: release.clone(),
+    });
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(cfg, plan, CURSOR_AUTH_KEY).await?;
+    let mut remaining = blocks.into_iter().peekable();
+    while remaining.peek().is_some() {
+        let batch: Vec<CanonicalBuildBlock> = remaining.by_ref().take(3).collect();
+        match builder.bulk_load_blocks(batch, Vec::new()).await {
+            Ok(()) => {}
+            Err(PostgresStoreError::SegmentStore { .. }) => {
+                refuses_work_after_failed_seal(builder, remaining.collect(), settled).await?;
+                return Ok(SealFailureSurface::BulkLoad);
+            }
+            Err(other) => return Err(other.into()),
+        }
+    }
+    if let Some(release) = &release {
+        release.notify_one();
+    }
+    match builder
+        .finish_baseline(
+            settled,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await
+    {
+        Ok(_) => Err(eyre!("construction published despite a failed seal upload")),
+        Err(PostgresStoreError::SegmentStore { .. }) => Ok(SealFailureSurface::FinishBaseline),
+        Err(other) => Err(other.into()),
+    }
+}
+
+/// Checks that a builder whose seal failed refuses another batch and publication, so no
+/// later seal can extend a catalog with a missing chunk.
+async fn refuses_work_after_failed_seal(
+    mut builder: PostgresCanonicalBuilder,
+    remaining: Vec<CanonicalBuildBlock>,
+    settled: BlockId,
+) -> Result<()> {
+    if !remaining.is_empty() {
+        match builder.bulk_load_blocks(remaining, Vec::new()).await {
+            Err(PostgresStoreError::InvalidRequest { .. }) => {}
+            other => {
+                return Err(eyre!(
+                    "builder loaded a batch after a failed seal: {other:?}"
+                ));
+            }
+        }
+    }
+    match builder
+        .finish_baseline(
+            settled,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &sample_regtest_upgrade_activations(),
+        )
+        .await
+    {
+        Err(PostgresStoreError::InvalidRequest { .. }) => Ok(()),
+        Ok(_) => Err(eyre!("builder published after a failed seal")),
+        Err(other) => Err(eyre!(
+            "unexpected publication error after a failed seal: {other}"
+        )),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn failed_overlapping_seal_stays_unready_and_rebuilds_identically() -> Result<()> {
+    let network = sample_regtest_upgrade_activations().network();
+    let fresh_env = PostgresTestEnv::setup("seal_fail_fresh").await?;
+    let fresh = build_store(&fresh_env, 5, 23, 21).await?;
+    let fresh_blobs = blob_listing(&fresh_env)?;
+
+    // Each chunk uploads three blobs. Put 4 starts the second chunk, whose seal runs beside the
+    // next batch inserts; put 10 starts the last memory chunk, held until publication joins it.
+    let cases = [
+        ("seal_fail_load", 4, false, SealFailureSurface::BulkLoad, 1),
+        (
+            "seal_fail_publish",
+            10,
+            true,
+            SealFailureSurface::FinishBaseline,
+            3,
+        ),
+    ];
+    for (slug, fail_at, hold, expected_surface, committed_segments) in cases {
+        let env = PostgresTestEnv::setup(slug).await?;
+        let surface = build_with_failing_put(&env, fail_at, hold).await?;
+        assert_eq!(
+            surface, expected_surface,
+            "failure surface for put {fail_at}"
+        );
+        let catalog_rows = env
+            .count_query("SELECT COUNT(*) FROM {schema}.settled_segment_catalog")
+            .await?;
+        assert_eq!(
+            catalog_rows, committed_segments,
+            "only chunks before the failed seal are cataloged"
+        );
+        assert!(!probe_ready_store(&env.read_pool_config(), network).await?);
+
+        // Let the failed writer's lease expire, then construct over its rows and blobs.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let rebuilt = build_store(&env, 5, 23, 21).await?;
+        assert!(probe_ready_store(&env.read_pool_config(), network).await?);
+        assert_eq!(rebuilt, fresh, "rows differ after failing put {fail_at}");
+        assert_eq!(
+            blob_listing(&env)?,
+            fresh_blobs,
+            "blobs differ after failing put {fail_at}"
+        );
+        env.cleanup().await?;
+    }
     fresh_env.cleanup().await
 }
