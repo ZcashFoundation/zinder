@@ -40,6 +40,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod fee_commit_proxy;
 mod memory_seal_parity;
+mod tree_state_replay;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 

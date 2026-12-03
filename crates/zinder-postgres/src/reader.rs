@@ -26,16 +26,17 @@ use zinder_store::{
     CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
     DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
-    ServedTreeState, StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
-    decode_compact_block_artifact,
+    ServedTreeState, StreamCursorTokenV1, TREE_STATE_CHECKPOINT_STRIDE, TreeStateLookup,
+    TreeStateReplay, TreeStateReplayOutcome, decode_compact_block_artifact,
 };
 
 use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
     PersistedActivationJournal, decode_block_header_bytes, decode_canonical_replay_for_block,
-    decode_chain_tip_metadata_bytes, decode_frontiers_bytes, decode_raw_blob_retention, i64_to_u32,
-    i64_to_u64, protocol_to_i16, slice_to_array32, slice_to_opt_array32, u32_to_i32, u64_to_i64,
+    decode_chain_tip_metadata_bytes, decode_frontiers_bytes, decode_raw_blob_retention,
+    decode_served_tree_state, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32,
+    slice_to_opt_array32, u32_to_i32, u64_to_i64,
 };
 use crate::mempool::PostgresMempoolReader;
 use crate::reader_archive::{
@@ -1085,10 +1086,11 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<ServedTreeState>, PostgresStoreError> {
-        let Some(cp) = self.read_checkpoint_row_at_or_before(height).await? else {
-            return Ok(None);
-        };
-        serve_checkpoint(&cp).map(Some)
+        self.read_checkpoint_seed(height)
+            .await?
+            .as_ref()
+            .map(TreeStateSeed::serve)
+            .transpose()
     }
 
     /// Reads a stored tree-state checkpoint at exact `height` without replaying.
@@ -1112,18 +1114,13 @@ impl PostgresCanonicalSnapshot {
                 &[(&i64::from(height.value()), Type::INT8)],
             )
             .await?;
-        let row_opt = if rows[0].get::<_, Option<&[u8]>>(0).is_some() {
-            Some(parse_checkpoint_fields(height, &rows[0])?)
-        } else {
-            None
-        };
-
-        let cp_opt = match row_opt {
-            Some(cp) => Some(cp),
-            None if height == pred_h => Some(self.shared.history_predecessor.clone()),
-            None => None,
-        };
-        cp_opt.as_ref().map(serve_checkpoint).transpose()
+        let row = &rows[0];
+        if row.get::<_, Option<&[u8]>>("block_hash").is_some() {
+            return serve_checkpoint_row(height, row).map(Some);
+        }
+        (height == pred_h)
+            .then(|| serve_checkpoint(&self.shared.history_predecessor))
+            .transpose()
     }
 
     /// Looks up exact stored checkpoint or prepares a bounded replay seed from the nearest checkpoint below `height`.
@@ -1135,12 +1132,13 @@ impl PostgresCanonicalSnapshot {
         if height.value() < pred_h || height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
-        let Some(cp) = self.read_checkpoint_row_at_or_before(height).await? else {
+        let Some(seed) = self.read_replay_seed(height).await? else {
             return Ok(None);
         };
-        if cp.block_id.height == height {
-            return serve_checkpoint(&cp).map(TreeStateLookup::Stored).map(Some);
+        if seed.height() == height {
+            return seed.serve().map(TreeStateLookup::Stored).map(Some);
         }
+        let cp = seed.into_checkpoint()?;
         let Some(replay) = TreeStateReplay::new(cp, height) else {
             return Ok(None);
         };
@@ -1187,13 +1185,11 @@ impl PostgresCanonicalSnapshot {
         if height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
-        let Some(seed) = self.read_checkpoint_seed(height).await? else {
+        let Some(seed) = self.read_replay_seed(height).await? else {
             return Ok(None);
         };
         if seed.height() == height {
-            return serve_checkpoint(&seed.into_checkpoint()?)
-                .map(PreparedTreeState::Stored)
-                .map(Some);
+            return seed.serve().map(PreparedTreeState::Stored).map(Some);
         }
         let Some(schedule) = &self.activation_schedule else {
             return Err(PostgresStoreError::admission(
@@ -2020,14 +2016,23 @@ impl PostgresCanonicalSnapshot {
         }
     }
 
-    async fn read_checkpoint_row_at_or_before(
+    async fn read_replay_seed(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CommitmentTreeCheckpoint>, PostgresStoreError> {
-        self.read_checkpoint_seed(height)
-            .await?
-            .map(TreeStateSeed::into_checkpoint)
-            .transpose()
+    ) -> Result<Option<TreeStateSeed>, PostgresStoreError> {
+        let seed = self.read_checkpoint_seed(height).await?;
+        let cadence_height = height.value() - height.value() % TREE_STATE_CHECKPOINT_STRIDE;
+        let required = cadence_height.max(self.shared.history_predecessor.block_id.height.value());
+        if seed
+            .as_ref()
+            .is_some_and(|seed| seed.height().value() < required)
+        {
+            return Err(PostgresStoreError::ArtifactUnavailable {
+                family: ArtifactFamily::TreeState,
+                height: BlockHeight::new(required),
+            });
+        }
+        Ok(seed)
     }
 
     async fn read_checkpoint_seed(
@@ -3317,40 +3322,28 @@ fn slice_live_tx(
         })
 }
 
-fn parse_checkpoint_at(
+fn checkpoint_identity(
     height: BlockHeight,
-    row: &tokio_postgres::Row,
-) -> Result<CommitmentTreeCheckpoint, PostgresStoreError> {
+    row: &Row,
+) -> Result<(BlockId, u32), PostgresStoreError> {
+    let family = ArtifactFamily::TreeState;
     let hash = BlockHash::from_bytes(slice_to_array32(
-        row.get(1),
-        ArtifactFamily::TreeState,
+        row.get("block_hash"),
+        family,
         "block_hash",
     )?);
-    let time_secs = i64_to_u32(row.get(2), ArtifactFamily::TreeState, "block_time")?;
-    let frontiers = decode_frontiers_bytes(row.get(3), ArtifactFamily::TreeState)?;
-    Ok(CommitmentTreeCheckpoint::new(
+    Ok((
         BlockId::new(height, hash),
-        time_secs,
-        frontiers,
+        i64_to_u32(row.get("block_time"), family, "block_time")?,
     ))
 }
 
-fn parse_checkpoint_fields(
+fn serve_checkpoint_row(
     height: BlockHeight,
-    row: &tokio_postgres::Row,
-) -> Result<CommitmentTreeCheckpoint, PostgresStoreError> {
-    let hash = BlockHash::from_bytes(slice_to_array32(
-        row.get(0),
-        ArtifactFamily::TreeState,
-        "block_hash",
-    )?);
-    let time_secs = i64_to_u32(row.get(1), ArtifactFamily::TreeState, "block_time")?;
-    let frontiers = decode_frontiers_bytes(row.get(2), ArtifactFamily::TreeState)?;
-    Ok(CommitmentTreeCheckpoint::new(
-        BlockId::new(height, hash),
-        time_secs,
-        frontiers,
-    ))
+    row: &Row,
+) -> Result<ServedTreeState, PostgresStoreError> {
+    let (block, time) = checkpoint_identity(height, row)?;
+    decode_served_tree_state(block, time, row.get("frontiers_bytes"))
 }
 
 fn serve_checkpoint(
@@ -3389,10 +3382,22 @@ impl TreeStateSeed {
         }
     }
 
+    fn serve(&self) -> Result<ServedTreeState, PostgresStoreError> {
+        match self {
+            Self::Predecessor(checkpoint) => serve_checkpoint(checkpoint),
+            Self::Stored { height, row } => serve_checkpoint_row(*height, row),
+        }
+    }
+
     fn into_checkpoint(self) -> Result<CommitmentTreeCheckpoint, PostgresStoreError> {
         match self {
             Self::Predecessor(checkpoint) => Ok(*checkpoint),
-            Self::Stored { height, row } => parse_checkpoint_at(height, &row),
+            Self::Stored { height, row } => {
+                let (block, time) = checkpoint_identity(height, &row)?;
+                let frontiers =
+                    decode_frontiers_bytes(row.get("frontiers_bytes"), ArtifactFamily::TreeState)?;
+                Ok(CommitmentTreeCheckpoint::new(block, time, frontiers))
+            }
         }
     }
 }
@@ -3478,6 +3483,15 @@ fn replay_compact_blocks_sync(
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string())
             })?;
+        if acc.tip_metadata() != cb.tree_sizes {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::TreeState,
+                format!(
+                    "replayed compact block at height {} does not reach its recorded tree sizes",
+                    cb.block.height.value()
+                ),
+            ));
+        }
         expected_prev = cb.block.hash;
     }
     if expected_prev != target_header.block_hash

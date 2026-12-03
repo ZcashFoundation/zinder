@@ -405,7 +405,11 @@ impl LightWalletNodeQuery {
             };
             let postgres = reader.is_postgres();
             drop(reader);
-            let slot = subscription.admit(&self.replays).await?;
+            let slot = if postgres {
+                subscription.admit(&self.replays.for_preparation()).await?
+            } else {
+                subscription.admit(&self.replays).await?
+            };
             reader = (self.capture)();
             if !generation.same_generation(&reader) {
                 if postgres == reader.is_postgres() {

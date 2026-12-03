@@ -177,9 +177,19 @@ commands such as `WriterStatus` at once. Writes, such as mempool appends, queue
 
 ### Tree-state densification
 
-PostgreSQL light-wallet construction with `wallet-serving` coverage adds a
-checkpoint for every constructed block. Existing sparse heights continue to
-use replay. PostgreSQL has no background densification pass.
+The PostgreSQL `light-wallet` preset writes a checkpoint for every constructed
+block. The `explorer` preset and ingest configured without a deployment preset
+write checkpoints every 100 blocks and at the build tip. Existing sparse
+heights use replay.
+
+Each PostgreSQL checkpoint adds a row and a height index entry. Its frontier
+payload stores a presence byte per pool, plus a 32-byte root, a four-byte
+length, and the encoded frontier for each active pool. Disk use also depends on
+PostgreSQL row and index overhead and compression.
+
+PostgreSQL accepts `ingest.tree_state_densification.enabled = false` for
+configuration compatibility. The remaining densification settings apply to
+RocksDB, and PostgreSQL rejects them.
 
 For RocksDB, the `[ingest.tree_state_densification]` settings control initial
 construction checkpoint coverage and the background densification pass.

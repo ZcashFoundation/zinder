@@ -33,14 +33,18 @@ async fn postgres_preparation_leaves_the_cpu_slot_free_until_hashing() -> eyre::
         let limit = limit.clone();
         async move {
             limit
-                .hash_prepared(limit.deadline(), prepared_slot, move || {
-                    let _ = started_tx.send(());
-                    finish_rx
-                        .recv()
-                        .map_err(|err| StorageReadError::ReadTaskFailed {
-                            reason: err.to_string(),
-                        })
-                })
+                .hash_prepared(
+                    &tokio_util::sync::CancellationToken::new(),
+                    prepared_slot,
+                    move || {
+                        let _ = started_tx.send(());
+                        finish_rx
+                            .recv()
+                            .map_err(|err| StorageReadError::ReadTaskFailed {
+                                reason: err.to_string(),
+                            })
+                    },
+                )
                 .await
         }
     });
@@ -53,6 +57,63 @@ async fn postgres_preparation_leaves_the_cpu_slot_free_until_hashing() -> eyre::
         .await?
         .map_err(|_| eyre::eyre!("prepared replay failed"))?;
     drop(limit.admit().await?);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn postgres_abandoned_hash_waiters_release_both_preparation_slots() -> eyre::Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let mut store =
+        WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+    let reader = Arc::new(RocksDbCanonicalReader::new(store.take_readers()?.0)?);
+    let generation = Arc::downgrade(&reader);
+    let limit = TreeStateReplayLimit::new(NonZeroU32::MIN, Duration::from_secs(5));
+    let preparation = limit.for_preparation();
+    let cpu_slot = limit.admit().await?;
+    let first = preparation.subscribe(
+        &ReplayKey::new(BlockHeight::new(1), reader.as_ref()),
+        &generation,
+        preparation.deadline(),
+    )?;
+    let second = preparation.subscribe(
+        &ReplayKey::new(BlockHeight::new(2), reader.as_ref()),
+        &generation,
+        preparation.deadline(),
+    )?;
+    let first_cancel = first.flight.cancellation.clone();
+    let second_cancel = second.flight.cancellation.clone();
+    let mut first_wait = std::pin::pin!(limit.hash_prepared(
+        &first_cancel,
+        first.admit(&preparation).await?().ok_or_else(|| eyre::eyre!("missing first slot"))?,
+        || Ok(()),
+    ));
+    let mut second_wait = std::pin::pin!(limit.hash_prepared(
+        &second_cancel,
+        second.admit(&preparation).await?().ok_or_else(|| eyre::eyre!("missing second slot"))?,
+        || Ok(()),
+    ));
+    assert!(futures_util::poll!(&mut first_wait).is_pending());
+    assert!(futures_util::poll!(&mut second_wait).is_pending());
+
+    let disconnected = tokio::time::Instant::now();
+    drop((first, second));
+    assert!(first_wait.await.is_err());
+    assert!(second_wait.await.is_err());
+    assert_eq!(disconnected.elapsed(), Duration::ZERO);
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let mut third_wait = std::pin::pin!(limit.hash_prepared(
+        &cancellation,
+        preparation.with_wait(Duration::ZERO).admit().await?,
+        || Ok(()),
+    ));
+
+    // Hash admission starts a new wait after the preparation deadline has elapsed.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(futures_util::poll!(&mut third_wait).is_pending());
+    drop(cpu_slot);
+    third_wait
+        .await
+        .map_err(|_| eyre::eyre!("hashing refused after preparation"))?;
     Ok(())
 }
 

@@ -15,6 +15,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, watch},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest, CanonicalHistoryBounds, ChainEpoch,
@@ -513,6 +514,7 @@ impl TreeStateReplayLimit {
             generation: generation.clone(),
             settled: Arc::clone(&self.settled),
             cancelled: Arc::default(),
+            cancellation: CancellationToken::new(),
             admission,
             state: Mutex::new(FlightState {
                 subscribers: SubscriberPlaces::first(place),
@@ -564,7 +566,7 @@ type ReplayRead = watch::Receiver<Option<ReplayOutcome>>;
 #[derive(Clone)]
 enum ReplayFailure {
     Storage(Arc<StorageReadError>),
-    Admission(std::num::NonZeroU32),
+    Admission(ReplayRefusal, std::num::NonZeroU32),
 }
 
 impl From<StorageReadError> for ReplayFailure {
@@ -708,6 +710,7 @@ struct Flight {
     generation: ReaderGeneration,
     settled: Arc<RwLock<SettledStates>>,
     cancelled: Arc<AtomicBool>,
+    cancellation: CancellationToken,
     admission: Admission,
     state: Mutex<FlightState>,
 }
@@ -756,6 +759,7 @@ impl Flight {
 impl Drop for Flight {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.cancellation.cancel();
     }
 }
 
@@ -853,7 +857,7 @@ impl Subscription {
         snapshot: PostgresCanonicalSnapshot,
     ) -> Result<Option<ServedTreeState>, QueryError> {
         let height = self.flight.key.height;
-        let deadline = self.deadline;
+        let cancellation = self.flight.cancellation.clone();
         let limit = limit.clone();
         self.run(take_permit, move |prepared_slot, cancelled| async move {
             let started_at = std::time::Instant::now();
@@ -867,11 +871,8 @@ impl Subscription {
                 Some(PreparedTreeState::Replay(replay)) => replay,
                 None => return Ok(None),
             };
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(StorageReadError::Cancelled.into());
-            }
             let outcome = limit
-                .hash_prepared(deadline, prepared_slot, move || {
+                .hash_prepared(&cancellation, prepared_slot, move || {
                     replay
                         .reconstruct(Some(&cancelled))
                         .map_err(crate::map_postgres_store_error)
@@ -932,11 +933,7 @@ impl Subscription {
             .ok_or(QueryError::BlockNotInBestChain)?
             .map_err(|error| match error {
                 ReplayFailure::Storage(error) => shared_read_error(error),
-                ReplayFailure::Admission(max_concurrent_replays) => {
-                    QueryError::TreeStateReplayLimitReached {
-                        max_concurrent_replays,
-                    }
-                }
+                ReplayFailure::Admission(reason, capacity) => reason.query_error(capacity),
             })?
             .ok_or(QueryError::BlockNotInBestChain)?;
         let source = if joined {
@@ -965,14 +962,16 @@ impl Subscription {
 impl TreeStateReplayLimit {
     async fn hash_prepared<T: Send + 'static>(
         &self,
-        deadline: Instant,
+        cancellation: &CancellationToken,
         prepared_slot: OwnedSemaphorePermit,
         hash: impl FnOnce() -> Result<T, StorageReadError> + Send + 'static,
     ) -> Result<T, ReplayFailure> {
-        let permit = self.admit_hashing(deadline).await.map_err(|reason| {
-            let _ = self.refused(reason);
-            ReplayFailure::Admission(self.max_replays)
-        })?;
+        let permit = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(StorageReadError::Cancelled.into()),
+            permit = self.admit_hashing(self.deadline()) =>
+                permit.map_err(|reason| ReplayFailure::Admission(reason, self.max_replays))?,
+        };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             drop(prepared_slot);

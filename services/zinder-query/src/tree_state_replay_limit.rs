@@ -33,8 +33,8 @@ use crate::{QueryError, StorageReadError};
 /// still separating dense eras such as the 2022 spam range from the rest.
 const HEIGHT_BAND_BLOCKS: u32 = 250_000;
 
-/// Maximum PostgreSQL replays reading or holding inputs before hashing.
-const POSTGRES_REPLAY_PREPARATION_SLOTS: usize = 2;
+/// Minimum PostgreSQL preparation slots, so a one-CPU reader can overlap reads with hashing.
+const MIN_POSTGRES_PREPARATION_SLOTS: NonZeroU32 = NonZeroU32::MIN.saturating_add(1);
 
 /// Counter of served tree-state reads, by whether a checkpoint was stored at
 /// the height.
@@ -138,7 +138,9 @@ impl TreeStateReplayLimit {
             settled: Arc::default(),
             anchor_verify_slot: Arc::new(Semaphore::new(1)),
             slots: Arc::new(Semaphore::new(permits)),
-            preparation_slots: Arc::new(Semaphore::new(POSTGRES_REPLAY_PREPARATION_SLOTS)),
+            preparation_slots: Arc::new(Semaphore::new(
+                permits.max(MIN_POSTGRES_PREPARATION_SLOTS.get() as usize),
+            )),
             preparing: false,
             max_replays,
             waiters: Arc::new(AtomicU32::new(0)),
@@ -153,6 +155,7 @@ impl TreeStateReplayLimit {
         Self {
             slots: self.preparation_slots.clone(),
             preparing: true,
+            max_replays: self.max_replays.max(MIN_POSTGRES_PREPARATION_SLOTS),
             ..self.clone()
         }
     }
@@ -221,10 +224,7 @@ impl TreeStateReplayLimit {
     }
 
     fn refused(&self, refusal: ReplayRefusal) -> QueryError {
-        metrics::counter!(REPLAY_REFUSALS_COUNTER, "reason" => refusal.label()).increment(1);
-        QueryError::TreeStateReplayLimitReached {
-            max_concurrent_replays: self.max_replays,
-        }
+        refusal.query_error(self.max_replays)
     }
 
     fn admit_until(
@@ -300,6 +300,13 @@ enum ReplayRefusal {
 }
 
 impl ReplayRefusal {
+    fn query_error(self, max_concurrent_replays: NonZeroU32) -> QueryError {
+        metrics::counter!(REPLAY_REFUSALS_COUNTER, "reason" => self.label()).increment(1);
+        QueryError::TreeStateReplayLimitReached {
+            max_concurrent_replays,
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::WaitExpired => "wait_expired",

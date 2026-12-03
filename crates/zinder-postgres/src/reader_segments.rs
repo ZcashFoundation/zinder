@@ -10,7 +10,7 @@ use prost::Message as _;
 use zinder_core::wire::decode_internal_block_hash;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CompactBlockArtifact, Network, TransactionBlobArtifact,
+    CanonicalBlockFacts, ChainTipMetadata, CompactBlockArtifact, Network, TransactionBlobArtifact,
     TransactionLocation,
 };
 use zinder_proto::compat::lightwalletd::{CompactBlock, EncodedBlock};
@@ -696,6 +696,7 @@ fn group_byte_ranges(
 pub(crate) struct ReplayBlockCommitments {
     pub(crate) block: BlockId,
     pub(crate) previous_hash: BlockHash,
+    pub(crate) tree_sizes: ChainTipMetadata,
     pub(crate) sapling: Vec<[u8; 32]>,
     pub(crate) orchard: Vec<[u8; 32]>,
     pub(crate) ironwood: Vec<[u8; 32]>,
@@ -710,9 +711,25 @@ impl ReplayBlockCommitments {
             decode_internal_block_hash(&block.hash).map_err(|err| corrupt(err.to_string()))?;
         let previous_hash =
             decode_internal_block_hash(&block.prev_hash).map_err(|err| corrupt(err.to_string()))?;
+        let metadata = block
+            .chain_metadata
+            .ok_or_else(|| corrupt("missing chain metadata".to_owned()))?;
+        if !block
+            .vtx
+            .is_sorted_by(|left, right| left.index < right.index)
+        {
+            return Err(corrupt(
+                "compact transaction indexes are not strictly ascending".to_owned(),
+            ));
+        }
         let mut commitments = Self {
             block: BlockId::new(BlockHeight::new(height), hash),
             previous_hash,
+            tree_sizes: ChainTipMetadata::new(
+                metadata.sapling_commitment_tree_size,
+                metadata.orchard_commitment_tree_size,
+                metadata.ironwood_commitment_tree_size,
+            ),
             sapling: Vec::new(),
             orchard: Vec::new(),
             ironwood: Vec::new(),

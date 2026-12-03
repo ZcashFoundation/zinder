@@ -449,15 +449,19 @@ pub fn redacted_ingest_config_toml(
                     .map(BlockHeight::value),
                 coverage: config.profile.is_none().then_some(config.coverage),
             },
-            tree_state_densification: IngestTreeStateDensificationSection {
-                enabled: Some(config.tree_state_densification.enabled),
-                during_construction: Some(config.tree_state_densification.during_construction),
-                selection: Some(selection),
-                commitment_budget,
-                workers: Some(config.tree_state_densification.workers.get()),
-                max_blocks_per_second: Some(
-                    config.tree_state_densification.max_blocks_per_second.get(),
-                ),
+            tree_state_densification: if runtime_config.storage_engine == StorageEngine::Postgres {
+                IngestTreeStateDensificationSection::default()
+            } else {
+                IngestTreeStateDensificationSection {
+                    enabled: Some(config.tree_state_densification.enabled),
+                    during_construction: Some(config.tree_state_densification.during_construction),
+                    selection: Some(selection),
+                    commitment_budget,
+                    workers: Some(config.tree_state_densification.workers.get()),
+                    max_blocks_per_second: Some(
+                        config.tree_state_densification.max_blocks_per_second.get(),
+                    ),
+                }
             },
             tree_state_verification: IngestTreeStateVerificationSection {
                 enabled: Some(config.tree_state_verification.enabled),
@@ -616,21 +620,12 @@ pub fn resolve_ingest_config_from_raw(
     let (smallest_node_response_bytes, largest_node_response_bytes) =
         node_response_byte_range(&node_target, &node_fallbacks);
     let coverage = config.ingest.run_overrides.coverage.unwrap_or_default();
-    let explorer_profile = config.deployment.profile == Some(DeploymentProfile::Explorer);
-    let mut densification = config.ingest.tree_state_densification;
-    if matches!(coverage, IngestCoverage::WalletServing) && !explorer_profile {
-        densification.during_construction.get_or_insert(true);
-    }
-    let mut tree_state_densification = resolve_tree_state_densification(densification)?;
-    if storage_engine == StorageEngine::Postgres {
-        if config.ingest.tree_state_densification.enabled == Some(true) {
-            return Err(ConfigError::invalid(
-                "ingest.tree_state_densification.enabled is unsupported when storage.engine = \"postgres\"",
-            )
-            .into());
-        }
-        tree_state_densification.enabled = false;
-    }
+    let tree_state_densification = resolve_densification_for_storage(
+        storage_engine,
+        config.deployment.profile,
+        coverage,
+        config.ingest.tree_state_densification,
+    )?;
     let detected_logical_cores = detected_logical_core_count();
     let logical_core_count =
         detected_logical_cores.unwrap_or_else(|| NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN));
@@ -639,9 +634,8 @@ pub fn resolve_ingest_config_from_raw(
         logical_core_count,
         largest_node_response_bytes,
     );
-    if construction_checkpoint_selection(storage_engine, coverage, &tree_state_densification)
-        .is_some()
-        || storage_engine == StorageEngine::Postgres
+    if storage_engine == StorageEngine::Postgres
+        || tree_state_densification.construction_selection().is_some()
     {
         resolved_pipeline_limits =
             resolved_pipeline_limits.with_checkpoint_hashing(detected_logical_cores);
@@ -962,18 +956,41 @@ fn resolve_tree_state_verification(
     })
 }
 
-pub(super) fn construction_checkpoint_selection(
-    storage_engine: StorageEngine,
-    coverage: IngestCoverage,
-    densification: &TreeStateDensificationConfig,
-) -> Option<TreeStateCheckpointSelection> {
-    if storage_engine == StorageEngine::Postgres
-        && matches!(coverage, IngestCoverage::WalletServing)
-    {
-        Some(TreeStateCheckpointSelection::EveryBlock)
-    } else {
-        densification.construction_selection()
+impl IngestCommandConfig {
+    pub(super) fn construction_checkpoint_selection(&self) -> Option<TreeStateCheckpointSelection> {
+        if self.runtime_config.storage_engine == StorageEngine::Postgres
+            && self.profile == Some(DeploymentProfile::LightWallet)
+        {
+            Some(TreeStateCheckpointSelection::EveryBlock)
+        } else {
+            self.tree_state_densification.construction_selection()
+        }
     }
+}
+
+fn resolve_densification_for_storage(
+    storage_engine: StorageEngine,
+    profile: Option<DeploymentProfile>,
+    coverage: IngestCoverage,
+    mut section: IngestTreeStateDensificationSection,
+) -> Result<TreeStateDensificationConfig, ConfigError> {
+    if storage_engine == StorageEngine::Postgres {
+        let overrides = IngestTreeStateDensificationSection {
+            enabled: section.enabled.filter(|enabled| *enabled),
+            ..section
+        };
+        if !overrides.is_empty() {
+            return Err(ConfigError::invalid(
+                "ingest.tree_state_densification only accepts enabled = false for PostgreSQL storage",
+            ));
+        }
+        section.enabled = Some(false);
+    } else if coverage == IngestCoverage::WalletServing
+        && profile != Some(DeploymentProfile::Explorer)
+    {
+        section.during_construction.get_or_insert(true);
+    }
+    resolve_tree_state_densification(section)
 }
 
 fn resolve_tree_state_densification(
@@ -1326,14 +1343,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn postgres_storage_resolves_light_wallet_redacts_secrets_and_rejects_unsupported()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let env = [
-            (
-                "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
-                "light-wallet".to_owned(),
-            ),
+    fn postgres_ingest_env() -> [(String, String); 10] {
+        [
             (
                 "ZINDER_NETWORK__NAME".to_owned(),
                 "zcash-testnet".to_owned(),
@@ -1371,7 +1382,16 @@ mod tests {
                 "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY".to_owned(),
                 "key-secret-val".to_owned(),
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn postgres_storage_resolves_light_wallet_redacts_secrets_and_rejects_unsupported()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = postgres_ingest_env().into_iter().chain([(
+            "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+            "light-wallet".to_owned(),
+        )]);
         let loaded = load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)?;
         assert_eq!(
             loaded.runtime_config.storage_engine,
@@ -1382,11 +1402,7 @@ mod tests {
         assert!(loaded.ingest_control_listen_addr.is_none());
         assert!(!loaded.tree_state_densification.enabled);
         assert_eq!(
-            super::construction_checkpoint_selection(
-                loaded.runtime_config.storage_engine,
-                loaded.coverage,
-                &loaded.tree_state_densification,
-            ),
+            loaded.construction_checkpoint_selection(),
             Some(TreeStateCheckpointSelection::EveryBlock),
         );
         assert!(!loaded.tree_state_verification.enabled);
@@ -1406,6 +1422,80 @@ mod tests {
         assert!(!rendered.contains("key-secret-id"), "{rendered}");
         assert!(!rendered.contains("key-secret-val"), "{rendered}");
         assert!(rendered.contains("engine = \"postgres\""), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_checkpoint_selection_is_scoped_to_the_light_wallet_preset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (key, configured, expected) in [
+            (
+                "ZINDER_DEPLOYMENT__PROFILE",
+                "light-wallet",
+                Some(TreeStateCheckpointSelection::EveryBlock),
+            ),
+            ("ZINDER_DEPLOYMENT__PROFILE", "explorer", None),
+            ("ZINDER_INGEST__RUN_OVERRIDES__COVERAGE", "explicit", None),
+            (
+                "ZINDER_INGEST__RUN_OVERRIDES__COVERAGE",
+                "wallet-serving",
+                None,
+            ),
+        ] {
+            let env = postgres_ingest_env()
+                .into_iter()
+                .chain([(key.to_owned(), configured.to_owned())]);
+            let resolved =
+                load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)?;
+            assert_eq!(
+                resolved.construction_checkpoint_selection(),
+                expected,
+                "{configured}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_rejects_ignored_rocksdb_densification_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let light_wallet = || {
+            postgres_ingest_env().into_iter().chain([(
+                "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                "light-wallet".to_owned(),
+            )])
+        };
+        for (key, configured) in [
+            ("ENABLED", "true"),
+            ("DURING_CONSTRUCTION", "false"),
+            ("SELECTION", "every-block"),
+            ("COMMITMENT_BUDGET", "100"),
+            ("WORKERS", "1"),
+            ("MAX_BLOCKS_PER_SECOND", "10"),
+        ] {
+            let env = light_wallet().chain([(
+                format!("ZINDER_INGEST__TREE_STATE_DENSIFICATION__{key}"),
+                configured.to_owned(),
+            )]);
+            let error = load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)
+                .err()
+                .ok_or("accepted unsupported PostgreSQL densification setting")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("ingest.tree_state_densification only accepts enabled = false")
+            );
+        }
+        let env = light_wallet().chain([(
+            "ZINDER_INGEST__TREE_STATE_DENSIFICATION__ENABLED".to_owned(),
+            "false".to_owned(),
+        )]);
+        let resolved = load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)?;
+        assert_eq!(
+            resolved.construction_checkpoint_selection(),
+            Some(TreeStateCheckpointSelection::EveryBlock)
+        );
+        assert!(!redacted_ingest_config_toml(&resolved)?.contains("tree_state_densification"));
         Ok(())
     }
 
