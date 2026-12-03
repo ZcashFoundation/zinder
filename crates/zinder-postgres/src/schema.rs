@@ -1,4 +1,4 @@
-//! PostgreSQL canonical schema definition (`postgres-canonical-v2`) and least-privilege setup.
+//! PostgreSQL canonical schema definition (`postgres-canonical-v3`) and least-privilege setup.
 
 use tokio_postgres::types::Type;
 
@@ -6,10 +6,10 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 2;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 3;
 
 /// Logical schema format label persisted in `store_metadata`.
-pub const CANONICAL_SCHEMA_LABEL: &str = "postgres-canonical-v2";
+pub const CANONICAL_SCHEMA_LABEL: &str = "postgres-canonical-v3";
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -47,7 +47,7 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all `postgres-canonical-v2` tables exist or creates them when absent.
+/// Verifies all `postgres-canonical-v3` tables exist or creates them when absent.
 ///
 /// Pre-provisioned least-privilege schemas owned by a separate role (where the
 /// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
@@ -156,18 +156,22 @@ async fn verify_required_tables_present(
         }
     }
     let mempool_table = format!("{schema}.mempool_writer_state");
+    let metadata_table = format!("{schema}.store_metadata");
     let certified_columns = pool
         .query_typed_opt(
             "verifying PostgreSQL mempool certification columns",
-            "SELECT COUNT(*) FROM pg_attribute WHERE attrelid = to_regclass($1) \
-         AND attname IN ('certified_tip_height', 'certified_tip_hash') AND NOT attisdropped",
-            &[(&mempool_table, Type::TEXT)],
+            "SELECT COUNT(*) FROM pg_attribute WHERE NOT attisdropped AND (
+                (attrelid = to_regclass($1) AND attname IN (
+                    'certified_tip_height', 'certified_tip_hash', 'certification_lost_at'
+                )) OR (attrelid = to_regclass($2) AND attname = 'visible_tip_published_at')
+            )",
+            &[(&mempool_table, Type::TEXT), (&metadata_table, Type::TEXT)],
         )
         .await?
         .map(|row| row.get::<_, i64>(0));
-    if certified_columns != Some(2) {
+    if certified_columns != Some(4) {
         return Err(PostgresStoreError::admission(
-            "pre-created mempool_writer_state lacks source-tip certification columns",
+            "pre-created schema lacks mempool certification columns",
         ));
     }
     Ok(())
@@ -243,6 +247,7 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     sequence_digest BYTEA NOT NULL,
     oldest_retained_event_sequence INT8 NOT NULL,
     epoch_created_at_ms INT8 NOT NULL,
+    visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
@@ -385,6 +390,7 @@ CREATE TABLE IF NOT EXISTS {schema}.mempool_writer_state (
     snapshot_epoch INT8 NOT NULL,
     certified_tip_height INT8,
     certified_tip_hash BYTEA,
+    certification_lost_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     CHECK ((certified_tip_height IS NULL) = (certified_tip_hash IS NULL)),
     latest_sequence INT8 NOT NULL,
     oldest_retained_sequence INT8 NOT NULL,

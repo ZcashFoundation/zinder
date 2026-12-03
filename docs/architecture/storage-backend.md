@@ -675,7 +675,7 @@ store generation in the same PostgreSQL view as any queried data. Retained
 mempool handles check readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the
 current canonical tip. Point lookups and initial snapshot pages can wait for
-[lightwalletd tip certification](../reference/lightwalletd-compatibility.md#gettransaction).
+[the certification window described under `GetTransaction`](../reference/lightwalletd-compatibility.md#gettransaction).
 Open lightwalletd streams close cleanly on a tip change. Construction
 revokes the previous writer's mempool certification before publishing a
 replacement store. Mempool lease acquisition checks the current canonical

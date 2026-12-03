@@ -942,7 +942,7 @@ async fn commit_baseline_ready_txn(
                  visible_tip_commitment_sizes = $4, visible_tip_frontiers = $5, \
                  visible_event_sequence = 1, settled_tip_height = $6, settled_tip_hash = $7, \
                  sequence_digest_version = $8, sequence_block_count = $9, sequence_digest = $10, \
-                 oldest_retained_event_sequence = 1, epoch_created_at_ms = $11, updated_at = clock_timestamp() \
+                 oldest_retained_event_sequence = 1, epoch_created_at_ms = $11, visible_tip_published_at = clock_timestamp(), updated_at = clock_timestamp() \
              WHERE id = 1"
         );
         txn.execute_typed(
@@ -1987,7 +1987,7 @@ async fn insert_epoch_and_event_txn(
              visible_tip_commitment_sizes = $4, visible_tip_frontiers = $5, \
              visible_event_sequence = $6, settled_tip_height = $7, settled_tip_hash = $8, \
              sequence_digest_version = $9, sequence_block_count = $10, sequence_digest = $11, \
-             epoch_created_at_ms = $12, updated_at = clock_timestamp() \
+             epoch_created_at_ms = $12, visible_tip_published_at = clock_timestamp(), updated_at = clock_timestamp() \
          WHERE id = 1"
     );
     txn.execute_typed(
@@ -2366,6 +2366,8 @@ async fn release_writer_fence(
                     )
                     UPDATE {schema}.mempool_writer_state
                     SET heartbeat_expires_at = clock_timestamp() - interval '1 millisecond',
+                        certification_lost_at = CASE WHEN certified_tip_height IS NOT NULL
+                            THEN clock_timestamp() ELSE certification_lost_at END,
                         certified_tip_height = NULL, certified_tip_hash = NULL
                     WHERE id = 1 AND writer_identity = (SELECT owner_id FROM released)"
                 ),
@@ -2690,7 +2692,9 @@ async fn reset_for_fresh_construction(
             txn.execute_typed(
                 &format!(
                     "UPDATE {schema}.mempool_writer_state
-                     SET certified_tip_height = NULL, certified_tip_hash = NULL,
+                     SET certification_lost_at = CASE WHEN certified_tip_height IS NOT NULL
+                             THEN clock_timestamp() ELSE certification_lost_at END,
+                         certified_tip_height = NULL, certified_tip_hash = NULL,
                          heartbeat_expires_at = '-infinity'
                      WHERE id = 1"
                 ),

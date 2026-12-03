@@ -779,12 +779,19 @@ mod tests {
         let config = zinder_postgres::PostgresWriterConfig::new(pool, blobs, "mempool-tip");
         let mut writer = build_slot_store(config, &schedule).await?;
         let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
-        verify_stale_mempool_lookup(&writer, &reader, opening.clone(), &schedule).await?;
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        verify_stale_mempool_lookup(
+            &writer,
+            &reader,
+            opening.clone(),
+            &schedule,
+            (&client, &schema),
+        )
+        .await?;
         verify_mempool_tip_transition(&mut writer, &reader, opening, &schedule).await?;
         verify_mempool_stream_during_reorg(&mut writer, &reader, &schedule).await?;
         verify_mempool_stream_during_pagination(&mut writer, &reader, &schedule).await?;
-        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
-        let driver = tokio::spawn(conn);
         client
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;
@@ -797,6 +804,7 @@ mod tests {
         reader: &PgCanonicalReader,
         opening: PostgresCanonicalSnapshot,
         schedule: &zinder_core::NetworkUpgradeActivations,
+        (client, schema): (&tokio_postgres::Client, &str),
     ) -> eyre::Result<()> {
         use serde_json::json;
         use zinder_core::wire::{encode_branch_id_hex, encode_rpc_block_hash_hex};
@@ -831,6 +839,12 @@ mod tests {
         ])?;
 
         let mempool = writer.open_mempool_writer().await?;
+        client
+            .batch_execute(&format!(
+                "UPDATE {schema}.store_metadata SET visible_tip_published_at = '2000-01-01 00:00:00+00';
+             UPDATE {schema}.mempool_writer_state SET certification_lost_at = '2000-01-01 00:00:00+00';"
+            ))
+            .await?;
         mempool.refresh_heartbeat().await?;
         let cancel = CancellationToken::new();
         let (surface, poller) =
@@ -894,21 +908,20 @@ mod tests {
         assert_eq!(first.data, 7_u32.to_be_bytes().repeat(4));
 
         mempool_writer.withdraw_snapshot_certification().await?;
-        let fence = append_fixture_mempool_tip(writer, schedule, tip).await?;
-
         let lookup = surface.mempool_transaction(txid);
         tokio::pin!(lookup);
-        let (stream_wait, lookup_wait) = tokio::join!(
-            tokio::time::timeout(Duration::from_millis(750), stream.next()),
-            tokio::time::timeout(Duration::from_millis(500), &mut lookup),
-        );
         assert!(
-            stream_wait.is_err(),
+            tokio::time::timeout(Duration::from_millis(150), &mut lookup)
+                .await
+                .is_err(),
+            "the point lookup completed between withdrawal and canonical publication"
+        );
+        let fence = append_fixture_mempool_tip(writer, schedule, tip).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(750), stream.next())
+                .await
+                .is_err(),
             "the stream ended before reader refresh"
-        );
-        assert!(
-            lookup_wait.is_err(),
-            "the point lookup completed before certification"
         );
         let next_entry = fixture_mempool_entry(writer.visible_epoch(), 8)?;
         mempool_writer
