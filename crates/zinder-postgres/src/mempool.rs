@@ -613,6 +613,8 @@ impl TipCertificationWait {
     where
         Probe: Future<Output = Result<Option<Duration>, PostgresStoreError>> + Send,
     {
+        // A cancelled refresh must not leave the superseded observation usable.
+        *cached = None;
         let remaining = probe().await;
         let observed_at = Instant::now();
         let status = match remaining {
@@ -620,6 +622,19 @@ impl TipCertificationWait {
             Ok(Some(remaining)) if remaining.is_zero() => TipCertificationStatus::Expired,
             Ok(Some(remaining)) => TipCertificationStatus::Pending(observed_at + remaining),
             Err(PostgresStoreError::MempoolUnavailable) => TipCertificationStatus::Unavailable,
+            Err(
+                err @ (PostgresStoreError::Connect { .. }
+                | PostgresStoreError::Tls { .. }
+                | PostgresStoreError::Sql { .. }
+                | PostgresStoreError::SerializationFailure { .. }
+                | PostgresStoreError::ReadDeadlineElapsed { .. }),
+            ) => {
+                *cached = Some(TipCertificationObservation::new(
+                    observed_at,
+                    TipCertificationStatus::Unavailable,
+                ));
+                return Err(err);
+            }
             Err(err) => return Err(err),
         };
         let observation = TipCertificationObservation::new(observed_at, status);
@@ -659,34 +674,22 @@ impl TipCertificationWait {
     {
         use TipCertificationStatus::{Certified, Expired, Pending, Unavailable};
 
-        let mut cached = self.observation.lock().await;
-        let mut observation = match *cached {
-            Some(observation) if observation.recheck_at() > Instant::now() => observation,
-            Some(TipCertificationObservation {
-                status: Pending(_), ..
-            }) => Self::poll(probe, &mut cached).await?,
-            _ => match read().await {
-                Err(PostgresStoreError::MempoolTipCertificationPending) => {
-                    Self::poll(probe, &mut cached).await?
-                }
-                outcome => {
-                    if outcome.is_ok()
-                        || matches!(outcome, Err(PostgresStoreError::MempoolUnavailable))
-                    {
-                        let status = if outcome.is_ok() {
-                            Certified
-                        } else {
-                            Unavailable
-                        };
-                        *cached = Some(TipCertificationObservation::new(Instant::now(), status));
-                    }
-                    return outcome;
-                }
-            },
-        };
-        drop(cached);
-
+        let mut previous = None;
         loop {
+            let observation = {
+                let mut cached = self.observation.lock().await;
+                let observation = match *cached {
+                    Some(shared)
+                        if Some(shared) != previous && shared.recheck_at() > Instant::now() =>
+                    {
+                        shared
+                    }
+                    _ => Self::poll(probe, &mut cached).await?,
+                };
+                drop(cached);
+                observation
+            };
+
             match observation.status {
                 // The payload query still verifies certification and store generation.
                 Certified => match read().await {
@@ -702,14 +705,7 @@ impl TipCertificationWait {
                     tokio::time::sleep_until(observation.recheck_at().min(wait_until)).await;
                 }
             }
-            let mut cached = self.observation.lock().await;
-            observation = match *cached {
-                Some(shared) if shared != observation && shared.recheck_at() > Instant::now() => {
-                    shared
-                }
-                _ => Self::poll(probe, &mut cached).await?,
-            };
-            drop(cached);
+            previous = Some(observation);
         }
     }
 }
@@ -990,7 +986,7 @@ mod tests {
                 assert!(matches!(outcome, Ok(Ok(()))));
             }
             assert_eq!(probes.load(Ordering::Relaxed), 4);
-            assert_eq!(reads.load(Ordering::Relaxed), waiters + 1);
+            assert_eq!(reads.load(Ordering::Relaxed), waiters);
         }
     }
 
@@ -1065,45 +1061,113 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn expired_writer_refusals_are_shared() {
-        for expires_during_lookup in [false, true] {
-            let start = Instant::now();
-            let wait = Arc::new(TipCertificationWait::default());
-            let reads = Arc::new(AtomicUsize::new(0));
-            let mut requests = JoinSet::new();
-            for _ in 0..200 {
-                let (wait, reads) = (Arc::clone(&wait), Arc::clone(&reads));
-                requests.spawn(async move {
-                    wait.read(
-                        || async {
-                            reads.fetch_add(1, Ordering::Relaxed);
-                            Err(PostgresStoreError::MempoolUnavailable)
-                        },
-                        || async {
-                            reads.fetch_add(1, Ordering::Relaxed);
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                            Err::<(), _>(if expires_during_lookup {
-                                PostgresStoreError::MempoolTipCertificationPending
-                            } else {
-                                PostgresStoreError::MempoolUnavailable
-                            })
-                        },
-                    )
-                    .await
-                });
-            }
-            while let Some(outcome) = requests.join_next().await {
+    async fn database_failure_is_shared_by_waiters_with_an_overdue_observation() {
+        let wait = Arc::new(TipCertificationWait::default());
+        let expired_at = Instant::now();
+        *wait.observation.lock().await = Some(TipCertificationObservation::new(
+            expired_at,
+            TipCertificationStatus::Pending(expired_at),
+        ));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut requests = JoinSet::new();
+        for _ in 0..200 {
+            let (wait, probes) = (Arc::clone(&wait), Arc::clone(&probes));
+            requests.spawn(async move {
+                wait.read(
+                    || async {
+                        probes.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        Err(PostgresStoreError::Connect {
+                            operation: "testing certification probe",
+                            detail: "connection lost".into(),
+                        })
+                    },
+                    pending::<Result<(), PostgresStoreError>>,
+                )
+                .await
+            });
+        }
+        let mut connect_errors = 0;
+        while let Some(outcome) = requests.join_next().await {
+            if matches!(outcome, Ok(Err(PostgresStoreError::Connect { .. }))) {
+                connect_errors += 1;
+            } else {
                 assert!(matches!(
                     outcome,
                     Ok(Err(PostgresStoreError::MempoolUnavailable))
                 ));
             }
-            assert_eq!(
-                reads.load(Ordering::Relaxed),
-                1 + usize::from(expires_during_lookup)
-            );
-            assert!(start.elapsed() < MEMPOOL_TIP_TRANSITION_POLL_INTERVAL);
         }
+        assert_eq!(connect_errors, 1);
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert!(expired_at.elapsed() < MEMPOOL_TIP_TRANSITION_POLL_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_snapshot_payload_does_not_block_a_transaction_lookup() {
+        let wait = TipCertificationWait::default();
+        let probe = || ready(Ok(None));
+        let (snapshot, lookup) = tokio::join!(
+            wait.read(probe, || async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok("snapshot")
+            }),
+            async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                tokio::time::timeout(
+                    Duration::from_millis(5),
+                    wait.read(probe, || ready(Ok("transaction"))),
+                )
+                .await
+            },
+        );
+        assert!(matches!(snapshot, Ok("snapshot")));
+        assert!(matches!(lookup, Ok(Ok("transaction"))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_certified_cache_checks_for_withdrawal_before_reading_payloads() {
+        let wait = Arc::new(TipCertificationWait::default());
+        assert!(
+            wait.read(|| ready(Ok(None)), || ready(Ok(())))
+                .await
+                .is_ok()
+        );
+        tokio::time::advance(MEMPOOL_TIP_TRANSITION_POLL_INTERVAL).await;
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let payloads = Arc::new(AtomicUsize::new(0));
+        let mut requests = JoinSet::new();
+        for _ in 0..200 {
+            let (wait, probes, payloads) = (
+                Arc::clone(&wait),
+                Arc::clone(&probes),
+                Arc::clone(&payloads),
+            );
+            requests.spawn(async move {
+                wait.read(
+                    || async {
+                        let probe_index = probes.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        Ok((probe_index == 0).then_some(MEMPOOL_TIP_TRANSITION_READ_WAIT))
+                    },
+                    || {
+                        payloads.fetch_add(1, Ordering::Relaxed);
+                        ready(if probes.load(Ordering::Relaxed) < 2 {
+                            Err(PostgresStoreError::MempoolTipCertificationPending)
+                        } else {
+                            Ok(())
+                        })
+                    },
+                )
+                .await
+            });
+        }
+        while let Some(outcome) = requests.join_next().await {
+            assert!(matches!(outcome, Ok(Ok(()))));
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+        assert_eq!(payloads.load(Ordering::Relaxed), 200);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1154,16 +1218,7 @@ mod tests {
             ),
             async {
                 tokio::time::sleep(Duration::from_millis(1)).await;
-                // The caller's first payload read sees pending, then the elected probe succeeds.
-                let first_read = AtomicUsize::new(0);
-                wait.read(probe, || {
-                    ready(if first_read.fetch_add(1, Ordering::Relaxed) == 0 {
-                        Err(PostgresStoreError::MempoolTipCertificationPending)
-                    } else {
-                        Ok(())
-                    })
-                })
-                .await
+                wait.read(probe, || ready(Ok(()))).await
             },
         );
         assert!(leader.is_err());
@@ -1178,12 +1233,9 @@ mod tests {
         let probes = AtomicUsize::new(0);
         let reads = AtomicUsize::new(0);
         assert!(
-            wait.read(
-                pending::<Result<Option<Duration>, PostgresStoreError>>,
-                || ready(Ok(())),
-            )
-            .await
-            .is_ok()
+            wait.read(|| ready(Ok(None)), || ready(Ok(())),)
+                .await
+                .is_ok()
         );
         let outcome = wait
             .read(
@@ -1218,7 +1270,7 @@ mod tests {
         let wait = TipCertificationWait::default();
         let outcome = wait
             .read(
-                pending::<Result<Option<Duration>, PostgresStoreError>>,
+                || ready(Ok(None)),
                 || ready(Err::<(), _>(PostgresStoreError::SnapshotCursorExpired)),
             )
             .await;
