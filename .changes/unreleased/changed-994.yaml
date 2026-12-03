@@ -1,0 +1,7 @@
+kind: changed
+body: PostgreSQL mempool lookups no longer stall for five seconds on every miss when the mempool writer is alive but cannot certify the current tip, and concurrent lookups share one certification check instead of each polling the database. The certification window now starts from PostgreSQL timestamps for writer acquisition, certification loss, and tip publication, adding two columns to schema version 2. A writer that owns its tables adds them on startup; least-privilege deployments must have the schema owner run the two `ALTER TABLE` statements that startup reports before upgrading readers.
+time: 2026-12-03T23:30:00Z
+custom:
+    Bump: patch
+    PR: "994"
+    Upgrade: additive-schema
