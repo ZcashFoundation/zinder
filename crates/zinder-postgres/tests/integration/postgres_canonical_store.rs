@@ -933,6 +933,29 @@ async fn verify_withdrawal_timestamp(
         .await?,
         1,
     );
+    // A snapshot certified for a tip readers cannot see yet never made the
+    // mempool readable, so withdrawing it must not restart their window.
+    assert_eq!(
+        env.count_query(
+            "WITH ahead AS (UPDATE {schema}.mempool_writer_state m
+             SET certified_tip_height = s.visible_tip_height + 1,
+                 certified_tip_hash = decode(repeat('ab', 32), 'hex')
+             FROM {schema}.store_metadata s WHERE m.id = 1 AND s.id = 1 RETURNING m.id)
+             SELECT COUNT(*) FROM ahead",
+        )
+        .await?,
+        1,
+    );
+    writer.withdraw_snapshot_certification().await?;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM {schema}.mempool_writer_state
+             WHERE certified_tip_height IS NULL
+               AND certification_lost_at = '2000-01-01 00:00:00+00'",
+        )
+        .await?,
+        1,
+    );
     Ok(())
 }
 

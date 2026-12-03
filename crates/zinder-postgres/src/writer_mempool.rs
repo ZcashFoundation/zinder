@@ -198,11 +198,15 @@ impl PostgresMempoolWriter {
             .execute_typed(
                 "withdrawing mempool snapshot certification",
                 &format!(
-                    "UPDATE {schema}.mempool_writer_state \
+                    "UPDATE {schema}.mempool_writer_state m \
                  SET certified_tip_height = NULL, certified_tip_hash = NULL, \
-                     certification_lost_at = clock_timestamp() \
-                 WHERE id = 1 AND writer_term = $1 AND writer_identity = $2 \
-                   AND certified_tip_height IS NOT NULL"
+                     certification_lost_at = CASE \
+                         WHEN m.certified_tip_height = s.visible_tip_height \
+                          AND m.certified_tip_hash = s.visible_tip_hash \
+                         THEN clock_timestamp() ELSE m.certification_lost_at END \
+                 FROM {schema}.store_metadata s \
+                 WHERE m.id = 1 AND s.id = 1 AND m.writer_term = $1 AND m.writer_identity = $2 \
+                   AND m.certified_tip_height IS NOT NULL"
                 ),
                 &[
                     (&term, Type::INT8),
