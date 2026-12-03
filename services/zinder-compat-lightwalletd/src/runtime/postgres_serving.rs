@@ -46,8 +46,27 @@ pub(super) async fn run_postgres_canonical(
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
     let cancel = runtime.stopping();
-    let (pg_reader, initial_snapshot, initial_fence) =
-        open_initial_postgres_reader(&config, &serving_readiness, &cancel).await?;
+    let mut ops_handle = spawn_ops_endpoint_for(
+        RuntimeService::CompatLightwalletd,
+        config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(config.network),
+        serving_readiness.runtime(),
+        Arc::from([]),
+    )
+    .await?;
+    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
+    let opening = open_initial_postgres_reader(&config, &serving_readiness);
+    let (pg_reader, initial_snapshot, initial_fence) = tokio::select! {
+        () = cancel.cancelled() => return Ok(()),
+        opened = opening => opened?,
+        stopped = wait_for_ops_endpoint(ops_handle.as_mut()) => {
+            stopped?;
+            return Err(LightwalletdConfigError::LightWalletServing(
+                LightWalletServingError::Runtime("operations endpoint stopped during startup".to_owned()),
+            ));
+        }
+    };
     let last_active_lease_at = initial_fence.lease_active.then(Instant::now);
     let initial_epoch = initial_snapshot.chain_epoch();
     let pg_reader_view = Arc::new(PostgresCanonicalReader::new(initial_snapshot));
@@ -65,16 +84,6 @@ pub(super) async fn run_postgres_canonical(
     open_storage_phase.complete();
 
     let (incoming, listen_addr) = listener::bind(config.listen_addr)?;
-    let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
-        config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(config.network),
-        serving_readiness.runtime(),
-        Arc::from([]),
-    )
-    .await?;
-    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
 
     let (tip_tx, tip_rx) = watch::channel(initial_epoch.id.value());
     let poll_interval = node_poll_interval(&config);
@@ -221,10 +230,18 @@ fn node_poll_interval(config: &LightwalletdConfig) -> Duration {
         )
 }
 
+async fn wait_for_ops_endpoint(
+    endpoint: Option<&mut zinder_runtime::OpsEndpointHandle>,
+) -> Result<(), zinder_runtime::OpsServerError> {
+    match endpoint {
+        Some(endpoint) => endpoint.wait().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn open_initial_postgres_reader(
     config: &LightwalletdConfig,
     serving_readiness: &LightWalletServingReadiness,
-    cancel: &CancellationToken,
 ) -> Result<
     (
         PgCanonicalReader,
@@ -252,38 +269,28 @@ async fn open_initial_postgres_reader(
     reader_cfg.require_raw_blobs =
         config.storage.expected_raw_blob_retention != RawBlobRetention::None;
 
-    let deadline = tokio::time::Instant::now() + config.storage.initial_catchup_timeout;
+    wait_for_ready_store(&reader_cfg, serving_readiness).await
+}
+
+async fn wait_for_ready_store(
+    reader_cfg: &PostgresReaderConfig,
+    serving_readiness: &LightWalletServingReadiness,
+) -> Result<
+    (
+        PgCanonicalReader,
+        PostgresCanonicalSnapshot,
+        PostgresWriterFenceStatus,
+    ),
+    LightwalletdConfigError,
+> {
     loop {
-        match cancel
-            .run_until_cancelled(PgCanonicalReader::open(reader_cfg.clone()))
-            .await
-        {
-            None => {
-                return Err(LightwalletdConfigError::LightWalletServing(
-                    LightWalletServingError::Runtime(
-                        "cancelled while waiting for READY PostgreSQL canonical store".to_owned(),
-                    ),
-                ));
-            }
-            Some(Ok(opened)) => return Ok(opened),
-            Some(Err(PostgresStoreError::StoreNotReady { .. }))
-                if tokio::time::Instant::now() < deadline =>
-            {
+        match PgCanonicalReader::open(reader_cfg.clone()).await {
+            Ok(opened) => return Ok(opened),
+            Err(PostgresStoreError::StoreNotReady { .. }) => {
                 serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
-                if cancel
-                    .run_until_cancelled(tokio::time::sleep(OPEN_RETRY_INTERVAL))
-                    .await
-                    .is_none()
-                {
-                    return Err(LightwalletdConfigError::LightWalletServing(
-                        LightWalletServingError::Runtime(
-                            "cancelled while waiting for READY PostgreSQL canonical store"
-                                .to_owned(),
-                        ),
-                    ));
-                }
+                tokio::time::sleep(OPEN_RETRY_INTERVAL).await;
             }
-            Some(Err(error)) => return Err(LightwalletdConfigError::PostgresStore(error)),
+            Err(error) => return Err(LightwalletdConfigError::PostgresStore(error)),
         }
     }
 }
@@ -375,6 +382,9 @@ fn spawn_postgres_refresh_task(
                         &mempool_reader,
                     ));
                     params.within_attestation(&serving_readiness, probe).await;
+                }
+                Err(PostgresStoreError::StoreNotReady { .. }) => {
+                    serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
                 }
                 Err(error) if error.is_fatal_for_reader() => {
                     serving_readiness
@@ -657,9 +667,31 @@ mod tests {
         );
         let schedule = zinder_testkit::sample_regtest_upgrade_activations();
         build_slot_store(config.clone(), &schedule).await?;
-        let (reader, opening, fence) =
-            PgCanonicalReader::open(PostgresReaderConfig::new(pool, blobs, schedule.network()))
-                .await?;
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = FALSE"))
+            .await?;
+        let reader_cfg = PostgresReaderConfig::new(pool, blobs, schedule.network());
+        let starting = LightWalletServingReadiness::new(Readiness::default());
+        let wait = wait_for_ready_store(&reader_cfg, &starting);
+        tokio::pin!(wait);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    opened = &mut wait => return Err(eyre::eyre!("startup completed early: {:?}", opened.err())),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if matches!(starting.runtime().report().cause, ReadinessCause::Syncing { .. }) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }).await??;
+        client
+            .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = TRUE"))
+            .await?;
+        let (reader, opening, fence) = tokio::time::timeout(Duration::from_secs(5), wait).await??;
         let epoch = opening.chain_epoch();
         let slot =
             CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(opening.clone())));
@@ -690,11 +722,9 @@ mod tests {
         assert!(slot.is_current(&retired));
         assert!(matches!(
             opening.validate_pin().await,
-            Err(PostgresStoreError::SnapshotInvalidated { .. })
+            Err(PostgresStoreError::AdmissionRefused { .. })
         ));
 
-        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
-        let driver = tokio::spawn(conn);
         client
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;

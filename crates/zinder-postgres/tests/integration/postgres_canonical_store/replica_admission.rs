@@ -25,6 +25,34 @@ pub(super) async fn verify_lagging_replica(env: &PostgresTestEnv, standby_url: &
             .await?
             .is_some()
     );
+    wait_for_replay(&primary, &standby).await?;
+    let old_tip: i64 = standby
+        .query_one(
+            &format!(
+                "SELECT visible_tip_height FROM {}.store_metadata WHERE id = 1 AND ready",
+                env.schema_name,
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        old_tip,
+        i64::from(writer.visible_epoch().visible_tip_height.value())
+    );
+    standby.execute("SELECT pg_wal_replay_pause()", &[]).await?;
+    let outcome = check_replica_admission(env, standby_url, &primary, &standby).await;
+    let resumed = standby.execute("SELECT pg_wal_replay_resume()", &[]).await;
+    primary_task.abort();
+    standby_task.abort();
+    resumed?;
+    outcome
+}
+
+async fn wait_for_replay(
+    primary: &tokio_postgres::Client,
+    standby: &tokio_postgres::Client,
+) -> Result<()> {
     let lsn: String = primary
         .query_one("SELECT pg_current_wal_flush_lsn()::text", &[])
         .await?
@@ -43,27 +71,7 @@ pub(super) async fn verify_lagging_replica(env: &PostgresTestEnv, standby_url: &
         Ok::<(), eyre::Report>(())
     })
     .await??;
-    let old_tip: i64 = standby
-        .query_one(
-            &format!(
-                "SELECT visible_tip_height FROM {}.store_metadata WHERE id = 1 AND ready",
-                env.schema_name,
-            ),
-            &[],
-        )
-        .await?
-        .get(0);
-    assert_eq!(
-        old_tip,
-        i64::from(writer.visible_epoch().visible_tip_height.value())
-    );
-    standby.execute("SELECT pg_wal_replay_pause()", &[]).await?;
-    let outcome = check_paused_replica(env, standby_url, &standby).await;
-    let resumed = standby.execute("SELECT pg_wal_replay_resume()", &[]).await;
-    primary_task.abort();
-    standby_task.abort();
-    resumed?;
-    outcome
+    Ok(())
 }
 
 async fn connect(url: &str) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
@@ -76,11 +84,84 @@ async fn connect(url: &str) -> Result<(tokio_postgres::Client, tokio::task::Join
     ))
 }
 
-async fn check_paused_replica(
+async fn check_replica_admission(
     env: &PostgresTestEnv,
     standby_url: &str,
+    primary: &tokio_postgres::Client,
     standby: &tokio_postgres::Client,
 ) -> Result<()> {
+    wait_for_pause(standby).await?;
+    let (unrelated, unrelated_task) = connect(env.write_url.expose_secret()).await?;
+    unrelated
+        .batch_execute("BEGIN; CREATE TEMP TABLE admission_unrelated (id int)")
+        .await?;
+    let mut primary_url = url::Url::parse(env.write_url.expose_secret())?;
+    let primary_addr = address(&primary_url).await?;
+    let standby_addr = address(&url::Url::parse(standby_url)?).await?;
+    let proxy = TcpListener::bind("127.0.0.1:0").await?;
+    primary_url.set_host(Some("127.0.0.1"))?;
+    primary_url
+        .set_port(Some(proxy.local_addr()?.port()))
+        .map_err(|()| eyre!("invalid proxy port"))?;
+    let (backend, route) = watch::channel(primary_addr);
+    let proxy_task = tokio::spawn(relay(proxy, route));
+    let config = PostgresReaderConfig {
+        pool: PostgresPoolConfig::new(
+            SecretString::from(primary_url.to_string()),
+            &env.schema_name,
+        ),
+        ..env.reader_config(Network::ZcashRegtest, false)
+    };
+    let outcome = async {
+        let (old_reader, old_snapshot, _) = PostgresCanonicalReader::open(config.clone()).await?;
+        let old_mempool = old_reader.mempool_reader();
+        let _ = rebuild_catalog_fixture(env, 8, 26, 1, CURSOR_AUTH_KEY).await?;
+        eyre::ensure!(
+            matches!(old_reader.refresh_snapshot().await, Err(PostgresStoreError::AdmissionRefused { .. })),
+            "the request-triggered refresh must refuse the replacement",
+        );
+        let opening_xmax: String = primary
+            .query_one("SELECT pg_snapshot_xmax(pg_current_snapshot())::text", &[])
+            .await?
+            .get(0);
+        let (reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+        snapshot.validate_pin().await?;
+
+        backend.send_replace(standby_addr);
+        assert_terminal_refusal(&old_reader, &old_snapshot, &old_mempool).await?;
+        assert_standby_lag(&reader, &snapshot).await?;
+
+        backend.send_replace(primary_addr);
+        let (refreshed, _) = refresh_after_switch(&reader).await?;
+        eyre::ensure!(
+            refreshed.chain_epoch() == snapshot.chain_epoch(),
+            "returning to the primary must recover the admitted snapshot",
+        );
+        refreshed.validate_pin().await?;
+        let _ = rebuild_catalog_fixture(env, 8, 27, 1, [0x43; 32]).await?;
+        standby.execute("SELECT pg_wal_replay_resume()", &[]).await?;
+        wait_for_replay(primary, standby).await?;
+        let xmin_held_back: bool = standby.query_one(
+            "SELECT pg_snapshot_xmin(pg_current_snapshot()) < $1::text::xid8",
+            &[&opening_xmax],
+        ).await?.get(0);
+        eyre::ensure!(xmin_held_back, "the unrelated transaction must hold back the old xmin gate");
+
+        backend.send_replace(standby_addr);
+        eyre::ensure!(
+            matches!(refresh_after_switch(&reader).await, Err(PostgresStoreError::AdmissionRefused { .. })),
+            "a caught-up standby must confirm the replacement despite an unrelated open transaction",
+        );
+
+        Ok(())
+    }
+    .await;
+    proxy_task.abort();
+    unrelated_task.abort();
+    outcome
+}
+
+async fn wait_for_pause(standby: &tokio_postgres::Client) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         while standby
             .query_one("SELECT pg_get_wal_replay_pause_state()", &[])
@@ -94,65 +175,64 @@ async fn check_paused_replica(
     })
     .await??;
 
-    let mut primary_url = url::Url::parse(env.write_url.expose_secret())?;
-    let primary_addr = address(&primary_url).await?;
-    let standby_addr = address(&url::Url::parse(standby_url)?).await?;
-    let proxy = TcpListener::bind("127.0.0.1:0").await?;
-    primary_url.set_host(Some("127.0.0.1"))?;
-    primary_url
-        .set_port(Some(proxy.local_addr()?.port()))
-        .map_err(|()| eyre!("invalid proxy port"))?;
-    let (backend, route) = watch::channel(primary_addr);
-    let proxy_task = tokio::spawn(relay(proxy, route));
-    let outcome = async {
-        let config = PostgresReaderConfig {
-            pool: PostgresPoolConfig::new(
-                SecretString::from(primary_url.to_string()),
-                &env.schema_name,
-            ),
-            ..env.reader_config(Network::ZcashRegtest, false)
-        };
-        let _ = rebuild_catalog_fixture(env, 8, 26, 1, CURSOR_AUTH_KEY).await?;
-        let (reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
-        snapshot.validate_pin().await?;
+    Ok(())
+}
 
-        backend.send_replace(standby_addr);
-        for _ in 0..3 {
-            let refresh = refresh_after_switch(&reader).await;
-            eyre::ensure!(
-                matches!(refresh, Err(PostgresStoreError::StoreNotReady { .. })),
-                "repeated refresh against the older standby must stay retryable: {:?}",
-                refresh.err(),
-            );
-        }
-        eyre::ensure!(
-            matches!(
-                snapshot.validate_pin().await,
-                Err(PostgresStoreError::SnapshotInvalidated { .. })
-            ),
-            "the old standby must invalidate the opening pin"
-        );
-        eyre::ensure!(
-            reader
-                .mempool_reader()
-                .live_heartbeat_age()
-                .await?
-                .is_none(),
-            "the old standby must not supply mempool data",
-        );
+async fn assert_terminal_refusal(
+    reader: &PostgresCanonicalReader,
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    mempool: &zinder_postgres::PostgresMempoolReader,
+) -> Result<()> {
+    eyre::ensure!(
+        matches!(
+            reader.refresh_snapshot().await,
+            Err(PostgresStoreError::AdmissionRefused { .. })
+        ),
+        "the periodic refresh must still refuse despite reaching the admitted generation",
+    );
+    eyre::ensure!(
+        matches!(
+            snapshot.validate_pin().await,
+            Err(PostgresStoreError::AdmissionRefused { .. })
+        ) && matches!(
+            mempool.live_heartbeat_age().await,
+            Err(PostgresStoreError::AdmissionRefused { .. })
+        ),
+        "existing read handles must carry the terminal refusal",
+    );
 
-        backend.send_replace(primary_addr);
-        let (refreshed, _) = refresh_after_switch(&reader).await?;
+    Ok(())
+}
+
+async fn assert_standby_lag(
+    reader: &PostgresCanonicalReader,
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+) -> Result<()> {
+    for _ in 0..3 {
+        let refresh = refresh_after_switch(reader).await;
         eyre::ensure!(
-            refreshed.chain_epoch() == snapshot.chain_epoch(),
-            "returning to the primary must recover the admitted snapshot",
+            matches!(refresh, Err(PostgresStoreError::StoreNotReady { .. })),
+            "repeated refresh against the older standby must stay retryable: {:?}",
+            refresh.err(),
         );
-        refreshed.validate_pin().await?;
-        Ok(())
     }
-    .await;
-    proxy_task.abort();
-    outcome
+    eyre::ensure!(
+        matches!(
+            snapshot.validate_pin().await,
+            Err(PostgresStoreError::SnapshotInvalidated { .. })
+        ),
+        "the old standby must invalidate the opening pin"
+    );
+    eyre::ensure!(
+        reader
+            .mempool_reader()
+            .live_heartbeat_age()
+            .await?
+            .is_none(),
+        "the old standby must not supply mempool data",
+    );
+
+    Ok(())
 }
 
 async fn address(url: &url::Url) -> Result<SocketAddr> {

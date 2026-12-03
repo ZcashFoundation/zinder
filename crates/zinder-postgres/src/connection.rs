@@ -2,8 +2,8 @@
 
 use std::hash::{BuildHasher as _, RandomState};
 use std::num::NonZeroU16;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -123,6 +123,7 @@ struct PoolInner {
     statement_timeout: Duration,
     use_unnamed_reads: AtomicBool,
     warned_on_read_budget_fallback: AtomicBool,
+    admission_refusal: OnceLock<String>,
     permits: Arc<Semaphore>,
     idle: Mutex<Vec<PooledClient>>,
 }
@@ -215,6 +216,7 @@ impl PostgresClientPool {
                 statement_timeout: config.statement_timeout,
                 use_unnamed_reads: AtomicBool::new(true),
                 warned_on_read_budget_fallback: AtomicBool::new(false),
+                admission_refusal: OnceLock::new(),
                 permits: Arc::new(Semaphore::new(usize::from(config.max_connections.get()))),
                 idle: Mutex::new(Vec::new()),
             }),
@@ -232,6 +234,7 @@ impl PostgresClientPool {
                 statement_timeout: self.inner.statement_timeout,
                 use_unnamed_reads: AtomicBool::new(true),
                 warned_on_read_budget_fallback: AtomicBool::new(false),
+                admission_refusal: OnceLock::new(),
                 permits: Arc::new(Semaphore::new(1)),
                 idle: Mutex::new(Vec::new()),
             }),
@@ -587,6 +590,18 @@ impl PostgresClientPool {
         Ok(txn)
     }
 
+    pub(crate) fn latch_admission_refusal(&self, error: &PostgresStoreError) {
+        if let PostgresStoreError::AdmissionRefused { reason } = error {
+            let _ = self.inner.admission_refusal.get_or_init(|| reason.clone());
+        }
+    }
+
+    pub(crate) fn check_admission(&self) -> Result<(), PostgresStoreError> {
+        self.inner.admission_refusal.get().map_or(Ok(()), |reason| {
+            Err(PostgresStoreError::admission(reason.clone()))
+        })
+    }
+
     async fn retry_read<Output: Send, Attempt>(
         &self,
         operation: &'static str,
@@ -595,12 +610,13 @@ impl PostgresClientPool {
     where
         Attempt: Future<Output = Result<Output, PostgresStoreError>> + Send,
     {
+        self.check_admission()?;
         let deadline = ReadDeadline {
             started: Instant::now(),
             budget: self.inner.statement_timeout,
         };
         // Give the server time to return its timeout error before dropping the connection.
-        tokio::time::timeout(deadline.budget.saturating_add(READ_RESPONSE_GRACE), async {
+        let outcome = tokio::time::timeout(deadline.budget.saturating_add(READ_RESPONSE_GRACE), async {
             let failure = match attempt(deadline).await {
                 Err(failure @ PostgresStoreError::SerializationFailure { .. }) => failure,
                 outcome => return outcome,
@@ -615,10 +631,12 @@ impl PostgresClientPool {
             if deadline.remaining(operation).is_err() {
                 return Err(failure);
             }
+            self.check_admission()?;
             attempt(deadline).await
         })
-        .await
-        .map_err(|_| PostgresStoreError::ReadDeadlineElapsed { operation })?
+        .await;
+        self.check_admission()?;
+        outcome.map_err(|_| PostgresStoreError::ReadDeadlineElapsed { operation })?
     }
 
     /// Runs a single read under the configured timeout, using the backend's own guard

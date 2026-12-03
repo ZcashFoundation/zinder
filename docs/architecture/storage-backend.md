@@ -636,19 +636,30 @@ sealed tip advances. It reloads the catalog on an epoch regression or a
 discontinuity at the append boundary within the admitted generation. Compact
 ranges strictly below the newest cached segment plan from that catalog.
 
-A reader stays bound to its admitted store generation and cursor key. When
-refresh confirms a ready replacement generation or a cursor key rotation,
-the serving process exits with an admission error. Its supervisor or
-deployment platform must restart it to admit the store from scratch. A
-physical standby that reports a different generation must first confirm
-replay: its snapshot's oldest unfinished transaction must reach the opening
-snapshot's upper transaction bound. Until then refresh reports the store as
-unready and retries without publishing the other generation. An older
-primary transaction can delay confirmation until its outcome replays.
+A reader stays bound to its admitted store generation and cursor key. A
+confirmed ready replacement generation or cursor key rotation permanently
+refuses further reads and refreshes through that reader. The serving
+process exits with an admission error and the supervisor or deployment
+platform restarts it. Lightwalletd serves operational probes and reports
+syncing while it waits for a building store to become ready.
+
+Send fresh admissions to the primary or to a physical standby that has
+replayed the primary's latest rebuild. An endpoint that alternates between
+the rebuilt primary and a standby still serving the previous construction
+can cause repeated exits until replay catches up.
+
+A reader records the WAL position at admission. A physical standby that
+reports a different generation remains retryably unready until it has
+replayed through that position. Once replay reaches the admission position,
+a ready replacement generation also requires restart when observed on a
+standby. See [PostgreSQL WAL position functions](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-BACKUP).
 
 SQL-backed and cached snapshot reads check readiness, the opening tip, and
 store generation in the same PostgreSQL view as any queried data. Retained
 mempool handles check readiness, generation, and cursor key before reading.
+Mempool snapshot, point, and event reads require certification for the
+current canonical tip. Construction revokes the previous writer's mempool
+certification before publishing a replacement store.
 
 The generation combines the construction identity with the transaction ID
 (`xmin`) of its opening epoch row. Comparisons are valid within a primary

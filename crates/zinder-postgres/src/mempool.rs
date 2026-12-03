@@ -319,7 +319,7 @@ impl PostgresMempoolReader {
             .transpose()
     }
 
-    /// Looks up a transaction under a live lease. A miss requires a complete snapshot at the visible tip.
+    /// Looks up a transaction in a live snapshot certified for the visible tip.
     pub async fn transaction_lookup(
         &self,
         txid: TransactionId,
@@ -341,6 +341,7 @@ impl PostgresMempoolReader {
                         (&auth_key, &store_generation),
                     )
                     .await?;
+                    state.require_snapshot(None)?;
                     let sql = format!(
                         "SELECT entry_bytes FROM {schema}.mempool_tx WHERE transaction_id = $1"
                     );
@@ -360,7 +361,6 @@ impl PostgresMempoolReader {
                         })?;
                         PostgresMempoolTransactionLookup::Pending(Box::new(entry))
                     } else {
-                        state.require_snapshot(None)?;
                         PostgresMempoolTransactionLookup::Absent {
                             chain_epoch_id: state.visible_epoch_id,
                         }
@@ -371,7 +371,7 @@ impl PostgresMempoolReader {
             .await
     }
 
-    /// Reads ordered durable `MempoolEventEnvelope` items strictly after `after_sequence` (or from oldest).
+    /// Reads ordered durable events after `after_sequence` (or from oldest) while the visible tip is certified.
     pub async fn events_after(
         &self,
         after_sequence: Option<u64>,
@@ -395,6 +395,7 @@ impl PostgresMempoolReader {
                         (&auth_key, &store_generation),
                     )
                     .await?;
+                    state.require_snapshot(None)?;
                     let start_seq = if let Some(after) = after_sequence {
                         let next =
                             after

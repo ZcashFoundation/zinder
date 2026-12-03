@@ -2306,6 +2306,19 @@ async fn reset_for_fresh_construction(
     pool.with_write_transaction("initializing store_metadata for construction", move |txn| {
         Box::pin(async move {
             verify_and_renew_fence_txn(&txn, &schema, &owner_owned, lease_term, lease_ttl).await?;
+            txn.execute_typed(
+                &format!(
+                    "UPDATE {schema}.mempool_writer_state
+                     SET certified_tip_height = NULL, certified_tip_hash = NULL,
+                         heartbeat_expires_at = '-infinity'
+                     WHERE id = 1"
+                ),
+                &[],
+            )
+            .await
+            .map_err(|err| {
+                PostgresStoreError::sql("revoking mempool certification for construction", &err)
+            })?;
             clear_canonical_tables_txn(&txn, &schema).await?;
             upsert_initial_metadata_txn(
                 &txn,

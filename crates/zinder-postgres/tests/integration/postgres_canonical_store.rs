@@ -2200,11 +2200,15 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
         if salt == 21 {
             client.batch_execute(&legacy_identity).await?;
         }
+        assert_snapshot_reads_invalidated(&opening).await;
         assert!(matches!(
             reader.refresh_snapshot().await,
             Err(PostgresStoreError::AdmissionRefused { .. })
         ));
-        assert_snapshot_reads_invalidated(&opening).await;
+        assert!(matches!(
+            opening.block_headers_at(&[]).await,
+            Err(PostgresStoreError::AdmissionRefused { .. })
+        ));
         (reader, opening, _) =
             PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
         assert_historical_range_hash(&opening, salt).await?;
@@ -2250,13 +2254,9 @@ async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() ->
     drop(writer);
 
     let rebuilt = rebuild_catalog_fixture(&env, 4, 21, 2, rotate).await?;
-    publish_fixture_mempool(&rebuilt).await?;
-    assert!(matches!(
-        reader.refresh_snapshot().await,
-        Err(PostgresStoreError::AdmissionRefused { .. })
-    ));
-    let (reader, _, _) = PostgresCanonicalReader::open(config).await?;
-    let current = reader.mempool_reader();
+    let (fresh, _, _) = PostgresCanonicalReader::open(config).await?;
+    let current = fresh.mempool_reader();
+    let txid = verify_mempool_publication_gap(&rebuilt, &current).await?;
     assert_eq!(
         current
             .snapshot_page(None, limit, 4096)
@@ -2280,7 +2280,45 @@ async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() ->
         Err(PostgresStoreError::MempoolUnavailable)
     ));
     assert!(retained.live_heartbeat_age().await?.is_none());
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    assert!(matches!(
+        retained.transaction_lookup(txid).await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+
     env.cleanup().await
+}
+
+async fn verify_mempool_publication_gap(
+    rebuilt: &PostgresCanonicalWriter,
+    current: &zinder_postgres::PostgresMempoolReader,
+) -> Result<zinder_core::TransactionId> {
+    let txid = make_mempool_entry(1, 100, rebuilt.visible_epoch())?.transaction_id();
+    assert!(matches!(
+        current.transaction_lookup(txid).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    let mut new_writer = rebuilt.open_mempool_writer().await?;
+    assert!(current.live_heartbeat_age().await?.is_some());
+    assert!(matches!(
+        current.transaction_lookup(txid).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    assert!(matches!(
+        current.events_after(None, NonZeroU32::MIN).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    new_writer
+        .replace_snapshot(
+            &[make_mempool_entry(1, 100, rebuilt.visible_epoch())?],
+            UnixTimestampMillis::now(),
+            rebuilt.event_fence().visible_tip(),
+        )
+        .await?;
+    Ok(txid)
 }
 
 async fn publish_fixture_mempool(writer: &PostgresCanonicalWriter) -> Result<()> {
