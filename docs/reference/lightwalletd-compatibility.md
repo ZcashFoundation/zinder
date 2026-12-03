@@ -131,7 +131,7 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
 | `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
 
-The upgrade fields come from the network-upgrade schedule that ingest admitted, never from a node. A newly admitted upgrade shows as pending until the tip reaches it. With PostgreSQL, lightwalletd reports syncing while an initialized store is building and waits for it to become ready. Startup fails with the relation name if the configured schema has no `store_metadata` table.
+The upgrade fields come from the network-upgrade schedule that ingest admitted, never from a node. A newly admitted upgrade shows as pending until the tip reaches it. A store without an admitted schedule is not served. With PostgreSQL, lightwalletd reports syncing while an initialized store is building and waits for it to become ready. Startup fails with the relation name if the configured schema has no `store_metadata` table.
 
 `GetLatestBlock` returns the visible tip height and its hash in internal byte order, the reverse of the hex Zebra's JSON-RPC prints. Compare hashes across servers only at equal heights.
 
@@ -362,6 +362,8 @@ In wallet and light-wallet serving, an initial lookup or recovery read that find
 
 Forwarded lookups wait for a slot as [Admission](#admission) describes. Reads of retained transaction bodies use the local path.
 
+During an ordinary tip change, PostgreSQL mempool lookups wait up to five seconds for the writer to certify the visible tip. This wait counts toward the unary deadline.
+
 ### `SendTransaction`
 
 Wallet serving uses the native `BroadcastTransaction` path, including endpoint verification on first contact, failover across `[node_fallbacks.N]`, and the 16 MiB in-flight byte budget. A wallet listener without `[node]` returns `FAILED_PRECONDITION` with `ENDPOINT_CAPABILITY_UNAVAILABLE`. See [Wallet data plane](../architecture/wallet-data-plane.md).
@@ -574,7 +576,7 @@ A timed-out `SendTransaction` may already have reached the node. Check transacti
 | `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState` | 9 s unary limit for local reads | 10 s unary in Zingo, Edge, legacy ZODL Android, and the OHTTP gateway. 30 s in Slipstream |
 | `GetBlock`, `GetBlockNullifiers` | Up to 3 s for tip catch-up within the 9 s unary limit | Same unary budgets |
 | `GetTreeState` | Up to 3 s for tip catch-up and 2 s for replay admission within the 9 s unary limit | Same unary budgets |
-| `GetTransaction` | Up to 8 s for forwarded-read admission, up to 8 s for the mempool lookup, and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
+| `GetTransaction` | Up to 8 s for forwarded-read admission, up to 8 s for the mempool lookup (including up to 5 s for PostgreSQL tip certification), and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
 | `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | Same unary budgets |
 | `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | Same unary budgets |
 | `Ping` | Requested sleep within the 9 s unary limit, when enabled | Same unary budgets |

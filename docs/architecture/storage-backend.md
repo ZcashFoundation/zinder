@@ -641,7 +641,9 @@ confirmed ready replacement generation or cursor key rotation permanently
 refuses further reads and refreshes through that reader. The serving
 process exits with an admission error and the supervisor or deployment
 platform restarts it. Lightwalletd serves operational probes and reports
-syncing while it waits for a building store to become ready.
+syncing while it waits for a building store to become ready. Lightwalletd
+and Explorer exit during admission if the configured schema has no
+`store_metadata` relation.
 
 Send fresh admissions to the primary or to a physical standby that has
 replayed the primary's latest rebuild. An endpoint that alternates between

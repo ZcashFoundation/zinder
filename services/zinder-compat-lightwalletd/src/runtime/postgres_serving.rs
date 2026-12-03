@@ -767,6 +767,8 @@ mod tests {
         let mut writer = build_slot_store(config, &schedule).await?;
         let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
         verify_mempool_tip_transition(&mut writer, &reader, opening, &schedule).await?;
+        verify_mempool_stream_during_reorg(&mut writer, &reader, &schedule).await?;
+        verify_mempool_stream_during_pagination(&mut writer, &reader, &schedule).await?;
         let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(conn);
         client
@@ -789,7 +791,7 @@ mod tests {
         let epoch = opening.chain_epoch();
         let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
         let mut mempool_writer = writer.open_mempool_writer().await?;
-        let entry = fixture_mempool_entry(epoch)?;
+        let entry = fixture_mempool_entry(epoch, 7)?;
         let txid = entry.transaction_id();
         mempool_writer
             .replace_snapshot(
@@ -807,7 +809,7 @@ mod tests {
         let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await?
             .ok_or_else(|| eyre::eyre!("opening snapshot was empty"))??;
-        assert_eq!(first.data, vec![7; 16]);
+        assert_eq!(first.data, 7_u32.to_be_bytes().repeat(4));
 
         mempool_writer.withdraw_snapshot_certification().await?;
         let fence = append_fixture_mempool_tip(writer, schedule, tip).await?;
@@ -826,6 +828,44 @@ mod tests {
             lookup_wait.is_err(),
             "the point lookup completed before certification"
         );
+        let next_entry = fixture_mempool_entry(writer.visible_epoch(), 8)?;
+        mempool_writer
+            .replace_snapshot(
+                &[entry, next_entry],
+                UnixTimestampMillis::now(),
+                fence.visible_tip(),
+            )
+            .await?;
+        assert!(matches!(
+            lookup.await?,
+            MempoolTransactionLookup::Pending(_)
+        ));
+        assert!(matches!(
+            reader
+                .mempool_reader()
+                .stream_events_after(Some(0), std::num::NonZeroU32::MIN, epoch.id,)
+                .await,
+            Err(PostgresStoreError::MempoolStreamEpochChanged)
+        ));
+        assert_mempool_stream_waits_for_tip(&mut stream, reader, &tip_tx).await?;
+        cancel.cancel();
+        poller.await?;
+        Ok(())
+    }
+
+    async fn assert_mempool_stream_waits_for_tip(
+        stream: &mut crate::grpc::GrpcStream<zinder_proto::compat::lightwalletd::RawTransaction>,
+        reader: &PgCanonicalReader,
+        tip_tx: &watch::Sender<u64>,
+    ) -> eyre::Result<()> {
+        use tokio_stream::StreamExt as _;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(650), stream.next())
+                .await
+                .is_err(),
+            "old stream emitted data or ended before the tip watcher fired",
+        );
         let (refreshed, _) = reader.refresh_snapshot().await?;
         tip_tx.send_replace(refreshed.chain_epoch().id.value());
         assert!(
@@ -833,14 +873,93 @@ mod tests {
                 .await?
                 .is_none()
         );
+        Ok(())
+    }
 
-        mempool_writer
-            .replace_snapshot(&[entry], UnixTimestampMillis::now(), fence.visible_tip())
+    async fn verify_mempool_stream_during_reorg(
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        reader: &PgCanonicalReader,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        use tokio_stream::StreamExt as _;
+        let (opening, _) = reader.refresh_snapshot().await?;
+        let epoch = opening.chain_epoch();
+        let cancel = CancellationToken::new();
+        let (surface, poller) =
+            PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
+        let (tip_tx, tip_rx) = watch::channel(epoch.id.value());
+        let mut stream = open_fixture_mempool_stream(opening, surface, tip_rx).await?;
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await?
+                .ok_or_else(|| eyre::eyre!("opening snapshot ended early"))??;
+        }
+
+        let chain = zinder_testkit::ChainFixture::new(schedule.network()).extend_blocks(2);
+        let mut replacement = chain
+            .block_at(epoch.visible_tip_height)
+            .ok_or_else(|| eyre::eyre!("missing fixture block"))?
+            .clone();
+        replacement.hash = BlockHash::from_bytes([99; 32]);
+        writer
+            .commit_live_replacement(
+                replacement.height,
+                vec![(
+                    fixture_build_block(&replacement, epoch.settled_tip_hash),
+                    Vec::new(),
+                )],
+                schedule,
+                UnixTimestampMillis::now(),
+            )
             .await?;
-        assert!(matches!(
-            lookup.await?,
-            MempoolTransactionLookup::Pending(_)
-        ));
+
+        assert_mempool_stream_waits_for_tip(&mut stream, reader, &tip_tx).await?;
+        cancel.cancel();
+        poller.await?;
+        Ok(())
+    }
+
+    async fn verify_mempool_stream_during_pagination(
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        reader: &PgCanonicalReader,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        use tokio_stream::StreamExt as _;
+
+        let (opening, _) = reader.refresh_snapshot().await?;
+        let epoch = opening.chain_epoch();
+        let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+        let mut mempool = writer.open_mempool_writer().await?;
+        let entries = (0..=1024)
+            .map(|number| fixture_mempool_entry(epoch, number))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        mempool
+            .replace_snapshot(&entries, UnixTimestampMillis::now(), tip)
+            .await?;
+        let cancel = CancellationToken::new();
+        let (surface, poller) =
+            PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
+        let (tip_tx, tip_rx) = watch::channel(epoch.id.value());
+        let mut stream = open_fixture_mempool_stream(opening, surface, tip_rx).await?;
+        tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await?
+            .ok_or_else(|| eyre::eyre!("opening snapshot ended early"))??;
+
+        // The first page exceeds both stream buffers, so the second page has
+        // not been requested when the append commits.
+        append_fixture_mempool_tip(writer, schedule, tip).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for number in 1_u32..1024 {
+                let item = stream
+                    .next()
+                    .await
+                    .ok_or_else(|| eyre::eyre!("opening snapshot ended early"))??;
+                assert_eq!(item.data, number.to_be_bytes().repeat(4));
+            }
+            Ok::<(), eyre::Report>(())
+        })
+        .await??;
+        assert_mempool_stream_waits_for_tip(&mut stream, reader, &tip_tx).await?;
         cancel.cancel();
         poller.await?;
         Ok(())
@@ -851,9 +970,10 @@ mod tests {
         schedule: &zinder_core::NetworkUpgradeActivations,
         tip: BlockId,
     ) -> eyre::Result<CanonicalEventFence> {
-        let chain = zinder_testkit::ChainFixture::new(schedule.network()).extend_blocks(2);
+        let height = tip.height.value() + 1;
+        let chain = zinder_testkit::ChainFixture::new(schedule.network()).extend_blocks(height);
         let block = chain
-            .block_at(BlockHeight::new(2))
+            .block_at(BlockHeight::new(height))
             .ok_or_else(|| eyre::eyre!("missing fixture block"))?;
         Ok(writer
             .commit_live_append(
@@ -868,11 +988,16 @@ mod tests {
             .await?)
     }
 
-    fn fixture_mempool_entry(epoch: ChainEpoch) -> eyre::Result<zinder_core::MempoolEntry> {
+    fn fixture_mempool_entry(
+        epoch: ChainEpoch,
+        number: u32,
+    ) -> eyre::Result<zinder_core::MempoolEntry> {
+        let mut txid = [0; 32];
+        txid[..4].copy_from_slice(&number.to_be_bytes());
         Ok(zinder_core::MempoolEntry::new(
-            zinder_core::TransactionId::from_bytes([7; 32]),
+            zinder_core::TransactionId::from_bytes(txid),
             None,
-            zinder_core::RawTransactionBytes::new(vec![7; 16]),
+            zinder_core::RawTransactionBytes::new(number.to_be_bytes().repeat(4)),
             zinder_core::CompactTransactionData::default(),
             zinder_core::MempoolObservation {
                 first_seen_unix_millis: UnixTimestampMillis::now(),

@@ -543,9 +543,17 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
             .await
             .map_err(status_from_mempool_surface_error)?;
         let snapshot_chain_epoch_id = first_page.chain_epoch_id;
-        let entry_stream = mempool_snapshot_entries(mempool_surface, first_page).chain(
-            stream::StreamExt::filter_map(event_stream, added_mempool_entry),
-        );
+        let entry_stream = mempool_snapshot_entries(
+            mempool_surface,
+            first_page,
+            self.tip_change_watcher
+                .as_ref()
+                .map(|_| snapshot_chain_epoch_id),
+        )
+        .chain(stream::StreamExt::filter_map(
+            event_stream,
+            added_mempool_entry,
+        ));
         let raw_transaction_stream = each_once_up_to(
             entry_stream,
             zinder_core::MempoolEntry::transaction_id,
@@ -3025,7 +3033,7 @@ fn stream_mempool_compact_transactions(
         ));
     }
     Box::pin(MempoolCompactTxStream::new(
-        mempool_snapshot_entries(mempool_surface, first_page),
+        mempool_snapshot_entries(mempool_surface, first_page, None),
         shape,
     ))
 }
@@ -3036,7 +3044,7 @@ async fn buffered_mempool_transactions(
     shape: CompactBlockShape,
     mut exclusions: MempoolExclusions,
 ) -> Result<GrpcStream<lightwalletd::CompactTx>, Status> {
-    let mut entries = mempool_snapshot_entries(mempool_surface, first_page);
+    let mut entries = mempool_snapshot_entries(mempool_surface, first_page, None);
     let mut compact_messages = Vec::new();
     while let Some(entry_outcome) = entries.next().await {
         let entry = entry_outcome?;
@@ -3144,6 +3152,7 @@ async fn take_or_reserve_mempool_entry_slot<'a>(
 fn mempool_snapshot_entries(
     mempool_surface: SharedMempoolSurface,
     first_page: MempoolSnapshotPage,
+    opening_epoch: Option<ChainEpochId>,
 ) -> tokio_stream::wrappers::ReceiverStream<Result<zinder_core::MempoolEntry, Status>> {
     let (entry_sender, entry_receiver) =
         tokio::sync::mpsc::channel(MEMPOOL_SNAPSHOT_ENTRY_CHANNEL_CAPACITY);
@@ -3173,10 +3182,16 @@ fn mempool_snapshot_entries(
             let next_page = tokio::select! {
                 biased;
                 () = entry_sender.closed() => return,
-                outcome = mempool_surface.mempool_snapshot_page(
-                    LIGHTWALLETD_MEMPOOL_SNAPSHOT_PAGE_SIZE,
-                    Some(cursor),
-                ) => outcome,
+                outcome = async {
+                    match opening_epoch {
+                        Some(epoch) => mempool_surface.mempool_stream_snapshot_page(
+                            LIGHTWALLETD_MEMPOOL_SNAPSHOT_PAGE_SIZE, cursor, epoch,
+                        ).await,
+                        None => mempool_surface.mempool_snapshot_page(
+                            LIGHTWALLETD_MEMPOOL_SNAPSHOT_PAGE_SIZE, Some(cursor),
+                        ).await,
+                    }
+                } => outcome,
             };
             page = match next_page {
                 Ok(next_page) => {
@@ -3821,7 +3836,7 @@ mod tests {
             next_cursor: Some(vec![1]),
         };
 
-        let mut entry_stream = mempool_snapshot_entries(surface, first_page);
+        let mut entry_stream = mempool_snapshot_entries(surface, first_page, None);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(fetched_pages.load(Ordering::SeqCst), 0);
 

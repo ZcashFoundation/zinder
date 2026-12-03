@@ -176,6 +176,35 @@ impl PostgresMempoolReader {
         max_entries: NonZeroU32,
         max_encoded_bytes: usize,
     ) -> Result<PostgresMempoolSnapshotPage, PostgresStoreError> {
+        self.read_snapshot_page(from_cursor, max_entries, max_encoded_bytes, None)
+            .await
+    }
+
+    /// Reads a continuation only in the stream's opening canonical epoch.
+    /// Returns [`PostgresStoreError::MempoolStreamEpochChanged`] if the tip moved.
+    pub async fn stream_snapshot_page(
+        &self,
+        cursor: &StreamCursorTokenV1,
+        max_entries: NonZeroU32,
+        max_encoded_bytes: usize,
+        opening_epoch: ChainEpochId,
+    ) -> Result<PostgresMempoolSnapshotPage, PostgresStoreError> {
+        self.read_snapshot_page(
+            Some(cursor),
+            max_entries,
+            max_encoded_bytes,
+            Some(opening_epoch),
+        )
+        .await
+    }
+
+    async fn read_snapshot_page(
+        &self,
+        from_cursor: Option<&StreamCursorTokenV1>,
+        max_entries: NonZeroU32,
+        max_encoded_bytes: usize,
+        opening_epoch: Option<ChainEpochId>,
+    ) -> Result<PostgresMempoolSnapshotPage, PostgresStoreError> {
         let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.network);
         let continuation = from_cursor
             .map(|cursor| {
@@ -193,6 +222,7 @@ impl PostgresMempoolReader {
             .into_iter()
             .partition(|row| row.get::<_, Option<&[u8]>>(0).is_some());
         let status = status.pop().ok_or(PostgresStoreError::MempoolUnavailable)?;
+        verify_stream_epoch(&status, 2, opening_epoch)?;
         let state = decode_live_mempool_state(&status, expected_net, 2)?;
         state.require_snapshot(generation)?;
         entries.sort_unstable_by(|a, b| a.get::<_, &[u8]>(0).cmp(b.get::<_, &[u8]>(0)));
@@ -334,6 +364,7 @@ impl PostgresMempoolReader {
                         &schema,
                         &expected_net,
                         (&auth_key, &store_generation),
+                        None,
                     )
                     .await?;
                     state.require_snapshot(None)?;
@@ -372,6 +403,27 @@ impl PostgresMempoolReader {
         after_sequence: Option<u64>,
         limit: NonZeroU32,
     ) -> Result<Vec<MempoolEventEnvelope>, PostgresStoreError> {
+        self.read_events_after(after_sequence, limit, None).await
+    }
+
+    /// Reads events only in the stream's opening canonical epoch.
+    /// Returns [`PostgresStoreError::MempoolStreamEpochChanged`] if the tip moved.
+    pub async fn stream_events_after(
+        &self,
+        after_sequence: Option<u64>,
+        limit: NonZeroU32,
+        opening_epoch: ChainEpochId,
+    ) -> Result<Vec<MempoolEventEnvelope>, PostgresStoreError> {
+        self.read_events_after(after_sequence, limit, Some(opening_epoch))
+            .await
+    }
+
+    async fn read_events_after(
+        &self,
+        after_sequence: Option<u64>,
+        limit: NonZeroU32,
+        opening_epoch: Option<ChainEpochId>,
+    ) -> Result<Vec<MempoolEventEnvelope>, PostgresStoreError> {
         let schema = self.pool.schema_name().to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
@@ -388,6 +440,7 @@ impl PostgresMempoolReader {
                         &schema,
                         &expected_net,
                         (&auth_key, &store_generation),
+                        opening_epoch,
                     )
                     .await?;
                     state.require_snapshot(None)?;
@@ -460,6 +513,7 @@ impl PostgresMempoolReader {
                         &schema,
                         &expected_net,
                         (&auth_key, &store_generation),
+                        None,
                     )
                     .await?;
                     Ok((txn, Duration::from_millis(state.age_ms)))
@@ -538,6 +592,7 @@ async fn read_live_mempool_state(
     schema: &str,
     expected_net: &str,
     (auth_key, store_generation): (&[u8; 32], &str),
+    opening_epoch: Option<ChainEpochId>,
 ) -> Result<LiveMempoolState, PostgresStoreError> {
     let sql = live_mempool_state_sql(schema, 1);
     let Some(row) = txn
@@ -553,6 +608,7 @@ async fn read_live_mempool_state(
     else {
         return Err(PostgresStoreError::MempoolUnavailable);
     };
+    verify_stream_epoch(&row, 0, opening_epoch)?;
     decode_live_mempool_state(&row, expected_net, 0)
 }
 
@@ -572,11 +628,29 @@ fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
                                   WHERE chain.event_sequence = s.visible_event_sequence \
                                     AND chain.event_kind = {EVENT_KIND_REVERTED}) \
                      ELSE FALSE END AS tip_reverted \
-         FROM {schema}.mempool_writer_state m \
-         JOIN {schema}.store_metadata s ON s.id = 1 AND s.ready \
-           AND s.cursor_auth_key = ${key_param} AND {generation} = ${generation_param} \
-         WHERE m.id = 1"
+         FROM {schema}.store_metadata s \
+         LEFT JOIN {schema}.mempool_writer_state m ON m.id = 1 \
+         WHERE s.id = 1 AND s.ready \
+           AND s.cursor_auth_key = ${key_param} AND {generation} = ${generation_param}"
     )
+}
+
+fn verify_stream_epoch(
+    row: &tokio_postgres::Row,
+    offset: usize,
+    opening_epoch: Option<ChainEpochId>,
+) -> Result<(), PostgresStoreError> {
+    if let Some(opening_epoch) = opening_epoch
+        && let Some(visible_epoch) = row.get::<_, Option<i64>>(offset + 5)
+        && i64_to_u64(
+            visible_epoch,
+            ArtifactFamily::BlockHeader,
+            "visible_epoch_id",
+        )? != opening_epoch.value()
+    {
+        return Err(PostgresStoreError::MempoolStreamEpochChanged);
+    }
+    Ok(())
 }
 
 fn decode_live_mempool_state(
