@@ -1,7 +1,0 @@
-kind: changed
-body: 'The documentation now has a [public endpoints](docs/reference/public-endpoints.md) reference for the Zcash Foundation''s hosts: what each one serves, the transports it accepts, what it does not serve, and how clients should retry. The reference, architecture, and runbook pages are corrected against the current behavior, including which wallet capabilities are always advertised, gRPC-Web as an opt-in on all three gRPC APIs, and following a pruned node. The Rust quickstart now pins `zinder-client` 0.32.0.'
-time: 2026-11-30T19:18:58.651612656Z
-custom:
-    Bump: patch
-    PR: "933"
-    Upgrade: compatible

@@ -1,7 +1,0 @@
-kind: removed
-body: 'Removed `compat.serving = "compact-blocks"` (`ZINDER_COMPAT__SERVING=compact-blocks`), which now fails closed naming `"light-wallet"` or `"wallet"` as replacements, and raised `zinder-client` (`MIN_SUPPORTED_CONTRACT_REVISION = 17`) to require contract revision 17 or later and `wallet.read.wide_compact_block_range_v1` for compact-block ranges wider than 1,000 blocks instead of client-side chunking.'
-time: 2026-12-01T18:07:30Z
-custom:
-    Bump: minor
-    PR: "942"
-    Upgrade: compatible

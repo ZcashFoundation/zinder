@@ -1,7 +1,0 @@
-kind: changed
-body: '`zinder-client` folds `EndpointBackedIndex` into `ChainIndex`, unifies borrowed and `Arc`-backed snapshots under `ChainSnapshot<H>` with the `OwnedChainSnapshot<I>` type alias and a single generic `ChainSnapshot::capture`, and adds `ServerInfo::new` and `NodeServerInfo::new` constructors for custom `ChainIndex` implementations.'
-time: 2026-12-02T11:10:00Z
-custom:
-    Bump: minor
-    PR: "962"
-    Upgrade: compatible
