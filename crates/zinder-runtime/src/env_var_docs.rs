@@ -1203,10 +1203,10 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Milliseconds a lightwalletd `GetTreeState` rebuild waits for a rebuild slot \
-                      before it is refused with `UNAVAILABLE`. Applies to wallet and light-wallet \
-                      serving. Accepts 0 to 5000 and defaults \
-                      to 2000. A value of 0 refuses at once.",
+        description: "Milliseconds a lightwalletd `GetTreeState` rebuild waits for admission before refusal \
+                      with `UNAVAILABLE`. Accepts 0 to 5000 and defaults to 2000. A value of 0 refuses \
+                      immediately when no slot is free. See [RPC wait budgets](lightwalletd-compatibility.md#rpc-wait-budgets) \
+                      for PostgreSQL and unary deadlines.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__TREE_STATE_REPLAY_WAITERS_PER_SLOT",

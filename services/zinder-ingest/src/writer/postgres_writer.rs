@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,7 +13,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant as TokioInstant, MissedTickBehavior},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, ChainEpoch, CommitmentTreeCheckpoint, MempoolEntry,
     NetworkUpgradeActivations, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
@@ -188,7 +189,7 @@ pub(crate) async fn run_postgres_ingest(
         (params.readiness, params.cancel),
     )
     .await;
-    let writer = match admission {
+    let mut writer = match admission {
         Ok(writer) => writer,
         Err(CanonicalWriterError::Cancelled) => return (Ok(()), None),
         Err(error) => return (Err(error), None),
@@ -201,8 +202,15 @@ pub(crate) async fn run_postgres_ingest(
             params.cancel.clone(),
         )
     });
-    let outcome = Box::pin(run_postgres_live_loop(writer, params)).await;
+    let outcome = Box::pin(run_postgres_live_loop(&mut writer, params)).await;
+    release_postgres_writer(writer).await;
     (outcome, monitor_handle)
+}
+
+async fn release_postgres_writer(writer: PostgresCanonicalWriter) {
+    if let Err(error) = writer.release_lease().await {
+        tracing::warn!(%error, "could not release PostgreSQL writer leases");
+    }
 }
 
 fn resolve_postgres_writer_config(
@@ -237,7 +245,7 @@ fn resolve_postgres_writer_config(
 }
 
 async fn run_postgres_live_loop(
-    mut writer: PostgresCanonicalWriter,
+    writer: &mut PostgresCanonicalWriter,
     params: PostgresRunParams<'_>,
 ) -> Result<(), CanonicalWriterError> {
     let mempool_writer = writer.open_mempool_writer().await?;
@@ -260,13 +268,13 @@ async fn run_postgres_live_loop(
             .source_admission_limits,
     );
     let mempool_cancel = params.cancel.child_token();
-    let mut mempool_handle = tokio::spawn(run_postgres_mempool_worker(
+    let mut mempool_handle = AbortOnDropHandle::new(tokio::spawn(run_postgres_mempool_worker(
         mempool_source,
         mempool_writer,
         mempool_ready_signal,
         epoch_rx.clone(),
         mempool_cancel.clone(),
-    ));
+    )));
     let _gate = HistoricalWorkGate::new(params.readiness.clone());
     let mut follow_cfg = params.writer_config.follow;
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
@@ -277,7 +285,7 @@ async fn run_postgres_live_loop(
         follow_cfg.request_timeout,
     );
     let follow = follow_postgres_writer(
-        &mut writer,
+        writer,
         params.nodes,
         follow_cfg,
         (
@@ -453,41 +461,52 @@ async fn admit_or_construct_postgres_writer(
         .run_until_cancelled(probe_ready_store(&pg_writer_cfg.pool, network))
         .await
         .ok_or(CanonicalWriterError::Cancelled)??;
-    if is_ready {
-        let writer = PostgresCanonicalWriter::open_ready(
-            pg_writer_cfg,
-            network,
-            writer_config.raw_blob_retention,
-            reorg_policy,
+    if !is_ready {
+        let constructed = construct_postgres_baseline(
+            nodes,
             activations,
+            writer_config,
+            pg_writer_cfg.clone(),
+            (readiness, cancel),
         )
-        .await?;
-        validate_first_available_height(
-            writer.history_bounds().first_available_height(),
-            configured_first_available_height(writer_config.checkpoint_height),
-        )?;
-        readiness
-            .runtime_readiness()
-            .set_served_chain_epoch(&writer.visible_epoch());
-        tracing::info!(
-            target: "zinder::ingest",
-            event = "postgres_canonical_writer_admitted",
-            network = encode_zinder_native_chain_name(network),
-            visible_tip_height = writer.visible_epoch().visible_tip_height.value(),
-            lease_term = writer.lease_term(),
-            "admitted existing READY PostgreSQL canonical store"
-        );
-        return Ok(writer);
+        .await;
+        if !matches!(
+            &constructed,
+            Err(CanonicalWriterError::PostgresStore(
+                PostgresStoreError::StoreAlreadyReady { .. }
+            ))
+        ) {
+            return constructed;
+        }
     }
 
-    construct_postgres_baseline(
-        nodes,
-        activations,
-        writer_config,
+    let writer = PostgresCanonicalWriter::open_ready(
         pg_writer_cfg,
-        (readiness, cancel),
+        network,
+        writer_config.raw_blob_retention,
+        reorg_policy,
+        activations,
     )
-    .await
+    .await?;
+    if let Err(error) = validate_first_available_height(
+        writer.history_bounds().first_available_height(),
+        configured_first_available_height(writer_config.checkpoint_height),
+    ) {
+        release_postgres_writer(writer).await;
+        return Err(error);
+    }
+    readiness
+        .runtime_readiness()
+        .set_served_chain_epoch(&writer.visible_epoch());
+    tracing::info!(
+        target: "zinder::ingest",
+        event = "postgres_canonical_writer_admitted",
+        network = encode_zinder_native_chain_name(network),
+        visible_tip_height = writer.visible_epoch().visible_tip_height.value(),
+        lease_term = writer.lease_term(),
+        "admitted existing READY PostgreSQL canonical store"
+    );
+    Ok(writer)
 }
 
 async fn construct_postgres_baseline(
@@ -529,7 +548,7 @@ async fn construct_postgres_baseline(
     .await?;
 
     let progress = ConstructionProgress::start(&range.build_plan, Some(readiness.clone()));
-    let stream_outcome = stream_fresh_canonical_block_batches(
+    let streamed = stream_fresh_canonical_block_batches(
         ConstructionBatchStreamInput {
             build_plan: &range.build_plan,
             source: nodes,
@@ -552,7 +571,16 @@ async fn construct_postgres_baseline(
             })
         },
     )
-    .await?;
+    .await;
+    let stream_outcome = match streamed {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if let Err(release_error) = builder.release_lease().await {
+                tracing::warn!(%release_error, "could not release PostgreSQL construction lease");
+            }
+            return Err(error);
+        }
+    };
 
     publish_postgres_baseline(
         builder,
@@ -577,6 +605,38 @@ async fn publish_postgres_baseline(
     writer_config: &CanonicalWriterConfig,
     (activations, readiness): (&NetworkUpgradeActivations, &ComposedReadiness),
 ) -> Result<PostgresCanonicalWriter, CanonicalWriterError> {
+    if let Err(error) =
+        prepare_postgres_publication(&mut builder, range, stream_outcome, nodes, writer_config)
+            .await
+    {
+        if let Err(release_error) = builder.release_lease().await {
+            tracing::warn!(%release_error, "could not release PostgreSQL construction lease");
+        }
+        return Err(error);
+    }
+    let (writer, fence) = builder
+        .finish_baseline(range.build_tip, UnixTimestampMillis::now(), activations)
+        .await?;
+    readiness
+        .runtime_readiness()
+        .set_served_chain_epoch(&writer.visible_epoch());
+    tracing::info!(
+        target: "zinder::ingest",
+        event = "postgres_canonical_fresh_construction_ready",
+        visible_tip_height = fence.visible_tip().height.value(),
+        chain_epoch = fence.chain_epoch_id().value(),
+        "published PostgreSQL + segment-store canonical baseline"
+    );
+    Ok(writer)
+}
+
+async fn prepare_postgres_publication(
+    builder: &mut PostgresCanonicalBuilder,
+    range: &crate::writer::ResolvedConstructionRange,
+    stream_outcome: crate::writer::construction::ConstructionStreamOutcome,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    writer_config: &CanonicalWriterConfig,
+) -> Result<(), CanonicalWriterError> {
     let ranges = range.build_plan.subtree_root_ranges(
         CanonicalSubtreeRootLoadCoverage::RetainedRange,
         stream_outcome.tip_metadata,
@@ -600,27 +660,14 @@ async fn publish_postgres_baseline(
     builder
         .bulk_load_blocks(Vec::new(), stream_outcome.derived_subtree_roots)
         .await?;
-    let (writer, fence) = builder
-        .finish_baseline(range.build_tip, UnixTimestampMillis::now(), activations)
-        .await?;
-    readiness
-        .runtime_readiness()
-        .set_served_chain_epoch(&writer.visible_epoch());
-    tracing::info!(
-        target: "zinder::ingest",
-        event = "postgres_canonical_fresh_construction_ready",
-        visible_tip_height = fence.visible_tip().height.value(),
-        chain_epoch = fence.chain_epoch_id().value(),
-        "published PostgreSQL + segment-store canonical baseline"
-    );
-    Ok(writer)
+    Ok(())
 }
 
 struct PostgresFollowState {
     tip_checkpoint: CommitmentTreeCheckpoint,
     source_outage: Option<SourceOutage>,
     lease_renew_interval: Duration,
-    last_lease_renewal: Instant,
+    last_lease_renewal: TokioInstant,
     next_event_retention_check: TokioInstant,
 }
 
@@ -636,20 +683,28 @@ async fn follow_postgres_writer(
     ),
 ) -> Result<(), CanonicalFollowError> {
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    if postgres_target_reached(writer, &config, readiness, epoch_tx) {
+        return Ok(());
+    }
     observe_postgres_failover_fence(writer, config.node_failover.as_ref());
     let mut state = PostgresFollowState {
         tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
         source_outage: None,
         lease_renew_interval: (writer.lease_ttl() / 3).max(Duration::from_secs(1)),
-        last_lease_renewal: Instant::now(),
+        last_lease_renewal: TokioInstant::now(),
         next_event_retention_check: TokioInstant::now(),
     };
     while !cancel.is_cancelled() {
-        maybe_prune_postgres_events(writer, &config, &mut state.next_event_retention_check).await?;
-        if state.last_lease_renewal.elapsed() >= state.lease_renew_interval {
-            writer.renew_lease().await?;
-            state.last_lease_renewal = Instant::now();
+        if postgres_target_reached(writer, &config, readiness, epoch_tx) {
+            return Ok(());
         }
+        maybe_prune_postgres_events(writer, &config, &mut state.next_event_retention_check).await?;
+        renew_postgres_lease_if_due(
+            &mut state.last_lease_renewal,
+            state.lease_renew_interval,
+            writer.renew_lease(),
+        )
+        .await?;
         let observed_tip =
             match source_request(config.request_timeout, cancel, nodes.tip_id()).await {
                 Ok(tip) => tip,
@@ -658,14 +713,13 @@ async fn follow_postgres_writer(
                     if !recover_postgres_source_failure(
                         writer,
                         source_err,
-                        &mut state.source_outage,
+                        (&mut state.source_outage, &mut state.last_lease_renewal),
                         (readiness, &config, cancel),
                     )
                     .await?
                     {
                         return Ok(());
                     }
-                    state.last_lease_renewal = Instant::now();
                     continue;
                 }
                 Err(other) => return Err(other),
@@ -684,6 +738,20 @@ async fn follow_postgres_writer(
         }
     }
     Ok(())
+}
+
+fn postgres_target_reached(
+    writer: &PostgresCanonicalWriter,
+    config: &crate::CanonicalFollowConfig,
+    readiness: &ComposedReadiness,
+    epoch_tx: &watch::Sender<ChainEpoch>,
+) -> bool {
+    let visible_tip = writer.event_fence().visible_tip();
+    if config.target_height_reached(visible_tip.height) {
+        publish_postgres_follow_epoch(writer, None, config, readiness, epoch_tx);
+        return true;
+    }
+    false
 }
 
 async fn maybe_prune_postgres_events(
@@ -731,17 +799,17 @@ async fn step_postgres_follow_iteration(
             (observed_tip, None),
         )
         .await?;
-        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
-        state.last_lease_renewal = Instant::now();
+        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+        state.last_lease_renewal = TokioInstant::now();
         return Ok(true);
     }
     let effective_target = config.target_height.map_or(observed_tip.height, |target| {
         target.min(observed_tip.height)
     });
     if effective_target <= visible_tip.height {
-        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
         return wait_postgres_tip_or_cancel(
-            writer,
+            || writer.renew_lease(),
             config.poll_interval,
             state.lease_renew_interval,
             &mut state.last_lease_renewal,
@@ -769,8 +837,8 @@ async fn step_postgres_follow_iteration(
             (observed_tip, Some(source_block)),
         )
         .await?;
-        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
-        state.last_lease_renewal = Instant::now();
+        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+        state.last_lease_renewal = TokioInstant::now();
         return Ok(true);
     }
     commit_postgres_live_append(
@@ -799,7 +867,7 @@ fn observe_postgres_failover_fence(
 
 fn publish_postgres_follow_epoch(
     writer: &PostgresCanonicalWriter,
-    observed_tip: BlockId,
+    observed_tip: Option<BlockId>,
     config: &crate::CanonicalFollowConfig,
     readiness: &ComposedReadiness,
     epoch_tx: &watch::Sender<ChainEpoch>,
@@ -812,7 +880,7 @@ fn publish_postgres_follow_epoch(
     let _ = epoch_tx.send(updated_epoch);
     let ready_state = follow_readiness(
         writer.event_fence().visible_tip(),
-        Some(observed_tip),
+        observed_tip,
         config.lag_threshold_blocks,
         config.mempool_ready_gate.as_ref(),
     );
@@ -850,7 +918,7 @@ async fn fetch_next_postgres_block(
             if !recover_postgres_source_failure(
                 writer,
                 source_err,
-                &mut state.source_outage,
+                (&mut state.source_outage, &mut state.last_lease_renewal),
                 (readiness, config, cancel),
             )
             .await?
@@ -905,8 +973,9 @@ async fn commit_postgres_live_append(
     )
     .await?;
     let settled_tip = resolve_append_settled_tip(writer, next_height, source_block.hash).await?;
-    writer
-        .commit_live_append(
+    track_postgres_append_renewal(
+        &mut state.last_lease_renewal,
+        Box::pin(writer.commit_live_append(
             LiveAppendCommit {
                 block: prepared.block,
                 subtree_roots,
@@ -914,11 +983,34 @@ async fn commit_postgres_live_append(
                 created_at: UnixTimestampMillis::now(),
             },
             activations,
-        )
-        .await?;
+        )),
+    )
+    .await?;
     state.tip_checkpoint = source_checkpoint;
-    state.last_lease_renewal = Instant::now();
-    publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+    publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+    Ok(())
+}
+
+async fn track_postgres_append_renewal<T>(
+    last_renewal: &mut TokioInstant,
+    append: impl Future<Output = Result<T, PostgresStoreError>>,
+) -> Result<T, PostgresStoreError> {
+    // The append renews the lease before it commits and prunes the live tail.
+    let started = TokioInstant::now();
+    let appended = append.await?;
+    *last_renewal = started;
+    Ok(appended)
+}
+
+async fn renew_postgres_lease_if_due(
+    last_renewal: &mut TokioInstant,
+    cadence: Duration,
+    renew: impl Future<Output = Result<(), PostgresStoreError>>,
+) -> Result<(), PostgresStoreError> {
+    if last_renewal.elapsed() >= cadence {
+        renew.await?;
+        *last_renewal = TokioInstant::now();
+    }
     Ok(())
 }
 
@@ -1179,7 +1271,7 @@ async fn prepare_postgres_replacement_suffix(
 async fn recover_postgres_source_failure(
     writer: &PostgresCanonicalWriter,
     source_err: SourceError,
-    source_outage: &mut Option<SourceOutage>,
+    (source_outage, last_lease_renewal): (&mut Option<SourceOutage>, &mut TokioInstant),
     (readiness, config, cancel): (
         &ComposedReadiness,
         &crate::CanonicalFollowConfig,
@@ -1215,28 +1307,35 @@ async fn recover_postgres_source_failure(
         }
     }
     let renew_cadence = (writer.lease_ttl() / 3).max(Duration::from_secs(1));
-    let mut last_renewal = Instant::now();
-    wait_postgres_tip_or_cancel(writer, backoff, renew_cadence, &mut last_renewal, cancel).await
+    wait_postgres_tip_or_cancel(
+        || writer.renew_lease(),
+        backoff,
+        renew_cadence,
+        last_lease_renewal,
+        cancel,
+    )
+    .await
 }
 
-async fn wait_postgres_tip_or_cancel(
-    writer: &PostgresCanonicalWriter,
+async fn wait_postgres_tip_or_cancel<Renew, Renewed>(
+    mut renew: Renew,
     wait_duration: Duration,
     renew_cadence: Duration,
-    last_renewal: &mut Instant,
+    last_renewal: &mut TokioInstant,
     cancel: &CancellationToken,
-) -> Result<bool, CanonicalFollowError> {
+) -> Result<bool, CanonicalFollowError>
+where
+    Renew: FnMut() -> Renewed,
+    Renewed: Future<Output = Result<(), PostgresStoreError>>,
+{
     let deadline = TokioInstant::now() + wait_duration;
-    let mut renew_tick = tokio::time::interval(renew_cadence);
-    renew_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    renew_tick.tick().await;
     loop {
         tokio::select! {
             () = cancel.cancelled() => return Ok(false),
             () = tokio::time::sleep_until(deadline) => return Ok(true),
-            _ = renew_tick.tick() => {
-                writer.renew_lease().await?;
-                *last_renewal = Instant::now();
+            () = tokio::time::sleep_until(*last_renewal + renew_cadence) => {
+                renew().await?;
+                *last_renewal = TokioInstant::now();
             }
         }
     }
@@ -1534,6 +1633,56 @@ mod tests {
     use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn follow_schedules_renewal_from_the_start_of_a_slow_postgres_append() -> eyre::Result<()>
+    {
+        let mut last_renewal = TokioInstant::now();
+        let cadence = Duration::from_secs(10);
+        track_postgres_append_renewal(&mut last_renewal, async {
+            tokio::time::sleep(Duration::from_secs(11)).await;
+            Ok(())
+        })
+        .await?;
+
+        let mut renewed = false;
+        renew_postgres_lease_if_due(&mut last_renewal, cadence, async {
+            renewed = true;
+            Ok(())
+        })
+        .await?;
+        assert!(
+            renewed,
+            "a slow append must not postpone the follow loop's renewal"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_recovery_wait_renews_from_the_last_real_renewal() -> eyre::Result<()> {
+        let cadence = Duration::from_secs(10);
+        let mut last_renewal = TokioInstant::now();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        let mut renewals = 0_u32;
+        let waited = wait_postgres_tip_or_cancel(
+            || {
+                renewals += 1;
+                std::future::ready(Ok(()))
+            },
+            Duration::from_secs(2),
+            cadence,
+            &mut last_renewal,
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert!(waited);
+        assert_eq!(
+            renewals, 1,
+            "a short recovery backoff must renew a lease that falls due during it"
+        );
+        assert_eq!(last_renewal.elapsed(), Duration::from_secs(1));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn standard_fee_observation_is_discarded_after_switching_away_and_back()

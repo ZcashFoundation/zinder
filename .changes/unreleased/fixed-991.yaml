@@ -1,0 +1,7 @@
+kind: fixed
+body: The PostgreSQL writer no longer stalls sealing dense blocks or loops on statement timeouts when a full-history rebuild restarts. Live-tail cleanup runs in its own bounded transactions after each seal, and construction resets the canonical tables with `TRUNCATE`, so a writer role that does not own those tables now needs the `TRUNCATE` privilege on them. Ingest stops at `run_overrides.target_height` and releases its canonical and mempool leases on shutdown, target completion, and admission errors, so a replacement writer can take over immediately.
+time: 2026-12-03T22:00:00Z
+custom:
+    Bump: patch
+    PR: "991"
+    Upgrade: compatible

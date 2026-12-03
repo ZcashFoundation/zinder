@@ -16,6 +16,7 @@ bytes.workspace = true
 lru = { version = "0.18.5", default-features = false }
 metrics.workspace = true
 parking_lot.workspace = true
+prost.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true

@@ -250,6 +250,12 @@ impl PostgresClientPool {
             })?
     }
 
+    /// Statement timeout configured on this pool.
+    #[must_use]
+    pub(crate) fn statement_timeout(&self) -> Duration {
+        self.inner.statement_timeout
+    }
+
     /// Validated schema name configured on this pool.
     #[must_use]
     pub(crate) fn schema_name(&self) -> &str {

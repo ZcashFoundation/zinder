@@ -318,20 +318,50 @@ pub(crate) fn decode_frontiers_bytes(
         .map_err(|err| PostgresStoreError::corrupt(family, err.to_string()))
 }
 
+pub(crate) fn decode_served_tree_state(
+    block: BlockId,
+    block_time_seconds: u32,
+    bytes: &[u8],
+) -> Result<zinder_store::ServedTreeState, PostgresStoreError> {
+    let family = ArtifactFamily::TreeState;
+    let mut cursor = ByteCursor::new(bytes, family);
+    let mut state =
+        || read_optional_frontier(&mut cursor, family).map(|row| row.map(|(_, state)| state));
+    let [sapling, orchard, ironwood] = [state()?, state()?, state()?];
+    cursor.finish("frontiers")?;
+    zinder_store::ServedTreeState::from_stored_final_states(
+        block,
+        block_time_seconds,
+        sapling,
+        orchard,
+        ironwood,
+    )
+    .map_err(|err| PostgresStoreError::corrupt(family, err.to_string()))
+}
+
 fn decode_optional_frontier(
     cursor: &mut ByteCursor<'_>,
     protocol: ShieldedProtocol,
     family: ArtifactFamily,
 ) -> Result<Option<CommitmentTreeFrontier>, PostgresStoreError> {
+    read_optional_frontier(cursor, family)?
+        .map(|(root, state)| {
+            CommitmentTreeFrontier::from_canonical_final_state(protocol, root, state)
+                .map_err(|err| PostgresStoreError::corrupt(family, err.to_string()))
+        })
+        .transpose()
+}
+
+fn read_optional_frontier(
+    cursor: &mut ByteCursor<'_>,
+    family: ArtifactFamily,
+) -> Result<Option<(FinalNoteCommitmentRoot, Vec<u8>)>, PostgresStoreError> {
     match cursor.read_u8("frontier_present")? {
         0 => Ok(None),
         1 => {
             let root = FinalNoteCommitmentRoot::from_bytes(cursor.read_array32("final_root")?);
             let state = cursor.read_len_prefixed("final_state")?;
-            let frontier =
-                CommitmentTreeFrontier::from_canonical_final_state(protocol, root, state)
-                    .map_err(|err| PostgresStoreError::corrupt(family, err.to_string()))?;
-            Ok(Some(frontier))
+            Ok(Some((root, state)))
         }
         other => Err(PostgresStoreError::corrupt(
             family,

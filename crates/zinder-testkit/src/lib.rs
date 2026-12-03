@@ -68,6 +68,7 @@ pub mod network_upgrade_fixtures;
 pub mod note_commitment_chain;
 pub mod ops_healthcheck;
 pub mod orchard_test_key;
+pub mod postgres;
 pub mod process_crash;
 pub mod public_listener_probe;
 pub mod release_image_config;

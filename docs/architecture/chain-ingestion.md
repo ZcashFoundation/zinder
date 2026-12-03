@@ -185,8 +185,24 @@ commands such as `WriterStatus` at once. Writes, such as mempool appends, queue
 
 ### Tree-state densification
 
-The `[ingest.tree_state_densification]` settings control both initial
-construction checkpoint coverage and the background densification pass:
+The PostgreSQL `light-wallet` preset writes a checkpoint for every constructed
+block. The `explorer` preset and ingest configured without a deployment preset
+write checkpoints every 100 blocks and at the build tip. For a writer started
+with `zinder run ingest --config`, set `profile = "light-wallet"` under
+`[deployment]` to select dense construction. Existing sparse history uses
+replay until the store is rebuilt from block 1.
+
+Each PostgreSQL checkpoint adds a row and a height index entry. Its frontier
+payload stores a presence byte per pool, plus a 32-byte root, a four-byte
+length, and the encoded frontier for each active pool. Disk use also depends on
+PostgreSQL row and index overhead and compression.
+
+PostgreSQL accepts `ingest.tree_state_densification.enabled = false` for
+configuration compatibility. The remaining densification settings apply to
+RocksDB, and PostgreSQL rejects them.
+
+For RocksDB, the `[ingest.tree_state_densification]` settings control initial
+construction checkpoint coverage and the background densification pass.
 
 - With `wallet-serving` coverage and Explorer views off,
   `during_construction` defaults to `true`. With the default `enabled = true`

@@ -33,6 +33,9 @@ use crate::{QueryError, StorageReadError};
 /// still separating dense eras such as the 2022 spam range from the rest.
 const HEIGHT_BAND_BLOCKS: u32 = 250_000;
 
+/// Minimum PostgreSQL preparation slots, so a one-CPU reader can overlap reads with hashing.
+const MIN_POSTGRES_PREPARATION_SLOTS: NonZeroU32 = NonZeroU32::MIN.saturating_add(1);
+
 /// Counter of served tree-state reads, by whether a checkpoint was stored at
 /// the height.
 const TREE_STATE_READS_COUNTER: &str = "zinder_query_tree_state_reads_total";
@@ -104,6 +107,8 @@ pub(crate) struct TreeStateReplayLimit {
     settled: Arc<RwLock<settled_cache::SettledStates>>,
     anchor_verify_slot: Arc<Semaphore>,
     slots: Arc<Semaphore>,
+    preparation_slots: Arc<Semaphore>,
+    preparing: bool,
     max_replays: NonZeroU32,
     waiters: Arc<AtomicU32>,
     max_waiters: u32,
@@ -133,6 +138,10 @@ impl TreeStateReplayLimit {
             settled: Arc::default(),
             anchor_verify_slot: Arc::new(Semaphore::new(1)),
             slots: Arc::new(Semaphore::new(permits)),
+            preparation_slots: Arc::new(Semaphore::new(
+                permits.max(MIN_POSTGRES_PREPARATION_SLOTS.get() as usize),
+            )),
+            preparing: false,
             max_replays,
             waiters: Arc::new(AtomicU32::new(0)),
             max_waiters: max_replays
@@ -140,6 +149,38 @@ impl TreeStateReplayLimit {
                 .saturating_mul(DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT.get()),
             wait: wait.min(MAX_TREE_STATE_REPLAY_WAIT),
         }
+    }
+
+    pub(crate) fn for_preparation(&self) -> Self {
+        Self {
+            slots: self.preparation_slots.clone(),
+            preparing: true,
+            max_replays: self.max_replays.max(MIN_POSTGRES_PREPARATION_SLOTS),
+            ..self.clone()
+        }
+    }
+
+    async fn admit_hashing(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<OwnedSemaphorePermit, ReplayRefusal> {
+        let started_at = Instant::now();
+        let slot = if let Ok(permit) = self.slots.clone().try_acquire_owned() {
+            Ok(permit)
+        } else if tokio::time::Instant::now() >= deadline {
+            Err(ReplayRefusal::WaitExpired)
+        } else {
+            tokio::time::timeout_at(deadline, self.slots.clone().acquire_owned())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or(ReplayRefusal::WaitExpired)
+        };
+        metrics::histogram!(REPLAY_WAIT_HISTOGRAM).record(started_at.elapsed().as_secs_f64());
+        if slot.is_ok() {
+            metrics::counter!(REPLAY_ADMISSIONS_COUNTER).increment(1);
+        }
+        slot
     }
 
     /// Returns this limit with every reconstruction waiting up to `wait`,
@@ -185,10 +226,7 @@ impl TreeStateReplayLimit {
     }
 
     fn refused(&self, refusal: ReplayRefusal) -> QueryError {
-        metrics::counter!(REPLAY_REFUSALS_COUNTER, "reason" => refusal.label()).increment(1);
-        QueryError::TreeStateReplayLimitReached {
-            max_concurrent_replays: self.max_replays,
-        }
+        refusal.query_error(self.max_replays)
     }
 
     fn admit_until(
@@ -206,12 +244,13 @@ impl TreeStateReplayLimit {
             metrics::histogram!(REPLAY_WAIT_HISTOGRAM).record(started_at.elapsed().as_secs_f64());
             self.refused(reason)
         })?;
+        let preparing = self.preparing;
         Ok((
             async move {
                 let slot = admission.await;
                 metrics::histogram!(REPLAY_WAIT_HISTOGRAM)
                     .record(started_at.elapsed().as_secs_f64());
-                if slot.is_ok() {
+                if slot.is_ok() && !preparing {
                     metrics::counter!(REPLAY_ADMISSIONS_COUNTER).increment(1);
                 }
                 slot
@@ -263,6 +302,13 @@ enum ReplayRefusal {
 }
 
 impl ReplayRefusal {
+    fn query_error(self, max_concurrent_replays: NonZeroU32) -> QueryError {
+        metrics::counter!(REPLAY_REFUSALS_COUNTER, "reason" => self.label()).increment(1);
+        QueryError::TreeStateReplayLimitReached {
+            max_concurrent_replays,
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::WaitExpired => "wait_expired",
@@ -311,7 +357,15 @@ where
     let outcome = read.await;
     let duration = started_at.elapsed();
     drop(replay_slot);
-    Ok(outcome?.map(|outcome| match outcome {
+    Ok(outcome?.map(|outcome| record_replay_outcome(height, duration, outcome)))
+}
+
+fn record_replay_outcome(
+    height: BlockHeight,
+    duration: Duration,
+    outcome: TreeStateReplayOutcome,
+) -> (ServedTreeState, bool) {
+    match outcome {
         TreeStateReplayOutcome::Stored(stored) => (stored, false),
         TreeStateReplayOutcome::Replayed { replay, tree_state } => {
             record_replay_duration(height, duration);
@@ -323,7 +377,7 @@ where
             );
             (tree_state, true)
         }
-    }))
+    }
 }
 
 fn record_tree_state_read(height: BlockHeight, source: &'static str) {
@@ -440,8 +494,8 @@ pub(crate) fn describe_metrics() {
     metrics::describe_histogram!(
         REPLAY_WAIT_HISTOGRAM,
         metrics::Unit::Seconds,
-        "Time a tree-state rebuild waited for a rebuild slot, sampled for admitted and \
-         refused rebuilds."
+        "Time a tree-state rebuild waited for admission. PostgreSQL light-wallet rebuilds \
+         sample preparation and hashing admission separately."
     );
     metrics::describe_histogram!(
         REPLAY_DURATION_HISTOGRAM,
@@ -497,6 +551,21 @@ mod tests {
         let started_at = tokio::time::Instant::now();
         assert!(is_refused(&limit.admit().await));
         assert_eq!(started_at.elapsed(), WAIT);
+        Ok(())
+    }
+
+    // Real time: a paused clock completes an already-expired timeout on its
+    // first poll, which would hide a missing expired-deadline check.
+    #[tokio::test]
+    async fn a_zero_wait_hashing_admission_refuses_on_the_first_poll() -> Result<(), Box<dyn Error>>
+    {
+        let limit = TreeStateReplayLimit::new(NonZeroU32::MIN, Duration::ZERO);
+        let _held = limit.admit().await?;
+        let mut admission = std::pin::pin!(limit.admit_hashing(limit.deadline()));
+        assert!(matches!(
+            futures_util::poll!(admission.as_mut()),
+            std::task::Poll::Ready(Err(ReplayRefusal::WaitExpired))
+        ));
         Ok(())
     }
 

@@ -114,6 +114,13 @@ pub enum PostgresStoreError {
         schema: String,
     },
 
+    /// Construction found a published baseline after acquiring the writer lease.
+    #[error("postgres canonical store in schema '{schema}' is already READY")]
+    StoreAlreadyReady {
+        /// Target PostgreSQL schema name.
+        schema: String,
+    },
+
     /// Store metadata or schedule disagrees with caller admission requirements.
     #[error("postgres canonical admission refused: {reason}")]
     AdmissionRefused {
@@ -156,6 +163,13 @@ pub enum PostgresStoreError {
         family: ArtifactFamily,
         /// Target block height.
         height: BlockHeight,
+    },
+
+    /// The canonical store cannot serve a tree state because its stored inputs are inconsistent.
+    #[error("tree state unavailable: {reason}")]
+    TreeStateUnavailable {
+        /// Failure detail for the stored checkpoint or replay.
+        reason: String,
     },
 
     /// Requested subtree root is missing from retained storage.
@@ -238,6 +252,12 @@ impl PostgresStoreError {
     pub(crate) fn corrupt(family: ArtifactFamily, reason: impl Into<String>) -> Self {
         Self::ArtifactCorrupt {
             family,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn tree_state_unavailable(reason: impl Into<String>) -> Self {
+        Self::TreeStateUnavailable {
             reason: reason.into(),
         }
     }

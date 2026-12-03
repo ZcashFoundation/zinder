@@ -2913,6 +2913,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postgres_wallet_construction_batches_include_every_checkpoint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel(4);
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        for height in 1..=3 {
+            sender
+                .try_send(Ok(test_queued_prepared_block(height, &semaphore)?))
+                .map_err(|_| "prepared block was refused")?;
+        }
+        drop(sender);
+
+        let blocks = test_build_receiver(receiver, 3, 2)?;
+        tokio::task::spawn_blocking(move || {
+            let mut blocks = blocks;
+            blocks.checkpoint_selection =
+                Some(zinder_store::TreeStateCheckpointSelection::EveryBlock);
+            super::forward_block_batches(&mut blocks, &batch_tx)
+        })
+        .await??;
+
+        let mut checkpoint_heights = Vec::new();
+        while let Some(batch) = batch_rx.recv().await {
+            checkpoint_heights.extend(batch.iter().filter_map(|entry| {
+                entry
+                    .block
+                    .tree_state_checkpoint
+                    .as_ref()
+                    .map(|cp| cp.block_id.height.value())
+            }));
+        }
+        assert_eq!(checkpoint_heights, [1, 2, 3]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn postgres_block_batches_flush_and_hold_a_single_block_budget()
     -> Result<(), Box<dyn std::error::Error>> {
         let (sender, receiver) = tokio::sync::mpsc::channel(32);
