@@ -412,6 +412,9 @@ impl PostgresCanonicalReader {
     }
 
     /// Creates a [`PostgresMempoolReader`] bound to the same admitted store.
+    ///
+    /// Create one handle per serving reader and clone it for concurrent calls
+    /// so they share certification observations.
     #[must_use]
     pub fn mempool_reader(&self) -> PostgresMempoolReader {
         PostgresMempoolReader::from_admitted(

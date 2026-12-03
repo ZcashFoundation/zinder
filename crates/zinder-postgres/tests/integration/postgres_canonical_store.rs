@@ -855,6 +855,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
         .replace_snapshot(&[], UnixTimestampMillis::now(), build_tip)
         .await?;
 
+    verify_withdrawal_timestamp(&env, &mp_writer).await?;
     let block4 = build_synthetic_block(4, 1, build_tip.hash, false);
     let block4_hash = block4.facts.block_header.block_hash;
     writer
@@ -863,7 +864,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
                 block: block4,
                 subtree_roots: Vec::new(),
                 settled_tip,
-                created_at: UnixTimestampMillis::new(1_700_000_001_000),
+                created_at: UnixTimestampMillis::new(1_700_000_000_001),
             },
             &activations,
         )
@@ -892,6 +893,70 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
     .await?;
     assert_mempool_unavailable_without_wait(&reader.mempool_reader()).await?;
     env.cleanup().await
+}
+
+async fn verify_withdrawal_timestamp(
+    env: &PostgresTestEnv,
+    writer: &zinder_postgres::PostgresMempoolWriter,
+) -> Result<()> {
+    let age_withdrawal = "WITH aged AS (
+         UPDATE {schema}.mempool_writer_state SET certification_lost_at = '2000-01-01 00:00:00+00'
+         RETURNING id) SELECT COUNT(*) FROM aged";
+    assert_eq!(env.count_query(age_withdrawal).await?, 1);
+    writer.withdraw_snapshot_certification().await?;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM {schema}.mempool_writer_state
+             WHERE certified_tip_height IS NULL
+               AND certification_lost_at > clock_timestamp() - interval '1 second'",
+        )
+        .await?,
+        1,
+    );
+    assert_eq!(env.count_query(age_withdrawal).await?, 1);
+    writer.withdraw_snapshot_certification().await?;
+    writer.refresh_heartbeat().await?;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM {schema}.mempool_writer_state
+             WHERE certification_lost_at = '2000-01-01 00:00:00+00'",
+        )
+        .await?,
+        1,
+    );
+    assert_eq!(
+        env.count_query(
+            "WITH aged AS (UPDATE {schema}.store_metadata
+             SET visible_tip_published_at = '2000-01-01 00:00:00+00' RETURNING id)
+             SELECT COUNT(*) FROM aged",
+        )
+        .await?,
+        1,
+    );
+    // A snapshot certified for a tip readers cannot see yet never made the
+    // mempool readable, so withdrawing it must not restart their window.
+    assert_eq!(
+        env.count_query(
+            "WITH ahead AS (UPDATE {schema}.mempool_writer_state m
+             SET certified_tip_height = s.visible_tip_height + 1,
+                 certified_tip_hash = decode(repeat('ab', 32), 'hex')
+             FROM {schema}.store_metadata s WHERE m.id = 1 AND s.id = 1 RETURNING m.id)
+             SELECT COUNT(*) FROM ahead",
+        )
+        .await?,
+        1,
+    );
+    writer.withdraw_snapshot_certification().await?;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM {schema}.mempool_writer_state
+             WHERE certified_tip_height IS NULL
+               AND certification_lost_at = '2000-01-01 00:00:00+00'",
+        )
+        .await?,
+        1,
+    );
+    Ok(())
 }
 
 async fn verify_mempool_waits_for_appended_tip(
@@ -1147,6 +1212,49 @@ async fn writer_release_has_a_deadline_when_postgres_holds_the_fence_row() -> Re
     ));
     lock.rollback().await?;
     driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn writer_adds_mempool_certification_timestamps_to_an_existing_store() -> Result<()> {
+    let env = PostgresTestEnv::setup("certification_columns").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    writer.release_lease().await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.store_metadata DROP COLUMN visible_tip_published_at; \
+             ALTER TABLE {schema}.mempool_writer_state DROP COLUMN certification_lost_at;",
+            schema = env.schema_name
+        ))
+        .await?;
+    drop(client);
+    driver.abort();
+
+    let activations = sample_regtest_upgrade_activations();
+    let reopened = PostgresCanonicalWriter::open_ready(
+        env.writer_config("reopen", 3, Duration::from_secs(60)),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM pg_attribute WHERE NOT attisdropped AND ( \
+               (attrelid = '{schema}.store_metadata'::regclass \
+                  AND attname = 'visible_tip_published_at') \
+               OR (attrelid = '{schema}.mempool_writer_state'::regclass \
+                  AND attname = 'certification_lost_at'))"
+        )
+        .await?,
+        2
+    );
+    reopened.release_lease().await?;
     env.cleanup().await
 }
 
@@ -2802,6 +2910,47 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease() -> Result<()> {
+    let env = PostgresTestEnv::setup("schema_version").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    assert_eq!(
+        env.count_query(
+            "WITH older AS (UPDATE {schema}.store_metadata SET schema_version = 1 RETURNING id)
+             SELECT COUNT(*) FROM older",
+        )
+        .await?,
+        1,
+    );
+    assert!(matches!(
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    assert!(matches!(
+        PostgresCanonicalWriter::open_ready(
+            env.writer_config("version-check", 2, Duration::from_secs(30)),
+            network,
+            RawBlobRetention::None,
+            CanonicalReorgPolicy::new(1)?,
+            &activations,
+        )
+        .await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM {schema}.canonical_writer_fence
+             WHERE owner_id = 'catalog-rebuild' AND lease_term = 1",
+        )
+        .await?,
+        1,
+    );
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() -> Result<()> {
     let env = PostgresTestEnv::setup("mempool_rebuild").await?;
     let config = env.reader_config(Network::ZcashRegtest, false);
@@ -2836,7 +2985,7 @@ async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() ->
     let rebuilt = rebuild_catalog_fixture(&env, 4, 21, 2, rotate).await?;
     let (fresh, _, _) = PostgresCanonicalReader::open(config).await?;
     let current = fresh.mempool_reader();
-    let txid = verify_mempool_publication_gap(&rebuilt, &current).await?;
+    let txid = verify_mempool_publication_gap(&env, &rebuilt, &current).await?;
     assert_eq!(
         current
             .snapshot_page(None, limit, 4096)
@@ -2873,14 +3022,24 @@ async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() ->
 }
 
 async fn verify_mempool_publication_gap(
+    env: &PostgresTestEnv,
     rebuilt: &PostgresCanonicalWriter,
     current: &zinder_postgres::PostgresMempoolReader,
 ) -> Result<zinder_core::TransactionId> {
     let txid = make_mempool_entry(1, 100, rebuilt.visible_epoch())?.transaction_id();
     assert!(matches!(
-        current.transaction_lookup(txid).await,
+        current.snapshot_page(None, NonZeroU32::MIN, 4096).await,
         Err(PostgresStoreError::MempoolUnavailable)
     ));
+    assert_eq!(
+        env.count_query(
+            "WITH aged AS (UPDATE {schema}.store_metadata
+             SET visible_tip_published_at = '2000-01-01 00:00:00+00' RETURNING id)
+             SELECT COUNT(*) FROM aged",
+        )
+        .await?,
+        1,
+    );
     let mut new_writer = rebuilt.open_mempool_writer().await?;
     assert!(current.live_heartbeat_age().await?.is_some());
     let lookup = current.transaction_lookup(txid);

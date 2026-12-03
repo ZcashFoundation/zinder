@@ -364,7 +364,7 @@ In wallet and light-wallet serving, an initial lookup or recovery read that find
 
 Forwarded lookups wait for a slot as [Admission](#admission) describes. Reads of retained transaction bodies use the local path.
 
-During an ordinary tip change, PostgreSQL mempool lookups wait up to five seconds for the writer to certify the visible tip. This wait counts toward the unary deadline.
+PostgreSQL mempool lookups can wait for certification for five seconds after the latest of writer acquisition, certification withdrawal, or visible tip publication. PostgreSQL records these times when it updates the store. Replica replay delay counts toward the window. Further withdrawals while the snapshot is uncertified leave the timestamp in place. The reader shares certification polls across concurrent requests and checks again at the end of the window. If the writer is still uncertified, the lookup returns `UNAVAILABLE`. The wait counts toward the unary deadline.
 
 ### `SendTransaction`
 
@@ -546,9 +546,10 @@ The [Regtest probe](../runbooks/testing.md#mempool-send-to-visibility-measuremen
 The compatibility integration test holds a quiet stream open for 40 seconds. It then introduces two blocks 25 seconds apart and checks that each stream stays open while the writer is gated and closes cleanly within two seconds of the commit. It uses the public gRPC listener and ingest's committed event feed while the reader stays on its starting view.
 
 With PostgreSQL, opening a snapshot for `GetMempoolTx` or `GetMempoolStream` can
-wait up to five seconds for an active writer to certify the visible tip. An
-expired writer lease, an expired snapshot continuation, or an uncertified reorg
-tip causes an immediate refusal.
+wait for an active writer to certify the visible tip within the
+[certification window](#gettransaction). If the window expires before
+certification, the reader returns `UNAVAILABLE`. It also refuses reads with an expired writer lease,
+an expired snapshot continuation, or an uncertified reorg tip.
 
 ### `GetMempoolTx`
 

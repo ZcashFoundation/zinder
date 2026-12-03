@@ -103,6 +103,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 - 2026-12-02. Decision 6 binds in-flight PostgreSQL standard fee observations to the active node endpoint generation.
 
+- 2026-12-03. PostgreSQL canonical schema version 2 records PostgreSQL timestamps for mempool certification loss and visible tip publication. The columns are additive: a writer that owns the tables adds them on startup, and otherwise the schema owner adds them before the writer starts.
 - 2026-12-02. Decision 6 adds writer-published standard fees for PostgreSQL serving readers.
 
 - 2026-12-02. PostgreSQL canonical schema version 2 records the source tip that certified each mempool snapshot. Snapshot continuations bind to the generation and event sequence. Experimental version 1 stores require a fresh schema and rebuild.
