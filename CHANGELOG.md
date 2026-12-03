@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Faster initial indexing on PostgreSQL
 
-When the experimental PostgreSQL backend builds a store from scratch, it hashes note-commitment trees in parallel and seals settled blocks into segments directly from memory. Only the recent blocks that might still change need to pass through the database’s live-tail table.
+When the experimental PostgreSQL backend builds a store from scratch, it hashes note-commitment trees in parallel and seals settled blocks into segments directly from memory. The writer stages the unsealed tail in PostgreSQL and skips that write for complete segments outside the reorg window.
 
 In a full Mainnet comparison on PostgreSQL 18.7, the writer and database shared eight CPUs. Writer time fell from 2 h 12 min to 47 min, and write-ahead log volume fell from 106.7 GB to 11.2 GB. Each configuration ran once. These figures describe initial construction. [Benchmark setup and results](https://github.com/ZcashFoundation/zinder/pull/983)
 
