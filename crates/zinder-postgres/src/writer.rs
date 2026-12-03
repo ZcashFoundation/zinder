@@ -36,7 +36,8 @@ use crate::segment_sealer::{
 use crate::writer_mempool::PostgresMempoolWriter;
 use crate::writer_sql::{
     PreparedBlockRows, extract_and_decode_live_tail_rows, insert_prepared_block_batches,
-    insert_settled_segment_bundles, prepare_build_block, seal_live_tail_range,
+    insert_prepared_block_batches_staging_above, insert_settled_segment_bundles,
+    prepare_build_block, seal_live_tail_range,
 };
 
 const CURRENT_ARTIFACT_SCHEMA: ArtifactSchemaVersion = ArtifactSchemaVersion::new(1);
@@ -192,6 +193,42 @@ pub struct PostgresCanonicalBuilder {
     sequence_digest: CanonicalBlockFactsSequenceDigest,
     last_loaded_tip: Option<(BlockHeight, BlockHash, ChainTipMetadata, Vec<u8>)>,
     ancestors: Vec<(u32, [u8; 32])>,
+    // Blocks at or below this height are sealed from memory and never staged in
+    // `live_tail_block`. Every valid settled tip lies at or above it, so the sealed chunks match
+    // the ones `finish_baseline` would seal from staged rows.
+    memory_seal_limit: Option<BlockHeight>,
+    pending_seal: Vec<SettledSegmentBlock>,
+}
+
+/// Lets a construction transaction commit before its WAL reaches disk.
+///
+/// A store under construction is not ready, and a writer that finds it not ready rebuilds it
+/// from empty tables, so a crash can only lose work a restart redoes. The synchronous ready
+/// commit in `finish_baseline` flushes every earlier construction commit before READY.
+async fn defer_construction_commit_flush(txn: &Transaction<'_>) -> Result<(), PostgresStoreError> {
+    txn.batch_execute("SET LOCAL synchronous_commit = off")
+        .await
+        .map_err(|err| PostgresStoreError::sql("deferring construction commit flush", &err))
+}
+
+/// End height of the last full segment chunk that lies at or below `build_tip - reorg_window`.
+fn memory_seal_limit_for(
+    first_height: BlockHeight,
+    build_tip: BlockHeight,
+    reorg_window_blocks: u32,
+    segment_blocks: u32,
+) -> Option<BlockHeight> {
+    let settled_floor = build_tip.value().checked_sub(reorg_window_blocks)?;
+    let span = settled_floor
+        .checked_sub(first_height.value())?
+        .checked_add(1)?;
+    let chunks = span / segment_blocks.max(1);
+    if chunks == 0 {
+        return None;
+    }
+    Some(BlockHeight::new(
+        first_height.value() + chunks * segment_blocks.max(1) - 1,
+    ))
 }
 
 impl PostgresCanonicalBuilder {
@@ -225,6 +262,12 @@ impl PostgresCanonicalBuilder {
 
         let first_h = build_plan.history_bounds().first_available_height();
         let sealed_tip_height = build_plan.history_predecessor().block_id.height;
+        let memory_seal_limit = memory_seal_limit_for(
+            first_h,
+            build_plan.build_tip().height,
+            build_plan.reorg_policy().reorg_window_blocks(),
+            config.segment_blocks.max(1),
+        );
         let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
             CanonicalBlockFactsSequenceDigestVersion::V1,
         )
@@ -246,6 +289,8 @@ impl PostgresCanonicalBuilder {
             sequence_digest: initial_seq,
             last_loaded_tip: None,
             ancestors: Vec::new(),
+            memory_seal_limit,
+            pending_seal: Vec::new(),
         })
     }
 
@@ -297,17 +342,90 @@ impl PostgresCanonicalBuilder {
         let owner_id = self.owner_id.clone();
         let term = self.lease_term;
         let ttl = self.lease_ttl;
-        self.pool
+        let memory_seal_limit = self.memory_seal_limit;
+        let prepared = self
+            .pool
             .with_write_transaction("loading construction block batch", move |txn| {
                 Box::pin(async move {
+                    defer_construction_commit_flush(&txn).await?;
                     verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
-                    insert_prepared_block_batches(&txn, &schema, &prepared, &subtree_roots).await?;
-                    Ok((txn, ()))
+                    insert_prepared_block_batches_staging_above(
+                        &txn,
+                        &schema,
+                        &prepared,
+                        &subtree_roots,
+                        memory_seal_limit,
+                    )
+                    .await?;
+                    Ok((txn, prepared))
                 })
             })
             .await?;
 
+        if let Some(limit) = memory_seal_limit {
+            self.pending_seal.extend(
+                prepared
+                    .into_iter()
+                    .filter(|row| row.height <= limit)
+                    .map(|row| row.settled_block),
+            );
+            return self.seal_pending_memory_chunks().await;
+        }
         self.eagerly_seal_settled_chunks().await
+    }
+
+    async fn seal_pending_memory_chunks(&mut self) -> Result<(), PostgresStoreError> {
+        let chunk = usize::try_from(self.segment_blocks).unwrap_or(usize::MAX);
+        while self.pending_seal.len() >= chunk {
+            let blocks: Vec<SettledSegmentBlock> = self.pending_seal.drain(..chunk).collect();
+            let first = blocks
+                .first()
+                .map(|block| block.facts.block_header.height)
+                .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                    reason: "empty memory seal chunk".to_owned(),
+                })?;
+            if first != self.next_unsealed_height {
+                return Err(PostgresStoreError::InvalidRequest {
+                    reason: format!(
+                        "memory seal chunk starts at {} but next unsealed height is {}",
+                        first.value(),
+                        self.next_unsealed_height.value()
+                    ),
+                });
+            }
+            let end_height = blocks
+                .last()
+                .map_or(first, |block| block.facts.block_header.height);
+            let params = SealBatchParams {
+                network: self.build_plan.network(),
+                raw_blob_retention: self.build_plan.raw_blob_retention(),
+                segment_blocks: self.segment_blocks,
+                max_segment_bytes: self.max_segment_bytes,
+                preceding_sequence_digest: self.sequence_digest,
+            };
+            let (bundles, next_digest) = seal_settled_segments(params, blocks).await?;
+            upload_sealed_bundles(&self.blob_store, &bundles).await?;
+            let schema = self.pool.schema_name().to_owned();
+            let owner_id = self.owner_id.clone();
+            let term = self.lease_term;
+            let ttl = self.lease_ttl;
+            self.pool
+                .with_write_transaction("committing memory-sealed baseline segments", move |txn| {
+                    Box::pin(async move {
+                        defer_construction_commit_flush(&txn).await?;
+                        verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                        insert_settled_segment_bundles(&txn, &schema, &bundles).await?;
+                        Ok((txn, ()))
+                    })
+                })
+                .await?;
+            self.sequence_digest = next_digest;
+            self.sealed_tip_height = end_height;
+            if let Some(next) = end_height.next() {
+                self.next_unsealed_height = next;
+            }
+        }
+        Ok(())
     }
 
     async fn eagerly_seal_settled_chunks(&mut self) -> Result<(), PostgresStoreError> {
@@ -2833,5 +2951,30 @@ impl PostgresStandardFeePublisher {
         *unresolved = false;
         drop(unresolved);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_seal_limit_ends_at_the_last_full_chunk_below_the_reorg_window() {
+        let limit = |first, tip, window, segment| {
+            memory_seal_limit_for(
+                BlockHeight::new(first),
+                BlockHeight::new(tip),
+                window,
+                segment,
+            )
+            .map(BlockHeight::value)
+        };
+        assert_eq!(limit(1, 23, 5, 4), Some(16));
+        assert_eq!(limit(1, 24, 5, 4), Some(16));
+        assert_eq!(limit(1, 25, 5, 4), Some(20));
+        assert_eq!(limit(1, 8, 5, 4), None);
+        assert_eq!(limit(1, 23, 100, 4), None);
+        assert_eq!(limit(1, 3_588_047, 1_000, 4_096), Some(3_584_000));
+        assert_eq!(limit(1_000_001, 1_010_000, 1_000, 4_096), Some(1_008_192));
     }
 }

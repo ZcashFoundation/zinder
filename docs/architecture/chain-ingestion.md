@@ -206,9 +206,10 @@ construction checkpoint coverage and the background densification pass:
 - Setting `enabled = false` keeps fresh construction sparse (every 100 blocks
   and at the build tip) and disables the background pass.
 
-When construction stores checkpoints beyond the cadence and build tip,
-`ingest.construction.tree_hashing_workers` defaults to the detected logical
-CPU count, at most 8, or to 1 when the count cannot be detected. In the
+When construction stores checkpoints beyond the cadence and build tip, or
+when `storage.engine = "postgres"`, `ingest.construction.tree_hashing_workers`
+defaults to the detected logical CPU count, at most 8, or to 1 when the count
+cannot be detected. In the
 measured Mainnet builds, with 6 hashing workers on 8 physical cores and one
 thread per core, `every-block` and `commitment-budget` at a budget of 256
 reached READY within the three-hour budget of

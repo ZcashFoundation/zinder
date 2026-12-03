@@ -1707,7 +1707,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         description: "Threads that hash note-commitment trees for the ordered construction \
                       loader. Defaults to the detected logical CPU count, at most 8, when \
                       fresh construction stores checkpoints beyond the 100-block cadence and \
-                      build tip, and to 1 otherwise or when the CPU count cannot be detected. \
+                      build tip or `storage.engine = \"postgres\"`, and to 1 otherwise or \
+                      when the CPU count cannot be detected. \
                       With 1, hashing runs on the loader thread. The automatic count reserves \
                       no CPU for a node or projector on the same host; in one measured Mainnet \
                       build, 8 workers sharing 8 cores with a node pinned to 2 of them reached \

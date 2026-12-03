@@ -311,8 +311,20 @@ pub(crate) async fn insert_prepared_block_batches(
     blocks: &[PreparedBlockRows],
     subtree_roots: &[CanonicalBuildSubtreeRoot],
 ) -> Result<(), PostgresStoreError> {
+    insert_prepared_block_batches_staging_above(txn, schema, blocks, subtree_roots, None).await
+}
+
+/// Like [`insert_prepared_block_batches`], but stages `live_tail_block` rows only for blocks
+/// above `stage_live_tail_above` when it is set.
+pub(crate) async fn insert_prepared_block_batches_staging_above(
+    txn: &Transaction<'_>,
+    schema: &str,
+    blocks: &[PreparedBlockRows],
+    subtree_roots: &[CanonicalBuildSubtreeRoot],
+    stage_live_tail_above: Option<BlockHeight>,
+) -> Result<(), PostgresStoreError> {
     if !blocks.is_empty() {
-        insert_headers_and_live_tail(txn, schema, blocks).await?;
+        insert_headers_and_live_tail(txn, schema, blocks, stage_live_tail_above).await?;
         insert_transaction_locations(txn, schema, blocks).await?;
         insert_tree_state_checkpoints(txn, schema, blocks).await?;
     }
@@ -326,32 +338,40 @@ async fn insert_headers_and_live_tail(
     txn: &Transaction<'_>,
     schema: &str,
     blocks: &[PreparedBlockRows],
+    stage_live_tail_above: Option<BlockHeight>,
 ) -> Result<(), PostgresStoreError> {
-    let mut heights = Vec::with_capacity(blocks.len());
-    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(blocks.len());
-    let mut parents: Vec<[u8; 32]> = Vec::with_capacity(blocks.len());
-    let mut times = Vec::with_capacity(blocks.len());
-    let mut headers: Vec<&[u8]> = Vec::with_capacity(blocks.len());
-    let mut compact_bytes: Vec<&[u8]> = Vec::with_capacity(blocks.len());
-    let mut compact_protos: Vec<&[u8]> = Vec::with_capacity(blocks.len());
-    let mut replays: Vec<&[u8]> = Vec::with_capacity(blocks.len());
-    let mut raw_blocks: Vec<Option<&[u8]>> = Vec::with_capacity(blocks.len());
-    let mut raw_slices: Vec<Option<&[u8]>> = Vec::with_capacity(blocks.len());
-
-    for blk in blocks {
-        heights.push(i64::from(blk.height.value()));
-        hashes.push(blk.block_hash.as_bytes());
-        parents.push(blk.parent_hash.as_bytes());
-        times.push(blk.block_time);
-        headers.push(blk.header_bytes.as_slice());
-        compact_bytes.push(blk.compact_block_bytes.as_slice());
-        compact_protos.push(blk.compact_block_proto.as_slice());
-        replays.push(blk.canonical_replay_bytes.as_slice());
-        raw_blocks.push(blk.raw_block_bytes.as_deref());
-        raw_slices.push(blk.raw_tx_slices_bytes.as_deref());
+    insert_block_headers(txn, schema, blocks).await?;
+    let staged: Vec<&PreparedBlockRows> = blocks
+        .iter()
+        .filter(|blk| stage_live_tail_above.is_none_or(|limit| blk.height > limit))
+        .collect();
+    if staged.is_empty() {
+        return Ok(());
     }
+    insert_live_tail_rows(txn, schema, &staged).await
+}
+
+async fn insert_block_headers(
+    txn: &Transaction<'_>,
+    schema: &str,
+    blocks: &[PreparedBlockRows],
+) -> Result<(), PostgresStoreError> {
+    let heights: Vec<i64> = blocks
+        .iter()
+        .map(|blk| i64::from(blk.height.value()))
+        .collect();
+    let hashes: Vec<[u8; 32]> = blocks.iter().map(|blk| blk.block_hash.as_bytes()).collect();
+    let parents: Vec<[u8; 32]> = blocks
+        .iter()
+        .map(|blk| blk.parent_hash.as_bytes())
+        .collect();
     let hash_slices: Vec<&[u8]> = hashes.iter().map(AsRef::as_ref).collect();
     let parent_slices: Vec<&[u8]> = parents.iter().map(AsRef::as_ref).collect();
+    let times: Vec<i64> = blocks.iter().map(|blk| blk.block_time).collect();
+    let headers: Vec<&[u8]> = blocks
+        .iter()
+        .map(|blk| blk.header_bytes.as_slice())
+        .collect();
 
     let hdr_sql = format!(
         "INSERT INTO {schema}.block_header (height, block_hash, previous_block_hash, block_time, header_bytes) \
@@ -369,6 +389,45 @@ async fn insert_headers_and_live_tail(
     )
     .await
     .map_err(|err| PostgresStoreError::sql("inserting block_header rows", &err))?;
+    Ok(())
+}
+
+async fn insert_live_tail_rows(
+    txn: &Transaction<'_>,
+    schema: &str,
+    blocks: &[&PreparedBlockRows],
+) -> Result<(), PostgresStoreError> {
+    let heights: Vec<i64> = blocks
+        .iter()
+        .map(|blk| i64::from(blk.height.value()))
+        .collect();
+    let hashes: Vec<[u8; 32]> = blocks.iter().map(|blk| blk.block_hash.as_bytes()).collect();
+    let parents: Vec<[u8; 32]> = blocks
+        .iter()
+        .map(|blk| blk.parent_hash.as_bytes())
+        .collect();
+    let hash_slices: Vec<&[u8]> = hashes.iter().map(AsRef::as_ref).collect();
+    let parent_slices: Vec<&[u8]> = parents.iter().map(AsRef::as_ref).collect();
+    let compact_bytes: Vec<&[u8]> = blocks
+        .iter()
+        .map(|blk| blk.compact_block_bytes.as_slice())
+        .collect();
+    let compact_protos: Vec<&[u8]> = blocks
+        .iter()
+        .map(|blk| blk.compact_block_proto.as_slice())
+        .collect();
+    let replays: Vec<&[u8]> = blocks
+        .iter()
+        .map(|blk| blk.canonical_replay_bytes.as_slice())
+        .collect();
+    let raw_blocks: Vec<Option<&[u8]>> = blocks
+        .iter()
+        .map(|blk| blk.raw_block_bytes.as_deref())
+        .collect();
+    let raw_slices: Vec<Option<&[u8]>> = blocks
+        .iter()
+        .map(|blk| blk.raw_tx_slices_bytes.as_deref())
+        .collect();
 
     let lt_sql = format!(
         "INSERT INTO {schema}.live_tail_block \

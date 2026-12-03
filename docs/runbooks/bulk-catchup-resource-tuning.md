@@ -30,7 +30,7 @@ Ingest construction keys live under `[ingest.construction]` (`ZINDER_INGEST__CON
 | Slow node or timeouts | `source_fetch_max_in_flight_requests` | `12` | Lower to reduce node pressure; raise only with spare node headroom. |
 | Node rejects large batches | `source_segment_target_response_bytes` | `min(node.max_response_bytes, 32 MiB)` (smallest across fallbacks) | Keep below node limit (50 MiB default on Zebra 7.1.0 and Zakura 1.9.0). |
 | Idle CPUs and fast node | `block_prepare_concurrency` | `min(CPUs, 16)` | Raise together with `block_prepare_memory_watermark_bytes`. |
-| Idle CPUs and `tree_hashing_*` dominates `zinder_ingest_canonical_block_load_stage_duration_seconds` | `tree_hashing_workers` | `min(logical CPUs, 8)` for dense construction, else `1` | Raise toward idle CPUs or lower to leave headroom for preparation. |
+| Idle CPUs and `tree_hashing_*` dominates `zinder_ingest_canonical_block_load_stage_duration_seconds` | `tree_hashing_workers` | `min(logical CPUs, 8)` for dense or PostgreSQL construction, else `1` | Raise toward idle CPUs or lower to leave headroom for preparation. |
 | RocksDB compaction lags with spare CPU/IOPS | `storage.canonical.rocksdb.max_background_jobs` or `wallet.rocksdb.max_background_jobs` | `2` | Raise to parallelize flushes and compactions. |
 
 `source_segment_max_blocks` defaults to `64` and rejects values above `1000` (Zakura's max JSON-RPC batch size).

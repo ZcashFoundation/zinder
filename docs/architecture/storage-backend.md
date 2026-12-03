@@ -632,6 +632,15 @@ transaction. Compact point and range reads use the overlap when it contains
 every requested height in the newest segment. Older heights and incomplete
 overlaps use the immutable segments. A read that crosses the boundary visits each height once.
 
+Fresh construction stages only the blocks it may leave unsealed in
+`live_tail_block`. It seals every full segment chunk that ends at or below
+`build tip − reorg window` from the blocks it holds in memory, so those blocks
+never pass through the table. Chunk boundaries, segment bytes, and catalog rows
+match staged sealing. Construction transactions commit with
+`synchronous_commit = off`, because a store that is not ready is rebuilt from
+empty tables, and the synchronous ready commit flushes every earlier commit
+before readers see the store.
+
 Each PostgreSQL reader shares a 32 MiB FIFO cache of verified segment byte
 ranges across its snapshots. Concurrent fills of the same object range share
 one fetch. The reader warms the newest sealed indexes in the background on
