@@ -3,7 +3,7 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
+    BlockHeight, BlockId, ChainEpoch, ChainEpochId, RawTransactionBytes, SubtreeRootRange,
     TransactionBroadcastOutcome,
 };
 use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
@@ -438,15 +438,16 @@ impl LightWalletNodeQuery {
             let replayed = if let Some(postgres) = reader.as_postgres() {
                 subscription
                     .replay_postgres(slot, &self.replays, postgres.snapshot().clone())
-                    .await?
+                    .await
             } else {
                 let captured = Arc::clone(&reader);
                 subscription
                     .replay(slot, |cancelled| async move {
                         read_missing_height(captured.as_ref(), height, cancelled).await
                     })
-                    .await?
-            };
+                    .await
+            }
+            .map_err(|error| tree_state_replay_error(error, epoch.id))?;
             if let Some(state) = replayed {
                 return Ok(tree_state_response(epoch, state));
             }
@@ -468,6 +469,14 @@ impl LightWalletNodeQuery {
             });
         }
         canonical_subtree_roots(reader.as_ref(), epoch, range).await
+    }
+}
+
+fn tree_state_replay_error(error: QueryError, chain_epoch_id: ChainEpochId) -> QueryError {
+    if error.invalidates_reader() {
+        QueryError::ChainEpochPinUnavailable { chain_epoch_id }
+    } else {
+        error
     }
 }
 

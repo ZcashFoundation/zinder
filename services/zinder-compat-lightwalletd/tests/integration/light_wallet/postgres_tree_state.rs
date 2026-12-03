@@ -35,24 +35,7 @@ async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> R
     let network = schedule.network();
     let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-status");
     build_sparse_store(config, &schedule).await?;
-    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
-        PostgresReaderConfig::new(pool, blobs, network),
-    )
-    .await?;
-    let adapter = LightwalletdGrpcAdapter::for_light_wallet(
-        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresCanonicalReader::new(
-            snapshot,
-        ))),
-        ZebraJsonRpcSource::new(
-            network,
-            "http://127.0.0.1:1",
-            NodeAuth::None,
-            Duration::from_secs(2),
-        )?,
-        DEFAULT_TREE_STATE_REPLAY_WAIT,
-        DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-        ForwardedReadLimit::default(),
-    );
+    let adapter = open_adapter(pool, blobs, network).await?;
     assert_missing_target_header_unavailable(&client, &schema, &adapter).await?;
     assert_eq!(
         adapter
@@ -68,6 +51,142 @@ async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> R
         .await?;
     driver.abort();
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_reports_reorg_between_seed_and_replay_plan() -> Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_tree_state_reorg_{}", std::process::id());
+    let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let segments = tempfile::tempdir()?;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let pool = PostgresPoolConfig::new(url.into(), &schema);
+    let schedule = one_upgrade_per_height()?;
+    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-reorg");
+    build_sparse_store(config, &schedule).await?;
+    let adapter = open_adapter(pool, blobs, schedule.network()).await?;
+    let replacement = lock_seed_read(&mut client, &schema).await?;
+    let (outcome, replaced) = tokio::join!(
+        adapter.get_tree_state(tree_state_request()),
+        replace_tip_during_seed_read(replacement, &schema),
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    driver.abort();
+    replaced?;
+    let status = outcome
+        .err()
+        .ok_or_else(|| eyre!("served tree state after its replay pin was replaced"))?;
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status}");
+    assert_eq!(
+        status
+            .get_error_details()
+            .error_info()
+            .map(|detail| detail.reason.as_str()),
+        Some("CHAIN_EPOCH_PIN_UNAVAILABLE"),
+        "{status}",
+    );
+    Ok(())
+}
+
+async fn replace_tip_during_seed_read(
+    replacement: tokio_postgres::Transaction<'_>,
+    schema: &str,
+) -> Result<()> {
+    let pid: i32 = replacement
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = replacement
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
+                      AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&pid],
+                )
+                .await?
+                .get(0);
+            if waiting {
+                return Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    // The seed statement keeps its old snapshot when the commit releases the lock.
+    let changed = replacement
+        .execute(
+            &format!(
+                "UPDATE {schema}.block_header SET block_hash = $1 WHERE height = {TIP_HEIGHT}"
+            ),
+            &[&[0x42_u8; 32].as_slice()],
+        )
+        .await?;
+    assert_eq!(changed, 1);
+    replacement.commit().await?;
+    Ok(())
+}
+
+async fn lock_seed_read<'a>(
+    client: &'a mut tokio_postgres::Client,
+    schema: &str,
+) -> Result<tokio_postgres::Transaction<'a>> {
+    // Pause the seed query after its statement has observed the pinned tip.
+    // The exact-height lookup reads no checkpoint row and never takes the lock.
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.tree_state_checkpoint RENAME TO replay_checkpoints;
+             CREATE FUNCTION {schema}.pause_seed(frontiers bytea) RETURNS bytea
+             LANGUAGE plpgsql VOLATILE AS $$
+             BEGIN
+                 PERFORM pg_advisory_xact_lock({seed_lock});
+                 RETURN frontiers;
+             END;
+             $$;
+             CREATE VIEW {schema}.tree_state_checkpoint AS
+                 SELECT height, block_hash, block_time,
+                        {schema}.pause_seed(frontiers_bytes) AS frontiers_bytes
+                 FROM {schema}.replay_checkpoints;",
+            seed_lock = std::process::id(),
+        ))
+        .await?;
+    let replacement = client.transaction().await?;
+    replacement
+        .query_one(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&i64::from(std::process::id())],
+        )
+        .await?;
+    Ok(replacement)
+}
+
+async fn open_adapter(
+    pool: PostgresPoolConfig,
+    blobs: Arc<dyn SegmentBlobStore>,
+    network: Network,
+) -> Result<LightwalletdGrpcAdapter<NodeBackedLightWallet>> {
+    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
+        PostgresReaderConfig::new(pool, blobs, network),
+    )
+    .await?;
+    Ok(LightwalletdGrpcAdapter::for_light_wallet(
+        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresCanonicalReader::new(
+            snapshot,
+        ))),
+        ZebraJsonRpcSource::new(
+            network,
+            "http://127.0.0.1:1",
+            NodeAuth::None,
+            Duration::from_secs(2),
+        )?,
+        DEFAULT_TREE_STATE_REPLAY_WAIT,
+        DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+        ForwardedReadLimit::default(),
+    ))
 }
 
 fn tree_state_request() -> Request<lightwalletd::BlockId> {

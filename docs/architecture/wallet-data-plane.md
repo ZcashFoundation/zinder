@@ -155,6 +155,11 @@ reading transparent supplements. A prepared replay gets a fresh wait of
 preparation slot when the hashing worker starts or when its last caller
 disconnects while it waits for hashing.
 
+A reorg can replace the pinned tip between seed selection and the PostgreSQL
+replay-plan read. The plan checks the pin again before reading the replay
+inputs. See [`CHAIN_EPOCH_PIN_UNAVAILABLE`](../reference/error-vocabulary.md#failed_precondition)
+for the light-wallet response when either backend's replay reader is invalidated.
+
 The default waiting capacity is 64 requests per hashing slot. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `query.tree_state_replay_waiters_per_slot` or `compat.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
 
 A single rebuild in dense history can exceed the default 2-second wait. Retry a refused request after a short delay. `zinder_query_tree_state_replay_refusals_total` counts refusals by reason.
