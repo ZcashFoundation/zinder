@@ -47,7 +47,8 @@ use zinder_store::{
 };
 use zinder_testkit::{
     MockNodeSource, P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey,
-    ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, sample_regtest_upgrade_activations,
+    ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, recompute_block_merkle_root,
+    sample_regtest_upgrade_activations,
 };
 use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
 
@@ -218,7 +219,11 @@ fn chain_spending_at(
             block_bytes = with_coinbase_spends(&block_bytes, below)?;
         }
         let height = BlockHeight::new(height);
-        let block = SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, block_bytes)?;
+        let block = SourceBlock::from_raw_block_bytes(
+            Network::ZcashRegtest,
+            height,
+            recompute_block_merkle_root(&block_bytes)?,
+        )?;
         parent_hash = block.hash;
         blocks.insert(height, block);
     }
