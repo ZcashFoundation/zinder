@@ -1,0 +1,14 @@
+kind: changed
+body: >-
+    PostgreSQL readers use less CPU on historical block ranges and keep up to 100 MiB
+    of authenticated segment indexes per reader. Encoded range chunks use a 512 KiB
+    floor within the shared stream budget. The new
+    `zinder_postgres_read_transaction_fallbacks_total` metric counts reads that
+    use the fallback transaction. Readers exit after a confirmed store rebuild
+    or cursor authentication key rotation. Run them under a supervisor that
+    restarts them.
+time: 2026-12-03T20:51:46Z
+custom:
+    Bump: patch
+    PR: "993"
+    Upgrade: compatible
