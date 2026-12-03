@@ -205,7 +205,7 @@ pub async fn probe_ready_store_summary(
 
 #[derive(Clone)]
 struct SettledSegmentCatalog {
-    generation: String,
+    generation: Arc<str>,
     epoch_id: u64,
     sealed_tip: i64,
     cache_id: u64,
@@ -215,7 +215,7 @@ struct SettledSegmentCatalog {
 impl Default for SettledSegmentCatalog {
     fn default() -> Self {
         Self {
-            generation: String::new(),
+            generation: Arc::default(),
             epoch_id: 0,
             sealed_tip: -1,
             cache_id: NEXT_TAIL_CACHE_STORE_ID.fetch_add(1, Ordering::Relaxed),
@@ -449,11 +449,21 @@ impl PostgresCanonicalSnapshot {
         self.chain_epoch
     }
 
+    /// Returns an opaque store generation for comparing admitted snapshots.
+    ///
+    /// Equality identifies snapshots admitted from the same construction within
+    /// a primary and its physical replicas.
+    #[must_use]
+    pub fn store_generation(&self) -> &str {
+        &self.catalog.generation
+    }
+
     /// Reads the fee for this pinned tip while its publishing writer's lease
     /// is live. Older schemas without the optional table return `None`.
     pub async fn published_standard_fee(&self) -> Result<Option<StandardFee>, PostgresStoreError> {
         let schema = self.shared.pool.schema_name();
         let epoch = self.chain_epoch;
+        let generation = store_generation_sql(schema);
         let sql = format!(
             "SELECT fee.standard_fee_zatoshis, fee.estimator_version
              FROM (VALUES (1::smallint)) AS singleton(id)
@@ -462,7 +472,7 @@ impl PostgresCanonicalSnapshot {
                  FROM {schema}.canonical_standard_fee s
                  JOIN {schema}.store_metadata m USING (id)
                  JOIN {schema}.canonical_writer_fence f USING (id)
-                 WHERE m.ready AND s.epoch_id = m.visible_epoch_id AND s.epoch_id = $1
+                 WHERE m.ready AND {generation} = $4 AND s.epoch_id = m.visible_epoch_id AND s.epoch_id = $1
                    AND s.tip_height = m.visible_tip_height AND s.tip_height = $2
                    AND s.tip_hash = m.visible_tip_hash AND s.tip_hash = $3
                    AND s.lease_term = f.lease_term AND f.lease_expires_at > statement_timestamp()
@@ -479,6 +489,7 @@ impl PostgresCanonicalSnapshot {
                     (&u64_to_i64(epoch.id.value(), "epoch_id")?, Type::INT8),
                     (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
                     (&epoch.visible_tip_hash.as_bytes().as_slice(), Type::BYTEA),
+                    (&self.store_generation(), Type::TEXT),
                 ],
             )
             .await;
@@ -569,20 +580,11 @@ impl PostgresCanonicalSnapshot {
         }))
     }
 
-    /// Checks that the pinned tip still belongs to the canonical branch before serving cached data.
+    /// Checks that the opening tip and store generation still match the ready canonical store.
     pub async fn validate_pin(&self) -> Result<(), PostgresStoreError> {
-        let schema = self.schema().to_owned();
-        let epoch = self.chain_epoch.id.value();
-        let tip = self.pinned_tip();
-        self.shared
-            .pool
-            .with_read_transaction("validating canonical snapshot pin", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, epoch, tip).await?;
-                    Ok((txn, ()))
-                })
-            })
-            .await
+        self.read_pinned("validating canonical snapshot pin", "SELECT 1", &[])
+            .await?;
+        Ok(())
     }
 
     /// Reads canonical block headers for `heights` in request order.
@@ -596,7 +598,7 @@ impl PostgresCanonicalSnapshot {
         if let [height] = heights {
             let cached = LIVE_TAIL_CACHE.lock().get(self.tail_cache_key(*height));
             if let Some(cached) = cached {
-                self.check_pin().await?;
+                self.validate_pin().await?;
                 return Ok(vec![Some(decode_block_header_bytes(&cached.header)?)]);
             }
         }
@@ -933,8 +935,7 @@ impl PostgresCanonicalSnapshot {
         overlap: BlockHeightRange,
     ) -> Result<BlockBlobSources, PostgresStoreError> {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let pin = self.snapshot_pin();
         self.shared
             .pool
             .with_read_transaction("planning block_blobs_in_range", move |txn| {
@@ -946,7 +947,7 @@ impl PostgresCanonicalSnapshot {
                          WHERE height BETWEEN $1 AND $2 AND raw_block_bytes IS NOT NULL"
                     );
                     let ((), descriptors, hdrs, lt_rows) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
                         load_segment_descriptors(&txn, &schema, overlap),
                         load_headers_map_for_range(&txn, &schema, overlap),
                         async {
@@ -1021,9 +1022,8 @@ impl PostgresCanonicalSnapshot {
         PostgresStoreError,
     > {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let tip_i64 = i64::from(pinned_tip.height.value());
+        let pin = self.snapshot_pin();
+        let tip_i64 = i64::from(pin.tip.height.value());
         let raw_retention = self.raw_blob_retention;
         let ids_raw: Vec<[u8; 32]> = transaction_ids
             .iter()
@@ -1035,7 +1035,7 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("querying mined transaction locations", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let id_slices: Vec<&[u8]> = ids_raw.iter().map(AsRef::as_ref).collect();
                     let sql = format!(
                         "SELECT tl.transaction_id, tl.block_height, tl.block_hash, tl.tx_index, \
@@ -1347,9 +1347,8 @@ impl PostgresCanonicalSnapshot {
         let start_idx = u32_to_i32(range.start_index.value(), "start_index")?;
         let max_count_i64 = i64::from(range.max_entries.get());
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let tip_i64 = i64::from(pinned_tip.height.value());
+        let pin = self.snapshot_pin();
+        let tip_i64 = i64::from(pin.tip.height.value());
         let protocol = range.protocol;
 
         self.shared
@@ -1363,7 +1362,7 @@ impl PostgresCanonicalSnapshot {
                      ORDER BY sr.subtree_index ASC LIMIT $4"
                 );
                 let ((), rows) = tokio::try_join!(
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
                     async {
                         txn.query_typed(
                             &sql,
@@ -1430,9 +1429,8 @@ impl PostgresCanonicalSnapshot {
             return Ok(Vec::new());
         }
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
-        let tip_i64 = i64::from(pinned_tip.height.value());
+        let pin = self.snapshot_pin();
+        let tip_i64 = i64::from(pin.tip.height.value());
         let first_h = self.history_bounds.first_available_height().value();
         let ids_raw: Vec<[u8; 32]> = transaction_ids
             .iter()
@@ -1451,7 +1449,7 @@ impl PostgresCanonicalSnapshot {
                      WHERE transaction_id = ANY($1) AND block_height <= $2"
                 );
                 let ((), rows) = tokio::try_join!(
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
                     async {
                         txn.query_typed(&sql, &[(&slices, Type::BYTEA_ARRAY), (&tip_i64, Type::INT8)])
                             .await
@@ -1542,8 +1540,7 @@ impl PostgresCanonicalSnapshot {
             .unwrap_or(BlockHeight::new(1));
         let span = BlockHeightRange::inclusive(min_h, max_h);
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let pin = self.snapshot_pin();
         let retained_owned = retained_heights.to_vec();
         let query_h_i64: Vec<i64> = retained_owned
             .iter()
@@ -1559,7 +1556,7 @@ impl PostgresCanonicalSnapshot {
                          WHERE height = ANY($1)"
                     );
                     let ((), sealed_tip, descriptors, lt_rows) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
                         read_sealed_tip_in_txn(&txn, &schema),
                         load_segment_descriptors(&txn, &schema, span),
                         async {
@@ -1600,11 +1597,10 @@ impl PostgresCanonicalSnapshot {
         }
         let len = range.into_iter().len();
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let pin = self.snapshot_pin();
         let first = self.history_bounds.first_available_height();
         let overlap_start = range.start.max(first);
-        let overlap_end = range.end.min(pinned_tip.height);
+        let overlap_end = range.end.min(pin.tip.height);
         let mut out = vec![None; len];
         if overlap_start > overlap_end {
             return Ok(Some(out));
@@ -1622,7 +1618,7 @@ impl PostgresCanonicalSnapshot {
                      WHERE height BETWEEN $1 AND $2 ORDER BY height ASC"
                     );
                     let ((), fetched) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
                         async {
                             txn.query_typed(
                                 &sql,
@@ -1673,14 +1669,13 @@ impl PostgresCanonicalSnapshot {
         limit: NonZeroU32,
     ) -> Result<DisplacedBlockSummaryPage, PostgresStoreError> {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
         self.shared
             .pool
             .with_read_transaction("reading displaced_block summary page", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let page =
                         read_displaced_block_summary_page(&txn, &schema, max_seq, after, limit)
                             .await?;
@@ -1693,14 +1688,13 @@ impl PostgresCanonicalSnapshot {
     /// Counts archived displaced blocks visible up to this snapshot's event sequence.
     pub async fn displaced_block_count(&self) -> Result<u64, PostgresStoreError> {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
         self.shared
             .pool
             .with_read_transaction("counting displaced_block archive", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let count = read_displaced_block_count(&txn, &schema, max_seq).await?;
                     Ok((txn, count))
                 })
@@ -1713,14 +1707,13 @@ impl PostgresCanonicalSnapshot {
         &self,
     ) -> Result<Option<DisplacedBlockArchiveCoverage>, PostgresStoreError> {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
         self.shared
             .pool
             .with_read_transaction("reading displaced_block coverage", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let cov = read_displaced_block_archive_coverage(&txn, &schema, max_seq).await?;
                     Ok((txn, cov))
                 })
@@ -1734,14 +1727,13 @@ impl PostgresCanonicalSnapshot {
         block_hash: BlockHash,
     ) -> Result<Option<zinder_core::DisplacedBlock>, PostgresStoreError> {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
         self.shared
             .pool
             .with_read_transaction("reading displaced_block detail", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let block =
                         read_displaced_block_by_hash(&txn, &schema, max_seq, block_hash).await?;
                     Ok((txn, block))
@@ -1758,14 +1750,13 @@ impl PostgresCanonicalSnapshot {
         limit: NonZeroU32,
     ) -> Result<DisplacedFinalRootPage, PostgresStoreError> {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
-        let pinned_epoch = self.chain_epoch.id.value();
+        let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
         self.shared
             .pool
             .with_read_transaction("searching displaced_root index", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let page = search_displaced_roots_page(
                         &txn,
                         &schema,
@@ -1791,20 +1782,14 @@ impl PostgresCanonicalSnapshot {
         max_events: NonZeroU32,
     ) -> Result<Vec<ChainEventEnvelope>, PostgresStoreError> {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
+        let pin = self.snapshot_pin();
         let identity = self.archive_identity();
         let floor = self.oldest_retained_event_sequence;
         self.shared
             .pool
             .with_read_transaction("reading wallet chain event history", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(
-                        &txn,
-                        &schema,
-                        identity.current_epoch.id.value(),
-                        pinned_tip,
-                    )
-                    .await?;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let events = read_wallet_chain_event_history_txn(
                         &txn,
                         &schema,
@@ -1830,19 +1815,13 @@ impl PostgresCanonicalSnapshot {
         requested_family: ChainEventStreamFamily,
     ) -> Result<ChainEventStreamResume, PostgresStoreError> {
         let schema = self.schema().to_owned();
-        let pinned_tip = self.pinned_tip();
+        let pin = self.snapshot_pin();
         let identity = self.archive_identity();
         self.shared
             .pool
             .with_read_transaction("resolving wallet chain event stream start", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(
-                        &txn,
-                        &schema,
-                        identity.current_epoch.id.value(),
-                        pinned_tip,
-                    )
-                    .await?;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let res = resolve_wallet_chain_event_stream_start_txn(
                         &txn,
                         &schema,
@@ -1871,16 +1850,18 @@ impl PostgresCanonicalSnapshot {
         let mut all_params: Vec<(&(dyn ToSql + Sync), Type)> =
             vec![(&height, Type::INT8), (&hash_bytes, Type::BYTEA)];
         all_params.extend_from_slice(params);
+        let generation = self.store_generation();
+        all_params.push((&generation, Type::TEXT));
+        let generation_param = all_params.len();
+        let pin_sql = snapshot_pin_sql(schema);
         let sql = format!(
-            "WITH pin AS MATERIALIZED (
-                SELECT (SELECT block_hash FROM {schema}.block_header WHERE height = $1)
-                    AS observed_tip_hash
-             )
-             SELECT payload.*, pin.observed_tip_hash
+            "WITH pin AS MATERIALIZED ({pin_sql})
+             SELECT payload.*, pin.*
              FROM pin
              LEFT JOIN LATERAL (
                  SELECT read_rows.* FROM ({statement}) read_rows
-                 WHERE pin.observed_tip_hash = $2 OFFSET 0
+                 WHERE pin.observed_tip_hash = $2
+                   AND pin.observed_store_generation = ${generation_param} OFFSET 0
              ) payload ON true"
         );
         let rows = self
@@ -1888,32 +1869,8 @@ impl PostgresCanonicalSnapshot {
             .pool
             .read_typed(operation, &sql, &all_params)
             .await?;
-        let observed = rows.first().and_then(|row| row.get("observed_tip_hash"));
-        verify_observed_pin(observed, self.chain_epoch.id.value(), tip)?;
+        verify_observed_pin(rows.first(), &self.snapshot_pin())?;
         Ok(rows)
-    }
-
-    async fn check_pin(&self) -> Result<(), PostgresStoreError> {
-        let schema = self.schema();
-        let generation = store_generation_sql(schema);
-        let sql = format!(
-            "SELECT {generation} AS store_generation FROM {schema}.store_metadata
-             WHERE id = 1 AND ready"
-        );
-        let rows = self
-            .read_pinned("checking cached compact block pin", &sql, &[])
-            .await?;
-        if rows
-            .first()
-            .and_then(|row| row.get::<_, Option<&str>>("store_generation"))
-            != Some(self.catalog.generation.as_str())
-        {
-            return Err(PostgresStoreError::SnapshotInvalidated {
-                epoch_id: self.chain_epoch.id.value(),
-                reason: "canonical store generation changed".to_owned(),
-            });
-        }
-        Ok(())
     }
 
     fn tail_cache_key(&self, height: BlockHeight) -> TailCacheKey {
@@ -1932,7 +1889,7 @@ impl PostgresCanonicalSnapshot {
         if let CompactReadTarget::Height(height) = target {
             let cached = LIVE_TAIL_CACHE.lock().get(self.tail_cache_key(height));
             if let Some(cached) = cached {
-                self.check_pin().await?;
+                self.validate_pin().await?;
                 return Ok(CompactPoint::Live(cached));
             }
         }
@@ -2027,7 +1984,7 @@ impl PostgresCanonicalSnapshot {
         if let CompactReadTarget::Range(range) = target
             && let Some(plan) = self.catalog.historical_plan(range)
         {
-            self.check_pin().await?;
+            self.validate_pin().await?;
             return Ok((Some(range.start), plan));
         }
         self.query_compact_read_plan(target).await
@@ -2116,6 +2073,14 @@ impl PostgresCanonicalSnapshot {
 
     fn schema(&self) -> &str {
         self.shared.pool.schema_name()
+    }
+
+    fn snapshot_pin(&self) -> SnapshotPin {
+        SnapshotPin {
+            epoch_id: self.chain_epoch.id.value(),
+            tip: self.pinned_tip(),
+            generation: Arc::clone(&self.catalog.generation),
+        }
     }
 
     const fn pinned_tip(&self) -> BlockId {
@@ -2437,7 +2402,7 @@ async fn load_admitted_state(
                     ArtifactFamily::BlockHeader, "READY store has no construction epoch",
                 ))?;
                 state.catalog = refresh_segment_catalog(&txn, &schema_owned, catalog, CatalogObservation {
-                    generation,
+                    generation: generation.into(),
                     epoch_id: state.fence_status.epoch.id.value(),
                     sealed_tip,
                 }).await?;
@@ -2449,7 +2414,7 @@ async fn load_admitted_state(
 }
 
 struct CatalogObservation {
-    generation: String,
+    generation: Arc<str>,
     epoch_id: u64,
     sealed_tip: i64,
 }
@@ -2798,36 +2763,51 @@ fn parse_activation_schedule(
     journal.to_schedule(network)
 }
 
-async fn verify_pinned_branch_in_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
-    pinned_epoch_id: u64,
-    pinned_tip: BlockId,
-) -> Result<(), PostgresStoreError> {
-    let tip_h_i64 = i64::from(pinned_tip.height.value());
-    let sql = format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1");
-    let row = txn
-        .query_typed_opt(&sql, &[(&tip_h_i64, Type::INT8)])
-        .await
-        .map_err(|err| PostgresStoreError::sql("verifying pinned snapshot tip header", &err))?;
-    verify_observed_pin(
-        row.as_ref().map(|row| row.get(0)),
-        pinned_epoch_id,
-        pinned_tip,
+#[derive(Clone)]
+struct SnapshotPin {
+    epoch_id: u64,
+    tip: BlockId,
+    generation: Arc<str>,
+}
+
+fn snapshot_pin_sql(schema: &str) -> String {
+    let generation = store_generation_sql(schema);
+    format!(
+        "SELECT (SELECT block_hash FROM {schema}.block_header WHERE height = $1)
+                    AS observed_tip_hash,
+                (SELECT {generation} FROM {schema}.store_metadata WHERE id = 1 AND ready)
+                    AS observed_store_generation"
     )
 }
 
-fn verify_observed_pin(
-    observed: Option<&[u8]>,
-    pinned_epoch_id: u64,
-    pinned_tip: BlockId,
+async fn verify_pinned_branch_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    pin: &SnapshotPin,
 ) -> Result<(), PostgresStoreError> {
-    let Some(observed) = observed else {
+    let tip_height = i64::from(pin.tip.height.value());
+    let row = txn
+        .query_typed_one(&snapshot_pin_sql(schema), &[(&tip_height, Type::INT8)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("verifying pinned canonical snapshot", &err))?;
+    verify_observed_pin(Some(&row), pin)
+}
+
+fn verify_observed_pin(row: Option<&Row>, pin: &SnapshotPin) -> Result<(), PostgresStoreError> {
+    let observed_generation =
+        row.and_then(|row| row.get::<_, Option<&str>>("observed_store_generation"));
+    if observed_generation != Some(pin.generation.as_ref()) {
         return Err(PostgresStoreError::SnapshotInvalidated {
-            epoch_id: pinned_epoch_id,
+            epoch_id: pin.epoch_id,
+            reason: "canonical store generation changed or store is not ready".to_owned(),
+        });
+    }
+    let Some(observed) = row.and_then(|row| row.get("observed_tip_hash")) else {
+        return Err(PostgresStoreError::SnapshotInvalidated {
+            epoch_id: pin.epoch_id,
             reason: format!(
                 "pinned tip height {} no longer present",
-                pinned_tip.height.value()
+                pin.tip.height.value()
             ),
         });
     };
@@ -2836,12 +2816,12 @@ fn verify_observed_pin(
         ArtifactFamily::BlockHeader,
         "block_hash",
     )?);
-    if observed_hash != pinned_tip.hash {
+    if observed_hash != pin.tip.hash {
         return Err(PostgresStoreError::SnapshotInvalidated {
-            epoch_id: pinned_epoch_id,
+            epoch_id: pin.epoch_id,
             reason: format!(
                 "pinned tip block at height {} replaced by reorg",
-                pinned_tip.height.value()
+                pin.tip.height.value()
             ),
         });
     }

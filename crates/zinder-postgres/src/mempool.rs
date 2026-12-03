@@ -156,6 +156,7 @@ impl PostgresMempoolReader {
     ///
     /// Fails closed with [`PostgresStoreError::MempoolUnavailable`] when `mempool_writer_state`
     /// is missing, its heartbeat has expired, or an uncertified tip is a reorg.
+    /// The canonical store must also be ready and admit this reader's cursor key.
     /// Returns [`PostgresStoreError::MempoolTipCertificationPending`] for an initial page
     /// when a live writer has yet to certify the visible tip.
     pub async fn snapshot_page(
@@ -233,7 +234,7 @@ impl PostgresMempoolReader {
         expected_net: &str,
     ) -> Result<Vec<tokio_postgres::Row>, PostgresStoreError> {
         let schema = self.pool.schema_name();
-        let state_sql = live_mempool_state_sql(schema);
+        let state_sql = live_mempool_state_sql(schema, 6);
         let after = after.map(TransactionId::as_bytes);
         let after_bytes = after.as_ref().map(<[u8; 32]>::as_slice);
         // Out-of-range cursor generations cannot match a valid database generation.
@@ -279,6 +280,7 @@ impl PostgresMempoolReader {
                     (&expected_net, Type::TEXT),
                     (&snapshot_epoch, Type::INT8),
                     (&as_of_sequence, Type::INT8),
+                    (&self.cursor_auth_key.as_slice(), Type::BYTEA),
                 ],
             )
             .await
@@ -314,11 +316,13 @@ impl PostgresMempoolReader {
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
         let txid_bytes = txid.as_bytes();
+        let auth_key = self.cursor_auth_key;
 
         self.pool
             .with_read_transaction("looking up postgres mempool transaction", move |txn| {
                 Box::pin(async move {
-                    let state = read_live_mempool_state(&txn, &schema, &expected_net).await?;
+                    let state =
+                        read_live_mempool_state(&txn, &schema, &expected_net, &auth_key).await?;
                     let sql = format!(
                         "SELECT entry_bytes FROM {schema}.mempool_tx WHERE transaction_id = $1"
                     );
@@ -365,7 +369,8 @@ impl PostgresMempoolReader {
         self.pool
             .with_read_transaction("reading postgres mempool events", move |txn| {
                 Box::pin(async move {
-                    let state = read_live_mempool_state(&txn, &schema, &expected_net).await?;
+                    let state =
+                        read_live_mempool_state(&txn, &schema, &expected_net, &auth_key).await?;
                     let start_seq = if let Some(after) = after_sequence {
                         let next =
                             after
@@ -424,11 +429,13 @@ impl PostgresMempoolReader {
         let schema = self.pool.schema_name().to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
+        let auth_key = self.cursor_auth_key;
         match self
             .pool
             .with_read_transaction("probing mempool heartbeat", move |txn| {
                 Box::pin(async move {
-                    let state = read_live_mempool_state(&txn, &schema, &expected_net).await?;
+                    let state =
+                        read_live_mempool_state(&txn, &schema, &expected_net, &auth_key).await?;
                     Ok((txn, Duration::from_millis(state.age_ms)))
                 })
             })
@@ -500,10 +507,11 @@ async fn read_live_mempool_state(
     txn: &tokio_postgres::Transaction<'_>,
     schema: &str,
     expected_net: &str,
+    auth_key: &[u8; 32],
 ) -> Result<LiveMempoolState, PostgresStoreError> {
-    let sql = live_mempool_state_sql(schema);
+    let sql = live_mempool_state_sql(schema, 1);
     let Some(row) = txn
-        .query_typed_opt(&sql, &[])
+        .query_typed_opt(&sql, &[(&auth_key.as_slice(), Type::BYTEA)])
         .await
         .map_err(|err| PostgresStoreError::sql("reading mempool_writer_state", &err))?
     else {
@@ -512,7 +520,7 @@ async fn read_live_mempool_state(
     decode_live_mempool_state(&row, expected_net, 0)
 }
 
-fn live_mempool_state_sql(schema: &str) -> String {
+fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
     format!(
         "SELECT m.latest_sequence, m.oldest_retained_sequence, m.network, \
                 (m.heartbeat_expires_at > clock_timestamp()) AS alive, \
@@ -521,7 +529,8 @@ fn live_mempool_state_sql(schema: &str) -> String {
                 COALESCE(m.certified_tip_height = s.visible_tip_height \
                     AND m.certified_tip_hash = s.visible_tip_hash, FALSE) AS certified \
          FROM {schema}.mempool_writer_state m \
-         JOIN {schema}.store_metadata s ON s.id = 1 \
+         JOIN {schema}.store_metadata s ON s.id = 1 AND s.ready \
+           AND s.cursor_auth_key = ${key_param} \
          WHERE m.id = 1"
     )
 }

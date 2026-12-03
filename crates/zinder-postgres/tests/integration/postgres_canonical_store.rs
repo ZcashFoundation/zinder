@@ -2162,7 +2162,7 @@ async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<
         .await?
         .ok_or_else(|| eyre!("missing first settled block"))?;
     assert_eq!(encoded_heights(first)?, vec![1]);
-    assert_historical_plan_skips_sql(&env, &snap, request).await?;
+    assert_historical_range_skips_catalog_query(&env, &snap, request).await?;
     env.cleanup().await
 }
 
@@ -2171,18 +2171,116 @@ async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<
 async fn reader_refresh_replaces_catalogs_after_store_rebuilds() -> Result<()> {
     let env = PostgresTestEnv::setup("rebuild_catalog").await?;
     let network = sample_regtest_upgrade_activations().network();
-    rebuild_catalog_fixture(&env, 8, 21, 2).await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let meta = format!("{}.store_metadata", env.schema_name);
+    let legacy_identity = format!("UPDATE {meta} SET canonical_identity = 'canonical'");
+    let _ = rebuild_catalog_fixture(&env, 8, 21, 2, CURSOR_AUTH_KEY).await?;
+    client.batch_execute(&legacy_identity).await?;
     let (reader, opening, _) =
         PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
     assert_historical_range_hash(&opening, 21).await?;
 
+    client
+        .batch_execute(&format!("UPDATE {meta} SET ready = FALSE"))
+        .await?;
+    assert_snapshot_reads_invalidated(&opening).await;
+    client
+        .batch_execute(&format!("UPDATE {meta} SET ready = TRUE"))
+        .await?;
+
     for (tip, salt) in [(8, 21), (8, 22), (6, 23), (10, 24)] {
-        rebuild_catalog_fixture(&env, tip, salt, 1).await?;
+        let _ = rebuild_catalog_fixture(&env, tip, salt, 1, CURSOR_AUTH_KEY).await?;
+        if salt == 21 {
+            client.batch_execute(&legacy_identity).await?;
+        }
         let (snapshot, _) = reader.refresh_snapshot().await?;
         assert_historical_range_hash(&snapshot, salt).await?;
-        assert_historical_ranges_invalidated(&opening).await;
+        assert_snapshot_reads_invalidated(&opening).await;
     }
+    driver.abort();
     env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_rebuild").await?;
+    let config = env.reader_config(Network::ZcashRegtest, false);
+    let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    let (reader, _, _) = PostgresCanonicalReader::open(config.clone()).await?;
+    let retained = reader.mempool_reader();
+    let rotate = [0x43; 32];
+    let limit = NonZeroU32::MIN;
+    publish_fixture_mempool(&writer).await?;
+    assert_eq!(
+        retained
+            .snapshot_page(None, limit, 4096)
+            .await?
+            .entries
+            .len(),
+        1
+    );
+    assert_eq!(
+        env.count_query(
+            "WITH updated AS (UPDATE {schema}.store_metadata SET ready = FALSE RETURNING id)
+             SELECT COUNT(*) FROM updated",
+        )
+        .await?,
+        1,
+    );
+    assert!(matches!(
+        retained.snapshot_page(None, limit, 4096).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    drop(writer);
+
+    let rebuilt = rebuild_catalog_fixture(&env, 4, 21, 2, rotate).await?;
+    publish_fixture_mempool(&rebuilt).await?;
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    let (reader, _, _) = PostgresCanonicalReader::open(config).await?;
+    let current = reader.mempool_reader();
+    assert_eq!(
+        current
+            .snapshot_page(None, limit, 4096)
+            .await?
+            .entries
+            .len(),
+        1
+    );
+    assert!(matches!(
+        retained.snapshot_page(None, limit, 4096).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    assert!(matches!(
+        retained.events_after(None, limit).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    assert!(matches!(
+        retained
+            .transaction_lookup(zinder_core::TransactionId::from_bytes([1; 32]))
+            .await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    assert!(retained.live_heartbeat_age().await?.is_none());
+    env.cleanup().await
+}
+
+async fn publish_fixture_mempool(writer: &PostgresCanonicalWriter) -> Result<()> {
+    let mut mempool = writer.open_mempool_writer().await?;
+    let entry = make_mempool_entry(1, 100, writer.visible_epoch())?;
+    mempool
+        .replace_snapshot(
+            &[entry],
+            UnixTimestampMillis::now(),
+            writer.event_fence().visible_tip(),
+        )
+        .await?;
+    Ok(())
 }
 
 async fn rebuild_catalog_fixture(
@@ -2190,7 +2288,8 @@ async fn rebuild_catalog_fixture(
     tip: u32,
     salt: u8,
     segment_blocks: u32,
-) -> Result<()> {
+    cursor_auth_key: [u8; 32],
+) -> Result<PostgresCanonicalWriter> {
     let activations = sample_regtest_upgrade_activations();
     let blocks = build_synthetic_chain(activations.network(), tip, salt, false);
     let last = blocks.last().ok_or_else(|| eyre!("missing fixture tip"))?;
@@ -2208,18 +2307,18 @@ async fn rebuild_catalog_fixture(
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("catalog-rebuild", segment_blocks, Duration::from_secs(30)),
         plan,
-        CURSOR_AUTH_KEY,
+        cursor_auth_key,
     )
     .await?;
     builder.bulk_load_blocks(blocks, Vec::new()).await?;
-    let _ = builder
+    let (writer, _) = builder
         .finish_baseline(
             tip,
             UnixTimestampMillis::new(1_700_000_010_000),
             &activations,
         )
         .await?;
-    Ok(())
+    Ok(writer)
 }
 
 async fn assert_historical_range_hash(
@@ -2254,7 +2353,37 @@ async fn assert_historical_ranges_invalidated(
     ));
 }
 
-async fn assert_historical_plan_skips_sql(
+async fn assert_snapshot_reads_invalidated(snapshot: &zinder_postgres::PostgresCanonicalSnapshot) {
+    assert_historical_ranges_invalidated(snapshot).await;
+    let tip = snapshot.chain_epoch().visible_tip_height;
+    let boundary = encoded_range_request(tip.value(), HeightOrder::Ascending);
+    assert!(matches!(
+        snapshot
+            .encoded_compact_block_at(tip, CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT)
+            .await,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+    assert!(matches!(
+        snapshot
+            .encoded_compact_block_range_up_to(boundary, None)
+            .await,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+    assert!(matches!(
+        snapshot.compact_blocks_in_range(boundary.range).await,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+    assert!(matches!(
+        snapshot.validate_pin().await,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+    assert!(matches!(
+        snapshot.displaced_block_count().await,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+}
+
+async fn assert_historical_range_skips_catalog_query(
     env: &PostgresTestEnv,
     snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
     request: EncodedCompactBlockRangeRequest,

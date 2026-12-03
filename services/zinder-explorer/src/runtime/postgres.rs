@@ -32,14 +32,14 @@ use crate::{
 struct PostgresSlotState {
     config: PostgresReaderConfig,
     reader: Option<PgCanonicalReader>,
-    last_epoch_key: Option<(ChainEpochId, BlockHash)>,
+    last_epoch_key: Option<(ChainEpochId, BlockHash, String)>,
     last_active_lease_at: Option<Instant>,
     staleness_ceiling: Duration,
 }
 
 impl PostgresSlotState {
     fn serving_deadline(&self) -> Option<Instant> {
-        self.last_epoch_key?;
+        self.last_epoch_key.as_ref()?;
         self.last_active_lease_at?
             .checked_add(self.staleness_ceiling)
     }
@@ -386,8 +386,12 @@ fn publish_snapshot_into_slot(
     snapshot: PostgresCanonicalSnapshot,
 ) {
     let epoch = snapshot.chain_epoch();
-    let epoch_key = (epoch.id, epoch.visible_tip_hash);
-    if state.last_epoch_key != Some(epoch_key) {
+    let epoch_key = (
+        epoch.id,
+        epoch.visible_tip_hash,
+        snapshot.store_generation().to_owned(),
+    );
+    if state.last_epoch_key.as_ref() != Some(&epoch_key) {
         state.last_epoch_key = Some(epoch_key);
         let reader_impl: Arc<dyn CanonicalReader> = Arc::new(ServedCanonicalReader::Postgres(
             Arc::new(PostgresCanonicalReader::new(snapshot)),
@@ -455,7 +459,11 @@ mod tests {
             Some(ReadinessCause::Ready)
         );
         composed.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
-        state.last_epoch_key = Some((ChainEpochId::new(1), BlockHash::from_bytes([1; 32])));
+        state.last_epoch_key = Some((
+            ChainEpochId::new(1),
+            BlockHash::from_bytes([1; 32]),
+            "generation".to_owned(),
+        ));
         assert_eq!(
             state.serving_deadline(),
             Some(start + Duration::from_secs(30))

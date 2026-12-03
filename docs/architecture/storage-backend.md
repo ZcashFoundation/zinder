@@ -634,10 +634,21 @@ overlaps use the immutable segments. A read that crosses the boundary visits eac
 The reader appends newly sealed descriptors to its cached catalog when the
 sealed tip advances. The reader reloads the catalog after a store rebuild,
 an epoch regression, or a discontinuity at the append boundary. Compact
-ranges strictly below the newest cached segment plan from that catalog after
-PostgreSQL confirms the snapshot's opening tip and store generation. Reopen
-the reader if the rebuild changes the cursor authentication key, which is
-also used by its mempool reader.
+ranges strictly below the newest cached segment plan from that catalog.
+SQL-backed and cached snapshot reads check the opening tip and store
+generation against the ready store in the same PostgreSQL view as any
+queried data. If a rebuild rotates the cursor authentication key, serving
+readers exit with an admission error and the supervisor or deployment
+platform must restart them. Existing mempool handles refuse reads after key
+rotation.
+
+The generation combines the construction identity with the transaction ID
+(`xmin`) of its opening epoch row. Comparisons are valid within a primary
+and its physical replicas. Logical replication and dump/restore use local
+transaction IDs. A changed `xmin` causes a catalog reload. Keep a publisher
+and its logical subscriber in separate reader pools.
+See [PostgreSQL system columns](https://www.postgresql.org/docs/18/ddl-system-columns.html)
+and [replication modes](https://www.postgresql.org/docs/18/logical-replication.html).
 
 Fresh construction stages only the blocks it may leave unsealed in
 `live_tail_block`. It seals every full segment chunk that ends at or below
