@@ -8,6 +8,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.33.2] - 2026-12-03
+
+**Upgrade class:** `additive-schema` — Reversible by redeploying the previous release against the same store and schema.
+
+**From v0.33.1, RocksDB deployments can restart in place. PostgreSQL deployments should upgrade the writer first, then the readers.** The experimental PostgreSQL backend keeps schema version 2 and adds two columns. Existing canonical data, wallet projections, and Explorer views carry forward. For a direct upgrade from v0.32.0, follow the [v0.33.0 wallet rebuild instructions](https://github.com/ZcashFoundation/zinder/releases/tag/v0.33.0).
+
+### Before restarting PostgreSQL
+
+- **Check the writer’s privileges.** A writer that owns both tables adds `store_metadata.visible_tip_published_at` and `mempool_writer_state.certification_lost_at` at startup. Otherwise, have the table owner run the two `ALTER TABLE` statements printed in the startup error. The new writer maintains both timestamps. For a rolling rollback, move readers back before the writer and keep the columns. A separate writer role also needs `TRUNCATE` on all ten canonical tables before it can reset an unfinished build. [Schema upgrade](https://github.com/ZcashFoundation/zinder/pull/994) · [Construction privileges](https://github.com/ZcashFoundation/zinder/pull/991)
+- **Configure readers to restart on exit.** Readers exit when they confirm a store rebuild or cursor authentication key rotation. Restart readers after a database failover or timeline change. Each reader can cache up to 100 MiB of authenticated segment indexes for historical block ranges. [Reader lifecycle](https://github.com/ZcashFoundation/zinder/pull/993)
+- **Choose whether to rebuild sparse history.** A fresh PostgreSQL `light-wallet` build writes a tree-state checkpoint at every height. Existing stores keep working. Rebuild from height 1 only if you want those checkpoints throughout existing history. For PostgreSQL, remove RocksDB-specific `ingest.tree_state_densification` overrides other than `enabled = false`. [Checkpoint behavior](https://github.com/ZcashFoundation/zinder/blob/v0.33.2/docs/architecture/chain-ingestion.md#tree-state-densification)
+
+### What changes for wallets and operators
+
+**Ingest verifies the transaction list against each block header’s Merkle root.** A mismatch or duplicate transaction ID stops ingest before the affected block is written. This covers initial indexing, following the tip, and reorg replacement. [Ingest integrity check](https://github.com/ZcashFoundation/zinder/pull/985)
+
+**Wallets can distinguish a reorg from damaged storage.** If `GetTreeState` loses its pinned tip, the server returns `UNAVAILABLE` with `SERVED_TIP_MISMATCH` and a short delay before retrying the same server. Missing or damaged replay inputs return `UNAVAILABLE` with `STORAGE_UNAVAILABLE`. PostgreSQL mempool lookups now share a certification check. Once the five-second window expires, later misses return promptly while the writer remains uncertified. [Tree-state retries](https://github.com/ZcashFoundation/zinder/pull/995) · [Mempool behavior](https://github.com/ZcashFoundation/zinder/pull/994)
+
+**PostgreSQL ingest can load the next batch while it seals settled history.** In one full Mainnet comparison with eight CPUs shared by the writer and database, writer time fell from 2,872 to 2,461 seconds. Live-tail cleanup now runs in bounded transactions after a seal. On orderly shutdown or reaching its configured target height, ingest attempts to release both writer leases so the next process can take over sooner. Track construction with `zinder_store_postgres_construction_stage_duration_seconds` and reader SQL fallbacks with `zinder_postgres_read_transaction_fallbacks_total`. [Construction benchmark](https://github.com/ZcashFoundation/zinder/pull/986) · [Metrics reference](https://github.com/ZcashFoundation/zinder/blob/v0.33.2/docs/reference/metrics.md)
+
+
 ## [0.33.1] - 2026-12-03
 
 **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
