@@ -1,4 +1,4 @@
-//! PostgreSQL canonical schema definition (`postgres-canonical-v3`) and least-privilege setup.
+//! PostgreSQL canonical schema definition (`postgres-canonical-v2`) and least-privilege setup.
 
 use tokio_postgres::types::Type;
 
@@ -6,10 +6,10 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 3;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 2;
 
 /// Logical schema format label persisted in `store_metadata`.
-pub const CANONICAL_SCHEMA_LABEL: &str = "postgres-canonical-v3";
+pub const CANONICAL_SCHEMA_LABEL: &str = "postgres-canonical-v2";
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -47,7 +47,7 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all `postgres-canonical-v3` tables exist or creates them when absent.
+/// Verifies all `postgres-canonical-v2` tables exist or creates them when absent.
 ///
 /// Pre-provisioned least-privilege schemas owned by a separate role (where the
 /// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
@@ -81,6 +81,7 @@ pub(crate) async fn ensure_schema_initialized(
                 "unsupported schema_version {version}"
             )));
         }
+        add_mempool_certification_timestamps(pool, schema).await?;
         verify_required_tables_present(pool, schema).await?;
         initialize_standard_fee_table(pool, schema).await;
         return Ok(());
@@ -129,6 +130,41 @@ async fn initialize_standard_fee_table(pool: &PostgresClientPool, schema: &str) 
     }
 }
 
+/// Adds the mempool certification timestamp columns to a version 2 store
+/// created before they existed, when this role owns both tables.
+async fn add_mempool_certification_timestamps(
+    pool: &PostgresClientPool,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let owns_both = pool
+        .query_typed_opt(
+            "checking postgres mempool certification column ownership",
+            "SELECT COUNT(*) = 2 FROM pg_tables \
+             WHERE schemaname = $1 AND tablename IN ('store_metadata', 'mempool_writer_state') \
+               AND tableowner = current_user",
+            &[(&schema, Type::TEXT)],
+        )
+        .await?
+        .is_some_and(|row| row.get::<_, bool>(0));
+    if owns_both {
+        pool.batch_execute(
+            "adding postgres mempool certification timestamps",
+            &render_certification_timestamp_ddl(schema),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn render_certification_timestamp_ddl(schema: &str) -> String {
+    format!(
+        "ALTER TABLE {schema}.store_metadata ADD COLUMN IF NOT EXISTS \
+             visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(); \
+         ALTER TABLE {schema}.mempool_writer_state ADD COLUMN IF NOT EXISTS \
+             certification_lost_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();"
+    )
+}
+
 async fn verify_required_tables_present(
     pool: &PostgresClientPool,
     schema: &str,
@@ -170,9 +206,10 @@ async fn verify_required_tables_present(
         .await?
         .map(|row| row.get::<_, i64>(0));
     if certified_columns != Some(4) {
-        return Err(PostgresStoreError::admission(
-            "pre-created schema lacks mempool certification columns",
-        ));
+        return Err(PostgresStoreError::admission(format!(
+            "schema '{schema}' lacks mempool certification columns; as its owner run: {}",
+            render_certification_timestamp_ddl(schema)
+        )));
     }
     Ok(())
 }
