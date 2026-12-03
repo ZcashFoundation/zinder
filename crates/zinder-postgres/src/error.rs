@@ -29,6 +29,39 @@ pub fn redact_postgres_url(raw: &str) -> String {
     )
 }
 
+/// Why an admitted PostgreSQL snapshot can no longer serve its pinned tip.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum PostgresSnapshotInvalidation {
+    /// The observed store generation or readiness differs from admission.
+    #[error("canonical store generation changed or store is not ready")]
+    StoreGenerationChanged,
+    /// The pinned header is absent inside the published tip.
+    #[error("pinned tip height {} no longer present", .pinned_height.value())]
+    MissingTip {
+        /// Height of the pinned tip.
+        pinned_height: BlockHeight,
+    },
+    /// A reorg left the published tip below the pinned height.
+    #[error(
+        "published tip lowered to {} below pinned tip {}",
+        .published_height.value(),
+        .pinned_height.value()
+    )]
+    TipLowered {
+        /// Height of the pinned tip.
+        pinned_height: BlockHeight,
+        /// Lower published tip observed alongside the missing header.
+        published_height: BlockHeight,
+    },
+    /// A reorg replaced the block at the pinned height.
+    #[error("pinned tip block at height {} replaced by reorg", .pinned_height.value())]
+    TipReplaced {
+        /// Height of the pinned tip.
+        pinned_height: BlockHeight,
+    },
+}
+
 /// Failure initializing, writing, or reading the `PostgreSQL` + object-storage canonical store.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -137,13 +170,13 @@ pub enum PostgresStoreError {
         reason: String,
     },
 
-    /// An immutable snapshot's pinned epoch was invalidated or evicted under a concurrent reorg.
+    /// An immutable snapshot can no longer serve its pinned epoch.
     #[error("canonical snapshot at epoch {epoch_id} invalidated: {reason}")]
     SnapshotInvalidated {
         /// Epoch identifier originally captured by the snapshot.
         epoch_id: u64,
         /// Reason the snapshot can no longer serve consistent epoch reads.
-        reason: String,
+        reason: PostgresSnapshotInvalidation,
     },
 
     /// Store history begins above height 1, so missing lookups cannot prove absence.

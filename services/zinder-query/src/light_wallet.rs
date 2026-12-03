@@ -3,9 +3,10 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
-    TransactionBroadcastOutcome,
+    BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId, RawTransactionBytes,
+    SubtreeRootRange, TransactionBroadcastOutcome,
 };
+use zinder_postgres::{PostgresSnapshotInvalidation, PostgresStoreError};
 use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
 use zinder_store::BlockHashLookup;
 
@@ -349,6 +350,29 @@ impl LightWalletNodeQuery {
         }
     }
 
+    /// Resolves a tree-state hash selector against the request's captured reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::BlockNotInBestChain`] for unknown or displaced hashes
+    /// and [`QueryError::ChainEpochPinUnavailable`] if a reorg invalidates the reader.
+    pub async fn tree_state_height_by_hash(
+        reader: &ServedCanonicalReader,
+        hash: BlockHash,
+    ) -> Result<BlockHeight, QueryError> {
+        let lookup = reader
+            .block_hash_lookup(hash)
+            .await
+            .map_err(QueryError::canonical_read)
+            .map_err(tree_state_read_error)?;
+        match lookup {
+            BlockHashLookup::Resolved(id) => Ok(id.height),
+            BlockHashLookup::NotIndexed | BlockHashLookup::NotInBestChain => {
+                Err(QueryError::BlockNotInBestChain)
+            }
+        }
+    }
+
     /// Reads a stored or reconstructed frontier formatted for lightwalletd
     /// `GetTreeState`, reusing pre-encoded hex strings on `RocksDB` settled cache hits.
     pub async fn tree_state_hex(
@@ -375,10 +399,19 @@ impl LightWalletNodeQuery {
         reader: impl IntoArcServedReader,
         height: Option<BlockHeight>,
     ) -> Result<TreeState, QueryError> {
-        let mut reader = reader.into_arc_served_reader();
-        let Some(height) = height else {
-            return latest_checkpoint(reader.as_ref()).await;
-        };
+        let reader = reader.into_arc_served_reader();
+        match height {
+            Some(height) => self.tree_state_at(reader, height).await,
+            None => latest_checkpoint(reader.as_ref()).await,
+        }
+        .map_err(tree_state_read_error)
+    }
+
+    async fn tree_state_at(
+        &self,
+        mut reader: Arc<ServedCanonicalReader>,
+        height: BlockHeight,
+    ) -> Result<TreeState, QueryError> {
         let mut deadline = None;
         let mut carried = None;
         loop {
@@ -468,6 +501,36 @@ impl LightWalletNodeQuery {
             });
         }
         canonical_subtree_roots(reader.as_ref(), epoch, range).await
+    }
+}
+
+fn tree_state_read_error(error: QueryError) -> QueryError {
+    let QueryError::CanonicalStore(StorageReadError::ReaderInvalidated { source }) = &error else {
+        return error;
+    };
+    // Shared replays retain the original storage error in an Arc.
+    let source = if let Some(StorageReadError::ReaderInvalidated {
+        source: replay_source,
+    }) = source
+        .downcast_ref::<Arc<StorageReadError>>()
+        .map(Arc::as_ref)
+    {
+        replay_source
+    } else {
+        source
+    };
+    let Some(PostgresStoreError::SnapshotInvalidated {
+        epoch_id,
+        reason:
+            PostgresSnapshotInvalidation::TipReplaced { .. }
+            | PostgresSnapshotInvalidation::TipLowered { .. },
+    }) = source.downcast_ref()
+    else {
+        return error;
+    };
+    tracing::debug!(target: "zinder::query", %error, "tree-state read lost its pinned tip");
+    QueryError::ChainEpochPinUnavailable {
+        chain_epoch_id: ChainEpochId::new(*epoch_id),
     }
 }
 

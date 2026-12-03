@@ -23,7 +23,7 @@ mod writer_sql;
 pub use connection::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_STATEMENT_TIMEOUT, PostgresPoolConfig,
 };
-pub use error::{PostgresStoreError, redact_postgres_url};
+pub use error::{PostgresSnapshotInvalidation, PostgresStoreError, redact_postgres_url};
 pub use mempool::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolReader, PostgresMempoolReaderConfig,
     PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup,

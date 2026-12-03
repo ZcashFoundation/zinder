@@ -6,6 +6,7 @@ use zinder_core::{
     CompactBlockArtifact, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, SerializedBytesDigest, UnixTimestampMillis,
     encode_canonical_block_replay,
+    wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_bytes},
 };
 use zinder_postgres::{
     PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,
@@ -35,24 +36,7 @@ async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> R
     let network = schedule.network();
     let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-status");
     build_sparse_store(config, &schedule).await?;
-    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
-        PostgresReaderConfig::new(pool, blobs, network),
-    )
-    .await?;
-    let adapter = LightwalletdGrpcAdapter::for_light_wallet(
-        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresCanonicalReader::new(
-            snapshot,
-        ))),
-        ZebraJsonRpcSource::new(
-            network,
-            "http://127.0.0.1:1",
-            NodeAuth::None,
-            Duration::from_secs(2),
-        )?,
-        DEFAULT_TREE_STATE_REPLAY_WAIT,
-        DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-        ForwardedReadLimit::default(),
-    );
+    let adapter = open_adapter(pool, blobs, network).await?;
     assert_missing_target_header_unavailable(&client, &schema, &adapter).await?;
     assert_eq!(
         adapter
@@ -68,6 +52,263 @@ async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> R
         .await?;
     driver.abort();
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_hash_lookup_distinguishes_reorg_from_damage() -> Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_tree_state_hash_{}", std::process::id());
+    let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let segments = tempfile::tempdir()?;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let pool = PostgresPoolConfig::new(url.into(), &schema);
+    let schedule = one_upgrade_per_height()?;
+    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-hash");
+    build_sparse_store(config, &schedule).await?;
+    let adapter = open_adapter(pool, blobs, schedule.network()).await?;
+
+    let state = adapter
+        .get_tree_state(tree_state_request())
+        .await?
+        .into_inner();
+    let target_hash = decode_rpc_block_hash_hex(&state.hash)?;
+    assert_eq!(
+        adapter
+            .get_tree_state(tree_state_request_by_hash(target_hash))
+            .await?
+            .into_inner()
+            .height,
+        u64::from(TARGET_HEIGHT)
+    );
+    let unknown = tree_state_request_by_hash(BlockHash::from_bytes([0x99; 32]));
+    let refused = adapter
+        .get_tree_state(unknown)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("served tree state for an unknown hash"))?;
+    assert_eq!(refused.code(), Code::InvalidArgument, "{refused}");
+    assert_eq!(refused.message(), "block hash is not in the best chain");
+
+    let table = format!("{schema}.block_header");
+    client
+        .batch_execute(&format!(
+            "CREATE TEMP TABLE saved_tip_header AS SELECT * FROM {table} WHERE height = {TIP_HEIGHT};
+             DELETE FROM {table} WHERE height = {TIP_HEIGHT};"
+        ))
+        .await?;
+    assert_storage_unavailable(
+        adapter
+            .get_tree_state(tree_state_request_by_hash(target_hash))
+            .await,
+        "pinned tip height 102 no longer present",
+    )?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {table} SELECT * FROM saved_tip_header;
+             UPDATE {table} SET block_hash = decode(repeat('42', 32), 'hex') WHERE height = {TIP_HEIGHT};"
+        ))
+        .await?;
+    let reorg = adapter
+        .get_tree_state(tree_state_request_by_hash(target_hash))
+        .await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    driver.abort();
+    let status = reorg
+        .err()
+        .ok_or_else(|| eyre!("served tree state through a stale pin"))?;
+    assert_reorg_status(&status)
+}
+
+fn tree_state_request_by_hash(hash: BlockHash) -> Request<lightwalletd::BlockId> {
+    Request::new(lightwalletd::BlockId {
+        height: 0,
+        hash: encode_rpc_block_hash_bytes(hash).to_vec(),
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_reports_reorg_between_seed_and_replay_plan() -> Result<()> {
+    let status = rejected_tree_state_after_pin_change("replace", |schema| {
+        format!(
+            "UPDATE {schema}.block_header SET block_hash = decode(repeat('42', 32), 'hex')
+             WHERE height = {TIP_HEIGHT}"
+        )
+    })
+    .await?;
+    assert_reorg_status(&status)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_reports_reorg_when_published_tip_lowers() -> Result<()> {
+    let status = rejected_tree_state_after_pin_change("lower", |schema| {
+        format!(
+            "WITH removed AS (DELETE FROM {schema}.block_header WHERE height = {TIP_HEIGHT}
+                 RETURNING height)
+             UPDATE {schema}.store_metadata
+             SET visible_tip_height = {TARGET_HEIGHT}, visible_tip_hash = (
+                 SELECT block_hash FROM {schema}.block_header WHERE height = {TARGET_HEIGHT})
+             WHERE id = 1 AND EXISTS (SELECT FROM removed)"
+        )
+    })
+    .await?;
+    assert_reorg_status(&status)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_reports_missing_published_tip_as_storage_unavailable() -> Result<()> {
+    let status = rejected_tree_state_after_pin_change("missing", |schema| {
+        format!("DELETE FROM {schema}.block_header WHERE height = {TIP_HEIGHT}")
+    })
+    .await?;
+    assert_storage_unavailable(Err(status), "pinned tip height 102 no longer present")
+}
+
+async fn rejected_tree_state_after_pin_change(
+    label: &str,
+    change: impl FnOnce(&str) -> String,
+) -> Result<Status> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_tree_state_{label}_{}", std::process::id());
+    let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let segments = tempfile::tempdir()?;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let pool = PostgresPoolConfig::new(url.into(), &schema);
+    let schedule = one_upgrade_per_height()?;
+    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-reorg");
+    build_sparse_store(config, &schedule).await?;
+    let adapter = open_adapter(pool, blobs, schedule.network()).await?;
+    let replacement = lock_seed_read(&mut client, &schema).await?;
+    let statement = change(&schema);
+    let (outcome, changed) = tokio::join!(
+        adapter.get_tree_state(tree_state_request()),
+        change_tip_during_seed_read(replacement, &statement),
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    driver.abort();
+    changed?;
+    outcome
+        .err()
+        .ok_or_else(|| eyre!("served tree state after losing its replay pin"))
+}
+
+fn assert_reorg_status(status: &Status) -> Result<()> {
+    assert_eq!(status.code(), Code::Unavailable, "{status}");
+    assert_eq!(
+        status
+            .get_error_details()
+            .error_info()
+            .map(|detail| detail.reason.as_str()),
+        Some("SERVED_TIP_MISMATCH"),
+        "{status}",
+    );
+    let delay = status
+        .metadata()
+        .get("grpc-retry-pushback-ms")
+        .ok_or_else(|| eyre!("missing retry pushback: {status}"))?
+        .to_str()?
+        .parse::<u32>()?;
+    assert!((500..=1500).contains(&delay), "{delay}");
+    Ok(())
+}
+
+async fn change_tip_during_seed_read(
+    replacement: tokio_postgres::Transaction<'_>,
+    statement: &str,
+) -> Result<()> {
+    let pid: i32 = replacement
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = replacement
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
+                      AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&pid],
+                )
+                .await?
+                .get(0);
+            if waiting {
+                return Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    // The seed statement keeps its old snapshot when the commit releases the lock.
+    let changed = replacement.execute(statement, &[]).await?;
+    assert_eq!(changed, 1);
+    replacement.commit().await?;
+    Ok(())
+}
+
+async fn lock_seed_read<'a>(
+    client: &'a mut tokio_postgres::Client,
+    schema: &str,
+) -> Result<tokio_postgres::Transaction<'a>> {
+    // Pause the seed query after its statement has observed the pinned tip.
+    // The exact-height lookup reads no checkpoint row and never takes the lock.
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.tree_state_checkpoint RENAME TO replay_checkpoints;
+             CREATE FUNCTION {schema}.pause_seed(frontiers bytea) RETURNS bytea
+             LANGUAGE plpgsql VOLATILE AS $$
+             BEGIN
+                 PERFORM pg_advisory_xact_lock({seed_lock});
+                 RETURN frontiers;
+             END;
+             $$;
+             CREATE VIEW {schema}.tree_state_checkpoint AS
+                 SELECT height, block_hash, block_time,
+                        {schema}.pause_seed(frontiers_bytes) AS frontiers_bytes
+                 FROM {schema}.replay_checkpoints;",
+            seed_lock = std::process::id(),
+        ))
+        .await?;
+    let replacement = client.transaction().await?;
+    replacement
+        .query_one(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&i64::from(std::process::id())],
+        )
+        .await?;
+    Ok(replacement)
+}
+
+async fn open_adapter(
+    pool: PostgresPoolConfig,
+    blobs: Arc<dyn SegmentBlobStore>,
+    network: Network,
+) -> Result<LightwalletdGrpcAdapter<NodeBackedLightWallet>> {
+    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
+        PostgresReaderConfig::new(pool, blobs, network),
+    )
+    .await?;
+    Ok(LightwalletdGrpcAdapter::for_light_wallet(
+        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresCanonicalReader::new(
+            snapshot,
+        ))),
+        ZebraJsonRpcSource::new(
+            network,
+            "http://127.0.0.1:1",
+            NodeAuth::None,
+            Duration::from_secs(2),
+        )?,
+        DEFAULT_TREE_STATE_REPLAY_WAIT,
+        DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+        ForwardedReadLimit::default(),
+    ))
 }
 
 fn tree_state_request() -> Request<lightwalletd::BlockId> {

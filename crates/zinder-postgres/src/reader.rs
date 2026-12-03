@@ -30,7 +30,6 @@ use zinder_store::{
     TreeStateReplay, TreeStateReplayOutcome, decode_compact_block_artifact,
 };
 
-use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
     PersistedActivationJournal, decode_block_header_bytes, decode_canonical_replay_for_block,
@@ -53,6 +52,7 @@ use crate::reader_segments::{
     read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
+use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
 
 const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = usize::MAX;
 
@@ -2927,8 +2927,10 @@ fn snapshot_pin_sql(schema: &str) -> String {
     format!(
         "SELECT (SELECT block_hash FROM {schema}.block_header WHERE height = $1)
                     AS observed_tip_hash,
-                (SELECT {generation} FROM {schema}.store_metadata WHERE id = 1 AND ready)
-                    AS observed_store_generation"
+                {generation} AS observed_store_generation,
+                visible_tip_height AS published_tip_height
+         FROM (SELECT 1::smallint AS id) expected
+         LEFT JOIN {schema}.store_metadata metadata ON metadata.id = expected.id AND metadata.ready"
     )
 }
 
@@ -2951,16 +2953,29 @@ fn verify_observed_pin(row: Option<&Row>, pin: &SnapshotPin) -> Result<(), Postg
     if observed_generation != Some(pin.generation.as_ref()) {
         return Err(PostgresStoreError::SnapshotInvalidated {
             epoch_id: pin.epoch_id,
-            reason: "canonical store generation changed or store is not ready".to_owned(),
+            reason: PostgresSnapshotInvalidation::StoreGenerationChanged,
         });
     }
     let Some(observed) = row.and_then(|row| row.get("observed_tip_hash")) else {
+        let pinned_height = pin.tip.height;
+        let published_height =
+            row.and_then(|row| row.get::<_, Option<i64>>("published_tip_height"));
+        let reason = match published_height {
+            Some(height) if height < i64::from(pinned_height.value()) => {
+                PostgresSnapshotInvalidation::TipLowered {
+                    pinned_height,
+                    published_height: BlockHeight::new(i64_to_u32(
+                        height,
+                        ArtifactFamily::BlockHeader,
+                        "published_tip_height",
+                    )?),
+                }
+            }
+            _ => PostgresSnapshotInvalidation::MissingTip { pinned_height },
+        };
         return Err(PostgresStoreError::SnapshotInvalidated {
             epoch_id: pin.epoch_id,
-            reason: format!(
-                "pinned tip height {} no longer present",
-                pin.tip.height.value()
-            ),
+            reason,
         });
     };
     let observed_hash = BlockHash::from_bytes(slice_to_array32(
@@ -2971,10 +2986,9 @@ fn verify_observed_pin(row: Option<&Row>, pin: &SnapshotPin) -> Result<(), Postg
     if observed_hash != pin.tip.hash {
         return Err(PostgresStoreError::SnapshotInvalidated {
             epoch_id: pin.epoch_id,
-            reason: format!(
-                "pinned tip block at height {} replaced by reorg",
-                pin.tip.height.value()
-            ),
+            reason: PostgresSnapshotInvalidation::TipReplaced {
+                pinned_height: pin.tip.height,
+            },
         });
     }
     Ok(())

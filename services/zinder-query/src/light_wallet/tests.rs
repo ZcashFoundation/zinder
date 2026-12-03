@@ -5,7 +5,9 @@ use eyre::{Result, eyre};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use zinder_core::{BlockHeight, Network};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
-use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_testkit::{
+    ChainFixture, LogCapture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
+};
 
 use super::{LightWalletNodeQuery, TreeStateReplayLimit};
 use crate::{CanonicalReader as _, IntoArcServedReader as _, QueryError, RocksDbCanonicalReader};
@@ -163,7 +165,6 @@ async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> 
         .await?;
     assert_eq!(replayed.height, replay_height);
 
-    let height = Some(settled_height);
     assert!(
         query
             .replays
@@ -184,17 +185,44 @@ async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> 
         )
         .await?;
 
-    let typed = query.tree_state(Arc::clone(&captured), height).await;
+    assert_tree_state_refuses_replaced_pin(&query, captured, settled_height).await;
+    Ok(())
+}
+
+async fn assert_tree_state_refuses_replaced_pin(
+    query: &LightWalletNodeQuery,
+    captured: Arc<crate::ServedCanonicalReader>,
+    settled_height: BlockHeight,
+) {
+    let epoch = captured.chain_epoch().id;
+    let logs = LogCapture::install_for_target("zinder::query");
+    for read in [
+        query
+            .tree_state(Arc::clone(&captured), Some(settled_height))
+            .await,
+        query.tree_state(Arc::clone(&captured), None).await,
+    ] {
+        assert!(
+            matches!(
+                read,
+                Err(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if chain_epoch_id == epoch
+            ),
+            "{read:?}"
+        );
+    }
+    let hex = query.tree_state_hex(captured, Some(settled_height)).await;
     assert!(
-        typed.as_ref().is_err_and(QueryError::invalidates_reader),
-        "{typed:?}"
-    );
-    let hex = query.tree_state_hex(captured, height).await;
-    assert!(
-        hex.as_ref().is_err_and(QueryError::invalidates_reader),
+        matches!(
+            hex,
+            Err(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if chain_epoch_id == epoch
+        ),
         "{hex:?}"
     );
-    Ok(())
+    assert!(logs.any(|event| {
+        event
+            .field("error")
+            .is_some_and(|error| error.contains("replaced by reorg"))
+    }));
 }
 
 async fn open_postgres_tree_state_fixture(

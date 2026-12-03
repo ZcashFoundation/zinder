@@ -1249,18 +1249,11 @@ impl CompatBackend for NodeBackedLightWallet {
         reject_genesis_tree_state(block, reader.network())?;
         let height = match block {
             RequestedBlock::Height(height) => height,
-            RequestedBlock::Hash(hash) => match reader
-                .block_hash_lookup(hash)
-                .await
-                .map_err(storage_status)?
-            {
-                BlockHashLookup::Resolved(id) => id.height,
-                BlockHashLookup::NotIndexed | BlockHashLookup::NotInBestChain => {
-                    return Err(tree_state_block_lookup_status(
-                        &QueryError::BlockNotInBestChain,
-                    ));
-                }
-            },
+            RequestedBlock::Hash(hash) => {
+                LightWalletNodeQuery::tree_state_height_by_hash(&reader, hash)
+                    .await
+                    .map_err(|error| tree_state_block_lookup_status(&error))?
+            }
         };
         reject_future_tree_state_height(height, reader.chain_epoch().visible_tip_height)?;
         let state = adapter

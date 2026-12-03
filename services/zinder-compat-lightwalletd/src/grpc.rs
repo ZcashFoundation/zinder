@@ -871,7 +871,7 @@ fn tree_state_block_lookup_status(error: &QueryError) -> Status {
     if matches!(error, QueryError::BlockNotInBestChain) {
         return Status::invalid_argument("block hash is not in the best chain");
     }
-    status_from_query_error(error)
+    tree_state_status(error)
 }
 
 impl<QueryApi> LightwalletdGrpcAdapter<QueryApi>
@@ -1355,7 +1355,7 @@ where
         let tree_state = self
             .latest_tree_state_checkpoint_hex(None)
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(|error| tree_state_status(&error))?;
         lightwalletd_tree_state_from_hex(tree_state)
     }
 
@@ -2637,6 +2637,12 @@ fn standard_fee_response(
 /// way. Native `TreeStateAtHeight` keeps `RESOURCE_EXHAUSTED` with its typed
 /// reason.
 fn tree_state_status(error: &QueryError) -> Status {
+    if matches!(error, QueryError::ChainEpochPinUnavailable { .. }) {
+        return RetryPushback::Backoff.apply(zinder_proto::status_for_reason(
+            zinder_proto::v1::ops::ErrorReason::ServedTipMismatch,
+            format!("{error}; retry shortly"),
+        ));
+    }
     if matches!(error, QueryError::TreeStateReplayLimitReached { .. }) {
         return RetryPushback::Backoff
             .apply(Status::unavailable(format!("{error}; retry shortly")));
