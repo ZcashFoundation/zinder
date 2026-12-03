@@ -136,21 +136,41 @@ async fn add_mempool_certification_timestamps(
     pool: &PostgresClientPool,
     schema: &str,
 ) -> Result<(), PostgresStoreError> {
-    let owns_both = pool
+    // ALTER takes an ACCESS EXCLUSIVE lock even when the column exists, so
+    // only run it for a store that lacks a column, and bound the lock wait.
+    let missing_and_owned = pool
         .query_typed_opt(
-            "checking postgres mempool certification column ownership",
-            "SELECT COUNT(*) = 2 FROM pg_tables \
-             WHERE schemaname = $1 AND tablename IN ('store_metadata', 'mempool_writer_state') \
-               AND tableowner = current_user",
+            "checking postgres mempool certification columns",
+            "SELECT (SELECT COUNT(*) FROM pg_tables \
+                     WHERE schemaname = $1 \
+                       AND tablename IN ('store_metadata', 'mempool_writer_state') \
+                       AND tableowner = current_user) = 2 \
+                AND (SELECT COUNT(*) FROM pg_attribute \
+                     WHERE NOT attisdropped AND ( \
+                       (attrelid = to_regclass($1 || '.store_metadata') \
+                          AND attname = 'visible_tip_published_at') \
+                       OR (attrelid = to_regclass($1 || '.mempool_writer_state') \
+                          AND attname = 'certification_lost_at'))) < 2",
             &[(&schema, Type::TEXT)],
         )
         .await?
         .is_some_and(|row| row.get::<_, bool>(0));
-    if owns_both {
-        pool.batch_execute(
-            "adding postgres mempool certification timestamps",
-            &render_certification_timestamp_ddl(schema),
-        )
+    if missing_and_owned {
+        let ddl = format!(
+            "SET LOCAL lock_timeout = '5s'; {}",
+            render_certification_timestamp_ddl(schema)
+        );
+        pool.with_write_transaction("adding postgres mempool certification timestamps", |txn| {
+            Box::pin(async move {
+                txn.batch_execute(&ddl).await.map_err(|err| {
+                    PostgresStoreError::sql(
+                        "adding postgres mempool certification timestamps",
+                        &err,
+                    )
+                })?;
+                Ok((txn, ()))
+            })
+        })
         .await?;
     }
     Ok(())
