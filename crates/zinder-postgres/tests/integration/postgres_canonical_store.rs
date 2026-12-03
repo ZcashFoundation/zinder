@@ -836,7 +836,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
     )?;
 
     let mut builder = PostgresCanonicalBuilder::begin_construction(
-        env.writer_config("writer-reorg", 2, Duration::from_secs(30)),
+        env.writer_config("writer-reorg", 1, Duration::from_secs(30)),
         plan,
         CURSOR_AUTH_KEY,
     )
@@ -965,6 +965,8 @@ async fn verify_reorg_displaced_archive_and_cursor(
         old_snap.compact_block_by_hash(block4_hash).await,
         Err(PostgresStoreError::SnapshotInvalidated { .. })
     ));
+
+    assert_historical_ranges_invalidated(old_snap).await;
 
     let (new_snap, _) = reader.refresh_snapshot().await?;
     assert_eq!(
@@ -2162,6 +2164,94 @@ async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<
     assert_eq!(encoded_heights(first)?, vec![1]);
     assert_historical_plan_skips_sql(&env, &snap, request).await?;
     env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn reader_refresh_replaces_catalogs_after_store_rebuilds() -> Result<()> {
+    let env = PostgresTestEnv::setup("rebuild_catalog").await?;
+    let network = sample_regtest_upgrade_activations().network();
+    rebuild_catalog_fixture(&env, 8, 21, 2).await?;
+    let (reader, opening, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    assert_historical_range_hash(&opening, 21).await?;
+
+    for (tip, salt) in [(8, 21), (8, 22), (6, 23), (10, 24)] {
+        rebuild_catalog_fixture(&env, tip, salt, 1).await?;
+        let (snapshot, _) = reader.refresh_snapshot().await?;
+        assert_historical_range_hash(&snapshot, salt).await?;
+        assert_historical_ranges_invalidated(&opening).await;
+    }
+    env.cleanup().await
+}
+
+async fn rebuild_catalog_fixture(
+    env: &PostgresTestEnv,
+    tip: u32,
+    salt: u8,
+    segment_blocks: u32,
+) -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let blocks = build_synthetic_chain(activations.network(), tip, salt, false);
+    let last = blocks.last().ok_or_else(|| eyre!("missing fixture tip"))?;
+    let tip = BlockId::new(
+        last.facts.block_header.height,
+        last.facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("catalog-rebuild", segment_blocks, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let _ = builder
+        .finish_baseline(
+            tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn assert_historical_range_hash(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    salt: u8,
+) -> Result<()> {
+    let request = encoded_range_request(1, HeightOrder::Ascending);
+    let decoded = snapshot.compact_blocks_in_range(request.range).await?;
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].block_hash(), synthetic_hash(1, salt));
+    let encoded = snapshot
+        .encoded_compact_block_range_up_to(request, None)
+        .await?
+        .ok_or_else(|| eyre!("missing historical range"))?;
+    assert_eq!(encoded.first_link.block_hash, synthetic_hash(1, salt));
+    Ok(())
+}
+
+async fn assert_historical_ranges_invalidated(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+) {
+    let request = encoded_range_request(1, HeightOrder::Ascending);
+    assert!(matches!(
+        snapshot.compact_blocks_in_range(request.range).await,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+    assert!(matches!(
+        snapshot
+            .encoded_compact_block_range_up_to(request, None)
+            .await,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
 }
 
 async fn assert_historical_plan_skips_sql(

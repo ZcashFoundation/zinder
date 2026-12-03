@@ -228,6 +228,9 @@ impl<V> BoundedIndexLru<V> {
             }
             self.bytes += bytes;
             let _ = self.entries.put(key, Arc::clone(&entry));
+        } else {
+            tracing::debug!(target: "zinder::postgres", bytes, budget = self.budget,
+                "settled index exceeds its cache budget");
         }
         entry
     }
@@ -528,7 +531,8 @@ async fn read_blob_range(
             "settled segment range response length mismatch",
         ));
     }
-    Ok(bytes)
+    // A blob-store view can retain a larger allocation than its published range.
+    Ok(Bytes::copy_from_slice(&bytes))
 }
 
 type RangeKey = (SegmentBlobKey, u64, u64, usize);

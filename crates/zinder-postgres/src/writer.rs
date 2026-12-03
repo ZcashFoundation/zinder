@@ -2275,8 +2275,9 @@ async fn upsert_initial_metadata_txn(
              sequence_digest_version, sequence_block_count, sequence_digest, \
              oldest_retained_event_sequence, epoch_created_at_ms \
          ) VALUES ( \
-             1,'canonical',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0 \
+             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0 \
          ) ON CONFLICT (id) DO UPDATE SET \
+             canonical_identity = EXCLUDED.canonical_identity, \
              schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
              raw_blob_retention = EXCLUDED.raw_blob_retention, \
              reorg_window_blocks = EXCLUDED.reorg_window_blocks, \

@@ -632,8 +632,12 @@ transaction. Compact point and range reads use the overlap when it contains
 every requested height in the newest segment. Older heights and incomplete
 overlaps use the immutable segments. A read that crosses the boundary visits each height once.
 The reader appends newly sealed descriptors to its cached catalog when the
-sealed tip advances. Compact ranges strictly below the newest cached segment
-use that catalog without querying PostgreSQL.
+sealed tip advances. The reader reloads the catalog after a store rebuild,
+an epoch regression, or a discontinuity at the append boundary. Compact
+ranges strictly below the newest cached segment plan from that catalog after
+PostgreSQL confirms the snapshot's opening tip and store generation. Reopen
+the reader if the rebuild changes the cursor authentication key, which is
+also used by its mempool reader.
 
 Fresh construction stages only the blocks it may leave unsealed in
 `live_tail_block`. It seals every full segment chunk that ends at or below

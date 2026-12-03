@@ -203,16 +203,23 @@ pub async fn probe_ready_store_summary(
     ))
 }
 
+#[derive(Clone)]
 struct SettledSegmentCatalog {
+    generation: String,
+    epoch_id: u64,
     sealed_tip: i64,
-    descriptors: Vec<SettledSegmentDescriptor>,
+    cache_id: u64,
+    descriptors: Arc<[SettledSegmentDescriptor]>,
 }
 
 impl Default for SettledSegmentCatalog {
     fn default() -> Self {
         Self {
+            generation: String::new(),
+            epoch_id: 0,
             sealed_tip: -1,
-            descriptors: Vec::new(),
+            cache_id: NEXT_TAIL_CACHE_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            descriptors: Arc::default(),
         }
     }
 }
@@ -241,16 +248,11 @@ struct PostgresCanonicalShared {
     pool: PostgresClientPool,
     blob_store: Arc<dyn SegmentBlobStore>,
     index_cache: Arc<SegmentIndexCache>,
-    warmed_segment: Arc<tokio::sync::Mutex<i64>>,
+    warmed_segment: Arc<tokio::sync::Mutex<Option<(u64, i64)>>>,
     catalog: tokio::sync::Mutex<Arc<SettledSegmentCatalog>>,
-    tail_cache_store_id: u64,
     network: Network,
-    raw_blob_retention: RawBlobRetention,
     require_raw_blobs: bool,
     min_reorg_window_blocks: u32,
-    history_bounds: CanonicalHistoryBounds,
-    history_predecessor: CommitmentTreeCheckpoint,
-    history_predecessor_digest: [u8; 32],
     cursor_auth_key: [u8; 32],
 }
 
@@ -315,20 +317,19 @@ impl PostgresCanonicalReader {
             pool,
             blob_store: config.blob_store,
             index_cache: Arc::new(SegmentIndexCache::new(config.index_cache_entries)),
-            warmed_segment: Arc::new(tokio::sync::Mutex::new(-1)),
+            warmed_segment: Arc::default(),
             catalog: tokio::sync::Mutex::new(Arc::clone(&init.catalog)),
-            tail_cache_store_id: NEXT_TAIL_CACHE_STORE_ID.fetch_add(1, Ordering::Relaxed),
             network: config.expected_network,
-            raw_blob_retention: init.raw_blob_retention,
             require_raw_blobs: config.require_raw_blobs,
             min_reorg_window_blocks: config.min_reorg_window_blocks,
-            history_bounds: init.history_bounds,
-            history_predecessor: init.history_predecessor,
-            history_predecessor_digest: init.history_predecessor_digest,
             cursor_auth_key: init.cursor_auth_key,
         });
         let snapshot = PostgresCanonicalSnapshot {
             catalog: init.catalog,
+            history_predecessor_digest: init.history_predecessor_digest,
+            history_predecessor: Arc::new(init.history_predecessor),
+            history_bounds: init.history_bounds,
+            raw_blob_retention: init.raw_blob_retention,
             shared: Arc::clone(&shared),
             chain_epoch: init.fence_status.epoch,
             event_fence: init.fence_status.fence,
@@ -368,12 +369,19 @@ impl PostgresCanonicalReader {
                 state.reorg_window_blocks, self.shared.min_reorg_window_blocks
             )));
         }
-        if state.catalog.sealed_tip >= catalog.sealed_tip {
-            *catalog = Arc::clone(&state.catalog);
+        if state.cursor_auth_key != self.shared.cursor_auth_key {
+            return Err(PostgresStoreError::admission(
+                "store cursor authentication key changed while the reader was open",
+            ));
         }
+        *catalog = Arc::clone(&state.catalog);
         drop(catalog);
         let snapshot = PostgresCanonicalSnapshot {
             catalog: state.catalog,
+            history_predecessor_digest: state.history_predecessor_digest,
+            history_predecessor: Arc::new(state.history_predecessor),
+            history_bounds: state.history_bounds,
+            raw_blob_retention: state.raw_blob_retention,
             shared: Arc::clone(&self.shared),
             chain_epoch: state.fence_status.epoch,
             event_fence: state.fence_status.fence,
@@ -400,6 +408,10 @@ impl PostgresCanonicalReader {
 pub struct PostgresCanonicalSnapshot {
     shared: Arc<PostgresCanonicalShared>,
     catalog: Arc<SettledSegmentCatalog>,
+    raw_blob_retention: RawBlobRetention,
+    history_bounds: CanonicalHistoryBounds,
+    history_predecessor: Arc<CommitmentTreeCheckpoint>,
+    history_predecessor_digest: [u8; 32],
     chain_epoch: ChainEpoch,
     event_fence: CanonicalEventFence,
     activation_schedule: Option<CanonicalActivationSchedule>,
@@ -422,7 +434,7 @@ impl PostgresCanonicalSnapshot {
     /// Returns the retained raw-blob storage policy.
     #[must_use]
     pub fn raw_blob_retention(&self) -> RawBlobRetention {
-        self.shared.raw_blob_retention
+        self.raw_blob_retention
     }
 
     /// Returns the immutable canonical event fence captured with this snapshot.
@@ -488,13 +500,13 @@ impl PostgresCanonicalSnapshot {
     /// Returns retained canonical height bounds.
     #[must_use]
     pub fn history_bounds(&self) -> CanonicalHistoryBounds {
-        self.shared.history_bounds
+        self.history_bounds
     }
 
     /// Returns the history predecessor sequence digest when present.
     #[must_use]
     pub fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
-        Some(self.shared.history_predecessor_digest)
+        Some(self.history_predecessor_digest)
     }
 
     /// Reads an admitted historical [`ChainEpoch`] by `epoch_id` if still retained.
@@ -744,7 +756,7 @@ impl PostgresCanonicalSnapshot {
         max_bytes: usize,
     ) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
         if range.start > range.end
-            || range.start < self.shared.history_bounds.first_available_height()
+            || range.start < self.history_bounds.first_available_height()
             || range.end > self.chain_epoch.visible_tip_height
         {
             return Err(PostgresStoreError::ArtifactUnavailable {
@@ -809,7 +821,7 @@ impl PostgresCanonicalSnapshot {
             return Ok(None);
         }
         let range = request.range;
-        if range.start < self.shared.history_bounds.first_available_height()
+        if range.start < self.history_bounds.first_available_height()
             || range.end > self.chain_epoch.visible_tip_height
         {
             return Err(PostgresStoreError::ArtifactUnavailable {
@@ -853,7 +865,7 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<BlockBlobArtifact>, PostgresStoreError> {
-        if self.shared.raw_blob_retention == RawBlobRetention::None
+        if self.raw_blob_retention == RawBlobRetention::None
             || !self.height_in_retained_window(height)
         {
             return Ok(None);
@@ -870,10 +882,10 @@ impl PostgresCanonicalSnapshot {
         range: BlockHeightRange,
     ) -> Result<Vec<Option<BlockBlobArtifact>>, PostgresStoreError> {
         let len = range.into_iter().len();
-        if self.shared.raw_blob_retention == RawBlobRetention::None || range.start > range.end {
+        if self.raw_blob_retention == RawBlobRetention::None || range.start > range.end {
             return Ok(vec![None; len]);
         }
-        let first = self.shared.history_bounds.first_available_height();
+        let first = self.history_bounds.first_available_height();
         let tip = self.chain_epoch.visible_tip_height;
         let overlap_start = range.start.max(first);
         let overlap_end = range.end.min(tip);
@@ -972,8 +984,8 @@ impl PostgresCanonicalSnapshot {
         if transaction_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let first_h = self.shared.history_bounds.first_available_height().value();
-        let raw_retention = self.shared.raw_blob_retention;
+        let first_h = self.history_bounds.first_available_height().value();
+        let raw_retention = self.raw_blob_retention;
         let (mut map, segs) = self.load_mined_transaction_rows(transaction_ids).await?;
         let mut results = Vec::with_capacity(transaction_ids.len());
         for &txid in transaction_ids {
@@ -1012,7 +1024,7 @@ impl PostgresCanonicalSnapshot {
         let pinned_tip = self.pinned_tip();
         let pinned_epoch = self.chain_epoch.id.value();
         let tip_i64 = i64::from(pinned_tip.height.value());
-        let raw_retention = self.shared.raw_blob_retention;
+        let raw_retention = self.raw_blob_retention;
         let ids_raw: Vec<[u8; 32]> = transaction_ids
             .iter()
             .copied()
@@ -1129,7 +1141,7 @@ impl PostgresCanonicalSnapshot {
             },
             None => Err(PostgresStoreError::ArtifactUnavailable {
                 family: ArtifactFamily::TransactionLocation,
-                height: self.shared.history_bounds.first_available_height(),
+                height: self.history_bounds.first_available_height(),
             }),
         }
     }
@@ -1164,7 +1176,7 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<ServedTreeState>, PostgresStoreError> {
-        let pred_h = self.shared.history_predecessor.block_id.height;
+        let pred_h = self.history_predecessor.block_id.height;
         if height < pred_h || height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
@@ -1188,7 +1200,7 @@ impl PostgresCanonicalSnapshot {
 
         let cp_opt = match row_opt {
             Some(cp) => Some(cp),
-            None if height == pred_h => Some(self.shared.history_predecessor.clone()),
+            None if height == pred_h => Some(self.history_predecessor.as_ref().clone()),
             None => None,
         };
         cp_opt
@@ -1218,7 +1230,7 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<TreeStateLookup>, PostgresStoreError> {
-        let pred_h = self.shared.history_predecessor.block_id.height.value();
+        let pred_h = self.history_predecessor.block_id.height.value();
         if height.value() < pred_h || height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
@@ -1260,7 +1272,7 @@ impl PostgresCanonicalSnapshot {
             return Err(PostgresStoreError::Cancelled);
         }
         let target_h = replay.height();
-        let pred_h = self.shared.history_predecessor.block_id.height.value();
+        let pred_h = self.history_predecessor.block_id.height.value();
         if target_h.value() < pred_h || target_h > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
@@ -1421,7 +1433,7 @@ impl PostgresCanonicalSnapshot {
         let pinned_tip = self.pinned_tip();
         let pinned_epoch = self.chain_epoch.id.value();
         let tip_i64 = i64::from(pinned_tip.height.value());
-        let first_h = self.shared.history_bounds.first_available_height().value();
+        let first_h = self.history_bounds.first_available_height().value();
         let ids_raw: Vec<[u8; 32]> = transaction_ids
             .iter()
             .copied()
@@ -1590,7 +1602,7 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pinned_tip = self.pinned_tip();
         let pinned_epoch = self.chain_epoch.id.value();
-        let first = self.shared.history_bounds.first_available_height();
+        let first = self.history_bounds.first_available_height();
         let overlap_start = range.start.max(first);
         let overlap_end = range.end.min(pinned_tip.height);
         let mut out = vec![None; len];
@@ -1882,14 +1894,31 @@ impl PostgresCanonicalSnapshot {
     }
 
     async fn check_pin(&self) -> Result<(), PostgresStoreError> {
-        self.read_pinned("checking cached live tail pin", "SELECT 1", &[])
+        let schema = self.schema();
+        let generation = store_generation_sql(schema);
+        let sql = format!(
+            "SELECT {generation} AS store_generation FROM {schema}.store_metadata
+             WHERE id = 1 AND ready"
+        );
+        let rows = self
+            .read_pinned("checking cached compact block pin", &sql, &[])
             .await?;
+        if rows
+            .first()
+            .and_then(|row| row.get::<_, Option<&str>>("store_generation"))
+            != Some(self.catalog.generation.as_str())
+        {
+            return Err(PostgresStoreError::SnapshotInvalidated {
+                epoch_id: self.chain_epoch.id.value(),
+                reason: "canonical store generation changed".to_owned(),
+            });
+        }
         Ok(())
     }
 
     fn tail_cache_key(&self, height: BlockHeight) -> TailCacheKey {
         TailCacheKey {
-            store_id: self.shared.tail_cache_store_id,
+            store_id: self.catalog.cache_id,
             epoch: self.chain_epoch.id,
             tip_hash: self.pinned_tip().hash,
             height,
@@ -1943,13 +1972,14 @@ impl PostgresCanonicalSnapshot {
         let Ok(mut warmed) = Arc::clone(&self.shared.warmed_segment).try_lock_owned() else {
             return;
         };
-        if *warmed >= sealed_tip {
+        let cache_id = self.catalog.cache_id;
+        if warmed.is_some_and(|(id, height)| id == cache_id && height >= sealed_tip) {
             return;
         }
         let snapshot = self.clone();
         tokio::spawn(async move {
             match snapshot.warm_segment_indexes(sealed_tip).await {
-                Ok(()) => *warmed = sealed_tip,
+                Ok(()) => *warmed = Some((cache_id, sealed_tip)),
                 Err(err) => tracing::debug!(
                     target: "zinder::postgres", error = %err, "settled index prewarm failed"
                 ),
@@ -1997,6 +2027,7 @@ impl PostgresCanonicalSnapshot {
         if let CompactReadTarget::Range(range) = target
             && let Some(plan) = self.catalog.historical_plan(range)
         {
+            self.check_pin().await?;
             return Ok((Some(range.start), plan));
         }
         self.query_compact_read_plan(target).await
@@ -2095,7 +2126,7 @@ impl PostgresCanonicalSnapshot {
     }
 
     fn height_in_retained_window(&self, height: BlockHeight) -> bool {
-        height.value() >= self.shared.history_bounds.first_available_height().value()
+        height.value() >= self.history_bounds.first_available_height().value()
             && height <= self.chain_epoch.visible_tip_height
     }
 
@@ -2113,7 +2144,7 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<CommitmentTreeCheckpoint>, PostgresStoreError> {
-        let pred_cp = self.shared.history_predecessor.clone();
+        let pred_cp = self.history_predecessor.as_ref().clone();
         if height < pred_cp.block_id.height {
             return Ok(None);
         }
@@ -2348,6 +2379,16 @@ struct AdmittedStoreState {
     fence_status: PostgresWriterFenceStatus,
 }
 
+fn store_generation_sql(schema: &str) -> String {
+    // Epoch 1 is immutable and recreated at publication. Its transaction ID
+    // distinguishes rebuilds by older writers that do not rotate the identity.
+    format!(
+        "canonical_identity || ':' || (
+            SELECT xmin::text FROM {schema}.chain_epoch WHERE epoch_id = 1
+        )"
+    )
+}
+
 async fn load_admitted_state(
     pool: &PostgresClientPool,
     schema: &str,
@@ -2359,6 +2400,7 @@ async fn load_admitted_state(
     pool.with_read_transaction("reading postgres canonical admission state", move |txn| {
         let catalog = catalog.clone();
         Box::pin(async move {
+            let generation = store_generation_sql(&schema_owned);
             let meta_sql = format!(
                 "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
                         history_first_height, history_predecessor_height, history_predecessor_hash, \
@@ -2371,7 +2413,7 @@ async fn load_admitted_state(
                         sequence_digest_version, sequence_block_count, sequence_digest, \
                         history_predecessor_timestamp, history_predecessor_seed, \
                         (SELECT COALESCE(MAX(end_height), -1) FROM {schema_owned}.settled_segment_catalog) \
-                            AS sealed_tip \
+                            AS sealed_tip, {generation} AS store_generation \
                  FROM {schema_owned}.store_metadata WHERE id = 1"
             );
             let (row_opt, fence) = tokio::try_join!(
@@ -2390,7 +2432,15 @@ async fn load_admitted_state(
             let sealed_tip = row.get("sealed_tip");
             let mut state = build_admitted_store_state(decoded, fence, sealed_tip);
             if state.ready && let Some(catalog) = catalog {
-                state.catalog = refresh_segment_catalog(&txn, &schema_owned, catalog, sealed_tip).await?;
+                let generation: Option<String> = row.get("store_generation");
+                let generation = generation.ok_or_else(|| PostgresStoreError::corrupt(
+                    ArtifactFamily::BlockHeader, "READY store has no construction epoch",
+                ))?;
+                state.catalog = refresh_segment_catalog(&txn, &schema_owned, catalog, CatalogObservation {
+                    generation,
+                    epoch_id: state.fence_status.epoch.id.value(),
+                    sealed_tip,
+                }).await?;
             }
             Ok((txn, state))
         })
@@ -2398,44 +2448,73 @@ async fn load_admitted_state(
     .await
 }
 
+struct CatalogObservation {
+    generation: String,
+    epoch_id: u64,
+    sealed_tip: i64,
+}
+
 async fn refresh_segment_catalog(
     txn: &Transaction<'_>,
     schema: &str,
     catalog: Arc<SettledSegmentCatalog>,
-    sealed_tip: i64,
+    observed: CatalogObservation,
 ) -> Result<Arc<SettledSegmentCatalog>, PostgresStoreError> {
-    match sealed_tip.cmp(&catalog.sealed_tip) {
-        std::cmp::Ordering::Equal => return Ok(catalog),
-        std::cmp::Ordering::Less => {
-            let end = catalog
-                .descriptors
-                .partition_point(|desc| i64::from(desc.end_height.value()) <= sealed_tip);
-            return Ok(Arc::new(SettledSegmentCatalog {
-                sealed_tip,
-                descriptors: catalog.descriptors[..end].to_vec(),
-            }));
-        }
-        std::cmp::Ordering::Greater => {}
+    let same_store =
+        observed.generation == catalog.generation && observed.epoch_id >= catalog.epoch_id;
+    if same_store && observed.sealed_tip == catalog.sealed_tip {
+        return if observed.epoch_id == catalog.epoch_id {
+            Ok(catalog)
+        } else {
+            Ok(Arc::new(SettledSegmentCatalog {
+                epoch_id: observed.epoch_id,
+                ..(*catalog).clone()
+            }))
+        };
     }
+
+    let mut refresh = SettledSegmentCatalog {
+        generation: observed.generation,
+        epoch_id: observed.epoch_id,
+        sealed_tip: observed.sealed_tip,
+        ..SettledSegmentCatalog::default()
+    };
+    if same_store && observed.sealed_tip > catalog.sealed_tip {
+        let appended =
+            read_catalog_rows(txn, schema, catalog.sealed_tip, observed.sealed_tip).await?;
+        if let Some(first) = appended.first()
+            && catalog.descriptors.last().is_none_or(|last| {
+                last.end_height.value().checked_add(1) == Some(first.start_height.value())
+            })
+        {
+            let mut descriptors = catalog.descriptors.to_vec();
+            descriptors.extend(appended);
+            refresh.descriptors = descriptors.into();
+            refresh.cache_id = catalog.cache_id;
+            return Ok(Arc::new(refresh));
+        }
+    }
+    refresh.descriptors = read_catalog_rows(txn, schema, -1, observed.sealed_tip)
+        .await?
+        .into();
+    Ok(Arc::new(refresh))
+}
+
+async fn read_catalog_rows(
+    txn: &Transaction<'_>,
+    schema: &str,
+    after: i64,
+    through: i64,
+) -> Result<Vec<SettledSegmentDescriptor>, PostgresStoreError> {
     let sql = format!(
         "SELECT {SEGMENT_DESCRIPTOR_COLUMNS} FROM {schema}.settled_segment_catalog
          WHERE end_height > $1 AND end_height <= $2 ORDER BY start_height"
     );
     let rows = txn
-        .query_typed(
-            &sql,
-            &[(&catalog.sealed_tip, Type::INT8), (&sealed_tip, Type::INT8)],
-        )
+        .query_typed(&sql, &[(&after, Type::INT8), (&through, Type::INT8)])
         .await
         .map_err(|err| PostgresStoreError::sql("refreshing settled segment catalog", &err))?;
-    let mut descriptors = catalog.descriptors.clone();
-    for row in &rows {
-        descriptors.push(parse_segment_descriptor_row(row)?);
-    }
-    Ok(Arc::new(SettledSegmentCatalog {
-        sealed_tip,
-        descriptors,
-    }))
+    rows.iter().map(parse_segment_descriptor_row).collect()
 }
 
 struct DecodedAdmittedMetadata {

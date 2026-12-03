@@ -944,6 +944,26 @@ mod tests {
             .await?;
         assert_eq!(backend_pid(&pid), backend_pid(&reused));
         assert_eq!(reused[0].get::<_, &str>(1), "off");
+        let rejected_setup = PostgresClientPool::read_typed_in_pipeline(
+            pool.acquire().await?,
+            "checking pipeline setup rejection",
+            "SELECT 1",
+            &[],
+            u64::from(u32::MAX),
+        )
+        .await;
+        assert!(
+            matches!(rejected_setup, Err(PostgresStoreError::Sql { code: Some(code), .. }) if code == "22023")
+        );
+        let after_setup_failure = pool
+            .query_typed(
+                "checking failed setup cleanup",
+                "SELECT pg_backend_pid(), current_setting('transaction_read_only')",
+                &[],
+            )
+            .await?;
+        assert_eq!(backend_pid(&pid), backend_pid(&after_setup_failure));
+        assert_eq!(after_setup_failure[0].get::<_, &str>(1), "off");
         Ok(())
     }
 
