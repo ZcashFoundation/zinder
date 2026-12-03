@@ -221,13 +221,13 @@ opt-level = 3
 [profile.dev.package.pasta_curves]
 opt-level = 3
 
-# TEST PROTOTYPE ONLY (lazy curve-point decoding measurement): the upstream
-# trusted-scope drafts ported onto the pinned releases. `cargo deny` rejects
-# these local path sources by design; never merge this section.
-#   sapling-crypto 0.9.0 + zcash/sapling-crypto#231 (ab57c42e60)
-#   orchard 0.16.0 + zcash/orchard#579 (81b2cb3083)
-#   reddsa 0.6.1 + ZcashFoundation/reddsa#304 (fd523f893c)
+# Draft only: lazy curve-point decoding from the upstream trusted-scope drafts,
+# which carry the pinned releases plus one opt-in scope each. `cargo deny`
+# rejects these git sources until the changes ship in releases Zebra adopts.
+#   sapling-crypto 0.9.0 + zcash/sapling-crypto#231
+#   orchard 0.16.0 + zcash/orchard#579
+#   reddsa 0.6.1 + ZcashFoundation/reddsa#304
 [patch.crates-io]
-sapling-crypto = { path = ".tmp/upstream/sapling-crypto" }
-orchard = { path = ".tmp/upstream/orchard" }
-reddsa = { path = ".tmp/upstream/reddsa" }
+sapling-crypto = { git = "https://github.com/zcash/sapling-crypto", rev = "ab57c42e60f5339574595b477fdb62a27e9c2c32" }
+orchard = { git = "https://github.com/zcash/orchard", rev = "81b2cb30834661e6f539553c37ec60aebadcc873" }
+reddsa = { git = "https://github.com/ZcashFoundation/reddsa", rev = "fd523f893c621c98e4806dacf6782bd1a0fea598" }
