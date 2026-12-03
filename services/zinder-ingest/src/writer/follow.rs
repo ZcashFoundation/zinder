@@ -90,6 +90,13 @@ pub struct CanonicalFollowConfig {
     pub retained_history_check_interval: Option<Duration>,
 }
 
+impl CanonicalFollowConfig {
+    pub(crate) fn target_height_reached(&self, visible_height: BlockHeight) -> bool {
+        self.target_height
+            .is_some_and(|target| visible_height >= target)
+    }
+}
+
 /// Default for [`CanonicalFollowConfig::max_replacement_bytes`]: 2 GiB, room
 /// for a full reorg window of blocks well above the Mainnet average size.
 pub const DEFAULT_MAX_REPLACEMENT_BYTES: NonZeroU64 =
@@ -749,8 +756,7 @@ where
         )?;
         if follower
             .config
-            .target_height
-            .is_some_and(|target| store.event_fence().visible_tip().height >= target)
+            .target_height_reached(store.event_fence().visible_tip().height)
         {
             let visible_tip = store.event_fence().visible_tip();
             follower.set_follow_readiness(visible_tip, None);

@@ -1048,6 +1048,7 @@ fn log_canonical_writer_start(
         schema_version = zinder_store::CANONICAL_STORE_SCHEMA_VERSION,
         raw_blob_retention = %writer_config.raw_blob_retention,
         reorg_window_blocks = writer_config.reorg_window_blocks,
+        tree_hashing_workers = writer_config.construction.pipeline_limits.tree_hashing_workers.get(),
         tree_state_checkpoint_selection = ?writer_config.tree_state_checkpoint_selection,
         checkpoint_height = ?writer_config.checkpoint_height.map(BlockHeight::value),
         target_height = ?writer_config.follow.target_height.map(BlockHeight::value),

@@ -1079,6 +1079,87 @@ async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() ->
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn releasing_writer_leases_allows_immediate_takeover_and_ignores_stale_terms() -> Result<()> {
+    let env = PostgresTestEnv::setup("lease_release").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let writer = build_fee_test_writer(&env).await?;
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let open = |owner| {
+        PostgresCanonicalWriter::open_ready(
+            env.writer_config(owner, 2, Duration::from_secs(60)),
+            activations.network(),
+            RawBlobRetention::None,
+            reorg,
+            &activations,
+        )
+    };
+    let current = open("fee-test").await?;
+    let _mempool = current.open_mempool_writer().await?;
+    writer.release_lease().await?;
+    current.renew_lease().await?;
+    let term = current.lease_term();
+    current.release_lease().await?;
+    let (_, _, fence_status) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    assert!(!fence_status.lease_active);
+    assert_eq!(fence_status.lease_term, Some(term));
+    let successor = open("successor").await?;
+    assert!(successor.lease_term() > term);
+    let _mempool = successor.open_mempool_writer().await?;
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
+    let env = PostgresTestEnv::setup("truncate_reset").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let blocks = build_synthetic_chain(activations.network(), 2, 1, false);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let config = env.writer_config("first", 2, Duration::from_secs(60));
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(config, plan.clone(), CURSOR_AUTH_KEY).await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    builder.release_lease().await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let trigger_schema = &env.schema_name;
+    client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {trigger_schema}.reject_delete() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'construction reset must truncate'; END $$;
+             CREATE TRIGGER reject_delete BEFORE DELETE ON {trigger_schema}.block_header
+             FOR EACH STATEMENT EXECUTE FUNCTION {trigger_schema}.reject_delete();"
+        ))
+        .await?;
+
+    let config = env.writer_config("restart", 2, Duration::from_secs(60));
+    let restarted =
+        PostgresCanonicalBuilder::begin_construction(config, plan, CURSOR_AUTH_KEY).await?;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
+            .await?,
+        0
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block")
+            .await?,
+        0
+    );
+    restarted.release_lease().await?;
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn mempool_writer_and_reader_enforce_byte_cap_and_heartbeat_liveness() -> Result<()> {
     const {
         assert!(DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES >= 3_670_016);
@@ -1684,7 +1765,7 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
     let env = PostgresTestEnv::setup("buffered_sealing").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 9, 11, false);
+    let mut blocks = build_synthetic_chain(network, 10, 11, false);
     let blk4_id = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
     let blk5_id = BlockId::new(BlockHeight::new(5), blocks[4].facts.block_header.block_hash);
     let initial: Vec<_> = blocks.drain(0..3).collect();
@@ -1700,9 +1781,9 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
         build_buffered_sealing_baseline(&env, &activations, initial, tip3, settled2).await?;
     assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
 
-    let [blk4, blk5, blk6, blk7, blk8, blk9]: [_; 6] = blocks
+    let [blk4, blk5, blk6, blk7, blk8, blk9, blk10]: [_; 7] = blocks
         .try_into()
-        .map_err(|_| eyre!("expected 6 remaining synthetic blocks"))?;
+        .map_err(|_| eyre!("expected 7 remaining synthetic blocks"))?;
     for (idx, (blk, settled_id)) in [(blk4, tip3), (blk5, blk4_id)].into_iter().enumerate() {
         let ts = 1_700_000_001_000 + u64::try_from(idx)? * 1_000;
         writer
@@ -1746,15 +1827,13 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
     assert_eq!(reopened.sequence_digest().block_count(), 5);
     assert_buffered_settled_state(&env, network, 2, 4, 6).await?;
     assert_overlap_point_reads(&env, network, blk5_id).await?;
-    Box::pin(advance_overlap(
+    Box::pin(advance_overlap_with_blocked_prune(
+        &env,
         &mut reopened,
         &activations,
-        [blk7, blk8, blk9],
+        [blk7, blk8, blk9, blk10],
     ))
     .await?;
-    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(8));
-    assert_overlap_pruned_and_falls_back(&env, network).await?;
-
     env.cleanup().await
 }
 
@@ -1767,13 +1846,13 @@ async fn assert_overlap_pruned_and_falls_back(
             .await?,
         6,
     );
-    assert_buffered_settled_state(env, network, 3, 4, 9).await?;
+    assert_buffered_settled_state(env, network, 3, 5, 10).await?;
     let removed = env.count_query(
         "WITH removed AS (DELETE FROM {schema}.live_tail_block WHERE height = 7 RETURNING height)
          SELECT COUNT(*) FROM removed",
     ).await?;
     assert_eq!(removed, 1);
-    assert_buffered_settled_state(env, network, 3, 3, 9).await?;
+    assert_buffered_settled_state(env, network, 3, 4, 10).await?;
 
     Ok(())
 }
@@ -1810,16 +1889,27 @@ async fn assert_overlap_point_reads(
     Ok(())
 }
 
-async fn advance_overlap(
+async fn advance_overlap_with_blocked_prune(
+    env: &PostgresTestEnv,
     writer: &mut PostgresCanonicalWriter,
     activations: &NetworkUpgradeActivations,
-    blocks: [CanonicalBuildBlock; 3],
+    [blk7, blk8, blk9, blk10]: [CanonicalBuildBlock; 4],
 ) -> Result<()> {
-    let mut settled = BlockId::new(
-        BlockHeight::new(6),
-        blocks[0].facts.block_header.parent_hash,
-    );
-    for block in blocks {
+    let (mut client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    lock.query_one(
+        &format!(
+            "SELECT height FROM {}.live_tail_block WHERE height = 3 FOR UPDATE",
+            env.schema_name
+        ),
+        &[],
+    )
+    .await?;
+
+    let mut settled = BlockId::new(BlockHeight::new(6), blk7.facts.block_header.parent_hash);
+    for block in [blk7, blk8, blk9] {
         let header = &block.facts.block_header;
         let next = BlockId::new(header.height, header.block_hash);
         writer
@@ -1837,7 +1927,24 @@ async fn advance_overlap(
             .await?;
         settled = next;
     }
-    Ok(())
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(8));
+    let network = activations.network();
+    assert_buffered_settled_state(env, network, 3, 7, 9).await?;
+    lock.rollback().await?;
+    driver.abort();
+
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: blk10,
+                subtree_roots: Vec::new(),
+                settled_tip: settled,
+                created_at: UnixTimestampMillis::new(1_700_000_005_000),
+            },
+            activations,
+        )
+        .await?;
+    assert_overlap_pruned_and_falls_back(env, network).await
 }
 
 async fn build_buffered_sealing_baseline(

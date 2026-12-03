@@ -188,7 +188,7 @@ pub(crate) async fn run_postgres_ingest(
         (params.readiness, params.cancel),
     )
     .await;
-    let writer = match admission {
+    let mut writer = match admission {
         Ok(writer) => writer,
         Err(CanonicalWriterError::Cancelled) => return (Ok(()), None),
         Err(error) => return (Err(error), None),
@@ -201,7 +201,10 @@ pub(crate) async fn run_postgres_ingest(
             params.cancel.clone(),
         )
     });
-    let outcome = Box::pin(run_postgres_live_loop(writer, params)).await;
+    let outcome = Box::pin(run_postgres_live_loop(&mut writer, params)).await;
+    if let Err(error) = writer.release_lease().await {
+        tracing::warn!(%error, "could not release PostgreSQL writer leases");
+    }
     (outcome, monitor_handle)
 }
 
@@ -237,7 +240,7 @@ fn resolve_postgres_writer_config(
 }
 
 async fn run_postgres_live_loop(
-    mut writer: PostgresCanonicalWriter,
+    writer: &mut PostgresCanonicalWriter,
     params: PostgresRunParams<'_>,
 ) -> Result<(), CanonicalWriterError> {
     let mempool_writer = writer.open_mempool_writer().await?;
@@ -277,7 +280,7 @@ async fn run_postgres_live_loop(
         follow_cfg.request_timeout,
     );
     let follow = follow_postgres_writer(
-        &mut writer,
+        writer,
         params.nodes,
         follow_cfg,
         (
@@ -529,7 +532,7 @@ async fn construct_postgres_baseline(
     .await?;
 
     let progress = ConstructionProgress::start(&range.build_plan, Some(readiness.clone()));
-    let stream_outcome = stream_fresh_canonical_block_batches(
+    let streamed = stream_fresh_canonical_block_batches(
         ConstructionBatchStreamInput {
             build_plan: &range.build_plan,
             source: nodes,
@@ -552,7 +555,16 @@ async fn construct_postgres_baseline(
             })
         },
     )
-    .await?;
+    .await;
+    let stream_outcome = match streamed {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if let Err(release_error) = builder.release_lease().await {
+                tracing::warn!(%release_error, "could not release PostgreSQL construction lease");
+            }
+            return Err(error);
+        }
+    };
 
     publish_postgres_baseline(
         builder,
@@ -636,6 +648,9 @@ async fn follow_postgres_writer(
     ),
 ) -> Result<(), CanonicalFollowError> {
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    if postgres_target_reached(writer, &config, readiness, epoch_tx) {
+        return Ok(());
+    }
     observe_postgres_failover_fence(writer, config.node_failover.as_ref());
     let mut state = PostgresFollowState {
         tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
@@ -645,6 +660,9 @@ async fn follow_postgres_writer(
         next_event_retention_check: TokioInstant::now(),
     };
     while !cancel.is_cancelled() {
+        if postgres_target_reached(writer, &config, readiness, epoch_tx) {
+            return Ok(());
+        }
         maybe_prune_postgres_events(writer, &config, &mut state.next_event_retention_check).await?;
         if state.last_lease_renewal.elapsed() >= state.lease_renew_interval {
             writer.renew_lease().await?;
@@ -684,6 +702,20 @@ async fn follow_postgres_writer(
         }
     }
     Ok(())
+}
+
+fn postgres_target_reached(
+    writer: &PostgresCanonicalWriter,
+    config: &crate::CanonicalFollowConfig,
+    readiness: &ComposedReadiness,
+    epoch_tx: &watch::Sender<ChainEpoch>,
+) -> bool {
+    let visible_tip = writer.event_fence().visible_tip();
+    if config.target_height_reached(visible_tip.height) {
+        publish_postgres_follow_epoch(writer, None, config, readiness, epoch_tx);
+        return true;
+    }
+    false
 }
 
 async fn maybe_prune_postgres_events(
@@ -731,7 +763,7 @@ async fn step_postgres_follow_iteration(
             (observed_tip, None),
         )
         .await?;
-        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
         state.last_lease_renewal = Instant::now();
         return Ok(true);
     }
@@ -739,7 +771,7 @@ async fn step_postgres_follow_iteration(
         target.min(observed_tip.height)
     });
     if effective_target <= visible_tip.height {
-        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
         return wait_postgres_tip_or_cancel(
             writer,
             config.poll_interval,
@@ -769,7 +801,7 @@ async fn step_postgres_follow_iteration(
             (observed_tip, Some(source_block)),
         )
         .await?;
-        publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
         state.last_lease_renewal = Instant::now();
         return Ok(true);
     }
@@ -799,7 +831,7 @@ fn observe_postgres_failover_fence(
 
 fn publish_postgres_follow_epoch(
     writer: &PostgresCanonicalWriter,
-    observed_tip: BlockId,
+    observed_tip: Option<BlockId>,
     config: &crate::CanonicalFollowConfig,
     readiness: &ComposedReadiness,
     epoch_tx: &watch::Sender<ChainEpoch>,
@@ -812,7 +844,7 @@ fn publish_postgres_follow_epoch(
     let _ = epoch_tx.send(updated_epoch);
     let ready_state = follow_readiness(
         writer.event_fence().visible_tip(),
-        Some(observed_tip),
+        observed_tip,
         config.lag_threshold_blocks,
         config.mempool_ready_gate.as_ref(),
     );
@@ -918,7 +950,7 @@ async fn commit_postgres_live_append(
         .await?;
     state.tip_checkpoint = source_checkpoint;
     state.last_lease_renewal = Instant::now();
-    publish_postgres_follow_epoch(writer, observed_tip, config, readiness, epoch_tx);
+    publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
     Ok(())
 }
 
