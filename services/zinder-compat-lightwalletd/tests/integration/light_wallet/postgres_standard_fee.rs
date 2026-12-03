@@ -90,11 +90,9 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
     assert_eq!(read().await?.fee_zat, 2500);
     assert_eq!(node.requests_for("getstandardfee")?.len(), node_calls);
 
-    client
-        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await?;
+    let dropped = zinder_testkit::postgres::drop_test_schema(&client, &schema).await;
     driver.abort();
-    Ok(())
+    dropped.map_err(Into::into)
 }
 
 async fn fee_adapter(

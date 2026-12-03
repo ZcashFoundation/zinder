@@ -152,6 +152,7 @@ junit = { path = "target/nextest/perf.xml" }
 default-filter = """
 test(/^integration::postgres::/)
 | test(/^integration::postgres_canonical_store::/)
+| (package(=zinder-ingest) & test(/^runtime::postgres_ingest_tests::/))
 | test(=integration::light_wallet::postgres_standard_fee::postgres_standard_fee_uses_only_a_current_publication)
 | test(=integration::light_wallet::postgres_tree_state::postgres_tree_state_reports_replay_damage_as_storage_unavailable)
 | (package(=zinder-postgres) & (
@@ -159,6 +160,9 @@ test(/^integration::postgres::/)
     | test(=connection::tests::read_uses_backend_timeout_or_transaction_guard)
     | test(=connection::tests::sqlstate_40001_is_retryable_on_reads)
     | test(=connection::tests::delayed_checkout_preserves_postgres_statement_timeout)
+    | test(=writer::tests::prune_budget_starts_after_waiting_for_the_fence)
+    | test(=writer::tests::prune_rejects_a_lease_that_expired_after_locking_the_fence)
+    | test(=writer::tests::prune_preserves_the_configured_statement_timeout)
   ))
 """
 slow-timeout = { period = "60s", terminate-after = 1 }

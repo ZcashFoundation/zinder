@@ -626,11 +626,21 @@ readers, to compare it with RocksDB on the same captured corpus. It is benchmark
 The [storage benchmark environment](../../deploy/storage-benchmark.md) and
 `deploy/bench/docker-compose.storage-benchmark.yml` run it.
 
-When a live append seals new segments, PostgreSQL keeps the newest sealed
-span in `live_tail_block` and prunes rows older than that span in the same
-transaction. Compact point and range reads use the overlap when it contains
-every requested height in the newest segment. Older heights and incomplete
-overlaps use the immutable segments. A read that crosses the boundary visits each height once.
+When a live append seals new segments, PostgreSQL commits the segment catalog
+with the new epoch. It keeps the newest sealed span in `live_tail_block` and
+prunes older rows in separate transactions of up to 256 rows. The writer skips
+locked rows and retries them on a later append. The five-second cleanup budget
+starts after the writer locks and verifies its fence. The lock wait is
+limited to four seconds. The prune holds the lock without renewing the
+lease. PostgreSQL rechecks the lease during each
+delete and limits the statement to the configured timeout, two seconds, or
+the remaining lease and cleanup budget, whichever is shortest. A delete
+timeout halves the batch and allows one smaller retry when at least 100 ms
+of cleanup time remains. Eight consecutive full deletes taking at most
+250 ms each increase the batch size by one row.
+Compact point and range reads use the overlap when it contains every requested
+height in the newest segment. Older heights and incomplete overlaps use the
+immutable segments. A read that crosses the boundary visits each height once.
 
 Fresh construction stages only the blocks it may leave unsealed in
 `live_tail_block`. It seals every full segment chunk that ends at or below
@@ -644,10 +654,24 @@ batch, or publication at the latest, because publication joins the running
 seal before it seals the staged tail. Once a seal has failed, or a call was
 cancelled while it waited on one, the builder refuses further batches and
 publication. Chunk boundaries, segment bytes, and catalog rows
-match staged sealing. Construction transactions commit with
-`synchronous_commit = off`, because a store that is not ready is rebuilt from
-empty tables, and the synchronous ready commit flushes every earlier commit
-before readers see the store.
+match staged sealing.
+
+Construction truncates the canonical tables and resets
+the build metadata in one transaction, with a five-second lock timeout and a
+two-minute statement timeout for the reset. Under the writer fence, the
+reset checks the stored network, schema version, and READY flag before it
+changes any rows. A separate writer role needs the `TRUNCATE` privilege on
+those tables, which the reset checks before issuing the command. Construction
+batch writes and overlapping seal catalog commits use `synchronous_commit = off`.
+The synchronous ready commit flushes every earlier commit before readers see
+the store.
+
+On orderly shutdown or when ingest reaches its target height, the writer stops
+the mempool worker and attempts to release both leases within three seconds,
+which outlasts the server-side timeout of an abandoned cleanup delete.
+A construction builder stops its in-flight seal before releasing its lease. If
+the writer future is dropped, its mempool task is aborted and any remaining
+leases expire at their recorded deadlines.
 
 Each PostgreSQL reader shares a 32 MiB FIFO cache of verified segment byte
 ranges across its snapshots. Concurrent fills of the same object range share

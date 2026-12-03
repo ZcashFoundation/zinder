@@ -13,7 +13,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | `services/zinder-bench/tests/integration/postgres.rs` | `ci-postgres` | A fresh, disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, and `zinder-ingest` | `ci-postgres` | A fresh, disposable PostgreSQL database | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -95,16 +95,18 @@ network. The `proto breaking` job runs all three before comparing contracts.
 
 ### PostgreSQL gate
 
-The URL must name a fresh database, because the test leaves its schema in
-place and then checks that reuse is rejected. Connect as a superuser: the
-tier creates and drops a temporary role to check that a run refuses a role
-that cannot list `pg_wal` or run `CHECKPOINT`.
+The direct PostgreSQL gate covers the benchmark, canonical store,
+lightwalletd compatibility, and ingest lifecycle. Use a fresh database for
+each run because the benchmark leaves schemas in place to verify that reuse
+is rejected. Connect as a superuser so the tier can create and drop temporary
+roles for the privilege checks.
 [Storage benchmark environment](../../deploy/storage-benchmark.md#run-the-postgresql-driver-integration-gate)
 shows how to start and remove that database.
 
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
-  cargo nextest run -p zinder-bench --profile=ci-postgres --run-ignored=all
+  cargo nextest run --profile=ci-postgres --run-ignored=all \
+    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest)'
 ```
 
 Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
@@ -112,10 +114,12 @@ Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
 readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL`
 to that pooler's admin console (database `pgbouncer`, a user in
 `admin_users`). A pooled run needs the admin console to confirm that every
-reader connects through the pooler and to record its settings. CI runs the gate three times: against PostgreSQL
-18 directly, against PostgreSQL 18 through `PgBouncer`, and against
-PostgreSQL 17 directly. A separate PostgreSQL 18 invocation runs the
-`zinder-query` regression for tree-state cache reads after a reorg.
+reader connects through the pooler and to record its settings. CI runs the
+four-package selection against PostgreSQL 18 directly. It also runs the
+`zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
+PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
+invocation runs the `zinder-query` regression for tree-state cache reads
+after a reorg.
 
 ### Heavy probes
 

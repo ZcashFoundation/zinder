@@ -130,6 +130,11 @@ impl InFlightSeal {
         self.handle.is_finished()
     }
 
+    pub(super) async fn abort(mut self) {
+        self.handle.abort();
+        let _ = (&mut self.handle).await;
+    }
+
     pub(super) async fn join(mut self) -> Result<MemorySealOutcome, PostgresStoreError> {
         (&mut self.handle)
             .await
