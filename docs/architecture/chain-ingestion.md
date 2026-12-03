@@ -63,6 +63,14 @@ them in order. For a JSON-RPC `getblock` batch, each requested ID must appear
 once in the reply. A short reply or a repeated ID causes ingest to report
 `SourceProtocolMismatch` for the batch before assigning any reply to a height.
 
+Preparing a block parses it with Zebra's block codec. The coinbase height,
+header hash, parent hash, and time must match what the node reported, and the
+transaction IDs must hash to the header's Merkle root with no ID repeated.
+Construction, following, and reorg replacement share this preparation, so a
+block that fails it stops ingest before any write. For version 5 and later
+transactions the Merkle root commits to the transaction ID, which leaves out
+signatures and proofs (ZIP 244).
+
 Ingest rebuilds the note commitment trees from the blocks. It stores
 tree-state checkpoints at the heights the
 [construction checkpoint policy](#tree-state-densification) selects, including

@@ -68,7 +68,8 @@ use zinder_store::{
 };
 use zinder_testkit::{
     P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey,
-    ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, sample_regtest_upgrade_activations,
+    ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, recompute_block_merkle_root,
+    sample_regtest_upgrade_activations,
 };
 
 use crate::common::regtest_activation_records;
@@ -160,7 +161,11 @@ pub(super) fn regtest_chain_blocks_with_sapling_transfers(
             block_bytes = with_sapling_transfer(&block_bytes, height_num)?;
         }
         let height = BlockHeight::new(height_num);
-        let block = SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, block_bytes)?;
+        let block = SourceBlock::from_raw_block_bytes(
+            Network::ZcashRegtest,
+            height,
+            recompute_block_merkle_root(&block_bytes)?,
+        )?;
         parent_hash = block.hash;
         blocks_by_height.insert(height, block.clone());
         ordered_blocks.push(block);

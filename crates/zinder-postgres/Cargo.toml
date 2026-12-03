@@ -13,6 +13,7 @@ publish.workspace = true
 
 [dependencies]
 bytes.workspace = true
+metrics.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
 rustls.workspace = true

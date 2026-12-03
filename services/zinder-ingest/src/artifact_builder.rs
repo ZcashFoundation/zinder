@@ -1,6 +1,7 @@
 //! Deterministic source-block artifact builders.
 
 use std::{
+    collections::HashSet,
     fmt,
     io::{Cursor, Read as _},
     sync::Arc,
@@ -18,7 +19,9 @@ use zebra_chain::{
         CompactSizeMessage, SerializationError, TrustedPreallocate, ZcashDeserializeInto,
         ZcashSerialize as _,
     },
-    transaction::{MIN_TRANSPARENT_TX_SIZE, Transaction as ZebraTransaction},
+    transaction::{
+        Hash as ZebraTransactionHash, MIN_TRANSPARENT_TX_SIZE, Transaction as ZebraTransaction,
+    },
     transparent::Input as ZebraTransparentInput,
 };
 use zinder_core::{
@@ -29,7 +32,10 @@ use zinder_core::{
     CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput,
     CompactTransparentOutput, NetworkUpgradeActivations, SerializedBytesDigest, ShieldedProtocol,
     TransactionBlobArtifact, TransactionId, TransactionLocation, encode_canonical_block_replay,
-    wire::{derive_lightwalletd_compact_fee, encode_rpc_block_hash_hex},
+    wire::{
+        derive_lightwalletd_compact_fee, encode_internal_transaction_id, encode_rpc_block_hash_hex,
+        encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex,
+    },
 };
 use zinder_source::{SourceBlock, transaction_public_fact_set_from_parsed};
 use zinder_store::RawBlobRetention;
@@ -103,6 +109,22 @@ pub enum CanonicalBlockConstructionError {
     /// Parsed block is missing the coinbase height.
     #[error("parsed block is missing coinbase height")]
     ParsedBlockMissingCoinbaseHeight,
+
+    /// The block's transaction IDs do not hash to its header Merkle root.
+    #[error("transaction Merkle root {computed} does not match header Merkle root {header}")]
+    TransactionMerkleRootMismatch {
+        /// Merkle root the block header commits to, in RPC byte order.
+        header: String,
+        /// Merkle root of the block's transaction IDs, in RPC byte order.
+        computed: String,
+    },
+
+    /// The block lists one transaction ID more than once.
+    #[error("block lists transaction {transaction_id} more than once")]
+    DuplicateTransactionId {
+        /// Repeated transaction ID, in RPC byte order.
+        transaction_id: String,
+    },
 
     /// Parsed block field disagrees with the source-supplied value.
     #[error("parsed {field} {actual} does not match source {field} {expected}")]
@@ -373,6 +395,9 @@ pub(crate) fn prepare_canonical_block_for_retention(
             activations,
             raw_blob_retention.retains_transaction_blobs(),
         )
+    })?;
+    measure_canonical_construction_stage("merkle_root_validation", || {
+        validate_transaction_merkle_root(&parsed_block.header, &prepared_transactions.facts)
     })?;
     let (compact_transactions, tree_size_additions) =
         measure_canonical_construction_stage("compact_artifacts", || {
@@ -818,6 +843,51 @@ fn validate_parsed_block_identity(
     Ok(())
 }
 
+/// Checks that the block's transaction IDs hash to its header Merkle root.
+///
+/// For version 5 and later transactions the root commits to the transaction
+/// ID, which excludes authorizing data (ZIP-244). The Bitcoin-inherited tree
+/// pairs an unpaired last node with itself, so repeating trailing
+/// transactions can keep the root (CVE-2012-2459). Like Zebra's block
+/// verifier, preparation therefore also rejects a repeated transaction ID.
+fn validate_transaction_merkle_root(
+    header: &ZebraBlockHeader,
+    transactions: &[CanonicalTransactionFacts],
+) -> Result<(), CanonicalBlockConstructionError> {
+    // zebra-chain's root computation indexes the first leaf. Identity
+    // validation has already required a coinbase transaction.
+    if transactions.is_empty() {
+        return Err(CanonicalBlockConstructionError::ParsedBlockMissingCoinbaseHeight);
+    }
+    let computed: ZebraMerkleRoot = transactions
+        .iter()
+        .map(|transaction| {
+            ZebraTransactionHash(encode_internal_transaction_id(
+                transaction.public_facts.transaction_id,
+            ))
+        })
+        .collect();
+    if computed != header.merkle_root {
+        return Err(
+            CanonicalBlockConstructionError::TransactionMerkleRootMismatch {
+                header: encode_rpc_merkle_root_hex(header.merkle_root.0),
+                computed: encode_rpc_merkle_root_hex(computed.0),
+            },
+        );
+    }
+
+    let mut transaction_ids = HashSet::with_capacity(transactions.len());
+    for transaction in transactions {
+        let transaction_id = transaction.public_facts.transaction_id;
+        if !transaction_ids.insert(transaction_id) {
+            return Err(CanonicalBlockConstructionError::DuplicateTransactionId {
+                transaction_id: encode_rpc_transaction_id_hex(transaction_id),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn compact_transactions(
     parsed_block: &ZebraBlock,
     canonical_transactions: &[CanonicalTransactionFacts],
@@ -1009,7 +1079,15 @@ fn format_block_hash(bytes: [u8; 32]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, io::Cursor};
+    use std::{
+        collections::BTreeSet,
+        error::Error,
+        io::Cursor,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use proptest::{
         arbitrary::any,
@@ -1023,7 +1101,8 @@ mod tests {
         ZcashSerialize,
     };
     use zinder_core::{
-        BlockHeight, CompactShieldedAction, CompactTransactionData, Network, TransactionId,
+        BlockHeight, CompactShieldedAction, CompactTransactionData, Network,
+        NetworkUpgradeActivations, TransactionId, wire::decode_zinder_native_chain_name,
     };
     use zinder_source::SourceBlock;
     use zinder_testkit::sample_regtest_upgrade_activations;
@@ -1031,10 +1110,10 @@ mod tests {
     use super::{
         COMPACT_NOTE_CIPHERTEXT_PREFIX_LEN, CanonicalBlockConstructionError, CommitmentTreeSizes,
         CompactTransaction, MAX_BLOCK_BYTES, MIN_TRANSPARENT_TX_SIZE, ParsedSourceBlock,
-        RawBlobPolicy, ShieldedProtocol, TransactionByteLayout, ZebraBlock, ZebraTransaction,
-        compact_note_ciphertext_prefix, compact_transaction_has_payload, parse_source_block,
-        prepare_canonical_block, prepare_canonical_transactions_from_parsed,
-        validate_transaction_byte_layout,
+        RawBlobPolicy, ShieldedProtocol, TransactionByteLayout, ZebraBlock, ZebraMerkleRoot,
+        ZebraTransaction, compact_note_ciphertext_prefix, compact_transaction_has_payload,
+        parse_source_block, prepare_canonical_block, prepare_canonical_transactions_from_parsed,
+        validate_transaction_byte_layout, validate_transaction_merkle_root,
     };
 
     #[test]
@@ -1534,6 +1613,216 @@ mod tests {
                 block_byte_count,
             }) if block_byte_count == raw_block_bytes.len()
         ));
+        Ok(())
+    }
+
+    /// A block fixture at the network and height its capture records, with
+    /// an activation table for that network.
+    fn recorded_source_block(
+        fixture_json: &str,
+    ) -> Result<(SourceBlock, NetworkUpgradeActivations), Box<dyn Error>> {
+        let fixture: Value = serde_json::from_str(fixture_json)?;
+        let network = decode_zinder_native_chain_name(
+            fixture
+                .get("network")
+                .and_then(Value::as_str)
+                .ok_or("fixture network is missing")?,
+        )?;
+        let height = fixture
+            .get("height")
+            .and_then(Value::as_u64)
+            .ok_or("fixture height is missing")?;
+        let activations = if network == Network::ZcashRegtest {
+            sample_regtest_upgrade_activations()
+        } else {
+            NetworkUpgradeActivations::empty(network)
+        };
+        let source_block = SourceBlock::from_raw_block_bytes(
+            network,
+            BlockHeight::new(u32::try_from(height)?),
+            fixture_block_bytes(fixture_json)?,
+        )?;
+        Ok((source_block, activations))
+    }
+
+    fn parsed_fixture_block(source_block: &SourceBlock) -> Result<ZebraBlock, Box<dyn Error>> {
+        Ok(ZebraBlock::zcash_deserialize(&mut Cursor::new(
+            &source_block.raw_block_bytes,
+        ))?)
+    }
+
+    /// Prepares a fixture block whose transactions `edit` changed under the
+    /// original header, and returns the preparation error.
+    fn rejection_of_edited_block(
+        fixture_json: &str,
+        edit: impl FnOnce(&mut Vec<Arc<ZebraTransaction>>),
+    ) -> Result<CanonicalBlockConstructionError, Box<dyn Error>> {
+        let (mut source_block, activations) = recorded_source_block(fixture_json)?;
+        let mut block = parsed_fixture_block(&source_block)?;
+        edit(&mut block.transactions);
+        source_block.raw_block_bytes = block.zcash_serialize_to_vec()?;
+        prepare_canonical_block(&source_block, &activations, RawBlobPolicy::None)
+            .err()
+            .ok_or_else(|| "a block with edited transactions was prepared".into())
+    }
+
+    fn is_merkle_root_mismatch(error: &CanonicalBlockConstructionError) -> bool {
+        matches!(
+            error,
+            CanonicalBlockConstructionError::TransactionMerkleRootMismatch { .. }
+        )
+    }
+
+    #[test]
+    fn every_fixture_block_commits_to_its_transaction_ids() -> Result<(), Box<dyn Error>> {
+        let mut covered_versions = BTreeSet::new();
+        for fixture_json in BLOCK_FIXTURES {
+            let (source_block, activations) = recorded_source_block(fixture_json)?;
+            let prepared =
+                prepare_canonical_block(&source_block, &activations, RawBlobPolicy::None)?;
+            let block = parsed_fixture_block(&source_block)?;
+            validate_transaction_merkle_root(&block.header, &prepared.facts.transactions)?;
+            covered_versions.extend(block.transactions.iter().map(|tx| tx.version()));
+        }
+        assert_eq!(covered_versions, BTreeSet::from([1, 2, 4, 5, 6]));
+        Ok(())
+    }
+
+    #[test]
+    fn reordered_or_dropped_transactions_fail_the_header_merkle_root() -> Result<(), Box<dyn Error>>
+    {
+        // Mainnet block 419202 holds four version-4 transactions and Zakura
+        // block 132 three version-6 transactions.
+        for fixture_json in [BLOCK_FIXTURES[1], BLOCK_FIXTURES[7]] {
+            let swapped = rejection_of_edited_block(fixture_json, |transactions| {
+                transactions.swap(1, 2);
+            })?;
+            assert!(is_merkle_root_mismatch(&swapped), "{swapped}");
+            let dropped = rejection_of_edited_block(fixture_json, |transactions| {
+                transactions.pop();
+            })?;
+            assert!(is_merkle_root_mismatch(&dropped), "{dropped}");
+        }
+        // Mainnet block 396 without its version-2 JoinSplit transaction.
+        let dropped = rejection_of_edited_block(BLOCK_FIXTURES[0], |transactions| {
+            transactions.pop();
+        })?;
+        assert!(is_merkle_root_mismatch(&dropped), "{dropped}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_last_transaction_keeps_the_merkle_root_but_is_rejected()
+    -> Result<(), Box<dyn Error>> {
+        // The third of three transactions pairs with itself, so appending a
+        // copy of it keeps the header Merkle root (CVE-2012-2459).
+        let fixture_json = BLOCK_FIXTURES[7];
+        let (source_block, _) = recorded_source_block(fixture_json)?;
+        let block = parsed_fixture_block(&source_block)?;
+        let mut repeated = block.transactions.clone();
+        repeated.extend(block.transactions.last().cloned());
+        assert_eq!(
+            repeated.iter().collect::<ZebraMerkleRoot>(),
+            block.header.merkle_root
+        );
+
+        let error = rejection_of_edited_block(fixture_json, |transactions| {
+            transactions.extend(transactions.last().cloned());
+        })?;
+        assert!(
+            matches!(
+                error,
+                CanonicalBlockConstructionError::DuplicateTransactionId { .. }
+            ),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn altering_a_version_5_or_6_transaction_id_byte_fails_the_merkle_root()
+    -> Result<(), Box<dyn Error>> {
+        // The lock time follows the version, version group ID, and consensus
+        // branch ID, and ZIP-244 commits to it in the transaction ID.
+        const LOCK_TIME_OFFSET: usize = 12;
+        for fixture_json in [BLOCK_FIXTURES[3], BLOCK_FIXTURES[5], BLOCK_FIXTURES[7]] {
+            let (mut source_block, activations) = recorded_source_block(fixture_json)?;
+            let parsed = parse_source_block(&source_block)?;
+            let last_transaction = parsed
+                .block
+                .transactions
+                .last()
+                .ok_or("fixture block has no transactions")?;
+            assert!(last_transaction.version() >= 5);
+            let last_transaction_size = *parsed
+                .transaction_layout
+                .transaction_sizes
+                .last()
+                .ok_or("fixture block has no transactions")?;
+            let lock_time_byte =
+                source_block.raw_block_bytes.len() - last_transaction_size + LOCK_TIME_OFFSET;
+            source_block.raw_block_bytes[lock_time_byte] ^= 1;
+
+            let error = prepare_canonical_block(&source_block, &activations, RawBlobPolicy::None)
+                .err()
+                .ok_or("a block with an altered lock time was prepared")?;
+            assert!(is_merkle_root_mismatch(&error), "{error}");
+        }
+        Ok(())
+    }
+
+    /// Before version 5 the transaction ID hashes every transaction byte,
+    /// so a block whose flipped transaction byte still parses fails its
+    /// header Merkle root.
+    #[test]
+    fn flipping_a_pre_version_5_transaction_byte_never_prepares() -> Result<(), Box<dyn Error>> {
+        let blocks = [BLOCK_FIXTURES[0], BLOCK_FIXTURES[1]]
+            .into_iter()
+            .map(|fixture_json| {
+                let (source_block, activations) = recorded_source_block(fixture_json)?;
+                let first_transaction_offset = parse_source_block(&source_block)?
+                    .transaction_layout
+                    .first_transaction_offset;
+                Ok((source_block, activations, first_transaction_offset))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let merkle_root_mismatches = AtomicUsize::new(0);
+        let config = Config {
+            cases: 512,
+            failure_persistence: None,
+            ..Config::default()
+        };
+        let rng = TestRng::deterministic_rng(config.rng_algorithm);
+        let mut runner = TestRunner::new_with_rng(config, rng);
+        runner
+            .run(
+                &(0..blocks.len(), any::<usize>(), 0_u8..8),
+                |(block_index, at, bit)| {
+                    let (source_block, activations, first_transaction_offset) =
+                        &blocks[block_index];
+                    let mut source_block = source_block.clone();
+                    let transaction_byte_count =
+                        source_block.raw_block_bytes.len() - first_transaction_offset;
+                    let at = first_transaction_offset + at % transaction_byte_count;
+                    source_block.raw_block_bytes[at] ^= 1 << bit;
+                    match prepare_canonical_block(&source_block, activations, RawBlobPolicy::None) {
+                        Ok(_) => Err(TestCaseError::fail(format!(
+                            "flipping bit {bit} of byte {at} kept the block valid"
+                        ))),
+                        Err(error) => {
+                            if is_merkle_root_mismatch(&error) {
+                                merkle_root_mismatches.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(())
+                        }
+                    }
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(
+            merkle_root_mismatches.load(Ordering::Relaxed) >= 64,
+            "too few flipped blocks parsed to reach the Merkle root check"
+        );
         Ok(())
     }
 

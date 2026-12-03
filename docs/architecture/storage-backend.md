@@ -635,7 +635,15 @@ overlaps use the immutable segments. A read that crosses the boundary visits eac
 Fresh construction stages only the blocks it may leave unsealed in
 `live_tail_block`. It seals every full segment chunk that ends at or below
 `build tip − reorg window` from the blocks it holds in memory, so those blocks
-never pass through the table. Chunk boundaries, segment bytes, and catalog rows
+never pass through the table, and it encodes their `live_tail_block` columns
+only for the blocks it stages. One chunk at a time is encoded, uploaded, and
+recorded in the segment catalog on a task that runs while later batches load,
+so at most one more chunk waits in memory. Each catalog row commits after its
+blobs upload and after the previous chunk's row. A failed seal fails a later
+batch, or publication at the latest, because publication joins the running
+seal before it seals the staged tail. Once a seal has failed, or a call was
+cancelled while it waited on one, the builder refuses further batches and
+publication. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing. Construction transactions commit with
 `synchronous_commit = off`, because a store that is not ready is rebuilt from
 empty tables, and the synchronous ready commit flushes every earlier commit
