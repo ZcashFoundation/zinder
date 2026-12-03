@@ -195,7 +195,7 @@ pub trait CapabilityDescriptor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "remote"))]
 mod tests {
     use super::*;
 
