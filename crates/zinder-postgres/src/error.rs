@@ -114,6 +114,13 @@ pub enum PostgresStoreError {
         schema: String,
     },
 
+    /// Construction found a published baseline after acquiring the writer lease.
+    #[error("postgres canonical store in schema '{schema}' is already READY")]
+    StoreAlreadyReady {
+        /// Target PostgreSQL schema name.
+        schema: String,
+    },
+
     /// Store metadata or schedule disagrees with caller admission requirements.
     #[error("postgres canonical admission refused: {reason}")]
     AdmissionRefused {

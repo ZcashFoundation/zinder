@@ -629,8 +629,9 @@ The [storage benchmark environment](../../deploy/storage-benchmark.md) and
 When a live append seals new segments, PostgreSQL commits the segment catalog
 with the new epoch. It keeps the newest sealed span in `live_tail_block` and
 prunes older rows in separate transactions of up to 256 rows with a two-second
-statement timeout. If a batch times out, the writer retries cleanup on a later
-append. Compact point and range reads use the overlap when it contains every
+statement timeout. The writer skips locked rows and retries them on a later
+append. A timeout reduces the next batch size, and a full batch can increase
+it again. Compact point and range reads use the overlap when it contains every
 requested height in the newest segment. Older heights and incomplete overlaps
 use the immutable segments. A read that crosses the boundary visits each
 height once.
@@ -641,8 +642,10 @@ Fresh construction stages only the blocks it may leave unsealed in
 never pass through the table. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing. Construction truncates the canonical tables and resets
 the build metadata in one transaction, with a five-second lock timeout and a
-two-minute statement timeout for the reset. A separate writer role needs the
-`TRUNCATE` privilege on those tables. Construction batch writes use
+two-minute statement timeout for the reset. Under the writer fence, the
+reset checks the stored network, schema version, and READY flag before it
+changes any rows. A separate writer role needs the `TRUNCATE` privilege on
+those tables, which the reset checks before issuing the command. Construction batch writes use
 `synchronous_commit = off`. The synchronous ready commit flushes every earlier
 commit before readers see the store.
 

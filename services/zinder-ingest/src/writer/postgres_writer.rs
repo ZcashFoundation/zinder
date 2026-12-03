@@ -202,10 +202,14 @@ pub(crate) async fn run_postgres_ingest(
         )
     });
     let outcome = Box::pin(run_postgres_live_loop(&mut writer, params)).await;
+    release_postgres_writer(writer).await;
+    (outcome, monitor_handle)
+}
+
+async fn release_postgres_writer(writer: PostgresCanonicalWriter) {
     if let Err(error) = writer.release_lease().await {
         tracing::warn!(%error, "could not release PostgreSQL writer leases");
     }
-    (outcome, monitor_handle)
 }
 
 fn resolve_postgres_writer_config(
@@ -456,41 +460,52 @@ async fn admit_or_construct_postgres_writer(
         .run_until_cancelled(probe_ready_store(&pg_writer_cfg.pool, network))
         .await
         .ok_or(CanonicalWriterError::Cancelled)??;
-    if is_ready {
-        let writer = PostgresCanonicalWriter::open_ready(
-            pg_writer_cfg,
-            network,
-            writer_config.raw_blob_retention,
-            reorg_policy,
+    if !is_ready {
+        let constructed = construct_postgres_baseline(
+            nodes,
             activations,
+            writer_config,
+            pg_writer_cfg.clone(),
+            (readiness, cancel),
         )
-        .await?;
-        validate_first_available_height(
-            writer.history_bounds().first_available_height(),
-            configured_first_available_height(writer_config.checkpoint_height),
-        )?;
-        readiness
-            .runtime_readiness()
-            .set_served_chain_epoch(&writer.visible_epoch());
-        tracing::info!(
-            target: "zinder::ingest",
-            event = "postgres_canonical_writer_admitted",
-            network = encode_zinder_native_chain_name(network),
-            visible_tip_height = writer.visible_epoch().visible_tip_height.value(),
-            lease_term = writer.lease_term(),
-            "admitted existing READY PostgreSQL canonical store"
-        );
-        return Ok(writer);
+        .await;
+        if !matches!(
+            &constructed,
+            Err(CanonicalWriterError::PostgresStore(
+                PostgresStoreError::StoreAlreadyReady { .. }
+            ))
+        ) {
+            return constructed;
+        }
     }
 
-    construct_postgres_baseline(
-        nodes,
-        activations,
-        writer_config,
+    let writer = PostgresCanonicalWriter::open_ready(
         pg_writer_cfg,
-        (readiness, cancel),
+        network,
+        writer_config.raw_blob_retention,
+        reorg_policy,
+        activations,
     )
-    .await
+    .await?;
+    if let Err(error) = validate_first_available_height(
+        writer.history_bounds().first_available_height(),
+        configured_first_available_height(writer_config.checkpoint_height),
+    ) {
+        release_postgres_writer(writer).await;
+        return Err(error);
+    }
+    readiness
+        .runtime_readiness()
+        .set_served_chain_epoch(&writer.visible_epoch());
+    tracing::info!(
+        target: "zinder::ingest",
+        event = "postgres_canonical_writer_admitted",
+        network = encode_zinder_native_chain_name(network),
+        visible_tip_height = writer.visible_epoch().visible_tip_height.value(),
+        lease_term = writer.lease_term(),
+        "admitted existing READY PostgreSQL canonical store"
+    );
+    Ok(writer)
 }
 
 async fn construct_postgres_baseline(
@@ -589,6 +604,38 @@ async fn publish_postgres_baseline(
     writer_config: &CanonicalWriterConfig,
     (activations, readiness): (&NetworkUpgradeActivations, &ComposedReadiness),
 ) -> Result<PostgresCanonicalWriter, CanonicalWriterError> {
+    if let Err(error) =
+        prepare_postgres_publication(&mut builder, range, stream_outcome, nodes, writer_config)
+            .await
+    {
+        if let Err(release_error) = builder.release_lease().await {
+            tracing::warn!(%release_error, "could not release PostgreSQL construction lease");
+        }
+        return Err(error);
+    }
+    let (writer, fence) = builder
+        .finish_baseline(range.build_tip, UnixTimestampMillis::now(), activations)
+        .await?;
+    readiness
+        .runtime_readiness()
+        .set_served_chain_epoch(&writer.visible_epoch());
+    tracing::info!(
+        target: "zinder::ingest",
+        event = "postgres_canonical_fresh_construction_ready",
+        visible_tip_height = fence.visible_tip().height.value(),
+        chain_epoch = fence.chain_epoch_id().value(),
+        "published PostgreSQL + segment-store canonical baseline"
+    );
+    Ok(writer)
+}
+
+async fn prepare_postgres_publication(
+    builder: &mut PostgresCanonicalBuilder,
+    range: &crate::writer::ResolvedConstructionRange,
+    stream_outcome: crate::writer::construction::ConstructionStreamOutcome,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    writer_config: &CanonicalWriterConfig,
+) -> Result<(), CanonicalWriterError> {
     let ranges = range.build_plan.subtree_root_ranges(
         CanonicalSubtreeRootLoadCoverage::RetainedRange,
         stream_outcome.tip_metadata,
@@ -612,20 +659,7 @@ async fn publish_postgres_baseline(
     builder
         .bulk_load_blocks(Vec::new(), stream_outcome.derived_subtree_roots)
         .await?;
-    let (writer, fence) = builder
-        .finish_baseline(range.build_tip, UnixTimestampMillis::now(), activations)
-        .await?;
-    readiness
-        .runtime_readiness()
-        .set_served_chain_epoch(&writer.visible_epoch());
-    tracing::info!(
-        target: "zinder::ingest",
-        event = "postgres_canonical_fresh_construction_ready",
-        visible_tip_height = fence.visible_tip().height.value(),
-        chain_epoch = fence.chain_epoch_id().value(),
-        "published PostgreSQL + segment-store canonical baseline"
-    );
-    Ok(writer)
+    Ok(())
 }
 
 struct PostgresFollowState {

@@ -1716,6 +1716,9 @@ fn print_ingest_config(
 }
 
 #[cfg(test)]
+mod postgres_ingest_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         fs,

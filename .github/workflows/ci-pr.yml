@@ -383,7 +383,7 @@ jobs:
       - name: Test (PostgreSQL 18 driver)
         env:
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
-        run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd)'
+        run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest)'
 
       - name: Test (PostgreSQL 18 query cache pin)
         env:

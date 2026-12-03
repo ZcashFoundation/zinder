@@ -42,7 +42,20 @@ use crate::writer_sql::{
 
 const CURRENT_ARTIFACT_SCHEMA: ArtifactSchemaVersion = ArtifactSchemaVersion::new(1);
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
-const LIVE_TAIL_PRUNE_BATCH: i64 = 256;
+const MAX_LIVE_TAIL_PRUNE_BATCH: i64 = 256;
+const WRITER_LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONSTRUCTION_RESET_TABLES: [&str; 10] = [
+    "chain_epoch",
+    "settled_segment_catalog",
+    "block_header",
+    "live_tail_block",
+    "transaction_location",
+    "subtree_root",
+    "tree_state_checkpoint",
+    "chain_event",
+    "displaced_block",
+    "displaced_root",
+];
 const CONSTRUCTION_RESET_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Configuration for `PostgresCanonicalBuilder` and `PostgresCanonicalWriter`.
@@ -507,15 +520,14 @@ impl PostgresCanonicalBuilder {
         if let Some(next) = end_height.next() {
             self.next_unsealed_height = next;
         }
-        while prune_sealed_live_tail(
-            &self.pool,
-            &self.owner_id,
-            self.lease_term,
-            self.lease_ttl,
-            Some(i64::from(end_height.value()) + 1),
-        )
-        .await
-        .unwrap_or(false)
+        let mut prune = LiveTailPrune::default();
+        while prune
+            .step(
+                &self.pool,
+                (&self.owner_id, self.lease_term, self.lease_ttl),
+                Some(i64::from(end_height.value()) + 1),
+            )
+            .await
         {}
         Ok(())
     }
@@ -548,6 +560,21 @@ impl PostgresCanonicalBuilder {
 
     /// Seals the baseline through `settled_tip`, records epoch 1, and transitions the store to READY.
     pub async fn finish_baseline(
+        self,
+        settled_tip: BlockId,
+        created_at: UnixTimestampMillis,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<(PostgresCanonicalWriter, CanonicalEventFence), PostgresStoreError> {
+        let pool = self.pool.clone();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let outcome = self
+            .finish_baseline_inner(settled_tip, created_at, activations)
+            .await;
+        release_after_error(&pool, &owner_id, term, outcome).await
+    }
+
+    async fn finish_baseline_inner(
         mut self,
         settled_tip: BlockId,
         created_at: UnixTimestampMillis,
@@ -626,7 +653,7 @@ impl PostgresCanonicalBuilder {
             visible_epoch,
             visible_tip_frontiers: tip_frontiers_typed,
             sealed_tip_height: self.sealed_tip_height,
-            live_tail_prune_pending: true,
+            live_tail_prune: LiveTailPrune::default(),
             sequence_digest: self.sequence_digest,
             visible_event_sequence: 1,
             oldest_retained_event_sequence: 1,
@@ -833,7 +860,7 @@ pub struct PostgresCanonicalWriter {
     visible_epoch: ChainEpoch,
     visible_tip_frontiers: zinder_core::CommitmentTreeFrontiers,
     sealed_tip_height: BlockHeight,
-    live_tail_prune_pending: bool,
+    live_tail_prune: LiveTailPrune,
     sequence_digest: CanonicalBlockFactsSequenceDigest,
     visible_event_sequence: u64,
     oldest_retained_event_sequence: u64,
@@ -851,23 +878,27 @@ impl PostgresCanonicalWriter {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         ensure_schema_initialized(&pool).await?;
         let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
-        let mut writer = load_ready_writer(ReadyWriterOpenParams {
-            pool,
-            blob_store: config.blob_store,
-            owner_id: config.owner_id,
-            lease_ttl: config.lease_ttl,
-            lease_term,
-            segment_blocks: config.segment_blocks.max(1),
-            max_segment_bytes: config.max_segment_bytes.max(1024),
-            expected_network: network,
-            expected_retention: expected_raw_retention,
-            expected_reorg: expected_reorg_policy,
-        })
-        .await?;
-        writer
-            .admit_network_upgrade_schedule(observed_activations)
+        let outcome = async {
+            let mut writer = load_ready_writer(ReadyWriterOpenParams {
+                pool: pool.clone(),
+                blob_store: config.blob_store,
+                owner_id: config.owner_id.clone(),
+                lease_ttl: config.lease_ttl,
+                lease_term,
+                segment_blocks: config.segment_blocks.max(1),
+                max_segment_bytes: config.max_segment_bytes.max(1024),
+                expected_network: network,
+                expected_retention: expected_raw_retention,
+                expected_reorg: expected_reorg_policy,
+            })
             .await?;
-        Ok(writer)
+            writer
+                .admit_network_upgrade_schedule(observed_activations)
+                .await?;
+            Ok(writer)
+        }
+        .await;
+        release_after_error(&pool, &config.owner_id, lease_term, outcome).await
     }
 
     /// Opens a fenced live mempool writer backed by the same PostgreSQL schema and auth key.
@@ -1143,21 +1174,16 @@ impl PostgresCanonicalWriter {
         self.visible_event_sequence = next_event_seq;
         if let Some(end_h) = sealed_end {
             self.sealed_tip_height = end_h;
-            self.live_tail_prune_pending = true;
+            self.live_tail_prune.pending = true;
         }
         self.sequence_digest = next_seq_digest;
-        if self.live_tail_prune_pending
-            && let Some(more) = prune_sealed_live_tail(
+        self.live_tail_prune
+            .step(
                 &self.pool,
-                &self.owner_id,
-                self.lease_term,
-                self.lease_ttl,
+                (&self.owner_id, self.lease_term, self.lease_ttl),
                 None,
             )
-            .await
-        {
-            self.live_tail_prune_pending = more;
-        }
+            .await;
         Ok(self.event_fence())
     }
 
@@ -2178,15 +2204,30 @@ async fn verify_and_renew_fence_txn(
     Ok(())
 }
 
+async fn release_after_error<T>(
+    pool: &PostgresClientPool,
+    owner_id: &str,
+    term: u64,
+    outcome: Result<T, PostgresStoreError>,
+) -> Result<T, PostgresStoreError> {
+    if outcome.is_err()
+        && let Err(error) = release_writer_fence(pool, owner_id, term).await
+    {
+        tracing::warn!(%error, "could not release PostgreSQL writer leases after admission failure");
+    }
+    outcome
+}
+
 async fn release_writer_fence(
     pool: &PostgresClientPool,
     owner_id: &str,
     lease_term: u64,
 ) -> Result<(), PostgresStoreError> {
+    const OPERATION: &str = "releasing PostgreSQL writer leases";
     let schema = pool.schema_name().to_owned();
     let owner_id = owner_id.to_owned();
     let term = u64_to_i64(lease_term, "lease_term")?;
-    pool.with_write_transaction("releasing PostgreSQL writer leases", move |txn| {
+    let release = pool.with_write_transaction(OPERATION, move |txn| {
         Box::pin(async move {
             txn.execute_typed(
                 &format!(
@@ -2207,65 +2248,114 @@ async fn release_writer_fence(
             .map_err(|err| PostgresStoreError::sql("releasing PostgreSQL writer leases", &err))?;
             Ok((txn, ()))
         })
-    })
-    .await
+    });
+    tokio::time::timeout(WRITER_LEASE_RELEASE_TIMEOUT, release)
+        .await
+        .map_err(|_| PostgresStoreError::WriteDeadlineElapsed {
+            operation: OPERATION,
+        })?
 }
 
-// Certified segments are already durable. A failed cleanup leaves readable overlap
-// and can be retried without replaying the committed append.
-async fn prune_sealed_live_tail(
-    pool: &PostgresClientPool,
-    owner_id: &str,
-    term: u64,
-    ttl: Duration,
-    baseline_end_exclusive: Option<i64>,
-) -> Option<bool> {
-    let schema = pool.schema_name().to_owned();
-    let owner_id = owner_id.to_owned();
-    let outcome = pool
-        .with_write_transaction("pruning sealed live tail", move |txn| {
-            Box::pin(async move {
-                txn.batch_execute("SET LOCAL statement_timeout = '2s'")
-                    .await
-                    .map_err(|err| {
-                        PostgresStoreError::sql("setting live tail prune timeout", &err)
-                    })?;
-                verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
-                // Live readers may use the newest segment's complete overlap.
-                let removed = txn
-                    .execute_typed(
-                        &format!(
-                            "WITH batch AS (
-                         SELECT height FROM {schema}.live_tail_block
-                         WHERE height < COALESCE($1, (
-                             SELECT start_height FROM {schema}.settled_segment_catalog
-                             ORDER BY end_height DESC LIMIT 1
-                         ))
-                         ORDER BY height LIMIT $2
-                     )
-                     DELETE FROM {schema}.live_tail_block AS tail
-                     USING batch WHERE tail.height = batch.height"
-                        ),
-                        &[
-                            (&baseline_end_exclusive, Type::INT8),
-                            (&LIVE_TAIL_PRUNE_BATCH, Type::INT8),
-                        ],
-                    )
-                    .await
-                    .map_err(|err| {
-                        PostgresStoreError::sql("pruning sealed live_tail_block", &err)
-                    })?;
-                Ok((txn, removed))
-            })
-        })
-        .await;
-    match outcome {
-        Ok(removed) => Some(i64::try_from(removed) == Ok(LIVE_TAIL_PRUNE_BATCH)),
-        Err(error) => {
-            tracing::warn!(%error, "could not prune the sealed PostgreSQL live tail");
-            None
+struct LiveTailPrune {
+    batch: i64,
+    pending: bool,
+}
+
+impl Default for LiveTailPrune {
+    fn default() -> Self {
+        Self {
+            batch: 64,
+            pending: true,
         }
     }
+}
+
+impl LiveTailPrune {
+    // Cleanup runs after the segment commit. Report progress so construction can
+    // drain the backlog without spinning when only locked rows remain.
+    async fn step(
+        &mut self,
+        pool: &PostgresClientPool,
+        (owner_id, term, ttl): (&str, u64, Duration),
+        baseline_end_exclusive: Option<i64>,
+    ) -> bool {
+        if !self.pending {
+            return false;
+        }
+        let schema = pool.schema_name().to_owned();
+        let owner_id = owner_id.to_owned();
+        let limit = self.batch;
+        let outcome = pool
+            .with_write_transaction("pruning sealed live tail", move |txn| {
+                Box::pin(async move {
+                    txn.batch_execute("SET LOCAL statement_timeout = '2s'")
+                        .await
+                        .map_err(|err| {
+                            PostgresStoreError::sql("setting live tail prune timeout", &err)
+                        })?;
+                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    let (removed, pending) =
+                        prune_live_tail_batch(&txn, &schema, baseline_end_exclusive, limit).await?;
+                    Ok((txn, (removed, pending)))
+                })
+            })
+            .await;
+        match outcome {
+            Ok((removed, pending)) => {
+                self.pending = pending;
+                if i64::try_from(removed) == Ok(limit) {
+                    self.batch = (limit * 2).min(MAX_LIVE_TAIL_PRUNE_BATCH);
+                }
+                removed > 0 && pending
+            }
+            Err(error) => {
+                let timed_out = matches!(&error, PostgresStoreError::Sql { code: Some(code), .. }
+                    if code == tokio_postgres::error::SqlState::QUERY_CANCELED.code());
+                if timed_out {
+                    self.batch = (limit / 2).max(1);
+                }
+                tracing::warn!(%error, next_batch_rows = self.batch, "could not prune the sealed PostgreSQL live tail");
+                self.batch < limit
+            }
+        }
+    }
+}
+
+async fn prune_live_tail_batch(
+    txn: &Transaction<'_>,
+    schema: &str,
+    baseline_end_exclusive: Option<i64>,
+    limit: i64,
+) -> Result<(u64, bool), PostgresStoreError> {
+    // The newest segment is retained for live readers that can use its complete overlap.
+    let cutoff = format!(
+        "COALESCE($1, (SELECT start_height FROM {schema}.settled_segment_catalog
+                      ORDER BY end_height DESC LIMIT 1))"
+    );
+    let removed = txn
+        .execute_typed(
+            &format!(
+                "WITH batch AS (
+            SELECT height FROM {schema}.live_tail_block WHERE height < {cutoff}
+            ORDER BY height LIMIT $2 FOR UPDATE SKIP LOCKED
+        )
+        DELETE FROM {schema}.live_tail_block AS tail
+        USING batch WHERE tail.height = batch.height"
+            ),
+            &[(&baseline_end_exclusive, Type::INT8), (&limit, Type::INT8)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("pruning sealed live_tail_block", &err))?;
+    let pending = txn
+        .query_typed_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {schema}.live_tail_block WHERE height < {cutoff})"
+            ),
+            &[(&baseline_end_exclusive, Type::INT8)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("checking pending sealed live tail rows", &err))?;
+    Ok((removed, pending.get(0)))
 }
 
 struct FreshConstructionInit<'a> {
@@ -2312,6 +2402,7 @@ async fn reset_for_fresh_construction(
                 CONSTRUCTION_RESET_TIMEOUT.saturating_add(lease_ttl),
             )
             .await?;
+            check_construction_reset(&txn, &schema, &net_name).await?;
             clear_canonical_tables_txn(&txn, &schema).await?;
             upsert_initial_metadata_txn(
                 &txn,
@@ -2352,24 +2443,63 @@ struct InitialMetadataRow {
     seg_blocks_i32: i32,
 }
 
+async fn check_construction_reset(
+    txn: &Transaction<'_>,
+    schema: &str,
+    expected_network: &str,
+) -> Result<(), PostgresStoreError> {
+    let identity = txn.query_typed_opt(
+        &format!("SELECT ready, network, schema_version FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
+        &[],
+    ).await.map_err(|err| PostgresStoreError::sql("locking canonical store identity for construction", &err))?;
+    if let Some(row) = identity {
+        let network: &str = row.get(1);
+        let schema_version: i32 = row.get(2);
+        if network != expected_network || schema_version != CANONICAL_SCHEMA_FORMAT_VERSION {
+            return Err(PostgresStoreError::admission(format!(
+                "schema '{schema}' has network '{network}' and version {schema_version}, expected '{expected_network}' and version {CANONICAL_SCHEMA_FORMAT_VERSION}"
+            )));
+        }
+        if row.get(0) {
+            return Err(PostgresStoreError::StoreAlreadyReady {
+                schema: schema.to_owned(),
+            });
+        }
+    }
+
+    let missing = txn
+        .query_typed(
+            "SELECT rel FROM unnest($1::TEXT[]) AS tables(rel)
+         WHERE NOT pg_catalog.has_table_privilege(rel, 'TRUNCATE')",
+            &[(
+                &CONSTRUCTION_RESET_TABLES
+                    .map(|table| format!("{schema}.{table}"))
+                    .as_slice(),
+                Type::TEXT_ARRAY,
+            )],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("checking canonical TRUNCATE privileges", &err))?;
+    if !missing.is_empty() {
+        let names = missing
+            .iter()
+            .map(|row| row.get::<_, &str>(0))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(PostgresStoreError::admission(format!(
+            "writer role requires TRUNCATE on {names}"
+        )));
+    }
+    Ok(())
+}
+
 async fn clear_canonical_tables_txn(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<(), PostgresStoreError> {
-    let tables = [
-        "chain_epoch",
-        "settled_segment_catalog",
-        "block_header",
-        "live_tail_block",
-        "transaction_location",
-        "subtree_root",
-        "tree_state_checkpoint",
-        "chain_event",
-        "displaced_block",
-        "displaced_root",
-    ]
-    .map(|table| format!("{schema}.{table}"))
-    .join(", ");
+    let tables = CONSTRUCTION_RESET_TABLES
+        .map(|table| format!("{schema}.{table}"))
+        .join(", ");
     txn.batch_execute(&format!(
         "SET LOCAL lock_timeout = '5s';
          SET LOCAL statement_timeout = '{}ms';
@@ -2817,7 +2947,7 @@ fn decode_ready_writer_from_row(
         visible_epoch,
         visible_tip_frontiers,
         sealed_tip_height,
-        live_tail_prune_pending: true,
+        live_tail_prune: LiveTailPrune::default(),
         sequence_digest,
         visible_event_sequence,
         oldest_retained_event_sequence,

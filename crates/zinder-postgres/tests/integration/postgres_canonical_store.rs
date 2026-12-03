@@ -1111,6 +1111,33 @@ async fn releasing_writer_leases_allows_immediate_takeover_and_ignores_stale_ter
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn writer_release_has_a_deadline_when_postgres_holds_the_fence_row() -> Result<()> {
+    let env = PostgresTestEnv::setup("lease_release_deadline").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    let (mut client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    lock.query_one(
+        &format!(
+            "SELECT id FROM {}.canonical_writer_fence WHERE id = 1 FOR UPDATE",
+            env.schema_name
+        ),
+        &[],
+    )
+    .await?;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), writer.release_lease()).await?;
+    assert!(matches!(
+        outcome,
+        Err(PostgresStoreError::WriteDeadlineElapsed { .. })
+    ));
+    lock.rollback().await?;
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
     let env = PostgresTestEnv::setup("truncate_reset").await?;
     let activations = sample_regtest_upgrade_activations();
@@ -1154,6 +1181,184 @@ async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
         0
     );
     restarted.release_lease().await?;
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn stale_construction_probe_preserves_the_published_baseline() -> Result<()> {
+    let env = PostgresTestEnv::setup("stale_probe").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let blocks = build_synthetic_chain(network, 2, 1, false);
+    let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let plan =
+        CanonicalStoreBuildPlan::complete(&activations, 0, tip, RawBlobRetention::None, reorg)?;
+    let mut first = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("publisher", 2, Duration::from_secs(60)),
+        plan.clone(),
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    assert!(!zinder_postgres::probe_ready_store(&env.write_pool_config(), network).await?);
+    first.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, fence) = first
+        .finish_baseline(tip, UnixTimestampMillis::new(1), &activations)
+        .await?;
+    writer.release_lease().await?;
+
+    let successor = env.writer_config("stale-probe", 2, Duration::from_secs(60));
+    let attempt =
+        PostgresCanonicalBuilder::begin_construction(successor.clone(), plan, [42; 32]).await;
+    assert!(matches!(
+        attempt,
+        Err(PostgresStoreError::StoreAlreadyReady { .. })
+    ));
+    let reopened = PostgresCanonicalWriter::open_ready(
+        successor,
+        network,
+        RawBlobRetention::None,
+        reorg,
+        &activations,
+    )
+    .await?;
+    assert_eq!(reopened.event_fence(), fence);
+    assert_eq!(
+        reopened.block_hash_at_height(tip.height).await?,
+        Some(tip.hash)
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
+            .await?,
+        2
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.chain_event")
+            .await?,
+        1
+    );
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn failed_publication_and_ready_admission_release_the_writer_lease() -> Result<()> {
+    let env = PostgresTestEnv::setup("admission_release").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let blocks = build_synthetic_chain(network, 2, 1, false);
+    let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let plan =
+        CanonicalStoreBuildPlan::complete(&activations, 0, tip, RawBlobRetention::None, reorg)?;
+    let initial = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("unpublished", 2, Duration::from_secs(60)),
+        plan.clone(),
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    let publication = initial
+        .finish_baseline(tip, UnixTimestampMillis::new(1), &activations)
+        .await;
+    assert!(matches!(
+        publication,
+        Err(PostgresStoreError::InvalidRequest { .. })
+    ));
+    let mut successor = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("successor", 2, Duration::from_secs(60)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    successor.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, _) = successor
+        .finish_baseline(tip, UnixTimestampMillis::new(1), &activations)
+        .await?;
+    writer.release_lease().await?;
+
+    let rejected = PostgresCanonicalWriter::open_ready(
+        env.writer_config("wrong-policy", 2, Duration::from_secs(60)),
+        Network::ZcashMainnet,
+        RawBlobRetention::None,
+        reorg,
+        &activations,
+    )
+    .await;
+    assert!(matches!(
+        rejected,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    PostgresCanonicalWriter::open_ready(
+        env.writer_config("after-rejection", 2, Duration::from_secs(60)),
+        network,
+        RawBlobRetention::None,
+        reorg,
+        &activations,
+    )
+    .await?;
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()> {
+    let env = PostgresTestEnv::setup("truncate_grant").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let blocks = build_synthetic_chain(activations.network(), 2, 1, false);
+    let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("publisher", 2, Duration::from_secs(60)),
+        plan.clone(),
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    builder.release_lease().await?;
+
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let namespace = &env.schema_name;
+    let role = format!("{namespace}_writer");
+    client
+        .batch_execute(&format!(
+            "CREATE ROLE {role};
+         GRANT USAGE ON SCHEMA {namespace} TO {role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {namespace} TO {role};"
+        ))
+        .await?;
+    let mut restricted = env.writer_config(&role, 2, Duration::from_secs(60));
+    let mut url = url::Url::parse(env.write_url.expose_secret())?;
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-crole={role}"));
+    restricted.pool.database_url = SecretString::from(url.to_string());
+    let attempt =
+        PostgresCanonicalBuilder::begin_construction(restricted, plan, CURSOR_AUTH_KEY).await;
+    let rejection = attempt
+        .err()
+        .ok_or_else(|| eyre!("reset accepted a writer without TRUNCATE"))?;
+    assert!(
+        matches!(&rejection, PostgresStoreError::AdmissionRefused { reason }
+        if reason.contains("requires TRUNCATE") && reason.contains("live_tail_block")),
+        "{rejection}"
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
+            .await?,
+        2
+    );
+    client
+        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+        .await?;
     driver.abort();
     env.cleanup().await
 }
@@ -1765,7 +1970,7 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
     let env = PostgresTestEnv::setup("buffered_sealing").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 10, 11, false);
+    let mut blocks = build_synthetic_chain(network, 11, 11, false);
     let blk4_id = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
     let blk5_id = BlockId::new(BlockHeight::new(5), blocks[4].facts.block_header.block_hash);
     let initial: Vec<_> = blocks.drain(0..3).collect();
@@ -1781,9 +1986,9 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
         build_buffered_sealing_baseline(&env, &activations, initial, tip3, settled2).await?;
     assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
 
-    let [blk4, blk5, blk6, blk7, blk8, blk9, blk10]: [_; 7] = blocks
+    let [blk4, blk5, blk6, blk7, blk8, blk9, blk10, blk11]: [_; 8] = blocks
         .try_into()
-        .map_err(|_| eyre!("expected 7 remaining synthetic blocks"))?;
+        .map_err(|_| eyre!("expected 8 remaining synthetic blocks"))?;
     for (idx, (blk, settled_id)) in [(blk4, tip3), (blk5, blk4_id)].into_iter().enumerate() {
         let ts = 1_700_000_001_000 + u64::try_from(idx)? * 1_000;
         writer
@@ -1831,10 +2036,100 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
         &env,
         &mut reopened,
         &activations,
-        [blk7, blk8, blk9, blk10],
+        [blk7, blk8, blk9, blk10, blk11],
     ))
     .await?;
     env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn tail_prune_shrinks_after_timeout_and_drains_a_backlog_after_reopen() -> Result<()> {
+    let env = PostgresTestEnv::setup("prune_backlog").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut blocks = build_synthetic_chain(network, 8, 11, false);
+    let initial: Vec<_> = blocks.drain(..3).collect();
+    let tip3 = BlockId::new(
+        BlockHeight::new(3),
+        initial[2].facts.block_header.block_hash,
+    );
+    let settled2 = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let mut writer =
+        build_buffered_sealing_baseline(&env, &activations, initial, tip3, settled2).await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let namespace = &env.schema_name;
+    client.batch_execute(&format!(
+        "INSERT INTO {namespace}.live_tail_block
+         SELECT stale.height, block_hash, previous_block_hash, compact_block_bytes, compact_block_proto,
+                canonical_replay_bytes, raw_block_bytes, raw_tx_slices_bytes
+         FROM {namespace}.live_tail_block CROSS JOIN generate_series(-350, -1) AS stale(height)
+         WHERE {namespace}.live_tail_block.height = 3;
+         CREATE FUNCTION {namespace}.slow_prune() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF (SELECT count(*) FROM pruned) > 32 THEN PERFORM pg_sleep(3); END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER slow_prune AFTER DELETE ON {namespace}.live_tail_block
+         REFERENCING OLD TABLE AS pruned FOR EACH STATEMENT
+         EXECUTE FUNCTION {namespace}.slow_prune()"
+    )).await?;
+
+    let mut blocks = blocks.into_iter();
+    let mut visible = tip3;
+    let stale_count = "SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 0";
+    for expected in [350, 318] {
+        let block = blocks.next().ok_or_else(|| eyre!("missing block"))?;
+        visible = append_prune_test_block(&mut writer, &activations, visible, block).await?;
+        assert_eq!(env.count_query(stale_count).await?, expected);
+    }
+    client
+        .batch_execute(&format!(
+            "DROP TRIGGER slow_prune ON {namespace}.live_tail_block"
+        ))
+        .await?;
+    writer.release_lease().await?;
+    let mut reopened = PostgresCanonicalWriter::open_ready(
+        env.writer_config("drain", 3, Duration::from_secs(60)),
+        network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1)?,
+        &activations,
+    )
+    .await?;
+
+    for (block, expected) in blocks.zip([254, 126, 0]) {
+        visible = append_prune_test_block(&mut reopened, &activations, visible, block).await?;
+        assert_eq!(env.count_query(stale_count).await?, expected);
+    }
+    assert_eq!(visible.height, BlockHeight::new(8));
+    driver.abort();
+    env.cleanup().await
+}
+
+async fn append_prune_test_block(
+    writer: &mut PostgresCanonicalWriter,
+    activations: &NetworkUpgradeActivations,
+    settled_tip: BlockId,
+    block: CanonicalBuildBlock,
+) -> Result<BlockId> {
+    Ok(writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block,
+                subtree_roots: Vec::new(),
+                settled_tip,
+                created_at: UnixTimestampMillis::new(1_700_000_005_000),
+            },
+            activations,
+        )
+        .await?
+        .visible_tip())
 }
 
 async fn assert_overlap_pruned_and_falls_back(
@@ -1846,13 +2141,13 @@ async fn assert_overlap_pruned_and_falls_back(
             .await?,
         6,
     );
-    assert_buffered_settled_state(env, network, 3, 5, 10).await?;
+    assert_buffered_settled_state(env, network, 3, 6, 11).await?;
     let removed = env.count_query(
         "WITH removed AS (DELETE FROM {schema}.live_tail_block WHERE height = 7 RETURNING height)
          SELECT COUNT(*) FROM removed",
     ).await?;
     assert_eq!(removed, 1);
-    assert_buffered_settled_state(env, network, 3, 4, 10).await?;
+    assert_buffered_settled_state(env, network, 3, 5, 11).await?;
 
     Ok(())
 }
@@ -1893,7 +2188,7 @@ async fn advance_overlap_with_blocked_prune(
     env: &PostgresTestEnv,
     writer: &mut PostgresCanonicalWriter,
     activations: &NetworkUpgradeActivations,
-    [blk7, blk8, blk9, blk10]: [CanonicalBuildBlock; 4],
+    [blk7, blk8, blk9, blk10, blk11]: [CanonicalBuildBlock; 5],
 ) -> Result<()> {
     let (mut client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
@@ -1909,7 +2204,7 @@ async fn advance_overlap_with_blocked_prune(
     .await?;
 
     let mut settled = BlockId::new(BlockHeight::new(6), blk7.facts.block_header.parent_hash);
-    for block in [blk7, blk8, blk9] {
+    for block in [blk7, blk8, blk9, blk10] {
         let header = &block.facts.block_header;
         let next = BlockId::new(header.height, header.block_hash);
         writer
@@ -1929,14 +2224,19 @@ async fn advance_overlap_with_blocked_prune(
     }
     assert_eq!(writer.sealed_tip_height(), BlockHeight::new(8));
     let network = activations.network();
-    assert_buffered_settled_state(env, network, 3, 7, 9).await?;
+    assert_buffered_settled_state(env, network, 3, 6, 10).await?;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 6")
+            .await?,
+        1
+    );
     lock.rollback().await?;
     driver.abort();
 
     writer
         .commit_live_append(
             LiveAppendCommit {
-                block: blk10,
+                block: blk11,
                 subtree_roots: Vec::new(),
                 settled_tip: settled,
                 created_at: UnixTimestampMillis::new(1_700_000_005_000),
