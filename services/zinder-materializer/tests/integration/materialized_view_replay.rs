@@ -50,7 +50,9 @@ use zinder_store::{
     RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
     RocksDbResourceBudget,
 };
-use zinder_testkit::{LogCapture, MockNodeSource, sample_regtest_upgrade_activations};
+use zinder_testkit::{
+    LogCapture, MockNodeSource, recompute_block_merkle_root, sample_regtest_upgrade_activations,
+};
 
 use super::fixture_block::fixture_source_block;
 
@@ -2077,7 +2079,7 @@ fn chained_block(
     Ok(SourceBlock::from_raw_block_bytes(
         Network::ZcashRegtest,
         height,
-        raw_block_bytes,
+        recompute_block_merkle_root(&raw_block_bytes)?,
     )?)
 }
 
