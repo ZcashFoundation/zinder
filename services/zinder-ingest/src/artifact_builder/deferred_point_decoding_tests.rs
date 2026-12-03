@@ -438,6 +438,15 @@ impl ShieldedPointCounts {
     const fn actions(self) -> usize {
         self.orchard_actions + self.ironwood_actions
     }
+
+    /// Actions of a transaction with no Sapling component.
+    const fn actions_without_sapling(self) -> usize {
+        if self.sapling_points() == 0 {
+            self.actions()
+        } else {
+            0
+        }
+    }
 }
 
 fn shielded_point_counts(block: &ZebraBlock) -> ShieldedPointCounts {
@@ -627,6 +636,7 @@ fn deferred_point_decoding_timings() -> TestResult {
     for score in [
         ShieldedPointCounts::sapling_points as fn(ShieldedPointCounts) -> usize,
         ShieldedPointCounts::actions,
+        ShieldedPointCounts::actions_without_sapling,
     ] {
         let (block_index, transaction_index) = heaviest_transaction(&blocks, score)?;
         let (source, _) = blocks.get(block_index).ok_or("no shielded block")?;
