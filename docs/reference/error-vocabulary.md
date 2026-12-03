@@ -187,6 +187,12 @@ data may be corrupt.
 | `COMPACT_BLOCK_STREAM_LIMIT_REACHED` | Native `CompactBlocksInRange` was refused because the server already serves its limit of open streams (100 by default). A slot frees when an open stream ends or the client drops it and its outstanding read finishes. The lightwalletd `GetBlockRange` has its own limit and does not carry this reason. |
 | `FORWARDED_READ_LIMIT_REACHED` | A wallet read the server forwards to its node, such as a mined transaction body the store omits, found every slot of its kind taken, and either no slot freed within `query.forwarded_read_wait_ms` (10 seconds by default) or every waiting place was already taken (64 per slot by default), in which case the request is refused at once. The lightwalletd surface refuses the same reads with `UNAVAILABLE` and no reason. |
 
+Lightwalletd `GetTreeState` reports replay admission refusals as `UNAVAILABLE`
+without an error reason. On PostgreSQL, a refusal can arrive after the
+preparation wait, storage reads, and a fresh hashing wait. That is up to
+4 seconds plus the reads at the default setting, or 10 seconds plus the reads
+at the maximum setting.
+
 ### `UNAVAILABLE`
 
 `RetryAfterBackoff`. Client policy: `RetryWithBackoff`.
@@ -198,7 +204,7 @@ data may be corrupt.
 | `NODE_RATE_LIMITED` | The node refused a forwarded call with HTTP 429 because it already holds its JSON-RPC connection limit, 100 by default on Zebra. The node is up. The response carries [retry pushback](#retry-pushback). A broadcast tries the next verified endpoint first and returns this reason only when no endpoint accepted the transaction. |
 | `TRANSACTION_BODY_UNAVAILABLE` | The store locates a mined transaction it keeps no body for, and the node that supplies omitted bodies did not return it: a pruned node no longer stores it, or the node has not reached or no longer holds the block. `WalletQuery.Transaction` and lightwalletd `GetTransaction` both return it. Lightwalletd `GetTransaction` also returns it with retry pushback when the body read exceeds its deadline after resolving the canonical location. On a store that only pruned nodes back, a pruned body stays unavailable until ingest and the reader use an archive node. |
 | `SERVED_TIP_MISMATCH` | A forwarded transparent UTXO or balance lookup in light-wallet serving answered at a different tip than the reader's served tip, or consecutive UTXO pages disagreed at that tip. The node is up. Retry after the delay in [retry pushback](#retry-pushback). |
-| `STORAGE_UNAVAILABLE` | Local storage cannot serve the request. Native query forwards this reason for mempool reads and stream establishment when the writer’s store owner stalls or stops. The writer reserves up to one second of the caller’s deadline to return the refusal. Reads without a deadline and owner writes retain the 60-second bound. |
+| `STORAGE_UNAVAILABLE` | Local storage cannot serve the request. Tree-state replay returns this reason when a required checkpoint is missing, block linkage fails, or the commitments do not reach the recorded tree sizes. Native query forwards this reason for mempool reads and stream establishment when the writer’s store owner stalls or stops. The writer reserves up to one second of the caller’s deadline to return the refusal. Reads without a deadline and owner writes retain the 60-second bound. |
 | `UPSTREAM_UNREACHABLE` | A configured federated endpoint, such as the explorer's wallet query endpoint or native query's ingest control, is temporarily unreachable. |
 | `SERVICE_NOT_READY` | The process is alive but not ready. Metadata: `readiness_cause`, a label from [Readiness](readiness.md#readiness-causes). With `canonical_store_damaged`, retrying does not succeed until an operator rebuilds the canonical store. |
 | `NO_VISIBLE_CHAIN_EPOCH` | No chain epoch has been committed yet. |

@@ -1,0 +1,270 @@
+use prost::Message as _;
+use tokio_postgres::NoTls;
+use zinder_core::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+    CompactBlockArtifact, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
+    CompactTransactionData, SerializedBytesDigest, UnixTimestampMillis,
+    encode_canonical_block_replay,
+};
+use zinder_postgres::{
+    PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,
+};
+use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
+use zinder_store::{
+    CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
+    TREE_STATE_CHECKPOINT_STRIDE,
+};
+
+use super::*;
+
+const TARGET_HEIGHT: u32 = TREE_STATE_CHECKPOINT_STRIDE + 1;
+const TIP_HEIGHT: u32 = TARGET_HEIGHT + 1;
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_tree_state_status_{}", std::process::id());
+    let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let segments = tempfile::tempdir()?;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let pool = PostgresPoolConfig::new(url.into(), &schema);
+    let schedule = one_upgrade_per_height()?;
+    let network = schedule.network();
+    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-status");
+    build_sparse_store(config, &schedule).await?;
+    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
+        PostgresReaderConfig::new(pool, blobs, network),
+    )
+    .await?;
+    let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresCanonicalReader::new(
+            snapshot,
+        ))),
+        ZebraJsonRpcSource::new(
+            network,
+            "http://127.0.0.1:1",
+            NodeAuth::None,
+            Duration::from_secs(2),
+        )?,
+        DEFAULT_TREE_STATE_REPLAY_WAIT,
+        DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+        ForwardedReadLimit::default(),
+    );
+    assert_eq!(
+        adapter
+            .get_tree_state(tree_state_request())
+            .await?
+            .into_inner()
+            .height,
+        u64::from(TARGET_HEIGHT)
+    );
+    assert_damaged_replays_unavailable(&client, &schema, &adapter).await?;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    driver.abort();
+    Ok(())
+}
+
+fn tree_state_request() -> Request<lightwalletd::BlockId> {
+    Request::new(lightwalletd::BlockId {
+        height: u64::from(TARGET_HEIGHT),
+        hash: Vec::new(),
+    })
+}
+
+async fn assert_damaged_replays_unavailable(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    adapter: &LightwalletdGrpcAdapter<NodeBackedLightWallet>,
+) -> Result<()> {
+    let table = format!("{schema}.live_tail_block");
+    let row = client
+        .query_one(
+            &format!("SELECT compact_block_proto FROM {table} WHERE height = {TARGET_HEIGHT}"),
+            &[],
+        )
+        .await?;
+    let original = lightwalletd::CompactBlock::decode(row.get::<_, &[u8]>(0))?;
+    let mut without_orchard = original.clone();
+    assert_eq!(without_orchard.vtx[0].actions.len(), 1);
+    without_orchard.vtx[0].actions.clear();
+    for (corrupted, detail) in [
+        (without_orchard, "recorded tree sizes"),
+        (
+            lightwalletd::CompactBlock {
+                prev_hash: vec![0; 32],
+                ..original.clone()
+            },
+            "does not link",
+        ),
+        (
+            lightwalletd::CompactBlock {
+                hash: vec![0; 32],
+                ..original.clone()
+            },
+            "did not reach target",
+        ),
+    ] {
+        client
+            .execute(
+                &format!(
+                    "UPDATE {table} SET compact_block_proto = $1 WHERE height = {TARGET_HEIGHT}"
+                ),
+                &[&corrupted.encode_to_vec()],
+            )
+            .await?;
+        assert_storage_unavailable(adapter.get_tree_state(tree_state_request()).await, detail)?;
+    }
+    client
+        .execute(
+            &format!("UPDATE {table} SET compact_block_proto = $1 WHERE height = {TARGET_HEIGHT}"),
+            &[&original.encode_to_vec()],
+        )
+        .await?;
+    client.batch_execute(&format!(
+        "DELETE FROM {schema}.tree_state_checkpoint WHERE height = {TREE_STATE_CHECKPOINT_STRIDE}"
+    )).await?;
+    assert_storage_unavailable(
+        adapter.get_tree_state(tree_state_request()).await,
+        "checkpoint at height 100 is absent",
+    )?;
+    Ok(())
+}
+
+fn assert_storage_unavailable(
+    outcome: Result<tonic::Response<lightwalletd::TreeState>, Status>,
+    detail: &str,
+) -> Result<()> {
+    let status = outcome
+        .err()
+        .ok_or_else(|| eyre!("served damaged tree state: {detail}"))?;
+    assert_eq!(status.code(), Code::Unavailable, "{status}");
+    assert_eq!(
+        status
+            .get_error_details()
+            .error_info()
+            .map(|detail| detail.reason.as_str()),
+        Some("STORAGE_UNAVAILABLE"),
+        "{status}"
+    );
+    assert!(status.message().contains(detail), "{status}");
+    Ok(())
+}
+
+async fn build_sparse_store(
+    config: PostgresWriterConfig,
+    schedule: &zinder_core::NetworkUpgradeActivations,
+) -> Result<()> {
+    let network = schedule.network();
+    let chain = ChainFixture::new(network).extend_blocks(TIP_HEIGHT);
+    let blocks = sparse_blocks(&chain, schedule)?;
+    let settled = &blocks[TREE_STATE_CHECKPOINT_STRIDE as usize - 1]
+        .facts
+        .block_header;
+    let settled_tip = BlockId::new(settled.height, settled.block_hash);
+    let header = &blocks
+        .last()
+        .ok_or_else(|| eyre!("missing fixture tip"))?
+        .facts
+        .block_header;
+    let tip = BlockId::new(header.height, header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        schedule,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(config, plan, [0x42; 32]).await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    builder
+        .finish_baseline(settled_tip, UnixTimestampMillis::new(1), schedule)
+        .await?;
+    Ok(())
+}
+
+fn sparse_blocks(
+    chain: &ChainFixture,
+    schedule: &zinder_core::NetworkUpgradeActivations,
+) -> Result<Vec<CanonicalBuildBlock>> {
+    let mut previous_hash = schedule.network().genesis_hash();
+    let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(0),
+        &CommitmentTreeFrontiers::default(),
+        schedule,
+    )?;
+    let mut blocks = Vec::new();
+    for fixture in chain.blocks() {
+        let mut header = fixture.block_header_artifact();
+        header.parent_hash = previous_hash;
+        let id = BlockId::new(header.height, header.block_hash);
+        let facts = CanonicalBlockFacts {
+            block_header: header,
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
+            transactions: Vec::new(),
+        };
+        let mut commitment = [0; 32];
+        commitment[0] = 1;
+        let (orchard, transactions) = if id.height.value() == TARGET_HEIGHT {
+            (
+                std::slice::from_ref(&commitment),
+                vec![CompactTransaction {
+                    index: 0,
+                    transaction_id: TransactionId::from_bytes([1; 32]),
+                    data: CompactTransactionData {
+                        orchard_actions: vec![CompactShieldedAction {
+                            nullifier: [0; 32],
+                            commitment,
+                            ephemeral_key: [0; 32],
+                            ciphertext: [0; 52],
+                        }],
+                        ..CompactTransactionData::default()
+                    },
+                }],
+            )
+        } else {
+            (&[][..], Vec::new())
+        };
+        accumulator.append_block_commitments(id.height, &[], orchard, &[])?;
+        let tip_metadata = accumulator.tip_metadata();
+        let checkpoint = if matches!(id.height.value(), TREE_STATE_CHECKPOINT_STRIDE | TIP_HEIGHT) {
+            Some(CommitmentTreeCheckpoint::new(
+                id,
+                fixture.block_time_seconds,
+                accumulator.cross_checked_frontiers()?,
+            ))
+        } else {
+            None
+        };
+        blocks.push(CanonicalBuildBlock {
+            compact_block: CompactBlockArtifact::new(
+                id,
+                previous_hash,
+                fixture.block_time_seconds,
+                transactions,
+                CompactChainMetadata {
+                    sapling_commitment_tree_size: 0,
+                    orchard_commitment_tree_size: tip_metadata.orchard_commitment_tree_size,
+                    ironwood_commitment_tree_size: 0,
+                },
+            )?,
+            replay_envelope: encode_canonical_block_replay(
+                &facts,
+                CanonicalBlockReplayFormatVersion::V1,
+                CanonicalBlockFactsDigestVersion::V1,
+            ),
+            facts,
+            tip_metadata,
+            tree_state_checkpoint: checkpoint,
+            transaction_blobs: Vec::new(),
+            block_blob: None,
+        });
+        previous_hash = id.hash;
+    }
+    Ok(blocks)
+}

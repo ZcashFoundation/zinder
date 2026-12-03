@@ -100,12 +100,13 @@ async fn postgres_abandoned_hash_waiters_release_both_preparation_slots() -> eyr
     assert!(first_wait.await.is_err());
     assert!(second_wait.await.is_err());
     assert_eq!(disconnected.elapsed(), Duration::ZERO);
+    let preparation = preparation.with_wait(Duration::ZERO);
     let cancellation = tokio_util::sync::CancellationToken::new();
-    let mut third_wait = std::pin::pin!(limit.hash_prepared(
-        &cancellation,
-        preparation.with_wait(Duration::ZERO).admit().await?,
-        || Ok(()),
-    ));
+    let mut third_wait =
+        std::pin::pin!(limit.hash_prepared(&cancellation, preparation.admit().await?, || Ok(()),));
+
+    // The third waiter still owns its slot, so this takes the other released slot.
+    drop(preparation.admit().await?);
 
     // Hash admission starts a new wait after the preparation deadline has elapsed.
     tokio::time::advance(Duration::from_secs(6)).await;

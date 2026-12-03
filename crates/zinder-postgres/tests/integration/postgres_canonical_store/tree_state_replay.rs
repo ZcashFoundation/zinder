@@ -2,7 +2,7 @@ use prost::Message as _;
 use zinder_core::{CompactSaplingOutput, CompactShieldedAction, CompactTransaction};
 use zinder_postgres::{PostgresCanonicalSnapshot, PreparedTreeState};
 use zinder_proto::compat::lightwalletd::CompactBlock;
-use zinder_store::{ArtifactFamily, ServedTreeState};
+use zinder_store::ServedTreeState;
 
 use super::*;
 
@@ -29,7 +29,7 @@ fn commitment_block(
     } else {
         &[]
     };
-    accumulator.append_block_commitments(header.height, sapling, orchard, &[])?;
+    accumulator.append_block_commitments(header.height, sapling, orchard, orchard)?;
     block.tip_metadata = accumulator.tip_metadata();
     if matches!(height, 100 | 103) {
         block.tree_state_checkpoint = Some(CommitmentTreeCheckpoint::new(
@@ -39,6 +39,12 @@ fn commitment_block(
         ));
     }
     if height >= 100 {
+        let action = CompactShieldedAction {
+            nullifier: [0; 32],
+            commitment: cmx,
+            ephemeral_key: [0; 32],
+            ciphertext: [0; 52],
+        };
         block.compact_block = CompactBlockArtifact::new(
             block_id,
             parent,
@@ -52,19 +58,15 @@ fn commitment_block(
                         ephemeral_key: [0; 32],
                         ciphertext: [0; 52],
                     }],
-                    orchard_actions: vec![CompactShieldedAction {
-                        nullifier: [0; 32],
-                        commitment: cmx,
-                        ephemeral_key: [0; 32],
-                        ciphertext: [0; 52],
-                    }],
+                    orchard_actions: vec![action.clone()],
+                    ironwood_actions: vec![action],
                     ..CompactTransactionData::default()
                 },
             }],
             CompactChainMetadata {
                 sapling_commitment_tree_size: height - 99,
                 orchard_commitment_tree_size: height - 99,
-                ironwood_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: height - 99,
             },
         )?;
     }
@@ -87,8 +89,15 @@ async fn replay_at(snapshot: &PostgresCanonicalSnapshot, height: u32) -> Result<
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn sparse_tree_state_checks_commitments_across_settled_and_live_rows() -> Result<()> {
     let env = PostgresTestEnv::setup("replay_notes").await?;
-    let activations = sample_regtest_upgrade_activations();
-    let network = activations.network();
+    let schedule = sample_regtest_upgrade_activations();
+    let mut upgrades = schedule.activations().to_vec();
+    let ironwood = upgrades
+        .iter_mut()
+        .find(|upgrade| upgrade.name == "NU6.3")
+        .ok_or_else(|| eyre!("missing Ironwood activation"))?;
+    ironwood.activation_height = BlockHeight::new(100);
+    let network = schedule.network();
+    let activations = NetworkUpgradeActivations::new(network, upgrades)?;
     let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
         BlockHeight::new(0),
         &CommitmentTreeFrontiers::default(),
@@ -137,6 +146,7 @@ async fn sparse_tree_state_checks_commitments_across_settled_and_live_rows() -> 
     for (pool, frontier) in [
         (ShieldedProtocol::Sapling, expected.sapling()),
         (ShieldedProtocol::Orchard, expected.orchard()),
+        (ShieldedProtocol::Ironwood, expected.ironwood()),
     ] {
         let frontier = frontier.ok_or_else(|| eyre!("missing expected {pool:?} frontier"))?;
         assert_eq!(
@@ -162,20 +172,26 @@ async fn assert_replay_rejects_damaged_history(
             &[],
         )
         .await?;
-    let mut block = CompactBlock::decode(row.get::<_, &[u8]>(0))?;
-    assert_eq!(block.vtx[0].actions.len(), 1);
-    block.vtx[0].actions.clear();
-    client
-        .execute(
-            &format!("UPDATE {table} SET compact_block_proto = $1 WHERE height = 102"),
-            &[&block.encode_to_vec()],
-        )
-        .await?;
-    let error = replay_at(snapshot, 102)
-        .await
-        .err()
-        .ok_or_else(|| eyre!("accepted incomplete replay"))?;
-    assert!(error.to_string().contains("recorded tree sizes"), "{error}");
+    let original = CompactBlock::decode(row.get::<_, &[u8]>(0))?;
+    assert_eq!(original.vtx[0].actions.len(), 1);
+    assert_eq!(original.vtx[0].ironwood_actions.len(), 1);
+    let mut without_orchard = original.clone();
+    without_orchard.vtx[0].actions.clear();
+    let mut without_ironwood = original;
+    without_ironwood.vtx[0].ironwood_actions.clear();
+    for (protocol, block) in [("Orchard", without_orchard), ("Ironwood", without_ironwood)] {
+        client
+            .execute(
+                &format!("UPDATE {table} SET compact_block_proto = $1 WHERE height = 102"),
+                &[&block.encode_to_vec()],
+            )
+            .await?;
+        let error = replay_at(snapshot, 102)
+            .await
+            .err()
+            .ok_or_else(|| eyre!("accepted incomplete {protocol:?} replay"))?;
+        assert!(error.to_string().contains("recorded tree sizes"), "{error}");
+    }
 
     let table = format!("{}.tree_state_checkpoint", env.schema_name);
     let stored = snapshot.stored_tree_state_at(BlockHeight::new(103)).await?;
@@ -199,8 +215,8 @@ async fn assert_replay_rejects_damaged_history(
         .await?;
     assert!(matches!(
         snapshot.prepare_tree_state(BlockHeight::new(102), None).await,
-        Err(PostgresStoreError::ArtifactUnavailable { family: ArtifactFamily::TreeState, height })
-            if height == BlockHeight::new(100)
+        Err(PostgresStoreError::TreeStateUnavailable { reason })
+            if reason == "tree-state checkpoint at height 100 is absent"
     ));
     driver.abort();
     Ok(())

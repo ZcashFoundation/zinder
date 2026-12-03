@@ -1225,13 +1225,14 @@ impl PostgresCanonicalSnapshot {
         let (_, (settled_read_end, descriptors, live_rows), header) = self
             .load_compact_read_plan(CompactReadTarget::Replay(span))
             .await?;
-        let header = header.ok_or(PostgresStoreError::ArtifactUnavailable {
-            family: ArtifactFamily::BlockHeader,
-            height: span.end,
+        let header = header.ok_or_else(|| {
+            PostgresStoreError::tree_state_unavailable(format!(
+                "block header at height {} is absent",
+                span.end.value()
+            ))
         })?;
         if header.height != span.end {
-            return Err(PostgresStoreError::corrupt(
-                ArtifactFamily::BlockHeader,
+            return Err(PostgresStoreError::tree_state_unavailable(
                 "replay target header height disagrees with its row",
             ));
         }
@@ -2027,10 +2028,9 @@ impl PostgresCanonicalSnapshot {
             .as_ref()
             .is_some_and(|seed| seed.height().value() < required)
         {
-            return Err(PostgresStoreError::ArtifactUnavailable {
-                family: ArtifactFamily::TreeState,
-                height: BlockHeight::new(required),
-            });
+            return Err(PostgresStoreError::tree_state_unavailable(format!(
+                "tree-state checkpoint at height {required} is absent"
+            )));
         }
         Ok(seed)
     }
@@ -3342,8 +3342,10 @@ fn serve_checkpoint_row(
     height: BlockHeight,
     row: &Row,
 ) -> Result<ServedTreeState, PostgresStoreError> {
-    let (block, time) = checkpoint_identity(height, row)?;
+    let (block, time) = checkpoint_identity(height, row)
+        .map_err(|error| PostgresStoreError::tree_state_unavailable(error.to_string()))?;
     decode_served_tree_state(block, time, row.get("frontiers_bytes"))
+        .map_err(|error| PostgresStoreError::tree_state_unavailable(error.to_string()))
 }
 
 fn serve_checkpoint(
@@ -3393,9 +3395,13 @@ impl TreeStateSeed {
         match self {
             Self::Predecessor(checkpoint) => Ok(*checkpoint),
             Self::Stored { height, row } => {
-                let (block, time) = checkpoint_identity(height, &row)?;
+                let store_failure = |error: PostgresStoreError| {
+                    PostgresStoreError::tree_state_unavailable(error.to_string())
+                };
+                let (block, time) = checkpoint_identity(height, &row).map_err(store_failure)?;
                 let frontiers =
-                    decode_frontiers_bytes(row.get("frontiers_bytes"), ArtifactFamily::TreeState)?;
+                    decode_frontiers_bytes(row.get("frontiers_bytes"), ArtifactFamily::TreeState)
+                        .map_err(store_failure)?;
                 Ok(CommitmentTreeCheckpoint::new(block, time, frontiers))
             }
         }
@@ -3431,7 +3437,7 @@ impl PreparedTreeStateReplay {
         check_replay_cancellation(cancel)?;
         let replay = TreeStateReplay::new(self.seed.into_checkpoint()?, self.header.height)
             .ok_or_else(|| {
-                PostgresStoreError::corrupt(ArtifactFamily::TreeState, "invalid replay seed height")
+                PostgresStoreError::tree_state_unavailable("invalid replay seed height")
             })?;
         let tree_state = replay_compact_blocks_sync(
             replay.seed(),
@@ -3466,54 +3472,40 @@ fn replay_compact_blocks_sync(
         &seed.frontiers,
         activations,
     )
-    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))?;
+    .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
     let mut expected_prev = seed.block_id.hash;
     for cb in blocks {
         check_replay_cancellation(cancel)?;
         if cb.previous_hash != expected_prev {
-            return Err(PostgresStoreError::corrupt(
-                ArtifactFamily::TreeState,
-                format!(
-                    "replayed compact block {} does not link to previous block",
-                    cb.block.height.value()
-                ),
-            ));
+            return Err(PostgresStoreError::tree_state_unavailable(format!(
+                "replayed compact block {} does not link to previous block",
+                cb.block.height.value()
+            )));
         }
         acc.append_block_commitments(cb.block.height, &cb.sapling, &cb.orchard, &cb.ironwood)
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string())
-            })?;
+            .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
         if acc.tip_metadata() != cb.tree_sizes {
-            return Err(PostgresStoreError::corrupt(
-                ArtifactFamily::TreeState,
-                format!(
-                    "replayed compact block at height {} does not reach its recorded tree sizes",
-                    cb.block.height.value()
-                ),
-            ));
+            return Err(PostgresStoreError::tree_state_unavailable(format!(
+                "replayed compact block at height {} does not reach its recorded tree sizes",
+                cb.block.height.value()
+            )));
         }
         expected_prev = cb.block.hash;
     }
     if expected_prev != target_header.block_hash
         || blocks.last().map(|block| block.block.height) != Some(target_header.height)
     {
-        return Err(PostgresStoreError::corrupt(
-            ArtifactFamily::TreeState,
-            format!(
-                "replayed compact blocks did not reach target block {} ({:?})",
-                target_header.height.value(),
-                target_header.block_hash
-            ),
-        ));
+        return Err(PostgresStoreError::tree_state_unavailable(format!(
+            "replayed compact blocks did not reach target block {} ({:?})",
+            target_header.height.value(),
+            target_header.block_hash
+        )));
     }
     let frontiers = acc
         .cross_checked_frontiers()
-        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))?;
+        .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
     let tip_time = u32::try_from(target_header.block_time).map_err(|_| {
-        PostgresStoreError::corrupt(
-            ArtifactFamily::BlockHeader,
-            "target header block_time exceeds u32",
-        )
+        PostgresStoreError::tree_state_unavailable("target header block_time exceeds u32")
     })?;
     ServedTreeState::from_stored_final_states(
         BlockId::new(target_header.height, target_header.block_hash),
@@ -3522,7 +3514,7 @@ fn replay_compact_blocks_sync(
         frontiers.orchard().map(|f| f.final_state_bytes().to_vec()),
         frontiers.ironwood().map(|f| f.final_state_bytes().to_vec()),
     )
-    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::TreeState, err.to_string()))
+    .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))
 }
 
 #[cfg(test)]

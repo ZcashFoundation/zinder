@@ -1203,10 +1203,11 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Milliseconds a lightwalletd `GetTreeState` rebuild waits for a rebuild slot \
-                      before it is refused with `UNAVAILABLE`. Applies to wallet and light-wallet \
-                      serving. Accepts 0 to 5000 and defaults \
-                      to 2000. A value of 0 refuses at once.",
+        description: "Milliseconds a lightwalletd `GetTreeState` rebuild waits for admission before refusal \
+                      with `UNAVAILABLE`. PostgreSQL uses this wait for preparation admission and again \
+                      for hashing admission after storage reads. A refusal can take up to 4 seconds plus \
+                      preparation reads by default, or 10 seconds plus reads at the maximum. Accepts 0 to \
+                      5000 and defaults to 2000. A value of 0 skips both admission waits.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
