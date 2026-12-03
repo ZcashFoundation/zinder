@@ -1,6 +1,6 @@
 //! PostgreSQL live mempool reader (`mempool_writer_state`, `mempool_tx`, `mempool_event`).
 
-use std::{future::Future, num::NonZeroU32, time::Duration};
+use std::{future::Future, num::NonZeroU32, sync::Arc, time::Duration};
 
 use tokio_postgres::types::Type;
 use zinder_core::{ChainEpochId, MempoolEntry, Network, TransactionId};
@@ -13,6 +13,7 @@ use zinder_store::{
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 use crate::encoding::{EVENT_KIND_REVERTED, i64_to_u64, slice_to_array32, u64_to_i64};
+use crate::reader::store_generation_sql;
 use crate::schema::validate_schema_name;
 
 /// Default bounded snapshot page byte cap (`3.5 MiB`), matching the gRPC mempool wire budget.
@@ -65,10 +66,11 @@ pub struct PostgresMempoolReader {
     pool: PostgresClientPool,
     network: Network,
     cursor_auth_key: [u8; 32],
+    store_generation: Arc<str>,
 }
 
 impl PostgresMempoolReader {
-    /// Connects to PostgreSQL and admits store metadata / `cursor_auth_key` for mempool cursors.
+    /// Connects to PostgreSQL and admits the ready store's generation and cursor key.
     pub async fn open(config: PostgresMempoolReaderConfig) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         let _ = validate_schema_name(pool.schema_name())?;
@@ -76,11 +78,13 @@ impl PostgresMempoolReader {
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(config.expected_network);
 
-        let key = pool
+        let (key, store_generation) = pool
             .with_read_transaction("admitting postgres mempool reader metadata", move |txn| {
                 Box::pin(async move {
+                    let generation = store_generation_sql(&schema);
                     let sql = format!(
-                        "SELECT network, cursor_auth_key, schema_version FROM {schema}.store_metadata WHERE id = 1"
+                        "SELECT network, cursor_auth_key, schema_version, {generation} AS store_generation
+                         FROM {schema}.store_metadata WHERE id = 1 AND ready"
                     );
                     let row = txn
                         .query_typed_opt(&sql, &[])
@@ -109,7 +113,11 @@ impl PostgresMempoolReader {
                     let raw_key: &[u8] = row.get(1);
                     let key =
                         slice_to_array32(raw_key, ArtifactFamily::BlockHeader, "cursor_auth_key")?;
-                    Ok((txn, key))
+                    let generation: Option<&str> = row.get("store_generation");
+                    let generation = generation.ok_or_else(|| {
+                        PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, "READY store has no construction epoch")
+                    })?;
+                    Ok((txn, (key, Arc::from(generation))))
                 })
             })
             .await?;
@@ -118,20 +126,23 @@ impl PostgresMempoolReader {
             pool,
             network: config.expected_network,
             cursor_auth_key: key,
+            store_generation,
         })
     }
 
-    /// Wraps an already-admitted [`PostgresClientPool`] and `cursor_auth_key`.
+    /// Wraps an already-admitted [`PostgresClientPool`], cursor key, and store generation.
     #[must_use]
     pub(crate) fn from_admitted(
         pool: PostgresClientPool,
         network: Network,
         cursor_auth_key: [u8; 32],
+        store_generation: Arc<str>,
     ) -> Self {
         Self {
             pool,
             network,
             cursor_auth_key,
+            store_generation,
         }
     }
 
@@ -156,7 +167,7 @@ impl PostgresMempoolReader {
     ///
     /// Fails closed with [`PostgresStoreError::MempoolUnavailable`] when `mempool_writer_state`
     /// is missing, its heartbeat has expired, or an uncertified tip is a reorg.
-    /// The canonical store must also be ready and admit this reader's cursor key.
+    /// The canonical store must also match this reader's admitted generation and cursor key.
     /// Returns [`PostgresStoreError::MempoolTipCertificationPending`] for an initial page
     /// when a live writer has yet to certify the visible tip.
     pub async fn snapshot_page(
@@ -281,6 +292,7 @@ impl PostgresMempoolReader {
                     (&snapshot_epoch, Type::INT8),
                     (&as_of_sequence, Type::INT8),
                     (&self.cursor_auth_key.as_slice(), Type::BYTEA),
+                    (&self.store_generation.as_ref(), Type::TEXT),
                 ],
             )
             .await
@@ -317,12 +329,18 @@ impl PostgresMempoolReader {
             zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
         let txid_bytes = txid.as_bytes();
         let auth_key = self.cursor_auth_key;
+        let store_generation = Arc::clone(&self.store_generation);
 
         self.pool
             .with_read_transaction("looking up postgres mempool transaction", move |txn| {
                 Box::pin(async move {
-                    let state =
-                        read_live_mempool_state(&txn, &schema, &expected_net, &auth_key).await?;
+                    let state = read_live_mempool_state(
+                        &txn,
+                        &schema,
+                        &expected_net,
+                        (&auth_key, &store_generation),
+                    )
+                    .await?;
                     let sql = format!(
                         "SELECT entry_bytes FROM {schema}.mempool_tx WHERE transaction_id = $1"
                     );
@@ -365,12 +383,18 @@ impl PostgresMempoolReader {
         let limit_i64 = i64::from(limit.get());
         let network = self.network;
         let auth_key = self.cursor_auth_key;
+        let store_generation = Arc::clone(&self.store_generation);
 
         self.pool
             .with_read_transaction("reading postgres mempool events", move |txn| {
                 Box::pin(async move {
-                    let state =
-                        read_live_mempool_state(&txn, &schema, &expected_net, &auth_key).await?;
+                    let state = read_live_mempool_state(
+                        &txn,
+                        &schema,
+                        &expected_net,
+                        (&auth_key, &store_generation),
+                    )
+                    .await?;
                     let start_seq = if let Some(after) = after_sequence {
                         let next =
                             after
@@ -430,12 +454,18 @@ impl PostgresMempoolReader {
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
         let auth_key = self.cursor_auth_key;
+        let store_generation = Arc::clone(&self.store_generation);
         match self
             .pool
             .with_read_transaction("probing mempool heartbeat", move |txn| {
                 Box::pin(async move {
-                    let state =
-                        read_live_mempool_state(&txn, &schema, &expected_net, &auth_key).await?;
+                    let state = read_live_mempool_state(
+                        &txn,
+                        &schema,
+                        &expected_net,
+                        (&auth_key, &store_generation),
+                    )
+                    .await?;
                     Ok((txn, Duration::from_millis(state.age_ms)))
                 })
             })
@@ -507,11 +537,17 @@ async fn read_live_mempool_state(
     txn: &tokio_postgres::Transaction<'_>,
     schema: &str,
     expected_net: &str,
-    auth_key: &[u8; 32],
+    (auth_key, store_generation): (&[u8; 32], &str),
 ) -> Result<LiveMempoolState, PostgresStoreError> {
     let sql = live_mempool_state_sql(schema, 1);
     let Some(row) = txn
-        .query_typed_opt(&sql, &[(&auth_key.as_slice(), Type::BYTEA)])
+        .query_typed_opt(
+            &sql,
+            &[
+                (&auth_key.as_slice(), Type::BYTEA),
+                (&store_generation, Type::TEXT),
+            ],
+        )
         .await
         .map_err(|err| PostgresStoreError::sql("reading mempool_writer_state", &err))?
     else {
@@ -521,6 +557,8 @@ async fn read_live_mempool_state(
 }
 
 fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
+    let generation = store_generation_sql(schema);
+    let generation_param = key_param + 1;
     format!(
         "SELECT m.latest_sequence, m.oldest_retained_sequence, m.network, \
                 (m.heartbeat_expires_at > clock_timestamp()) AS alive, \
@@ -530,7 +568,7 @@ fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
                     AND m.certified_tip_hash = s.visible_tip_hash, FALSE) AS certified \
          FROM {schema}.mempool_writer_state m \
          JOIN {schema}.store_metadata s ON s.id = 1 AND s.ready \
-           AND s.cursor_auth_key = ${key_param} \
+           AND s.cursor_auth_key = ${key_param} AND {generation} = ${generation_param} \
          WHERE m.id = 1"
     )
 }

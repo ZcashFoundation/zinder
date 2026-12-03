@@ -40,6 +40,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod fee_commit_proxy;
 mod memory_seal_parity;
+mod replica_admission;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
@@ -2168,7 +2169,7 @@ async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn reader_refresh_replaces_catalogs_after_store_rebuilds() -> Result<()> {
+async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()> {
     let env = PostgresTestEnv::setup("rebuild_catalog").await?;
     let network = sample_regtest_upgrade_activations().network();
     let (client, connection) =
@@ -2178,7 +2179,7 @@ async fn reader_refresh_replaces_catalogs_after_store_rebuilds() -> Result<()> {
     let legacy_identity = format!("UPDATE {meta} SET canonical_identity = 'canonical'");
     let _ = rebuild_catalog_fixture(&env, 8, 21, 2, CURSOR_AUTH_KEY).await?;
     client.batch_execute(&legacy_identity).await?;
-    let (reader, opening, _) =
+    let (mut reader, mut opening, _) =
         PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
     assert_historical_range_hash(&opening, 21).await?;
 
@@ -2186,6 +2187,10 @@ async fn reader_refresh_replaces_catalogs_after_store_rebuilds() -> Result<()> {
         .batch_execute(&format!("UPDATE {meta} SET ready = FALSE"))
         .await?;
     assert_snapshot_reads_invalidated(&opening).await;
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::StoreNotReady { .. })
+    ));
     client
         .batch_execute(&format!("UPDATE {meta} SET ready = TRUE"))
         .await?;
@@ -2195,11 +2200,19 @@ async fn reader_refresh_replaces_catalogs_after_store_rebuilds() -> Result<()> {
         if salt == 21 {
             client.batch_execute(&legacy_identity).await?;
         }
-        let (snapshot, _) = reader.refresh_snapshot().await?;
-        assert_historical_range_hash(&snapshot, salt).await?;
+        assert!(matches!(
+            reader.refresh_snapshot().await,
+            Err(PostgresStoreError::AdmissionRefused { .. })
+        ));
         assert_snapshot_reads_invalidated(&opening).await;
+        (reader, opening, _) =
+            PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+        assert_historical_range_hash(&opening, salt).await?;
     }
     driver.abort();
+    if let Ok(standby_url) = std::env::var("ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL") {
+        replica_admission::verify_lagging_replica(&env, &standby_url).await?;
+    }
     env.cleanup().await
 }
 

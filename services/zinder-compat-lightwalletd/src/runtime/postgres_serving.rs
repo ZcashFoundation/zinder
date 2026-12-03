@@ -50,11 +50,6 @@ pub(super) async fn run_postgres_canonical(
         open_initial_postgres_reader(&config, &serving_readiness, &cancel).await?;
     let last_active_lease_at = initial_fence.lease_active.then(Instant::now);
     let initial_epoch = initial_snapshot.chain_epoch();
-    let epoch_floor = EpochFloor::new(
-        initial_epoch,
-        initial_snapshot.store_generation(),
-        initial_fence.lease_term,
-    );
     let pg_reader_view = Arc::new(PostgresCanonicalReader::new(initial_snapshot));
     let slot = CanonicalReaderSlot::new(ServedCanonicalReader::Postgres(pg_reader_view));
     serving_readiness
@@ -88,7 +83,12 @@ pub(super) async fn run_postgres_canonical(
     let (server, tasks) = build_server_and_tasks(
         &config,
         (&runtime, &readiness, &serving_readiness, incoming),
-        (slot, pg_reader, epoch_floor, last_active_lease_at),
+        (
+            slot,
+            pg_reader,
+            EpochFloor(initial_epoch),
+            last_active_lease_at,
+        ),
         (source, poll_interval, tip_tx, tip_rx),
         (node_tip_witness, ops_handle, cancel),
     )?;
@@ -351,11 +351,11 @@ fn spawn_postgres_refresh_task(
             match refreshed {
                 Ok((snapshot, fence)) => {
                     let epoch = snapshot.chain_epoch();
-                    match params
-                        .epoch_floor
-                        .publish_snapshot(&slot, snapshot, fence.lease_term)
-                    {
+                    match params.epoch_floor.advance(epoch) {
                         Ok(true) => {
+                            let pg_reader_view = Arc::new(PostgresCanonicalReader::new(snapshot));
+                            let _retired =
+                                slot.publish(ServedCanonicalReader::Postgres(pg_reader_view));
                             tip_tx.send_replace(epoch.id.value());
                             serving_readiness.runtime().set_served_chain_epoch(&epoch);
                         }
@@ -398,71 +398,24 @@ fn spawn_postgres_refresh_task(
     })
 }
 
-struct EpochFloor {
-    epoch: ChainEpoch,
-    store_generation: String,
-    lease_term: Option<u64>,
-}
+struct EpochFloor(ChainEpoch);
 
 impl EpochFloor {
-    fn new(epoch: ChainEpoch, store_generation: &str, lease_term: Option<u64>) -> Self {
-        Self {
-            epoch,
-            store_generation: store_generation.to_owned(),
-            lease_term,
+    fn advance(&mut self, observed: ChainEpoch) -> Result<bool, ReadinessState> {
+        match observed.id.cmp(&self.0.id) {
+            std::cmp::Ordering::Less => Err(ReadinessState::replica_lagging(
+                self.0.id.value() - observed.id.value(),
+                Some(self.0.visible_tip_height.value()),
+            )),
+            std::cmp::Ordering::Equal if observed != self.0 => {
+                Err(ReadinessState::not_ready(ReadinessCause::SchemaMismatch))
+            }
+            std::cmp::Ordering::Equal => Ok(false),
+            std::cmp::Ordering::Greater => {
+                self.0 = observed;
+                Ok(true)
+            }
         }
-    }
-
-    fn publish_snapshot(
-        &mut self,
-        slot: &CanonicalReaderSlot,
-        snapshot: PostgresCanonicalSnapshot,
-        lease_term: Option<u64>,
-    ) -> Result<bool, ReadinessState> {
-        let changed = self.advance(
-            snapshot.chain_epoch(),
-            snapshot.store_generation(),
-            lease_term,
-        )?;
-        if changed {
-            let view = Arc::new(PostgresCanonicalReader::new(snapshot));
-            let _retired = slot.publish(ServedCanonicalReader::Postgres(view));
-        }
-        Ok(changed)
-    }
-
-    fn advance(
-        &mut self,
-        observed: ChainEpoch,
-        store_generation: &str,
-        lease_term: Option<u64>,
-    ) -> Result<bool, ReadinessState> {
-        let same_generation = self.store_generation == store_generation;
-        let lag = self.epoch.id.value().saturating_sub(observed.id.value());
-        // A replica can still return the previous construction at the same epoch.
-        let older_construction = !same_generation
-            && lease_term
-                .zip(self.lease_term)
-                .is_some_and(|(observed, published)| observed < published);
-        if lag > 0 || older_construction {
-            return Err(ReadinessState::replica_lagging(
-                lag,
-                Some(self.epoch.visible_tip_height.value()),
-            ));
-        }
-        let same_epoch_id = observed.id == self.epoch.id;
-        let same_tip = observed.visible_tip_hash == self.epoch.visible_tip_hash
-            && observed.visible_tip_height == self.epoch.visible_tip_height;
-        if same_epoch_id && observed != self.epoch && (same_generation || !same_tip) {
-            return Err(ReadinessState::not_ready(ReadinessCause::SchemaMismatch));
-        }
-        self.lease_term = self.lease_term.max(lease_term);
-        if same_epoch_id && same_generation {
-            return Ok(false);
-        }
-        self.epoch = observed;
-        store_generation.clone_into(&mut self.store_generation);
-        Ok(true)
     }
 }
 
@@ -614,7 +567,7 @@ mod tests {
             readiness.publish_storage(storage);
             let started = Instant::now();
             let mut params = RefreshTaskParams {
-                epoch_floor: EpochFloor::new(published, "generation", Some(1)),
+                epoch_floor: EpochFloor(published),
                 last_active_lease_at: Some(started),
                 catchup_interval: Duration::from_secs(60),
                 staleness_ceiling: Duration::from_secs(10),
@@ -629,7 +582,7 @@ mod tests {
             assert_eq!(refreshed, None);
             assert_eq!(started.elapsed(), Duration::from_secs(10));
             assert!(params.last_active_lease_at.is_none());
-            assert_eq!(params.epoch_floor.epoch, published);
+            assert_eq!(params.epoch_floor.0, published);
 
             let report = readiness.runtime().report();
             assert_eq!(report.is_ready, expected_cause.permits_traffic());
@@ -645,13 +598,10 @@ mod tests {
     #[test]
     fn epoch_floor_rejects_lag_and_same_epoch_conflicts_but_admits_reorgs() {
         let published = epoch(20, 100);
-        let mut floor = EpochFloor::new(published, "generation", Some(1));
+        let mut floor = EpochFloor(published);
+        assert!(matches!(floor.advance(published), Ok(false)));
         assert!(matches!(
-            floor.advance(published, "generation", Some(1)),
-            Ok(false)
-        ));
-        assert!(matches!(
-            floor.advance(epoch(18, 98), "generation", Some(1)),
+            floor.advance(epoch(18, 98)),
             Err(ReadinessState {
                 cause: ReadinessCause::ReplicaLagging {
                     lag_chain_epochs: 2
@@ -665,7 +615,7 @@ mod tests {
             ..published
         };
         assert!(matches!(
-            floor.advance(conflict, "generation", Some(1)),
+            floor.advance(conflict),
             Err(ReadinessState {
                 cause: ReadinessCause::SchemaMismatch,
                 ..
@@ -676,26 +626,23 @@ mod tests {
             ..published
         };
         assert!(matches!(
-            floor.advance(settled_conflict, "generation", Some(1)),
+            floor.advance(settled_conflict),
             Err(ReadinessState {
                 cause: ReadinessCause::SchemaMismatch,
                 ..
             })
         ));
-        assert_eq!(floor.epoch, published);
+        assert_eq!(floor.0, published);
 
         let reorg = epoch(21, 99);
-        assert!(matches!(
-            floor.advance(reorg, "generation", Some(1)),
-            Ok(true)
-        ));
-        assert!(floor.advance(published, "generation", Some(1)).is_err());
-        assert_eq!(floor.epoch, reorg);
+        assert!(matches!(floor.advance(reorg), Ok(true)));
+        assert!(floor.advance(published).is_err());
+        assert_eq!(floor.0, reorg);
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL database"]
-    async fn postgres_serving_slot_replaces_an_equal_epoch_after_rebuild() -> eyre::Result<()> {
+    async fn postgres_serving_refresh_exits_after_an_equal_epoch_rebuild() -> eyre::Result<()> {
         let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
         let schema = format!("zpg_slot_rebuild_{}", std::process::id());
         let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
@@ -713,35 +660,38 @@ mod tests {
         let (reader, opening, fence) =
             PgCanonicalReader::open(PostgresReaderConfig::new(pool, blobs, schedule.network()))
                 .await?;
-        let mut floor = EpochFloor::new(
-            opening.chain_epoch(),
-            opening.store_generation(),
-            fence.lease_term,
-        );
+        let epoch = opening.chain_epoch();
         let slot =
             CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(opening.clone())));
         let retired = slot.capture();
 
         build_slot_store(config, &schedule).await?;
-        let (replacement, rebuilt_fence) = reader.refresh_snapshot().await?;
-        assert_eq!(opening.chain_epoch(), replacement.chain_epoch());
-        assert_ne!(opening.store_generation(), replacement.store_generation());
-        assert!(
-            floor
-                .publish_snapshot(&slot, replacement, rebuilt_fence.lease_term)
-                .is_ok_and(|changed| changed)
+        let (tip_tx, _) = watch::channel(epoch.id.value());
+        let task = spawn_postgres_refresh_task(
+            reader,
+            slot.clone(),
+            LightWalletServingReadiness::new(Readiness::default()),
+            tip_tx,
+            RefreshTaskParams {
+                epoch_floor: EpochFloor(epoch),
+                last_active_lease_at: fence.lease_active.then(Instant::now),
+                catchup_interval: Duration::from_millis(5),
+                staleness_ceiling: Duration::from_secs(30),
+                cancel: CancellationToken::new(),
+            },
         );
-        assert!(!slot.is_current(&retired));
-        let current = slot.capture();
-        let ServedCanonicalReader::Postgres(current) = current.as_ref() else {
-            return Err(eyre::eyre!("slot did not publish PostgreSQL snapshot"));
-        };
-        current.snapshot().validate_pin().await?;
-        assert!(
-            floor
-                .publish_snapshot(&slot, opening, fence.lease_term)
-                .is_err()
-        );
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await??;
+        assert!(matches!(
+            stopped,
+            Err(LightwalletdConfigError::PostgresStore(
+                PostgresStoreError::AdmissionRefused { .. }
+            ))
+        ));
+        assert!(slot.is_current(&retired));
+        assert!(matches!(
+            opening.validate_pin().await,
+            Err(PostgresStoreError::SnapshotInvalidated { .. })
+        ));
 
         let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(conn);

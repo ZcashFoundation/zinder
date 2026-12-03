@@ -632,20 +632,28 @@ transaction. Compact point and range reads use the overlap when it contains
 every requested height in the newest segment. Older heights and incomplete
 overlaps use the immutable segments. A read that crosses the boundary visits each height once.
 The reader appends newly sealed descriptors to its cached catalog when the
-sealed tip advances. The reader reloads the catalog after a store rebuild,
-an epoch regression, or a discontinuity at the append boundary. Compact
+sealed tip advances. It reloads the catalog on an epoch regression or a
+discontinuity at the append boundary within the admitted generation. Compact
 ranges strictly below the newest cached segment plan from that catalog.
-SQL-backed and cached snapshot reads check the opening tip and store
-generation against the ready store in the same PostgreSQL view as any
-queried data. If a rebuild rotates the cursor authentication key, serving
-readers exit with an admission error and the supervisor or deployment
-platform must restart them. Existing mempool handles refuse reads after key
-rotation.
+
+A reader stays bound to its admitted store generation and cursor key. When
+refresh confirms a ready replacement generation or a cursor key rotation,
+the serving process exits with an admission error. Its supervisor or
+deployment platform must restart it to admit the store from scratch. A
+physical standby that reports a different generation must first confirm
+replay: its snapshot's oldest unfinished transaction must reach the opening
+snapshot's upper transaction bound. Until then refresh reports the store as
+unready and retries without publishing the other generation. An older
+primary transaction can delay confirmation until its outcome replays.
+
+SQL-backed and cached snapshot reads check readiness, the opening tip, and
+store generation in the same PostgreSQL view as any queried data. Retained
+mempool handles check readiness, generation, and cursor key before reading.
 
 The generation combines the construction identity with the transaction ID
 (`xmin`) of its opening epoch row. Comparisons are valid within a primary
 and its physical replicas. Logical replication and dump/restore use local
-transaction IDs. A changed `xmin` causes a catalog reload. Keep a publisher
+transaction IDs. A changed `xmin` requires fresh admission. Keep a publisher
 and its logical subscriber in separate reader pools.
 See [PostgreSQL system columns](https://www.postgresql.org/docs/18/ddl-system-columns.html)
 and [replication modes](https://www.postgresql.org/docs/18/logical-replication.html).

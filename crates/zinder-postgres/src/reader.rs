@@ -173,7 +173,7 @@ pub async fn probe_ready_store_summary(
         pool.schema_name(),
         expected_network,
         zinder_core::wire::encode_zinder_native_chain_name(expected_network),
-        None,
+        CatalogRead::Skip,
     )
     .await?;
     if !state.ready {
@@ -206,6 +206,7 @@ pub async fn probe_ready_store_summary(
 #[derive(Clone)]
 struct SettledSegmentCatalog {
     generation: Arc<str>,
+    admission_xmax: Arc<str>,
     epoch_id: u64,
     sealed_tip: i64,
     cache_id: u64,
@@ -216,6 +217,7 @@ impl Default for SettledSegmentCatalog {
     fn default() -> Self {
         Self {
             generation: Arc::default(),
+            admission_xmax: Arc::default(),
             epoch_id: 0,
             sealed_tip: -1,
             cache_id: NEXT_TAIL_CACHE_STORE_ID.fetch_add(1, Ordering::Relaxed),
@@ -254,6 +256,7 @@ struct PostgresCanonicalShared {
     require_raw_blobs: bool,
     min_reorg_window_blocks: u32,
     cursor_auth_key: [u8; 32],
+    store_generation: Arc<str>,
 }
 
 /// Admitted PostgreSQL + object-storage canonical reader issuing pinned [`PostgresCanonicalSnapshot`]s.
@@ -295,7 +298,7 @@ impl PostgresCanonicalReader {
             &schema,
             config.expected_network,
             expected_net,
-            Some(Arc::default()),
+            CatalogRead::Open,
         )
         .await?;
         if !init.ready {
@@ -323,6 +326,7 @@ impl PostgresCanonicalReader {
             require_raw_blobs: config.require_raw_blobs,
             min_reorg_window_blocks: config.min_reorg_window_blocks,
             cursor_auth_key: init.cursor_auth_key,
+            store_generation: Arc::clone(&init.catalog.generation),
         });
         let snapshot = PostgresCanonicalSnapshot {
             catalog: init.catalog,
@@ -341,6 +345,9 @@ impl PostgresCanonicalReader {
     }
 
     /// Captures the latest committed canonical epoch and writer fence status from PostgreSQL.
+    ///
+    /// A ready replacement store requires a new admission. A standby that
+    /// has yet to confirm replay past the opening snapshot remains retryable.
     pub async fn refresh_snapshot(
         &self,
     ) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError> {
@@ -352,7 +359,7 @@ impl PostgresCanonicalReader {
             &schema,
             self.shared.network,
             expected_net,
-            Some(Arc::clone(&catalog)),
+            CatalogRead::Refresh(Arc::clone(&catalog)),
         )
         .await?;
         if !state.ready {
@@ -392,13 +399,14 @@ impl PostgresCanonicalReader {
         Ok((snapshot, state.fence_status))
     }
 
-    /// Creates a [`PostgresMempoolReader`] sharing the same admitted pool and cursor auth key.
+    /// Creates a [`PostgresMempoolReader`] bound to the same admitted store.
     #[must_use]
     pub fn mempool_reader(&self) -> PostgresMempoolReader {
         PostgresMempoolReader::from_admitted(
             self.shared.pool.clone(),
             self.shared.network,
             self.shared.cursor_auth_key,
+            Arc::clone(&self.shared.store_generation),
         )
     }
 }
@@ -449,15 +457,6 @@ impl PostgresCanonicalSnapshot {
         self.chain_epoch
     }
 
-    /// Returns an opaque store generation for comparing admitted snapshots.
-    ///
-    /// Equality identifies snapshots admitted from the same construction within
-    /// a primary and its physical replicas.
-    #[must_use]
-    pub fn store_generation(&self) -> &str {
-        &self.catalog.generation
-    }
-
     /// Reads the fee for this pinned tip while its publishing writer's lease
     /// is live. Older schemas without the optional table return `None`.
     pub async fn published_standard_fee(&self) -> Result<Option<StandardFee>, PostgresStoreError> {
@@ -489,7 +488,7 @@ impl PostgresCanonicalSnapshot {
                     (&u64_to_i64(epoch.id.value(), "epoch_id")?, Type::INT8),
                     (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
                     (&epoch.visible_tip_hash.as_bytes().as_slice(), Type::BYTEA),
-                    (&self.store_generation(), Type::TEXT),
+                    (&self.catalog.generation.as_ref(), Type::TEXT),
                 ],
             )
             .await;
@@ -1850,7 +1849,7 @@ impl PostgresCanonicalSnapshot {
         let mut all_params: Vec<(&(dyn ToSql + Sync), Type)> =
             vec![(&height, Type::INT8), (&hash_bytes, Type::BYTEA)];
         all_params.extend_from_slice(params);
-        let generation = self.store_generation();
+        let generation = self.catalog.generation.as_ref();
         all_params.push((&generation, Type::TEXT));
         let generation_param = all_params.len();
         let pin_sql = snapshot_pin_sql(schema);
@@ -2344,7 +2343,7 @@ struct AdmittedStoreState {
     fence_status: PostgresWriterFenceStatus,
 }
 
-fn store_generation_sql(schema: &str) -> String {
+pub(crate) fn store_generation_sql(schema: &str) -> String {
     // Epoch 1 is immutable and recreated at publication. Its transaction ID
     // distinguishes rebuilds by older writers that do not rotate the identity.
     format!(
@@ -2354,17 +2353,28 @@ fn store_generation_sql(schema: &str) -> String {
     )
 }
 
+#[derive(Clone)]
+enum CatalogRead {
+    Skip,
+    Open,
+    Refresh(Arc<SettledSegmentCatalog>),
+}
+
 async fn load_admitted_state(
     pool: &PostgresClientPool,
     schema: &str,
     expected_network: Network,
     expected_net_name: &'static str,
-    catalog: Option<Arc<SettledSegmentCatalog>>,
+    catalog_read: CatalogRead,
 ) -> Result<AdmittedStoreState, PostgresStoreError> {
     let schema_owned = schema.to_owned();
     pool.with_read_transaction("reading postgres canonical admission state", move |txn| {
-        let catalog = catalog.clone();
+        let catalog_read = catalog_read.clone();
         Box::pin(async move {
+            let admission_xmax = match &catalog_read {
+                CatalogRead::Refresh(catalog) => Some(catalog.admission_xmax.as_ref()),
+                CatalogRead::Skip | CatalogRead::Open => None,
+            };
             let generation = store_generation_sql(&schema_owned);
             let meta_sql = format!(
                 "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
@@ -2378,12 +2388,16 @@ async fn load_admitted_state(
                         sequence_digest_version, sequence_block_count, sequence_digest, \
                         history_predecessor_timestamp, history_predecessor_seed, \
                         (SELECT COALESCE(MAX(end_height), -1) FROM {schema_owned}.settled_segment_catalog) \
-                            AS sealed_tip, {generation} AS store_generation \
+                            AS sealed_tip, {generation} AS store_generation, \
+                        pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())::text AS snapshot_xmax, \
+                        COALESCE(pg_catalog.pg_is_in_recovery() AND \
+                            pg_catalog.pg_snapshot_xmin(pg_catalog.pg_current_snapshot()) < $1::text::xid8, \
+                            FALSE) AS standby_behind_admission \
                  FROM {schema_owned}.store_metadata WHERE id = 1"
             );
             let (row_opt, fence) = tokio::try_join!(
                 async {
-                    txn.query_typed_opt(&meta_sql, &[]).await.map_err(|err| {
+                    txn.query_typed_opt(&meta_sql, &[(&admission_xmax, Type::TEXT)]).await.map_err(|err| {
                         PostgresStoreError::sql("reading store_metadata admission row", &err)
                     })
                 },
@@ -2392,20 +2406,25 @@ async fn load_admitted_state(
             let row = row_opt.ok_or_else(|| PostgresStoreError::StoreNotReady {
                 schema: schema_owned.clone(),
             })?;
+            if let CatalogRead::Refresh(catalog) = &catalog_read {
+                if !row.get::<_, bool>("ready") {
+                    return Err(PostgresStoreError::StoreNotReady { schema: schema_owned });
+                }
+                verify_catalog_generation(
+                    &schema_owned,
+                    &catalog.generation,
+                    ready_store_generation(&row)?,
+                    row.get("standby_behind_admission"),
+                )?;
+            }
             let decoded =
                 decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
             let sealed_tip = row.get("sealed_tip");
             let mut state = build_admitted_store_state(decoded, fence, sealed_tip);
-            if state.ready && let Some(catalog) = catalog {
-                let generation: Option<String> = row.get("store_generation");
-                let generation = generation.ok_or_else(|| PostgresStoreError::corrupt(
-                    ArtifactFamily::BlockHeader, "READY store has no construction epoch",
-                ))?;
-                state.catalog = refresh_segment_catalog(&txn, &schema_owned, catalog, CatalogObservation {
-                    generation: generation.into(),
-                    epoch_id: state.fence_status.epoch.id.value(),
-                    sealed_tip,
-                }).await?;
+            if state.ready && !matches!(catalog_read, CatalogRead::Skip) {
+                state.catalog = load_ready_catalog(
+                    &txn, &schema_owned, &row, catalog_read, &state,
+                ).await?;
             }
             Ok((txn, state))
         })
@@ -2413,40 +2432,88 @@ async fn load_admitted_state(
     .await
 }
 
-struct CatalogObservation {
-    generation: Arc<str>,
-    epoch_id: u64,
-    sealed_tip: i64,
+async fn load_ready_catalog(
+    txn: &Transaction<'_>,
+    schema: &str,
+    row: &Row,
+    catalog_read: CatalogRead,
+    state: &AdmittedStoreState,
+) -> Result<Arc<SettledSegmentCatalog>, PostgresStoreError> {
+    let epoch_id = state.fence_status.epoch.id.value();
+    let sealed_tip = state.sealed_tip;
+    if let CatalogRead::Refresh(catalog) = catalog_read {
+        return refresh_segment_catalog(txn, schema, catalog, epoch_id, sealed_tip).await;
+    }
+
+    Ok(Arc::new(SettledSegmentCatalog {
+        generation: Arc::from(ready_store_generation(row)?),
+        admission_xmax: Arc::from(row.get::<_, &str>("snapshot_xmax")),
+        epoch_id,
+        sealed_tip,
+        descriptors: read_catalog_rows(txn, schema, -1, sealed_tip).await?.into(),
+        ..SettledSegmentCatalog::default()
+    }))
+}
+
+fn ready_store_generation(row: &Row) -> Result<&str, PostgresStoreError> {
+    row.get::<_, Option<&str>>("store_generation")
+        .ok_or_else(|| {
+            PostgresStoreError::corrupt(
+                ArtifactFamily::BlockHeader,
+                "READY store has no construction epoch",
+            )
+        })
+}
+
+fn verify_catalog_generation(
+    schema: &str,
+    admitted: &str,
+    observed: &str,
+    standby_behind_admission: bool,
+) -> Result<(), PostgresStoreError> {
+    if observed == admitted {
+        return Ok(());
+    }
+    // A standby cannot still see the old construction once all transactions
+    // visible at admission precede its snapshot's oldest unfinished transaction.
+    if standby_behind_admission {
+        return Err(PostgresStoreError::StoreNotReady {
+            schema: schema.to_owned(),
+        });
+    }
+    Err(PostgresStoreError::admission(
+        "canonical store generation changed while the reader was open",
+    ))
 }
 
 async fn refresh_segment_catalog(
     txn: &Transaction<'_>,
     schema: &str,
     catalog: Arc<SettledSegmentCatalog>,
-    observed: CatalogObservation,
+    epoch_id: u64,
+    sealed_tip: i64,
 ) -> Result<Arc<SettledSegmentCatalog>, PostgresStoreError> {
-    let same_store =
-        observed.generation == catalog.generation && observed.epoch_id >= catalog.epoch_id;
-    if same_store && observed.sealed_tip == catalog.sealed_tip {
-        return if observed.epoch_id == catalog.epoch_id {
+    let epoch_advancing = epoch_id >= catalog.epoch_id;
+    if epoch_advancing && sealed_tip == catalog.sealed_tip {
+        return if epoch_id == catalog.epoch_id {
             Ok(catalog)
         } else {
             Ok(Arc::new(SettledSegmentCatalog {
-                epoch_id: observed.epoch_id,
+                epoch_id,
                 ..(*catalog).clone()
             }))
         };
     }
 
     let mut refresh = SettledSegmentCatalog {
-        generation: observed.generation,
-        epoch_id: observed.epoch_id,
-        sealed_tip: observed.sealed_tip,
+        generation: Arc::clone(&catalog.generation),
+        admission_xmax: Arc::clone(&catalog.admission_xmax),
+        epoch_id,
+        sealed_tip,
         ..SettledSegmentCatalog::default()
     };
-    if same_store && observed.sealed_tip > catalog.sealed_tip {
-        let appended =
-            read_catalog_rows(txn, schema, catalog.sealed_tip, observed.sealed_tip).await?;
+    if epoch_advancing && sealed_tip > catalog.sealed_tip {
+        let appended = read_catalog_rows(txn, schema, catalog.sealed_tip, sealed_tip).await?;
         if let Some(first) = appended.first()
             && catalog.descriptors.last().is_none_or(|last| {
                 last.end_height.value().checked_add(1) == Some(first.start_height.value())
@@ -2459,9 +2526,7 @@ async fn refresh_segment_catalog(
             return Ok(Arc::new(refresh));
         }
     }
-    refresh.descriptors = read_catalog_rows(txn, schema, -1, observed.sealed_tip)
-        .await?
-        .into();
+    refresh.descriptors = read_catalog_rows(txn, schema, -1, sealed_tip).await?.into();
     Ok(Arc::new(refresh))
 }
 
