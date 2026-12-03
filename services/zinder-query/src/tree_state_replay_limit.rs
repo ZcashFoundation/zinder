@@ -167,6 +167,8 @@ impl TreeStateReplayLimit {
         let started_at = Instant::now();
         let slot = if let Ok(permit) = self.slots.clone().try_acquire_owned() {
             Ok(permit)
+        } else if tokio::time::Instant::now() >= deadline {
+            Err(ReplayRefusal::WaitExpired)
         } else {
             tokio::time::timeout_at(deadline, self.slots.clone().acquire_owned())
                 .await
@@ -549,6 +551,21 @@ mod tests {
         let started_at = tokio::time::Instant::now();
         assert!(is_refused(&limit.admit().await));
         assert_eq!(started_at.elapsed(), WAIT);
+        Ok(())
+    }
+
+    // Real time: a paused clock completes an already-expired timeout on its
+    // first poll, which would hide a missing expired-deadline check.
+    #[tokio::test]
+    async fn a_zero_wait_hashing_admission_refuses_on_the_first_poll() -> Result<(), Box<dyn Error>>
+    {
+        let limit = TreeStateReplayLimit::new(NonZeroU32::MIN, Duration::ZERO);
+        let _held = limit.admit().await?;
+        let mut admission = std::pin::pin!(limit.admit_hashing(limit.deadline()));
+        assert!(matches!(
+            futures_util::poll!(admission.as_mut()),
+            std::task::Poll::Ready(Err(ReplayRefusal::WaitExpired))
+        ));
         Ok(())
     }
 
