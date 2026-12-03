@@ -110,6 +110,10 @@ pub(super) fn configure(
             roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
             roots
         });
+        #[allow(
+            deprecated,
+            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+        )]
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()
             .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
