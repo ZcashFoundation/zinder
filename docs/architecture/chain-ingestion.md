@@ -177,8 +177,12 @@ commands such as `WriterStatus` at once. Writes, such as mempool appends, queue
 
 ### Tree-state densification
 
-The `[ingest.tree_state_densification]` settings control both initial
-construction checkpoint coverage and the background densification pass:
+PostgreSQL light-wallet construction with `wallet-serving` coverage adds a
+checkpoint for every constructed block. Existing sparse heights continue to
+use replay. PostgreSQL has no background densification pass.
+
+For RocksDB, the `[ingest.tree_state_densification]` settings control initial
+construction checkpoint coverage and the background densification pass.
 
 - With `wallet-serving` coverage and Explorer views off,
   `during_construction` defaults to `true`. With the default `enabled = true`

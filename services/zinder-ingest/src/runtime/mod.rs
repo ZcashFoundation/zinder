@@ -999,9 +999,11 @@ fn canonical_writer_config(
             .checkpoint_height,
         raw_blob_retention: command_config.runtime_config.raw_blob_policy.to_retention(),
         reorg_window_blocks: command_config.runtime_config.reorg_window_blocks,
-        tree_state_checkpoint_selection: command_config
-            .tree_state_densification
-            .construction_selection(),
+        tree_state_checkpoint_selection: config::construction_checkpoint_selection(
+            command_config.runtime_config.storage_engine,
+            command_config.coverage,
+            &command_config.tree_state_densification,
+        ),
         follow: CanonicalFollowConfig {
             request_timeout: command_config.runtime_config.longest_node_request_timeout(),
             poll_interval: command_config.runtime_config.follow.poll_interval,

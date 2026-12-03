@@ -140,6 +140,11 @@ The query hands each tree state to its adapters as typed per-pool frontier bytes
 
 Stored checkpoints and settled cache hits bypass rebuild admission. Each process has one rebuild slot per available CPU. The default wait for a slot is 2 seconds, with a maximum setting of 5 seconds. The same deadline applies across reader replacements. Set `query.tree_state_replay_wait_ms` for native query or `compat.tree_state_replay_wait_ms` for wallet-serving lightwalletd.
 
+On PostgreSQL light-wallet deployments, up to two replays can read or
+hold inputs while waiting to hash. Preparation reads the target header and
+projects shielded commitments without reading transparent supplements. A
+replay releases its preparation slot when the hashing worker starts.
+
 Up to 64 requests can wait per slot by default. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `query.tree_state_replay_waiters_per_slot` or `compat.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
 
 A single rebuild in dense history can exceed the default 2-second wait. Retry a refused request after a short delay. `zinder_query_tree_state_replay_refusals_total` counts refusals by reason.

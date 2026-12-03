@@ -18,6 +18,45 @@ use zinder_testkit::{
 };
 
 #[tokio::test]
+async fn postgres_preparation_leaves_the_cpu_slot_free_until_hashing() -> eyre::Result<()> {
+    let limit = TreeStateReplayLimit::new(NonZeroU32::MIN, Duration::ZERO);
+    let preparation = limit.for_preparation();
+    let prepared_slot = preparation.admit().await?;
+    let cpu_slot = limit.admit().await?;
+    let second_preparation = preparation.admit().await?;
+    assert!(preparation.admit().await.is_err());
+    drop(cpu_slot);
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let worker = tokio::spawn({
+        let limit = limit.clone();
+        async move {
+            limit
+                .hash_prepared(limit.deadline(), prepared_slot, move || {
+                    let _ = started_tx.send(());
+                    finish_rx
+                        .recv()
+                        .map_err(|err| StorageReadError::ReadTaskFailed {
+                            reason: err.to_string(),
+                        })
+                })
+                .await
+        }
+    });
+    started_rx.await?;
+    let next_preparation = preparation.admit().await?;
+    assert!(limit.admit().await.is_err());
+    drop((second_preparation, next_preparation));
+    finish_tx.send(())?;
+    worker
+        .await?
+        .map_err(|_| eyre::eyre!("prepared replay failed"))?;
+    drop(limit.admit().await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_settled_rows_at_the_same_retained_fence_survive_eviction() -> eyre::Result<()> {
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
     let mut store =

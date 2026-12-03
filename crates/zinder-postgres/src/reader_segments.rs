@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use prost::Message as _;
+use zinder_core::wire::decode_internal_block_hash;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFacts, CompactBlockArtifact, Network, TransactionBlobArtifact,
     TransactionLocation,
 };
-use zinder_proto::compat::lightwalletd::EncodedBlock;
+use zinder_proto::compat::lightwalletd::{CompactBlock, EncodedBlock};
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_segments::raw_block::RAW_HEADER_LEN;
 use zinder_segments::shielded::SHIELDED_HEADER_LEN;
@@ -37,7 +39,7 @@ use zinder_store::{
 };
 
 use crate::PostgresStoreError;
-use crate::encoding::{MODULE_RAW_BLOCK, MODULE_SUPPLEMENT};
+use crate::encoding::{MODULE_RAW_BLOCK, MODULE_SUPPLEMENT, slice_to_array32};
 
 const HEADER_SCHEMA_V1: u16 = 1;
 const COALESCE_GAP_BYTES: u64 = 64 * 1024;
@@ -691,6 +693,137 @@ fn group_byte_ranges(
     Ok(grouped)
 }
 
+pub(crate) struct ReplayBlockCommitments {
+    pub(crate) block: BlockId,
+    pub(crate) previous_hash: BlockHash,
+    pub(crate) sapling: Vec<[u8; 32]>,
+    pub(crate) orchard: Vec<[u8; 32]>,
+    pub(crate) ironwood: Vec<[u8; 32]>,
+}
+
+impl ReplayBlockCommitments {
+    pub(crate) fn from_shielded_payload(payload: &[u8]) -> Result<Self, PostgresStoreError> {
+        let corrupt = |reason| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, reason);
+        let block = CompactBlock::decode(payload).map_err(|err| corrupt(err.to_string()))?;
+        let height = u32::try_from(block.height).map_err(|err| corrupt(err.to_string()))?;
+        let hash =
+            decode_internal_block_hash(&block.hash).map_err(|err| corrupt(err.to_string()))?;
+        let previous_hash =
+            decode_internal_block_hash(&block.prev_hash).map_err(|err| corrupt(err.to_string()))?;
+        let mut commitments = Self {
+            block: BlockId::new(BlockHeight::new(height), hash),
+            previous_hash,
+            sapling: Vec::new(),
+            orchard: Vec::new(),
+            ironwood: Vec::new(),
+        };
+        let commitment =
+            |bytes: &[u8]| slice_to_array32(bytes, ArtifactFamily::CompactBlock, "note commitment");
+        for tx in block.vtx {
+            for output in tx.outputs {
+                commitments.sapling.push(commitment(&output.cmu)?);
+            }
+            for action in tx.actions {
+                commitments.orchard.push(commitment(&action.cmx)?);
+            }
+            for action in tx.ironwood_actions {
+                commitments.ironwood.push(commitment(&action.cmx)?);
+            }
+        }
+        Ok(commitments)
+    }
+}
+
+pub(crate) async fn read_settled_commitments(
+    target: SegmentReadTarget<'_>,
+    section: BlockHeightRange,
+) -> Result<Vec<ReplayBlockCommitments>, PostgresStoreError> {
+    let index = target
+        .cache
+        .shielded_index(target.blob_store, target.network, target.desc)
+        .await?;
+    let plan = index
+        .plan_block_range_with_wire_fee_check(
+            section,
+            ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            false,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+    let ranges: Vec<_> = plan
+        .needed_index_byte_range()
+        .into_iter()
+        .chain(
+            plan.steps()
+                .iter()
+                .filter_map(zinder_segments::ShieldedReadStep::slab_byte_range),
+        )
+        .collect();
+    let runs = fetch_coalesced_ranges(
+        (target.cache, target.blob_store),
+        target.desc.shielded_content_key,
+        target.desc.shielded_byte_len,
+        &ranges,
+        ArtifactFamily::CompactBlock,
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        let blocks = decode_shielded_payloads(&index, &plan, &runs)?
+            .iter()
+            .map(|payload| ReplayBlockCommitments::from_shielded_payload(payload))
+            .collect::<Result<_, _>>()?;
+        runs.admit_verified()?;
+        Ok(blocks)
+    })
+    .await
+    .map_err(|err| PostgresStoreError::SegmentCodec {
+        reason: format!("note commitment decode worker failed: {err}"),
+    })?
+}
+
+fn decode_shielded_payloads(
+    index: &SettledShieldedSegmentIndex,
+    plan: &zinder_segments::ShieldedRangePlan,
+    runs: &CoalescedRuns,
+) -> Result<Vec<Bytes>, PostgresStoreError> {
+    let sh_verified = plan
+        .needed_index_byte_range()
+        .map(|range| {
+            let bytes = runs.slice(range, ArtifactFamily::CompactBlock)?;
+            index
+                .authenticate_index_slice(ShieldedIndexSlice::new(range.offset, bytes))
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+                })
+        })
+        .transpose()?;
+
+    let mut payloads = Vec::with_capacity(plan.block_count());
+    for step in plan.steps() {
+        let slab = step
+            .slab_byte_range()
+            .map(|r| {
+                runs.slice(r, ArtifactFamily::CompactBlock)
+                    .map(<[u8]>::to_vec)
+            })
+            .transpose()?;
+        let decoded = index
+            .verify_and_decode_slab(
+                step,
+                ShieldedFetchedSlab::new(slab, sh_verified),
+                ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                HeightOrder::Ascending,
+            )
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        payloads.extend(decoded.into_iter().map(|blk| blk.payload()));
+    }
+
+    Ok(payloads)
+}
+
 /// Decodes `CompactBlockArtifact` entries for `section` within one settled segment span.
 pub(crate) async fn read_settled_compact_blocks_section(
     target: SegmentReadTarget<'_>,
@@ -789,44 +922,7 @@ struct CompactBlockDecodeInputs {
 fn decode_compact_blocks_sync(
     inputs: &CompactBlockDecodeInputs,
 ) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
-    let sh_verified = inputs
-        .sh_plan
-        .needed_index_byte_range()
-        .map(|range| {
-            let bytes = inputs.sh_runs.slice(range, ArtifactFamily::CompactBlock)?;
-            inputs
-                .sh_idx
-                .authenticate_index_slice(ShieldedIndexSlice::new(range.offset, bytes))
-                .map_err(|err| {
-                    PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
-                })
-        })
-        .transpose()?;
-
-    let mut payloads = Vec::with_capacity(inputs.sh_plan.block_count());
-    for step in inputs.sh_plan.steps() {
-        let slab = step
-            .slab_byte_range()
-            .map(|r| {
-                inputs
-                    .sh_runs
-                    .slice(r, ArtifactFamily::CompactBlock)
-                    .map(<[u8]>::to_vec)
-            })
-            .transpose()?;
-        let decoded = inputs
-            .sh_idx
-            .verify_and_decode_slab(
-                step,
-                ShieldedFetchedSlab::new(slab, sh_verified),
-                ShieldedProjectionSelection::DEFAULT_SHIELDED,
-                HeightOrder::Ascending,
-            )
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
-            })?;
-        payloads.extend(decoded.into_iter().map(|blk| blk.payload()));
-    }
+    let payloads = decode_shielded_payloads(&inputs.sh_idx, &inputs.sh_plan, &inputs.sh_runs)?;
 
     let sup_rows_bytes = inputs.sup_runs.slice(
         inputs.sup_plan.row_index_range(),
@@ -2137,6 +2233,72 @@ mod tests {
             raw_block_index_sha256: None,
             raw_block_byte_len: None,
         })
+    }
+
+    #[tokio::test]
+    async fn settled_commitment_projection_matches_lossless_blocks_without_supplements()
+    -> TestOutcome {
+        let (cb1, facts1) = shielded_block_fixture(1, true)?;
+        let (cb2, facts2) = shielded_block_fixture(2, false)?;
+        let dir = TempDir::new()?;
+        let blob_store: std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore> =
+            std::sync::Arc::new(FsSegmentBlobStore::open(dir.path())?);
+        let desc = seal_fixture_segment(&blob_store, vec![(cb1, facts1), (cb2, facts2)]).await?;
+        let cache = SegmentIndexCache::new(4);
+        let section = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+        let mut target = SegmentReadTarget {
+            desc: &desc,
+            cache: &cache,
+            blob_store: &*blob_store,
+            network: Network::ZcashTestnet,
+        };
+        let lossless = super::read_settled_compact_blocks_section(target, section).await?;
+        let mut shielded_only = desc.clone();
+        shielded_only.supplement_content_key = None;
+        target.desc = &shielded_only;
+        let projected = super::read_settled_commitments(target, section).await?;
+        assert_eq!(projected.len(), lossless.len());
+        for (notes, block) in projected.iter().zip(lossless) {
+            assert_eq!(
+                notes.block,
+                BlockId::new(block.height(), block.block_hash())
+            );
+            assert_eq!(notes.previous_hash, block.previous_block_hash());
+            assert!(
+                notes
+                    .sapling
+                    .iter()
+                    .copied()
+                    .eq(block.transactions().iter().flat_map(|tx| tx
+                        .data
+                        .sapling_outputs
+                        .iter()
+                        .map(|output| output.commitment)))
+            );
+            assert!(
+                notes
+                    .orchard
+                    .iter()
+                    .copied()
+                    .eq(block.transactions().iter().flat_map(|tx| tx
+                        .data
+                        .orchard_actions
+                        .iter()
+                        .map(|action| action.commitment)))
+            );
+            assert!(
+                notes
+                    .ironwood
+                    .iter()
+                    .copied()
+                    .eq(block.transactions().iter().flat_map(|tx| tx
+                        .data
+                        .ironwood_actions
+                        .iter()
+                        .map(|action| action.commitment)))
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

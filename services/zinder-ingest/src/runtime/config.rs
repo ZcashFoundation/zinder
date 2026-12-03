@@ -639,9 +639,8 @@ pub fn resolve_ingest_config_from_raw(
         logical_core_count,
         largest_node_response_bytes,
     );
-    // PostgreSQL construction keeps sparse checkpoints, but its single loader thread spends most
-    // of a full build hashing, so it takes the multi-threaded default as well.
-    if tree_state_densification.construction_selection().is_some()
+    if construction_checkpoint_selection(storage_engine, coverage, &tree_state_densification)
+        .is_some()
         || storage_engine == StorageEngine::Postgres
     {
         resolved_pipeline_limits =
@@ -961,6 +960,20 @@ fn resolve_tree_state_verification(
         enabled: section.enabled.unwrap_or(defaults.enabled),
         max_rows_per_second,
     })
+}
+
+pub(super) fn construction_checkpoint_selection(
+    storage_engine: StorageEngine,
+    coverage: IngestCoverage,
+    densification: &TreeStateDensificationConfig,
+) -> Option<TreeStateCheckpointSelection> {
+    if storage_engine == StorageEngine::Postgres
+        && matches!(coverage, IngestCoverage::WalletServing)
+    {
+        Some(TreeStateCheckpointSelection::EveryBlock)
+    } else {
+        densification.construction_selection()
+    }
 }
 
 fn resolve_tree_state_densification(
@@ -1368,6 +1381,14 @@ mod tests {
         assert!(loaded.runtime_config.segment_store.is_some());
         assert!(loaded.ingest_control_listen_addr.is_none());
         assert!(!loaded.tree_state_densification.enabled);
+        assert_eq!(
+            super::construction_checkpoint_selection(
+                loaded.runtime_config.storage_engine,
+                loaded.coverage,
+                &loaded.tree_state_densification,
+            ),
+            Some(TreeStateCheckpointSelection::EveryBlock),
+        );
         assert!(!loaded.tree_state_verification.enabled);
         let expected_hashers = detected_logical_core_count().map_or(1, |cpus| cpus.get().min(8));
         assert_eq!(

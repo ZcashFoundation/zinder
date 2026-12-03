@@ -33,6 +33,9 @@ use crate::{QueryError, StorageReadError};
 /// still separating dense eras such as the 2022 spam range from the rest.
 const HEIGHT_BAND_BLOCKS: u32 = 250_000;
 
+/// Maximum PostgreSQL replays reading or holding inputs before hashing.
+const POSTGRES_REPLAY_PREPARATION_SLOTS: usize = 2;
+
 /// Counter of served tree-state reads, by whether a checkpoint was stored at
 /// the height.
 const TREE_STATE_READS_COUNTER: &str = "zinder_query_tree_state_reads_total";
@@ -104,6 +107,8 @@ pub(crate) struct TreeStateReplayLimit {
     settled: Arc<RwLock<settled_cache::SettledStates>>,
     anchor_verify_slot: Arc<Semaphore>,
     slots: Arc<Semaphore>,
+    preparation_slots: Arc<Semaphore>,
+    preparing: bool,
     max_replays: NonZeroU32,
     waiters: Arc<AtomicU32>,
     max_waiters: u32,
@@ -133,6 +138,8 @@ impl TreeStateReplayLimit {
             settled: Arc::default(),
             anchor_verify_slot: Arc::new(Semaphore::new(1)),
             slots: Arc::new(Semaphore::new(permits)),
+            preparation_slots: Arc::new(Semaphore::new(POSTGRES_REPLAY_PREPARATION_SLOTS)),
+            preparing: false,
             max_replays,
             waiters: Arc::new(AtomicU32::new(0)),
             max_waiters: max_replays
@@ -140,6 +147,35 @@ impl TreeStateReplayLimit {
                 .saturating_mul(DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT.get()),
             wait: wait.min(MAX_TREE_STATE_REPLAY_WAIT),
         }
+    }
+
+    pub(crate) fn for_preparation(&self) -> Self {
+        Self {
+            slots: self.preparation_slots.clone(),
+            preparing: true,
+            ..self.clone()
+        }
+    }
+
+    async fn admit_hashing(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<OwnedSemaphorePermit, ReplayRefusal> {
+        let started_at = Instant::now();
+        let slot = if let Ok(permit) = self.slots.clone().try_acquire_owned() {
+            Ok(permit)
+        } else {
+            tokio::time::timeout_at(deadline, self.slots.clone().acquire_owned())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or(ReplayRefusal::WaitExpired)
+        };
+        metrics::histogram!(REPLAY_WAIT_HISTOGRAM).record(started_at.elapsed().as_secs_f64());
+        if slot.is_ok() {
+            metrics::counter!(REPLAY_ADMISSIONS_COUNTER).increment(1);
+        }
+        slot
     }
 
     /// Returns this limit with every reconstruction waiting up to `wait`,
@@ -206,12 +242,13 @@ impl TreeStateReplayLimit {
             metrics::histogram!(REPLAY_WAIT_HISTOGRAM).record(started_at.elapsed().as_secs_f64());
             self.refused(reason)
         })?;
+        let preparing = self.preparing;
         Ok((
             async move {
                 let slot = admission.await;
                 metrics::histogram!(REPLAY_WAIT_HISTOGRAM)
                     .record(started_at.elapsed().as_secs_f64());
-                if slot.is_ok() {
+                if slot.is_ok() && !preparing {
                     metrics::counter!(REPLAY_ADMISSIONS_COUNTER).increment(1);
                 }
                 slot
@@ -311,7 +348,15 @@ where
     let outcome = read.await;
     let duration = started_at.elapsed();
     drop(replay_slot);
-    Ok(outcome?.map(|outcome| match outcome {
+    Ok(outcome?.map(|outcome| record_replay_outcome(height, duration, outcome)))
+}
+
+fn record_replay_outcome(
+    height: BlockHeight,
+    duration: Duration,
+    outcome: TreeStateReplayOutcome,
+) -> (ServedTreeState, bool) {
+    match outcome {
         TreeStateReplayOutcome::Stored(stored) => (stored, false),
         TreeStateReplayOutcome::Replayed { replay, tree_state } => {
             record_replay_duration(height, duration);
@@ -323,7 +368,7 @@ where
             );
             (tree_state, true)
         }
-    }))
+    }
 }
 
 fn record_tree_state_read(height: BlockHeight, source: &'static str) {
@@ -440,8 +485,8 @@ pub(crate) fn describe_metrics() {
     metrics::describe_histogram!(
         REPLAY_WAIT_HISTOGRAM,
         metrics::Unit::Seconds,
-        "Time a tree-state rebuild waited for a rebuild slot, sampled for admitted and \
-         refused rebuilds."
+        "Time a tree-state rebuild waited for admission. PostgreSQL light-wallet rebuilds \
+         sample preparation and hashing admission separately."
     );
     metrics::describe_histogram!(
         REPLAY_DURATION_HISTOGRAM,
