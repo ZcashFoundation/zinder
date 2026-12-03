@@ -87,6 +87,7 @@ prost-types = "0.14.6"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 raw-cpuid = "11.6.0"
 rayon = "1.12.0"
+reddsa = { version = "0.6.1", default-features = false }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
@@ -219,3 +220,14 @@ opt-level = 3
 
 [profile.dev.package.pasta_curves]
 opt-level = 3
+
+# TEST PROTOTYPE ONLY (lazy curve-point decoding measurement): the upstream
+# trusted-scope drafts ported onto the pinned releases. `cargo deny` rejects
+# these local path sources by design; never merge this section.
+#   sapling-crypto 0.9.0 + zcash/sapling-crypto#231 (ab57c42e60)
+#   orchard 0.16.0 + zcash/orchard#579 (81b2cb3083)
+#   reddsa 0.6.1 + ZcashFoundation/reddsa#304 (fd523f893c)
+[patch.crates-io]
+sapling-crypto = { path = ".tmp/upstream/sapling-crypto" }
+orchard = { path = ".tmp/upstream/orchard" }
+reddsa = { path = ".tmp/upstream/reddsa" }

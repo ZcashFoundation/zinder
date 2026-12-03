@@ -32,7 +32,7 @@ use crate::{
     CanonicalBlockConstructionError, CanonicalConstructionError, CommitmentTreeSizes, IngestError,
     MempoolReadyGate, NodeEndpointSwitch, NodeFailover, RetainedHistoryRequirement,
     RetainedHistoryShortfall, RetainedHistoryVerdict,
-    artifact_builder::prepare_canonical_block_for_retention,
+    artifact_builder::{ShieldedPointDecoding, prepare_canonical_block_for_retention},
     position_canonical_block,
     source_recovery::{
         SourceOutage, SourceRecoveryDecision, decide_recovery, default_recovery_backoff,
@@ -1929,6 +1929,7 @@ pub(crate) fn prepare_live_block(
         source_block,
         network_upgrade_activations,
         raw_blob_retention,
+        ShieldedPointDecoding::Eager,
     )?;
     let commitments = compact_block_commitments(&prepared)?;
     let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(

@@ -47,7 +47,7 @@ use crate::{
     NodeFailover,
     artifact_builder::{
         CommitmentTreeSizes, PositionedCanonicalBlock, PreparedCanonicalBlock, RetainedRawBlobs,
-        position_canonical_block, prepare_canonical_block_for_retention,
+        ShieldedPointDecoding, position_canonical_block, prepare_canonical_block_for_retention,
     },
     chain_ingest::IngestError,
 };
@@ -998,8 +998,13 @@ async fn prepare_admitted_source_block(
         memory_permit,
     } = admitted;
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare_canonical_block_for_retention(&source_block, &activations, raw_blob_retention)
-            .map_err(IngestError::from)
+        prepare_canonical_block_for_retention(
+            &source_block,
+            &activations,
+            raw_blob_retention,
+            ShieldedPointDecoding::DeferredForValidatorAcceptedBlocks,
+        )
+        .map_err(IngestError::from)
     })
     .await
     .map_err(|join_error| CanonicalConstructionError::Source {
@@ -2448,6 +2453,7 @@ mod tests {
             &source_block,
             &activations,
             super::RawBlobRetention::None,
+            super::ShieldedPointDecoding::Eager,
         )?;
         prepared.facts.block_header.height = height;
         Ok(prepared)

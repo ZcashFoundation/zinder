@@ -31,7 +31,9 @@ use zinder_core::{
     TransactionBlobArtifact, TransactionId, TransactionLocation, encode_canonical_block_replay,
     wire::{derive_lightwalletd_compact_fee, encode_rpc_block_hash_hex},
 };
-use zinder_source::{SourceBlock, transaction_public_fact_set_from_parsed};
+use zinder_source::{
+    SourceBlock, transaction_public_fact_set_from_parsed, with_validator_accepted_encodings,
+};
 use zinder_store::RawBlobRetention;
 
 const COMPACT_NOTE_CIPHERTEXT_PREFIX_LEN: usize = 52;
@@ -282,6 +284,19 @@ impl CommitmentTreeSizes {
     }
 }
 
+/// How block preparation treats shielded curve-point encodings while parsing.
+///
+/// TEST PROTOTYPE: deferral needs the patched upstream trusted-scope drafts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShieldedPointDecoding {
+    /// Decompress and check every point while parsing. Live following, reorg
+    /// replacement, and every public entry point use this.
+    Eager,
+    /// Keep point encodings as parsed, for historical blocks the admitted
+    /// validator already accepted. Only canonical construction uses this.
+    DeferredForValidatorAcceptedBlocks,
+}
+
 /// Parallel-safe preparation output for one source block.
 ///
 /// [`prepare_canonical_block`] populates every field that depends only on the
@@ -345,7 +360,12 @@ pub fn prepare_canonical_block(
     activations: &NetworkUpgradeActivations,
     raw_blob_policy: RawBlobPolicy,
 ) -> Result<PreparedCanonicalBlock, CanonicalBlockConstructionError> {
-    prepare_canonical_block_for_retention(source_block, activations, raw_blob_policy.to_retention())
+    prepare_canonical_block_for_retention(
+        source_block,
+        activations,
+        raw_blob_policy.to_retention(),
+        ShieldedPointDecoding::Eager,
+    )
 }
 
 #[allow(
@@ -356,12 +376,18 @@ pub(crate) fn prepare_canonical_block_for_retention(
     source_block: &SourceBlock,
     activations: &NetworkUpgradeActivations,
     raw_blob_retention: RawBlobRetention,
+    point_decoding: ShieldedPointDecoding,
 ) -> Result<PreparedCanonicalBlock, CanonicalBlockConstructionError> {
     validate_source_block_payload(source_block)?;
     let ParsedSourceBlock {
         block: parsed_block,
         transaction_layout,
-    } = measure_canonical_construction_stage("block_parse", || parse_source_block(source_block))?;
+    } = measure_canonical_construction_stage("block_parse", || match point_decoding {
+        ShieldedPointDecoding::Eager => parse_source_block(source_block),
+        ShieldedPointDecoding::DeferredForValidatorAcceptedBlocks => {
+            with_validator_accepted_encodings(|| parse_source_block(source_block))
+        }
+    })?;
     measure_canonical_construction_stage("identity_validation", || {
         validate_parsed_block_identity(&parsed_block, source_block)
     })?;
@@ -1006,6 +1032,9 @@ fn count_to_u32(count: usize, field: &'static str) -> Result<u32, CanonicalBlock
 fn format_block_hash(bytes: [u8; 32]) -> String {
     encode_rpc_block_hash_hex(BlockHash::from_bytes(bytes))
 }
+
+#[cfg(test)]
+mod deferred_point_decoding_tests;
 
 #[cfg(test)]
 mod tests {
