@@ -2062,13 +2062,7 @@ async fn tail_prune_shrinks_after_timeout_and_drains_a_backlog_after_reopen() ->
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);
     let namespace = &env.schema_name;
-    client.batch_execute(&format!(
-        "INSERT INTO {namespace}.live_tail_block
-         SELECT stale.height, block_hash, previous_block_hash, compact_block_bytes, compact_block_proto,
-                canonical_replay_bytes, raw_block_bytes, raw_tx_slices_bytes
-         FROM {namespace}.live_tail_block CROSS JOIN generate_series(-350, -1) AS stale(height)
-         WHERE {namespace}.live_tail_block.height = 3"
-    )).await?;
+    seed_stale_prune_rows(&client, namespace, 350).await?;
     slow_prune_trigger(&client, namespace, 32).await?;
 
     let mut blocks = blocks.into_iter();
@@ -2099,6 +2093,70 @@ async fn tail_prune_shrinks_after_timeout_and_drains_a_backlog_after_reopen() ->
         assert_eq!(env.count_query(stale_count).await?, expected);
     }
     assert_eq!(visible.height, BlockHeight::new(10));
+    driver.abort();
+    env.cleanup().await
+}
+
+async fn seed_stale_prune_rows(
+    client: &tokio_postgres::Client,
+    namespace: &str,
+    stale_rows: u32,
+) -> Result<()> {
+    client.batch_execute(&format!(
+        "INSERT INTO {namespace}.live_tail_block
+         SELECT stale.height, block_hash, previous_block_hash, compact_block_bytes, compact_block_proto,
+                canonical_replay_bytes, raw_block_bytes, raw_tx_slices_bytes
+         FROM {namespace}.live_tail_block CROSS JOIN generate_series(-{stale_rows}, -1) AS stale(height)
+         WHERE {namespace}.live_tail_block.height = 3"
+    )).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn timing_out_a_prune_leaves_a_short_lease_usable_for_the_next_append() -> Result<()> {
+    let env = PostgresTestEnv::setup("short_prune_lease").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut blocks = build_synthetic_chain(network, 5, 11, false);
+    let initial: Vec<_> = blocks.drain(..3).collect();
+    let tip = BlockId::new(
+        BlockHeight::new(3),
+        initial[2].facts.block_header.block_hash,
+    );
+    let settled = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let fixture =
+        build_buffered_sealing_baseline(&env, &activations, initial, tip, settled).await?;
+    fixture.release_lease().await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    seed_stale_prune_rows(&client, &env.schema_name, 8).await?;
+    slow_prune_trigger(&client, &env.schema_name, 1).await?;
+    let mut writer = PostgresCanonicalWriter::open_ready(
+        env.writer_config("short-lease", 3, Duration::from_secs(1)),
+        network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1)?,
+        &activations,
+    )
+    .await?;
+    let [first, second]: [_; 2] = blocks
+        .try_into()
+        .map_err(|_| eyre!("expected two appends"))?;
+    let first = append_prune_test_block(&mut writer, &activations, tip, first).await?;
+    let final_tip = append_prune_test_block(&mut writer, &activations, first, second).await?;
+    assert_eq!(final_tip.height.value(), 5);
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 0")
+            .await?,
+        8,
+        "both timed-out deletes should have rolled back",
+    );
+    assert!(slow_prune_attempts(&env).await? >= 2);
     driver.abort();
     env.cleanup().await
 }
@@ -2142,8 +2200,19 @@ async fn live_tail_remains_bounded_when_only_single_row_prunes_fit() -> Result<(
         }
     }
     assert_eq!(visible.height.value(), 36);
+    assert!(
+        slow_prune_attempts(&env).await? > 0,
+        "slow deletes never ran"
+    );
     driver.abort();
     env.cleanup().await
+}
+
+async fn slow_prune_attempts(env: &PostgresTestEnv) -> Result<i64> {
+    env.count_query(
+        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {schema}.slow_prune_attempts",
+    )
+    .await
 }
 
 async fn slow_prune_trigger(
@@ -2153,9 +2222,13 @@ async fn slow_prune_trigger(
 ) -> Result<()> {
     client
         .batch_execute(&format!(
-            "CREATE FUNCTION {namespace}.slow_prune() RETURNS trigger LANGUAGE plpgsql AS $$
+            "CREATE SEQUENCE {namespace}.slow_prune_attempts;
+         CREATE FUNCTION {namespace}.slow_prune() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
-             IF (SELECT count(*) FROM pruned) > {max_fast_rows} THEN PERFORM pg_sleep(3); END IF;
+             IF (SELECT count(*) FROM pruned) > {max_fast_rows} THEN
+                 PERFORM nextval('{namespace}.slow_prune_attempts');
+                 PERFORM pg_sleep(3);
+             END IF;
              RETURN NULL;
          END $$;
          CREATE TRIGGER slow_prune AFTER DELETE ON {namespace}.live_tail_block

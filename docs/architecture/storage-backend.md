@@ -628,10 +628,12 @@ The [storage benchmark environment](../../deploy/storage-benchmark.md) and
 
 When a live append seals new segments, PostgreSQL commits the segment catalog
 with the new epoch. It keeps the newest sealed span in `live_tail_block` and
-prunes older rows in separate transactions of up to 256 rows with a two-second
-statement timeout. The writer skips locked rows and retries them on a later
-append. If the delete times out, the writer halves the batch and can retry
-once within a five-second cleanup budget for the append. Eight consecutive
+prunes older rows in separate transactions of up to 256 rows. The writer skips
+locked rows and retries them on a later append. The five-second cleanup budget
+starts after the writer locks and verifies its fence. The prune holds that
+lock without renewing the lease. PostgreSQL limits each delete to two seconds
+or less, depending on the remaining lease and cleanup budget. A delete timeout
+halves the batch and allows one smaller retry. Eight consecutive
 full deletes taking at most 250 ms each increase the batch size by one row.
 Compact point and range reads use the overlap when it contains every requested
 height in the newest segment. Older heights and incomplete overlaps use the

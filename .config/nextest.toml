@@ -159,6 +159,7 @@ test(/^integration::postgres::/)
     | test(=connection::tests::read_uses_backend_timeout_or_transaction_guard)
     | test(=connection::tests::sqlstate_40001_is_retryable_on_reads)
     | test(=connection::tests::delayed_checkout_preserves_postgres_statement_timeout)
+    | test(=writer::tests::prune_budget_starts_after_waiting_for_the_fence)
   ))
 """
 slow-timeout = { period = "60s", terminate-after = 1 }
