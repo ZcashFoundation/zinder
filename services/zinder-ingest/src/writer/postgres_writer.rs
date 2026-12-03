@@ -713,14 +713,13 @@ async fn follow_postgres_writer(
                     if !recover_postgres_source_failure(
                         writer,
                         source_err,
-                        &mut state.source_outage,
+                        (&mut state.source_outage, &mut state.last_lease_renewal),
                         (readiness, &config, cancel),
                     )
                     .await?
                     {
                         return Ok(());
                     }
-                    state.last_lease_renewal = TokioInstant::now();
                     continue;
                 }
                 Err(other) => return Err(other),
@@ -810,7 +809,7 @@ async fn step_postgres_follow_iteration(
     if effective_target <= visible_tip.height {
         publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
         return wait_postgres_tip_or_cancel(
-            writer,
+            || writer.renew_lease(),
             config.poll_interval,
             state.lease_renew_interval,
             &mut state.last_lease_renewal,
@@ -919,7 +918,7 @@ async fn fetch_next_postgres_block(
             if !recover_postgres_source_failure(
                 writer,
                 source_err,
-                &mut state.source_outage,
+                (&mut state.source_outage, &mut state.last_lease_renewal),
                 (readiness, config, cancel),
             )
             .await?
@@ -1272,7 +1271,7 @@ async fn prepare_postgres_replacement_suffix(
 async fn recover_postgres_source_failure(
     writer: &PostgresCanonicalWriter,
     source_err: SourceError,
-    source_outage: &mut Option<SourceOutage>,
+    (source_outage, last_lease_renewal): (&mut Option<SourceOutage>, &mut TokioInstant),
     (readiness, config, cancel): (
         &ComposedReadiness,
         &crate::CanonicalFollowConfig,
@@ -1308,27 +1307,34 @@ async fn recover_postgres_source_failure(
         }
     }
     let renew_cadence = (writer.lease_ttl() / 3).max(Duration::from_secs(1));
-    let mut last_renewal = TokioInstant::now();
-    wait_postgres_tip_or_cancel(writer, backoff, renew_cadence, &mut last_renewal, cancel).await
+    wait_postgres_tip_or_cancel(
+        || writer.renew_lease(),
+        backoff,
+        renew_cadence,
+        last_lease_renewal,
+        cancel,
+    )
+    .await
 }
 
-async fn wait_postgres_tip_or_cancel(
-    writer: &PostgresCanonicalWriter,
+async fn wait_postgres_tip_or_cancel<Renew, Renewed>(
+    mut renew: Renew,
     wait_duration: Duration,
     renew_cadence: Duration,
     last_renewal: &mut TokioInstant,
     cancel: &CancellationToken,
-) -> Result<bool, CanonicalFollowError> {
+) -> Result<bool, CanonicalFollowError>
+where
+    Renew: FnMut() -> Renewed,
+    Renewed: Future<Output = Result<(), PostgresStoreError>>,
+{
     let deadline = TokioInstant::now() + wait_duration;
-    let mut renew_tick = tokio::time::interval(renew_cadence);
-    renew_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    renew_tick.tick().await;
     loop {
         tokio::select! {
             () = cancel.cancelled() => return Ok(false),
             () = tokio::time::sleep_until(deadline) => return Ok(true),
-            _ = renew_tick.tick() => {
-                writer.renew_lease().await?;
+            () = tokio::time::sleep_until(*last_renewal + renew_cadence) => {
+                renew().await?;
                 *last_renewal = TokioInstant::now();
             }
         }
@@ -1649,6 +1655,32 @@ mod tests {
             renewed,
             "a slow append must not postpone the follow loop's renewal"
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_recovery_wait_renews_from_the_last_real_renewal() -> eyre::Result<()> {
+        let cadence = Duration::from_secs(10);
+        let mut last_renewal = TokioInstant::now();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        let mut renewals = 0_u32;
+        let waited = wait_postgres_tip_or_cancel(
+            || {
+                renewals += 1;
+                std::future::ready(Ok(()))
+            },
+            Duration::from_secs(2),
+            cadence,
+            &mut last_renewal,
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert!(waited);
+        assert_eq!(
+            renewals, 1,
+            "a short recovery backoff must renew a lease that falls due during it"
+        );
+        assert_eq!(last_renewal.elapsed(), Duration::from_secs(1));
         Ok(())
     }
 

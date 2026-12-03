@@ -667,7 +667,8 @@ The synchronous ready commit flushes every earlier commit before readers see
 the store.
 
 On orderly shutdown or when ingest reaches its target height, the writer stops
-the mempool worker and attempts to release both leases within two seconds.
+the mempool worker and attempts to release both leases within three seconds,
+which outlasts the server-side timeout of an abandoned cleanup delete.
 A construction builder stops its in-flight seal before releasing its lease. If
 the writer future is dropped, its mempool task is aborted and any remaining
 leases expire at their recorded deadlines.

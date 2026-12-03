@@ -54,7 +54,10 @@ const MAX_PRUNE_STATEMENT_TIME: Duration = Duration::from_secs(2);
 const PRUNE_FINISH_MARGIN: Duration = Duration::from_millis(250);
 const MIN_PRUNE_RETRY_TIME: Duration = Duration::from_millis(100);
 const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
-const WRITER_LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+// Outlasts an abandoned prune DELETE, which holds the fence row until its
+// server-side statement timeout ends.
+const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
+    MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
 const CONSTRUCTION_RESET_TABLES: [&str; 10] = [
     "chain_epoch",
     "settled_segment_catalog",
