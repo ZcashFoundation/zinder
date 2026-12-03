@@ -6,6 +6,7 @@ use zinder_core::{
     BlockHeight, BlockId, ChainEpoch, ChainEpochId, RawTransactionBytes, SubtreeRootRange,
     TransactionBroadcastOutcome,
 };
+use zinder_postgres::{PostgresSnapshotInvalidation, PostgresStoreError};
 use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
 use zinder_store::BlockHashLookup;
 
@@ -375,10 +376,19 @@ impl LightWalletNodeQuery {
         reader: impl IntoArcServedReader,
         height: Option<BlockHeight>,
     ) -> Result<TreeState, QueryError> {
-        let mut reader = reader.into_arc_served_reader();
-        let Some(height) = height else {
-            return latest_checkpoint(reader.as_ref()).await;
-        };
+        let reader = reader.into_arc_served_reader();
+        match height {
+            Some(height) => self.tree_state_at(reader, height).await,
+            None => latest_checkpoint(reader.as_ref()).await,
+        }
+        .map_err(tree_state_read_error)
+    }
+
+    async fn tree_state_at(
+        &self,
+        mut reader: Arc<ServedCanonicalReader>,
+        height: BlockHeight,
+    ) -> Result<TreeState, QueryError> {
         let mut deadline = None;
         let mut carried = None;
         loop {
@@ -438,16 +448,15 @@ impl LightWalletNodeQuery {
             let replayed = if let Some(postgres) = reader.as_postgres() {
                 subscription
                     .replay_postgres(slot, &self.replays, postgres.snapshot().clone())
-                    .await
+                    .await?
             } else {
                 let captured = Arc::clone(&reader);
                 subscription
                     .replay(slot, |cancelled| async move {
                         read_missing_height(captured.as_ref(), height, cancelled).await
                     })
-                    .await
-            }
-            .map_err(|error| tree_state_replay_error(error, epoch.id))?;
+                    .await?
+            };
             if let Some(state) = replayed {
                 return Ok(tree_state_response(epoch, state));
             }
@@ -472,11 +481,33 @@ impl LightWalletNodeQuery {
     }
 }
 
-fn tree_state_replay_error(error: QueryError, chain_epoch_id: ChainEpochId) -> QueryError {
-    if error.invalidates_reader() {
-        QueryError::ChainEpochPinUnavailable { chain_epoch_id }
+fn tree_state_read_error(error: QueryError) -> QueryError {
+    let QueryError::CanonicalStore(StorageReadError::ReaderInvalidated { source }) = &error else {
+        return error;
+    };
+    // Shared replays retain the original storage error in an Arc.
+    let source = if let Some(StorageReadError::ReaderInvalidated {
+        source: replay_source,
+    }) = source
+        .downcast_ref::<Arc<StorageReadError>>()
+        .map(Arc::as_ref)
+    {
+        replay_source
     } else {
-        error
+        source
+    };
+    let Some(PostgresStoreError::SnapshotInvalidated {
+        epoch_id,
+        reason:
+            PostgresSnapshotInvalidation::TipReplaced { .. }
+            | PostgresSnapshotInvalidation::TipLowered { .. },
+    }) = source.downcast_ref()
+    else {
+        return error;
+    };
+    tracing::debug!(target: "zinder::query", %error, "tree-state read lost its pinned tip");
+    QueryError::ChainEpochPinUnavailable {
+        chain_epoch_id: ChainEpochId::new(*epoch_id),
     }
 }
 

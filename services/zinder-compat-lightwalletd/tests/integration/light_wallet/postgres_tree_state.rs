@@ -56,8 +56,49 @@ async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> R
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
 async fn postgres_tree_state_reports_reorg_between_seed_and_replay_plan() -> Result<()> {
+    let status = rejected_tree_state_after_pin_change("replace", |schema| {
+        format!(
+            "UPDATE {schema}.block_header SET block_hash = decode(repeat('42', 32), 'hex')
+             WHERE height = {TIP_HEIGHT}"
+        )
+    })
+    .await?;
+    assert_reorg_status(&status)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_reports_reorg_when_published_tip_lowers() -> Result<()> {
+    let status = rejected_tree_state_after_pin_change("lower", |schema| {
+        format!(
+            "WITH removed AS (DELETE FROM {schema}.block_header WHERE height = {TIP_HEIGHT}
+                 RETURNING height)
+             UPDATE {schema}.store_metadata
+             SET visible_tip_height = {TARGET_HEIGHT}, visible_tip_hash = (
+                 SELECT block_hash FROM {schema}.block_header WHERE height = {TARGET_HEIGHT})
+             WHERE id = 1 AND EXISTS (SELECT FROM removed)"
+        )
+    })
+    .await?;
+    assert_reorg_status(&status)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_tree_state_reports_missing_published_tip_as_storage_unavailable() -> Result<()> {
+    let status = rejected_tree_state_after_pin_change("missing", |schema| {
+        format!("DELETE FROM {schema}.block_header WHERE height = {TIP_HEIGHT}")
+    })
+    .await?;
+    assert_storage_unavailable(Err(status), "pinned tip height 102 no longer present")
+}
+
+async fn rejected_tree_state_after_pin_change(
+    label: &str,
+    change: impl FnOnce(&str) -> String,
+) -> Result<Status> {
     let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
-    let schema = format!("zpg_tree_state_reorg_{}", std::process::id());
+    let schema = format!("zpg_tree_state_{label}_{}", std::process::id());
     let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
     let driver = tokio::spawn(connection);
     let segments = tempfile::tempdir()?;
@@ -68,33 +109,44 @@ async fn postgres_tree_state_reports_reorg_between_seed_and_replay_plan() -> Res
     build_sparse_store(config, &schedule).await?;
     let adapter = open_adapter(pool, blobs, schedule.network()).await?;
     let replacement = lock_seed_read(&mut client, &schema).await?;
-    let (outcome, replaced) = tokio::join!(
+    let statement = change(&schema);
+    let (outcome, changed) = tokio::join!(
         adapter.get_tree_state(tree_state_request()),
-        replace_tip_during_seed_read(replacement, &schema),
+        change_tip_during_seed_read(replacement, &statement),
     );
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await?;
     driver.abort();
-    replaced?;
-    let status = outcome
+    changed?;
+    outcome
         .err()
-        .ok_or_else(|| eyre!("served tree state after its replay pin was replaced"))?;
-    assert_eq!(status.code(), Code::FailedPrecondition, "{status}");
+        .ok_or_else(|| eyre!("served tree state after losing its replay pin"))
+}
+
+fn assert_reorg_status(status: &Status) -> Result<()> {
+    assert_eq!(status.code(), Code::Unavailable, "{status}");
     assert_eq!(
         status
             .get_error_details()
             .error_info()
             .map(|detail| detail.reason.as_str()),
-        Some("CHAIN_EPOCH_PIN_UNAVAILABLE"),
+        Some("SERVED_TIP_MISMATCH"),
         "{status}",
     );
+    let delay = status
+        .metadata()
+        .get("grpc-retry-pushback-ms")
+        .ok_or_else(|| eyre!("missing retry pushback: {status}"))?
+        .to_str()?
+        .parse::<u32>()?;
+    assert!((500..=1500).contains(&delay), "{delay}");
     Ok(())
 }
 
-async fn replace_tip_during_seed_read(
+async fn change_tip_during_seed_read(
     replacement: tokio_postgres::Transaction<'_>,
-    schema: &str,
+    statement: &str,
 ) -> Result<()> {
     let pid: i32 = replacement
         .query_one("SELECT pg_backend_pid()", &[])
@@ -118,14 +170,7 @@ async fn replace_tip_during_seed_read(
     })
     .await??;
     // The seed statement keeps its old snapshot when the commit releases the lock.
-    let changed = replacement
-        .execute(
-            &format!(
-                "UPDATE {schema}.block_header SET block_hash = $1 WHERE height = {TIP_HEIGHT}"
-            ),
-            &[&[0x42_u8; 32].as_slice()],
-        )
-        .await?;
+    let changed = replacement.execute(statement, &[]).await?;
     assert_eq!(changed, 1);
     replacement.commit().await?;
     Ok(())
