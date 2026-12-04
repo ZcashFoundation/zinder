@@ -127,6 +127,13 @@ impl DeserError {
         }
     }
 
+    /// Converts the deserializer failure into the configuration error that
+    /// operators see.
+    ///
+    /// A message can quote a configuration value, including through any type's
+    /// own `Deserialize` implementation, so every message and environment
+    /// reason passes through [`redact_untrusted_text`] here. Unknown-field
+    /// errors name only keys and keep their hints.
     fn into_config_error(self) -> ConfigError {
         match self.kind {
             DeserErrorKind::UnknownField {
@@ -162,7 +169,7 @@ impl DeserError {
             DeserErrorKind::InvalidEnvValue { origin, reason } => ConfigError::InvalidEnvValue {
                 original_name: origin.var_name,
                 key: origin.path,
-                reason,
+                reason: redact_untrusted_text(&reason),
             },
             DeserErrorKind::Message {
                 path,
@@ -171,7 +178,7 @@ impl DeserError {
             } => ConfigError::InvalidEnvValue {
                 original_name: origin.var_name,
                 key: path.unwrap_or(origin.path),
-                reason: message,
+                reason: redact_untrusted_text(&message),
             },
             DeserErrorKind::Message {
                 path,
@@ -179,7 +186,7 @@ impl DeserError {
                 message,
             } => ConfigError::Deserialize {
                 path,
-                reason: message,
+                reason: redact_untrusted_text(&message),
             },
         }
     }

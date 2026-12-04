@@ -378,10 +378,15 @@ pub fn duration_as_millis_u64(duration: Duration) -> u64 {
 /// that names the offending field and value on failure.
 ///
 /// Centralizing the error shape keeps the operator-visible message
-/// consistent across every section that takes a listen address.
+/// consistent across every section that takes a listen address. The value
+/// passes through [`zinder_source::redact_untrusted_text`], like every
+/// configuration value an error quotes.
 pub fn parse_socket_addr(field: &str, text: &str) -> Result<SocketAddr, ConfigError> {
     text.parse::<SocketAddr>().map_err(|source| {
-        ConfigError::invalid(format!("{field} {text} is not a socket address: {source}"))
+        ConfigError::invalid(format!(
+            "{field} {} is not a socket address: {source}",
+            zinder_source::redact_untrusted_text(text)
+        ))
     })
 }
 
@@ -1296,6 +1301,49 @@ mod tests {
         assert!(rendered.contains("unknown variant"), "{rendered}");
         assert!(rendered.contains(REDACTED_UNTRUSTED_TEXT), "{rendered}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_custom_deserializer_cannot_quote_a_credential_into_the_fatal_log()
+    -> Result<(), ConfigError> {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        let toml_path = dir.path().join("custom-deserializer.toml");
+        std::fs::write(
+            &toml_path,
+            "[query]\nresponse_compression = [\"password=hunter2-secret\"]\n",
+        )
+        .map_err(|err| ConfigError::invalid(err.to_string()))?;
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::query");
+
+        let Err(error) = ConfigLoader::new()
+            .with_file(Some(toml_path))
+            .load::<ZinderConfig>()
+        else {
+            return Err(ConfigError::invalid(
+                "an unsupported encoding must not load",
+            ));
+        };
+        let exit = crate::emit_runtime_error(RuntimeService::Query, &error);
+
+        assert_eq!(exit, std::process::ExitCode::FAILURE);
+        assert!(
+            matches!(
+                &error,
+                ConfigError::Deserialize { path: Some(path), .. }
+                    if path.starts_with("query.response_compression")
+            ),
+            "{error:?}"
+        );
+        let logged = capture
+            .events()
+            .iter()
+            .find(|event| event.field("event") == Some("query_run_failed"))
+            .and_then(|event| event.field("error").map(str::to_owned))
+            .ok_or_else(|| ConfigError::invalid("the fatal event must carry the error"))?;
+        assert!(logged.contains("query.response_compression"), "{logged}");
+        assert!(logged.contains(REDACTED_UNTRUSTED_TEXT), "{logged}");
+        assert!(!logged.contains("hunter2"), "{logged}");
         Ok(())
     }
 

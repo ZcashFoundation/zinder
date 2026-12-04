@@ -535,7 +535,7 @@ fn print_config_output_round_trips() -> Result<(), Box<dyn Error>> {
     assert!(!rejected_redacted.status.success(), "{rejected_redacted:?}");
     let rejected_stderr = String::from_utf8(rejected_redacted.stderr)?;
     assert!(
-        rejected_stderr.contains("literal `[REDACTED]` is not a valid secret"),
+        rejected_stderr.contains("literal `[REDACTED]` is the placeholder `--print-config` prints"),
         "{rejected_stderr}"
     );
 

@@ -153,11 +153,11 @@ impl SecretInput {
     pub fn new(raw: impl Into<String>) -> Result<Self, &'static str> {
         let raw = raw.into();
         if raw.trim().is_empty() {
-            return Err("empty secret value is not allowed");
+            return Err("an empty value is not allowed; set the value or omit the setting");
         }
         if raw.trim() == REDACTED_PLACEHOLDER {
             return Err(
-                "literal `[REDACTED]` is not a valid secret; supply the real credential instead of `--print-config` output",
+                "literal `[REDACTED]` is the placeholder `--print-config` prints; supply the real value instead",
             );
         }
         Ok(Self(SecretString::from(raw)))
