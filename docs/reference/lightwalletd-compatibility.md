@@ -127,9 +127,15 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `lightwalletProtocolVersion` | The vendored `lightwallet-protocol` release tag, `v0.6.0`. Wallets parse it as a version; zingolib (`846ae80`) refuses to sync below 0.5.0. |
 | `blockHeight` | The served visible tip. Compare with a tolerance of one block. |
 | `vendor`, `version`, `gitCommit` | `Zinder`, the crate version, and the build commit. Never compare. |
-| `branch`, `buildDate`, `buildUser`, `zcashdBuild`, `zcashdSubversion`, `donationAddress` | Always empty. Never compare. |
+| `zcashdBuild`, `zcashdSubversion` | The build and user agent from the selected node's latest background `getinfo` read. A missing field or one over 256 bytes is empty. Both are empty when there is no verified node or its metadata is unavailable. |
+| `donationAddress` | The operator's Zcash Unified Address from `compat.donation_address`. Empty by default. The address must match the configured network and fit within 255 characters. |
+| `branch`, `buildDate`, `buildUser` | Always empty. Never compare. |
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
 | `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
+
+Wallet serving uses the first verified node in broadcast preference order. Light-wallet serving uses its verified forwarding node. A wallet request reads the cached identity without calling the node.
+
+Wallets that check a donation address against `chainName` may ignore a Regtest address because the Go-compatible chain name for Regtest is `test`.
 
 The upgrade fields come from the network-upgrade schedule that ingest admitted, never from a node. A newly admitted upgrade shows as pending until the tip reaches it. A store without an admitted schedule is not served. With PostgreSQL, lightwalletd reports syncing while an initialized store is building and waits for it to become ready. Startup fails with the relation name if the configured schema has no `store_metadata` table.
 

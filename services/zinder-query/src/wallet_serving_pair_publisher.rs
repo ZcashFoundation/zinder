@@ -478,6 +478,7 @@ where
                 .verify_endpoint(position, &self.serving_pair_slot)
                 .await
                 .map_err(|error| NodeFailure::from(&error));
+            let verified = outcome.is_ok();
             self.outcomes.send_if_modified(|outcomes| {
                 outcomes.get_mut(position).is_some_and(|latest| {
                     let changed = latest.as_ref() != Some(&outcome);
@@ -490,10 +491,15 @@ where
             } else {
                 self.poll_interval
             };
-            tokio::select! {
-                () = tokio::time::sleep(next_round) => {}
-                () = self.verification_ended(position, basis, &mut publications) => {}
-            }
+            let next_probe = async {
+                tokio::select! {
+                    () = tokio::time::sleep(next_round) => {}
+                    () = self.verification_ended(position, basis, &mut publications) => {}
+                }
+            };
+            self.nodes
+                .refresh_node_identity_until(position, verified, next_probe)
+                .await;
         }
     }
 
@@ -679,10 +685,11 @@ impl crate::LightWalletNodeQuery {
                     () = cancel.cancelled() => break,
                     observation = probe => observation.map_err(|error| NodeFailure::from(&error)),
                 };
+                let verified = observation.is_ok();
                 publish_wallet_node_observation(&readiness, observation, &mut outage);
                 tokio::select! {
                     () = cancel.cancelled() => break,
-                    () = tokio::time::sleep(interval) => {}
+                    () = self.refresh_identity_until(verified, tokio::time::sleep(interval)) => {}
                 }
             }
         })

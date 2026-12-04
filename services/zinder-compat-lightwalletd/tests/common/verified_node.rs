@@ -31,20 +31,7 @@ pub(crate) fn verifiable_node(
     tip_hash: BlockHash,
     replies: impl IntoIterator<Item = JsonRpcStub>,
 ) -> eyre::Result<JsonRpcTestServer> {
-    let upgrades: serde_json::Map<String, Value> = schedule
-        .activations()
-        .iter()
-        .map(|activation| {
-            (
-                encode_branch_id_hex(activation.branch_id),
-                json!({
-                    "name": activation.name,
-                    "activationheight": activation.activation_height.value(),
-                    "status": "active",
-                }),
-            )
-        })
-        .collect();
+    let upgrades = node_upgrades(schedule);
     let admission = [
         method("rpc.discover").reply_with(|_| {
             RpcReply::result(json!({
@@ -62,4 +49,23 @@ pub(crate) fn verifiable_node(
             .reply_with(move |_| RpcReply::result(json!(encode_rpc_block_hash_hex(tip_hash)))),
     ];
     JsonRpcTestServer::start(admission.into_iter().chain(replies))
+}
+
+pub(crate) fn node_upgrades(
+    schedule: &NetworkUpgradeActivations,
+) -> serde_json::Map<String, Value> {
+    schedule
+        .activations()
+        .iter()
+        .map(|activation| {
+            (
+                encode_branch_id_hex(activation.branch_id),
+                json!({
+                    "name": activation.name,
+                    "activationheight": activation.activation_height.value(),
+                    "status": "active",
+                }),
+            )
+        })
+        .collect()
 }

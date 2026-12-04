@@ -1041,6 +1041,56 @@ async fn broadcast_transaction_without_error_code_returns_unknown() -> eyre::Res
 }
 
 #[tokio::test]
+async fn build_identity_preserves_each_reported_getinfo_field() -> eyre::Result<()> {
+    use zinder_source::BroadcastNodeProbe as _;
+
+    let longest = "b".repeat(256);
+    for (reply, build, subversion) in [
+        (
+            json!({"build": "v1.2+abcd", "subversion": "/Node:1.2/", "version": 42}),
+            "v1.2+abcd",
+            "/Node:1.2/",
+        ),
+        (json!({"subversion": "/Other:2/"}), "", "/Other:2/"),
+        (json!({"build": "2.0", "subversion": null}), "2.0", ""),
+        (
+            json!({"build": longest, "subversion": "é".repeat(129)}),
+            longest.as_str(),
+            "",
+        ),
+        (
+            json!({"build": "b".repeat(257), "subversion": "/Node:1/"}),
+            "",
+            "/Node:1/",
+        ),
+        (json!({}), "", ""),
+    ] {
+        let server = JsonRpcTestServer::start([method("getinfo").reply(RpcReply::result(reply))])?;
+        let identity = regtest_source(&server)?.fetch_build_identity().await?;
+        assert_eq!(identity.build, build);
+        assert_eq!(identity.subversion, subversion);
+        let requests = server.requests_for("getinfo")?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].params, Value::Null);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_identity_requires_named_string_fields() -> eyre::Result<()> {
+    use zinder_source::BroadcastNodeProbe as _;
+
+    for reply in [json!(["v1", "/Unnamed:1/"]), json!({"subversion": 42})] {
+        let server = JsonRpcTestServer::start([method("getinfo").reply(RpcReply::result(reply))])?;
+        assert!(matches!(
+            regtest_source(&server)?.fetch_build_identity().await,
+            Err(SourceError::SourceProtocolMismatch { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn standard_fee_returns_both_reported_fields() -> eyre::Result<()> {
     let server = JsonRpcTestServer::start([method("getstandardfee").reply(RpcReply::result(
         json!({"standard_fee": 7_000, "version": 3}),

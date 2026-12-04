@@ -1448,6 +1448,117 @@ async fn verification_lookup_and_submission_leave_generations_recyclable() -> Re
 }
 
 #[tokio::test]
+async fn lightd_info_reads_the_serving_nodes_cached_build_identity() -> Result<()> {
+    use crate::common::verified_node::node_upgrades;
+
+    let schedule = super::one_upgrade_per_height()?;
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let upgrades = node_upgrades(&schedule);
+    let fixture = Fixture::from_chain(
+        &chain,
+        &schedule,
+        [
+            method("getblockchaininfo").reply_with(move |_| {
+                RpcReply::result(json!({
+                    "upgrades": upgrades, "blocks": 1,
+                }))
+            }),
+            method("getinfo").reply_with(|_| {
+                RpcReply::result(json!({
+                    "build": "v1.2.3-local", "subversion": "/Fixture:1.2.3/",
+                }))
+            }),
+        ],
+        Duration::from_secs(2),
+    )?;
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let query = lean_wallet_query(&mut store, &fixture.node)?;
+    let wallet = LightwalletdGrpcAdapter::new(query.clone());
+
+    let request = || Request::new(lightwalletd::Empty {});
+    for reply in [
+        wallet.get_lightd_info(request()).await?,
+        fixture.adapter.get_lightd_info(request()).await?,
+    ] {
+        assert_eq!(reply.get_ref().zcashd_build, "");
+        assert_eq!(reply.get_ref().zcashd_subversion, "");
+    }
+    assert!(fixture.node.requests()?.is_empty());
+
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    let readiness = || WalletServingReadiness::new(Readiness::default());
+    let interval = Duration::from_millis(250);
+    let light_probe =
+        fixture
+            .adapter
+            .spawn_node_readiness_probe(readiness(), interval, cancel.clone());
+    let wallet_probe = query.spawn_node_readiness_probe(readiness(), interval, cancel.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let replies = [
+                wallet.get_lightd_info(request()).await?,
+                fixture.adapter.get_lightd_info(request()).await?,
+            ];
+            if replies
+                .iter()
+                .all(|reply| !reply.get_ref().zcashd_build.is_empty())
+            {
+                for reply in replies {
+                    let identity = reply.into_inner();
+                    assert_eq!(identity.zcashd_build, "v1.2.3-local");
+                    assert_eq!(identity.zcashd_subversion, "/Fixture:1.2.3/");
+                    assert_eq!(identity.vendor, "Zinder");
+                    assert_eq!(identity.version, env!("CARGO_PKG_VERSION"));
+                    assert_eq!(identity.git_commit, zinder_runtime::BUILD_GIT_COMMIT);
+                }
+                break Ok::<_, Status>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    cancel.cancel();
+    light_probe.await?;
+    wallet_probe.await?;
+    assert_lightd_info_hides_unverified_node(&fixture, &chain).await
+}
+
+async fn assert_lightd_info_hides_unverified_node(
+    fixture: &Fixture,
+    chain: &ChainFixture,
+) -> Result<()> {
+    let mut replacement =
+        WalletServingStoreFixture::from_chain(chain, &sample_regtest_upgrade_activations())?;
+    let old = fixture.slot.publish(Arc::new(RocksDbCanonicalReader::new(
+        replacement.take_readers()?.0,
+    )?));
+    let lightd_info = || {
+        fixture
+            .adapter
+            .get_lightd_info(Request::new(lightwalletd::Empty {}))
+    };
+    assert_eq!(lightd_info().await?.get_ref().zcashd_build, "");
+    let refused = fixture
+        .adapter
+        .get_taddress_balance(super::balance_request())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("forwarded balance accepted a conflicting schedule"))?;
+    assert!(
+        refused
+            .message()
+            .contains("node network-upgrade activations differ"),
+        "{refused}"
+    );
+    drop(fixture.slot.publish(old));
+    let lightd_info = lightd_info().await?.into_inner();
+    assert_eq!(lightd_info.zcashd_build, "");
+    assert_eq!(lightd_info.zcashd_subversion, "");
+    Ok(())
+}
+
+#[tokio::test]
 async fn dependency_probe_reports_a_missing_broadcast_capability_and_a_divergent_tip() -> Result<()>
 {
     let fixture = Fixture::new([

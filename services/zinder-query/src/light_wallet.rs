@@ -73,6 +73,7 @@ type CurrentReaderCheck = Arc<dyn Fn(&Arc<ServedCanonicalReader>) -> bool + Send
 #[derive(Clone)]
 pub struct LightWalletNodeQuery {
     source: ZebraJsonRpcSource,
+    identity: Arc<crate::node_identity::CachedNodeIdentity>,
     capture: ReaderCapture,
     is_current: Option<CurrentReaderCheck>,
     replays: TreeStateReplayLimit,
@@ -93,9 +94,29 @@ impl LightWalletNodeQuery {
             is_current: None,
             source,
             verification: Arc::default(),
+            identity: Arc::default(),
             replays: TreeStateReplayLimit::for_available_parallelism(wait)
                 .with_waiters_per_slot(waiters_per_slot),
         }
+    }
+
+    /// Returns the cached build identity of the verified forwarding node.
+    #[must_use]
+    pub fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        let identity = self.identity.get()?;
+        self.verification
+            .verifies_reader((self.capture)().as_ref())
+            .then_some(identity)
+    }
+
+    pub(crate) async fn refresh_identity_until(
+        &self,
+        verified: bool,
+        next_probe: impl std::future::Future<Output = ()>,
+    ) {
+        self.identity
+            .refresh_until(verified.then_some(&self.source), next_probe)
+            .await;
     }
 
     /// Uses a lightweight current-generation predicate (such as an `ArcSwap`

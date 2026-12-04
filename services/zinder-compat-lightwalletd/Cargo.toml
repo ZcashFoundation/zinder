@@ -36,6 +36,8 @@ tonic-types.workspace = true
 tower.workspace = true
 tower-http = { workspace = true, features = ["validate-request"] }
 tracing.workspace = true
+zcash_address = { workspace = true, features = ["std"] }
+zcash_protocol = { workspace = true, features = ["std"] }
 zebra-chain.workspace = true
 zinder-core.workspace = true
 zinder-postgres.workspace = true
@@ -68,8 +70,6 @@ tokio-postgres.workspace = true
 tokio-stream.workspace = true
 tonic-health.workspace = true
 tracing-subscriber.workspace = true
-zcash_address = { workspace = true, features = ["std"] }
-zcash_protocol = { workspace = true, features = ["std"] }
 zinder-ingest.workspace = true
 zinder-store.workspace = true
 zinder-testkit.workspace = true

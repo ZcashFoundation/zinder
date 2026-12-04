@@ -40,7 +40,7 @@ pub use node_auth::{CookieSource, CookieSourceError, NodeAuth};
 pub use node_capabilities::{NodeCapabilities, NodeCapabilitiesError, NodeCapability};
 pub use node_set::{ACTIVE_NODE_ENDPOINT_CHANGED_REASON, NodeSet, NodeSetSwitch};
 pub use node_source::{
-    BroadcastNodeProbe, NodeSource, NodeStorageMode, TransactionBroadcaster,
+    BroadcastNodeProbe, NodeBuildIdentity, NodeSource, NodeStorageMode, TransactionBroadcaster,
     discover_network_upgrade_activations, record_network_upgrade_activations_discovered,
 };
 pub use node_target::{

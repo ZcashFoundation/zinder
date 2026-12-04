@@ -40,6 +40,7 @@ mod ingest_control;
 mod light_wallet;
 mod native_wallet_endpoint_capabilities;
 mod node_broadcast;
+mod node_identity;
 #[cfg(test)]
 mod observed_canonical_reader;
 mod ordered_transactions;
@@ -168,6 +169,12 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// through, or `None` while no endpoint has passed first-contact
     /// verification.
     fn upstream_node_capabilities(&self) -> Option<UpstreamNodeCapabilities>;
+
+    /// Returns the cached build identity of the selected upstream node, or
+    /// `None` while its identity is unknown. This read never contacts a node.
+    fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        None
+    }
 
     /// Returns the network-upgrade activation table the canonical writer
     /// admitted with the current serving pair.

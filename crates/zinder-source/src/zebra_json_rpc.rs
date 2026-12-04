@@ -37,10 +37,10 @@ use zinder_core::{
 use crate::{
     BroadcastNodeProbe, CookieSource, CookieSourceError, DEFAULT_NODE_MAX_CONCURRENT_REQUESTS,
     JsonRpcMempoolSource, JsonRpcMempoolSourceOptions, MempoolSource, MempoolSourceAdmissionLimits,
-    MempoolSourceFactory, NodeAuth, NodeCapabilities, NodeCapability, NodeHealthConfig, NodeSource,
-    NodeStorageMode, NodeTarget, ResilientClient, SourceBlock, SourceChainSegment,
-    SourceChainSegmentLimits, SourceChainSegmentStats, SourceChainUpdate, SourceError,
-    SourceSubtreeRoot, SourceSubtreeRoots, SourceTransparentAddressBalance,
+    MempoolSourceFactory, NodeAuth, NodeBuildIdentity, NodeCapabilities, NodeCapability,
+    NodeHealthConfig, NodeSource, NodeStorageMode, NodeTarget, ResilientClient, SourceBlock,
+    SourceChainSegment, SourceChainSegmentLimits, SourceChainSegmentStats, SourceChainUpdate,
+    SourceError, SourceSubtreeRoot, SourceSubtreeRoots, SourceTransparentAddressBalance,
     SourceTransparentUnspentOutput, SourceTransparentUtxoPage, TransactionBroadcaster,
     TransparentAddressLookup, TransparentAddressRowLimit,
     UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
@@ -176,6 +176,7 @@ enum JsonRpcMethod {
     GetBlockValuePools,
     GetBlockchainInfo,
     GetBlockHash,
+    GetInfo,
     GetRawMempool,
     GetRawTransaction,
     GetStandardFee,
@@ -188,7 +189,7 @@ enum JsonRpcMethod {
 
 impl JsonRpcMethod {
     #[cfg(test)]
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::BatchGetblock,
         Self::GetAddressBalance,
         Self::GetAddressTxids,
@@ -197,6 +198,7 @@ impl JsonRpcMethod {
         Self::GetBlock,
         Self::GetBlockchainInfo,
         Self::GetBlockHash,
+        Self::GetInfo,
         Self::GetRawMempool,
         Self::GetRawTransaction,
         Self::GetStandardFee,
@@ -216,6 +218,7 @@ impl JsonRpcMethod {
             Self::GetBlock | Self::GetBlockValuePools => "getblock",
             Self::GetBlockchainInfo => "getblockchaininfo",
             Self::GetBlockHash => "getblockhash",
+            Self::GetInfo => "getinfo",
             Self::GetRawMempool => "getrawmempool",
             Self::GetRawTransaction => "getrawtransaction",
             Self::GetStandardFee => "getstandardfee",
@@ -250,6 +253,7 @@ const KNOWN_JSON_RPC_METHODS: &[&str] = &[
     JsonRpcMethod::GetBlock.as_str(),
     JsonRpcMethod::GetBlockchainInfo.as_str(),
     JsonRpcMethod::GetBlockHash.as_str(),
+    JsonRpcMethod::GetInfo.as_str(),
     JsonRpcMethod::GetRawMempool.as_str(),
     JsonRpcMethod::GetRawTransaction.as_str(),
     JsonRpcMethod::GetStandardFee.as_str(),
@@ -1975,6 +1979,36 @@ impl BroadcastNodeProbe for ZebraJsonRpcSource {
 
     async fn holds_block(&self, block: BlockId) -> Result<bool, SourceError> {
         Ok(self.fetch_block_hash(block.height).await? == block.hash)
+    }
+
+    async fn fetch_build_identity(&self) -> Result<NodeBuildIdentity, SourceError> {
+        #[derive(Deserialize)]
+        struct GetInfo {
+            build: Option<String>,
+            subversion: Option<String>,
+        }
+
+        // Leave time for a liveness probe waiting on the same slot.
+        let budget = (self.request_timeout / 2).min(Duration::from_secs(1));
+        let probe = self.for_readiness_probes();
+        let request = probe.call_with_result_shape(
+            JsonRpcMethod::GetInfo,
+            ArrayParams::new(),
+            map_node_unavailable,
+            "getinfo returned invalid build metadata",
+        );
+        let JsonObject(reported): JsonObject<GetInfo> = tokio::time::timeout(budget, request)
+            .await
+            .map_err(|_| SourceError::NodeUnavailable {
+                reason: "getinfo exceeded its metadata probe deadline".to_owned(),
+            })??;
+        // Zebra and zcashd limit the network user agent to 256 bytes. Bound
+        // both optional fields before retaining them for wallet responses.
+        let bounded = |field: Option<String>| field.filter(|s| s.len() <= 256).unwrap_or_default();
+        Ok(NodeBuildIdentity {
+            build: bounded(reported.build),
+            subversion: bounded(reported.subversion),
+        })
     }
 
     /// Verification calls through the readiness-probe view, whose calls use

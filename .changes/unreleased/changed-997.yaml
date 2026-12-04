@@ -1,0 +1,7 @@
+kind: changed
+body: Wallets can read the selected upstream node’s build and user agent in `GetLightdInfo`. Unavailable fields are empty. Operators can set `compat.donation_address` to advertise a Zcash Unified Address on their network.
+time: 2026-12-04T08:00:14.689045047Z
+custom:
+    Bump: minor
+    PR: "997"
+    Upgrade: compatible

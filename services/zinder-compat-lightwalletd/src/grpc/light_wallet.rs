@@ -1178,6 +1178,10 @@ impl CompatBackend for NodeBackedLightWallet {
         &self.slot
     }
 
+    fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        self.query.upstream_node_identity()
+    }
+
     fn advertises_transparent_address_support(&self, _adapter_support: bool) -> bool {
         true
     }

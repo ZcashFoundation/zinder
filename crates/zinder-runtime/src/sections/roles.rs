@@ -560,6 +560,9 @@ pub struct CompatSection {
     /// Maximum concurrent streams waiting on tip advance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tip_wait_max_waiters: Option<u32>,
+    /// Operator donation Unified Address advertised by `GetLightdInfo`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub donation_address: Option<String>,
     /// Explicit acknowledgment required to enable `Ping` when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ping_very_insecure: Option<bool>,
@@ -613,6 +616,7 @@ impl Default for CompatSection {
             tip_wait_ms: None,
             tip_wait_max_blocks: None,
             tip_wait_max_waiters: None,
+            donation_address: None,
             ping_very_insecure: None,
             serving: None,
             trust_proxy_client_address: None,
@@ -646,6 +650,7 @@ impl CompatSection {
             && self.tip_wait_ms.is_none()
             && self.tip_wait_max_blocks.is_none()
             && self.tip_wait_max_waiters.is_none()
+            && self.donation_address.is_none()
             && self.ping_very_insecure.is_none()
             && self.serving.is_none()
             && self.trust_proxy_client_address.is_none()

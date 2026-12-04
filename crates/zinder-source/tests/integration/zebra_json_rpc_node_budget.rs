@@ -6,16 +6,17 @@
 //! A node's HTTP 429 refusals and the `node.max_concurrent_requests` call
 //! budget, against a mock JSON-RPC server.
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use eyre::eyre;
 use futures_util::future::join_all;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use serde_json::json;
+use tokio::sync::Notify;
 use zinder_core::{Network, RawTransactionBytes, TransactionId};
 use zinder_source::{
-    NodeAuth, NodeSource, SourceError, SourceFailureClass, TransactionBroadcaster,
-    ZEBRA_REBUILD_THRESHOLD, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+    BroadcastNodeProbe, NodeAuth, NodeSource, SourceError, SourceFailureClass,
+    TransactionBroadcaster, ZEBRA_REBUILD_THRESHOLD, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
 };
 use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
@@ -66,7 +67,7 @@ fn counter_value(rendered: &str, series_prefix: &str, labels: &[&str]) -> Option
 
 #[test]
 fn node_rate_limited_counter_is_preregistered_at_zero_before_any_call() -> eyre::Result<()> {
-    const EXPECTED_METHODS: [&str; 15] = [
+    const EXPECTED_METHODS: [&str; 16] = [
         "batch_getblock",
         "getaddressbalance",
         "getaddresstxids",
@@ -75,6 +76,7 @@ fn node_rate_limited_counter_is_preregistered_at_zero_before_any_call() -> eyre:
         "getblock",
         "getblockchaininfo",
         "getblockhash",
+        "getinfo",
         "getrawmempool",
         "getrawtransaction",
         "getstandardfee",
@@ -332,6 +334,32 @@ async fn health_probes_answer_while_every_shared_slot_is_held() -> eyre::Result<
         "an ordinary call must wait for the held shared slot"
     );
     slow_call.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_leaves_the_wallet_slot_free_and_yields_to_health_probes() -> eyre::Result<()> {
+    let getinfo_started = Arc::new(Notify::new());
+    let signal = Arc::clone(&getinfo_started);
+    let server = JsonRpcTestServer::start([
+        method("getinfo").reply_with(move |_| {
+            signal.notify_one();
+            RpcReply::delayed(Duration::from_secs(3), RpcReply::result(json!({})))
+        }),
+        method("getbestblockheightandhash").reply_with(|_| tip_reply()),
+    ])?;
+    let source = source_with_budget(&server, 1)?;
+    let identity = source.fetch_build_identity();
+    tokio::pin!(identity);
+    tokio::select! {
+        outcome = &mut identity => return Err(eyre!("getinfo finished before the wallet tip: {outcome:?}")),
+        tip = async { getinfo_started.notified().await; source.tip_id().await } => {
+            assert_eq!(tip?.height.value(), 7);
+        }
+    }
+    let (metadata, health_tip) = tokio::join!(identity, source.probe_tip_id());
+    assert!(matches!(metadata, Err(SourceError::NodeUnavailable { .. })));
+    assert_eq!(health_tip?.height.value(), 7);
     Ok(())
 }
 

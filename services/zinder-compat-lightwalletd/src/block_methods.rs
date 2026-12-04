@@ -924,16 +924,10 @@ fn lightd_info(
         build_date: String::new(),
         build_user: String::new(),
         estimated_height: u64::from(estimated_height.max(tip_height).value()),
-        // Deliberately empty: Zinder is not zcashd; impersonating a build
-        // version misleads operators inspecting the field.
-        zcashd_build: String::new(),
-        zcashd_subversion: String::new(),
-        // Operator-configured in lightwalletd-go. Zinder has no donation
-        // address config, so the empty string preserves the unset convention.
-        donation_address: String::new(),
         upgrade_name,
         upgrade_height,
         lightwallet_protocol_version: LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
+        ..Default::default()
     }
 }
 
