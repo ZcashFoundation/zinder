@@ -1262,6 +1262,47 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       cache.",
     },
     EnvVarDoc {
+        name: "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
+        toml_path: "compat.forwarded_utxo_response_max_concurrent",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Light-wallet `GetAddressUtxos` and `GetAddressUtxosStream` responses held at \
+                      once. A request holds its slot from admission until its last row is sent, including through its node calls. Each decoded body \
+                      keeps at most 40 MiB, so held bodies keep at most this value times 40 MiB; \
+                      node replies being decoded are bounded by the node-call budget. Accepts 1 \
+                      to 2048 and defaults to 64.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_WAITERS",
+        toml_path: "compat.forwarded_utxo_response_max_waiters",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Light-wallet UTXO requests that may wait for a response slot. A request that \
+                      finds every waiting place taken fails at once with `UNAVAILABLE`. Accepts 0 \
+                      to 2048 and defaults to 1024.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
+        toml_path: "compat.forwarded_history_stream_max_concurrent",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Light-wallet `GetTaddressTxids` and `GetTaddressTransactions` streams open at \
+                      once. Accepts 1 to 1024 and defaults to 32.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_WAITERS",
+        toml_path: "compat.forwarded_history_stream_max_waiters",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Light-wallet address-history requests that may wait for a stream slot. A \
+                      request that finds every waiting place taken fails at once with \
+                      `UNAVAILABLE`. Accepts 0 to 2048 and defaults to 128.",
+    },
+    EnvVarDoc {
         name: "ZINDER_COMPAT__STALE_TIP_LIMIT_MS",
         toml_path: "compat.stale_tip_limit_ms",
         used_by: &["zinder-compat-lightwalletd"],
@@ -2679,6 +2720,10 @@ mod tests {
                 "ZINDER_COMPAT__FORWARDED_READ_WAIT_MS",
                 "ZINDER_COMPAT__FORWARDED_READ_WAITERS_PER_SLOT",
                 "ZINDER_COMPAT__FORWARDED_TRANSACTION_CACHE_BYTES",
+                "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
+                "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_WAITERS",
+                "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
+                "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_WAITERS",
                 "ZINDER_COMPAT__STALE_TIP_LIMIT_MS",
                 "ZINDER_COMPAT__TIP_WAIT_MS",
                 "ZINDER_COMPAT__TIP_WAIT_MAX_BLOCKS",

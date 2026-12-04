@@ -826,7 +826,7 @@ fn tree_state_replay_waiters_per_slot_default_to_64_and_are_bounded() -> eyre::R
     Ok(())
 }
 
-const FORWARDED_READ_SETTINGS: [(&str, &str, &str, &str, &str); 4] = [
+const FORWARDED_READ_SETTINGS: [(&str, &str, &str, &str, &str); 8] = [
     (
         "FORWARDED_READ_MAX_CONCURRENT",
         "forwarded_read_max_concurrent",
@@ -855,9 +855,37 @@ const FORWARDED_READ_SETTINGS: [(&str, &str, &str, &str, &str); 4] = [
         "0",
         "1073741825",
     ),
+    (
+        "FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
+        "forwarded_utxo_response_max_concurrent",
+        "64",
+        "2048",
+        "2049",
+    ),
+    (
+        "FORWARDED_UTXO_RESPONSE_MAX_WAITERS",
+        "forwarded_utxo_response_max_waiters",
+        "1024",
+        "0",
+        "2049",
+    ),
+    (
+        "FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
+        "forwarded_history_stream_max_concurrent",
+        "32",
+        "1024",
+        "0",
+    ),
+    (
+        "FORWARDED_HISTORY_STREAM_MAX_WAITERS",
+        "forwarded_history_stream_max_waiters",
+        "128",
+        "2048",
+        "2049",
+    ),
 ];
 
-/// Wallet serving's forwarded-read admission and cache settings render their
+/// Forwarded-read admission, cache, and response pool settings render their
 /// defaults, follow their environment variables, and are refused outside
 /// their ranges.
 #[test]

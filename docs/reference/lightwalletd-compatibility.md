@@ -87,11 +87,31 @@ The first layer is a budget of node calls, `compat.forwarded_read_max_concurrent
 
 Twelve slots are shared at the default. Other budgets scale the same proportions, and every kind keeps at least one reserved slot from three slots up. Address history therefore cannot take the slots that transaction lookups reserve.
 
-The second layer bounds what a forwarded response holds while the client reads it. At most 16 unspent-output responses (with 1,024 waiting places) and 32 address-history streams (with 128 waiting places) are open at once. A request takes its response slot before any node-call slot.
+The second layer bounds what a forwarded response holds while the client reads it. A request takes its response slot before any node-call slot and keeps it until its last row is sent. See [Response pools](#response-pools).
 
 A request that finds its kind's slots taken waits in arrival order for up to `compat.forwarded_read_wait_ms` (8,000 ms by default). Each kind has `compat.forwarded_read_waiters_per_slot` waiting places per slot of its cap (64 by default). When the wait ends, or when every waiting place is taken, the request fails with `UNAVAILABLE`. Whether a wallet retries it depends on the wallet. [Stale tip](#stale-tip) lists each named wallet's handling of tip-call failures, and the block-range notes below list its retry paths. No named wallet's handling of a forwarded-read `UNAVAILABLE` has been verified. This is the same code a full block-range or tree-state rebuild limit returns. `RESOURCE_EXHAUSTED` stays reserved for size and row limits that a retry cannot pass. The [unary response budget](#rpc-wait-budgets) can end a unary wait sooner. A request whose client leaves gives up its place at once. Native `WalletQuery` refuses the same reads with `RESOURCE_EXHAUSTED` and `FORWARDED_READ_LIMIT_REACHED`.
 
 The admission metrics are listed in [Metrics](metrics.md#forwarded-reads).
+
+### Response pools
+
+Light-wallet serving has two response pools, sized separately from the node-call budget:
+
+| Pool | Methods | Held at once | Waiting places |
+| --- | --- | --- | --- |
+| Unspent-output responses | `GetAddressUtxos`, `GetAddressUtxosStream` | `compat.forwarded_utxo_response_max_concurrent`: 64 by default, 1 to 2,048 | `compat.forwarded_utxo_response_max_waiters`: 1,024 by default, 0 to 2,048 |
+| Address-history streams | `GetTaddressTxids`, `GetTaddressTransactions` | `compat.forwarded_history_stream_max_concurrent`: 32 by default, 1 to 1,024 | `compat.forwarded_history_stream_max_waiters`: 128 by default, 0 to 2,048 |
+
+A request waits for a response slot in arrival order for up to `compat.forwarded_read_wait_ms`. With 0 waiting places, a request that finds every slot taken fails at once with `UNAVAILABLE`.
+
+The unspent-output pool bounds memory in two parts:
+
+- **Decoded bodies.** One decoded body keeps at most 40 MiB. A response at the 100,000-row cap of mainnet P2PKH outputs peaks at about 34 MB: 12.1 MB of node rows with 21.8 MB of replies while the replies are built, then the replies with 12.1 MB of encoded message. The rest of the 40 MiB covers allocator rounding. A wallet with a few outputs keeps about a kilobyte. Held bodies therefore keep at most `forwarded_utxo_response_max_concurrent` times 40 MiB, which is 2.5 GiB at the default of 64. A waiting request keeps no body, but it keeps its parsed request: up to 10,000 addresses, about 0.7 MiB, or about 0.7 GiB for the default 1,024 waiting places.
+- **Node replies being decoded.** Before its rows are decoded, a request holds the node's JSON reply, up to `node.max_response_bytes` (64 MiB by default), together with the rows parsed from it. The parse can use more heap than the reply's wire size, and this phase has no measured byte bound. It runs under a UTXO node-call slot, so at most the kind's node-call cap of replies decode at once: 8 at the default budget. Lower `node.max_response_bytes` to shrink this phase.
+
+A response slot is held through the request's node calls too, so in a burst every request past the pool's size waits for a slot. A burst of 512 wallets that each open two `GetAddressUtxosStream` calls sends 1,024 requests at once. In an in-process run of that burst against a node stub, 1,008 requests waited more than 1 ms at 16 slots, 960 at the default 64, and none at 1,024.
+
+At 1,024 slots, the wait moves to the node-call budget, whose waiting places must hold the burst too. At the default budget of 32, UTXO lookups run 8 node calls with 512 waiting places, so the rest of a 1,024-request burst would fail with `UNAVAILABLE`. To serve such a burst without waiting at the response pool, set `forwarded_utxo_response_max_concurrent` to the peak number of concurrent UTXO requests and raise `forwarded_read_waiters_per_slot` (or `forwarded_read_max_concurrent`) until the UTXO cap times its waiting places covers the burst: 128 waiters per slot covers 1,024. Size memory for the bound above at the new value. A server that cannot cover it should keep a smaller pool, and its queueing is the intended memory bound. `zinder_forwarded_read_queued{kind="utxo_response"}` and `zinder_forwarded_read_wait_duration_seconds{kind="utxo_response"}` show when the pool binds.
 
 ### Verified transaction bytes
 

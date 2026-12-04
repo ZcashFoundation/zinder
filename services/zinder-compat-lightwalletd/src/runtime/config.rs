@@ -13,7 +13,8 @@ use zcash_protocol::consensus::NetworkType;
 use zinder_core::Network;
 use zinder_query::{
     DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-    ForwardedReadConfig, MAX_TREE_STATE_REPLAY_WAIT, MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+    ForwardedReadConfig, ForwardedResponseKind, MAX_TREE_STATE_REPLAY_WAIT,
+    MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
 };
 pub use zinder_runtime::CompatServing;
 use zinder_runtime::{
@@ -436,6 +437,28 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         ),
         forwarded_read_waiters_per_slot: Some(config.forwarded_reads.waiters_per_slot().get()),
         forwarded_transaction_cache_bytes: Some(config.forwarded_reads.transaction_cache_bytes()),
+        forwarded_utxo_response_max_concurrent: Some(
+            config
+                .forwarded_reads
+                .response_max_concurrent(ForwardedResponseKind::UtxoResponse)
+                .get(),
+        ),
+        forwarded_utxo_response_max_waiters: Some(
+            config
+                .forwarded_reads
+                .response_max_waiters(ForwardedResponseKind::UtxoResponse),
+        ),
+        forwarded_history_stream_max_concurrent: Some(
+            config
+                .forwarded_reads
+                .response_max_concurrent(ForwardedResponseKind::HistoryStream)
+                .get(),
+        ),
+        forwarded_history_stream_max_waiters: Some(
+            config
+                .forwarded_reads
+                .response_max_waiters(ForwardedResponseKind::HistoryStream),
+        ),
         stale_tip_limit_ms: Some(config.stale_tip_limit.limit().map_or(0, |limit| {
             u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)
         })),
@@ -886,6 +909,20 @@ fn resolve_forwarded_reads(compat: &CompatSection) -> Result<ForwardedReadConfig
         compat.forwarded_read_waiters_per_slot,
         compat.forwarded_transaction_cache_bytes,
     )
+    .and_then(|config| {
+        config.resolve_response_limit(
+            ForwardedResponseKind::UtxoResponse,
+            compat.forwarded_utxo_response_max_concurrent,
+            compat.forwarded_utxo_response_max_waiters,
+        )
+    })
+    .and_then(|config| {
+        config.resolve_response_limit(
+            ForwardedResponseKind::HistoryStream,
+            compat.forwarded_history_stream_max_concurrent,
+            compat.forwarded_history_stream_max_waiters,
+        )
+    })
     .map_err(|error| ConfigError::invalid(format!("compat.{error}")))
 }
 

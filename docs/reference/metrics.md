@@ -446,6 +446,12 @@ while the node has spare JSON-RPC connections. `node_rate_limited` refusals
 mean the node itself is at its connection limit. A high `miss` share on a busy
 public deployment is the case for retaining transaction bodies locally.
 
+For `utxo_response` and `history_stream`, the same signals mean wallets hold
+more responses at once than the response pool allows. Raise
+`compat.forwarded_utxo_response_max_concurrent` or
+`compat.forwarded_history_stream_max_concurrent` within the server's memory,
+as [Response pools](lightwalletd-compatibility.md#response-pools) describes.
+
 ### Serving pair
 
 A reader serves from a published pair of read-only store copies and refreshes

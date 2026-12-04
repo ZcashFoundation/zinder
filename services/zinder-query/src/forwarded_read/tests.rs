@@ -97,6 +97,117 @@ fn settings_outside_their_ranges_are_refused() {
     );
 }
 
+#[test]
+fn response_pools_take_operator_values_within_their_bounds() -> Result<()> {
+    let utxo = ForwardedResponseKind::UtxoResponse;
+    let history = ForwardedResponseKind::HistoryStream;
+    let defaults = ForwardedReadConfig::default();
+    assert_eq!(
+        (
+            defaults.response_max_concurrent(utxo).get(),
+            defaults.response_max_waiters(utxo),
+            defaults.response_max_concurrent(history).get(),
+            defaults.response_max_waiters(history),
+        ),
+        (64, 1_024, 32, 128)
+    );
+
+    let unset = defaults
+        .resolve_response_limit(utxo, None, None)?
+        .resolve_response_limit(history, None, None)?;
+    assert_eq!(unset, defaults);
+
+    let widest = defaults
+        .resolve_response_limit(
+            utxo,
+            Some(MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT.get()),
+            Some(MAX_FORWARDED_RESPONSE_MAX_WAITERS),
+        )?
+        .resolve_response_limit(
+            history,
+            Some(MAX_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT.get()),
+            Some(0),
+        )?;
+    assert_eq!(
+        (
+            widest.response_max_concurrent(utxo),
+            widest.response_max_waiters(utxo),
+            widest.response_max_concurrent(history),
+            widest.response_max_waiters(history),
+        ),
+        (
+            MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,
+            MAX_FORWARDED_RESPONSE_MAX_WAITERS,
+            MAX_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT,
+            0,
+        )
+    );
+    assert_eq!(
+        widest.max_concurrent(),
+        defaults.max_concurrent(),
+        "response pools must not change the node-call budget"
+    );
+    Ok(())
+}
+
+#[test]
+fn response_pool_settings_outside_their_ranges_are_refused() {
+    let defaults = ForwardedReadConfig::default();
+    let utxo = ForwardedResponseKind::UtxoResponse;
+    let history = ForwardedResponseKind::HistoryStream;
+    for (kind, active, waiters, refused) in [
+        (
+            utxo,
+            Some(0),
+            None,
+            ForwardedReadConfigError::UtxoResponseMaxConcurrent,
+        ),
+        (
+            utxo,
+            Some(MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT.get() + 1),
+            None,
+            ForwardedReadConfigError::UtxoResponseMaxConcurrent,
+        ),
+        (
+            utxo,
+            None,
+            Some(MAX_FORWARDED_RESPONSE_MAX_WAITERS + 1),
+            ForwardedReadConfigError::UtxoResponseMaxWaiters,
+        ),
+        (
+            history,
+            Some(0),
+            None,
+            ForwardedReadConfigError::HistoryStreamMaxConcurrent,
+        ),
+        (
+            history,
+            Some(MAX_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT.get() + 1),
+            None,
+            ForwardedReadConfigError::HistoryStreamMaxConcurrent,
+        ),
+        (
+            history,
+            None,
+            Some(MAX_FORWARDED_RESPONSE_MAX_WAITERS + 1),
+            ForwardedReadConfigError::HistoryStreamMaxWaiters,
+        ),
+    ] {
+        assert_eq!(
+            defaults.resolve_response_limit(kind, active, waiters),
+            Err(refused)
+        );
+    }
+    assert_eq!(
+        ForwardedReadConfigError::UtxoResponseMaxConcurrent.to_string(),
+        "forwarded_utxo_response_max_concurrent must be in 1..=2048"
+    );
+    assert_eq!(
+        ForwardedReadConfigError::HistoryStreamMaxWaiters.to_string(),
+        "forwarded_history_stream_max_waiters must be in 0..=2048"
+    );
+}
+
 fn single_slot_pool(max_waiters: usize) -> Arc<SlotPool> {
     SlotPool::new(
         &[ClassShare {

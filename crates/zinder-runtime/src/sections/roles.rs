@@ -548,6 +548,18 @@ pub struct CompatSection {
     /// Byte capacity for caching forwarded raw transactions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forwarded_transaction_cache_bytes: Option<u64>,
+    /// Light-wallet unspent-output response bodies held at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarded_utxo_response_max_concurrent: Option<u32>,
+    /// Light-wallet requests that may wait for an unspent-output response slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarded_utxo_response_max_waiters: Option<u32>,
+    /// Light-wallet address-history streams open at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarded_history_stream_max_concurrent: Option<u32>,
+    /// Light-wallet requests that may wait for an address-history stream slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarded_history_stream_max_waiters: Option<u32>,
     /// Maximum age in milliseconds of an unrefreshed tip before readiness degrades.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_tip_limit_ms: Option<u64>,
@@ -612,6 +624,10 @@ impl Default for CompatSection {
             forwarded_read_wait_ms: None,
             forwarded_read_waiters_per_slot: None,
             forwarded_transaction_cache_bytes: None,
+            forwarded_utxo_response_max_concurrent: None,
+            forwarded_utxo_response_max_waiters: None,
+            forwarded_history_stream_max_concurrent: None,
+            forwarded_history_stream_max_waiters: None,
             stale_tip_limit_ms: None,
             tip_wait_ms: None,
             tip_wait_max_blocks: None,
@@ -646,6 +662,10 @@ impl CompatSection {
             && self.forwarded_read_wait_ms.is_none()
             && self.forwarded_read_waiters_per_slot.is_none()
             && self.forwarded_transaction_cache_bytes.is_none()
+            && self.forwarded_utxo_response_max_concurrent.is_none()
+            && self.forwarded_utxo_response_max_waiters.is_none()
+            && self.forwarded_history_stream_max_concurrent.is_none()
+            && self.forwarded_history_stream_max_waiters.is_none()
             && self.stale_tip_limit_ms.is_none()
             && self.tip_wait_ms.is_none()
             && self.tip_wait_max_blocks.is_none()

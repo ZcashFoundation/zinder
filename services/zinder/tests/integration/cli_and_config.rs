@@ -203,6 +203,58 @@ fn config_validate_and_print_cover_all_presets_with_redaction() -> eyre::Result<
     Ok(())
 }
 
+/// `zinder serve --print-config` renders the light-wallet response pools,
+/// with an environment override applied.
+#[test]
+fn light_wallet_serve_print_config_renders_the_response_pools() -> eyre::Result<()> {
+    let sandbox = TempDir::new()?;
+    let store_dir = sandbox.path().join("data-root");
+    let cfg_path = write_test_config(
+        sandbox.path(),
+        "[network]\nname = \"zcash-regtest\"\n\n[node]\njson_rpc_addr = \"http://127.0.0.1:18232\"\n",
+    )?;
+    let cfg_str = cfg_path
+        .to_str()
+        .ok_or_else(|| eyre::eyre!("non-utf8 path"))?;
+    let dir_str = store_dir
+        .to_str()
+        .ok_or_else(|| eyre::eyre!("non-utf8 path"))?;
+    let light_wallet_out = zinder_command(&[
+        "serve",
+        "--preset",
+        "light-wallet",
+        "--data-dir",
+        dir_str,
+        "--config",
+        cfg_str,
+        "--print-config",
+    ])
+    .env(
+        "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
+        "1024",
+    )
+    .output()?;
+    assert!(
+        light_wallet_out.status.success(),
+        "light-wallet serve --print-config failed: {}",
+        String::from_utf8_lossy(&light_wallet_out.stderr)
+    );
+    let light_wallet_toml = String::from_utf8_lossy(&light_wallet_out.stdout);
+    for rendered in [
+        "forwarded_utxo_response_max_concurrent = 1024",
+        "forwarded_utxo_response_max_waiters = 1024",
+        "forwarded_history_stream_max_concurrent = 32",
+        "forwarded_history_stream_max_waiters = 128",
+    ] {
+        assert!(
+            light_wallet_toml.contains(rendered),
+            "{rendered}: {light_wallet_toml}"
+        );
+    }
+
+    Ok(())
+}
+
 #[test]
 fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;

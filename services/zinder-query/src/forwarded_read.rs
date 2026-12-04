@@ -65,18 +65,61 @@ pub const MAX_FORWARDED_TRANSACTION_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 /// call through the last row of its stream.
 pub const FORWARDED_HISTORY_DEADLINE: Duration = Duration::from_mins(1);
 
-/// Default unspent-output response bodies held at once, and requests that
-/// may wait for one before contacting the node.
+/// Default unspent-output response bodies held at once.
+///
+/// One decoded body keeps at most [`MAX_FORWARDED_UTXO_RESPONSE_BYTES`], so
+/// 64 bodies keep at most 2.5 GiB, under a third of the default 8 GiB serving
+/// container, even when every request names an address at the row cap. A
+/// wallet body of a few outputs keeps about a kilobyte. Node replies still
+/// being decoded are bounded separately by the node-call budget.
+pub const DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT: NonZeroU32 =
+    NonZeroU32::MIN.saturating_add(63);
+
+/// Most unspent-output response bodies an operator may let be held at once.
+pub const MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT: NonZeroU32 =
+    NonZeroU32::MIN.saturating_add(2_047);
+
+/// Default requests that may wait for an unspent-output response slot.
+///
+/// It holds a burst of 512 wallets that each open two UTXO streams.
+pub const DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_WAITERS: u32 = 1_024;
+
+/// Default address-history streams open at once.
+pub const DEFAULT_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT: NonZeroU32 =
+    NonZeroU32::MIN.saturating_add(31);
+
+/// Most address-history streams an operator may let be open at once.
+pub const MAX_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT: NonZeroU32 =
+    NonZeroU32::MIN.saturating_add(1_023);
+
+/// Default requests that may wait for an address-history stream slot.
+pub const DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS: u32 = 128;
+
+/// Most requests an operator may let wait for one response pool.
+///
+/// A waiting request holds its parsed request but no response body. A UTXO
+/// request may name 10,000 addresses, about 0.7 MiB, so a full queue of
+/// 2,048 keeps under 1.5 GiB of requests and leaves the queue short enough
+/// to scan when a waiter leaves.
+pub const MAX_FORWARDED_RESPONSE_MAX_WAITERS: u32 = 2_048;
+
+/// Most bytes one decoded unspent-output response body keeps.
+///
+/// A body at the 100,000-row response cap keeps about 34 MB at its peak: the
+/// node rows with the replies built from them, or the replies with their
+/// encoded message. The bound leaves room for allocator rounding. It starts
+/// once the node reply is decoded; the reply's JSON and its parse happen
+/// under a node-call slot.
+pub const MAX_FORWARDED_UTXO_RESPONSE_BYTES: u64 = 40 * 1024 * 1024;
+
 const UTXO_RESPONSE_LIMIT: ResponseLimit = ResponseLimit {
-    active: NonZeroU32::MIN.saturating_add(15),
-    waiters: 1_024,
+    active: DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,
+    waiters: DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_WAITERS,
 };
 
-/// Default address-history streams open at once, and requests that may wait
-/// for one.
 const HISTORY_STREAM_LIMIT: ResponseLimit = ResponseLimit {
-    active: NonZeroU32::MIN.saturating_add(31),
-    waiters: 128,
+    active: DEFAULT_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT,
+    waiters: DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS,
 };
 
 /// How many responses of one kind are held at once, and how many requests
@@ -162,13 +205,53 @@ impl ForwardedReadConfig {
         })
     }
 
-    /// Returns these settings with at most `active` responses of `kind` held
-    /// at once and at most `waiters` requests waiting for one.
+    /// Validates the operator's response pool of `kind`, keeping the current
+    /// value of each setting unset.
     ///
-    /// By default 16 unspent-output response bodies (with 1,024 waiting
-    /// places) and 32 address-history streams (with 128 waiting places) are
-    /// held at once. Operators do not configure these limits; an embedding
-    /// runtime may size them to its memory budget.
+    /// `max_concurrent` bounds the responses held at once and must be
+    /// nonzero. `max_waiters` bounds the requests waiting for one; zero
+    /// refuses a request at once when every slot is taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first setting outside its accepted range.
+    pub fn resolve_response_limit(
+        self,
+        kind: ForwardedResponseKind,
+        max_concurrent: Option<u32>,
+        max_waiters: Option<u32>,
+    ) -> Result<Self, ForwardedReadConfigError> {
+        let (current, max_active, active_error, waiters_error) = match kind {
+            ForwardedResponseKind::UtxoResponse => (
+                self.utxo_responses,
+                MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,
+                ForwardedReadConfigError::UtxoResponseMaxConcurrent,
+                ForwardedReadConfigError::UtxoResponseMaxWaiters,
+            ),
+            ForwardedResponseKind::HistoryStream => (
+                self.history_streams,
+                MAX_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT,
+                ForwardedReadConfigError::HistoryStreamMaxConcurrent,
+                ForwardedReadConfigError::HistoryStreamMaxWaiters,
+            ),
+        };
+        let active = match max_concurrent {
+            None => current.active,
+            Some(configured) => NonZeroU32::new(configured)
+                .filter(|active| *active <= max_active)
+                .ok_or(active_error)?,
+        };
+        let waiters = match max_waiters {
+            None => current.waiters,
+            Some(configured) if configured <= MAX_FORWARDED_RESPONSE_MAX_WAITERS => configured,
+            Some(_) => return Err(waiters_error),
+        };
+        Ok(self.with_response_limit(kind, active, waiters))
+    }
+
+    /// Returns these settings with at most `active` responses of `kind` held
+    /// at once and at most `waiters` requests waiting for one, without the
+    /// operator bounds [`Self::resolve_response_limit`] applies.
     #[must_use]
     pub const fn with_response_limit(
         self,
@@ -186,6 +269,25 @@ impl ForwardedReadConfig {
                 history_streams: limit,
                 ..self
             },
+        }
+    }
+
+    /// Responses of `kind` held at once.
+    #[must_use]
+    pub const fn response_max_concurrent(&self, kind: ForwardedResponseKind) -> NonZeroU32 {
+        self.response_limit(kind).active
+    }
+
+    /// Requests that may wait for a response slot of `kind`.
+    #[must_use]
+    pub const fn response_max_waiters(&self, kind: ForwardedResponseKind) -> u32 {
+        self.response_limit(kind).waiters
+    }
+
+    const fn response_limit(&self, kind: ForwardedResponseKind) -> ResponseLimit {
+        match kind {
+            ForwardedResponseKind::UtxoResponse => self.utxo_responses,
+            ForwardedResponseKind::HistoryStream => self.history_streams,
         }
     }
 
@@ -232,6 +334,26 @@ pub enum ForwardedReadConfigError {
         "forwarded_transaction_cache_bytes must be in 0..={MAX_FORWARDED_TRANSACTION_CACHE_BYTES}"
     )]
     TransactionCacheBytes,
+    /// The unspent-output response bodies held at once are zero or too many.
+    #[error(
+        "forwarded_utxo_response_max_concurrent must be in 1..={MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT}"
+    )]
+    UtxoResponseMaxConcurrent,
+    /// Too many requests may wait for an unspent-output response slot.
+    #[error(
+        "forwarded_utxo_response_max_waiters must be in 0..={MAX_FORWARDED_RESPONSE_MAX_WAITERS}"
+    )]
+    UtxoResponseMaxWaiters,
+    /// The address-history streams open at once are zero or too many.
+    #[error(
+        "forwarded_history_stream_max_concurrent must be in 1..={MAX_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT}"
+    )]
+    HistoryStreamMaxConcurrent,
+    /// Too many requests may wait for an address-history stream slot.
+    #[error(
+        "forwarded_history_stream_max_waiters must be in 0..={MAX_FORWARDED_RESPONSE_MAX_WAITERS}"
+    )]
+    HistoryStreamMaxWaiters,
 }
 
 /// What a forwarded node call reads, which sets its share of the node-call
