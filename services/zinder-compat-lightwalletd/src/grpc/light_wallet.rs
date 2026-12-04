@@ -1409,6 +1409,65 @@ impl HttpBody for ReservedUtxoBody {
 mod tests {
     use super::*;
 
+    /// Bytes the rows of one unspent-output body keep at the row cap, at
+    /// each stage the response slot covers: the node rows with the replies
+    /// built from them, then the replies with their encoded message.
+    ///
+    /// Every row is a mainnet P2PKH output with the widest field encodings,
+    /// the largest row the response can carry.
+    #[test]
+    fn a_utxo_body_at_the_row_cap_stays_within_its_documented_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use prost::Message as _;
+        use zinder_query::MAX_FORWARDED_UTXO_RESPONSE_BYTES;
+
+        let rows = u32_to_usize(crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
+        let address = zebra_chain::transparent::Address::from_pub_key_hash(
+            zebra_chain::parameters::NetworkKind::Mainnet,
+            [0xff; 20],
+        );
+        let script = address.script().as_raw_bytes().to_vec();
+        let node_rows: Vec<SourceTransparentUnspentOutput> = (0..rows)
+            .map(|_| SourceTransparentUnspentOutput {
+                address,
+                outpoint: zinder_core::TransparentOutPoint {
+                    transaction_id: zinder_core::TransactionId::from_bytes([0xff; 32]),
+                    output_index: i32::MAX.unsigned_abs(),
+                },
+                script_pub_key: script.clone(),
+                value_zat: 21_000_000 * 100_000_000,
+                block_height: BlockHeight::new(u32::MAX),
+            })
+            .collect();
+        let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>()
+            + node_rows
+                .iter()
+                .map(|row| row.script_pub_key.capacity())
+                .sum::<usize>();
+
+        let replies = utxo_page_replies(node_rows, 0, rows)?;
+        assert_eq!(replies.len(), rows);
+        let reply_bytes = replies.capacity() * size_of::<lightwalletd::GetAddressUtxosReply>()
+            + replies
+                .iter()
+                .map(|reply| {
+                    reply.address.capacity() + reply.txid.capacity() + reply.script.capacity()
+                })
+                .sum::<usize>();
+        let encoded_bytes = lightwalletd::GetAddressUtxosReplyList {
+            address_utxos: replies,
+        }
+        .encoded_len();
+
+        let held = (node_bytes + reply_bytes).max(reply_bytes + encoded_bytes);
+        assert!(
+            u64::try_from(held)? <= MAX_FORWARDED_UTXO_RESPONSE_BYTES * 7 / 8,
+            "a body at the row cap keeps {held} bytes: {node_bytes} node rows, \
+             {reply_bytes} replies, {encoded_bytes} encoded"
+        );
+        Ok(())
+    }
+
     /// Takes every free response slot of `kind`, so the next request must
     /// wait for one of the returned permits to drop.
     async fn take_every_slot(

@@ -87,11 +87,27 @@ The first layer is a budget of node calls, `compat.forwarded_read_max_concurrent
 
 Twelve slots are shared at the default. Other budgets scale the same proportions, and every kind keeps at least one reserved slot from three slots up. Address history therefore cannot take the slots that transaction lookups reserve.
 
-The second layer bounds what a forwarded response holds while the client reads it. At most 16 unspent-output responses (with 1,024 waiting places) and 32 address-history streams (with 128 waiting places) are open at once. A request takes its response slot before any node-call slot.
+The second layer bounds what a forwarded response holds while the client reads it. A request takes its response slot before any node-call slot and keeps it until its client reads the last row. See [Response pools](#response-pools).
+
 
 A request that finds its kind's slots taken waits in arrival order for up to `compat.forwarded_read_wait_ms` (8,000 ms by default). Each kind has `compat.forwarded_read_waiters_per_slot` waiting places per slot of its cap (64 by default). When the wait ends, or when every waiting place is taken, the request fails with `UNAVAILABLE`. Whether a wallet retries it depends on the wallet. [Stale tip](#stale-tip) lists each named wallet's handling of tip-call failures, and the block-range notes below list its retry paths. No named wallet's handling of a forwarded-read `UNAVAILABLE` has been verified. This is the same code a full block-range or tree-state rebuild limit returns. `RESOURCE_EXHAUSTED` stays reserved for size and row limits that a retry cannot pass. The [unary response budget](#rpc-wait-budgets) can end a unary wait sooner. A request whose client leaves gives up its place at once. Native `WalletQuery` refuses the same reads with `RESOURCE_EXHAUSTED` and `FORWARDED_READ_LIMIT_REACHED`.
 
 The admission metrics are listed in [Metrics](metrics.md#forwarded-reads).
+
+### Response pools
+
+Light-wallet serving has two response pools, sized separately from the node-call budget:
+
+| Pool | Methods | Held at once | Waiting places |
+| --- | --- | --- | --- |
+| Unspent-output responses | `GetAddressUtxos`, `GetAddressUtxosStream` | `compat.forwarded_utxo_response_max_concurrent`: 64 by default, 1 to 2,048 | `compat.forwarded_utxo_response_max_waiters`: 1,024 by default, 0 to 16,384 |
+| Address-history streams | `GetTaddressTxids`, `GetTaddressTransactions` | `compat.forwarded_history_stream_max_concurrent`: 32 by default, 1 to 1,024 | `compat.forwarded_history_stream_max_waiters`: 128 by default, 0 to 16,384 |
+
+A request waits for a response slot in arrival order for up to `compat.forwarded_read_wait_ms`. With 0 waiting places, a request that finds every slot taken fails at once with `UNAVAILABLE`.
+
+The unspent-output pool bounds memory. One held body keeps at most 40 MiB. A response at the 100,000-row cap of mainnet P2PKH outputs peaks at about 34 MB: 12.1 MB of node rows with 21.8 MB of decoded replies while the replies are built, then the replies with 12.1 MB of encoded message. The rest of the 40 MiB covers allocator rounding. A wallet with a few outputs keeps about a kilobyte. The pool therefore keeps at most `forwarded_utxo_response_max_concurrent` times 40 MiB, which is 2.5 GiB at the default of 64. A waiting request keeps no response body.
+
+A response slot is held through the request's node calls too, so in a burst every request past the pool's size waits for a slot. When each node call takes longer than a millisecond, the number of requests that wait more than 1 ms is the burst size minus the slots. A burst of 512 wallets that each open two `GetAddressUtxosStream` calls sends 1,024 requests at once. It queues 1,008 requests at 16 slots, 960 at the default 64, and none at 1,024, where the wait moves to the node-call budget. To serve a burst of that size without waiting at this pool, set `forwarded_utxo_response_max_concurrent` to the peak number of concurrent UTXO requests, and size the server's memory for that value times 40 MiB. A server that cannot cover that product should keep a smaller pool and accept the queueing as its memory bound. `zinder_forwarded_read_queued{kind="utxo_response"}` and `zinder_forwarded_read_wait_duration_seconds{kind="utxo_response"}` show when the pool binds.
 
 ### Verified transaction bytes
 
