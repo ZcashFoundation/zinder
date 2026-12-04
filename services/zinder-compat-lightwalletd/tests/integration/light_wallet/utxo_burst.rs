@@ -511,15 +511,17 @@ async fn stalled_upstream_node_fails_closed_at_wait_deadline_without_leaking_per
 /// Response slots of the pool before it was configurable.
 const PREVIOUS_UTXO_RESPONSE_SLOTS: u32 = 16;
 
-/// Builds a limit with `slots` unspent-output response slots, enough waiting
-/// places for every request of a burst, and no time to wait.
+/// Builds a limit with `slots` unspent-output response slots and no place to
+/// wait for one.
+///
+/// A request that would queue for a response slot is refused at once. Node
+/// calls keep their default wait and waiting places.
 fn utxo_response_slots(slots: u32) -> Result<ForwardedReadLimit> {
-    let waiters = u32::try_from(CONCURRENT_VIZOR_STREAMS)?;
     Ok(ForwardedReadLimit::new(
-        ForwardedReadConfig::resolve(Some(256), Some(0), None, None)?.resolve_response_limit(
+        ForwardedReadConfig::resolve(Some(256), None, None, None)?.resolve_response_limit(
             ForwardedResponseKind::UtxoResponse,
             Some(slots),
-            Some(waiters),
+            Some(0),
         )?,
     ))
 }
@@ -556,14 +558,12 @@ async fn open_unread_utxo_streams(
 /// Raising the response pool admits at once the streams the previous pool
 /// queued.
 ///
-/// With no time to wait, a request that would have queued for a response
-/// slot is refused at once, so the refusals count the requests that queued.
-/// The previous 16 slots queue 48 of 64 concurrent streams; 64 slots admit
+/// With no place to wait for a response slot, a request that would have
+/// queued for one is refused at once, so the refusals count the requests
+/// that queued. The previous 16 slots queue 48 of 64 concurrent streams; 64 slots admit
 /// them all without a wait, under the same node-call budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raising_the_utxo_response_pool_admits_a_burst_the_previous_pool_queued() -> Result<()> {
-    // The 256-call budget caps UTXO node calls at 64, so no request of the
-    // burst is refused for a node-call slot.
     const BURST: usize = 64;
     for (slots, queued) in [(PREVIOUS_UTXO_RESPONSE_SLOTS, BURST - 16), (64, 0)] {
         let fixture = populated_utxo_fixture_with(
@@ -586,14 +586,13 @@ const CONCURRENT_VIZOR_STREAMS: usize = 2 * 512;
 const REFUSALS_METRIC: &str = "zinder_forwarded_read_refusals_total";
 
 /// Opens a 512-wallet burst of two UTXO streams per wallet at once, keeps
-/// every admitted stream unread, and returns how many requests the
-/// unspent-output response pool refused.
+/// every admitted stream unread, and returns how many streams opened and how
+/// many requests the unspent-output response pool refused.
 ///
-/// With no time to wait, a request that would have queued for a response
-/// slot is refused at once, so the count is the requests that would have
-/// queued. Requests the node-call budget refuses carry another `kind` label
-/// and are not counted.
-async fn utxo_response_pool_refusals(slots: u32) -> Result<u64> {
+/// With no place to wait for a response slot, a request that would have
+/// queued for one is refused at once, so the refusals count the requests
+/// that would have queued. Node calls queue as usual.
+async fn utxo_response_pool_refusals(slots: u32) -> Result<(usize, u64)> {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let rendered = recorder.handle();
     let fixture =
@@ -623,8 +622,9 @@ async fn utxo_response_pool_refusals(slots: u32) -> Result<u64> {
         }
     }
     assert_eq!(unread.len(), CONCURRENT_VIZOR_STREAMS);
+    let opened = unread.iter().filter(|outcome| outcome.is_ok()).count();
     let series = format!("{REFUSALS_METRIC}{{kind=\"utxo_response\",");
-    rendered
+    let refused = rendered
         .render()
         .lines()
         .filter(|line| line.starts_with(&series))
@@ -634,8 +634,9 @@ async fn utxo_response_pool_refusals(slots: u32) -> Result<u64> {
                 .next()
                 .and_then(|count| count.parse::<u64>().ok())
                 .ok_or_else(|| eyre!("unparsed refusal series {line}"))?;
-            Ok(sum + count)
-        })
+            Ok::<_, eyre::Report>(sum + count)
+        })?;
+    Ok((opened, refused))
 }
 
 /// The Vizor 512-wallet burst that queued 1,008 of its 1,024 streams at the
@@ -643,10 +644,14 @@ async fn utxo_response_pool_refusals(slots: u32) -> Result<u64> {
 /// stream when the pool holds the whole burst.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_512_wallet_utxo_burst_queues_at_the_response_pool_only_below_its_size() -> Result<()> {
-    let burst = u64::try_from(CONCURRENT_VIZOR_STREAMS)?;
-    let previous = utxo_response_pool_refusals(PREVIOUS_UTXO_RESPONSE_SLOTS).await?;
-    assert_eq!(previous, burst - u64::from(PREVIOUS_UTXO_RESPONSE_SLOTS));
-    let whole_burst = utxo_response_pool_refusals(u32::try_from(burst)?).await?;
-    assert_eq!(whole_burst, 0, "{previous} queued at 16 slots");
+    let burst = CONCURRENT_VIZOR_STREAMS;
+    let previous = usize::try_from(PREVIOUS_UTXO_RESPONSE_SLOTS)?;
+    let (opened, refused) = utxo_response_pool_refusals(PREVIOUS_UTXO_RESPONSE_SLOTS).await?;
+    assert_eq!(
+        (opened, refused),
+        (previous, u64::try_from(burst - previous)?)
+    );
+    let (opened, refused) = utxo_response_pool_refusals(u32::try_from(burst)?).await?;
+    assert_eq!((opened, refused), (burst, 0));
     Ok(())
 }
