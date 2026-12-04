@@ -1,5 +1,5 @@
 kind: changed
-body: Light-wallet operators can size the pools that hold `GetAddressUtxos` responses and address-history streams with `compat.forwarded_utxo_response_max_concurrent`, `compat.forwarded_utxo_response_max_waiters`, `compat.forwarded_history_stream_max_concurrent`, and `compat.forwarded_history_stream_max_waiters`, or their `ZINDER_COMPAT__*` variables. Up to 64 UTXO responses are now held at once by default instead of 16, so wallet bursts queue less, and each held response keeps at most 40 MiB.
+body: Light-wallet operators can size the pools that hold `GetAddressUtxos` responses and address-history streams with `compat.forwarded_utxo_response_max_concurrent`, `compat.forwarded_utxo_response_max_waiters`, `compat.forwarded_history_stream_max_concurrent`, and `compat.forwarded_history_stream_max_waiters`, or their `ZINDER_COMPAT__*` variables. Up to 64 UTXO responses are now held at once by default instead of 16, so wallet bursts queue less. Each decoded response keeps at most 40 MiB; see the lightwalletd compatibility reference before raising the pool.
 time: 2026-12-04T20:00:00.000000000Z
 custom:
     Bump: minor
