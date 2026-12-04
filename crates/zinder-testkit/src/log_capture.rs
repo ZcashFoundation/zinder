@@ -144,16 +144,36 @@ impl LogCapture {
         }
     }
 
+    /// Like [`Self::unscoped`], but [`Self::dispatch`] also feeds `beside`,
+    /// so a test can capture what a listener records while another layer,
+    /// such as an OpenTelemetry layer, sees the same spans.
+    pub fn unscoped_beside<L>(beside: L) -> Self
+    where
+        L: Layer<Registry> + Send + Sync + 'static,
+    {
+        Self::build_with(None, |capture| {
+            Dispatch::new(Registry::default().with(beside).with(capture))
+        })
+    }
+
     fn build(target_filter: Option<String>) -> Self {
+        Self::build_with(target_filter, |capture| {
+            Dispatch::new(Registry::default().with(capture))
+        })
+    }
+
+    fn build_with(
+        target_filter: Option<String>,
+        dispatch: impl FnOnce(CaptureLayer) -> Dispatch,
+    ) -> Self {
         let events: Arc<Mutex<Vec<CapturedEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let spans: Arc<Mutex<Vec<CapturedSpan>>> = Arc::new(Mutex::new(Vec::new()));
-        let layer = CaptureLayer {
+        let dispatch = dispatch(CaptureLayer {
             events: Arc::clone(&events),
             spans: Arc::clone(&spans),
             open_spans: Mutex::new(HashMap::new()),
             target_filter: target_filter.clone(),
-        };
-        let dispatch = Dispatch::new(Registry::default().with(layer));
+        });
         Self {
             events,
             spans,

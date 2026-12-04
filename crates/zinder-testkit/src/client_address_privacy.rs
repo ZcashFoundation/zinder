@@ -25,6 +25,8 @@ use http::HeaderValue;
 use hyper_util::rt::TokioIo;
 use metrics::LocalRecorderGuard;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use parking_lot::Mutex;
 use tokio::{io::AsyncWriteExt as _, net::TcpStream, process::Command, runtime::Runtime};
 use tonic::{
@@ -32,6 +34,7 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 use tracing::{Level, subscriber::DefaultGuard};
+use tracing_subscriber::{Layer, Registry, filter::filter_fn};
 
 use crate::LogCapture;
 
@@ -52,9 +55,17 @@ const TRACE_EXPORT_CHILD_ENV: &str = "ZINDER_TEST_TRACE_EXPORT_CHILD";
 /// reach only the capture.
 const UNREACHABLE_OTLP_ENDPOINT: &str = "http://127.0.0.1:9";
 
+/// The target of the spans that Zinder exports as traces, which are the only
+/// spans the production OpenTelemetry layer sees.
+const TRACE_TARGET: &str = "zinder::trace";
+
 /// The span a public listener opens for each wallet RPC while trace export is
 /// on.
 const WALLET_REQUEST_SPAN: &str = "wallet.request";
+
+/// The span a public listener opens around an upstream node call within a
+/// sampled `wallet.request` trace.
+const NODE_RPC_SPAN: &str = "node.rpc";
 
 thread_local! {
     static SERVER_THREAD_CAPTURE: RefCell<Option<(DefaultGuard, LocalRecorderGuard<'static>)>> =
@@ -73,11 +84,16 @@ impl CapturingServerRuntime {
     /// Builds a multi-threaded runtime that records every tracing event,
     /// span, and metric of its threads.
     ///
+    /// The threads also run an OpenTelemetry layer that samples every trace,
+    /// as a sampling rate of 1 does in production, so the spans a sampled
+    /// trace adds, such as `node.rpc`, reach the capture too. The layer
+    /// exports nothing.
+    ///
     /// # Errors
     ///
     /// Returns an error when the runtime cannot be built.
     pub fn start() -> Result<Self> {
-        let log = LogCapture::unscoped();
+        let log = LogCapture::unscoped_beside(sampling_trace_layer());
         // A thread's local recorder must outlive the thread, so each runtime
         // leaks one small recorder.
         let recorder: &'static PrometheusRecorder =
@@ -229,6 +245,22 @@ impl CapturingServerRuntime {
         Ok(())
     }
 
+    /// Fails unless the listener opened a `node.rpc` span, so the field
+    /// checks cover the upstream node call of a sampled trace and not only
+    /// the spans around it.
+    ///
+    /// # Errors
+    ///
+    /// Names the spans that were captured instead.
+    pub fn check_node_rpc_span(&self) -> Result<()> {
+        let spans = self.log.spans();
+        if !spans.iter().any(|span| span.name == NODE_RPC_SPAN) {
+            let names: BTreeSet<&str> = spans.iter().map(|span| span.name.as_str()).collect();
+            bail!("no {NODE_RPC_SPAN} span was captured; captured {names:?}");
+        }
+        Ok(())
+    }
+
     /// Every captured event and span at `minimum` or above, as a description
     /// and each value recorded on its fields. A span field contributes every
     /// value it held, not only the last one.
@@ -269,6 +301,19 @@ impl CapturingServerRuntime {
             });
         events.chain(spans).collect()
     }
+}
+
+/// An OpenTelemetry layer that sees the `zinder::trace` spans, as the
+/// production layer does, and samples every trace without exporting it.
+fn sampling_trace_layer() -> impl Layer<Registry> + Send + Sync + 'static {
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOn)
+        .build();
+    tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("zinder-testkit"))
+        .with_filter(filter_fn(|metadata| {
+            metadata.is_span() && metadata.target() == TRACE_TARGET
+        }))
 }
 
 impl Drop for CapturingServerRuntime {
