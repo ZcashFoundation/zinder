@@ -33,9 +33,9 @@ const CREDENTIAL_KEYS: &[&str] = &[
 /// `Authorization: Basic dXNlcjpwYXNz`.
 const HEADER_CREDENTIAL_KEYS: &[&str] = &["authorization", "cookie"];
 
-/// Shortest word after `Bearer` that is treated as a token, so prose such as
-/// "bearer token rejected" stays readable.
-const MIN_BEARER_TOKEN_CHARS: usize = 16;
+/// Words that follow "bearer" in prose rather than in a credential, such as
+/// "bearer token must not be empty".
+const BEARER_PROSE_WORDS: &[&str] = &["token", "tokens"];
 
 /// Longest gRPC status message or transport detail, in bytes, kept from a node.
 const STATUS_DETAIL_MAX_BYTES: usize = 256;
@@ -93,9 +93,11 @@ fn redact_urls(text: &str) -> String {
             .rev()
             .find(|(_, ch)| !is_scheme_char(*ch))
             .map_or(0, |(index, ch)| index + ch.len_utf8());
-        let url_end = after_separator
-            .find(is_url_terminator)
-            .map_or(rest.len(), |offset| separator + offset);
+        let opening_quote = before[..scheme_start]
+            .chars()
+            .next_back()
+            .filter(|ch| matches!(ch, '"' | '\'' | '`'));
+        let url_end = separator + url_len(after_separator, opening_quote);
         let (prefix, url) = before.split_at(scheme_start);
         redacted.push_str(prefix);
         redacted.push_str(&redact_endpoint_url(&format!(
@@ -112,8 +114,40 @@ const fn is_scheme_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')
 }
 
-fn is_url_terminator(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>')
+/// Returns the length of the URL that starts with `://` in `after_scheme`.
+///
+/// User information may contain an apostrophe, so an authority that holds an
+/// `@` runs to that `@` and the host after it, even past the quote that opened
+/// the URL. Otherwise that quote ends the URL, so a separately quoted URL
+/// keeps the text after it.
+fn url_len(after_scheme: &str, opening_quote: Option<char>) -> usize {
+    const SEPARATOR_LEN: usize = "://".len();
+    let authority = &after_scheme[SEPARATOR_LEN..];
+    let candidate_len = authority
+        .find(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '`' | '<' | '>' | '/' | '?' | '#')
+        })
+        .unwrap_or(authority.len());
+    let candidate = &authority[..candidate_len];
+    let authority_len = if candidate.contains('@') {
+        candidate
+            .strip_suffix(|ch: char| Some(ch) == opening_quote)
+            .map_or(candidate_len, str::len)
+    } else {
+        opening_quote
+            .and_then(|quote| candidate.find(quote))
+            .unwrap_or(candidate_len)
+    };
+    if authority_len < candidate_len {
+        return SEPARATOR_LEN + authority_len;
+    }
+    let tail = &authority[authority_len..];
+    let tail_len = tail
+        .find(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '`' | '<' | '>') || Some(ch) == opening_quote
+        })
+        .unwrap_or(tail.len());
+    SEPARATOR_LEN + authority_len + tail_len
 }
 
 fn redact_credential_values(text: &str) -> String {
@@ -153,12 +187,10 @@ fn credential_value(text: &str, key: Range<usize>) -> Option<Range<usize>> {
         .chars()
         .next_back()
         .filter(|ch| matches!(ch, '"' | '\''));
-    let mut rest = &text[key.end..];
-    let quoted_key = key_quote.is_some_and(|quote| rest.starts_with(quote));
-    if quoted_key {
-        rest = &rest[1..];
-    }
-    rest = rest.trim_start_matches(' ');
+    let after_key = &text[key.end..];
+    let closed_key = key_quote.and_then(|quote| strip_quote(after_key, quote));
+    let quoted_key = closed_key.is_some();
+    let rest = closed_key.unwrap_or(after_key).trim_start_matches(' ');
     let after_separator = match rest.chars().next() {
         Some('=') => &rest[1..],
         Some(':') if quoted_key || header_style => &rest[1..],
@@ -166,25 +198,70 @@ fn credential_value(text: &str, key: Range<usize>) -> Option<Range<usize>> {
     };
     let value_text = after_separator.trim_start_matches(' ');
     let value_start = text.len() - value_text.len();
-    let credential = match value_text.chars().next() {
-        Some(quote @ ('"' | '\'')) => {
-            let inner = &value_text[1..];
-            let inner_start = value_start + 1;
-            inner_start
-                ..inner
-                    .find(quote)
-                    .map_or(text.len(), |end| inner_start + end)
-        }
-        Some(_) => {
+    let credential = opening_delimiter(value_text).map_or_else(
+        || {
             let terminator = |ch: char| is_value_terminator(ch, header_style);
             value_start
                 ..value_text
                     .find(terminator)
                     .map_or(text.len(), |end| value_start + end)
-        }
-        None => return None,
-    };
+        },
+        |delimiter| {
+            let inner_start = value_start + delimiter.len();
+            inner_start
+                ..closing_delimiter(&text[inner_start..], delimiter)
+                    .map_or(text.len(), |end| inner_start + end)
+        },
+    );
     (!credential.is_empty()).then_some(credential)
+}
+
+/// Strips `quote` from the start of `text`, also when it is escaped as in
+/// `\"`.
+fn strip_quote(text: &str, quote: char) -> Option<&str> {
+    text.strip_prefix(quote)
+        .or_else(|| text.strip_prefix('\\')?.strip_prefix(quote))
+}
+
+/// Returns the quote that opens a quoted value, such as `"` or the escaped
+/// `\"` of a debug-formatted string.
+fn opening_delimiter(value_text: &str) -> Option<&str> {
+    let unescaped = value_text.strip_prefix('\\').unwrap_or(value_text);
+    let quote = unescaped
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '"' | '\''))?;
+    Some(&value_text[..value_text.len() - unescaped.len() + quote.len_utf8()])
+}
+
+/// Returns the offset in `inner` of the delimiter that closes a quoted value.
+///
+/// An escaped character never closes the value, and neither does a delimiter
+/// followed by anything but a separator or the end of the text. A value that
+/// cannot be told apart from what follows it is redacted to its widest end.
+fn closing_delimiter(inner: &str, delimiter: &str) -> Option<usize> {
+    let mut index = 0;
+    while let Some(rest) = inner.get(index..).filter(|rest| !rest.is_empty()) {
+        if let Some(after) = rest.strip_prefix(delimiter) {
+            if after.chars().next().is_none_or(is_closing_follower) {
+                return Some(index);
+            }
+            index += delimiter.len();
+        } else if let Some(escaped) = rest.strip_prefix('\\') {
+            index += 1 + escaped.chars().next().map_or(0, char::len_utf8);
+        } else {
+            index += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
+}
+
+fn is_closing_follower(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ',' | ';' | '&' | ')' | ']' | '}' | '"' | '\'' | '`' | '.'
+        )
 }
 
 fn is_value_terminator(ch: char, header_style: bool) -> bool {
@@ -213,7 +290,12 @@ fn redact_bearer_tokens(text: &str) -> String {
         let token_len = token_text
             .find(|ch: char| !is_token68_char(ch))
             .unwrap_or(token_text.len());
-        if token_len < MIN_BEARER_TOKEN_CHARS {
+        let token = &token_text[..token_len];
+        if token.is_empty()
+            || BEARER_PROSE_WORDS
+                .iter()
+                .any(|word| token.eq_ignore_ascii_case(word))
+        {
             continue;
         }
         redacted.push_str(&text[copied..token_start]);
@@ -331,6 +413,72 @@ mod tests {
             ),
             "upstream said: bearer [REDACTED] is expired"
         );
+    }
+
+    #[test]
+    fn a_bearer_token_of_any_length_is_redacted() {
+        for (text, expected) in [
+            (
+                "proxy rejected Bearer abc123",
+                "proxy rejected Bearer [REDACTED]",
+            ),
+            (
+                "authorization failed: bearer x",
+                "authorization failed: bearer [REDACTED]",
+            ),
+            (
+                "invalid explorer bearer token: bearer token must not be empty",
+                "invalid explorer bearer token: bearer token must not be empty",
+            ),
+        ] {
+            assert_eq!(redact_diagnostic(text, BOUND), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_credential_with_escaped_quotes_is_redacted_whole() {
+        for (text, expected) in [
+            (
+                r#"{"password":"prefix\"secret-suffix","user":"zebra"}"#,
+                r#"{"password":"[REDACTED]","user":"zebra"}"#,
+            ),
+            (
+                r#"message: "password=\"secret-suffix\" rejected""#,
+                r#"message: "password=\"[REDACTED]\" rejected""#,
+            ),
+            (
+                r#"{\"token\":\"abc\\\"secret-suffix\",\"user\":\"zebra\"}"#,
+                r#"{\"token\":\"[REDACTED]\",\"user\":\"zebra\"}"#,
+            ),
+            (
+                r#"password="ends-with-backslash\\" next"#,
+                r#"password="[REDACTED]" next"#,
+            ),
+        ] {
+            let redacted = redact_diagnostic(text, BOUND);
+            assert_eq!(redacted, expected, "{text}");
+            assert!(!redacted.contains("secret-suffix"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn a_url_password_with_an_apostrophe_is_redacted() {
+        for (text, expected) in [
+            (
+                "http://zebra:pass'word@node:8232/ refused",
+                "http://[REDACTED]@node:8232/ refused",
+            ),
+            (
+                "'http://zebra:pa'ss@node:8232' refused",
+                "'http://[REDACTED]@node:8232' refused",
+            ),
+            (
+                "'http://node:8232/rpc' and 'zebra@example.org'",
+                "'http://node:8232/rpc' and 'zebra@example.org'",
+            ),
+        ] {
+            assert_eq!(redact_diagnostic(text, BOUND), expected, "{text}");
+        }
     }
 
     #[test]
