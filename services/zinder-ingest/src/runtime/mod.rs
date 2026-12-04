@@ -1447,13 +1447,6 @@ impl NodeSource for IngestNodeEndpoint {
         }
     }
 
-    async fn fetch_build_identity(&self) -> Result<zinder_source::NodeBuildIdentity, SourceError> {
-        match self {
-            Self::ZebraJsonRpc(source) => source.fetch_build_identity().await,
-            Self::ZebraIndexerGrpc(source) => source.fetch_build_identity().await,
-        }
-    }
-
     async fn fetch_network_upgrade_activations(
         &self,
     ) -> Result<NetworkUpgradeActivations, SourceError> {

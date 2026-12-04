@@ -95,6 +95,7 @@ const STATE_GAUGE: &str = "zinder_wallet_broadcast_endpoint_state";
 /// position.
 pub struct OrderedBroadcaster<Source> {
     inner: Arc<OrderedBroadcasterInner<Source>>,
+    collect_build_identity: bool,
 }
 
 struct OrderedBroadcasterInner<Source> {
@@ -109,6 +110,7 @@ impl<Source> Clone for OrderedBroadcaster<Source> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            collect_build_identity: self.collect_build_identity,
         }
     }
 }
@@ -131,12 +133,18 @@ impl<Source> OrderedBroadcaster<Source> {
             admission: Arc::new(parking_lot::Mutex::new(None)),
         };
         Self {
+            collect_build_identity: true,
             inner: Arc::new(OrderedBroadcasterInner {
                 nodes,
                 preference,
                 verifications,
             }),
         }
+    }
+
+    pub(crate) fn without_build_identity(mut self) -> Self {
+        self.collect_build_identity = false;
+        self
     }
 
     /// Returns how many endpoints the broadcaster holds, `[node]` included.
@@ -227,11 +235,15 @@ impl<Source> OrderedBroadcaster<Source> {
         verified: bool,
         next_probe: impl std::future::Future<Output = ()>,
     ) where
-        Source: zinder_source::NodeSource,
+        Source: BroadcastNodeProbe,
     {
-        if let Some(endpoint) = self.inner.verifications.endpoints.get(position) {
+        if self.collect_build_identity
+            && let Some(endpoint) = self.inner.verifications.endpoints.get(position)
+        {
             let source = self.inner.nodes.endpoint(position).filter(|_| verified);
             endpoint.identity.refresh_until(source, next_probe).await;
+        } else {
+            next_probe.await;
         }
     }
 
@@ -1295,7 +1307,32 @@ enum LightWalletNodeVerificationSchedule {
     Verified(VerificationBasis, NetworkUpgradeActivations, Instant),
 }
 
+impl LightWalletNodeVerificationSchedule {
+    fn verifies(
+        &self,
+        basis: VerificationBasis,
+        admitted: &NetworkUpgradeActivations,
+        height: BlockHeight,
+    ) -> bool {
+        matches!(self, Self::Verified(verified_basis, activations, checked)
+            if *verified_basis == basis && checked.elapsed() < STALE_VERIFICATION_GRACE
+                && activations.preserves_through(admitted, height))
+    }
+}
+
 impl LightWalletNodeVerification {
+    pub(crate) fn verifies_reader(&self, reader: &dyn crate::CanonicalReader) -> bool {
+        let Some(admitted) = reader.network_upgrade_schedule() else {
+            return false;
+        };
+        let height = broadcast_height(reader.event_fence());
+        let basis =
+            VerificationBasis::new(Some(admitted.revision()), admitted.activations(), height);
+        self.schedule
+            .try_lock()
+            .is_ok_and(|schedule| schedule.verifies(basis, admitted.activations(), height))
+    }
+
     /// Verifies the node's capabilities and activation table against
     /// `target`, reusing a pass against the same basis for up to
     /// [`STALE_VERIFICATION_GRACE`].
@@ -1308,12 +1345,10 @@ impl LightWalletNodeVerification {
         // arriving after it can retry even while earlier waiters are draining.
         let observed_failures = self.failed_attempts.load(Ordering::Acquire);
         let mut schedule = self.schedule.lock().await;
-        if matches!(
-            &*schedule,
-            LightWalletNodeVerificationSchedule::Verified(basis, activations, checked)
-                if *basis == target.basis
-                    && checked.elapsed() < STALE_VERIFICATION_GRACE
-                    && target.agrees_with(activations)
+        if schedule.verifies(
+            target.basis,
+            &target.admitted_activations,
+            target.broadcast_height,
         ) {
             drop(schedule);
             return Ok(());

@@ -1769,18 +1769,18 @@ where
         let taddr_support = self
             .query_api
             .advertises_transparent_address_support(self.transparent_address_support);
-        let mut info = self
+        let mut lightd_info = self
             .block_methods
             .lightd_info(self.query_api.block_reads(), taddr_support)
             .await?;
         if let Some(node) = self.query_api.upstream_node_identity() {
-            info.zcashd_build = node.build;
-            info.zcashd_subversion = node.subversion;
+            lightd_info.zcashd_build = node.build;
+            lightd_info.zcashd_subversion = node.subversion;
         }
         if let Some(address) = &self.donation_address {
-            info.donation_address = address.to_string();
+            lightd_info.donation_address = address.to_string();
         }
-        Ok(Response::new(info))
+        Ok(Response::new(lightd_info))
     }
 
     async fn get_standard_fee(

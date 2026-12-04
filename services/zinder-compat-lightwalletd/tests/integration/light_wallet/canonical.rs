@@ -1521,6 +1521,40 @@ async fn lightd_info_reads_the_serving_nodes_cached_build_identity() -> Result<(
     cancel.cancel();
     light_probe.await?;
     wallet_probe.await?;
+    assert_lightd_info_hides_unverified_node(&fixture, &chain).await
+}
+
+async fn assert_lightd_info_hides_unverified_node(
+    fixture: &Fixture,
+    chain: &ChainFixture,
+) -> Result<()> {
+    let mut replacement =
+        WalletServingStoreFixture::from_chain(chain, &sample_regtest_upgrade_activations())?;
+    let old = fixture.slot.publish(Arc::new(RocksDbCanonicalReader::new(
+        replacement.take_readers()?.0,
+    )?));
+    let lightd_info = || {
+        fixture
+            .adapter
+            .get_lightd_info(Request::new(lightwalletd::Empty {}))
+    };
+    assert!(lightd_info().await?.get_ref().zcashd_build.is_empty());
+    let refused = fixture
+        .adapter
+        .get_taddress_balance(super::balance_request())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("forwarded balance accepted a conflicting schedule"))?;
+    assert!(
+        refused
+            .message()
+            .contains("node network-upgrade activations differ"),
+        "{refused}"
+    );
+    drop(fixture.slot.publish(old));
+    let lightd_info = lightd_info().await?.into_inner();
+    assert!(lightd_info.zcashd_build.is_empty());
+    assert!(lightd_info.zcashd_subversion.is_empty());
     Ok(())
 }
 

@@ -1530,27 +1530,6 @@ impl NodeSource for ZebraJsonRpcSource {
         Ok(probed_capabilities)
     }
 
-    async fn fetch_build_identity(&self) -> Result<NodeBuildIdentity, SourceError> {
-        #[derive(Deserialize)]
-        struct GetInfo {
-            build: Option<String>,
-            subversion: Option<String>,
-        }
-
-        let JsonObject(reported): JsonObject<GetInfo> = self
-            .call_with_result_shape(
-                JsonRpcMethod::GetInfo,
-                ArrayParams::new(),
-                map_node_unavailable,
-                "getinfo returned invalid build metadata",
-            )
-            .await?;
-        Ok(NodeBuildIdentity {
-            build: reported.build.unwrap_or_default(),
-            subversion: reported.subversion.unwrap_or_default(),
-        })
-    }
-
     /// Fetches the node-advertised network upgrade activations.
     ///
     /// The values come from Zebra's `getblockchaininfo.upgrades` field so
@@ -2000,6 +1979,36 @@ impl BroadcastNodeProbe for ZebraJsonRpcSource {
 
     async fn holds_block(&self, block: BlockId) -> Result<bool, SourceError> {
         Ok(self.fetch_block_hash(block.height).await? == block.hash)
+    }
+
+    async fn fetch_build_identity(&self) -> Result<NodeBuildIdentity, SourceError> {
+        #[derive(Deserialize)]
+        struct GetInfo {
+            build: Option<String>,
+            subversion: Option<String>,
+        }
+
+        // Leave time for a liveness probe waiting on the same slot.
+        let budget = (self.request_timeout / 2).min(Duration::from_secs(1));
+        let probe = self.for_readiness_probes();
+        let request = probe.call_with_result_shape(
+            JsonRpcMethod::GetInfo,
+            ArrayParams::new(),
+            map_node_unavailable,
+            "getinfo returned invalid build metadata",
+        );
+        let JsonObject(reported): JsonObject<GetInfo> = tokio::time::timeout(budget, request)
+            .await
+            .map_err(|_| SourceError::NodeUnavailable {
+                reason: "getinfo exceeded its metadata probe deadline".to_owned(),
+            })??;
+        // Zebra and zcashd limit the network user agent to 256 bytes. Bound
+        // both optional fields before retaining them for wallet responses.
+        let bounded = |field: Option<String>| field.filter(|s| s.len() <= 256).unwrap_or_default();
+        Ok(NodeBuildIdentity {
+            build: bounded(reported.build),
+            subversion: bounded(reported.subversion),
+        })
     }
 
     /// Verification calls through the readiness-probe view, whose calls use

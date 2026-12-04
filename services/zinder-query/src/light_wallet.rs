@@ -103,7 +103,10 @@ impl LightWalletNodeQuery {
     /// Returns the cached build identity of the verified forwarding node.
     #[must_use]
     pub fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
-        self.identity.get()
+        let identity = self.identity.get()?;
+        self.verification
+            .verifies_reader((self.capture)().as_ref())
+            .then_some(identity)
     }
 
     pub(crate) async fn refresh_identity_until(

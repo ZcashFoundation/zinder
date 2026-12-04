@@ -434,7 +434,7 @@ fn build_node_broadcast(
         endpoint_count = nodes.endpoint_count(),
         "transaction broadcast enabled through each node endpoint once it passes first-contact verification"
     );
-    Ok(Some(nodes))
+    Ok(Some(nodes.without_build_identity()))
 }
 
 impl From<Cli> for QueryConfigOverrides {

@@ -142,8 +142,12 @@ async fn a_failed_tip_check_never_forces_a_new_schedule_verification() -> Result
 
 #[tokio::test]
 async fn a_schedule_verification_makes_no_tip_check() -> Result<()> {
-    let (_store, target) = target()?;
-    let node = CountingNode::new(sample_regtest_upgrade_activations());
+    let schedule = sample_regtest_upgrade_activations();
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let reader = RocksDbCanonicalReader::new(store.take_readers()?.0)?;
+    let target = VerificationTarget::from_canonical(&reader)?;
+    let node = CountingNode::new(schedule);
     node.answer_tip(TipAnswer::AnotherBlock);
     let verification = LightWalletNodeVerification::default();
 
@@ -152,6 +156,10 @@ async fn a_schedule_verification_makes_no_tip_check() -> Result<()> {
             .verify_schedule_and_capabilities(&node, &target)
             .await?;
     }
+    assert!(verification.verifies_reader(&reader));
+    let in_flight = verification.schedule.lock().await;
+    assert!(!verification.verifies_reader(&reader));
+    drop(in_flight);
     assert_eq!(node.counts(), (1, 1, 0));
     Ok(())
 }

@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use parking_lot::RwLock;
-use zinder_source::{NodeBuildIdentity, NodeSource};
+use zinder_source::{BroadcastNodeProbe, NodeBuildIdentity};
 
 #[derive(Default)]
 pub(crate) struct CachedNodeIdentity(RwLock<Option<NodeBuildIdentity>>);
@@ -17,7 +17,7 @@ impl CachedNodeIdentity {
     /// to the next verification, and an unavailable endpoint loses its identity.
     pub(crate) async fn refresh_until(
         &self,
-        source: Option<&impl NodeSource>,
+        source: Option<&impl BroadcastNodeProbe>,
         next_probe: impl Future<Output = ()>,
     ) {
         let mut next_probe = std::pin::pin!(next_probe);

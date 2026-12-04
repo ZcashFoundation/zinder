@@ -64,12 +64,6 @@ pub trait NodeSource: Send + Sync + 'static {
         Ok(self.capabilities())
     }
 
-    /// Fetches this endpoint's build and user agent. Sources without
-    /// identity metadata return empty fields.
-    async fn fetch_build_identity(&self) -> Result<NodeBuildIdentity, SourceError> {
-        Ok(NodeBuildIdentity::default())
-    }
-
     /// Fetches the network upgrade activations the node advertises.
     ///
     /// Custom Testnet and Regtest schedules stay node-owned, so the canonical
@@ -313,6 +307,12 @@ pub trait NodeSource: Send + Sync + 'static {
 /// serves, and the endpoint's best chain must hold the reader's tip block.
 #[async_trait]
 pub trait BroadcastNodeProbe: Send + Sync + 'static {
+    /// Fetches this endpoint's build and user agent. Sources without
+    /// identity metadata return empty fields.
+    async fn fetch_build_identity(&self) -> Result<NodeBuildIdentity, SourceError> {
+        Ok(NodeBuildIdentity::default())
+    }
+
     /// Lists the methods the endpoint advertises.
     async fn probe_capabilities(&self) -> Result<NodeCapabilities, SourceError>;
 

@@ -373,8 +373,8 @@ async fn assert_donation_without_node_identity(
         .await?
         .into_inner();
     assert_eq!(lightd_info.donation_address, donation_address);
-    assert!(lightd_info.zcashd_build.is_empty());
-    assert!(lightd_info.zcashd_subversion.is_empty());
+    assert_eq!(lightd_info.zcashd_build, "");
+    assert_eq!(lightd_info.zcashd_subversion, "");
     Ok(())
 }
 
