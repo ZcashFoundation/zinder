@@ -8,11 +8,11 @@
 //!
 //! ## Posture
 //!
-//! - **Source-shaped errors** (every variant of [`SourceError`]) are
-//!   recoverable. The loop drains readiness with operator-actionable
-//!   detail, backs off according to the failure class, and continues. A
-//!   classification scheme that puts unknown upstream failures into a
-//!   process-exit path is fragile by construction.
+//! - **Source-shaped errors** (every variant of [`SourceError`], bare or in
+//!   [`IngestError::SourceRequestFailed`]) are recoverable. The loop drains
+//!   readiness with operator-actionable detail, backs off according to the
+//!   failure class, and continues. A classification scheme that puts unknown
+//!   upstream failures into a process-exit path is fragile by construction.
 //! - **Source-retry-budget exhaustion** and **per-call deadline
 //!   exhaustion** ([`IngestError::SourceRetryBudgetExceeded`],
 //!   [`IngestError::SourceRetryDeadlineExceeded`]) are recoverable; the
@@ -159,14 +159,8 @@ pub(crate) fn decide_recovery(
     backoff: SourceRecoveryBackoff,
 ) -> SourceRecoveryDecision {
     match error {
-        IngestError::Source(source) => {
-            let class = source.upstream_classification();
-            SourceRecoveryDecision::Recover {
-                failure_class: class,
-                last_reason: sanitize_reason(source),
-                backoff: backoff.for_class(class),
-            }
-        }
+        IngestError::Source(source) => recover_from_source(source, backoff),
+        IngestError::SourceRequestFailed { source, .. } => recover_from_source(source, backoff),
         IngestError::SourceRetryBudgetExceeded { operation, .. }
         | IngestError::SourceRetryDeadlineExceeded { operation, .. } => {
             SourceRecoveryDecision::Recover {
@@ -182,6 +176,18 @@ pub(crate) fn decide_recovery(
         | IngestError::CanonicalBlockConstruction(_)
         | IngestError::BlockingTaskFailed { .. }
         | IngestError::SourceSegmentFetchTaskStopped { .. } => SourceRecoveryDecision::Exit,
+    }
+}
+
+fn recover_from_source(
+    source: &SourceError,
+    backoff: SourceRecoveryBackoff,
+) -> SourceRecoveryDecision {
+    let class = source.upstream_classification();
+    SourceRecoveryDecision::Recover {
+        failure_class: class,
+        last_reason: sanitize_reason(source),
+        backoff: backoff.for_class(class),
     }
 }
 
@@ -323,7 +329,10 @@ mod tests {
     fn retry_exhaustion_is_recoverable() {
         let error = IngestError::SourceRetryDeadlineExceeded {
             operation: "fetch_block at height 1234".to_owned(),
-            reason: "transient timeout".to_owned(),
+            attempts: 5,
+            source: Box::new(SourceError::NodeUnavailable {
+                reason: "transient timeout".to_owned(),
+            }),
         };
         let decision = decide_recovery(&error, SourceRecoveryBackoff::FAST_FOR_TESTS);
         let SourceRecoveryDecision::Recover {

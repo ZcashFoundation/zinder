@@ -65,12 +65,29 @@ pub enum IngestError {
     },
 
     /// Retryable node failures outlasted the per-block fetch deadline.
-    #[error("ingest source retry deadline exceeded during {operation}: {reason}")]
+    #[error(
+        "ingest source retry deadline exceeded during {operation} after {attempts} attempts: {source}"
+    )]
     SourceRetryDeadlineExceeded {
         /// Source operation being retried.
         operation: String,
-        /// Last retryable failure reason.
-        reason: String,
+        /// Requests issued, including the last failed one.
+        attempts: u32,
+        /// Last retryable failure.
+        #[source]
+        source: Box<SourceError>,
+    },
+
+    /// A source request failed with an error that retrying it cannot fix.
+    #[error("ingest source request failed during {operation} on attempt {attempt}: {source}")]
+    SourceRequestFailed {
+        /// Source operation that failed.
+        operation: String,
+        /// Attempt that failed. Earlier attempts failed with retryable errors.
+        attempt: u32,
+        /// Failure that stopped the request.
+        #[source]
+        source: Box<SourceError>,
     },
 
     /// Node source failed.
@@ -128,7 +145,15 @@ where
     let started_at = Instant::now();
     let operation = limits.cursor.next_connected_height().map_or_else(
         || "fetch source chain segment after cursor".to_owned(),
-        |height| format!("fetch source chain segment from height {}", height.value()),
+        |first_height| {
+            let last_height = first_height
+                .value()
+                .saturating_add(limits.max_connected_blocks.get() - 1);
+            format!(
+                "fetch source chain segment for heights {} through {last_height}",
+                first_height.value()
+            )
+        },
     );
     let _active = SourceFetchActiveGauge::enter("fetch_chain_segment");
     let source_outcome = retry_source_request(
@@ -192,12 +217,14 @@ where
                 if attempt >= FETCH_RETRY_MAX_ATTEMPTS
                     || started_at.elapsed().saturating_add(next_backoff) > deadline
                 {
+                    let exhausted_class = Some(error.upstream_classification());
                     return Err(SourceRetryFailure {
                         error: IngestError::SourceRetryDeadlineExceeded {
                             operation,
-                            reason: error.to_string(),
+                            attempts: attempt,
+                            source: Box::new(error),
                         },
-                        exhausted_class: Some(error.upstream_classification()),
+                        exhausted_class,
                     });
                 }
 
@@ -205,7 +232,14 @@ where
                 next_backoff = next_fetch_retry_backoff(next_backoff);
                 attempt = attempt.saturating_add(1);
             }
-            Err(error) => return Err(IngestError::Source(error).into()),
+            Err(error) => {
+                return Err(IngestError::SourceRequestFailed {
+                    operation,
+                    attempt,
+                    source: Box::new(error),
+                }
+                .into());
+            }
         }
     }
 }
@@ -308,7 +342,7 @@ pub(crate) fn ingest_error_class(error: Option<&IngestError>) -> &'static str {
         }
         Some(IngestError::SourceRetryBudgetExceeded { .. }) => "source_retry_budget_exceeded",
         Some(IngestError::SourceRetryDeadlineExceeded { .. }) => "source_retry_deadline_exceeded",
-        Some(IngestError::Source(_)) => "source",
+        Some(IngestError::Source(_) | IngestError::SourceRequestFailed { .. }) => "source",
         Some(IngestError::CanonicalBlockConstruction(_)) => "canonical_block_construction",
         Some(IngestError::CanonicalStore(_)) => "canonical_store",
         Some(IngestError::BlockingTaskFailed { .. }) => "blocking_task_failed",
@@ -325,4 +359,88 @@ fn usize_to_u32_saturating(amount: usize) -> u32 {
 )]
 fn u64_to_f64(sample: u64) -> f64 {
     sample as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use zinder_source::{SourceError, SourceFailureClass};
+
+    use super::{IngestError, IngestRetryState, SourceRetryFailure, retry_source_request};
+
+    fn connection_reset() -> SourceError {
+        SourceError::NodeUnavailable {
+            reason: "connection reset by peer".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_names_its_operation_and_failed_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut replies = [
+            Err(connection_reset()),
+            Err(SourceError::SourceProtocolMismatch {
+                reason: "bad block metadata",
+            }),
+        ]
+        .into_iter();
+
+        let outcome = retry_source_request(
+            "fetch_block",
+            "fetch block at height 7".to_owned(),
+            Duration::from_secs(1),
+            &mut IngestRetryState::default(),
+            || std::future::ready(replies.next().unwrap_or(Ok(()))),
+        )
+        .await;
+
+        let Err(SourceRetryFailure {
+            error,
+            exhausted_class: None,
+        }) = outcome
+        else {
+            return Err(
+                "a protocol mismatch must stop the request without exhausting retries".into(),
+            );
+        };
+        assert!(matches!(
+            &error,
+            IngestError::SourceRequestFailed { attempt: 2, source, .. }
+                if matches!(**source, SourceError::SourceProtocolMismatch { .. })
+        ));
+        assert_eq!(
+            error.to_string(),
+            "ingest source request failed during fetch block at height 7 on attempt 2: \
+             source protocol mismatch: bad block metadata"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_request_names_its_attempts_and_last_cause()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let outcome = retry_source_request(
+            "fetch_block",
+            "fetch block at height 7".to_owned(),
+            Duration::from_secs(1),
+            &mut IngestRetryState::default(),
+            || std::future::ready(Err::<(), _>(connection_reset())),
+        )
+        .await;
+
+        let Err(SourceRetryFailure {
+            error,
+            exhausted_class: Some(SourceFailureClass::NodeUnreachable),
+        }) = outcome
+        else {
+            return Err("a transport failure on every attempt must exhaust retries".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            "ingest source retry deadline exceeded during fetch block at height 7 after 5 \
+             attempts: upstream node is unavailable: connection reset by peer"
+        );
+        Ok(())
+    }
 }

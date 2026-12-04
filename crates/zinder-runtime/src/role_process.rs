@@ -2,6 +2,7 @@
 //! for every Zinder service role.
 
 use std::{
+    error::Error,
     ffi::OsString,
     fmt::Display,
     future::Future,
@@ -12,10 +13,10 @@ use std::{
 use clap::Parser;
 
 use crate::{
-    MergedConfig, OpsHealthcheckArgs, RuntimeService, StartupPhase, TracingSubscriberError,
-    host_cpu_meets_compiled_baseline, host_cpu_meets_pasta_backend_baseline,
-    install_runtime_tracing_from_sources, install_tracing_subscriber,
-    section_defaults::default_ops_listen_addr,
+    ErrorChain, MergedConfig, OpsHealthcheckArgs, RuntimeService, StartupPhase,
+    TracingSubscriberError, host_cpu_meets_compiled_baseline,
+    host_cpu_meets_pasta_backend_baseline, install_runtime_tracing_from_sources,
+    install_tracing_subscriber, section_defaults::default_ops_listen_addr,
 };
 
 /// Action selected after parsing a role's command-line arguments.
@@ -62,7 +63,7 @@ pub trait RoleProcess: Sized {
     /// Optional non-serving subcommand payload (`()` when unused).
     type Subcommand;
     /// Role-specific configuration or runtime error type.
-    type Error: Display;
+    type Error: Error + 'static;
 
     /// Which [`RuntimeService`] this role represents.
     const SERVICE: RuntimeService;
@@ -227,7 +228,11 @@ pub fn emit_tracing_subscriber_error(
 
 /// Logs a fatal role runtime failure on that role's structured tracing target
 /// and returns [`ExitCode::FAILURE`].
-pub fn emit_runtime_error(service: RuntimeService, error: &dyn Display) -> ExitCode {
+///
+/// The `error` field renders the failure with every cause in its source chain,
+/// as [`ErrorChain`] describes.
+pub fn emit_runtime_error(service: RuntimeService, error: &(dyn Error + 'static)) -> ExitCode {
+    let error = ErrorChain(error);
     match service {
         RuntimeService::Ingest => tracing::error!(
             target: "zinder::ingest",
@@ -279,7 +284,7 @@ pub fn emit_runtime_error(service: RuntimeService, error: &dyn Display) -> ExitC
     clippy::print_stdout,
     reason = "--print-config is a structured TOML data dump, not a log event"
 )]
-fn emit_rendered_config<E: Display>(
+fn emit_rendered_config<E: Error + 'static>(
     service: RuntimeService,
     outcome: Result<String, E>,
 ) -> ExitCode {
@@ -289,5 +294,41 @@ fn emit_rendered_config<E: Display>(
             ExitCode::SUCCESS
         }
         Err(error) => emit_runtime_error(service, &error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::ExitCode;
+
+    use thiserror::Error;
+    use zinder_testkit::LogCapture;
+
+    use super::emit_runtime_error;
+    use crate::RuntimeService;
+
+    #[derive(Debug, Error)]
+    #[error("broken pipe")]
+    struct Transport;
+
+    #[derive(Debug, Error)]
+    #[error("wallet projection failed")]
+    struct Projection(#[source] Transport);
+
+    #[test]
+    fn the_fatal_event_carries_the_error_with_its_causes() {
+        let capture = LogCapture::install_for_target("zinder::projector");
+
+        let exit = emit_runtime_error(RuntimeService::Projector, &Projection(Transport));
+
+        assert_eq!(exit, ExitCode::FAILURE);
+        let events = capture.events();
+        let fatal = events
+            .iter()
+            .find(|event| event.field("event") == Some("projector_run_failed"));
+        assert_eq!(
+            fatal.and_then(|event| event.field("error")),
+            Some("wallet projection failed: broken pipe")
+        );
     }
 }

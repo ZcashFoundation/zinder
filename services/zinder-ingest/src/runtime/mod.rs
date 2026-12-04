@@ -213,7 +213,10 @@ impl RoleProcess for IngestRole {
                 match Box::pin(edge_snapshot::run(command, config_path, overrides)).await {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
-                        tracing::error!(%error, "edge snapshot command failed");
+                        tracing::error!(
+                            error = %zinder_runtime::ErrorChain(&error),
+                            "edge snapshot command failed"
+                        );
                         ExitCode::FAILURE
                     }
                 }

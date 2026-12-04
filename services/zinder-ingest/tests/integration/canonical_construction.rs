@@ -424,8 +424,16 @@ async fn construction_stops_when_the_build_tip_left_the_node_best_chain()
         matches!(
             &error,
             CanonicalConstructionError::Source {
-                source: IngestError::Source(SourceError::BlockReorgDuringFetch { height, .. }),
-            } if *height == fixed_tip.height
+                source: IngestError::SourceRequestFailed {
+                    operation,
+                    source,
+                    ..
+                },
+            } if operation == "fetch fixed-tip checkpoint"
+                && matches!(
+                    source.as_ref(),
+                    SourceError::BlockReorgDuringFetch { height, .. } if *height == fixed_tip.height
+                )
         ),
         "{error}"
     );

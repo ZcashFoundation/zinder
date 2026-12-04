@@ -156,20 +156,6 @@ pub struct ProjectorConfigOverrides {
     pub ops_listen_addr: Option<SocketAddr>,
 }
 
-fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut rendered = error.to_string();
-    let mut nested = error.source();
-    while let Some(cause) = nested {
-        let cause_text = cause.to_string();
-        if !cause_text.is_empty() && !rendered.contains(&cause_text) {
-            rendered.push_str(": ");
-            rendered.push_str(&cause_text);
-        }
-        nested = cause.source();
-    }
-    rendered
-}
-
 /// Startup or runtime error surfaced by the projector runtime.
 #[derive(Debug, Error)]
 pub enum ProjectorError {
@@ -194,7 +180,7 @@ pub enum ProjectorError {
     /// Opening the canonical secondary store against the canonical primary failed.
     #[error(
         "could not open canonical secondary at {secondary_path:?} against canonical primary {primary_path:?}: {}",
-        format_error_chain(source)
+        zinder_runtime::ErrorChain(source)
     )]
     CanonicalSecondaryOpen {
         /// Configured `storage.path` directory.
