@@ -316,6 +316,10 @@ where
         self.active().fetch_network_upgrade_activations().await
     }
 
+    async fn fetch_build_identity(&self) -> Result<crate::NodeBuildIdentity, SourceError> {
+        self.active().fetch_build_identity().await
+    }
+
     async fn fetch_storage_mode(&self) -> Result<NodeStorageMode, SourceError> {
         self.active().fetch_storage_mode().await
     }

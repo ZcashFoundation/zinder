@@ -221,6 +221,20 @@ impl<Source> OrderedBroadcaster<Source> {
         self.prefer(position, PassOver::NodeUnreachable);
     }
 
+    pub(crate) async fn refresh_node_identity_until(
+        &self,
+        position: usize,
+        verified: bool,
+        next_probe: impl std::future::Future<Output = ()>,
+    ) where
+        Source: zinder_source::NodeSource,
+    {
+        if let Some(endpoint) = self.inner.verifications.endpoints.get(position) {
+            let source = self.inner.nodes.endpoint(position).filter(|_| verified);
+            endpoint.identity.refresh_until(source, next_probe).await;
+        }
+    }
+
     pub(crate) fn verifications(&self) -> EndpointVerifications {
         self.inner.verifications.clone()
     }
@@ -642,6 +656,13 @@ impl EndpointVerifications {
             .find_map(|position| self.verified_capabilities_at(position))
     }
 
+    pub(crate) fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        let position = self
+            .preference_order()
+            .find(|&position| self.is_verified(position))?;
+        self.endpoints.get(position)?.identity.get()
+    }
+
     fn verified_capabilities_at(&self, position: usize) -> Option<UpstreamNodeCapabilities> {
         // Held through the state load: `track` and `record` take the same
         // lock, so the check never pairs a superseded schedule with a
@@ -718,6 +739,7 @@ impl EndpointVerifications {
 /// The verification of one endpoint.
 struct EndpointVerification {
     position: usize,
+    identity: crate::node_identity::CachedNodeIdentity,
     /// Held while a verification runs, so concurrent callers share it.
     attempt: Mutex<()>,
     state: ArcSwap<VerificationState>,
@@ -796,6 +818,7 @@ impl EndpointVerification {
             position,
             attempt: Mutex::new(()),
             state: ArcSwap::from_pointee(VerificationState::Unchecked),
+            identity: crate::node_identity::CachedNodeIdentity::default(),
         };
         verification.record_state_gauge(VerificationState::Unchecked.label());
         verification

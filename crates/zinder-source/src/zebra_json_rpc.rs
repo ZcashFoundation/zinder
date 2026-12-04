@@ -37,10 +37,10 @@ use zinder_core::{
 use crate::{
     BroadcastNodeProbe, CookieSource, CookieSourceError, DEFAULT_NODE_MAX_CONCURRENT_REQUESTS,
     JsonRpcMempoolSource, JsonRpcMempoolSourceOptions, MempoolSource, MempoolSourceAdmissionLimits,
-    MempoolSourceFactory, NodeAuth, NodeCapabilities, NodeCapability, NodeHealthConfig, NodeSource,
-    NodeStorageMode, NodeTarget, ResilientClient, SourceBlock, SourceChainSegment,
-    SourceChainSegmentLimits, SourceChainSegmentStats, SourceChainUpdate, SourceError,
-    SourceSubtreeRoot, SourceSubtreeRoots, SourceTransparentAddressBalance,
+    MempoolSourceFactory, NodeAuth, NodeBuildIdentity, NodeCapabilities, NodeCapability,
+    NodeHealthConfig, NodeSource, NodeStorageMode, NodeTarget, ResilientClient, SourceBlock,
+    SourceChainSegment, SourceChainSegmentLimits, SourceChainSegmentStats, SourceChainUpdate,
+    SourceError, SourceSubtreeRoot, SourceSubtreeRoots, SourceTransparentAddressBalance,
     SourceTransparentUnspentOutput, SourceTransparentUtxoPage, TransactionBroadcaster,
     TransparentAddressLookup, TransparentAddressRowLimit,
     UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
@@ -176,6 +176,7 @@ enum JsonRpcMethod {
     GetBlockValuePools,
     GetBlockchainInfo,
     GetBlockHash,
+    GetInfo,
     GetRawMempool,
     GetRawTransaction,
     GetStandardFee,
@@ -188,7 +189,7 @@ enum JsonRpcMethod {
 
 impl JsonRpcMethod {
     #[cfg(test)]
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::BatchGetblock,
         Self::GetAddressBalance,
         Self::GetAddressTxids,
@@ -197,6 +198,7 @@ impl JsonRpcMethod {
         Self::GetBlock,
         Self::GetBlockchainInfo,
         Self::GetBlockHash,
+        Self::GetInfo,
         Self::GetRawMempool,
         Self::GetRawTransaction,
         Self::GetStandardFee,
@@ -216,6 +218,7 @@ impl JsonRpcMethod {
             Self::GetBlock | Self::GetBlockValuePools => "getblock",
             Self::GetBlockchainInfo => "getblockchaininfo",
             Self::GetBlockHash => "getblockhash",
+            Self::GetInfo => "getinfo",
             Self::GetRawMempool => "getrawmempool",
             Self::GetRawTransaction => "getrawtransaction",
             Self::GetStandardFee => "getstandardfee",
@@ -250,6 +253,7 @@ const KNOWN_JSON_RPC_METHODS: &[&str] = &[
     JsonRpcMethod::GetBlock.as_str(),
     JsonRpcMethod::GetBlockchainInfo.as_str(),
     JsonRpcMethod::GetBlockHash.as_str(),
+    JsonRpcMethod::GetInfo.as_str(),
     JsonRpcMethod::GetRawMempool.as_str(),
     JsonRpcMethod::GetRawTransaction.as_str(),
     JsonRpcMethod::GetStandardFee.as_str(),
@@ -1524,6 +1528,27 @@ impl NodeSource for ZebraJsonRpcSource {
             with_readiness_probe_capability(json_rpc_capabilities, self.ready_endpoint.is_some());
         *self.cached_capabilities.lock() = probed_capabilities;
         Ok(probed_capabilities)
+    }
+
+    async fn fetch_build_identity(&self) -> Result<NodeBuildIdentity, SourceError> {
+        #[derive(Deserialize)]
+        struct GetInfo {
+            build: Option<String>,
+            subversion: Option<String>,
+        }
+
+        let JsonObject(reported): JsonObject<GetInfo> = self
+            .call_with_result_shape(
+                JsonRpcMethod::GetInfo,
+                ArrayParams::new(),
+                map_node_unavailable,
+                "getinfo returned invalid build metadata",
+            )
+            .await?;
+        Ok(NodeBuildIdentity {
+            build: reported.build.unwrap_or_default(),
+            subversion: reported.subversion.unwrap_or_default(),
+        })
     }
 
     /// Fetches the node-advertised network upgrade activations.

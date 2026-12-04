@@ -253,6 +253,7 @@ async fn a_cancelled_tip_check_leaves_no_running_call_behind() -> Result<()> {
 /// shared call slot of a source.
 struct SaturableNode {
     server: zinder_testkit::JsonRpcTestServer,
+    build: Arc<parking_lot::Mutex<Option<&'static str>>>,
     entered: tokio::sync::mpsc::UnboundedReceiver<()>,
     gate: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
 }
@@ -277,12 +278,24 @@ impl SaturableNode {
         let (entered_tx, entered) = tokio::sync::mpsc::unbounded_channel();
         let gate = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
         let held = Arc::clone(&gate);
+        let build = Arc::new(parking_lot::Mutex::new(None));
+        let reported_build = Arc::clone(&build);
         let server = zinder_testkit::JsonRpcTestServer::start([
+            method("getinfo").reply_with(move |_| {
+                reported_build.lock().map_or_else(
+                    || RpcReply::error("getinfo unavailable"),
+                    |build| RpcReply::result(json!({"build": build})),
+                )
+            }),
+            method("getbestblockheightandhash").reply_with(move |_| {
+                RpcReply::result(json!({"height": tip.height.value(), "hash": tip.hash.as_bytes()}))
+            }),
             method("rpc.discover").reply_with(|_| {
                 RpcReply::result(json!({"methods": [{"name": "sendrawtransaction"}]}))
             }),
-            method("getblockchaininfo")
-                .reply_with(move |_| RpcReply::result(json!({"upgrades": upgrades}))),
+            method("getblockchaininfo").reply_with(move |_| {
+                RpcReply::result(json!({"upgrades": upgrades, "blocks": tip.height.value()}))
+            }),
             method("getblockhash")
                 .reply_with(move |_| RpcReply::result(json!(encode_rpc_block_hash_hex(tip.hash)))),
             method("getrawtransaction").reply_with(move |_| {
@@ -299,6 +312,7 @@ impl SaturableNode {
         ])?;
         Ok(Self {
             server,
+            build,
             entered,
             gate,
         })
@@ -422,5 +436,61 @@ async fn broadcast_endpoint_reverification_passes_while_shared_slots_are_full() 
 
     node.open();
     held.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_identity_follows_the_first_verified_endpoint_even_when_its_build_is_unknown()
+-> Result<()> {
+    use crate::{WalletQueryApi as _, WalletServingQuery, WalletServingReadPair};
+
+    let schedule = one_upgrade_per_height()?;
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let (canonical, wallet) = store.take_readers()?;
+    let pair = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(crate::RocksDbWalletReader::new(wallet)),
+    )?);
+    let primary = SaturableNode::start(&schedule, pair.canonical_fence().visible_tip())?;
+    let fallback = SaturableNode::start(&schedule, pair.canonical_fence().visible_tip())?;
+    *primary.build.lock() = Some("primary-build");
+    let nodes =
+        crate::OrderedBroadcaster::new(primary.one_slot_source()?, [fallback.one_slot_source()?]);
+    let slot = crate::WalletServingPairSlot::new(pair);
+    nodes.verify(&slot).await?;
+    let query =
+        WalletServingQuery::from_serving_pair_slot(slot).with_node_broadcast(Some(nodes.clone()));
+    let reported_build = || {
+        query
+            .upstream_node_identity()
+            .map(|identity| identity.build)
+    };
+    assert_eq!(reported_build(), None);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let probe = query.spawn_node_readiness_probe(
+        crate::WalletServingReadiness::new(zinder_runtime::Readiness::default()),
+        std::time::Duration::from_millis(100),
+        cancel.clone(),
+    );
+    let wait_for = async |expected: Option<&str>| {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while reported_build().as_deref() != expected {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+    };
+    wait_for(Some("primary-build")).await?;
+    nodes.prefer_after_unreachable(1);
+    assert_eq!(reported_build(), None);
+    *fallback.build.lock() = Some("fallback-build");
+    wait_for(Some("fallback-build")).await?;
+    *fallback.build.lock() = None;
+    wait_for(None).await?;
+    nodes.prefer_after_unreachable(0);
+    wait_for(Some("primary-build")).await?;
+    cancel.cancel();
+    probe.await?;
     Ok(())
 }

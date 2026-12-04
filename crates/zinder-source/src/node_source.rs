@@ -15,6 +15,16 @@ use crate::{
     source_chain_update::SourceChainCursorPosition,
 };
 
+/// Build and user-agent strings reported by an upstream node.
+/// Each field is empty when the node does not report it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NodeBuildIdentity {
+    /// Build identifier as reported by the node.
+    pub build: String,
+    /// Network protocol user agent as reported by the node.
+    pub subversion: String,
+}
+
 /// How a node reports storing historical block bodies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -52,6 +62,12 @@ pub trait NodeSource: Send + Sync + 'static {
     /// returns [`Self::capabilities`] unchanged.
     async fn probe_capabilities(&self) -> Result<NodeCapabilities, SourceError> {
         Ok(self.capabilities())
+    }
+
+    /// Fetches this endpoint's build and user agent. Sources without
+    /// identity metadata return empty fields.
+    async fn fetch_build_identity(&self) -> Result<NodeBuildIdentity, SourceError> {
+        Ok(NodeBuildIdentity::default())
     }
 
     /// Fetches the network upgrade activations the node advertises.

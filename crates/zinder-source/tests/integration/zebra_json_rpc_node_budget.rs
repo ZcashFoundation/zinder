@@ -66,7 +66,7 @@ fn counter_value(rendered: &str, series_prefix: &str, labels: &[&str]) -> Option
 
 #[test]
 fn node_rate_limited_counter_is_preregistered_at_zero_before_any_call() -> eyre::Result<()> {
-    const EXPECTED_METHODS: [&str; 15] = [
+    const EXPECTED_METHODS: [&str; 16] = [
         "batch_getblock",
         "getaddressbalance",
         "getaddresstxids",
@@ -75,6 +75,7 @@ fn node_rate_limited_counter_is_preregistered_at_zero_before_any_call() -> eyre:
         "getblock",
         "getblockchaininfo",
         "getblockhash",
+        "getinfo",
         "getrawmempool",
         "getrawtransaction",
         "getstandardfee",

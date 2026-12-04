@@ -34,6 +34,7 @@ use zinder_core::{
     },
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock, LIGHTWALLETD_PROTOCOL_VERSION};
+use zinder_source::NodeBuildIdentity;
 use zinder_store::{
     CompactBlockSpliceSelection, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
     HeightOrder,
@@ -456,6 +457,7 @@ impl BlockMethods {
         &self,
         reads: &Reads,
         transparent_address_support: bool,
+        node_identity: impl FnOnce() -> Option<NodeBuildIdentity>,
     ) -> Result<lightwalletd::LightdInfo, Status> {
         let served_tip = self.served_tip(reads, "get_lightd_info").await?;
         // Read after the tip: a later view can only carry the same or a newer
@@ -479,6 +481,7 @@ impl BlockMethods {
             tip_height,
             estimated_height,
             transparent_address_support,
+            node_identity().unwrap_or_default(),
         ))
     }
 
@@ -892,6 +895,7 @@ fn lightd_info(
     tip_height: BlockHeight,
     estimated_height: BlockHeight,
     transparent_address_support: bool,
+    node_identity: NodeBuildIdentity,
 ) -> lightwalletd::LightdInfo {
     let consensus_branch_id = activations.active_at(tip_height).map_or_else(
         || "00000000".to_owned(),
@@ -924,10 +928,8 @@ fn lightd_info(
         build_date: String::new(),
         build_user: String::new(),
         estimated_height: u64::from(estimated_height.max(tip_height).value()),
-        // Deliberately empty: Zinder is not zcashd; impersonating a build
-        // version misleads operators inspecting the field.
-        zcashd_build: String::new(),
-        zcashd_subversion: String::new(),
+        zcashd_build: node_identity.build,
+        zcashd_subversion: node_identity.subversion,
         // Operator-configured in lightwalletd-go. Zinder has no donation
         // address config, so the empty string preserves the unset convention.
         donation_address: String::new(),
@@ -1442,7 +1444,7 @@ mod tests {
         let lightd_info_reads = SlowTipHeaderReads::new();
         let lightd_info_response = lightd_info_reads
             .methods()
-            .lightd_info(&lightd_info_reads, true)
+            .lightd_info(&lightd_info_reads, true, || None)
             .await;
         assert_eq!(
             lightd_info_response.err().map(|status| status.code()),
@@ -1702,7 +1704,13 @@ mod tests {
                 .map(|activation| encode_branch_id_hex(activation.branch_id))
         };
 
-        let before_nu5 = lightd_info(&activations, BlockHeight::new(1), BlockHeight::new(1), true);
+        let before_nu5 = lightd_info(
+            &activations,
+            BlockHeight::new(1),
+            BlockHeight::new(1),
+            true,
+            zinder_source::NodeBuildIdentity::default(),
+        );
         assert_eq!(Some(before_nu5.consensus_branch_id), branch_hex("Canopy"));
         assert_eq!(before_nu5.upgrade_name, "NU5");
         assert_eq!(before_nu5.upgrade_height, 2);
@@ -1712,6 +1720,7 @@ mod tests {
             BlockHeight::new(602),
             BlockHeight::new(602),
             true,
+            zinder_source::NodeBuildIdentity::default(),
         );
         assert_eq!(Some(before_nu6_3.consensus_branch_id), branch_hex("NU6.2"));
         assert_eq!(before_nu6_3.upgrade_name, "NU6.3");
@@ -1722,6 +1731,7 @@ mod tests {
             BlockHeight::new(603),
             BlockHeight::new(603),
             true,
+            zinder_source::NodeBuildIdentity::default(),
         );
         assert_eq!(Some(before_nu7.consensus_branch_id), branch_hex("NU6.3"));
         assert_eq!(before_nu7.upgrade_name, "NU7");
@@ -1732,6 +1742,7 @@ mod tests {
             BlockHeight::new(703),
             BlockHeight::new(703),
             true,
+            zinder_source::NodeBuildIdentity::default(),
         );
         assert_eq!(Some(none_pending.consensus_branch_id), branch_hex("NU7"));
         assert_eq!(none_pending.upgrade_name, "");
@@ -1741,8 +1752,13 @@ mod tests {
     #[test]
     fn lightd_info_reports_the_shared_build_identity() {
         let activations = zinder_testkit::sample_regtest_upgrade_activations();
-        let lightd_info_response =
-            lightd_info(&activations, BlockHeight::new(1), BlockHeight::new(1), true);
+        let lightd_info_response = lightd_info(
+            &activations,
+            BlockHeight::new(1),
+            BlockHeight::new(1),
+            true,
+            zinder_source::NodeBuildIdentity::default(),
+        );
 
         assert_eq!(lightd_info_response.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(

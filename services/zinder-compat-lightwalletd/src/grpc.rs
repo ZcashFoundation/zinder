@@ -1126,6 +1126,8 @@ trait CompatBackend: SubtreeRootReads + Clone + Send + Sync + 'static {
 
     fn block_reads(&self) -> &Self::BlockReads;
 
+    fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity>;
+
     fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool;
 
     fn get_transaction(
@@ -1187,6 +1189,10 @@ where
 
     fn block_reads(&self) -> &Self::BlockReads {
         self
+    }
+
+    fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        WalletQueryApi::upstream_node_identity(self)
     }
 
     fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool {
@@ -1757,7 +1763,7 @@ where
             .query_api
             .advertises_transparent_address_support(self.transparent_address_support);
         self.block_methods
-            .lightd_info(self.query_api.block_reads(), taddr_support)
+            .lightd_info(self.query_api.block_reads(), taddr_support, || self.query_api.upstream_node_identity())
             .await
             .map(Response::new)
     }

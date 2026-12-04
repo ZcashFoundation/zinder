@@ -1191,6 +1191,12 @@ where
         &self.native_endpoint_capabilities
     }
 
+    fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        self.node_verifications
+            .as_ref()
+            .and_then(EndpointVerifications::upstream_node_identity)
+    }
+
     fn upstream_node_capabilities(&self) -> Option<UpstreamNodeCapabilities> {
         self.node_verifications
             .as_ref()

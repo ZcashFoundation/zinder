@@ -213,9 +213,22 @@ async fn lightd_info_advertises_matching_chain_metadata() -> Result<()> {
         return Ok(());
     };
 
-    let zinder_info = zinder.get_lightd_info(Empty {}).await?.into_inner();
+    let zinder_info = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let reply = zinder.get_lightd_info(Empty {}).await?.into_inner();
+            if !reply.zcashd_build.is_empty() && !reply.zcashd_subversion.is_empty() {
+                return Ok::<_, tonic::Status>(reply);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await??;
     let reference_info = reference.get_lightd_info(Empty {}).await?.into_inner();
-
+    assert_eq!(zinder_info.zcashd_build, reference_info.zcashd_build);
+    assert_eq!(
+        zinder_info.zcashd_subversion,
+        reference_info.zcashd_subversion
+    );
     assert_eq!(
         zinder_info.chain_name, reference_info.chain_name,
         "chainName must agree across shims",
