@@ -3,6 +3,7 @@
 //! This crate normalizes upstream node observations into source-domain values. It
 //! does not decide canonical chain state and does not build durable artifacts.
 
+mod diagnostic_redaction;
 mod json_rpc_mempool;
 mod mempool_source;
 mod node_auth;
@@ -27,6 +28,7 @@ mod zebra_indexer_mempool;
 mod zebra_json_rpc;
 mod zebra_ready_endpoint;
 
+pub use diagnostic_redaction::redact_diagnostic;
 pub use json_rpc_mempool::{
     DEFAULT_MEMPOOL_POLL_INTERVAL, JsonRpcMempoolSource, JsonRpcMempoolSourceOptions,
 };

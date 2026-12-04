@@ -31,7 +31,8 @@ use zinder_ingest::{
     load_fresh_canonical, load_fresh_canonical_blocks,
 };
 use zinder_runtime::{
-    ComposedReadiness, IngestPhase, OpsServer, Readiness, ReadinessCause, install_metrics_recorder,
+    ComposedReadiness, IngestPhase, OpsServer, Readiness, ReadinessCause, RuntimeService,
+    emit_runtime_error, install_metrics_recorder,
 };
 use zinder_source::{
     NodeCapabilities, NodeSource, SourceBlock, SourceBlockHeader, SourceChainSegment,
@@ -41,7 +42,9 @@ use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreBuildPlan, CanonicalStoreError, RawBlobRetention,
     RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget, TreeStateLookup,
 };
-use zinder_testkit::{MockNodeSource, frontier_from_note_commitments, recompute_block_merkle_root};
+use zinder_testkit::{
+    LogCapture, MockNodeSource, frontier_from_note_commitments, recompute_block_merkle_root,
+};
 
 use crate::common::construction_fixture::{
     GatedConstructionSource, MultiBlockConstructionSource, gated_construction_writer_config,
@@ -1896,7 +1899,7 @@ mod indexer_parity {
         BlockHeight, CommitmentTreeCheckpoint, CommitmentTreeFrontier, Network,
         NetworkUpgradeActivations, wire::encode_rpc_block_hash_hex,
     };
-    use zinder_ingest::{CanonicalWriterConfig, admit_canonical_store};
+    use zinder_ingest::{CanonicalWriterConfig, CanonicalWriterError, admit_canonical_store};
     use zinder_proto::external::zebra_indexer_rpc::{
         BlockAndHash, BlockHashAndHeight, BlockRequest, Empty, MempoolChangeMessage,
         NonFinalizedStateChangeRequest,
@@ -1923,6 +1926,8 @@ mod indexer_parity {
     #[derive(Clone)]
     struct ParityIndexerService {
         blocks_by_height: Arc<HashMap<u32, BlockAndHash>>,
+        /// Height the server refuses with `UNAVAILABLE` and this message.
+        unavailable: Option<(u32, &'static str)>,
     }
 
     #[tonic::async_trait]
@@ -1961,6 +1966,11 @@ mod indexer_parity {
                 return Err(Status::invalid_argument("expected 4-byte height"));
             }
             let height = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
+            if let Some((refused_height, message)) = self.unavailable
+                && refused_height == height
+            {
+                return Err(Status::unavailable(message));
+            }
             self.blocks_by_height
                 .get(&height)
                 .cloned()
@@ -2078,6 +2088,7 @@ mod indexer_parity {
 
     pub(super) async fn start_parity_indexer(
         grpc_blocks: Arc<HashMap<u32, BlockAndHash>>,
+        unavailable: Option<(u32, &'static str)>,
     ) -> Result<
         (
             std::net::SocketAddr,
@@ -2094,6 +2105,7 @@ mod indexer_parity {
             Server::builder()
                 .add_service(IndexerServer::new(ParityIndexerService {
                     blocks_by_height: grpc_blocks,
+                    unavailable,
                 }))
                 .serve_with_incoming(Box::pin(incoming)),
         );
@@ -2161,8 +2173,27 @@ mod indexer_parity {
         activations: &Arc<NetworkUpgradeActivations>,
         path: std::path::PathBuf,
     ) -> Result<(RocksDbCanonicalStore, JsonRpcTestServer), Box<dyn std::error::Error>> {
+        let (outcome, control_plane) =
+            construct_through_indexer(fixture, activations, path, None).await?;
+        Ok((outcome?, control_plane))
+    }
+
+    /// Runs construction through the indexer source while the server refuses
+    /// `unavailable`'s height, and returns the construction outcome.
+    pub(super) async fn construct_through_indexer(
+        fixture: &ParityFixture,
+        activations: &Arc<NetworkUpgradeActivations>,
+        path: std::path::PathBuf,
+        unavailable: Option<(u32, &'static str)>,
+    ) -> Result<
+        (
+            Result<RocksDbCanonicalStore, CanonicalWriterError>,
+            JsonRpcTestServer,
+        ),
+        Box<dyn std::error::Error>,
+    > {
         let (grpc_addr, grpc_server) =
-            start_parity_indexer(Arc::clone(&fixture.grpc_blocks)).await?;
+            start_parity_indexer(Arc::clone(&fixture.grpc_blocks), unavailable).await?;
         let control_plane = start_parity_rpc_server(fixture, false)?;
         let target = NodeTarget::new(
             Network::ZcashRegtest,
@@ -2183,7 +2214,7 @@ mod indexer_parity {
         )
         .await;
         grpc_server.abort();
-        Ok((outcome?, control_plane))
+        Ok((outcome, control_plane))
     }
 }
 
@@ -2229,6 +2260,58 @@ async fn indexer_and_json_rpc_sources_construct_identical_canonical_stores()
         tip_polls <= 5,
         "expected O(1) tip polls during 10-block settled construction, observed {tip_polls}"
     );
+    Ok(())
+}
+
+/// A node's `UNAVAILABLE` status reaches the fatal log with its code, while
+/// the credentials its message carries do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_indexer_status_message_is_redacted_in_the_fatal_log()
+-> Result<(), Box<dyn std::error::Error>> {
+    const REFUSAL: &str = "proxy refused http://zebra:hunter2-secret@node.internal:8232/ \
+                           with password=hunter3-secret and Bearer abcdefghijklmnopqrstuvwxyz0123";
+    let activations = regtest_activations();
+    let fixture = indexer_parity::build_parity_fixture(10, &activations).await?;
+    let directory = TempDir::new()?;
+
+    let (outcome, _control_plane) = Box::pin(indexer_parity::construct_through_indexer(
+        &fixture,
+        &activations,
+        directory.path().join("canonical"),
+        Some((4, REFUSAL)),
+    ))
+    .await?;
+    let Err(error) = outcome else {
+        return Err("construction must fail while the indexer refuses a block".into());
+    };
+    let capture = LogCapture::install_for_target("zinder::ingest");
+    let exit = emit_runtime_error(RuntimeService::Ingest, &error);
+    let logged = capture
+        .events()
+        .iter()
+        .find(|event| event.field("event") == Some("ingest_run_failed"))
+        .and_then(|event| event.field("error").map(str::to_owned))
+        .ok_or("the fatal ingest event must carry an error field")?;
+
+    assert_eq!(exit, std::process::ExitCode::FAILURE);
+    for expected in [
+        "fetch source chain segment for heights ",
+        " after 5 attempts: ",
+        "Zebra indexer GetBlock failed: code: 'The service is currently unavailable'",
+        "http://[REDACTED]@node.internal:8232/",
+    ] {
+        assert!(
+            logged.contains(expected),
+            "missing {expected:?} in {logged}"
+        );
+    }
+    for secret in [
+        "hunter2-secret",
+        "hunter3-secret",
+        "abcdefghijklmnopqrstuvwxyz0123",
+    ] {
+        assert!(!logged.contains(secret), "leaked {secret:?} in {logged}");
+    }
     Ok(())
 }
 

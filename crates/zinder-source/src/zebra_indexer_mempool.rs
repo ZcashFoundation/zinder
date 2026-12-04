@@ -43,7 +43,8 @@ use crate::{
     MempoolSourceAdmissionLimits, MempoolSourceCapabilities, MempoolSourceEntry,
     MempoolSourceEvent, MempoolSourceEventStream, NodeIndexerTls, NodeTarget, SourceError,
     UpstreamTransactionLookup, ZebraIndexerChainTipSource, ZebraIndexerChainTipSourceOptions,
-    ZebraJsonRpcSource, mempool_source::MempoolSourceAdmission, node_call_budget::NodeCallLane,
+    ZebraJsonRpcSource, diagnostic_redaction::grpc_status_diagnostic,
+    mempool_source::MempoolSourceAdmission, node_call_budget::NodeCallLane,
 };
 
 const ZEBRA_INDEXER_STREAMING_BACKEND_LABEL: &str = "zebra_indexer_streaming";
@@ -207,7 +208,10 @@ impl MempoolSource for ZebraIndexerMempoolSource {
             .mempool_change(Request::new(Empty {}))
             .await
             .map_err(|status| SourceError::MempoolStreamUnavailable {
-                reason: format!("indexer mempool_change call failed: {status}"),
+                reason: format!(
+                    "indexer mempool_change call failed: {}",
+                    grpc_status_diagnostic(&status)
+                ),
             })?;
         let wire_stream = response.into_inner();
 

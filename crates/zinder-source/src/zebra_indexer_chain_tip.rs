@@ -33,7 +33,7 @@ use zinder_proto::external::zebra_indexer_rpc::{
     BlockHashAndHeight, Empty, indexer_client::IndexerClient,
 };
 
-use crate::{SourceError, ZebraIndexerSourceTarget};
+use crate::{SourceError, ZebraIndexerSourceTarget, diagnostic_redaction::grpc_status_diagnostic};
 
 /// A chain-tip change observed via Zebra's gRPC indexer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,7 +105,10 @@ impl ZebraIndexerChainTipSource {
             .chain_tip_change(Request::new(Empty {}))
             .await
             .map_err(|status| SourceError::ChainTipStreamUnavailable {
-                reason: format!("indexer chain_tip_change call failed: {status}"),
+                reason: format!(
+                    "indexer chain_tip_change call failed: {}",
+                    grpc_status_diagnostic(&status)
+                ),
             })?;
         let mut wire_stream = response.into_inner();
 
@@ -124,7 +127,10 @@ impl ZebraIndexerChainTipSource {
                     Err(status) => {
                         let _ = sender
                             .send(Err(SourceError::ChainTipStreamUnavailable {
-                                reason: format!("indexer chain_tip_change stream ended: {status}"),
+                                reason: format!(
+                                    "indexer chain_tip_change stream ended: {}",
+                                    grpc_status_diagnostic(&status)
+                                ),
                             }))
                             .await;
                         return;

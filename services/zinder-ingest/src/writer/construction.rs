@@ -2429,6 +2429,35 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test]
+    async fn a_closed_preparation_memory_gate_names_the_waiting_block() -> TestResult {
+        use futures_util::StreamExt as _;
+
+        let prepare_memory = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        prepare_memory.close();
+        let mut admitted = std::pin::pin!(super::admit_source_blocks(
+            test_chunk_stream(&[3], 64),
+            prepare_memory,
+            1,
+            zinder_core::Network::ZcashRegtest,
+        ));
+
+        let Some(Err(error)) = admitted.next().await else {
+            return Err("a closed memory gate must refuse the block".into());
+        };
+        assert!(matches!(
+            &error,
+            super::CanonicalConstructionError::SourceBlock { height, .. }
+                if *height == zinder_core::BlockHeight::new(3)
+        ));
+        assert_eq!(
+            zinder_runtime::ErrorChain(&error).to_string(),
+            "canonical construction failed at height 3: blocking storage task failed to join: \
+             canonical preparation memory gate closed"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_block_that_fails_preparation_names_its_height_and_cause() -> TestResult {
         let prepare_memory = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let admitted = super::AdmittedSourceBlock {

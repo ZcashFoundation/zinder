@@ -69,13 +69,16 @@ pub enum ConfigError {
     },
 
     /// Parsing a TOML configuration file failed.
-    #[error("failed to parse TOML configuration file {}: {}", path.display(), source.message())]
+    ///
+    /// The parser's own error quotes the offending line, which can hold a
+    /// secret, so only its short message and position are kept.
+    #[error("failed to parse TOML configuration file {}: {reason}", path.display())]
     ParseToml {
         /// File path whose contents were not valid TOML.
         path: PathBuf,
-        /// Underlying TOML parse error.
-        #[source]
-        source: Box<toml::de::Error>,
+        /// Parser message with the line and column of the error, such as
+        /// ``invalid basic string, expected `"` at line 4, column 27``.
+        reason: String,
     },
 
     /// An environment variable failed typed deserialization or validation.
@@ -1221,6 +1224,53 @@ mod tests {
         );
         assert!(token_conflict.is_err());
         assert!(load_bearer_token(None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_toml_syntax_error_reports_its_position_without_quoting_the_line() -> Result<(), ConfigError>
+    {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        for (body, secret, position) in [
+            (
+                "[network]\nname = \"zcash-regtest\"\n\n[node.auth]\npassword = \"hunter2-secret\n",
+                "hunter2-secret",
+                "at line 5, column 27",
+            ),
+            (
+                "[node]\njson_rpc_addr = \"http://zebra:topsecret@node:8232\" junk\n",
+                "topsecret",
+                "at line 2, column ",
+            ),
+        ] {
+            let toml_path = dir.path().join("malformed.toml");
+            std::fs::write(&toml_path, body)
+                .map_err(|err| ConfigError::invalid(err.to_string()))?;
+            let capture = zinder_testkit::LogCapture::install_for_target("zinder::ingest");
+
+            let Err(error) = ConfigLoader::new()
+                .with_file(Some(toml_path))
+                .load::<ZinderConfig>()
+            else {
+                return Err(ConfigError::invalid("malformed TOML must not load"));
+            };
+            let exit = crate::emit_runtime_error(RuntimeService::Ingest, &error);
+
+            assert_eq!(exit, std::process::ExitCode::FAILURE);
+
+            assert!(matches!(error, ConfigError::ParseToml { .. }), "{error}");
+            let rendered = crate::ErrorChain(&error).to_string();
+            assert!(rendered.contains(position), "{rendered}");
+            assert!(!rendered.contains(secret), "{rendered}");
+            let logged = capture
+                .events()
+                .iter()
+                .find(|event| event.field("event") == Some("ingest_run_failed"))
+                .and_then(|event| event.field("error").map(str::to_owned))
+                .ok_or_else(|| ConfigError::invalid("the fatal event must carry the error"))?;
+            assert!(logged.starts_with("failed to parse TOML configuration file "));
+            assert!(!logged.contains(secret), "{logged}");
+        }
         Ok(())
     }
 

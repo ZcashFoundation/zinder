@@ -30,15 +30,15 @@
 use std::{borrow::Cow, time::Duration};
 
 use zinder_runtime::NodeUnavailableDetail;
-use zinder_source::{SourceError, SourceFailureClass};
+use zinder_source::{SourceError, SourceFailureClass, redact_diagnostic};
 
 use crate::chain_ingest::IngestError;
 
 /// Maximum length of the `last_reason` string carried in readiness payloads.
 ///
 /// Bounds the public readiness JSON and Prometheus payload regardless of
-/// how verbose a particular upstream error message is. Strings longer than
-/// this are truncated with an ASCII ellipsis suffix.
+/// how verbose a particular upstream error message is. Longer reasons are
+/// cut and end with `…`.
 const READINESS_REASON_MAX_BYTES: usize = 256;
 
 /// What a long-running writer loop should do after seeing an ingest error.
@@ -236,18 +236,10 @@ pub(crate) fn sanitize_reason(error: &SourceError) -> Cow<'static, str> {
     Cow::Owned(truncate_reason(&error.to_string()))
 }
 
+/// Redacts and bounds a readiness reason with the same rule the fatal log's
+/// error chain uses, so neither exposes what the other hides.
 fn truncate_reason(reason: &str) -> String {
-    if reason.len() <= READINESS_REASON_MAX_BYTES {
-        reason.to_owned()
-    } else {
-        let mut truncated = reason
-            .char_indices()
-            .take_while(|(byte_index, _)| *byte_index < READINESS_REASON_MAX_BYTES)
-            .map(|(_, ch)| ch)
-            .collect::<String>();
-        truncated.push('…');
-        truncated
-    }
+    redact_diagnostic(reason, READINESS_REASON_MAX_BYTES)
 }
 
 #[cfg(test)]
@@ -359,6 +351,23 @@ mod tests {
         let truncated = truncate_reason(&long);
         assert!(truncated.ends_with('…'));
         assert!(truncated.len() <= super::READINESS_REASON_MAX_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn readiness_and_fatal_log_redact_a_node_error_alike() {
+        let error = SourceError::NodeUnavailable {
+            reason: "proxy rejected http://zebra:hunter2@node:8232 with password=hunter3"
+                .to_owned(),
+        };
+
+        let reason = sanitize_reason(&error);
+
+        assert_eq!(
+            reason,
+            "upstream node is unavailable: proxy rejected http://[REDACTED]@node:8232 with \
+             password=[REDACTED]"
+        );
+        assert_eq!(reason, zinder_runtime::ErrorChain(&error).to_string());
     }
 
     #[test]

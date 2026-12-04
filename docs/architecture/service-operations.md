@@ -98,7 +98,13 @@ Zinder refuses plaintext binds to `0.0.0.0`, `::`, or a public address unless yo
 
 Zinder's request receive pools, listed in [Configuration](../reference/configuration.md#listener-and-request-limits), each allow 32 requests across the process. The HTTP/2 concurrent-stream cap applies per connection. Configure proxy connection and request rate limits using [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits), with shared Tor, NAT, and onion source addresses in mind.
 
-Bearer tokens are read from files. Configuration output, such as `--print-config`, shows redaction markers in place of secrets, and errors name only the field or the path. Log events that carry a node URL replace its user information, query, and fragment with `[REDACTED]`.
+Bearer tokens are read from files. Configuration output, such as `--print-config`, shows redaction markers in place of secrets, and errors name only the field or the path. A TOML syntax error names the line and column, never the line's text. Log events that carry a node URL replace its user information, query, and fragment with `[REDACTED]`.
+
+Error text can repeat what a node, a proxy, or a configuration file supplied. Fatal and task-failure log events and ingest's readiness reasons pass it through one redaction rule:
+- URL user information, query, and fragment become `[REDACTED]`, as do the values of credential keys such as `password`, `token`, `secret`, and `authorization`, and a token after `Bearer`.
+- Control characters become spaces.
+- A node's gRPC status keeps its code, and its message is cut after 256 bytes.
+- A readiness reason is cut after 256 bytes and a log event's error after 4,096 bytes.
 
 ### Runtime image
 

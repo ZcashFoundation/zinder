@@ -36,6 +36,7 @@ use crate::{
     SourceSubtreeRoots, UpstreamHealthSnapshot, ZebraIndexerChannelOptions,
     ZebraIndexerSourceTarget, ZebraJsonRpcSource, connect_zebra_indexer_channel,
     connect_zebra_indexer_channel_lazy,
+    diagnostic_redaction::{grpc_status_diagnostic, redact_status_message},
     source_chain_update::SourceChainCursorPosition,
     zebra_json_rpc::{is_unreadable_stored_block_refusal, validate_source_block_links},
 };
@@ -590,7 +591,7 @@ fn map_get_block_status(height: BlockHeight, status: &Status) -> SourceError {
     match status.code() {
         Code::NotFound => SourceError::BlockUnavailable {
             height,
-            reason: status.message().to_owned(),
+            reason: redact_status_message(status),
         },
         Code::Unimplemented => SourceError::NodeCapabilityMissing {
             capability: NodeCapability::BestChainBlocks,
@@ -604,11 +605,14 @@ fn map_get_block_status(height: BlockHeight, status: &Status) -> SourceError {
         Code::Unavailable if is_unreadable_stored_block_refusal(status.message()) => {
             SourceError::HistoricalBlockBodyUnavailable {
                 height,
-                reason: status.message().to_owned(),
+                reason: redact_status_message(status),
             }
         }
         _ => SourceError::NodeUnavailable {
-            reason: format!("Zebra indexer GetBlock failed: {status}"),
+            reason: format!(
+                "Zebra indexer GetBlock failed: {}",
+                grpc_status_diagnostic(status)
+            ),
         },
     }
 }

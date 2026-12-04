@@ -2,6 +2,11 @@
 
 use std::{error::Error, fmt};
 
+use zinder_source::redact_diagnostic;
+
+/// Longest rendered chain, in bytes, before it is cut.
+const ERROR_CHAIN_MAX_BYTES: usize = 4096;
+
 /// Displays an error followed by each cause in its [`Error::source`] chain,
 /// separated by `": "`.
 ///
@@ -9,6 +14,10 @@ use std::{error::Error, fmt};
 /// does not say why the operation failed. A cause whose message already
 /// appears in the rendered text is skipped, because some errors repeat their
 /// source's message in their own.
+///
+/// A cause can quote text that a node or a configuration file supplied, so
+/// the rendering passes through [`redact_diagnostic`] and is cut after
+/// 4,096 bytes.
 #[derive(Clone, Copy)]
 pub struct ErrorChain<'a>(pub &'a (dyn Error + 'static));
 
@@ -24,7 +33,7 @@ impl fmt::Display for ErrorChain<'_> {
             }
             cause = error.source();
         }
-        formatter.write_str(&rendered)
+        formatter.write_str(&redact_diagnostic(&rendered, ERROR_CHAIN_MAX_BYTES))
     }
 }
 
