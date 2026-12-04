@@ -687,7 +687,7 @@ mod tests {
     use super::*;
     use zinder_source::{
         IndexerTlsMaterial, NodeAuth, NodeFallbackSections, NodeHealthConfig, NodeIndexerTls,
-        NodeSection, NodeTarget,
+        NodeSection, NodeTarget, REDACTED_UNTRUSTED_TEXT,
     };
 
     #[test]
@@ -1272,6 +1272,46 @@ mod tests {
             assert!(!logged.contains(secret), "{logged}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_rejected_config_value_is_not_echoed_when_it_looks_like_a_credential()
+    -> Result<(), ConfigError> {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        let toml_path = dir.path().join("credential-value.toml");
+        std::fs::write(
+            &toml_path,
+            "[storage]\nraw_blob_policy = \"password=hunter2-secret\"\n",
+        )
+        .map_err(|err| ConfigError::invalid(err.to_string()))?;
+
+        let Err(error) = ConfigLoader::new()
+            .with_file(Some(toml_path))
+            .load::<ZinderConfig>()
+        else {
+            return Err(ConfigError::invalid("an unknown policy must not load"));
+        };
+
+        let rendered = crate::ErrorChain(&error).to_string();
+        assert!(rendered.contains("unknown variant"), "{rendered}");
+        assert!(rendered.contains(REDACTED_UNTRUSTED_TEXT), "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn zinder_config_error_text_is_unchanged_in_the_fatal_log() {
+        for error in [
+            ConfigError::MissingField {
+                field: "node.auth.password",
+            },
+            ConfigError::invalid(BearerTokenError::Empty.to_string()),
+            ConfigError::invalid(
+                "ingest_control.bearer_token_path requires a non-loopback ingest_control.listen_addr",
+            ),
+        ] {
+            assert_eq!(crate::ErrorChain(&error).to_string(), error.to_string());
+        }
     }
 
     #[test]

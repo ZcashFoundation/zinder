@@ -100,10 +100,9 @@ Zinder's request receive pools, listed in [Configuration](../reference/configura
 
 Bearer tokens are read from files. Configuration output, such as `--print-config`, shows redaction markers in place of secrets, and errors name only the field or the path. A TOML syntax error names the line and column, never the line's text. Log events that carry a node URL replace its user information, query, and fragment with `[REDACTED]`.
 
-Error text can repeat what a node, a proxy, or a configuration file supplied. Fatal and task-failure log events and ingest's readiness reasons pass it through one redaction rule:
-- URL user information, query, and fragment become `[REDACTED]`, as do the values of credential keys such as `password`, `token`, `secret`, and `authorization`, and a token after `Bearer`.
-- Control characters become spaces.
-- A node's gRPC status keeps its code, and its message is cut after 256 bytes.
+Error text can repeat what a node, a proxy, or a configuration file supplied, and a credential can take more shapes than any pattern recognizes. Zinder therefore replaces such text whole:
+- A node's gRPC status message or transport detail, a node's JSON-RPC error message, and a rejected configuration value become `[REDACTED: message contained credential-like content]` when they contain `password`, `passwd`, `secret`, `token`, `bearer`, `authorization`, `api-key`, `api_key`, `apikey`, or `cookie` in any letter case, or a URL with user information. Otherwise they are cut after 256 bytes. The gRPC code and the failed operation, its heights, and its attempt count stay visible.
+- Zinder's own error text stays as written. Fatal and task-failure log events and ingest's readiness reasons replace URL user information, query, and fragment with `[REDACTED]` and control characters with spaces.
 - A readiness reason is cut after 256 bytes and a log event's error after 4,096 bytes.
 
 ### Runtime image

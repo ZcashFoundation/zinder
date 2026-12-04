@@ -34,6 +34,7 @@ use zinder_core::{
     TransactionId, ValuePoolBalance,
 };
 
+use crate::diagnostic_redaction::redact_untrusted_text;
 use crate::{
     BroadcastNodeProbe, CookieSource, CookieSourceError, DEFAULT_NODE_MAX_CONCURRENT_REQUESTS,
     JsonRpcMempoolSource, JsonRpcMempoolSourceOptions, MempoolSource, MempoolSourceAdmissionLimits,
@@ -508,7 +509,7 @@ impl ZebraJsonRpcSource {
             .call_typed::<String>(
                 JsonRpcMethod::GetBlockHash,
                 positional_params([Value::from(height.value())])?,
-                |error| block_read_error(height, error.message),
+                |error| block_read_error(height, &error.message),
             )
             .await?;
         decode_rpc_block_hash(&block_hash_hex)
@@ -1059,7 +1060,7 @@ impl ZebraJsonRpcSource {
                     Ok(None)
                 } else {
                     Err(SourceError::NodeUnavailable {
-                        reason: call_error.message,
+                        reason: call_error.into_reason(),
                     })
                 }
             }
@@ -1113,7 +1114,7 @@ impl ZebraJsonRpcSource {
                 } else {
                     Err(SourceError::MempoolHydrationFailed {
                         transaction_id,
-                        reason: call_error.message,
+                        reason: call_error.into_reason(),
                     })
                 }
             }
@@ -1546,7 +1547,7 @@ impl NodeSource for ZebraJsonRpcSource {
                 JsonRpcMethod::GetBlockchainInfo,
                 ArrayParams::new(),
                 |error| SourceError::NodeUnavailable {
-                    reason: error.message,
+                    reason: error.into_reason(),
                 },
             )
             .await?;
@@ -1614,7 +1615,7 @@ impl NodeSource for ZebraJsonRpcSource {
             .call_typed::<String>(
                 JsonRpcMethod::GetBlock,
                 positional_params([Value::from(height.value().to_string()), Value::from(0)])?,
-                |error| block_read_error(height, error.message),
+                |error| block_read_error(height, &error.message),
             )
             .await?;
 
@@ -1701,7 +1702,7 @@ impl NodeSource for ZebraJsonRpcSource {
                 JsonRpcMethod::GetBlockchainInfo,
                 ArrayParams::new(),
                 |error| SourceError::NodeUnavailable {
-                    reason: error.message,
+                    reason: error.into_reason(),
                 },
             )
             .await?;
@@ -1882,7 +1883,7 @@ impl ZebraJsonRpcSource {
                 method,
                 ArrayParams::new(),
                 |error| SourceError::NodeUnavailable {
-                    reason: error.message,
+                    reason: error.into_reason(),
                 },
                 Ok,
             )
@@ -2108,7 +2109,7 @@ fn decode_result_shape<Response: for<'de> Deserialize<'de>>(
 
 fn map_node_unavailable(error: JsonRpcCallError) -> SourceError {
     SourceError::NodeUnavailable {
-        reason: error.message,
+        reason: error.into_reason(),
     }
 }
 
@@ -2145,8 +2146,9 @@ pub(crate) fn is_unreadable_stored_block_refusal(message: &str) -> bool {
 ///
 /// A refusal to reassemble a stored block is permanent for that node. Any
 /// other refusal, including a reworded one, stays a changed upstream view.
-fn block_read_error(height: BlockHeight, reason: String) -> SourceError {
-    if is_unreadable_stored_block_refusal(&reason) {
+fn block_read_error(height: BlockHeight, node_message: &str) -> SourceError {
+    let reason = redact_untrusted_text(node_message);
+    if is_unreadable_stored_block_refusal(node_message) {
         SourceError::HistoricalBlockBodyUnavailable { height, reason }
     } else {
         SourceError::BlockUnavailable { height, reason }
@@ -2162,10 +2164,10 @@ fn tree_state_call_error(height: BlockHeight, error: JsonRpcCallError) -> Source
     if error.message.contains(FAST_SYNCED_TREE_STATE_REFUSAL) {
         SourceError::HistoricalTreeStateUnavailable {
             height,
-            reason: error.message,
+            reason: error.into_reason(),
         }
     } else {
-        block_read_error(height, error.message)
+        block_read_error(height, &error.message)
     }
 }
 
@@ -2186,13 +2188,14 @@ fn block_tree_state_call_error(block_id: BlockId, error: JsonRpcCallError) -> So
     {
         return tree_state_call_error(block_id.height, error);
     }
+    let code = error.code;
     tracing::warn!(
         target: "zinder::source",
         event = "tree_state_block_hash_refused",
         height = block_id.height.value(),
         block_hash = ?block_id.hash,
-        code = ?error.code,
-        reason = %error.message,
+        code = ?code,
+        reason = %error.into_reason(),
         "z_gettreestate refused the hash of a block the node served"
     );
     SourceError::SourceProtocolMismatch {
@@ -2211,13 +2214,13 @@ fn subtree_roots_call_error(
         SourceError::HistoricalSubtreeRootsUnavailable {
             protocol,
             start_index,
-            reason: error.message,
+            reason: error.into_reason(),
         }
     } else {
         SourceError::SubtreeRootsUnavailable {
             protocol,
             start_index,
-            reason: error.message,
+            reason: error.into_reason(),
         }
     }
 }
@@ -2255,7 +2258,7 @@ fn transparent_address_call_error(operation: &'static str, error: JsonRpcCallErr
         || error.code == Some(JSON_RPC_METHOD_NOT_FOUND_CODE)
     {
         SourceError::TransparentAddressIndexesUnavailable {
-            reason: error.message,
+            reason: error.into_reason(),
         }
     } else if ADDRESS_ROW_LIMIT_REFUSALS
         .iter()
@@ -2268,14 +2271,14 @@ fn transparent_address_call_error(operation: &'static str, error: JsonRpcCallErr
     } else if error.code == Some(JSON_RPC_OVERSIZED_RESPONSE_CODE) {
         SourceError::NodeResponseTooLarge {
             operation,
-            reason: error.message,
+            reason: error.into_reason(),
         }
     } else if error.code == Some(JSON_RPC_MISC_ERROR_CODE)
         && error.message.contains(BLOCK_COMMITTED_DURING_READ_REFUSAL)
     {
         SourceError::BlockCommittedDuringRead {
             operation,
-            reason: error.message,
+            reason: error.into_reason(),
         }
     } else {
         map_node_unavailable(error)
@@ -2683,10 +2686,10 @@ fn offending_range_split_retry_accounting(
 fn batch_block_error(height: BlockHeight, error: &ErrorObject<'_>) -> SourceError {
     if node_not_ready_code(i64::from(error.code())) {
         SourceError::NodeUnavailable {
-            reason: error.message().to_owned(),
+            reason: redact_untrusted_text(error.message()),
         }
     } else {
-        block_read_error(height, format!("getblock: {}", error.message()))
+        block_read_error(height, &format!("getblock: {}", error.message()))
     }
 }
 
@@ -3366,6 +3369,12 @@ struct JsonRpcCallError {
 }
 
 impl JsonRpcCallError {
+    /// Returns the node's message for an error reason, redacted as untrusted
+    /// text. Refusal matching reads the raw `message` instead.
+    fn into_reason(self) -> String {
+        redact_untrusted_text(&self.message)
+    }
+
     /// Returns whether the call error reports the requested resource was
     /// not found at the source.
     ///
@@ -3421,7 +3430,7 @@ fn map_transport_error(
         SourceError::NodeRateLimited { operation }
     } else {
         SourceError::NodeUnavailable {
-            reason: error.to_string(),
+            reason: redact_untrusted_text(&error.to_string()),
         }
     }
 }

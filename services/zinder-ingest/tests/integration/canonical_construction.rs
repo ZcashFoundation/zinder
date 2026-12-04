@@ -2294,11 +2294,15 @@ async fn an_indexer_status_message_is_redacted_in_the_fatal_log()
         .ok_or("the fatal ingest event must carry an error field")?;
 
     assert_eq!(exit, std::process::ExitCode::FAILURE);
+    let redacted_status = format!(
+        "Zebra indexer GetBlock failed: code: 'The service is currently unavailable', \
+         message: \"{}\"",
+        zinder_source::REDACTED_UNTRUSTED_TEXT
+    );
     for expected in [
         "fetch source chain segment for heights ",
         " after 5 attempts: ",
-        "Zebra indexer GetBlock failed: code: 'The service is currently unavailable'",
-        "http://[REDACTED]@node.internal:8232/",
+        redacted_status.as_str(),
     ] {
         assert!(
             logged.contains(expected),

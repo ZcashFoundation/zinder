@@ -28,7 +28,7 @@ mod zebra_indexer_mempool;
 mod zebra_json_rpc;
 mod zebra_ready_endpoint;
 
-pub use diagnostic_redaction::redact_diagnostic;
+pub use diagnostic_redaction::{REDACTED_UNTRUSTED_TEXT, redact_diagnostic, redact_untrusted_text};
 pub use json_rpc_mempool::{
     DEFAULT_MEMPOOL_POLL_INTERVAL, JsonRpcMempoolSource, JsonRpcMempoolSourceOptions,
 };

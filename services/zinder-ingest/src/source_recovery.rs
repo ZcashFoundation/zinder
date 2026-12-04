@@ -355,19 +355,31 @@ mod tests {
 
     #[test]
     fn readiness_and_fatal_log_redact_a_node_error_alike() {
-        let error = SourceError::NodeUnavailable {
-            reason: "proxy rejected http://zebra:hunter2@node:8232 with password=hunter3"
-                .to_owned(),
-        };
+        for (error, expected) in [
+            (
+                SourceError::NodeUnavailable {
+                    reason: zinder_source::redact_untrusted_text(
+                        "proxy rejected http://zebra:hunter2@node:8232 with password=hunter3",
+                    ),
+                },
+                format!(
+                    "upstream node is unavailable: {}",
+                    zinder_source::REDACTED_UNTRUSTED_TEXT
+                ),
+            ),
+            (
+                SourceError::NodeUnavailable {
+                    reason: "could not reach http://zebra:hunter2@node:8232/".to_owned(),
+                },
+                "upstream node is unavailable: could not reach http://[REDACTED]@node:8232/"
+                    .to_owned(),
+            ),
+        ] {
+            let reason = sanitize_reason(&error);
 
-        let reason = sanitize_reason(&error);
-
-        assert_eq!(
-            reason,
-            "upstream node is unavailable: proxy rejected http://[REDACTED]@node:8232 with \
-             password=[REDACTED]"
-        );
-        assert_eq!(reason, zinder_runtime::ErrorChain(&error).to_string());
+            assert_eq!(reason, expected);
+            assert_eq!(reason, zinder_runtime::ErrorChain(&error).to_string());
+        }
     }
 
     #[test]
