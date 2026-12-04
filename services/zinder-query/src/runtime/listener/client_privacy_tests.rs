@@ -284,6 +284,7 @@ async fn records_no_client_address_beside_request_parameters(
     listener
         .server
         .check_wallet_request_spans(&DRIVEN_METHODS)?;
+    listener.server.check_node_rpc_span()?;
     let client_addresses = channel.client_addresses();
     let parameters = request_parameters();
     listener.server.check_client_addresses(&client_addresses)?;
