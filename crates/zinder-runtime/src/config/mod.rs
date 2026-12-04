@@ -69,13 +69,16 @@ pub enum ConfigError {
     },
 
     /// Parsing a TOML configuration file failed.
-    #[error("failed to parse TOML configuration file {}: {}", path.display(), source.message())]
+    ///
+    /// The parser's own error quotes the offending line, which can hold a
+    /// secret, so only its short message and position are kept.
+    #[error("failed to parse TOML configuration file {}: {reason}", path.display())]
     ParseToml {
         /// File path whose contents were not valid TOML.
         path: PathBuf,
-        /// Underlying TOML parse error.
-        #[source]
-        source: Box<toml::de::Error>,
+        /// Parser message with the line and column of the error, such as
+        /// ``invalid basic string, expected `"` at line 4, column 27``.
+        reason: String,
     },
 
     /// An environment variable failed typed deserialization or validation.
@@ -375,10 +378,15 @@ pub fn duration_as_millis_u64(duration: Duration) -> u64 {
 /// that names the offending field and value on failure.
 ///
 /// Centralizing the error shape keeps the operator-visible message
-/// consistent across every section that takes a listen address.
+/// consistent across every section that takes a listen address. The value
+/// passes through [`zinder_source::redact_untrusted_text`], like every
+/// configuration value an error quotes.
 pub fn parse_socket_addr(field: &str, text: &str) -> Result<SocketAddr, ConfigError> {
     text.parse::<SocketAddr>().map_err(|source| {
-        ConfigError::invalid(format!("{field} {text} is not a socket address: {source}"))
+        ConfigError::invalid(format!(
+            "{field} {} is not a socket address: {source}",
+            zinder_source::redact_untrusted_text(text)
+        ))
     })
 }
 
@@ -684,7 +692,7 @@ mod tests {
     use super::*;
     use zinder_source::{
         IndexerTlsMaterial, NodeAuth, NodeFallbackSections, NodeHealthConfig, NodeIndexerTls,
-        NodeSection, NodeTarget,
+        NodeSection, NodeTarget, REDACTED_UNTRUSTED_TEXT,
     };
 
     #[test]
@@ -1222,6 +1230,136 @@ mod tests {
         assert!(token_conflict.is_err());
         assert!(load_bearer_token(None)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn a_toml_syntax_error_reports_its_position_without_quoting_the_line() -> Result<(), ConfigError>
+    {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        for (body, secret, position) in [
+            (
+                "[network]\nname = \"zcash-regtest\"\n\n[node.auth]\npassword = \"hunter2-secret\n",
+                "hunter2-secret",
+                "at line 5, column 27",
+            ),
+            (
+                "[node]\njson_rpc_addr = \"http://zebra:topsecret@node:8232\" junk\n",
+                "topsecret",
+                "at line 2, column ",
+            ),
+        ] {
+            let toml_path = dir.path().join("malformed.toml");
+            std::fs::write(&toml_path, body)
+                .map_err(|err| ConfigError::invalid(err.to_string()))?;
+            let capture = zinder_testkit::LogCapture::install_for_target("zinder::ingest");
+
+            let Err(error) = ConfigLoader::new()
+                .with_file(Some(toml_path))
+                .load::<ZinderConfig>()
+            else {
+                return Err(ConfigError::invalid("malformed TOML must not load"));
+            };
+            let exit = crate::emit_runtime_error(RuntimeService::Ingest, &error);
+
+            assert_eq!(exit, std::process::ExitCode::FAILURE);
+
+            assert!(matches!(error, ConfigError::ParseToml { .. }), "{error}");
+            let rendered = crate::ErrorChain(&error).to_string();
+            assert!(rendered.contains(position), "{rendered}");
+            assert!(!rendered.contains(secret), "{rendered}");
+            let logged = capture
+                .events()
+                .iter()
+                .find(|event| event.field("event") == Some("ingest_run_failed"))
+                .and_then(|event| event.field("error").map(str::to_owned))
+                .ok_or_else(|| ConfigError::invalid("the fatal event must carry the error"))?;
+            assert!(logged.starts_with("failed to parse TOML configuration file "));
+            assert!(!logged.contains(secret), "{logged}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_rejected_config_value_is_not_echoed_when_it_looks_like_a_credential()
+    -> Result<(), ConfigError> {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        let toml_path = dir.path().join("credential-value.toml");
+        std::fs::write(
+            &toml_path,
+            "[storage]\nraw_blob_policy = \"password=hunter2-secret\"\n",
+        )
+        .map_err(|err| ConfigError::invalid(err.to_string()))?;
+
+        let Err(error) = ConfigLoader::new()
+            .with_file(Some(toml_path))
+            .load::<ZinderConfig>()
+        else {
+            return Err(ConfigError::invalid("an unknown policy must not load"));
+        };
+
+        let rendered = crate::ErrorChain(&error).to_string();
+        assert!(rendered.contains("unknown variant"), "{rendered}");
+        assert!(rendered.contains(REDACTED_UNTRUSTED_TEXT), "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_custom_deserializer_cannot_quote_a_credential_into_the_fatal_log()
+    -> Result<(), ConfigError> {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        let toml_path = dir.path().join("custom-deserializer.toml");
+        std::fs::write(
+            &toml_path,
+            "[query]\nresponse_compression = [\"password=hunter2-secret\"]\n",
+        )
+        .map_err(|err| ConfigError::invalid(err.to_string()))?;
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::query");
+
+        let Err(error) = ConfigLoader::new()
+            .with_file(Some(toml_path))
+            .load::<ZinderConfig>()
+        else {
+            return Err(ConfigError::invalid(
+                "an unsupported encoding must not load",
+            ));
+        };
+        let exit = crate::emit_runtime_error(RuntimeService::Query, &error);
+
+        assert_eq!(exit, std::process::ExitCode::FAILURE);
+        assert!(
+            matches!(
+                &error,
+                ConfigError::Deserialize { path: Some(path), .. }
+                    if path.starts_with("query.response_compression")
+            ),
+            "{error:?}"
+        );
+        let logged = capture
+            .events()
+            .iter()
+            .find(|event| event.field("event") == Some("query_run_failed"))
+            .and_then(|event| event.field("error").map(str::to_owned))
+            .ok_or_else(|| ConfigError::invalid("the fatal event must carry the error"))?;
+        assert!(logged.contains("query.response_compression"), "{logged}");
+        assert!(logged.contains(REDACTED_UNTRUSTED_TEXT), "{logged}");
+        assert!(!logged.contains("hunter2"), "{logged}");
+        Ok(())
+    }
+
+    #[test]
+    fn zinder_config_error_text_is_unchanged_in_the_fatal_log() {
+        for error in [
+            ConfigError::MissingField {
+                field: "node.auth.password",
+            },
+            ConfigError::invalid(BearerTokenError::Empty.to_string()),
+            ConfigError::invalid(
+                "ingest_control.bearer_token_path requires a non-loopback ingest_control.listen_addr",
+            ),
+        ] {
+            assert_eq!(crate::ErrorChain(&error).to_string(), error.to_string());
+        }
     }
 
     #[test]

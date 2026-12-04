@@ -43,7 +43,8 @@ use crate::{
     MempoolSourceAdmissionLimits, MempoolSourceCapabilities, MempoolSourceEntry,
     MempoolSourceEvent, MempoolSourceEventStream, NodeIndexerTls, NodeTarget, SourceError,
     UpstreamTransactionLookup, ZebraIndexerChainTipSource, ZebraIndexerChainTipSourceOptions,
-    ZebraJsonRpcSource, mempool_source::MempoolSourceAdmission, node_call_budget::NodeCallLane,
+    ZebraJsonRpcSource, diagnostic_redaction::grpc_status_diagnostic,
+    mempool_source::MempoolSourceAdmission, node_call_budget::NodeCallLane,
 };
 
 const ZEBRA_INDEXER_STREAMING_BACKEND_LABEL: &str = "zebra_indexer_streaming";
@@ -207,7 +208,10 @@ impl MempoolSource for ZebraIndexerMempoolSource {
             .mempool_change(Request::new(Empty {}))
             .await
             .map_err(|status| SourceError::MempoolStreamUnavailable {
-                reason: format!("indexer mempool_change call failed: {status}"),
+                reason: format!(
+                    "indexer mempool_change call failed: {}",
+                    grpc_status_diagnostic(&status)
+                ),
             })?;
         let wire_stream = response.into_inner();
 
@@ -246,7 +250,10 @@ fn spawn_wire_event_pump(
                 Err(stream_status) => {
                     let _ = wire_sender
                         .send(Err(SourceError::MempoolStreamUnavailable {
-                            reason: format!("indexer mempool_change stream ended: {stream_status}"),
+                            reason: format!(
+                                "indexer mempool_change stream ended: {}",
+                                grpc_status_diagnostic(&stream_status)
+                            ),
                         }))
                         .await;
                     return;
@@ -1566,5 +1573,139 @@ mod tests {
             "a blocked consumer must stop resnapshot hydration before all raw transactions are retained"
         );
         Ok(())
+    }
+
+    /// Streams that fail after the subscription is established, with a status
+    /// a node or proxy filled with credentials.
+    mod mid_stream_status {
+        use std::{pin::Pin, time::Duration};
+
+        use futures_util::{Stream, stream};
+        use tokio::sync::mpsc;
+        use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
+        use tonic::{Request, Response, Status, transport::Server};
+        use zinder_proto::external::zebra_indexer_rpc::{
+            BlockAndHash, BlockHashAndHeight, BlockRequest, Empty, MempoolChangeMessage,
+            NonFinalizedStateChangeRequest,
+            indexer_client::IndexerClient,
+            indexer_server::{Indexer, IndexerServer},
+        };
+
+        use super::super::spawn_wire_event_pump;
+        use crate::{
+            NodeAuth, REDACTED_UNTRUSTED_TEXT, SourceError, ZebraIndexerChainTipSource,
+            ZebraIndexerSourceTarget, ZebraJsonRpcSource,
+        };
+
+        const REFUSAL: &str = "proxy reset http://zebra:hunter2@node:8232 password=hunter3";
+
+        type FailingStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+        fn failing_stream<T: Send + 'static>() -> FailingStream<T> {
+            Box::pin(stream::iter([Err(Status::unavailable(REFUSAL))]))
+        }
+
+        struct FailingStreamIndexer;
+
+        #[tonic::async_trait]
+        impl Indexer for FailingStreamIndexer {
+            type ChainTipChangeStream = FailingStream<BlockHashAndHeight>;
+            type NonFinalizedStateChangeStream = FailingStream<BlockAndHash>;
+            type MempoolChangeStream = FailingStream<MempoolChangeMessage>;
+
+            async fn chain_tip_change(
+                &self,
+                _request: Request<Empty>,
+            ) -> Result<Response<Self::ChainTipChangeStream>, Status> {
+                Ok(Response::new(failing_stream()))
+            }
+
+            async fn non_finalized_state_change(
+                &self,
+                _request: Request<NonFinalizedStateChangeRequest>,
+            ) -> Result<Response<Self::NonFinalizedStateChangeStream>, Status> {
+                Ok(Response::new(failing_stream()))
+            }
+
+            async fn mempool_change(
+                &self,
+                _request: Request<Empty>,
+            ) -> Result<Response<Self::MempoolChangeStream>, Status> {
+                Ok(Response::new(failing_stream()))
+            }
+
+            async fn get_block(
+                &self,
+                _request: Request<BlockRequest>,
+            ) -> Result<Response<BlockAndHash>, Status> {
+                Err(Status::unimplemented("streams only"))
+            }
+        }
+
+        async fn start_indexer() -> eyre::Result<String> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            tokio::spawn(
+                Server::builder()
+                    .add_service(IndexerServer::new(FailingStreamIndexer))
+                    .serve_with_incoming(TcpListenerStream::new(listener)),
+            );
+            Ok(format!("http://{address}"))
+        }
+
+        fn assert_redacted(reason: &str) {
+            assert!(
+                reason.contains("code: 'The service is currently unavailable'"),
+                "{reason}"
+            );
+            assert!(reason.contains(REDACTED_UNTRUSTED_TEXT), "{reason}");
+            assert!(!reason.contains("hunter"), "{reason}");
+        }
+
+        #[tokio::test]
+        async fn a_mempool_stream_status_is_redacted() -> eyre::Result<()> {
+            let endpoint = start_indexer().await?;
+            let mut client = IndexerClient::connect(endpoint).await?;
+            let wire_stream = client
+                .mempool_change(Request::new(Empty {}))
+                .await?
+                .into_inner();
+            let hydration_json_rpc = ZebraJsonRpcSource::new(
+                zinder_core::Network::ZcashRegtest,
+                "http://127.0.0.1:9".to_owned(),
+                NodeAuth::None,
+                Duration::from_secs(1),
+            )?;
+            let (wire_sender, mut wire_receiver) = mpsc::channel(1);
+
+            spawn_wire_event_pump(wire_stream, hydration_json_rpc, wire_sender);
+
+            let Some(Err(SourceError::MempoolStreamUnavailable { reason })) =
+                wire_receiver.recv().await
+            else {
+                return Err(eyre::eyre!("the pump must forward the stream failure"));
+            };
+            assert!(reason.starts_with("indexer mempool_change stream ended: "));
+            assert_redacted(&reason);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_chain_tip_stream_status_is_redacted() -> eyre::Result<()> {
+            let endpoint = start_indexer().await?;
+            let mut notifications =
+                ZebraIndexerChainTipSource::new(ZebraIndexerSourceTarget::new(endpoint))
+                    .subscribe()
+                    .await?;
+
+            let Some(Err(SourceError::ChainTipStreamUnavailable { reason })) =
+                notifications.next().await
+            else {
+                return Err(eyre::eyre!("the stream must report its failure"));
+            };
+            assert!(reason.starts_with("indexer chain_tip_change stream ended: "));
+            assert_redacted(&reason);
+            Ok(())
+        }
     }
 }

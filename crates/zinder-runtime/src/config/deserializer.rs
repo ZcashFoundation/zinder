@@ -6,6 +6,7 @@ use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
     VariantAccess, Visitor,
 };
+use zinder_source::redact_untrusted_text;
 
 use super::{
     ConfigError, suggest_env_var,
@@ -126,6 +127,13 @@ impl DeserError {
         }
     }
 
+    /// Converts the deserializer failure into the configuration error that
+    /// operators see.
+    ///
+    /// A message can quote a configuration value, including through any type's
+    /// own `Deserialize` implementation, so every message and environment
+    /// reason passes through [`redact_untrusted_text`] here. Unknown-field
+    /// errors name only keys and keep their hints.
     fn into_config_error(self) -> ConfigError {
         match self.kind {
             DeserErrorKind::UnknownField {
@@ -161,7 +169,7 @@ impl DeserError {
             DeserErrorKind::InvalidEnvValue { origin, reason } => ConfigError::InvalidEnvValue {
                 original_name: origin.var_name,
                 key: origin.path,
-                reason,
+                reason: redact_untrusted_text(&reason),
             },
             DeserErrorKind::Message {
                 path,
@@ -170,7 +178,7 @@ impl DeserError {
             } => ConfigError::InvalidEnvValue {
                 original_name: origin.var_name,
                 key: path.unwrap_or(origin.path),
-                reason: message,
+                reason: redact_untrusted_text(&message),
             },
             DeserErrorKind::Message {
                 path,
@@ -178,7 +186,7 @@ impl DeserError {
                 message,
             } => ConfigError::Deserialize {
                 path,
-                reason: message,
+                reason: redact_untrusted_text(&message),
             },
         }
     }
@@ -208,6 +216,20 @@ impl de::Error for DeserError {
         Self::message(None, None, message.to_string())
     }
 
+    fn invalid_type(unexpected: de::Unexpected<'_>, expected: &dyn de::Expected) -> Self {
+        Self::custom(format_args!(
+            "invalid type: {}, expected {expected}",
+            UnexpectedValue(unexpected)
+        ))
+    }
+
+    fn invalid_value(unexpected: de::Unexpected<'_>, expected: &dyn de::Expected) -> Self {
+        Self::custom(format_args!(
+            "invalid value: {}, expected {expected}",
+            UnexpectedValue(unexpected)
+        ))
+    }
+
     fn unknown_field(field: &str, expected: &'static [&'static str]) -> Self {
         Self {
             kind: DeserErrorKind::UnknownField {
@@ -217,6 +239,20 @@ impl de::Error for DeserError {
                 env_origin: None,
                 enriched: false,
             },
+        }
+    }
+}
+
+/// Renders a rejected configuration value with any text the operator supplied
+/// passed through [`redact_untrusted_text`].
+struct UnexpectedValue<'a>(de::Unexpected<'a>);
+
+impl fmt::Display for UnexpectedValue<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let de::Unexpected::Str(text) = self.0 {
+            write!(formatter, "string {:?}", redact_untrusted_text(text))
+        } else {
+            write!(formatter, "{}", self.0)
         }
     }
 }
@@ -1314,7 +1350,10 @@ impl<'de> EnumAccess<'de> for EnumStringAccess<'de> {
                     DeserError::message(
                         None,
                         None,
-                        format!("unknown variant `{}`, {expected}", self.text),
+                        format!(
+                            "unknown variant `{}`, {expected}",
+                            redact_untrusted_text(self.text)
+                        ),
                     )
                 },
                 |origin| DeserError::invalid_env(origin, format!("invalid variant; {expected}")),

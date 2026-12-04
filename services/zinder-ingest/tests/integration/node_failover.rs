@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     num::NonZeroU32,
     path::Path,
+    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -39,6 +40,7 @@ use zinder_ingest::{
 use zinder_proto::v1::ingest::CanonicalWriterStatusResponse;
 use zinder_runtime::{
     ActiveNodeEndpoint, ComposedReadiness, Readiness, ReadinessCause, ReadinessInput,
+    RuntimeService, emit_runtime_error,
 };
 use zinder_source::{
     NodeAuth, NodeCapabilities, NodeCapability, NodeSet, NodeSource, NodeStorageMode, SourceBlock,
@@ -100,16 +102,24 @@ type StorageReadGate = (usize, Arc<tokio::sync::Semaphore>);
 enum ConstructionFault {
     WarmingUp,
     Disconnected,
+    TransportReset,
     RateLimited,
     ProtocolMismatch,
     Reorg,
 }
+
+/// The status tonic reports when the node closes a busy HTTP/2 connection
+/// under an in-flight `GetBlock` call.
+const TRANSPORT_RESET_REASON: &str = "Zebra indexer GetBlock failed: code: 'The service is currently unavailable', message: \"h2 protocol error: error reading a body from connection\"";
 
 impl ConstructionFault {
     fn error(self) -> SourceError {
         match self {
             Self::WarmingUp => SourceError::NodeUnavailable {
                 reason: "node is warming up".to_owned(),
+            },
+            Self::TransportReset => SourceError::NodeUnavailable {
+                reason: TRANSPORT_RESET_REASON.to_owned(),
             },
             Self::Disconnected => SourceError::ChainTipStreamUnavailable {
                 reason: "connection lost".to_owned(),
@@ -1098,11 +1108,14 @@ async fn construction_does_not_switch_on_a_malformed_tip_reply() -> TestResult {
         built.outcome,
         Err(CanonicalWriterError::Construction(
             CanonicalConstructionError::Source {
-                source: IngestError::Source(SourceError::SourceProtocolMismatch {
-                    reason: "getbestblockheightandhash returned an invalid tip object",
-                }),
+                source: IngestError::SourceRequestFailed { attempt: 1, source, .. },
             }
-        ))
+        )) if matches!(
+            *source,
+            SourceError::SourceProtocolMismatch {
+                reason: "getbestblockheightandhash returned an invalid tip object",
+            }
+        )
     ));
     assert_eq!(server.requests()?.len(), 1);
     assert!(standby_requests.lock().is_empty());
@@ -1421,7 +1434,7 @@ async fn assert_construction_refuses_standby(
         built.outcome,
         Err(CanonicalWriterError::Construction(
             CanonicalConstructionError::Source {
-                source: IngestError::SourceRetryDeadlineExceeded { .. }
+                source: IngestError::SourceRetryDeadlineExceeded { .. },
             },
         ))
     ));
@@ -1456,6 +1469,42 @@ async fn construction_exits_when_transport_retries_expire_without_a_standby() ->
     Ok(())
 }
 
+/// The fatal ingest log of a construction that ran out of retries names the
+/// failed request, its heights, its attempts, and the transport status.
+#[tokio::test]
+async fn construction_fatal_log_names_the_request_heights_attempts_and_transport_cause()
+-> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+    primary.construction_segment_fault = Some(ConstructionFault::TransportReset);
+    let path = directory.path().join("canonical");
+    let built = run_construction(&path, primary, None).await?;
+    let Err(error) = built.outcome else {
+        return Err("construction must fail after the transport retries expire".into());
+    };
+
+    let capture = LogCapture::install_for_target("zinder::ingest");
+    let exit = emit_runtime_error(RuntimeService::Ingest, &error);
+    let logged = capture
+        .events()
+        .iter()
+        .find(|event| event.field("event") == Some("ingest_run_failed"))
+        .and_then(|event| event.field("error").map(str::to_owned))
+        .ok_or("the fatal ingest event must carry an error field")?;
+
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert_eq!(
+        logged,
+        format!(
+            "canonical construction source pipeline failed: ingest source retry deadline \
+             exceeded during fetch source chain segment for heights 2 through 2 after 5 \
+             attempts: upstream node is unavailable: {TRANSPORT_RESET_REASON}"
+        )
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn construction_does_not_switch_on_protocol_chain_or_rate_limit_failures() -> TestResult {
     let directory = tempdir()?;
@@ -1482,7 +1531,7 @@ async fn construction_does_not_switch_on_protocol_chain_or_rate_limit_failures()
                 IngestError::SourceRetryDeadlineExceeded { .. }
             ));
         } else {
-            let IngestError::Source(error) = source else {
+            let IngestError::SourceRequestFailed { source: error, .. } = source else {
                 return Err("unexpected construction failure".into());
             };
             assert_eq!(

@@ -314,6 +314,15 @@ pub enum CanonicalConstructionError {
         #[source]
         source: IngestError,
     },
+    /// Admitting, preparing, or positioning one source block failed.
+    #[error("canonical construction failed at height {}", height.value())]
+    SourceBlock {
+        /// Height of the failed block.
+        height: BlockHeight,
+        /// Concrete ingest failure preserved for diagnosis.
+        #[source]
+        source: Box<IngestError>,
+    },
     /// Canonical storage construction failed.
     #[error(transparent)]
     Store(#[from] CanonicalStoreError),
@@ -858,6 +867,7 @@ fn admit_source_blocks(
                     state.pending_chunk = None;
                     return Some((Err(error), state));
                 }
+                let height = source_block.height;
                 let permits = memory_permits_for_block(
                     source_block.raw_block_bytes.capacity(),
                     state.prepare_memory_permits,
@@ -866,10 +876,11 @@ fn admit_source_blocks(
                     .acquire_many_owned(permits)
                     .await
                 else {
-                    let error = CanonicalConstructionError::Source {
-                        source: IngestError::BlockingTaskFailed {
+                    let error = CanonicalConstructionError::SourceBlock {
+                        height,
+                        source: Box::new(IngestError::BlockingTaskFailed {
                             reason: "canonical preparation memory gate closed".to_owned(),
-                        },
+                        }),
                     };
                     return Some((Err(error), state));
                 };
@@ -997,17 +1008,22 @@ async fn prepare_admitted_source_block(
         source_block,
         memory_permit,
     } = admitted;
+    let height = source_block.height;
     let prepared = tokio::task::spawn_blocking(move || {
         prepare_canonical_block_for_retention(&source_block, &activations, raw_blob_retention)
             .map_err(IngestError::from)
     })
     .await
-    .map_err(|join_error| CanonicalConstructionError::Source {
-        source: IngestError::BlockingTaskFailed {
+    .map_err(|join_error| CanonicalConstructionError::SourceBlock {
+        height,
+        source: Box::new(IngestError::BlockingTaskFailed {
             reason: join_error.to_string(),
-        },
+        }),
     })?
-    .map_err(|source| CanonicalConstructionError::Source { source })?;
+    .map_err(|source| CanonicalConstructionError::SourceBlock {
+        height,
+        source: Box::new(source),
+    })?;
     Ok(QueuedPreparedBlock {
         prepared,
         memory_permit,
@@ -2080,8 +2096,9 @@ impl CanonicalBuildBlockReceiver {
         let tree_appended_at = Instant::now();
         let positioned =
             position_canonical_block(prepared, &mut self.running_tree_sizes).map_err(|source| {
-                CanonicalConstructionError::Source {
-                    source: IngestError::from(source),
+                CanonicalConstructionError::SourceBlock {
+                    height,
+                    source: Box::new(IngestError::from(source)),
                 }
             })?;
         if positioned.tip_metadata != accumulated {
@@ -2410,6 +2427,67 @@ mod tests {
     }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn a_closed_preparation_memory_gate_names_the_waiting_block() -> TestResult {
+        use futures_util::StreamExt as _;
+
+        let prepare_memory = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        prepare_memory.close();
+        let mut admitted = std::pin::pin!(super::admit_source_blocks(
+            test_chunk_stream(&[3], 64),
+            prepare_memory,
+            1,
+            zinder_core::Network::ZcashRegtest,
+        ));
+
+        let Some(Err(error)) = admitted.next().await else {
+            return Err("a closed memory gate must refuse the block".into());
+        };
+        assert!(matches!(
+            &error,
+            super::CanonicalConstructionError::SourceBlock { height, .. }
+                if *height == zinder_core::BlockHeight::new(3)
+        ));
+        assert_eq!(
+            zinder_runtime::ErrorChain(&error).to_string(),
+            "canonical construction failed at height 3: blocking storage task failed to join: \
+             canonical preparation memory gate closed"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_block_that_fails_preparation_names_its_height_and_cause() -> TestResult {
+        let prepare_memory = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let admitted = super::AdmittedSourceBlock {
+            source_block: test_source_block_with_capacity(7, 1),
+            memory_permit: prepare_memory.acquire_owned().await?,
+        };
+
+        let Err(error) = super::prepare_admitted_source_block(
+            admitted,
+            std::sync::Arc::new(zinder_testkit::sample_regtest_upgrade_activations()),
+            super::RawBlobRetention::None,
+        )
+        .await
+        else {
+            return Err("a one-byte block must fail preparation".into());
+        };
+
+        assert!(matches!(
+            &error,
+            super::CanonicalConstructionError::SourceBlock { height, .. }
+                if *height == zinder_core::BlockHeight::new(7)
+        ));
+        let rendered = zinder_runtime::ErrorChain(&error).to_string();
+        assert!(
+            rendered.starts_with("canonical construction failed at height 7: ")
+                && rendered.len() > "canonical construction failed at height 7: ".len(),
+            "{rendered}"
+        );
+        Ok(())
+    }
 
     fn test_source_block_with_capacity(height: u32, capacity: usize) -> zinder_source::SourceBlock {
         let mut raw_bytes = Vec::with_capacity(capacity);

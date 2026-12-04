@@ -274,9 +274,9 @@ impl ConfigTree {
             source,
         })?;
         let parsed =
-            toml::from_str::<toml::Table>(&raw_toml).map_err(|source| ConfigError::ParseToml {
+            toml::from_str::<toml::Table>(&raw_toml).map_err(|error| ConfigError::ParseToml {
                 path: path.to_path_buf(),
-                source: Box::new(source),
+                reason: toml_parse_reason(&raw_toml, &error),
             })?;
         let ConfigNode::Table(ref mut root_map) = self.root else {
             return Err(ConfigError::invalid("configuration root must be a table"));
@@ -316,6 +316,24 @@ impl ConfigTree {
         }
         Ok(())
     }
+}
+
+/// Returns the parser's short message and the 1-based line and column of the
+/// error, without quoting the input line.
+fn toml_parse_reason(raw_toml: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    let Some(offset) = error
+        .span()
+        .map(|span| span.start)
+        .filter(|start| raw_toml.is_char_boundary(*start))
+    else {
+        return message.to_owned();
+    };
+    let before = &raw_toml[..offset];
+    let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    let line = before.matches('\n').count() + 1;
+    let column = before[line_start..].chars().count() + 1;
+    format!("{message} at line {line}, column {column}")
 }
 
 fn parse_env_segments(

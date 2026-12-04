@@ -43,7 +43,7 @@ use tower::{
 };
 
 use crate::{
-    ClientAddressSource, DEFAULT_GRPC_SEND_STALL_TIMEOUT, GrpcCallTerminationLayer,
+    ClientAddressSource, DEFAULT_GRPC_SEND_STALL_TIMEOUT, ErrorChain, GrpcCallTerminationLayer,
     GrpcReceiveLimitLayer, GrpcReceiveLimits, GrpcSendStallLayer, OpsEndpointHandle,
     OpsServerError, Readiness, RuntimeService, cancel_on_terminating_signal,
     public_grpc_server::{OpenGrpcCalls, supervised_grpc_layers, supervised_router},
@@ -473,7 +473,7 @@ fn log_task_exit(service: &'static str, task: &'static str, failure: Option<&Run
             event = "runtime_task_failed",
             service,
             task,
-            error = %error,
+            error = %ErrorChain(error),
             "runtime task failed"
         );
     } else {

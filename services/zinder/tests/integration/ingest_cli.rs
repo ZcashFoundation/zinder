@@ -51,6 +51,29 @@ fn print_config_validates_and_redacts_basic_auth() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+/// A syntax error on a secret's line is reported by position, without the
+/// line's text.
+#[test]
+fn print_config_reports_a_malformed_secret_line_without_its_value() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let config_path = tempdir.path().join("zinder-ingest.toml");
+    fs::write(
+        &config_path,
+        "[network]\nname = \"zcash-regtest\"\n\n[node.auth]\nmethod = \"basic\"\npassword = \"hunter2-secret\n",
+    )?;
+
+    let output = zinder_ingest_command()
+        .args(["--print-config", "--config", path_str(&config_path)?])
+        .output()?;
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("ingest_run_failed"), "{stderr}");
+    assert!(stderr.contains("at line 6, column 27"), "{stderr}");
+    assert!(!stderr.contains("hunter2-secret"), "{stderr}");
+    Ok(())
+}
+
 #[test]
 fn print_config_applies_ops_listener_override() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
@@ -512,7 +535,7 @@ fn print_config_output_round_trips() -> Result<(), Box<dyn Error>> {
     assert!(!rejected_redacted.status.success(), "{rejected_redacted:?}");
     let rejected_stderr = String::from_utf8(rejected_redacted.stderr)?;
     assert!(
-        rejected_stderr.contains("literal `[REDACTED]` is not a valid secret"),
+        rejected_stderr.contains("literal `[REDACTED]` is the placeholder `--print-config` prints"),
         "{rejected_stderr}"
     );
 

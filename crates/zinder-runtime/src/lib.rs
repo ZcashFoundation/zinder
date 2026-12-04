@@ -57,6 +57,7 @@ mod canonical_writer_status;
 mod composed_readiness;
 mod config;
 mod env_var_docs;
+mod error_chain;
 mod http_listener;
 mod logging;
 mod memory_budget;
@@ -106,6 +107,7 @@ pub use env_var_docs::{
     ENVIRONMENT_VARIABLES, EnvVarDoc, Requirement as EnvVarRequirement,
     render_environment_variable_table,
 };
+pub use error_chain::ErrorChain;
 pub use http_listener::{
     DEFAULT_HTTP_HEADER_READ_TIMEOUT, DEFAULT_HTTP_MAX_CONNECTIONS,
     DEFAULT_HTTP_MAX_REQUEST_BODY_BYTES, DEFAULT_HTTP_REQUEST_BODY_READ_TIMEOUT,

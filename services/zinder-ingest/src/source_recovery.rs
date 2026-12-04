@@ -8,11 +8,11 @@
 //!
 //! ## Posture
 //!
-//! - **Source-shaped errors** (every variant of [`SourceError`]) are
-//!   recoverable. The loop drains readiness with operator-actionable
-//!   detail, backs off according to the failure class, and continues. A
-//!   classification scheme that puts unknown upstream failures into a
-//!   process-exit path is fragile by construction.
+//! - **Source-shaped errors** (every variant of [`SourceError`], bare or in
+//!   [`IngestError::SourceRequestFailed`]) are recoverable. The loop drains
+//!   readiness with operator-actionable detail, backs off according to the
+//!   failure class, and continues. A classification scheme that puts unknown
+//!   upstream failures into a process-exit path is fragile by construction.
 //! - **Source-retry-budget exhaustion** and **per-call deadline
 //!   exhaustion** ([`IngestError::SourceRetryBudgetExceeded`],
 //!   [`IngestError::SourceRetryDeadlineExceeded`]) are recoverable; the
@@ -30,15 +30,15 @@
 use std::{borrow::Cow, time::Duration};
 
 use zinder_runtime::NodeUnavailableDetail;
-use zinder_source::{SourceError, SourceFailureClass};
+use zinder_source::{SourceError, SourceFailureClass, redact_diagnostic};
 
 use crate::chain_ingest::IngestError;
 
 /// Maximum length of the `last_reason` string carried in readiness payloads.
 ///
 /// Bounds the public readiness JSON and Prometheus payload regardless of
-/// how verbose a particular upstream error message is. Strings longer than
-/// this are truncated with an ASCII ellipsis suffix.
+/// how verbose a particular upstream error message is. Longer reasons are
+/// cut and end with `…`.
 const READINESS_REASON_MAX_BYTES: usize = 256;
 
 /// What a long-running writer loop should do after seeing an ingest error.
@@ -159,14 +159,8 @@ pub(crate) fn decide_recovery(
     backoff: SourceRecoveryBackoff,
 ) -> SourceRecoveryDecision {
     match error {
-        IngestError::Source(source) => {
-            let class = source.upstream_classification();
-            SourceRecoveryDecision::Recover {
-                failure_class: class,
-                last_reason: sanitize_reason(source),
-                backoff: backoff.for_class(class),
-            }
-        }
+        IngestError::Source(source) => recover_from_source(source, backoff),
+        IngestError::SourceRequestFailed { source, .. } => recover_from_source(source, backoff),
         IngestError::SourceRetryBudgetExceeded { operation, .. }
         | IngestError::SourceRetryDeadlineExceeded { operation, .. } => {
             SourceRecoveryDecision::Recover {
@@ -182,6 +176,18 @@ pub(crate) fn decide_recovery(
         | IngestError::CanonicalBlockConstruction(_)
         | IngestError::BlockingTaskFailed { .. }
         | IngestError::SourceSegmentFetchTaskStopped { .. } => SourceRecoveryDecision::Exit,
+    }
+}
+
+fn recover_from_source(
+    source: &SourceError,
+    backoff: SourceRecoveryBackoff,
+) -> SourceRecoveryDecision {
+    let class = source.upstream_classification();
+    SourceRecoveryDecision::Recover {
+        failure_class: class,
+        last_reason: sanitize_reason(source),
+        backoff: backoff.for_class(class),
     }
 }
 
@@ -230,18 +236,10 @@ pub(crate) fn sanitize_reason(error: &SourceError) -> Cow<'static, str> {
     Cow::Owned(truncate_reason(&error.to_string()))
 }
 
+/// Redacts and bounds a readiness reason with the same rule the fatal log's
+/// error chain uses, so neither exposes what the other hides.
 fn truncate_reason(reason: &str) -> String {
-    if reason.len() <= READINESS_REASON_MAX_BYTES {
-        reason.to_owned()
-    } else {
-        let mut truncated = reason
-            .char_indices()
-            .take_while(|(byte_index, _)| *byte_index < READINESS_REASON_MAX_BYTES)
-            .map(|(_, ch)| ch)
-            .collect::<String>();
-        truncated.push('…');
-        truncated
-    }
+    redact_diagnostic(reason, READINESS_REASON_MAX_BYTES)
 }
 
 #[cfg(test)]
@@ -323,7 +321,10 @@ mod tests {
     fn retry_exhaustion_is_recoverable() {
         let error = IngestError::SourceRetryDeadlineExceeded {
             operation: "fetch_block at height 1234".to_owned(),
-            reason: "transient timeout".to_owned(),
+            attempts: 5,
+            source: Box::new(SourceError::NodeUnavailable {
+                reason: "transient timeout".to_owned(),
+            }),
         };
         let decision = decide_recovery(&error, SourceRecoveryBackoff::FAST_FOR_TESTS);
         let SourceRecoveryDecision::Recover {
@@ -350,6 +351,35 @@ mod tests {
         let truncated = truncate_reason(&long);
         assert!(truncated.ends_with('…'));
         assert!(truncated.len() <= super::READINESS_REASON_MAX_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn readiness_and_fatal_log_redact_a_node_error_alike() {
+        for (error, expected) in [
+            (
+                SourceError::NodeUnavailable {
+                    reason: zinder_source::redact_untrusted_text(
+                        "proxy rejected http://zebra:hunter2@node:8232 with password=hunter3",
+                    ),
+                },
+                format!(
+                    "upstream node is unavailable: {}",
+                    zinder_source::REDACTED_UNTRUSTED_TEXT
+                ),
+            ),
+            (
+                SourceError::NodeUnavailable {
+                    reason: "could not reach http://zebra:hunter2@node:8232/".to_owned(),
+                },
+                "upstream node is unavailable: could not reach http://[REDACTED]@node:8232/"
+                    .to_owned(),
+            ),
+        ] {
+            let reason = sanitize_reason(&error);
+
+            assert_eq!(reason, expected);
+            assert_eq!(reason, zinder_runtime::ErrorChain(&error).to_string());
+        }
     }
 
     #[test]

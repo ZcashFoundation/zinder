@@ -1162,8 +1162,11 @@ mod tests {
             queue_completed_prefetch(&state, Err(exhausted_prefetch(concurrent))).await;
             assert!(matches!(
                 state.drain_after_failure(exhausted_prefetch(first)).await,
-                Err(IngestError::SourceRetryDeadlineExceeded { reason, .. })
-                    if reason == NodeRateLimited.label()
+                Err(IngestError::SourceRetryDeadlineExceeded { source, .. })
+                    if matches!(
+                        source.as_ref(),
+                        SourceError::NodeUnavailable { reason } if reason == NodeRateLimited.label()
+                    )
             ));
         }
         Ok(())
@@ -1258,7 +1261,10 @@ mod tests {
         SourceRetryFailure {
             error: IngestError::SourceRetryDeadlineExceeded {
                 operation: "getblock".to_owned(),
-                reason: class.label().to_owned(),
+                attempts: 5,
+                source: Box::new(SourceError::NodeUnavailable {
+                    reason: class.label().to_owned(),
+                }),
             },
             exhausted_class: Some(class),
         }

@@ -522,7 +522,11 @@ ingest repeats those reads on the new endpoint.
 
 Ingest exits if no candidate qualifies or the failure does not allow a switch.
 Chain and protocol mismatches, malformed data, and exhausted HTTP 429 retries
-do not trigger failover. A restart discards unpublished staging.
+do not trigger failover. A restart discards unpublished staging. The
+`ingest_run_failed` event names the source request that failed, the heights
+it covered, how many attempts it made, and the node's error, such as the gRPC
+status of a dropped connection. A failure while preparing or positioning a
+block names that block's height.
 
 Failover rules:
 

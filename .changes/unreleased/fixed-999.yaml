@@ -1,0 +1,7 @@
+kind: fixed
+body: When a Zinder runtime exits with an error, its fatal log event, such as `ingest_run_failed`, now includes every underlying cause instead of only the outer message. A failed fresh canonical build names the source request, its block heights, how many attempts it made, and the node's error, such as the gRPC status of a dropped connection. A node or proxy message, or a configuration value, that looks like it holds a credential is replaced whole with a redaction placeholder in these events and in readiness reasons, and URL credentials are always hidden.
+time: 2026-12-04T09:16:26.769098626Z
+custom:
+    Bump: patch
+    PR: "999"
+    Upgrade: compatible
