@@ -175,6 +175,7 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     transparent_address_support: bool,
     mempool_surface: Option<SharedMempoolSurface>,
     tip_change_watcher: Option<SharedTipChangeWatcher>,
+    donation_address: Option<Arc<str>>,
     ping: LightwalletdPing,
     response_compression: ResponseCompression,
 }
@@ -231,6 +232,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
             transparent_address_support: false,
             mempool_surface: None,
             tip_change_watcher: None,
+            donation_address: None,
             ping: LightwalletdPing::default(),
             response_compression: ResponseCompression::DISABLED,
         }
@@ -320,6 +322,11 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     #[must_use]
     pub fn with_tip_change_watcher(mut self, watcher: SharedTipChangeWatcher) -> Self {
         self.tip_change_watcher = Some(watcher);
+        self
+    }
+
+    pub(crate) fn with_donation_address(mut self, address: Option<&str>) -> Self {
+        self.donation_address = address.map(Arc::from);
         self
     }
 
@@ -1762,10 +1769,18 @@ where
         let taddr_support = self
             .query_api
             .advertises_transparent_address_support(self.transparent_address_support);
-        self.block_methods
-            .lightd_info(self.query_api.block_reads(), taddr_support, || self.query_api.upstream_node_identity())
-            .await
-            .map(Response::new)
+        let mut info = self
+            .block_methods
+            .lightd_info(self.query_api.block_reads(), taddr_support)
+            .await?;
+        if let Some(node) = self.query_api.upstream_node_identity() {
+            info.zcashd_build = node.build;
+            info.zcashd_subversion = node.subversion;
+        }
+        if let Some(address) = &self.donation_address {
+            info.donation_address = address.to_string();
+        }
+        Ok(Response::new(info))
     }
 
     async fn get_standard_fee(

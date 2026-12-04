@@ -1302,6 +1302,14 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         description: "Most lightwalletd reads that may wait for a tip or writer epoch at once. A read that finds every waiting place taken is refused at once with `UNAVAILABLE`. Applies to both serving modes. Must be at least 1. Defaults to 256.",
     },
     EnvVarDoc {
+        name: "ZINDER_COMPAT__DONATION_ADDRESS",
+        toml_path: "compat.donation_address",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Operator donation Unified Address returned in `GetLightdInfo.donationAddress`. Use an address for the configured network with at most 255 characters. Omit or set to `none` to disable. The role flag `--donation-address` also accepts an empty string. Empty environment values are rejected.",
+    },
+    EnvVarDoc {
         name: "ZINDER_COMPAT__PING_VERY_INSECURE",
         toml_path: "compat.ping_very_insecure",
         used_by: &["zinder-compat-lightwalletd"],

@@ -87,6 +87,9 @@ pub struct Cli {
     /// Node JSON-RPC address used for transaction broadcast and the recommended fee. Omit to disable both.
     #[arg(long = "node-json-rpc-addr")]
     pub node_json_rpc_addr: Option<String>,
+    /// Advertise this network’s Zcash Unified Address for operator donations in `GetLightdInfo`.
+    #[arg(long)]
+    pub donation_address: Option<String>,
     /// Answer the `Ping` load-testing RPC, as `lightwalletd --ping-very-insecure` does.
     #[arg(long = "ping-very-insecure")]
     pub ping_very_insecure: bool,
@@ -303,6 +306,7 @@ async fn execute_wallet(
         .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
         .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
         .with_node_tip_witness(node_tip_witness)
+        .with_donation_address(lightwalletd_config.donation_address.as_deref())
         .with_ping(configured_ping(&lightwalletd_config, &cancel))
         .with_response_compression(lightwalletd_config.response_compression);
     let ops_handle = spawn_ops_endpoint_for(
@@ -509,6 +513,7 @@ async fn execute_light_wallet(
     .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
     .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
     .with_node_tip_witness(node_tip_witness)
+    .with_donation_address(lightwalletd_config.donation_address.as_deref())
     .with_ping(configured_ping(&lightwalletd_config, &cancel))
     .with_response_compression(lightwalletd_config.response_compression);
     let (adapter, tip_publisher) = with_ingest_mempool(adapter, &lightwalletd_config, &cancel);
@@ -613,6 +618,7 @@ impl From<Cli> for LightwalletdConfigOverrides {
             ops_listen_addr: cli.ops_listen_addr,
             node_json_rpc_addr: cli.node_json_rpc_addr,
             reorg_window_blocks: cli.reorg_window_blocks,
+            donation_address: cli.donation_address,
             ping_very_insecure: cli.ping_very_insecure,
         }
     }

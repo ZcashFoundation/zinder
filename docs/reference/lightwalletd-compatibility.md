@@ -128,7 +128,8 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `blockHeight` | The served visible tip. Compare with a tolerance of one block. |
 | `vendor`, `version`, `gitCommit` | `Zinder`, the crate version, and the build commit. Never compare. |
 | `zcashdBuild`, `zcashdSubversion` | The build and user agent from the selected node's latest background `getinfo` read. Each missing field is empty. Both are empty when there is no verified node or its metadata is unavailable. |
-| `branch`, `buildDate`, `buildUser`, `donationAddress` | Always empty. Never compare. |
+| `donationAddress` | The operator's Zcash Unified Address from `compat.donation_address`. Empty by default. The address must match the configured network and fit within 255 characters. |
+| `branch`, `buildDate`, `buildUser` | Always empty. Never compare. |
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
 | `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
 

@@ -56,6 +56,7 @@ fn print_config_renders_resolved_toml_to_stdout() -> eyre::Result<()> {
         "{stdout}"
     );
     assert!(stdout.contains("ping_very_insecure = false"), "{stdout}");
+    assert!(!stdout.contains("donation_address"), "{stdout}");
     assert!(
         stdout.contains("listen_addr = \"127.0.0.1:9067\""),
         "{stdout}"
@@ -603,6 +604,101 @@ fn zero_reorg_window_is_rejected_before_storage_open() -> eyre::Result<()> {
         &["--reorg-window-blocks", "0"],
         "canonical build reorg window must be greater than zero",
     )
+}
+
+#[test]
+fn donation_address_honors_file_env_flag_and_empty_override() -> eyre::Result<()> {
+    let temporary = tempdir()?;
+    let config_path = temporary.path().join("compat.toml");
+    let config = light_wallet_config_toml(
+        &temporary.path().join("store"),
+        &temporary.path().join("secondary"),
+    )?;
+    let address = crate::common::regtest_donation_address()?;
+    fs::write(
+        &config_path,
+        format!("{config}donation_address = \"{address}\"\n"),
+    )?;
+    for (environment, flag, expected) in [
+        (None, None, Some(address.as_str())),
+        (Some("none"), None, None),
+        (
+            Some("invalid"),
+            Some(address.as_str()),
+            Some(address.as_str()),
+        ),
+        (Some(address.as_str()), Some(""), None),
+    ] {
+        let mut command = zinder_compat_command();
+        command
+            .args(["--print-config", "--config"])
+            .arg(&config_path);
+        if let Some(environment) = environment {
+            command.env("ZINDER_COMPAT__DONATION_ADDRESS", environment);
+        }
+        if let Some(flag) = flag {
+            command.args(["--donation-address", flag]);
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        let printed: toml::Table = toml::from_str(&String::from_utf8(output.stdout)?)?;
+        assert_eq!(
+            printed["compat"]
+                .get("donation_address")
+                .and_then(toml::Value::as_str),
+            expected,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn donation_address_rejects_malformed_oversized_and_wrong_network_inputs() -> eyre::Result<()> {
+    let temporary = tempdir()?;
+    let config_path = temporary.path().join("compat.toml");
+    let config = light_wallet_config_toml(
+        &temporary.path().join("store"),
+        &temporary.path().join("secondary"),
+    )?;
+    fs::write(&config_path, config)?;
+    let address = crate::common::regtest_donation_address()?;
+    let oversized = "u".repeat(256);
+    for (input, network, message) in [
+        (
+            "u-invalid",
+            "zcash-regtest",
+            "must be a Zcash Unified Address",
+        ),
+        (
+            "tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx",
+            "zcash-regtest",
+            "must be a Zcash Unified Address",
+        ),
+        (
+            oversized.as_str(),
+            "zcash-regtest",
+            "at most 255 characters",
+        ),
+        (
+            address.as_str(),
+            "zcash-testnet",
+            "must match the configured network",
+        ),
+    ] {
+        let output = zinder_compat_command()
+            .args(["--print-config", "--config"])
+            .arg(&config_path)
+            .env("ZINDER_COMPAT__DONATION_ADDRESS", input)
+            .env("ZINDER_NETWORK__NAME", network)
+            .output()?;
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("compat.donation_address") && stderr.contains(message),
+            "{stderr}"
+        );
+    }
+    Ok(())
 }
 
 /// `--ping-very-insecure` and `ZINDER_COMPAT__PING_VERY_INSECURE` turn on

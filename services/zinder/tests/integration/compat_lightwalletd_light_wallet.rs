@@ -30,7 +30,7 @@ use zinder_testkit::{
 };
 use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
 
-use crate::common::zinder_role_tokio_command;
+use crate::common::{regtest_donation_address, zinder_role_tokio_command};
 
 const ADDRESS: &str = "tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx";
 const FLOOR_HEIGHT: BlockHeight = BlockHeight::new(1);
@@ -191,7 +191,9 @@ async fn light_wallet_profile_serves_canonical_and_forwarded_reads_from_the_bina
     let reservation = TcpListener::bind("127.0.0.1:0")?;
     let addr = reservation.local_addr()?;
     drop(reservation);
+    let donation_address = regtest_donation_address()?;
     let mut child = zinder_role_tokio_command("compat-lightwalletd")
+        .env("ZINDER_COMPAT__DONATION_ADDRESS", &donation_address)
         .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_NODE__JSON_RPC_ADDR", node.url().as_str())
@@ -212,6 +214,7 @@ async fn light_wallet_profile_serves_canonical_and_forwarded_reads_from_the_bina
         .kill_on_drop(true)
         .spawn()?;
     let mut client = wait_for_compat(&mut child, addr, &log_path).await?;
+    assert_donation_without_node_identity(&mut client, &donation_address).await?;
     assert_eq!(
         client
             .get_latest_block(lightwalletd::ChainSpec {})
@@ -328,7 +331,10 @@ async fn wallet_pair_bootstraps_and_serves_with_a_missing_early_root() -> Result
     let addr = reservation.local_addr()?;
     drop(reservation);
     let log_path = files.path().join("wallet.stderr");
+    let donation_address = regtest_donation_address()?;
     let mut wallet = zinder_role_tokio_command("compat-lightwalletd")
+        .env("ZINDER_COMPAT__DONATION_ADDRESS", &donation_address)
+        .env("ZINDER_COMPAT__STALE_TIP_LIMIT_MS", "0")
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_INGEST_CONTROL__ADDR", &control)
         .env("ZINDER_COMPAT__SERVING", "wallet")
@@ -352,8 +358,23 @@ async fn wallet_pair_bootstraps_and_serves_with_a_missing_early_root() -> Result
         .stderr(File::create(&log_path)?)
         .spawn()?;
     let mut client = wait_for_compat(&mut wallet, addr, &log_path).await?;
+    assert_donation_without_node_identity(&mut client, &donation_address).await?;
     assert_checkpointed_wallet_reads(&mut client).await?;
     wallet.kill().await?;
+    Ok(())
+}
+
+async fn assert_donation_without_node_identity(
+    client: &mut CompactTxStreamerClient<Channel>,
+    donation_address: &str,
+) -> Result<()> {
+    let lightd_info = client
+        .get_lightd_info(lightwalletd::Empty {})
+        .await?
+        .into_inner();
+    assert_eq!(lightd_info.donation_address, donation_address);
+    assert!(lightd_info.zcashd_build.is_empty());
+    assert!(lightd_info.zcashd_subversion.is_empty());
     Ok(())
 }
 

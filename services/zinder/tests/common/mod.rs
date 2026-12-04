@@ -22,7 +22,17 @@ use zinder_proto::v1::ingest::{
 };
 use zinder_source::{NodeSource, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::CanonicalEventFence;
-use zinder_testkit::live::LiveTestEnv;
+use zinder_testkit::{
+    OrchardTestKey, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey, live::LiveTestEnv,
+    regtest_unified_address,
+};
+
+pub(crate) fn regtest_donation_address() -> Result<String> {
+    Ok(regtest_unified_address(
+        &TransparentTestKey::from_seed(&TRANSPARENT_BROADCAST_TEST_SEED)?,
+        &OrchardTestKey::from_seed(&TRANSPARENT_BROADCAST_TEST_SEED)?,
+    )?)
+}
 
 /// Returns a `Command` that runs `zinder run <role>` with a cleared
 /// environment, ready for env-var and argument injection.

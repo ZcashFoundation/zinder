@@ -8,6 +8,8 @@ use std::{
 };
 
 use thiserror::Error;
+use zcash_address::unified::{Address, Encoding as _};
+use zcash_protocol::consensus::NetworkType;
 use zinder_core::Network;
 use zinder_query::{
     DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
@@ -119,6 +121,8 @@ pub struct LightwalletdConfig {
     pub tip_wait_max_blocks: NonZeroU32,
     /// Most reads that wait for the tip at once.
     pub tip_wait_max_waiters: NonZeroU32,
+    /// Operator donation Unified Address advertised by `GetLightdInfo`.
+    pub donation_address: Option<String>,
     /// Whether `Ping` answers, as `lightwalletd --ping-very-insecure` does.
     pub ping_very_insecure: bool,
     /// Primary node target used for broadcast and node-backed wallet reads.
@@ -155,6 +159,8 @@ pub struct LightwalletdConfigOverrides {
     pub node_json_rpc_addr: Option<String>,
     /// Override for `compat.reorg_window_blocks`.
     pub reorg_window_blocks: Option<u32>,
+    /// Override for `compat.donation_address`.
+    pub donation_address: Option<String>,
     /// Whether `--ping-very-insecure` was passed on the command line.
     pub ping_very_insecure: bool,
 }
@@ -333,6 +339,7 @@ fn load_raw_config_from_loader(
         )?
         .with_override_if("node.json_rpc_addr", overrides.node_json_rpc_addr)?
         .with_override_if("compat.reorg_window_blocks", overrides.reorg_window_blocks)?
+        .with_override_if("compat.donation_address", overrides.donation_address)?
         .with_override_if(
             "compat.ping_very_insecure",
             overrides.ping_very_insecure.then_some(true),
@@ -435,6 +442,7 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         tip_wait_ms: Some(u64::try_from(config.tip_wait.as_millis()).unwrap_or(u64::MAX)),
         tip_wait_max_blocks: Some(config.tip_wait_max_blocks.get()),
         tip_wait_max_waiters: Some(config.tip_wait_max_waiters.get()),
+        donation_address: config.donation_address.clone(),
         ping_very_insecure: Some(config.ping_very_insecure),
         serving: config.profile.is_none().then_some(config.serving),
         trust_proxy_client_address: Some(config.client_address_source.trust_proxy_client_address()),
@@ -655,10 +663,41 @@ pub fn resolve_lightwalletd_config_from_raw(
         tip_wait,
         tip_wait_max_blocks,
         tip_wait_max_waiters,
+        donation_address: resolve_donation_address(config.compat.donation_address, network)?,
         ping_very_insecure: config.compat.ping_very_insecure.unwrap_or(false),
         broadcaster,
         node_fallbacks,
     })
+}
+
+fn resolve_donation_address(
+    address: Option<String>,
+    network: Network,
+) -> Result<Option<String>, ConfigError> {
+    let Some(address) = address
+        .filter(|address| !address.is_empty() && address != zinder_runtime::DISABLED_SENTINEL)
+    else {
+        return Ok(None);
+    };
+    if address.len() > 255 {
+        return Err(ConfigError::invalid(
+            "compat.donation_address must be at most 255 characters",
+        ));
+    }
+    let (address_network, _, _) = Address::decode(&address).map_err(|_| {
+        ConfigError::invalid("compat.donation_address must be a Zcash Unified Address")
+    })?;
+    if !matches!(
+        (address_network, network),
+        (NetworkType::Main, Network::ZcashMainnet)
+            | (NetworkType::Test, Network::ZcashTestnet)
+            | (NetworkType::Regtest, Network::ZcashRegtest)
+    ) {
+        return Err(ConfigError::invalid(
+            "compat.donation_address must match the configured network",
+        ));
+    }
+    Ok(Some(address))
 }
 
 fn resolve_reorg_policy(
