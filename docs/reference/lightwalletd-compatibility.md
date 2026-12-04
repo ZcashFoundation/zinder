@@ -99,14 +99,14 @@ Light-wallet serving has two response pools, sized separately from the node-call
 
 | Pool | Methods | Held at once | Waiting places |
 | --- | --- | --- | --- |
-| Unspent-output responses | `GetAddressUtxos`, `GetAddressUtxosStream` | `compat.forwarded_utxo_response_max_concurrent`: 64 by default, 1 to 2,048 | `compat.forwarded_utxo_response_max_waiters`: 1,024 by default, 0 to 16,384 |
-| Address-history streams | `GetTaddressTxids`, `GetTaddressTransactions` | `compat.forwarded_history_stream_max_concurrent`: 32 by default, 1 to 1,024 | `compat.forwarded_history_stream_max_waiters`: 128 by default, 0 to 16,384 |
+| Unspent-output responses | `GetAddressUtxos`, `GetAddressUtxosStream` | `compat.forwarded_utxo_response_max_concurrent`: 64 by default, 1 to 2,048 | `compat.forwarded_utxo_response_max_waiters`: 1,024 by default, 0 to 2,048 |
+| Address-history streams | `GetTaddressTxids`, `GetTaddressTransactions` | `compat.forwarded_history_stream_max_concurrent`: 32 by default, 1 to 1,024 | `compat.forwarded_history_stream_max_waiters`: 128 by default, 0 to 2,048 |
 
 A request waits for a response slot in arrival order for up to `compat.forwarded_read_wait_ms`. With 0 waiting places, a request that finds every slot taken fails at once with `UNAVAILABLE`.
 
 The unspent-output pool bounds memory in two parts:
 
-- **Decoded bodies.** One decoded body keeps at most 40 MiB. A response at the 100,000-row cap of mainnet P2PKH outputs peaks at about 34 MB: 12.1 MB of node rows with 21.8 MB of replies while the replies are built, then the replies with 12.1 MB of encoded message. The rest of the 40 MiB covers allocator rounding. A wallet with a few outputs keeps about a kilobyte. Held bodies therefore keep at most `forwarded_utxo_response_max_concurrent` times 40 MiB, which is 2.5 GiB at the default of 64. A waiting request keeps no body.
+- **Decoded bodies.** One decoded body keeps at most 40 MiB. A response at the 100,000-row cap of mainnet P2PKH outputs peaks at about 34 MB: 12.1 MB of node rows with 21.8 MB of replies while the replies are built, then the replies with 12.1 MB of encoded message. The rest of the 40 MiB covers allocator rounding. A wallet with a few outputs keeps about a kilobyte. Held bodies therefore keep at most `forwarded_utxo_response_max_concurrent` times 40 MiB, which is 2.5 GiB at the default of 64. A waiting request keeps no body, but it keeps its parsed request: up to 10,000 addresses, about 0.7 MiB, or about 0.7 GiB for the default 1,024 waiting places.
 - **Node replies being decoded.** Before its rows are decoded, a request holds the node's JSON reply, up to `node.max_response_bytes` (64 MiB by default), and its parsed copy, about twice that size in all. That happens under a UTXO node-call slot, so at most the kind's node-call cap of replies decode at once: 8 at the default budget, about 1 GiB at most.
 
 A response slot is held through the request's node calls too, so in a burst every request past the pool's size waits for a slot. A burst of 512 wallets that each open two `GetAddressUtxosStream` calls sends 1,024 requests at once. In an in-process run of that burst against a node stub, 1,008 requests waited more than 1 ms at 16 slots, 960 at the default 64, and none at 1,024.

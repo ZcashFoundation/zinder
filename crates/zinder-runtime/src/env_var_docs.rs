@@ -1281,7 +1281,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Light-wallet UTXO requests that may wait for a response slot. A request that \
                       finds every waiting place taken fails at once with `UNAVAILABLE`. Accepts 0 \
-                      to 16384 and defaults to 1024.",
+                      to 2048 and defaults to 1024.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
@@ -1300,7 +1300,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Light-wallet address-history requests that may wait for a stream slot. A \
                       request that finds every waiting place taken fails at once with \
-                      `UNAVAILABLE`. Accepts 0 to 16384 and defaults to 128.",
+                      `UNAVAILABLE`. Accepts 0 to 2048 and defaults to 128.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__STALE_TIP_LIMIT_MS",

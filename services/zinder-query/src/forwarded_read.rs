@@ -97,8 +97,11 @@ pub const DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS: u32 = 128;
 
 /// Most requests an operator may let wait for one response pool.
 ///
-/// A waiting request holds only its parsed request, never a response body.
-pub const MAX_FORWARDED_RESPONSE_MAX_WAITERS: u32 = 16_384;
+/// A waiting request holds its parsed request but no response body. A UTXO
+/// request may name 10,000 addresses, about 0.7 MiB, so a full queue of
+/// 2,048 keeps under 1.5 GiB of requests and leaves the queue short enough
+/// to scan when a waiter leaves.
+pub const MAX_FORWARDED_RESPONSE_MAX_WAITERS: u32 = 2_048;
 
 /// Most bytes one decoded unspent-output response body keeps.
 ///

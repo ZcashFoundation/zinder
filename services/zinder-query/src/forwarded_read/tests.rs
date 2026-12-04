@@ -204,7 +204,7 @@ fn response_pool_settings_outside_their_ranges_are_refused() {
     );
     assert_eq!(
         ForwardedReadConfigError::HistoryStreamMaxWaiters.to_string(),
-        "forwarded_history_stream_max_waiters must be in 0..=16384"
+        "forwarded_history_stream_max_waiters must be in 0..=2048"
     );
 }
 

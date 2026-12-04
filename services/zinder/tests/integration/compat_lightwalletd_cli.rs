@@ -867,7 +867,7 @@ const FORWARDED_READ_SETTINGS: [(&str, &str, &str, &str, &str); 8] = [
         "forwarded_utxo_response_max_waiters",
         "1024",
         "0",
-        "16385",
+        "2049",
     ),
     (
         "FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
@@ -880,8 +880,8 @@ const FORWARDED_READ_SETTINGS: [(&str, &str, &str, &str, &str); 8] = [
         "FORWARDED_HISTORY_STREAM_MAX_WAITERS",
         "forwarded_history_stream_max_waiters",
         "128",
-        "16384",
-        "16385",
+        "2048",
+        "2049",
     ),
 ];
 
