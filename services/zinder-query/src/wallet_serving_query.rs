@@ -1192,6 +1192,7 @@ where
     }
 
     fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        self.track_broadcast_height();
         self.node_verifications
             .as_ref()
             .and_then(EndpointVerifications::upstream_node_identity)

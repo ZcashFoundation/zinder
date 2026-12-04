@@ -213,22 +213,25 @@ async fn lightd_info_advertises_matching_chain_metadata() -> Result<()> {
         return Ok(());
     };
 
-    let zinder_info = tokio::time::timeout(Duration::from_secs(60), async {
+    let matches_reference =
+        |reported: &str, field: &str| reported == if field.len() <= 256 { field } else { "" };
+    let (zinder_info, reference_info) = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let reply = zinder.get_lightd_info(Empty {}).await?.into_inner();
-            if !reply.zcashd_build.is_empty() && !reply.zcashd_subversion.is_empty() {
-                return Ok::<_, tonic::Status>(reply);
+            let reference_info = reference.get_lightd_info(Empty {}).await?.into_inner();
+            let zinder_info = zinder.get_lightd_info(Empty {}).await?.into_inner();
+            if matches_reference(&zinder_info.zcashd_build, &reference_info.zcashd_build)
+                && matches_reference(
+                    &zinder_info.zcashd_subversion,
+                    &reference_info.zcashd_subversion,
+                )
+            {
+                return Ok::<_, tonic::Status>((zinder_info, reference_info));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     })
-    .await??;
-    let reference_info = reference.get_lightd_info(Empty {}).await?.into_inner();
-    assert_eq!(zinder_info.zcashd_build, reference_info.zcashd_build);
-    assert_eq!(
-        zinder_info.zcashd_subversion,
-        reference_info.zcashd_subversion
-    );
+    .await
+    .map_err(|_| eyre!("Zinder did not report the reference node's build and subversion"))??;
     assert_eq!(
         zinder_info.chain_name, reference_info.chain_name,
         "chainName must agree across shims",

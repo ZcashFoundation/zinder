@@ -465,7 +465,8 @@ async fn upstream_identity_follows_the_first_verified_endpoint_even_when_its_bui
     *primary.build.lock() = Some("primary-build");
     let nodes =
         crate::OrderedBroadcaster::new(primary.one_slot_source()?, [fallback.one_slot_source()?]);
-    let slot = crate::WalletServingPairSlot::new(pair);
+    let (slot, publisher) =
+        crate::WalletServingPairSlot::with_updater(pair, crate::EpochPinRetention::default());
     nodes.verify(&slot).await?;
     let query =
         WalletServingQuery::from_serving_pair_slot(slot).with_node_broadcast(Some(nodes.clone()));
@@ -500,5 +501,19 @@ async fn upstream_identity_follows_the_first_verified_endpoint_even_when_its_bui
     wait_for(Some("primary-build")).await?;
     cancel.cancel();
     probe.await?;
+    assert_eq!(reported_build().as_deref(), Some("primary-build"));
+
+    let mut revised = schedule.activations().to_vec();
+    revised.retain(|upgrade| upgrade.activation_height.value() != 4);
+    let revised = NetworkUpgradeActivations::new(Network::ZcashRegtest, revised)?;
+    let mut replacement = WalletServingStoreFixture::from_chain_after_admitted_live_append(
+        &chain, &schedule, &revised,
+    )?;
+    let (canonical, wallet) = replacement.take_readers()?;
+    publisher.publish(Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(crate::RocksDbWalletReader::new(wallet)),
+    )?))?;
+    assert_eq!(reported_build(), None);
     Ok(())
 }

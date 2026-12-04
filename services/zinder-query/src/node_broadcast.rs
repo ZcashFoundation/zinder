@@ -692,6 +692,12 @@ impl EndpointVerifications {
     /// writer-admitted schedule of `pair` through the height a broadcast
     /// targets under it.
     pub(crate) fn track_broadcast_height(&self, pair: &WalletServingReadPair) {
+        if self.admission.lock().as_ref().is_some_and(|tracked| {
+            tracked.still_served_by(pair.canonical())
+                && tracked.admitted_activations == *pair.network_upgrade_activations()
+        }) {
+            return;
+        }
         self.track(&Arc::new(VerificationTarget::of(pair)));
     }
 

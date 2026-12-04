@@ -1538,7 +1538,7 @@ async fn assert_lightd_info_hides_unverified_node(
             .adapter
             .get_lightd_info(Request::new(lightwalletd::Empty {}))
     };
-    assert!(lightd_info().await?.get_ref().zcashd_build.is_empty());
+    assert_eq!(lightd_info().await?.get_ref().zcashd_build, "");
     let refused = fixture
         .adapter
         .get_taddress_balance(super::balance_request())
@@ -1553,8 +1553,8 @@ async fn assert_lightd_info_hides_unverified_node(
     );
     drop(fixture.slot.publish(old));
     let lightd_info = lightd_info().await?.into_inner();
-    assert!(lightd_info.zcashd_build.is_empty());
-    assert!(lightd_info.zcashd_subversion.is_empty());
+    assert_eq!(lightd_info.zcashd_build, "");
+    assert_eq!(lightd_info.zcashd_subversion, "");
     Ok(())
 }
 
