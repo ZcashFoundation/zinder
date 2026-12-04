@@ -93,8 +93,11 @@ Qualification of Zinder behind a gateway is pending.
    - **Client addresses.** No log event, span attribute, or metric label
      carries a client address, whether it is the TCP peer, the address a
      PROXY preface names, or `x-zinder-client-address`. A listener keeps a
-     client address only in memory, to share receive slots and block-range
-     quotas, and drops it when the client's last call ends.
+     client address only in memory. Its receive-slot and block-range
+     admission entries for a client end when the client's last call ends.
+     The TCP peer or PROXY-preface address also stays in the connection's
+     transport metadata until the connection closes, so an idle keep-alive
+     connection holds it after its last call.
    - **Request parameters.** Heights, ranges, transaction IDs, transparent
      addresses and scripts, subtree indexes, and resume cursors never appear
      in a metric label or in an event at `info` or above. They may appear in
