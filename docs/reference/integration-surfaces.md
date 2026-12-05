@@ -112,7 +112,7 @@ Regtest is a private chain for local development and exists only on a Zinder you
 
 Use the endpoint that matches both choices. On your own deployment, that is the Compose port from the protocol table. Compose adds 10000 to each port on Testnet and 20000 on Regtest. [Deploying Zinder](../runbooks/deploying.md) starts a deployment beside your own node.
 
-The Zcash Foundation also runs public Mainnet and Testnet endpoints. [Public endpoints](public-endpoints.md) lists the hosts, what each one serves, and how to retry against them.
+The Zcash Foundation also runs public Mainnet and Testnet lightwalletd endpoints. [Public endpoints](public-endpoints.md) lists the hosts and how to retry against them. The Foundation hosts no native `WalletQuery` or `ExplorerQuery` endpoint.
 
 ## What every client must handle
 
@@ -280,13 +280,7 @@ This quickstart builds a small program that connects to a native endpoint, confi
    }
    ```
 
-3. Run it with the endpoint and the network you expect it to serve. Against the Foundation's public Testnet endpoint:
-
-   ```bash
-   cargo run -- https://testnet.zinder.zfnd.org:443 testnet
-   ```
-
-   Against a Zinder you run with the [Compose quickstart](../runbooks/deploying.md#quickstart-with-docker-compose) on Testnet:
+3. Run it with the endpoint and the network you expect it to serve. The Zcash Foundation does not host a native endpoint, so run Zinder with the `wallet` preset yourself. Against a Zinder you run with the [Compose quickstart](../runbooks/deploying.md#quickstart-with-docker-compose) on Testnet:
 
    ```bash
    cargo run -- http://127.0.0.1:19102 testnet
@@ -308,8 +302,6 @@ The endpoint and the network are separate arguments, and the client checks that 
 ```text
 Error: NetworkMismatch { expected: ZcashTestnet, actual: "zcash-mainnet" }
 ```
-
-For a local endpoint, pass the network of your own deployment. For a Foundation endpoint, pass `Network::ZcashMainnet` or `Network::ZcashTestnet` to match the network of the host you took the address from in [Public endpoints](public-endpoints.md).
 
 ### TLS
 

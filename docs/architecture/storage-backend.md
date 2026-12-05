@@ -1,18 +1,20 @@
 # Storage backend
 
-This page explains Zinder's three RocksDB stores: what each holds, who writes
-it, how readers get a consistent view, and how memory stays bounded. It is for
+This page explains Zinder's three RocksDB stores and the PostgreSQL engine:
+what each holds, who writes it, how readers get a consistent view, and how
+memory stays bounded. It is for
 contributors and for operators who size or recover a deployment.
 
 Each store has one writer process, which opens it as the RocksDB primary.
 Every other process opens it read-only as a RocksDB secondary on the same
 filesystem. Stores never upgrade themselves in place: a store whose identity
 or layout does not match the binary is refused, and you rebuild it.
-[ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) records why
-Zinder deploys on one host with `rocksdb`, and defines the decided `postgres`
-canonical catalog (`canonical_settled_segment`) + content-addressed
-`SegmentBlobStore` settled segments, active mempool (`mempool_active_entry`),
-and R2/CDN byte-range serving boundaries ahead of M3.
+[ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) records the
+two topologies: `rocksdb` on one host, and `postgres`, which keeps the
+canonical catalog (`canonical_settled_segment`), live tail, and active mempool
+(`mempool_active_entry`) in PostgreSQL and settled segments in a
+content-addressed `SegmentBlobStore`. [PostgreSQL engine](#postgresql-engine)
+describes how the `postgres` writer and readers use them.
 [ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) records the
 epoch-bound read and secondary model.
 
@@ -618,13 +620,20 @@ because independently timed copies can describe different chain states.
 A private recovery archive binds every payload file to that bundle.
 [Private backups](../runbooks/private-backups.md) describes how to verify and restore it.
 
-## PostgreSQL benchmark arm
+## PostgreSQL engine
 
-`zinder-bench` includes a PostgreSQL benchmark arm (`postgres`). It builds
-the canonical and wallet data on PostgreSQL, follows the tip, and serves pooled
-readers, to compare it with RocksDB on the same captured corpus. It is benchmark code; Zinder stores its data in RocksDB.
-The [storage benchmark environment](../../deploy/storage-benchmark.md) and
-`deploy/bench/docker-compose.storage-benchmark.yml` run it.
+With `storage.engine = "postgres"`, the `zinder-postgres` crate stores
+canonical and mempool data in PostgreSQL, and settled segments in the
+deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
+stateless `light-wallet` and canonical Explorer readers serve from the
+database and the segment store.
+[Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
+describes the deployment.
+
+`zinder-bench` also has a PostgreSQL benchmark arm, which builds canonical
+and wallet data on PostgreSQL to compare it with RocksDB on the same captured
+corpus. The [storage benchmark environment](../../deploy/storage-benchmark.md)
+and `deploy/bench/docker-compose.storage-benchmark.yml` run it.
 
 When a live append seals new segments, PostgreSQL commits the segment catalog
 with the new epoch. It keeps the newest sealed span in `live_tail_block` and

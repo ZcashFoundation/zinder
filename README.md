@@ -50,13 +50,13 @@ Select `--preset light-wallet`, `--preset wallet` (default), or `--preset explor
 
 ## Try it without deploying
 
-Connect a wallet, `grpcurl`, or `zinder-client` to the Zcash Foundation's public TLS endpoints (not websites; see [Public endpoints](docs/reference/public-endpoints.md) for transports and client guidance):
+Connect a lightwalletd wallet or `grpcurl` to the Zcash Foundation's public TLS endpoints (not websites; see [Public endpoints](docs/reference/public-endpoints.md) for transports and client guidance):
 
 | Protocol | Mainnet | Testnet |
 | --- | --- | --- |
 | lightwalletd `CompactTxStreamer` | `https://lwd.zfnd.org:443` | `https://testnet.lwd.zfnd.org:443` |
-| Native `WalletQuery` (`zinder-client`) | `https://zinder.zfnd.org:443` | `https://testnet.zinder.zfnd.org:443` |
-| `ExplorerQuery` and Cipherscan REST | `https://explorer.zinder.zfnd.org:443` | Not available |
+
+The Foundation does not host native `WalletQuery` or `ExplorerQuery` endpoints. To use `zinder-client` or the Explorer, run your own deployment with the `wallet` or `explorer` preset.
 
 ## Presets
 
@@ -75,7 +75,7 @@ Add `--full-blocks` (`storage.full_blocks = true`) on any preset to retain full 
 | **Linux VM (Docker Compose / systemd)** | Yes *(Recommended)* | [deploy/docker-compose.yml](deploy/docker-compose.yml), [deploy/systemd/zinder.service](deploy/systemd/zinder.service) (Compose), [deploy/systemd/native/](deploy/systemd/native/) (release binary) | Compose: `zinder-index` writer + `zinder-serve --readers-only` with per-container memory limits and a Prometheus/Grafana profile; native: one `zinder run <role>` unit per role |
 | **Single-volume PaaS (e.g., Railway)** | Yes | `ghcr.io/zcashfoundation/zinder` (`zinder serve`) | Supervised all-in-one container with `:9108` `/healthz` + `/readyz` on one persistent volume |
 | **Kubernetes** | Yes *(Single-host RWO)* | [deploy/kubernetes/statefulset.yaml](deploy/kubernetes/statefulset.yaml) | Single-replica `StatefulSet` (`replicas: 1`, `ReadWriteOnce` PVC, `fsGroup: 10001`) |
-| **Stateless serverless (Cloud Run, AWS Lambda)** | No *(Planned M3)* | Requires PostgreSQL backend ([ADR-0004](docs/adrs/0004-storage-and-deployment-topologies.md)) | Shared RocksDB secondaries and long-lived sync streams require persistent stateful hosts |
+| **Stateless readers (Google Cloud Run, Cloudflare Containers with gRPC-Web only)** | Yes *(`light-wallet` preset)* | `ghcr.io/zcashfoundation/zinder` with `storage.engine = "postgres"` | One `zinder index` writer and stateless `zinder serve --readers-only` readers over managed PostgreSQL and S3-compatible segment storage; the Foundation's public endpoints run this way ([Stateless readers on PostgreSQL](docs/runbooks/deploying.md#stateless-readers-on-postgresql)) |
 
 See [Deploying Zinder](docs/runbooks/deploying.md) and [deploy/README.md](deploy/README.md) for host sizing, presets, and deployment details.
 

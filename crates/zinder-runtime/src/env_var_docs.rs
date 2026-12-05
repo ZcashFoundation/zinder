@@ -2182,10 +2182,13 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Canonical storage engine (`rocksdb` default or `postgres`). Selecting \
-                      `postgres` enables light-wallet and Explorer canonical serving backed by \
-                      PostgreSQL + external settled segments; wallet-projection roles remain \
-                      `rocksdb`-only.",
+        description: "Canonical storage engine (`rocksdb` default or `postgres`). `postgres` \
+                      stores canonical and mempool data in PostgreSQL and settled segments in \
+                      the segment store, and requires a separate `zinder index` writer and \
+                      `zinder serve --readers-only` readers. It supports the `light-wallet` \
+                      preset and, under the `explorer` preset, canonical `ExplorerQuery` reads \
+                      only. The `wallet` preset, materialized Explorer views, and Cipherscan \
+                      require `rocksdb`.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__READ_URL",

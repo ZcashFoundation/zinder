@@ -79,9 +79,14 @@ flowchart LR
     Explorers --> Cipherscan
 ```
 
-### Single-host deployment modes vs. M3 boundary
+### Storage topologies
 
-The supported deployment runs every runtime against stores on one host or `ReadWriteOnce` persistent volume, because a RocksDB secondary reads the primary's files on the same filesystem. Remote consumers connect over gRPC or REST.
+Each deployment uses one storage topology ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
+
+- **`rocksdb`** runs every runtime against stores on one host or `ReadWriteOnce` persistent volume, because a RocksDB secondary reads the primary's files on the same filesystem. It serves every preset.
+- **`postgres`** keeps canonical and mempool state in PostgreSQL and settled segments in object storage. One `zinder index` writer feeds stateless `light-wallet` readers that run on any host, such as Google Cloud Run. The Zcash Foundation's public lightwalletd endpoints run this way.
+
+Remote consumers connect over gRPC or REST in both topologies.
 
 ```mermaid
 flowchart TD
@@ -89,7 +94,8 @@ flowchart TD
     Disk --> Compose["Linux VM / Compose: zinder-index + zinder-serve --readers-only"]
     Disk --> PaaS["Single-Volume PaaS (Railway): zinder serve"]
     Disk --> K8s["Kubernetes StatefulSet (replicas: 1, ReadWriteOnce PVC)"]
-    Serverless["Stateless Serverless (Cloud Run / Cloudflare Containers)"] --> Boundary["Unsupported on RocksDB until M3 PostgreSQL ([ADR-0004])"]
+    Writer["zinder index (one fenced writer)"] --> Postgres["Managed PostgreSQL + S3-compatible segment store"]
+    Postgres --> Readers["Stateless zinder serve --readers-only (Cloud Run, Cloudflare Containers, Kubernetes Deployment)"]
 ```
 
 For deployment topologies and host sizing, see [service operations](service-operations.md), [deploy/README.md](../../deploy/README.md), and [deploying Zinder](../runbooks/deploying.md).

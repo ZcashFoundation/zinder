@@ -1,6 +1,6 @@
 # Storage benchmark environment
 
-> **Maintainer benchmark.** This harness compares PostgreSQL with RocksDB on one captured corpus. PostgreSQL is not a production Zinder storage backend. Operators deploying Zinder should follow [Deploying Zinder](../docs/runbooks/deploying.md).
+> **Maintainer benchmark.** This harness compares PostgreSQL with RocksDB on one captured corpus. It is not a deployment. To run Zinder on PostgreSQL, follow [Stateless readers on PostgreSQL](../docs/runbooks/deploying.md#stateless-readers-on-postgresql).
 
 `docker-compose.storage-benchmark.yml` runs the PostgreSQL vs RocksDB campaign from one immutable `zinder-bench` image and captured fixtures. It measures the ADR-0004 Decision 7 thresholds against fixture-fed RocksDB baselines; [Run a PostgreSQL campaign](#run-a-postgresql-campaign) gives the procedure.
 
