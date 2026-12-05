@@ -87,6 +87,7 @@ prost-types = "0.14.6"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 raw-cpuid = "11.6.0"
 rayon = "1.12.0"
+reddsa = { version = "0.6.1", default-features = false }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
@@ -219,3 +220,14 @@ opt-level = 3
 
 [profile.dev.package.pasta_curves]
 opt-level = 3
+
+# Draft only: lazy curve-point decoding from the upstream trusted-scope drafts,
+# which carry the pinned releases plus one opt-in scope each. `cargo deny`
+# rejects these git sources until the changes ship in releases Zebra adopts.
+#   sapling-crypto 0.9.0 + zcash/sapling-crypto#231
+#   orchard 0.16.0 + zcash/orchard#579
+#   reddsa 0.6.1 + ZcashFoundation/reddsa#304
+[patch.crates-io]
+sapling-crypto = { git = "https://github.com/zcash/sapling-crypto", rev = "ab57c42e60f5339574595b477fdb62a27e9c2c32" }
+orchard = { git = "https://github.com/zcash/orchard", rev = "81b2cb30834661e6f539553c37ec60aebadcc873" }
+reddsa = { git = "https://github.com/ZcashFoundation/reddsa", rev = "fd523f893c621c98e4806dacf6782bd1a0fea598" }

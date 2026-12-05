@@ -2929,8 +2929,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "orchard"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae7ceb7b5387bd76cf3c0712f57708795c925cecf097036cedb60b5c3706e8f"
+source = "git+https://github.com/zcash/orchard?rev=81b2cb30834661e6f539553c37ec60aebadcc873#81b2cb30834661e6f539553c37ec60aebadcc873"
 dependencies = [
  "aes",
  "bitvec",
@@ -3685,8 +3684,7 @@ dependencies = [
 [[package]]
 name = "reddsa"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a70b6dbd7b3277cbd4d89ee750a30bebab3b9951ee4e166ce15c00975fe410f"
+source = "git+https://github.com/ZcashFoundation/reddsa?rev=fd523f893c621c98e4806dacf6782bd1a0fea598#fd523f893c621c98e4806dacf6782bd1a0fea598"
 dependencies = [
  "blake2b_simd",
  "byteorder",
@@ -4094,8 +4092,7 @@ dependencies = [
 [[package]]
 name = "sapling-crypto"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a2cbdcfeef20006adf72699cd466f21fe349674277cc05d3fc9b7302db7b182"
+source = "git+https://github.com/zcash/sapling-crypto?rev=ab57c42e60f5339574595b477fdb62a27e9c2c32#ab57c42e60f5339574595b477fdb62a27e9c2c32"
 dependencies = [
  "aes",
  "bellman",
@@ -7015,6 +7012,7 @@ dependencies = [
  "proptest",
  "prost",
  "rcgen",
+ "reddsa",
  "rustls",
  "rustls-pki-types",
  "sapling-crypto",
