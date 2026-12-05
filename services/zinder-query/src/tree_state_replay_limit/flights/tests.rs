@@ -1666,8 +1666,8 @@ async fn settled_stored_checkpoint_is_cached_on_first_read_and_reused_without_st
 
     let rendered = metrics.render();
     for expected_line in [
-        r#"zinder_query_tree_state_reads_total{source="stored",height_band="0"} 1"#,
-        r#"zinder_query_tree_state_reads_total{source="cached",height_band="0"} 2"#,
+        r#"zinder_query_tree_state_reads_total{source="stored"} 1"#,
+        r#"zinder_query_tree_state_reads_total{source="cached"} 2"#,
     ] {
         assert!(
             rendered.lines().any(|line| line == expected_line),

@@ -101,12 +101,6 @@ pub(crate) struct ServerObserved {
     tree_state_replayed_blocks: u64,
     tree_state_stored_reads: u64,
     tree_state_replayed_reads: u64,
-    /// Tree states read per `height_band`, the first height of the 250,000
-    /// block band that holds the requested height.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    tree_state_stored_reads_by_band: BTreeMap<String, u64>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    tree_state_replayed_reads_by_band: BTreeMap<String, u64>,
     tree_state_replay_admissions: u64,
     tree_state_replay_refusals: u64,
     /// Total time tree-state rebuilds waited for a rebuild slot.
@@ -382,8 +376,6 @@ impl ServerObserved {
             tree_state_replayed_blocks: count(TREE_STATE_REPLAYED_BLOCKS),
             tree_state_stored_reads: labeled(TREE_STATE_READS, ("source", "stored")),
             tree_state_replayed_reads,
-            tree_state_stored_reads_by_band: reads_by_band(before, after, "stored"),
-            tree_state_replayed_reads_by_band: reads_by_band(before, after, "replayed"),
             tree_state_replay_admissions: count(TREE_STATE_REPLAY_ADMISSIONS),
             tree_state_replay_refusals: count(TREE_STATE_REPLAY_REFUSALS),
             tree_state_replay_wait_seconds: delta(TREE_STATE_REPLAY_WAIT_SUM).max(0.0),
@@ -541,33 +533,6 @@ fn reset_series(before: &[MetricSample], after: &[MetricSample]) -> Option<Strin
             .is_none_or(|reading| *reading < sample.reading);
         went_down.then_some(key)
     })
-}
-
-/// Tree-state reads from `source` during the run, by `height_band` label.
-fn reads_by_band(
-    before: &[MetricSample],
-    after: &[MetricSample],
-    source: &str,
-) -> BTreeMap<String, u64> {
-    let totals = |samples: &[MetricSample]| {
-        let mut totals = BTreeMap::<String, f64>::new();
-        for sample in samples.iter().filter(|sample| {
-            sample.name == TREE_STATE_READS && sample.label("source") == Some(source)
-        }) {
-            if let Some(band) = sample.label("height_band") {
-                *totals.entry(band.to_owned()).or_default() += sample.reading;
-            }
-        }
-        totals
-    };
-    let before = totals(before);
-    totals(after)
-        .into_iter()
-        .filter_map(|(band, total)| {
-            let reads = counter_value(total - before.get(&band).copied().unwrap_or(0.0));
-            (reads > 0).then_some((band, reads))
-        })
-        .collect()
 }
 
 /// The increase of `name`, summed over every series or only those whose
@@ -764,26 +729,25 @@ mod tests {
 
     #[test]
     fn a_counter_that_went_down_makes_the_observation_unavailable() {
-        // The server restarted: one band's reads restarted from zero while
-        // another band's new process count already exceeds its old one.
+        // The server restarted: one source's reads restarted from zero while
+        // another source's new process count already exceeds its old one.
         let before = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"a\"} 50\n\
-             zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"b\"} 1\n",
+            "zinder_query_tree_state_reads_total{source=\"stored\"} 50\n\
+             zinder_query_tree_state_reads_total{source=\"cached\"} 1\n",
         );
         let restarted = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"a\"} 3\n\
-             zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"b\"} 9\n",
+            "zinder_query_tree_state_reads_total{source=\"stored\"} 3\n\
+             zinder_query_tree_state_reads_total{source=\"cached\"} 9\n",
         );
-        let missing = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"b\"} 9\n",
-        );
+        let missing =
+            parse_prometheus_samples("zinder_query_tree_state_reads_total{source=\"cached\"} 9\n");
 
         for after in [restarted, missing] {
             let refused =
                 ServerObserved::between(&before, &after, &read_at_both_ends(&before, &after)).err();
 
             assert!(
-                refused.is_some_and(|reason| reason.contains("height_band=\"a\"")),
+                refused.is_some_and(|reason| reason.contains("source=\"stored\"")),
                 "the reason names the series that went down"
             );
         }
@@ -803,14 +767,14 @@ mod tests {
     #[test]
     fn labeled_reads_waits_and_stages_are_split_by_label() -> Result<(), String> {
         let before = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"a\"} 2\n\
+            "zinder_query_tree_state_reads_total{source=\"stored\"} 2\n\
              zinder_compat_block_range_stage_duration_seconds_sum{stage=\"read\"} 1.5\n\
              zinder_compat_block_range_stage_duration_seconds_count{stage=\"read\"} 3\n",
         );
         let after = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"a\"} 7\n\
-             zinder_query_tree_state_reads_total{source=\"replayed\",height_band=\"a\"} 4\n\
-             zinder_query_tree_state_replayed_blocks_count{height_band=\"a\"} 9\n\
+            "zinder_query_tree_state_reads_total{source=\"stored\"} 7\n\
+             zinder_query_tree_state_reads_total{source=\"replayed\"} 4\n\
+             zinder_query_tree_state_replayed_blocks_count 9\n\
              zinder_query_tree_state_replay_wait_duration_seconds_sum 0.25\n\
              zinder_query_tree_state_replay_wait_duration_seconds_count 4\n\
              zinder_compat_block_range_stage_duration_seconds_sum{stage=\"read\"} 4.0\n\
@@ -825,8 +789,6 @@ mod tests {
         assert_eq!(observed.tree_state_stored_reads, 5);
         assert_eq!(observed.tree_state_replayed_reads, 4);
         assert_eq!(observed.tree_state_reconstructions, 4);
-        assert_eq!(observed.tree_state_stored_reads_by_band["a"], 5);
-        assert_eq!(observed.tree_state_replayed_reads_by_band["a"], 4);
         assert_eq!(observed.tree_state_replay_waits, 4);
         assert!((observed.tree_state_replay_wait_seconds - 0.25).abs() < 1e-9);
         let read = &observed.block_range_stages["read"];

@@ -1,0 +1,7 @@
+kind: changed
+body: 'Public listeners never record a client address, whether it is the TCP peer, a PROXY preface address, or `x-zinder-client-address`, in a log event, span, or metric label, and they record request parameters such as heights, transaction IDs, and transparent addresses only at `debug`. The `compat_block_range_ended_by_reorg` event at `info` no longer carries `last_sent_height`, `next_chunk_start`, or `next_chunk_end`; operators who need them can enable `debug` for `zinder::compat_lightwalletd` and read the new `compat_block_range_reorg_heights` event. The `zinder_query_tree_state_*` metrics drop their `height_band` label, which rounded the requested height; dashboards that group by it should sum across it instead. See [Client addresses and request parameters](docs/architecture/service-operations.md#client-addresses-and-request-parameters).'
+time: 2026-12-02T02:23:44Z
+custom:
+    Bump: minor
+    PR: "957"
+    Upgrade: compatible

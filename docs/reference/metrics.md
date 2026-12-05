@@ -396,23 +396,25 @@ at a wallet, collect the client's outcome as well.
 | `zinder_query_request_total` | counter | `operation`, `status`, `error_class` | Wallet reads. One protocol request can record several reads. |
 | `zinder_query_request_duration_seconds` | histogram | `operation`, `status`, `error_class` | Duration of each read, including any tree-state rebuild and the node call of a broadcast. |
 | `zinder_query_compact_block_range_block_count` | histogram | `status` | Requested block count for compact-block and nullifier range reads. |
-| `zinder_query_tree_state_reads_total` | counter | `source`, `height_band` | Counts each request when the query returns its tree state. `source` is `stored` for an exact checkpoint, `replayed` for the caller that started the rebuild, `coalesced` for a caller sharing that rebuild, and `cached` for an in-memory cache hit. A caller that disconnects while awaiting the result adds no served read. |
-| `zinder_query_tree_state_replayed_blocks` | histogram | `height_band` | Blocks processed by each completed reconstruction, from 1 to 99. The worker records its work once even if its first caller disconnects. |
-| `zinder_query_tree_state_replayed_commitments` | histogram | `pool`, `height_band` | Note commitments appended to each pool (`sapling`, `orchard`, `ironwood`) by each completed reconstruction. A pool with no new commitments in that reconstruction records 0. |
+| `zinder_query_tree_state_reads_total` | counter | `source` | Counts each request when the query returns its tree state. `source` is `stored` for an exact checkpoint, `replayed` for the caller that started the rebuild, `coalesced` for a caller sharing that rebuild, and `cached` for an in-memory cache hit. A caller that disconnects while awaiting the result adds no served read. |
+| `zinder_query_tree_state_replayed_blocks` | histogram | | Blocks processed by each completed reconstruction, from 1 to 99. The worker records its work once even if its first caller disconnects. |
+| `zinder_query_tree_state_replayed_commitments` | histogram | `pool` | Note commitments appended to each pool (`sapling`, `orchard`, `ironwood`) by each completed reconstruction. A pool with no new commitments in that reconstruction records 0. |
 | `zinder_query_tree_state_replay_admissions_total` | counter | | Tree-state rebuilds that took a rebuild slot. |
 | `zinder_query_tree_state_replay_refusals_total` | counter | `reason` | Tree-state reads refused a rebuild slot: `wait_expired` when no slot freed within the wait, `waiters_full` when every waiting place was taken. |
 | `zinder_query_tree_state_replay_wait_duration_seconds` | histogram | | Time spent waiting for admission. PostgreSQL light-wallet replay samples preparation and hashing admission separately. |
-| `zinder_query_tree_state_replay_duration_seconds` | histogram | `height_band` | Time from the start of storage reads through completed replay. Includes the wait for a blocking thread and, on PostgreSQL, the wait for hashing admission. |
+| `zinder_query_tree_state_replay_duration_seconds` | histogram | | Time from the start of storage reads through completed replay. Includes the wait for a blocking thread and, on PostgreSQL, the wait for hashing admission. |
 | `zinder_query_compact_block_range_stream_refusals_total` | counter | | Native compact-block and nullifier range streams refused because 100 were already open. |
 | `zinder_query_broadcast_budget_refusals_total` | counter | | Broadcasts whose bytes could not fit in the remaining 16 MiB process budget. |
 | `zinder_query_broadcast_in_flight_bytes` | gauge | | Transaction bytes reserved against the process-wide broadcast budget. |
 
-`height_band` is the first height of the read's 250,000-block band, such as
-`1750000`. Rebuild time can follow note commitments more than blocks, so
-compare `zinder_query_tree_state_replayed_commitments` with the rebuild
-duration in dense bands such as the 2022 spam range. The share of reads served
-from a stored checkpoint, per band, is
-`sum by (height_band) (rate(zinder_query_tree_state_reads_total{source="stored"}[5m])) / sum by (height_band) (rate(zinder_query_tree_state_reads_total[5m]))`.
+No tree-state metric carries the requested height, even rounded to a band,
+because a wallet asks for the tree state at its own birthday height
+([Client addresses and request parameters](../architecture/service-operations.md#client-addresses-and-request-parameters)).
+Rebuild time can follow note commitments more than blocks, so compare
+`zinder_query_tree_state_replayed_commitments` with the rebuild duration when
+rebuilds slow down, as they do in dense eras such as the 2022 spam range. The
+share of reads served from a stored checkpoint is
+`sum(rate(zinder_query_tree_state_reads_total{source="stored"}[5m])) / sum(rate(zinder_query_tree_state_reads_total[5m]))`.
 
 `operation` names the read, such as `compact_blocks_in_range` or
 `tree_state_at`. `status` is `ok` or `error`. `error_class` is `none` on

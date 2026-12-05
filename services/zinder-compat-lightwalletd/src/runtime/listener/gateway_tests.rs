@@ -444,12 +444,12 @@ async fn a_trusted_gateway_opens_more_ranges_per_pooled_connection_than_a_client
 }
 
 /// One pending transaction and no later mempool events.
-struct PendingMempool {
+pub(super) struct PendingMempool {
     entry: MempoolEntry,
 }
 
 impl PendingMempool {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         Ok(Self {
             entry: MempoolEntry::new(
                 TransactionId::from_bytes([0x6d; 32]),
@@ -514,7 +514,7 @@ impl MempoolSurface for PendingMempool {
 }
 
 /// Tip changes, counted from zero, that the test reports as mined blocks.
-struct MinedBlocks(watch::Receiver<u64>);
+pub(super) struct MinedBlocks(pub(super) watch::Receiver<u64>);
 
 #[async_trait]
 impl TipChangeWatcher for MinedBlocks {

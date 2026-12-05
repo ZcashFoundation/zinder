@@ -105,6 +105,15 @@ Error text can repeat what a node, a proxy, or a configuration file supplied, an
 - Zinder's own error text stays as written. Fatal and task-failure log events and ingest's readiness reasons replace URL user information, query, and fragment with `[REDACTED]` and control characters with spaces.
 - A readiness reason is cut after 256 bytes and a log event's error after 4,096 bytes.
 
+### Client addresses and request parameters
+
+The `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` listeners keep what they record about a client apart from what the client asked for, as [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) decision 7 requires:
+
+- **No client address in any record.** A client address is the TCP peer, the address a [PROXY preface](../reference/configuration.md#public-grpc-listeners) names, or the `x-zinder-client-address` header. No log event at any level, span attribute, or metric label carries one. The listener resolves the address once, for receive-slot fairness and block-range admission, into a key whose `Debug` output omits it, and holds per-client admission entries in memory only until the client's last call ends. The TCP peer or PROXY-preface address also stays in the connection's transport metadata, which no record reads, until the connection closes, so an idle keep-alive connection holds it after its last call.
+- **No request parameter at `info` or above or in a metric label.** Heights, ranges, transaction IDs, transparent addresses and scripts, subtree indexes, and resume cursors may appear only in `debug` and `trace` events, which carry no connection identifier. The `wallet.request` span carries only the service and method, and per-RPC metrics are labelled by surface, method, and outcome. A label may sort requests into a small fixed set that names no height, such as `blocks_ahead` on `zinder_compat_tip_wait_total`, which is `1` to `4`, or `over_4`, blocks past the visible tip. A label that rounds the requested height, such as a band of absolute heights, still names it, so the tree-state metrics carry none.
+
+The listener tests drive every `CompactTxStreamer` method, and the transparent and transaction `WalletQuery` methods, from a direct peer, behind a PROXY preface, and behind the header, and fail if a captured event, span, or metric label breaks either rule. Access logs that your edge proxy writes, and the node's logs of forwarded requests, are outside this rule.
+
 ### Runtime image
 
 The unified release image (`ghcr.io/zcashfoundation/zinder`) runs the `zinder` binary as UID and GID 10001 on a digest-pinned `gcr.io/distroless/cc-debian12:nonroot` base (`ENTRYPOINT ["/usr/local/bin/zinder"]`, default `CMD ["serve"]`). The image has no shell, package manager, or HTTP client, so the image `HEALTHCHECK` and orchestrator probes run `/usr/local/bin/zinder healthcheck` ([Container healthcheck](../reference/readiness.md#container-healthcheck)). [ADR-0022](../adrs/0022-release-artifacts.md) records why the image is distroless.
