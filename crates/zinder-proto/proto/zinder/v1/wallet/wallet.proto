@@ -497,6 +497,16 @@ message TransactionRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 2;
+
+  // Answer with the transaction's status only. A mined answer carries the
+  // block location and chain context and never `raw_transaction_bytes`, so
+  // it succeeds when the server cannot supply the body and never fails with
+  // `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
+  // unchanged. Requires `wallet.read.transaction_status_v1`, from contract
+  // revision 18; a server without it refuses the request with
+  // `ENDPOINT_CAPABILITY_UNAVAILABLE`, and an older server ignores the field
+  // and answers as if it were unset, so check the capability first.
+  bool status_only = 3;
 }
 
 // Block coordinates of a mined transaction.
@@ -1401,6 +1411,12 @@ message TransparentUnspentOutput {
   // of the block that mined the creating transaction.
   // Reference: Zcash protocol spec term `\rpcByteOrder`.
   string block_hash = 6;
+
+  // Position of the creating transaction inside its block. A coinbase
+  // output has position 0. Set by servers that advertise
+  // `wallet.address.transparent_unspent_output_tx_index_v1`, from contract
+  // revision 18; absent from earlier servers, so absence is not position 0.
+  optional uint32 tx_index_in_block = 7;
 }
 
 // One message in the [`TransparentAddressUnspentOutputs`] server stream.

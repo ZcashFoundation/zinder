@@ -760,7 +760,6 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 17);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -816,15 +815,73 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
                 value_zat: 5000,
                 block_height: 41,
                 block_hash: "44".repeat(32),
+                tx_index_in_block: Some(3),
             },
         )),
     };
     let decoded = round_trip(&item)?;
-    assert!(matches!(
-        decoded.body,
-        Some(wallet::transparent_unspent_outputs_chunk::Body::Item(output))
-            if output.value_zat == 5000 && output.block_height == 41
-    ));
+    assert_eq!(decoded, item);
+    Ok(())
+}
+
+/// Revision 18 adds `status_only` to `TransactionRequest`.
+///
+/// A status-only request round-trips with the selector set, and a request
+/// without it encodes exactly as a revision 17 request, so existing callers
+/// send the same bytes.
+#[test]
+fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<()> {
+    let status_only = wallet::TransactionRequest {
+        transaction_id: "ab".repeat(32),
+        at_epoch_id: Some(9),
+        status_only: true,
+    };
+    assert_eq!(round_trip(&status_only)?, status_only);
+
+    let full = wallet::TransactionRequest {
+        status_only: false,
+        ..status_only.clone()
+    };
+    assert_eq!(round_trip(&full)?, full);
+    assert_eq!(
+        status_only.encode_to_vec().len(),
+        full.encode_to_vec().len() + 2,
+        "status_only is field 3, and an unset selector adds no bytes"
+    );
+    Ok(())
+}
+
+/// Revision 18 adds `tx_index_in_block` with explicit presence.
+///
+/// A coinbase position 0 survives the round trip as `Some(0)`, and an output
+/// from a server that predates the field decodes as `None`, not as a coinbase.
+#[test]
+fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result<()> {
+    let output = |tx_index_in_block| wallet::TransparentUnspentOutput {
+        address_script_hash: vec![0xAB; 32],
+        script_pub_key: vec![0x76, 0xa9],
+        outpoint: Some(wallet::OutPoint {
+            transaction_id: "33".repeat(32),
+            output_index: 0,
+        }),
+        value_zat: 625_000_000,
+        block_height: 41,
+        block_hash: "44".repeat(32),
+        tx_index_in_block,
+    };
+    for tx_index_in_block in [Some(0), Some(7), None] {
+        let decoded = round_trip(&output(tx_index_in_block))?;
+        assert_eq!(decoded.tx_index_in_block, tx_index_in_block);
+    }
+
+    let coinbase = output(Some(0)).encode_to_vec();
+    let absent = output(None).encode_to_vec();
+    assert_eq!(
+        coinbase.len(),
+        absent.len() + 2,
+        "an explicit position 0 is encoded as field 7, not dropped as a default"
+    );
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 18);
     Ok(())
 }
 
@@ -1197,6 +1254,7 @@ fn transaction_id_wire_field_carries_rpc_form_hex() -> eyre::Result<()> {
     let request = wallet::TransactionRequest {
         transaction_id: encode_rpc_transaction_id_hex(internal_txid),
         at_epoch_id: None,
+        status_only: false,
     };
     let decoded_request = round_trip(&request)?;
     assert_eq!(decoded_request.transaction_id, canonical_rpc_form);

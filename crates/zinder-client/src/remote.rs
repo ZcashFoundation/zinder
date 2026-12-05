@@ -505,6 +505,43 @@ impl RemoteChainIndex {
         }
     }
 
+    /// Calls `WalletQuery.Transaction`, with `status_only` set as given, and
+    /// decodes the typed status. `admitted` binds the call, and any retry, to
+    /// a channel whose descriptor advertised the required capabilities.
+    async fn transaction_lookup(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: Option<ChainEpochId>,
+        status_only: bool,
+        admitted: Option<(&AdmittedChannel, &'static [Capability])>,
+    ) -> Result<TxStatus, IndexerError> {
+        let response = match self
+            .read_slot_rpc_with_retry_policy(
+                admitted.map(|(admitted, required)| (Arc::clone(admitted.slot()), required)),
+                wallet::TransactionRequest {
+                    transaction_id: encode_rpc_transaction_id_hex(transaction_id),
+                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    status_only,
+                },
+                async |mut client, request| client.transaction(request).await,
+                |status| {
+                    Self::tx_status_from_lookup_failure(status, at_epoch_id)
+                        .err()
+                        .map(|error| error.retry_policy())
+                },
+            )
+            .await
+        {
+            Ok((_slot, response)) => response.into_inner(),
+            Err(SlotRpcFailure::Status { slot, status }) => {
+                self.recover_channel_for_slot(&slot, &status);
+                return Self::tx_status_from_lookup_failure(&status, at_epoch_id);
+            }
+            Err(SlotRpcFailure::Error(error)) => return Err(error),
+        };
+        tx_status_from_message(self.network, transaction_id, at_epoch_id, response)
+    }
+
     pub(super) async fn require_capabilities_channel(
         &self,
         required: &'static [Capability],
@@ -1397,29 +1434,24 @@ impl ChainIndex for RemoteChainIndex {
         transaction_id: TransactionId,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TxStatus, IndexerError> {
-        let response = match self
-            .read_rpc_with_retry_policy(
-                wallet::TransactionRequest {
-                    transaction_id: encode_rpc_transaction_id_hex(transaction_id),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
-                },
-                async |mut client, request| client.transaction(request).await,
-                |status| {
-                    Self::tx_status_from_lookup_failure(status, at_epoch_id)
-                        .err()
-                        .map(|error| error.retry_policy())
-                },
-            )
+        self.transaction_lookup(transaction_id, at_epoch_id, false, None)
             .await
-        {
-            Ok((_slot, response)) => response.into_inner(),
-            Err(SlotRpcFailure::Status { slot, status }) => {
-                self.recover_channel_for_slot(&slot, &status);
-                return Self::tx_status_from_lookup_failure(&status, at_epoch_id);
-            }
-            Err(SlotRpcFailure::Error(error)) => return Err(error),
-        };
-        tx_status_from_message(self.network, transaction_id, at_epoch_id, response)
+    }
+
+    async fn transaction_status(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TxStatus, IndexerError> {
+        const REQUIRED: &[Capability] = &[Capability::TransactionStatus];
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        self.transaction_lookup(
+            transaction_id,
+            at_epoch_id,
+            true,
+            Some((&admitted, REQUIRED)),
+        )
+        .await
     }
 
     async fn transparent_address_unspent_outputs(
@@ -2576,14 +2608,17 @@ fn transparent_unspent_output_stream_item(
                 "transparent_unspent_output.block_hash",
                 &output_message.block_hash,
             )?;
-            let output = TransparentUnspentOutput::new(
-                TransparentAddressScriptHash::from_bytes(address_script_hash_bytes),
-                output_message.script_pub_key,
-                TransparentOutPoint::new(transaction_id, outpoint_message.output_index),
-                output_message.value_zat,
-                BlockHeight::new(output_message.block_height),
-                block_hash,
-            );
+            let output = TransparentUnspentOutput {
+                tx_index_in_block: output_message.tx_index_in_block,
+                ..TransparentUnspentOutput::new(
+                    TransparentAddressScriptHash::from_bytes(address_script_hash_bytes),
+                    output_message.script_pub_key,
+                    TransparentOutPoint::new(transaction_id, outpoint_message.output_index),
+                    output_message.value_zat,
+                    BlockHeight::new(output_message.block_height),
+                    block_hash,
+                )
+            };
             Ok(Some(TransparentUnspentOutputChunk {
                 chain_epoch,
                 output,

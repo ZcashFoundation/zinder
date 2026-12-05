@@ -362,6 +362,28 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError>;
 
+    /// Reads typed transaction status by transaction id without the body.
+    ///
+    /// Answers like [`Self::transaction`], except that a mined status never
+    /// carries `raw_transaction_bytes` and the read never needs the body, so a
+    /// located transaction whose body is unavailable still returns
+    /// [`TxStatus::Mined`] instead of
+    /// [`QueryError::TransactionBodyUnavailable`]. Absence and the other
+    /// errors follow [`Self::transaction`].
+    ///
+    /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
+    /// for `wallet.read.transaction_status_v1`, so an implementation that does
+    /// not override it never answers a status-only request with a body read.
+    async fn transaction_status(
+        &self,
+        _transaction_id: TransactionId,
+        _at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransactionStatus, QueryError> {
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::WALLET_READ_TRANSACTION_STATUS_V1,
+        })
+    }
+
     /// Opens an ordered reader for `transaction_ids` at `at_epoch_id`.
     ///
     /// Canonical locations, block headers, and retained bodies are read in

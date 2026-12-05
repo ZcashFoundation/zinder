@@ -182,6 +182,8 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 
 Without `at_epoch_id`, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With `at_epoch_id`, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
+A caller that needs only where a transaction is, such as a wallet asking whether a payment is mined, sets `status_only` on the request. The `mined` arm then carries the block location and `chain_context` without `raw_transaction_bytes`, the server never reads the body, and a located transaction is never answered with `TRANSACTION_BODY_UNAVAILABLE`, even on a store that follows a pruned node. Pinning, the mempool fall-through, and absence work as without it. Servers advertise `wallet.read.transaction_status_v1` from contract revision 18. A server without it ignores the field and reads the body, so `zinder-client`'s `transaction_status` checks the capability first and refuses with `FailedPrecondition` when it is missing. A request without `status_only` answers exactly as before.
+
 ### Absence
 
 "Not found" is an answer, and the server returns it only when it can prove it. The response is `NOT_FOUND` with `TRANSACTION_NOT_FOUND` when all of these hold:
@@ -242,6 +244,8 @@ These reads come from the wallet store that `zinder-projector` writes. Its histo
 ### Unspent outputs
 
 `TransparentAddressUnspentOutputs(address, start_height, at_epoch_id)` streams every unspent output of one address mined at or above `start_height`: first a `ChainView` header, then one `TransparentUnspentOutput` per output. There is no cursor and no entry cap, so a client cannot truncate the set by ignoring pagination.
+
+Each output carries `tx_index_in_block`, the position of its creating transaction in its block, read from the wallet projection's stored position. It equals the position `TransparentAddressTxIdsInRange` reports for that transaction, and position 0 marks a coinbase output, so a wallet can exclude immature coinbase outputs or select them for shielding without fetching each transaction. Servers advertise this with `wallet.address.transparent_unspent_output_tx_index_v1` from contract revision 18. The field has explicit presence: an earlier server leaves it absent, and `zinder-client` reports that as `None`, never as position 0. The lightwalletd-compatible `GetAddressUtxosReply` has no such field.
 
 The server reads the set in pages of 1,024 outputs and reads the next page only when the client has taken the previous one. It holds at most three pages per stream. A client that stops reading stalls the storage reads. Cancelling the stream releases them. A stream ends without an error only after the address's last output.
 

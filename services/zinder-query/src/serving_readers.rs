@@ -294,6 +294,27 @@ pub trait CanonicalReader: Send + Sync + 'static {
         transaction_id: TransactionId,
     ) -> Result<Option<IndexedTransaction>, StorageReadError>;
 
+    /// Reads the mined transaction `transaction_id` names, with the header
+    /// of its block but never its raw bytes.
+    ///
+    /// Answers as [`Self::mined_transaction`] does, including a proven
+    /// absence and an unprovable miss, except that `transaction_blob` is
+    /// always `None`. The default reads through [`Self::mined_transaction`]
+    /// and drops the bytes, so a reader that retains bodies overrides it to
+    /// keep the body out of the read, and with it any body read failure.
+    async fn mined_transaction_without_body(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        Ok(self
+            .mined_transaction(transaction_id)
+            .await?
+            .map(|transaction| IndexedTransaction {
+                transaction_blob: None,
+                ..transaction
+            }))
+    }
+
     /// Reads the mined transactions `transaction_ids` name, one entry per
     /// requested id in request order, with the header of each block and raw
     /// bytes when the store retains them.
