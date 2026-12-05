@@ -7,6 +7,7 @@ On an empty store, `zinder-ingest` builds the canonical store from genesis (or a
 ## Before you start
 
 - Your node is an archive Zebra 7.1.0 or non-fast-sync Zakura 1.9.0 on the target network and is fully synced.
+- `ingest.source` (`ZINDER_INGEST__SOURCE`) is the default `zebra-json-rpc`. On stock Zebra 7.1.0, a from-genesis build over unary indexer gRPC took about 30 times as long as batched JSON-RPC; see [Construction transport](../reference/configuration.md#construction-transport). If your node runs an indexer gRPC listener, still set `node.indexer_grpc_addr` for push mempool delivery.
 - `storage.path` (or `--data-dir` / `storage.data_dir`) is empty or absent, and `wallet.path` does not exist. The projector opens any existing `wallet.path`, even an empty directory, as a wallet store.
 - Your `--preset` (`deployment.profile`) and `--full-blocks` (`storage.full_blocks` / `storage.raw_blob_policy`) match your intended configuration before starting (see [Step 1: Choose a preset](deploying.md#choose-a-profile)).
 
