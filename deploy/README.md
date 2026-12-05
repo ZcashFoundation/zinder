@@ -14,6 +14,8 @@ Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or se
 
 Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `projector`, and, under `explorer`, `materializer`.
 
+With `storage.engine = "postgres"`, one `zinder index` writer and any number of stateless `zinder serve --readers-only` readers share managed PostgreSQL and an S3-compatible segment store instead of a volume. That topology serves the `light-wallet` preset; [Stateless readers on PostgreSQL](../docs/runbooks/deploying.md#stateless-readers-on-postgresql) describes it.
+
 ## Personal-node Compose
 
 [personal/compose.yaml](personal/compose.yaml) runs a bundled archive Zebra node
@@ -79,10 +81,10 @@ Prometheus and Grafana.
 
 ## TLS reverse proxy
 
-Foundation public Zinder endpoints terminate TLS, enforce per-client request/stream limits, restrict routes to explicit service methods plus `GET /status`, and check internal `/readyz` using NGINX (`nginx:stable-alpine`). See [compat-lightwalletd.Caddyfile](compat-lightwalletd.Caddyfile) and [Exposing over TLS](../docs/runbooks/exposing-over-tls.md) for the legacy Caddy loopback reference template.
+A public Zinder endpoint terminates TLS, enforces per-client request/stream limits, restricts routes to explicit service methods plus `GET /status`, and checks internal `/readyz` at an edge proxy such as NGINX (`nginx:stable-alpine`). See [compat-lightwalletd.Caddyfile](compat-lightwalletd.Caddyfile) and [Exposing over TLS](../docs/runbooks/exposing-over-tls.md) for the legacy Caddy loopback reference template.
 
 Zinder can also terminate TLS itself; see [Public gRPC TLS](../docs/reference/configuration.md#public-grpc-tls). Responses are uncompressed unless you opt in; see [Response compression](../docs/reference/configuration.md#response-compression).
 
 ## Benchmark, Cloudflare, and test harnesses
 
-Maintainer-only storage benchmarks, RocksDB lifecycle tests, live test topologies, and local observability stacks live under [bench/](bench/). See [storage-benchmark.md](storage-benchmark.md) and [rocksdb-storage-lifecycle.md](rocksdb-storage-lifecycle.md). An experimental stateless Cloudflare Durable Object Container deployment for PostgreSQL + R2 `light-wallet` serving lives under [cloudflare/](cloudflare/README.md).
+Maintainer-only storage benchmarks, RocksDB lifecycle tests, live test topologies, and local observability stacks live under [bench/](bench/). See [storage-benchmark.md](storage-benchmark.md) and [rocksdb-storage-lifecycle.md](rocksdb-storage-lifecycle.md). A stateless Cloudflare Durable Object Container template for PostgreSQL + R2 `light-wallet` serving lives under [cloudflare/](cloudflare/README.md); [Stateless readers on PostgreSQL](../docs/runbooks/deploying.md#stateless-readers-on-postgresql) describes the topology.

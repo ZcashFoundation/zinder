@@ -1,4 +1,4 @@
-# Cloudflare Containers Stateless Lightwalletd (Experimental)
+# Cloudflare Containers Stateless Lightwalletd
 
 Deploys `zinder run compat-lightwalletd` (`light-wallet` preset) inside a
 Cloudflare Durable Object Container backed by shared PostgreSQL (`PgBouncer`
@@ -6,18 +6,19 @@ transaction pool, `ssl_mode = verify-full`), external S3/R2 settled `.zseg`
 segments, and an upstream HTTPS NGINX reverse proxy to Zebra JSON-RPC.
 
 > [!NOTE]
-> Per [ADR-0004](../../docs/adrs/0004-storage-and-deployment-topologies.md),
-> `storage.engine = "postgres"` and Cloudflare Container reader deployments are
-> experimental/diagnostic (`rocksdb` remains the qualified single-host
-> production topology).
+> This template runs `light-wallet` readers on the `postgres` topology
+> ([ADR-0004](../../docs/adrs/0004-storage-and-deployment-topologies.md)). The
+> Zcash Foundation runs its public endpoints on Google Cloud Run instead, as
+> [Stateless readers on PostgreSQL](../../docs/runbooks/deploying.md#stateless-readers-on-postgresql)
+> describes, so Foundation production does not exercise this template.
 
 ## Transport and Gateway Contract
 
 Cloudflare Durable Object Container HTTP ingress (`getTcpPort(port).fetch(...)`)
 forwards HTTP/1.1 requests cleanly, so `zinder-compat-lightwalletd` is exposed
 with `ZINDER_COMPAT__GRPC_WEB=true`, `ZINDER_COMPAT__CORS_ORIGINS=*`, and
-`ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true`, matching the Foundation
-production NGINX endpoint contract:
+`ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true`, matching the
+[public endpoint](../../docs/reference/public-endpoints.md) contract:
 
 - **Public status route (`GET`/`HEAD /status`)** -> container TCP `9108` (`[ops]`).
   Internal `/healthz`, `/readyz`, and `/metrics` routes remain private (`404` on

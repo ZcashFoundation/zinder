@@ -1,8 +1,8 @@
 # Deploying Zinder
 
-This page takes an operator from an empty host to a running, verified Zinder deployment that serves wallets from your own Zcash node. It covers choosing a preset, choosing a runtime target (VM Compose, single-volume PaaS, or Kubernetes `StatefulSet`), host sizing, the canonical port matrix, and a zero-TOML Testnet Docker Compose quickstart.
+This page takes an operator from an empty host to a running, verified Zinder deployment that serves wallets from your own Zcash node. It covers choosing a preset, choosing a runtime target (VM Compose, single-volume PaaS, Kubernetes `StatefulSet`, or stateless readers on PostgreSQL), host sizing, the canonical port matrix, and a zero-TOML Testnet Docker Compose quickstart.
 
-Each supported deployment runs against persistent storage on one host (`rocksdb` topology, including a single-replica Kubernetes `StatefulSet` on `ReadWriteOnce` storage) and builds its stores from your node. Pin an exact release tag. Before upgrading, read the release notes of the target release and of every release you skip.
+Every deployment builds its stores from your node. The `rocksdb` topology keeps them on persistent storage on one host, including a single-replica Kubernetes `StatefulSet` on `ReadWriteOnce` storage, and serves every preset. The `postgres` topology keeps them in PostgreSQL and object storage, so `light-wallet` readers run as stateless containers ([Stateless readers on PostgreSQL](#stateless-readers-on-postgresql)). Pin an exact release tag. Before upgrading, read the release notes of the target release and of every release you skip.
 
 <a id="choose-a-profile"></a>
 
@@ -34,15 +34,32 @@ First sync time depends on writer cores, node throughput, and disk speed; see [I
 | **Single-volume container (`ghcr.io/zcashfoundation/zinder`)** | Supported | Your PaaS attaches one persistent volume to one container (`zinder serve`), such as Railway. | [Deploying the single-volume container](deploying-single-volume.md) |
 | **Kubernetes (`StatefulSet`)** | Supported *(Single-host RWO)* | You run single-replica pods on a cluster with a `ReadWriteOnce` `PersistentVolumeClaim` (`deploy/kubernetes/statefulset.yaml`, `fsGroup: 10001`). | [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) |
 | **Standalone `zinder` binary** | Supported | You run Zinder natively on Linux or Apple Silicon macOS. | [Run the release binary without Docker](deploying-on-a-vm.md#run-the-release-binary-without-docker) |
-| **Stateless serverless (Cloud Run, Cloudflare Containers)** | Not supported *(Planned M3)* | You expect stateless scale-to-zero containers without attached RWO disks. | See [Cloud and serverless boundaries](#cloud-and-serverless-boundaries) below |
+| **Stateless readers on PostgreSQL (Google Cloud Run, Cloudflare Containers, Kubernetes `Deployment`)** | Supported *(`light-wallet` preset)* | You serve lightwalletd wallets from readers that scale and upgrade one at a time, over managed PostgreSQL and S3-compatible object storage. | [Stateless readers on PostgreSQL](#stateless-readers-on-postgresql) below |
 | **Public Foundation endpoints** | Supported | You want to evaluate or integrate a client without operating an indexer. | [Public endpoints](../reference/public-endpoints.md) |
 
 <a id="cloud-and-serverless-boundaries"></a>
 
 ### Cloud and serverless boundaries
 
-- **Kubernetes (`StatefulSet` vs. horizontal `Deployment`):** The shipped [deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) runs `replicas: 1` against a single `ReadWriteOnce` PVC mounted at `/var/lib/zinder` with `fsGroup: 10001`, so writer primaries and RocksDB secondaries share one local POSIX filesystem inside the pod. Scaling readers across multiple Kubernetes nodes with a shared `Deployment` is **not** supported on `rocksdb` ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
-- **Stateless serverless (Google Cloud Run, Cloudflare Containers):** Neither single-volume RocksDB nor long-lived stateful sync streams fit request-scoped or diskless serverless runtimes today. Horizontal stateless readers (`Deployment`, Cloud Run, and Cloudflare Containers + Hyperdrive) wait on Milestone M3's self-contained PostgreSQL storage backend ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
+A `rocksdb` deployment cannot spread readers across hosts. The shipped [deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) runs `replicas: 1` against a single `ReadWriteOnce` PVC mounted at `/var/lib/zinder` with `fsGroup: 10001`, because writer primaries and RocksDB secondaries share one local POSIX filesystem. To run readers on several hosts, in a multi-replica Kubernetes `Deployment`, or on a diskless platform such as Google Cloud Run, use the `postgres` topology ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
+
+<a id="stateless-readers-on-postgresql"></a>
+
+### Stateless readers on PostgreSQL
+
+With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace, scale, and upgrade them one at a time. A `postgres` deployment has these parts:
+
+- **One writer:** `zinder index` with `ZINDER_STORAGE__POSTGRES__WRITE_URL`. A lease in the database fences the writer, so only one writer commits at a time.
+- **Stateless readers:** `zinder serve --readers-only` with `ZINDER_STORAGE__POSTGRES__READ_URL`. Zinder refuses `zinder serve` without `--readers-only` on `postgres`.
+- **PostgreSQL:** canonical rows, the live tail, mempool state, and published fees. Readers can read from a physical read replica; [Storage backend](../architecture/storage-backend.md#postgresql-engine) describes how readers admit a replica.
+- **Settled-segment store:** immutable settled segments in S3-compatible object storage, such as Cloudflare R2 (`ZINDER_STORAGE__SEGMENT_STORE__*`). The writer uploads each segment before it commits the segment's catalog row, and readers verify every segment against that row.
+- **Node:** the writer follows an archive node. Readers also need `ZINDER_NODE__JSON_RPC_ADDR`, because `light-wallet` readers send transactions and forward transparent address reads to the node.
+
+The topology supports the `light-wallet` preset. Under the `explorer` preset it runs only `zinder-explorer` for canonical `ExplorerQuery` reads, without materialized views or Cipherscan. Zinder refuses the `wallet` preset on `postgres`, because the wallet projection runs only on `rocksdb`. Use `rocksdb` for the `wallet` preset and for the full `explorer` preset.
+
+Route each wallet connection to one reader, as [Service operations](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader) describes. `zinder backup` does not apply to `postgres`; back up with your database provider's backups and with versioning on the segment bucket. [Configuration](../reference/configuration.md) lists every `ZINDER_STORAGE__POSTGRES__*` and `ZINDER_STORAGE__SEGMENT_STORE__*` setting.
+
+The Zcash Foundation's public endpoints ([Public endpoints](../reference/public-endpoints.md)) run this topology. Each network has one writer and `light-wallet` readers on Google Cloud Run in several regions. The writer and readers of a network use Cloud SQL for PostgreSQL 18, with a high-availability primary and read replicas, and a Cloudflare R2 segment bucket. Cloudflare Containers with Hyperdrive is another way to run the readers, with Hyperdrive query caching disabled on reader connections; [deploy/cloudflare/README.md](../../deploy/cloudflare/README.md) has a template.
 
 <a id="what-you-need"></a>
 
