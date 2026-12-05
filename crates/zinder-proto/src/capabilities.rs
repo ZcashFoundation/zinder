@@ -117,8 +117,10 @@ pub const WALLET_READ_TRANSACTION_BY_ID_V2: &str = "wallet.read.transaction_by_i
 /// retains every transaction body itself, so the promise never depends on a
 /// node and never goes away while the process runs. A store that reads
 /// omitted bodies from a node advertises [`WALLET_READ_TRANSACTION_BYTES_V2`]
-/// instead. Clients that need bytes should require `_v2`, or either version,
-/// and read it from `ServerInfo` rather than cache it.
+/// instead. A client that checks capabilities once and caches the answer for
+/// its process lifetime requires this version. Other clients that need bytes
+/// require [`WALLET_READ_TRANSACTION_BYTES_V2`] and read it from `ServerInfo`
+/// per request.
 pub const WALLET_READ_TRANSACTION_BYTES_V1: &str = "wallet.read.transaction_bytes_v1";
 /// Field capability saying every mined transaction's `raw_transaction_bytes`
 /// is available now on the mined arm of `WalletQuery.Transaction`.
