@@ -5,7 +5,7 @@ Status: Accepted
 | Topology | Role | Status |
 | --- | --- | --- |
 | `rocksdb` | Self-hosters, single-volume deployments, and every preset | Implemented, supported, and advertised. |
-| `postgres` | Hosted fleets | Implemented for canonical and mempool storage, and in production for `light-wallet` serving behind the Zcash Foundation's public lightwalletd endpoints. Its Decision 7 certification still needs the commit-latency and streaming results. The `wallet` preset waits on PostgreSQL wallet projection. |
+| `postgres` | Hosted fleets | Implemented for canonical and mempool storage, and in production for `light-wallet` serving behind the Zcash Foundation's public lightwalletd endpoints. Its Decision 7 certification needs all four thresholds recorded for the `light-wallet` stored set. The `wallet` preset waits on PostgreSQL wallet projection. |
 
 The PostgreSQL arm of `zinder-bench` is a diagnostic benchmark. It is not a deployment mode.
 
@@ -43,7 +43,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
    The topology exists for operators who run managed PostgreSQL and stateless container platforms. They scale, replicate, and back up the database with their provider's tools, and replace or autoscale Zinder readers one at a time. It is a different deployment model, not a response to a performance limit of `rocksdb`.
 7. **A benchmark gate certifies each preset on PostgreSQL.** On Mainnet-shaped data, all four must hold for the data the preset stores: a block commits in under 2 seconds while pooled readers run; long block-range streaming reaches at least half of RocksDB's rate per reader; a from-scratch Mainnet build of canonical and wallet data finishes within four times the RocksDB build time on the same host and data; and the PostgreSQL canonical relations, segment-blob store, and wallet data are less than twice the size of the RocksDB stores built from the same data. Each factor is a chosen tolerance, not a measured limit. A missed threshold sends that part of the design back for rework.
 
-   The `light-wallet` preset runs in production. It stores no wallet tables, its build meets the build threshold, and a production load test of stateless readers over PostgreSQL and the segment-blob store qualified its serving path under concurrency. It is certified once block-commit latency and per-reader streaming meet their thresholds ([#246](https://github.com/ZcashFoundation/zinder/issues/246), [#998](https://github.com/ZcashFoundation/zinder/issues/998)). The `wallet` preset is not certified: it needs PostgreSQL wallet projection, and all four thresholds must pass on the stored set that includes its wallet tables.
+   The `light-wallet` preset runs in production. It stores no wallet tables, and a production load test of stateless readers over PostgreSQL and the segment-blob store qualified its serving path under concurrency. It is certified once all four thresholds pass on its own stored set: the recorded build and size results cover canonical and wallet data together, and block-commit latency and per-reader streaming are still unmeasured at full scale ([#246](https://github.com/ZcashFoundation/zinder/issues/246), [#998](https://github.com/ZcashFoundation/zinder/issues/998)). The `wallet` preset is not certified: it needs PostgreSQL wallet projection, and all four thresholds must pass on the stored set that includes its wallet tables.
 
    Both engines run within the same aggregate CPU and memory limits: the PostgreSQL client and database together get the limits of the RocksDB process, and a connection pooler runs outside them. A build ends when its data is durable and published, as ingest publishes it. Neither side's build time includes a full read-back of its stored rows, so the PostgreSQL fresh-reader validation and the RocksDB wallet cold validation are measured and reported but not compared.
 8. **Reads become engine-neutral first, and both engines share one logical canonical model.** Engine-neutral async read interfaces (`CanonicalReader` and `WalletProjectionReader`) with RocksDB behind them and a shared conformance suite ship before any PostgreSQL reader. Both topologies share one block-intrinsic canonical model anchored to the `CanonicalBlockFacts` ordered digest oracle:
@@ -102,7 +102,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 ## Revision history
 
-- 2026-12-05. The status table and Decisions 4, 6, 7, 8, and 10 describe `postgres` as the production topology for `light-wallet` serving, pending its commit-latency and streaming certification. Decision 7 applies the benchmark gate to each preset, and the evidence records the gate measurements and the production load test.
+- 2026-12-05. The status table and Decisions 4, 6, 7, 8, and 10 describe `postgres` as the production topology for `light-wallet` serving, pending its Decision 7 certification. Decision 7 applies the benchmark gate to each preset, and the evidence records the gate measurements and the production load test.
 
 - 2026-12-02. Decision 6 bounds fee commit acknowledgement and fences endpoint activation until the writer invalidates an unacknowledged fee.
 
