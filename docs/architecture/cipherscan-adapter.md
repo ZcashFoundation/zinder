@@ -104,6 +104,12 @@ It takes them from the `zebra-chain` release Zinder is built with. Mainnet and T
 - the node runs Regtest or a test network with its own activation heights, funding streams, or lockbox disbursements; or
 - the node release, such as a Zakura release, applies consensus or fee rules that this `zebra-chain` release does not.
 
+### Chain supply from value pools
+
+`/api/privacy-stats`, the realtime `privacy_stats` frame, `/api/pools/overview`, `/api/network/stats`, `/api/network/pool-history`, and `/api/network/emission` derive chain supply from the chain value pools the node reports. The adapter knows the supply semantics of six pool IDs: `transparent`, `sprout`, `sapling`, `orchard`, `ironwood`, and `lockbox`. It sums only those pools.
+
+A pool with any other ID may hold value the node excludes from issued supply, such as the NU7 NSM reserve (ZIP 235 and ZIP 237), so the adapter never adds it to chain supply. When such a pool is zero, the adapter ignores it. When it is non-zero and every known pool has a value, chain supply is unavailable: `chainSupply` and the values derived from it, such as `shieldedPercentage`, `shieldedSupplyPct`, `circulating`, and `circulatingPct`, are null, the response carries `degraded: true`, and `unavailable` says that a non-zero pool has unknown semantics. On `/api/network/pool-history` this applies to each daily point that holds such a pool. `/api/network/emission` withholds its supply history and daily emission arrays when any point in the requested period holds one. A missing known pool value takes precedence and keeps each route's existing behavior, such as the missing-field error on `/api/network/stats` and `/api/network/emission`. `/api/supply` lists every reported pool as it is and sums none of them, and `/api/circulating-supply` computes supply from the subsidy schedule, so neither is affected.
+
 ## Rules for changing the adapter
 
 1. Cipherscan route names and presentation stop at the adapter. Native contracts carry only chain facts, freshness, coverage, and absence.
