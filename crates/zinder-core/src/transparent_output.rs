@@ -168,6 +168,12 @@ pub struct TransparentUnspentOutput {
     pub block_height: BlockHeight,
     /// Hash of the block that mined the output.
     pub block_hash: BlockHash,
+    /// Position of the creating transaction inside its block, when known.
+    ///
+    /// Position 0 is the coinbase transaction. `None` means the source did
+    /// not report a position, as a server before contract revision 18 does,
+    /// and says nothing about whether the output is a coinbase output.
+    pub tx_index_in_block: Option<u32>,
 }
 
 impl TransparentUnspentOutput {
@@ -192,7 +198,16 @@ impl TransparentUnspentOutput {
             value_zat,
             block_height,
             block_hash,
+            tx_index_in_block: None,
         }
+    }
+
+    /// Returns this output with the position of its creating transaction
+    /// inside its block.
+    #[must_use]
+    pub const fn with_tx_index_in_block(mut self, tx_index_in_block: u32) -> Self {
+        self.tx_index_in_block = Some(tx_index_in_block);
+        self
     }
 }
 
