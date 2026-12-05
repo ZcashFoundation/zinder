@@ -1709,7 +1709,7 @@ async fn emit_block3_chain_event(env: &E2eEnv) -> Result<()> {
     Ok(())
 }
 
-async fn assert_realtime_new_block_ws(env: &E2eEnv) -> Result<()> {
+async fn assert_realtime_new_block_ws(env: &E2eEnv) -> Result<(TcpStream, Vec<u8>)> {
     let (stream, mut buffer) = open_ws_stream(env.http_addr).await?;
     emit_block3_chain_event(env).await?;
 
@@ -1732,6 +1732,64 @@ async fn assert_realtime_new_block_ws(env: &E2eEnv) -> Result<()> {
 
     let expected_hash = encode_rpc_block_hash_hex(env.b3_hash);
     assert_eq!(matched_frame["data"]["hash"], json!(expected_hash));
+    Ok((stream, buffer))
+}
+
+/// Writes one masked client close frame, as RFC 6455 section 5.3 requires of
+/// every client-to-server frame.
+async fn send_masked_ws_close(stream: &TcpStream, code: u16, reason: &str) -> Result<()> {
+    let mask = [0x37_u8, 0xfa, 0x21, 0x3d];
+    let mut payload = code.to_be_bytes().to_vec();
+    payload.extend_from_slice(reason.as_bytes());
+    let payload_len = u8::try_from(payload.len())?;
+    if payload_len > 125 {
+        return Err(eyre!("close payload must fit a control frame"));
+    }
+    let mut frame = vec![0x88, 0x80 | payload_len];
+    frame.extend_from_slice(&mask);
+    frame.extend(
+        payload
+            .iter()
+            .zip(mask.iter().cycle())
+            .map(|(byte, mask_byte)| byte ^ mask_byte),
+    );
+    write_all(stream, &frame).await
+}
+
+/// Reads frames until the server's close frame, skipping any text or ping
+/// frames still in flight, and returns the close code and reason.
+async fn next_ws_close(stream: &TcpStream, buffer: &mut Vec<u8>) -> Result<(u16, String)> {
+    loop {
+        let (opcode, payload) = next_ws_frame(stream, buffer).await?;
+        match opcode {
+            0x1 | 0x9 => {}
+            0x8 => {
+                let (code, reason) = payload
+                    .split_first_chunk::<2>()
+                    .ok_or_else(|| eyre!("close frame carries no status code"))?;
+                return Ok((
+                    u16::from_be_bytes(*code),
+                    String::from_utf8(reason.to_vec())?,
+                ));
+            }
+            other => return Err(eyre!("unexpected WebSocket opcode {other}")),
+        }
+    }
+}
+
+async fn assert_ws_closed_then_eof(
+    stream: &TcpStream,
+    buffer: &mut Vec<u8>,
+    expected_code: u16,
+    expected_reason: &str,
+) -> Result<()> {
+    let (code, reason) =
+        tokio::time::timeout(Duration::from_secs(10), next_ws_close(stream, buffer)).await??;
+    assert_eq!(code, expected_code);
+    assert_eq!(reason, expected_reason);
+    let trailing =
+        tokio::time::timeout(Duration::from_secs(10), read_more(stream, buffer)).await??;
+    assert_eq!(trailing, 0, "expected EOF after the close frame");
     Ok(())
 }
 
@@ -1742,9 +1800,20 @@ async fn cipherscan_canonical_routes_and_realtime_websocket_succeed() -> Result<
     assert!(env.explorer_server_addr.port() > 0);
 
     assert_cipherscan_rest_routes(&env).await?;
-    assert_realtime_new_block_ws(&env).await?;
+    let (idle_stream, mut idle_buffer) = open_ws_stream(env.http_addr).await?;
+    let (stream, mut buffer) = assert_realtime_new_block_ws(&env).await?;
+
+    send_masked_ws_close(&stream, 1000, "client done").await?;
+    assert_ws_closed_then_eof(&stream, &mut buffer, 1000, "client done").await?;
 
     env.cancel.cancel();
+    assert_ws_closed_then_eof(
+        &idle_stream,
+        &mut idle_buffer,
+        1001,
+        "adapter shutting down",
+    )
+    .await?;
     for task in env.tasks {
         let _ = task.await;
     }
