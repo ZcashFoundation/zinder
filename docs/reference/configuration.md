@@ -483,14 +483,29 @@ Compression costs server CPU on every response message. It is most expensive
 on block ranges. An uncompressed `GetBlockRange` stream sends the stored
 blocks without encoding them again. A compressed stream compresses each block.
 Compact blocks are mostly note ciphertext, which does not compress, so a
-compressed range can be slightly larger than the uncompressed one. Before you
-enable compression, measure the bandwidth it saves for your clients against the
-reader CPU it costs.
+compressed range is larger than the uncompressed one and much slower to serve.
+On Mainnet data, the same 2,000-block `GetBlockRange` sweep from one store
+through the lightwalletd-compatible listener measured:
+
+| `compat.response_compression` | Client accepts | Egress per block | Reader CPU per block | Blocks per second |
+| --- | --- | --- | --- | --- |
+| default (none) | `identity,deflate,gzip` | 533.3 B | 0.48 µs | 1,052,000 |
+| default (none) | `zstd` | 533.3 B | 0.48 µs | 1,064,000 |
+| `["gzip"]` | `identity,deflate,gzip` | 554.1 B (+3.9%) | 19.2 µs (40×) | 104,000 |
+| `["zstd"]` | `zstd` | 540.0 B (+1.3%) | 20.2 µs (42×) | 99,000 |
+
+Leave response compression off on the lightwalletd-compatible and
+`WalletQuery` listeners, which serve compact-block ranges. The setting applies
+to every method of a listener, so enabling it for smaller unary responses also
+compresses every range sent to a client that accepts the encoding. The
+measurement covers only `GetBlockRange`; unary responses were not measured.
+Enable `zstd` on a listener only after you measure that its clients' responses
+shrink enough to pay for the reader CPU.
 
 Python grpcio advertises `gzip` on every channel by default. A listener that
 enables `gzip` therefore compresses for those clients even when they never
-asked for compression. To compress only for clients that opt in to `zstd`, set
-the value to `zstd` alone.
+asked for compression. A listener that enables only `zstd` compresses only for
+clients that opt in to it.
 
 ## Public gRPC TLS
 
