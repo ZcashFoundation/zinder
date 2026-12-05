@@ -39,7 +39,7 @@ use zinder_query::{
 };
 use zinder_store::ArtifactFamily;
 use zinder_testkit::{
-    ChainFixture, IngestControlFixture, WalletServingStoreFixture,
+    ChainFixture, FixtureTransactionRows, IngestControlFixture, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
 };
 
@@ -311,6 +311,70 @@ async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() 
         ),
         "{unpinned:?}"
     );
+    ingest_control_fixture.shutdown().await
+}
+
+/// A status-only lookup against a server that advertises it answers the
+/// mined location without bytes, while the full lookup keeps its bytes.
+#[tokio::test]
+async fn status_only_lookup_returns_the_mined_location_without_bytes() -> eyre::Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(zinder_store::RawBlobRetention::All)
+        .extend_blocks(1);
+    let block = chain_fixture
+        .blocks()
+        .last()
+        .cloned()
+        .ok_or_else(|| eyre!("missing fixture block"))?;
+    let chain_fixture =
+        chain_fixture.with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+            TRANSACTION_ID,
+            block.height,
+            block.hash,
+            0,
+            b"retained-body".to_vec(),
+        ));
+    let mut store_fixture = WalletServingStoreFixture::from_chain(&chain_fixture, &activations)?;
+    let (canonical_reader, wallet_reader) = store_fixture.take_readers()?;
+    let serving_pair = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical_reader)?),
+        Arc::new(RocksDbWalletReader::new(wallet_reader)),
+    )?);
+    let ingest_control_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    let admitted_ingest_control = AdmittedIngestControl::connect(
+        ingest_control_fixture.endpoint(),
+        None,
+        Network::ZcashRegtest,
+    )
+    .await?;
+    let wallet_query = WalletServingQuery::from_admitted_native_serving_pair(
+        WalletServingPairSlot::new(serving_pair),
+        admitted_ingest_control,
+    );
+    let endpoint = spawn_service(
+        WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default()).into_server(),
+    )
+    .await?;
+    let chain_index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint,
+        network: Network::ZcashRegtest,
+    })?;
+
+    let snapshot = chain_index.snapshot().await?;
+    let TxStatus::Mined(full) = snapshot.transaction_by_id(TRANSACTION_ID).await? else {
+        return Err(eyre!("the full lookup must find the mined transaction"));
+    };
+    let TxStatus::Mined(status) = snapshot.transaction_status(TRANSACTION_ID).await? else {
+        return Err(eyre!(
+            "the status-only lookup must find the mined transaction"
+        ));
+    };
+    assert!(full.raw_transaction_bytes.is_some());
+    assert_eq!(status.raw_transaction_bytes, None);
+    assert_eq!(status.location, full.location);
+    assert_eq!(status.chain_context, full.chain_context);
+    assert_eq!(status.location.block_height, block.height);
     ingest_control_fixture.shutdown().await
 }
 

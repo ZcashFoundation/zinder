@@ -92,6 +92,9 @@ pub struct UpstreamTip {
 /// Folds the epoch identity, the reorg-vs-replay tips, the upstream view, and
 /// the materialized-view status into one shape so a consumer reads chain state the
 /// same way on every surface. See ADR-0019.
+///
+/// Exception: `NetworkUpgradeActivationsResponse` carries it at tag 2, because
+/// its tag 1 held the activation list before the response had a chain view.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ChainView {
@@ -550,6 +553,16 @@ pub struct TransactionRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Answer with the transaction's status only. A mined answer carries the
+    /// block location and chain context and never `raw_transaction_bytes`, so
+    /// it succeeds when the server cannot supply the body and never fails with
+    /// `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
+    /// unchanged. Requires `wallet.read.transaction_status_v1`, from contract
+    /// revision 18; a server without it refuses the request with
+    /// `ENDPOINT_CAPABILITY_UNAVAILABLE`, and an older server ignores the field
+    /// and answers as if it were unset, so check the capability first.
+    #[prost(bool, tag = "3")]
+    pub status_only: bool,
 }
 /// Block coordinates of a mined transaction.
 #[allow(clippy::all)]
@@ -872,6 +885,12 @@ pub struct NetworkUpgradeActivationsResponse {
     /// Entries ordered by ascending activation height.
     #[prost(message, repeated, tag = "1")]
     pub activations: ::prost::alloc::vec::Vec<NetworkUpgradeActivation>,
+    /// Chain epoch of the serving pair the activation list was read from, so a
+    /// client decides whether each upgrade is active or pending against the
+    /// same epoch's visible tip. At tag 2 instead of the usual tag 1; see
+    /// `ChainView`. Set from contract revision 18; absent from earlier servers.
+    #[prost(message, optional, tag = "2")]
+    pub chain_view: ::core::option::Option<ChainView>,
 }
 /// Inclusive-start bounded subtree-root request. One request may return at
 /// most 1024 subtree roots.
@@ -1578,6 +1597,12 @@ pub struct TransparentUnspentOutput {
     /// Reference: Zcash protocol spec term `\rpcByteOrder`.
     #[prost(string, tag = "6")]
     pub block_hash: ::prost::alloc::string::String,
+    /// Position of the creating transaction inside its block. A coinbase
+    /// output has position 0. Set by servers that advertise
+    /// `wallet.address.transparent_unspent_output_tx_index_v1`, from contract
+    /// revision 18; absent from earlier servers, so absence is not position 0.
+    #[prost(uint32, optional, tag = "7")]
+    pub tx_index_in_block: ::core::option::Option<u32>,
 }
 /// One message in the \[`TransparentAddressUnspentOutputs`\] server stream.
 ///

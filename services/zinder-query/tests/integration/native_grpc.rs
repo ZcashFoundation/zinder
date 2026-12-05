@@ -706,6 +706,7 @@ async fn history_floor_miss_still_reports_a_pending_transaction() -> eyre::Resul
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(pending_transaction_id),
             at_epoch_id: None,
+            status_only: false,
         }),
     )
     .await?
@@ -1033,6 +1034,126 @@ async fn lean_wallet_history_floor_miss_verifies_the_forwarding_node_first() -> 
     Ok(())
 }
 
+/// A status-only lookup answers a transaction whose body the node dropped.
+///
+/// The node refuses the body as a pruned node does. The status-only answer
+/// is the mined location without bytes, and the same lookup without the
+/// selector is unchanged and still fails with `TRANSACTION_BODY_UNAVAILABLE`.
+#[tokio::test]
+async fn status_only_lookup_answers_a_located_transaction_without_its_body() -> eyre::Result<()> {
+    use zinder_testkit::{RpcReply, method};
+
+    let mined_id = TransactionId::from_bytes([0x5b; 32]);
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::None)
+        .extend_blocks(1);
+    let tip = chain
+        .blocks()
+        .last()
+        .cloned()
+        .ok_or_else(|| eyre!("missing fixture tip"))?;
+    let chain = chain.with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+        mined_id,
+        tip.height,
+        tip.hash,
+        0,
+        b"pruned-body".to_vec(),
+    ));
+    let schedule = one_upgrade_per_height()?;
+    let mut store_fixture = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let node = verifiable_node_with(
+        &schedule,
+        tip.hash,
+        [method("getrawtransaction").reply_with(|_| {
+            RpcReply::error_with_code(-5, "No such mempool or main chain transaction")
+        })],
+    )?;
+    let (canonical, wallet) = store_fixture.take_readers()?;
+    let pair = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?);
+    let chain_epoch = pair.chain_epoch();
+    let (ingest_control_addr, cancel, server_task) =
+        spawn_ingest_control_server(StaticIngestControl::new()).await?;
+    let admitted = AdmittedIngestControl::connect(
+        &format!("http://{ingest_control_addr}"),
+        None,
+        Network::ZcashRegtest,
+    )
+    .await?;
+    let source = zinder_source::ZebraJsonRpcSource::new(
+        Network::ZcashRegtest,
+        node.url(),
+        zinder_source::NodeAuth::None,
+        Duration::from_secs(2),
+    )?;
+    let query = WalletServingQuery::from_admitted_native_serving_pair(
+        WalletServingPairSlot::new(pair),
+        admitted,
+    )
+    .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
+    .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
+    assert!(
+        query
+            .native_endpoint_capabilities()
+            .contains(zinder_proto::capabilities::WALLET_READ_TRANSACTION_STATUS_V1)
+    );
+    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+
+    for at_epoch_id in [None, Some(chain_epoch.id)] {
+        let full = transaction_status(&adapter, mined_id, at_epoch_id).await?;
+        assert_eq!(full.code(), Code::Unavailable, "{full:?}");
+        assert_eq!(
+            error_reason(&full),
+            Some(ops::ErrorReason::TransactionBodyUnavailable)
+        );
+
+        assert_status_only_mined(&adapter, mined_id, at_epoch_id, &tip).await?;
+    }
+
+    cancel.cancel();
+    server_task.await??;
+    Ok(())
+}
+
+/// Asserts that a status-only lookup of `transaction_id` answers the mined
+/// arm at `block`, position 0, with chain context and without bytes.
+async fn assert_status_only_mined<Q>(
+    adapter: &WalletQueryGrpcAdapter<Q>,
+    transaction_id: TransactionId,
+    at_epoch_id: Option<ChainEpochId>,
+    block: &zinder_testkit::FixtureBlock,
+) -> eyre::Result<()>
+where
+    WalletQueryGrpcAdapter<Q>: WalletQueryService,
+{
+    let response = WalletQueryService::transaction(
+        adapter,
+        Request::new(wallet::TransactionRequest {
+            transaction_id: encode_rpc_transaction_id_hex(transaction_id),
+            at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+            status_only: true,
+        }),
+    )
+    .await?
+    .into_inner();
+    let Some(wallet::transaction_location::Location::Mined(mined)) =
+        response.location.and_then(|location| location.location)
+    else {
+        return Err(eyre!("a status-only lookup must answer the mined arm"));
+    };
+    let location = mined
+        .location
+        .ok_or_else(|| eyre!("the mined arm must carry its location"))?;
+    assert_eq!(location.block_height, block.height.value());
+    assert_eq!(location.block_hash, encode_rpc_block_hash_hex(block.hash));
+    assert_eq!(location.tx_index_in_block, 0);
+    assert!(mined.chain_context.is_some());
+    assert_eq!(mined.raw_transaction_bytes, None);
+    Ok(())
+}
+
 fn one_upgrade_per_height() -> eyre::Result<zinder_core::NetworkUpgradeActivations> {
     Ok(zinder_core::NetworkUpgradeActivations::new(
         Network::ZcashRegtest,
@@ -1056,6 +1177,15 @@ fn verifiable_node(
     schedule: &zinder_core::NetworkUpgradeActivations,
     tip_hash: zinder_core::BlockHash,
 ) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+    verifiable_node_with(schedule, tip_hash, [])
+}
+
+/// [`verifiable_node`] that also answers the `extra` methods.
+fn verifiable_node_with(
+    schedule: &zinder_core::NetworkUpgradeActivations,
+    tip_hash: zinder_core::BlockHash,
+    extra: impl IntoIterator<Item = zinder_testkit::JsonRpcStub>,
+) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
     use zinder_core::wire::encode_branch_id_hex;
     use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
@@ -1073,19 +1203,23 @@ fn verifiable_node(
             )
         })
         .collect();
-    JsonRpcTestServer::start([
-        method("rpc.discover").reply_with(|_| {
-            RpcReply::result(serde_json::json!({
-                "openrpc": "1.3.2",
-                "methods": [{"name": "rpc.discover"}, {"name": "sendrawtransaction"}],
-            }))
-        }),
-        method("getblockchaininfo")
-            .reply_with(move |_| RpcReply::result(serde_json::json!({ "upgrades": upgrades }))),
-        method("getblockhash").reply_with(move |_| {
-            RpcReply::result(serde_json::json!(encode_rpc_block_hash_hex(tip_hash)))
-        }),
-    ])
+    JsonRpcTestServer::start(
+        [
+            method("rpc.discover").reply_with(|_| {
+                RpcReply::result(serde_json::json!({
+                    "openrpc": "1.3.2",
+                    "methods": [{"name": "rpc.discover"}, {"name": "sendrawtransaction"}],
+                }))
+            }),
+            method("getblockchaininfo")
+                .reply_with(move |_| RpcReply::result(serde_json::json!({ "upgrades": upgrades }))),
+            method("getblockhash").reply_with(move |_| {
+                RpcReply::result(serde_json::json!(encode_rpc_block_hash_hex(tip_hash)))
+            }),
+        ]
+        .into_iter()
+        .chain(extra),
+    )
 }
 
 fn assert_history_floor(status: &Status, first_available_height: BlockHeight) -> eyre::Result<()> {
@@ -1115,6 +1249,7 @@ where
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+            status_only: false,
         }),
     )
     .await
@@ -1498,6 +1633,7 @@ async fn assert_native_retention_case(
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mined_transaction_id),
             at_epoch_id: None,
+            status_only: false,
         }),
     )
     .await?
@@ -1564,6 +1700,7 @@ async fn assert_native_retention_case(
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mempool_transaction_id),
             at_epoch_id: None,
+            status_only: false,
         }),
     )
     .await?
@@ -1599,6 +1736,7 @@ async fn assert_native_retention_case(
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mempool_transaction_id),
             at_epoch_id: Some(canonical_epoch_id),
+            status_only: false,
         }),
     )
     .await

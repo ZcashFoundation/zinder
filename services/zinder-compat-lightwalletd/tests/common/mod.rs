@@ -67,7 +67,7 @@ macro_rules! delegate_wallet_query_api {
 
             async fn network_upgrade_activations(
                 &self,
-            ) -> Result<zinder_core::NetworkUpgradeActivations, zinder_query::QueryError> {
+            ) -> Result<zinder_core::NetworkUpgradeActivationsAtEpoch, zinder_query::QueryError> {
                 self.$field.network_upgrade_activations().await
             }
 

@@ -88,8 +88,8 @@ pub use mempool::{
 };
 pub use network_upgrade_activations::{
     ConsensusBranchId, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    NetworkUpgradeActivationsError, NetworkUpgradeActivationsFingerprint,
-    NetworkUpgradeActivationsFingerprintVersion,
+    NetworkUpgradeActivationsAtEpoch, NetworkUpgradeActivationsError,
+    NetworkUpgradeActivationsFingerprint, NetworkUpgradeActivationsFingerprintVersion,
     UnsupportedNetworkUpgradeActivationsFingerprintVersion,
 };
 pub use subtree_root::{

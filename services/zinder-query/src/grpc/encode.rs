@@ -10,9 +10,9 @@ use zinder_core::{
     BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
     BroadcastUnknown, ChainEpoch, CompactBlockArtifact, MinedTransactionChainContext, Network,
-    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
-    TransactionLocation, TransparentAddressScriptHash, TransparentAddressTxIndexArtifact,
-    TransparentOutPoint, TransparentUnspentOutput, TxStatus,
+    NetworkUpgradeActivationsAtEpoch, ShieldedProtocol, SubtreeRootArtifact,
+    TransactionBroadcastOutcome, TransactionLocation, TransparentAddressScriptHash,
+    TransparentAddressTxIndexArtifact, TransparentOutPoint, TransparentUnspentOutput, TxStatus,
     wire::{encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{ops, wallet};
@@ -33,10 +33,12 @@ use zinder_store::{ChainEventEncodeError, chain_event_envelope_message, outpoint
 
 /// Encodes the configured node's advertised network-upgrade schedule.
 pub(super) fn build_network_upgrade_activations_response(
-    activations: &NetworkUpgradeActivations,
+    served: &NetworkUpgradeActivationsAtEpoch,
 ) -> wallet::NetworkUpgradeActivationsResponse {
     wallet::NetworkUpgradeActivationsResponse {
-        activations: activations
+        chain_view: Some(build_chain_view_message(served.chain_epoch)),
+        activations: served
+            .activations
             .activations()
             .iter()
             .map(|activation| wallet::NetworkUpgradeActivation {
@@ -289,6 +291,7 @@ pub(super) fn build_transparent_unspent_output_message(
                 value_zat: output.value_zat,
                 block_height: output.block_height.value(),
                 block_hash: encode_rpc_block_hash_hex(output.block_hash),
+                tx_index_in_block: output.tx_index_in_block,
             },
         )),
     }

@@ -344,6 +344,24 @@ pub struct TransparentAddressTransactionChunk {
 /// [`ChainIndex::transparent_address_tx_ids_in_range`].
 pub type TransparentAddressTxIdsStream = IndexStream<TransparentAddressTransactionChunk>;
 
+/// A served network-upgrade activation table and the chain epoch it was read
+/// at.
+///
+/// Returned by [`ChainIndex::network_upgrade_schedule`]. Decide whether each
+/// upgrade is active or pending by comparing its activation height with
+/// `chain_epoch`'s visible tip, so both facts come from one view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkUpgradeSchedule {
+    /// The writer-admitted activation table.
+    pub activations: NetworkUpgradeActivations,
+    /// Chain epoch of the serving view the table was read from.
+    ///
+    /// `None` when the server predates contract revision 18 and does not
+    /// report it; read the epoch separately then, which can straddle an
+    /// activation height.
+    pub chain_epoch: Option<ChainEpoch>,
+}
+
 /// One streamed unspent transparent output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentUnspentOutputChunk {
@@ -583,6 +601,17 @@ where
             .await
     }
 
+    /// Looks up a canonical transaction's status without its body, at the
+    /// captured epoch. See [`ChainIndex::transaction_status`].
+    pub async fn transaction_status(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<TxStatus, IndexerError> {
+        self.index()
+            .transaction_status(transaction_id, Some(self.chain_epoch.id))
+            .await
+    }
+
     /// Streams compact blocks in endpoint order from the captured epoch.
     pub async fn scan_compact_blocks(
         &self,
@@ -782,6 +811,35 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # let _ = activations; Ok(()) }
     /// ```
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError>;
+
+    /// Returns the network-upgrade activation table together with the chain
+    /// epoch it was read at, from one call.
+    ///
+    /// A server at contract revision 18 or later reports the epoch of the
+    /// serving view the table came from, so a caller can decide whether each
+    /// upgrade is active or pending without a second, unpinned request. The
+    /// default implementation returns [`Self::network_upgrade_activations`]
+    /// with no epoch.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// let schedule = client.network_upgrade_schedule().await?;
+    /// if let Some(epoch) = schedule.chain_epoch {
+    ///     for upgrade in schedule.activations.activations() {
+    ///         let _active = upgrade.activation_height <= epoch.visible_tip_height;
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
+        Ok(NetworkUpgradeSchedule {
+            activations: self.network_upgrade_activations().await?,
+            chain_epoch: None,
+        })
+    }
 
     /// Captures a borrowed canonical-chain view pinned to the current epoch.
     ///
@@ -1144,6 +1202,46 @@ pub trait ChainIndex: Send + Sync + 'static {
         transaction_id: TransactionId,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TxStatus, IndexerError>;
+
+    /// Looks up a transaction's status without reading its body.
+    ///
+    /// Answers like [`Self::transaction_by_id`], with the same absence
+    /// guarantees and errors, except that a mined status never carries
+    /// transaction bytes. A located transaction whose body the server cannot
+    /// supply, as on a store that follows a pruned node, still returns
+    /// [`TxStatus::Mined`] with the block location and chain context, and the
+    /// lookup never fails because the body is unavailable.
+    ///
+    /// A remote index checks that the endpoint advertises
+    /// [`Capability::TransactionStatus`](crate::Capability::TransactionStatus)
+    /// first and otherwise returns [`IndexerError::FailedPrecondition`]
+    /// without sending the request, because an endpoint without it would
+    /// ignore the status-only selector and read the body. The default
+    /// implementation returns the same error.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{ChainIndex, IndexerError, TransactionId, TxStatus};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// let snapshot = client.snapshot().await?;
+    /// if let TxStatus::Mined(mined) = snapshot
+    ///     .transaction_status(TransactionId::from_bytes([0u8; 32]))
+    ///     .await?
+    /// {
+    ///     let _height = mined.location.block_height;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    async fn transaction_status(
+        &self,
+        _transaction_id: TransactionId,
+        _at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TxStatus, IndexerError> {
+        Err(IndexerError::FailedPrecondition {
+            reason: "the chain index does not support status-only transaction lookups".to_owned(),
+        })
+    }
 
     /// Scans compact blocks in the requested order with the selected pools.
     ///

@@ -241,6 +241,7 @@ mod tests {
         decode_network_upgrade_activations(
             Network::ZcashRegtest,
             NetworkUpgradeActivationsResponse {
+                chain_view: None,
                 activations: vec![wallet::NetworkUpgradeActivation {
                     consensus_branch_id: 0x76b8_09bb,
                     name: "Sapling".to_owned(),
@@ -444,6 +445,7 @@ mod tests {
     #[test]
     fn decodes_the_wallet_query_table_for_the_explorer_network() -> Result<(), Status> {
         let response = NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![
                 wallet::NetworkUpgradeActivation {
                     consensus_branch_id: 0x76b8_09bb,
@@ -476,6 +478,7 @@ mod tests {
             activation_height: 1,
         };
         let response = NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![duplicate.clone(), duplicate],
         };
 

@@ -21,7 +21,7 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::chain_epoch::{BlockHeight, Network};
+use crate::chain_epoch::{BlockHeight, ChainEpoch, Network};
 
 const ACTIVATION_FINGERPRINT_DOMAIN: &[u8] =
     b"zinder:network-upgrade-activations:fingerprint:sha256\0";
@@ -85,6 +85,20 @@ pub struct NetworkUpgradeActivations {
     network: Network,
     /// Sorted by `activation_height` ascending. Branch ids are unique.
     activations: Vec<NetworkUpgradeActivation>,
+}
+
+/// A served [`NetworkUpgradeActivations`] table and the chain epoch of the
+/// serving view it was read from.
+///
+/// Both come from one read, so a caller that decides whether an upgrade is
+/// active or pending compares its activation height with this epoch's
+/// visible tip, never with a tip read separately.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkUpgradeActivationsAtEpoch {
+    /// Chain epoch of the serving view the table was read from.
+    pub chain_epoch: ChainEpoch,
+    /// The writer-admitted activation table that view serves.
+    pub activations: NetworkUpgradeActivations,
 }
 
 /// A single entry in [`NetworkUpgradeActivations`]: one upgrade and the

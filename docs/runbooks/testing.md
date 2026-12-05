@@ -1417,6 +1417,7 @@ wallet.read.latest_tree_state_checkpoint_v2
 wallet.read.subtree_roots_in_range_v1
 wallet.read.subtree_roots_ironwood_v1
 wallet.read.transaction_by_id_v2
+wallet.read.transaction_status_v1
 wallet.read.transaction_bytes_v1
 wallet.read.transaction_bytes_v2
 wallet.read.server_info_v2
@@ -1427,6 +1428,7 @@ wallet.snapshot.mempool_v3
 wallet.events.mempool_v2
 wallet.read.chain_value_pools_at_tip_v1
 wallet.address.transparent_unspent_outputs_v1
+wallet.address.transparent_unspent_output_tx_index_v1
 wallet.address.transparent_history_v1
 wallet.read.transparent_outpoint_spend_status_v1
 explorer.server_info_v1

@@ -17,9 +17,9 @@ use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     ChainEpoch, ChainEpochId, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
-    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
-    ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
+    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, NetworkUpgradeActivationsAtEpoch,
+    RawTransactionBytes, ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex,
+    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
     TransparentOutpointSpendStatus, TxStatus,
 };
@@ -165,6 +165,17 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         None
     }
 
+    /// Returns the network-upgrade activation table of the serving data
+    /// current now, without keeping that data readable for epoch pins.
+    ///
+    /// A read that exposes no epoch, such as a lightwalletd `GetLightdInfo`
+    /// poll, reads the table this way. `None` means the query has no such
+    /// read, and the caller reads the table through
+    /// [`Self::network_upgrade_activations`].
+    fn current_network_upgrade_activations(&self) -> Option<NetworkUpgradeActivations> {
+        None
+    }
+
     /// Returns the immutable structural capability set derived when this query
     /// was composed and admitted.
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities;
@@ -182,8 +193,16 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     }
 
     /// Returns the network-upgrade activation table the canonical writer
-    /// admitted with the current serving pair.
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
+    /// admitted with the current serving pair, and that pair's chain epoch.
+    ///
+    /// Both are read from one serving pair, so the epoch is the one the table
+    /// was served with, even across a writer-admitted schedule revision. The
+    /// caller may expose the epoch, so the pair stays readable for epoch pins
+    /// after it is replaced. A read that exposes no epoch uses
+    /// [`Self::current_network_upgrade_activations`] instead.
+    async fn network_upgrade_activations(
+        &self,
+    ) -> Result<NetworkUpgradeActivationsAtEpoch, QueryError>;
 
     /// Reads the visible-tip block identity.
     async fn visible_tip_block(
@@ -361,6 +380,28 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         at_epoch_id: Option<ChainEpochId>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError>;
+
+    /// Reads typed transaction status by transaction id without the body.
+    ///
+    /// Answers like [`Self::transaction`], except that a mined status never
+    /// carries `raw_transaction_bytes` and the read never needs the body, so a
+    /// located transaction whose body is unavailable still returns
+    /// [`TxStatus::Mined`] instead of
+    /// [`QueryError::TransactionBodyUnavailable`]. Absence and the other
+    /// errors follow [`Self::transaction`].
+    ///
+    /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
+    /// for `wallet.read.transaction_status_v1`, so an implementation that does
+    /// not override it never answers a status-only request with a body read.
+    async fn transaction_status(
+        &self,
+        _transaction_id: TransactionId,
+        _at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransactionStatus, QueryError> {
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::WALLET_READ_TRANSACTION_STATUS_V1,
+        })
+    }
 
     /// Opens an ordered reader for `transaction_ids` at `at_epoch_id`.
     ///

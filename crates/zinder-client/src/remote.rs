@@ -51,8 +51,8 @@ use crate::{
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainRangeReverted,
     CompactRangeQuery, EventStreamStart, IndexStream, IndexerError, MempoolEvent,
     MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream, MempoolSnapshotCursor,
-    MempoolSnapshotRequest, MempoolSnapshotView, NodeServerInfo, RetryPolicy, ServerInfo,
-    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    MempoolSnapshotRequest, MempoolSnapshotView, NetworkUpgradeSchedule, NodeServerInfo,
+    RetryPolicy, ServerInfo, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
     TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
@@ -505,6 +505,43 @@ impl RemoteChainIndex {
         }
     }
 
+    /// Calls `WalletQuery.Transaction`, with `status_only` set as given, and
+    /// decodes the typed status. `admitted` binds the call, and any retry, to
+    /// a channel whose descriptor advertised the required capabilities.
+    async fn transaction_lookup(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: Option<ChainEpochId>,
+        status_only: bool,
+        admitted: Option<(&AdmittedChannel, &'static [Capability])>,
+    ) -> Result<TxStatus, IndexerError> {
+        let response = match self
+            .read_slot_rpc_with_retry_policy(
+                admitted.map(|(admitted, required)| (Arc::clone(admitted.slot()), required)),
+                wallet::TransactionRequest {
+                    transaction_id: encode_rpc_transaction_id_hex(transaction_id),
+                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    status_only,
+                },
+                async |mut client, request| client.transaction(request).await,
+                |status| {
+                    Self::tx_status_from_lookup_failure(status, at_epoch_id)
+                        .err()
+                        .map(|error| error.retry_policy())
+                },
+            )
+            .await
+        {
+            Ok((_slot, response)) => response.into_inner(),
+            Err(SlotRpcFailure::Status { slot, status }) => {
+                self.recover_channel_for_slot(&slot, &status);
+                return Self::tx_status_from_lookup_failure(&status, at_epoch_id);
+            }
+            Err(SlotRpcFailure::Error(error)) => return Err(error),
+        };
+        tx_status_from_message(self.network, transaction_id, at_epoch_id, response)
+    }
+
     pub(super) async fn require_capabilities_channel(
         &self,
         required: &'static [Capability],
@@ -931,6 +968,10 @@ impl ChainIndex for RemoteChainIndex {
     }
 
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
+        Ok(self.network_upgrade_schedule().await?.activations)
+    }
+
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
         const REQUIRED: &[Capability] = &[Capability::NetworkUpgradeActivations];
         let admitted = self.require_capabilities_channel(REQUIRED).await?;
 
@@ -944,7 +985,7 @@ impl ChainIndex for RemoteChainIndex {
             .await
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
 
-        network_upgrade_activations_from_message(self.network, response.into_inner())
+        network_upgrade_schedule_from_message(self.network, response.into_inner())
     }
 
     async fn visible_tip_block(
@@ -1397,29 +1438,24 @@ impl ChainIndex for RemoteChainIndex {
         transaction_id: TransactionId,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TxStatus, IndexerError> {
-        let response = match self
-            .read_rpc_with_retry_policy(
-                wallet::TransactionRequest {
-                    transaction_id: encode_rpc_transaction_id_hex(transaction_id),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
-                },
-                async |mut client, request| client.transaction(request).await,
-                |status| {
-                    Self::tx_status_from_lookup_failure(status, at_epoch_id)
-                        .err()
-                        .map(|error| error.retry_policy())
-                },
-            )
+        self.transaction_lookup(transaction_id, at_epoch_id, false, None)
             .await
-        {
-            Ok((_slot, response)) => response.into_inner(),
-            Err(SlotRpcFailure::Status { slot, status }) => {
-                self.recover_channel_for_slot(&slot, &status);
-                return Self::tx_status_from_lookup_failure(&status, at_epoch_id);
-            }
-            Err(SlotRpcFailure::Error(error)) => return Err(error),
-        };
-        tx_status_from_message(self.network, transaction_id, at_epoch_id, response)
+    }
+
+    async fn transaction_status(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TxStatus, IndexerError> {
+        const REQUIRED: &[Capability] = &[Capability::TransactionStatus];
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        self.transaction_lookup(
+            transaction_id,
+            at_epoch_id,
+            true,
+            Some((&admitted, REQUIRED)),
+        )
+        .await
     }
 
     async fn transparent_address_unspent_outputs(
@@ -1975,6 +2011,23 @@ fn server_info_from_message(
     })
 }
 
+/// Decodes a `NetworkUpgradeActivations` response with its chain view, which
+/// a server before contract revision 18 omits.
+fn network_upgrade_schedule_from_message(
+    network: Network,
+    mut response: wallet::NetworkUpgradeActivationsResponse,
+) -> Result<NetworkUpgradeSchedule, IndexerError> {
+    let chain_epoch = response
+        .chain_view
+        .take()
+        .map(|chain_view| chain_epoch_from_chain_view_with_network(network, Some(chain_view)))
+        .transpose()?;
+    Ok(NetworkUpgradeSchedule {
+        activations: network_upgrade_activations_from_message(network, response)?,
+        chain_epoch,
+    })
+}
+
 fn network_upgrade_activations_from_message(
     network: Network,
     response: wallet::NetworkUpgradeActivationsResponse,
@@ -2005,6 +2058,40 @@ fn network_upgrade_activations_from_message(
 #[cfg(test)]
 mod network_upgrade_activation_tests {
     use super::*;
+
+    /// A revision 17 server omits the chain view, which decodes as no epoch;
+    /// a chain view for another network is refused.
+    #[test]
+    fn schedule_epoch_is_absent_from_a_revision_17_response() -> Result<(), IndexerError> {
+        let activation = wallet::NetworkUpgradeActivation {
+            consensus_branch_id: 0x7719_0ad9,
+            name: "NU7".to_owned(),
+            activation_height: 3,
+        };
+        let revision_17 = wallet::NetworkUpgradeActivationsResponse {
+            activations: vec![activation.clone()],
+            chain_view: None,
+        };
+        let schedule = network_upgrade_schedule_from_message(Network::ZcashRegtest, revision_17)?;
+        assert_eq!(schedule.chain_epoch, None);
+        assert_eq!(schedule.activations.activations().len(), 1);
+
+        let foreign_view = wallet::NetworkUpgradeActivationsResponse {
+            activations: vec![activation],
+            chain_view: Some(wallet::ChainView {
+                chain_epoch: Some(wallet::ChainEpoch {
+                    network_name: "zcash-mainnet".to_owned(),
+                    ..wallet::ChainEpoch::default()
+                }),
+                ..wallet::ChainView::default()
+            }),
+        };
+        assert!(matches!(
+            network_upgrade_schedule_from_message(Network::ZcashRegtest, foreign_view),
+            Err(IndexerError::NetworkMismatch { .. } | IndexerError::MalformedResponse { .. })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn exact_network_upgrade_capability_preflight_accepts_only_advertised_capability() {
@@ -2038,6 +2125,7 @@ mod network_upgrade_activation_tests {
     #[test]
     fn duplicate_branch_ids_are_rejected_as_malformed_responses() -> Result<(), &'static str> {
         let response = wallet::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![
                 wallet::NetworkUpgradeActivation {
                     consensus_branch_id: 0x5ba8_1b19,
@@ -2069,6 +2157,7 @@ mod network_upgrade_activation_tests {
     #[test]
     fn whitespace_only_names_are_rejected_as_malformed_responses() -> Result<(), &'static str> {
         let response = wallet::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![wallet::NetworkUpgradeActivation {
                 consensus_branch_id: 0x5ba8_1b19,
                 name: " \t".to_owned(),
@@ -2576,14 +2665,17 @@ fn transparent_unspent_output_stream_item(
                 "transparent_unspent_output.block_hash",
                 &output_message.block_hash,
             )?;
-            let output = TransparentUnspentOutput::new(
-                TransparentAddressScriptHash::from_bytes(address_script_hash_bytes),
-                output_message.script_pub_key,
-                TransparentOutPoint::new(transaction_id, outpoint_message.output_index),
-                output_message.value_zat,
-                BlockHeight::new(output_message.block_height),
-                block_hash,
-            );
+            let output = TransparentUnspentOutput {
+                tx_index_in_block: output_message.tx_index_in_block,
+                ..TransparentUnspentOutput::new(
+                    TransparentAddressScriptHash::from_bytes(address_script_hash_bytes),
+                    output_message.script_pub_key,
+                    TransparentOutPoint::new(transaction_id, outpoint_message.output_index),
+                    output_message.value_zat,
+                    BlockHeight::new(output_message.block_height),
+                    block_hash,
+                )
+            };
             Ok(Some(TransparentUnspentOutputChunk {
                 chain_epoch,
                 output,
