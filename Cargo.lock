@@ -6887,6 +6887,7 @@ dependencies = [
  "bytes",
  "clap",
  "eyre",
+ "fastrand",
  "flate2",
  "futures-util",
  "h2",

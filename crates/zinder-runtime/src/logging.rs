@@ -3,7 +3,7 @@
 use std::{
     env::VarError,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -37,6 +37,10 @@ const TRACE_TARGET: &str = "zinder::trace";
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 static TRACE_EXPORT_ENABLED: AtomicBool = AtomicBool::new(false);
+const WALLET_RPC_TARGET: &str = "zinder::wallet_rpc";
+/// `f64` bits of `observability.wallet_rpc_log_sampling_rate`; zero bits are
+/// `0.0`, which logs nothing.
+static WALLET_RPC_LOG_SAMPLING_RATE: AtomicU64 = AtomicU64::new(0);
 
 /// Error returned when the standard Zinder tracing subscriber cannot be
 /// installed.
@@ -64,7 +68,7 @@ pub enum TracingSubscriberError {
     ConfigLoad,
     /// The merged observability settings failed validation.
     #[error(
-        "invalid observability configuration. Check observability.otlp_endpoint and observability.sampling_rate"
+        "invalid observability configuration. Check observability.otlp_endpoint, observability.sampling_rate, and observability.wallet_rpc_log_sampling_rate"
     )]
     ObservabilityConfig,
     /// The OTLP gRPC exporter could not be initialized.
@@ -116,6 +120,7 @@ pub fn install_runtime_tracing_from_sources(
     let config: ProcessObservability = merged
         .deserialize()
         .map_err(|_| TracingSubscriberError::ObservabilityConfig)?;
+    set_wallet_rpc_log_sampling_rate(config.observability.wallet_rpc_log_sampling_rate());
     let provider = trace_provider(service.binary_name(), &config.observability)?;
     if let Some(provider) = provider.as_ref() {
         tracing_subscriber::registry()
@@ -246,6 +251,75 @@ pub(crate) fn trace_export_enabled() -> bool {
     TRACE_EXPORT_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Sets the fraction of successful wallet RPCs that log `wallet_rpc_completed`
+/// in this process.
+///
+/// At any rate above zero, every wallet RPC that ends with a status other
+/// than `OK` logs too. Rates outside `0..=1` are clamped.
+///
+/// [`install_runtime_tracing_from_sources`] sets it from
+/// `observability.wallet_rpc_log_sampling_rate`. Call it directly only for a
+/// listener served without that installer.
+pub fn set_wallet_rpc_log_sampling_rate(rate: f64) {
+    let rate = if rate.is_nan() {
+        0.0
+    } else {
+        rate.clamp(0.0, 1.0)
+    };
+    WALLET_RPC_LOG_SAMPLING_RATE.store(rate.to_bits(), Ordering::Relaxed);
+}
+
+fn wallet_rpc_log_sampling_rate() -> f64 {
+    f64::from_bits(WALLET_RPC_LOG_SAMPLING_RATE.load(Ordering::Relaxed))
+}
+
+/// Whether wallet RPCs may log, so a listener observes calls it otherwise
+/// leaves alone only while they can.
+pub(crate) fn wallet_rpc_log_enabled() -> bool {
+    wallet_rpc_log_sampling_rate() > 0.0
+}
+
+/// One finished call on a wallet listener. Every field is a bounded label or
+/// a number, never request content or a client address.
+pub(crate) struct WalletRpcCompletion {
+    pub(crate) surface: &'static str,
+    pub(crate) method: &'static str,
+    pub(crate) grpc_code: tonic::Code,
+    pub(crate) grpc_code_label: &'static str,
+    pub(crate) error_class: &'static str,
+    pub(crate) transport: &'static str,
+    pub(crate) duration: Duration,
+}
+
+/// Logs `completion` when the sampling rate selects it: always for a status
+/// other than `OK`, and for `OK` with the configured probability.
+pub(crate) fn log_wallet_rpc_completion(completion: &WalletRpcCompletion) {
+    let rate = wallet_rpc_log_sampling_rate();
+    if !wallet_rpc_log_selects(rate, completion.grpc_code, fastrand::f64) {
+        return;
+    }
+    tracing::info!(
+        target: WALLET_RPC_TARGET,
+        event = "wallet_rpc_completed",
+        surface = completion.surface,
+        method = completion.method,
+        grpc_code = completion.grpc_code_label,
+        error_class = completion.error_class,
+        transport = completion.transport,
+        duration_seconds = completion.duration.as_secs_f64(),
+        "wallet RPC completed"
+    );
+}
+
+/// Whether a call that ended with `code` logs at `rate`, drawing from
+/// `uniform` (in `0..1`) only for a successful call below a full rate.
+fn wallet_rpc_log_selects(rate: f64, code: tonic::Code, uniform: impl FnOnce() -> f64) -> bool {
+    if rate <= 0.0 {
+        return false;
+    }
+    code != tonic::Code::Ok || rate >= 1.0 || uniform() < rate
+}
+
 pub(crate) fn wallet_rpc_span(surface: &'static str, method: &'static str) -> Option<Span> {
     trace_export_enabled().then(|| {
         tracing::info_span!(
@@ -351,7 +425,28 @@ fn log_filter_from_directives(
 
 #[cfg(test)]
 mod tests {
-    use super::{TracingSubscriberError, log_filter_from_directives};
+    use super::{TracingSubscriberError, log_filter_from_directives, wallet_rpc_log_selects};
+
+    #[test]
+    fn wallet_rpc_log_samples_only_successful_calls() {
+        let never_drawn = || f64::NAN;
+        assert!(!wallet_rpc_log_selects(
+            0.0,
+            tonic::Code::Internal,
+            never_drawn
+        ));
+        assert!(!wallet_rpc_log_selects(0.0, tonic::Code::Ok, never_drawn));
+        for code in [
+            tonic::Code::Cancelled,
+            tonic::Code::NotFound,
+            tonic::Code::Unimplemented,
+        ] {
+            assert!(wallet_rpc_log_selects(0.01, code, never_drawn), "{code:?}");
+        }
+        assert!(wallet_rpc_log_selects(1.0, tonic::Code::Ok, never_drawn));
+        assert!(wallet_rpc_log_selects(0.25, tonic::Code::Ok, || 0.2));
+        assert!(!wallet_rpc_log_selects(0.25, tonic::Code::Ok, || 0.25));
+    }
 
     #[test]
     fn unset_log_filter_defaults_to_info() {
@@ -494,6 +589,8 @@ mod export_tests {
             r#"otlp_endpoint = "http://collector.internal?token=private-token""#,
             "sampling_rate = 1.01",
             "sampling_rate = nan",
+            "wallet_rpc_log_sampling_rate = -0.1",
+            "wallet_rpc_log_sampling_rate = nan",
         ] {
             let error = toml::from_str::<ObservabilityConfig>(source)
                 .err()

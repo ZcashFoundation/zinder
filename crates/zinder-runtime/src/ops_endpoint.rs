@@ -2,7 +2,12 @@
 
 use std::{net::SocketAddr, sync::Arc};
 
-use axum::{Json, Router, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    http::StatusCode,
+    response::{IntoResponse as _, Response},
+    routing::get,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -271,8 +276,7 @@ fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle
         readiness: readiness.clone(),
         metrics,
     };
-    let status_readiness = readiness.clone();
-    let status_identity = server.clone();
+    let status = PublicStatus::new(readiness.clone(), server.clone());
     let healthz_body = HealthzBody {
         status: "alive",
         service: server.service_name,
@@ -304,8 +308,8 @@ fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle
         .route(
             "/status",
             get(move || {
-                let status = status_readiness.ops_status(&status_identity);
-                async move { Json(status) }
+                let response = status.response();
+                async move { response }
             }),
         )
         .route(
@@ -315,6 +319,29 @@ fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle
                 async move { metrics_handler(&metrics_state) }
             }),
         )
+}
+
+/// The `GET /status` summary of one runtime, which its operational endpoint
+/// serves and which a public gRPC listener can also serve
+/// ([`crate::PublicGrpcServer::with_public_status`]).
+#[derive(Clone, Debug)]
+pub struct PublicStatus {
+    readiness: Readiness,
+    server: OpsServer,
+}
+
+impl PublicStatus {
+    /// The status of the runtime that `server` identifies, as `readiness`
+    /// reports it.
+    #[must_use]
+    pub const fn new(readiness: Readiness, server: OpsServer) -> Self {
+        Self { readiness, server }
+    }
+
+    /// The JSON response, HTTP 200 whether or not the runtime is ready.
+    pub(crate) fn response(&self) -> Response {
+        Json(self.readiness.ops_status(&self.server)).into_response()
+    }
 }
 
 /// Public operational status shared by standalone roles and the supervisor.

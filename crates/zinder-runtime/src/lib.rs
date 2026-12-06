@@ -115,7 +115,8 @@ pub use http_listener::{
 };
 pub use logging::{
     RuntimeTracing, TracingSubscriberError, install_runtime_tracing_from_sources,
-    install_tracing_subscriber, trace_ingest_control, trace_node_rpc,
+    install_tracing_subscriber, set_wallet_rpc_log_sampling_rate, trace_ingest_control,
+    trace_node_rpc,
 };
 pub use memory_budget::{
     canonical_reader_block_cache_bytes, canonical_reader_max_open_files,
@@ -130,8 +131,8 @@ pub use metrics::{
     install_metrics_recorder_for_service,
 };
 pub use ops_endpoint::{
-    OpsEndpointHandle, OpsServer, OpsServerError, OpsStatus, ServedChainStatus, serve_ops_endpoint,
-    spawn_ops_endpoint, spawn_ops_endpoint_for,
+    OpsEndpointHandle, OpsServer, OpsServerError, OpsStatus, PublicStatus, ServedChainStatus,
+    serve_ops_endpoint, spawn_ops_endpoint, spawn_ops_endpoint_for,
 };
 pub use ops_healthcheck::{
     DEFAULT_OPS_HEALTHCHECK_PATH, OPS_HEALTHCHECK_TIMEOUT, OPS_LISTEN_ADDR_ENV_VAR,

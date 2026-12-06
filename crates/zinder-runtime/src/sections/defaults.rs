@@ -13,6 +13,10 @@ pub const DEFAULT_CANONICAL_PATH: &str = "/var/lib/zinder/canonical";
 /// public gRPC listeners accept gRPC-Web framing unless an operator opts out.
 pub const DEFAULT_GRPC_WEB: bool = true;
 
+/// Default for `compat.grpc_reflection`: the listener serves gRPC reflection,
+/// as reference lightwalletd does, unless an operator turns it off.
+pub const DEFAULT_GRPC_REFLECTION: bool = true;
+
 /// Default operational endpoint listen address per service.
 ///
 /// Binds to `127.0.0.1` so the safe default works on bare metal without

@@ -229,6 +229,8 @@ async fn serve_with_response_delay(response_delay: Duration) -> Result<TestServe
         tls: None,
         proxy_protocol: zinder_runtime::GrpcProxyProtocol::default(),
         range_admission: zinder_runtime::RangeAdmissionPolicy::default(),
+        public_status: None,
+        reflection: true,
     };
     tokio::spawn(serve_listener(
         &runtime, streamer, incoming, &listener, &readiness,
@@ -812,6 +814,8 @@ where
         tls: None,
         proxy_protocol: zinder_runtime::GrpcProxyProtocol::default(),
         range_admission: zinder_runtime::RangeAdmissionPolicy::default(),
+        public_status: None,
+        reflection: true,
     };
     let task = tokio::spawn(serve_listener(
         runtime, service, incoming, &listener, &readiness,

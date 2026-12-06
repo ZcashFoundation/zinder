@@ -515,6 +515,12 @@ pub struct CompatSection {
     /// Response encodings the listener may send (`"none"`, the default, sends identity).
     #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
     pub response_compression: ResponseCompression,
+    /// Whether the listener also answers `GET /status` (default `false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_status: Option<bool>,
+    /// Whether the listener serves gRPC reflection (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_reflection: Option<bool>,
     /// Milliseconds the listener allows open calls to drain during shutdown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc_drain_timeout_ms: Option<NonZeroU64>,
@@ -613,6 +619,8 @@ impl Default for CompatSection {
             grpc_web: None,
             cors_origins: CorsOrigins::default(),
             response_compression: ResponseCompression::default(),
+            public_status: None,
+            grpc_reflection: None,
             grpc_drain_timeout_ms: None,
             grpc_close_timeout_ms: None,
             reorg_window_blocks: None,
@@ -651,6 +659,8 @@ impl CompatSection {
             && self.grpc_web.is_none()
             && self.cors_origins.is_empty()
             && self.response_compression.is_disabled()
+            && self.public_status.is_none()
+            && self.grpc_reflection.is_none()
             && self.grpc_drain_timeout_ms.is_none()
             && self.grpc_close_timeout_ms.is_none()
             && self.reorg_window_blocks.is_none()

@@ -82,6 +82,9 @@ runtime's own cause.
 determine whether the runtime is ready. You can expose this summary publicly
 by configuring your reverse proxy to forward the exact `/status` path to the
 private ops listener. Keep the remaining ops routes on the private network.
+Without a proxy, `compat.public_status = true` has the lightwalletd-compatible
+listener answer the same `GET /status` on its public port; see
+[Public status and reflection](configuration.md#public-status-and-reflection).
 
 | Field | Meaning |
 | --- | --- |

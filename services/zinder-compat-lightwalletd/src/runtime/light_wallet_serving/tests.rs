@@ -4466,6 +4466,8 @@ async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre:
             tls: Some(&tls),
             proxy_protocol: GrpcProxyProtocol::default(),
             range_admission: RangeAdmissionPolicy::default(),
+            public_status: None,
+            reflection: true,
         },
         &readiness,
     )?;

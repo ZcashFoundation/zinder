@@ -144,7 +144,7 @@ On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECON
 
 ## Lightwalletd clients
 
-Point the client's server address at the compatibility endpoint. Both wallet and light-wallet serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. Behind a proxy that does not forward reflection, `grpcurl` needs local proto files. The Foundation's [public endpoints](public-endpoints.md) do not serve reflection. Use `grpcurl` to request server information.
+Point the client's server address at the compatibility endpoint. Both wallet and light-wallet serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. When the operator sets [`compat.grpc_reflection = false`](configuration.md#public-status-and-reflection), or a proxy does not forward reflection, `grpcurl` needs local proto files. The Foundation's [public endpoints](public-endpoints.md) do not serve reflection. Use `grpcurl` to request server information.
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 \

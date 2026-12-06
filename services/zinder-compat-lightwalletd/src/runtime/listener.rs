@@ -1,4 +1,4 @@
-use std::{convert::Infallible, future::Future, net::SocketAddr, pin::Pin};
+use std::{convert::Infallible, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use http::{Request, Response};
 use tokio::net::TcpListener;
@@ -7,9 +7,10 @@ use tower::{Layer, Service, ServiceBuilder};
 use tower_http::validate_request::{ValidateRequest, ValidateRequestHeaderLayer};
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::SERVICE_NAME;
 
+use zinder_core::{Network, wire::encode_zinder_native_chain_name};
 use zinder_runtime::{
-    ClientAddressSource, CorsOrigins, GrpcProxyProtocol, PublicGrpcTls, RangeAdmissionPolicy,
-    WalletRpcMetricsLayer, is_grpc_web_request,
+    ClientAddressSource, CorsOrigins, GrpcProxyProtocol, OpsServer, PublicGrpcTls, PublicStatus,
+    RangeAdmissionPolicy, Readiness, RuntimeService, WalletRpcMetricsLayer, is_grpc_web_request,
 };
 
 use super::config::{LightwalletdConfig, LightwalletdConfigError};
@@ -50,8 +51,27 @@ where
         proxy_protocol: config.proxy_protocol.clone(),
         tls: config.tls.as_ref(),
         range_admission: config.range_admission.clone(),
+        public_status: config
+            .public_routes
+            .status
+            .then(|| public_status(config.network, readiness)),
+        reflection: config.public_routes.reflection,
     };
     serve_listener(runtime, wallet_service, incoming, &listener, readiness)
+}
+
+/// The status the operational endpoint reports for this runtime, with the
+/// same identity, so the listener's `/status` matches it.
+pub(crate) fn public_status(network: Network, readiness: &Readiness) -> PublicStatus {
+    PublicStatus::new(
+        readiness.clone(),
+        OpsServer {
+            service_name: RuntimeService::CompatLightwalletd.binary_name(),
+            service_version: env!("CARGO_PKG_VERSION"),
+            network_name: encode_zinder_native_chain_name(network),
+            advertised_capabilities: Arc::from([]),
+        },
+    )
 }
 
 /// The settings of the compatibility listener that its transport reads.
@@ -62,6 +82,10 @@ pub(crate) struct BrowserListener<'a> {
     pub(crate) proxy_protocol: GrpcProxyProtocol,
     pub(crate) tls: Option<&'a PublicGrpcTls>,
     pub(crate) range_admission: RangeAdmissionPolicy,
+    /// The runtime status the listener answers `GET /status` with, if any.
+    pub(crate) public_status: Option<PublicStatus>,
+    /// Whether the listener serves gRPC reflection.
+    pub(crate) reflection: bool,
 }
 
 pub(crate) fn serve_listener<S>(
@@ -91,6 +115,8 @@ where
             server
                 .with_tls(listener.tls.cloned())
                 .with_proxy_protocol(listener.proxy_protocol.clone())
+                .with_public_status(listener.public_status.clone())
+                .with_reflection(listener.reflection)
                 .with_grpc_web_transport(listener.grpc_web, listener.cors_origins, SERVICE_NAME)
                 .layer(wallet_layers(
                     listener.range_admission.clone(),
@@ -155,6 +181,9 @@ impl ValidateRequest<Body> for UnsupportedBrowserCall {
 
 #[cfg(test)]
 mod gateway_tests;
+
+#[cfg(test)]
+mod public_surface_tests;
 
 #[cfg(test)]
 mod receive_tests;
