@@ -56,6 +56,15 @@ impl PublicListener {
     /// Serves a wallet-serving adapter over a `TIP`-block chain through the
     /// production compatibility listener, with gRPC-Web on.
     async fn start(public_status_enabled: bool, reflection: bool) -> Result<Self> {
+        Self::start_with(public_status_enabled, reflection, true).await
+    }
+
+    /// As [`Self::start`], with gRPC-Web on or off.
+    async fn start_with(
+        public_status_enabled: bool,
+        reflection: bool,
+        grpc_web: bool,
+    ) -> Result<Self> {
         let chain = ChainFixture::new(NETWORK).extend_blocks(TIP);
         let mut store =
             WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
@@ -71,7 +80,7 @@ impl PublicListener {
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let address = incoming.local_addr()?;
         let listener = BrowserListener {
-            grpc_web: true,
+            grpc_web,
             cors_origins: &CorsOrigins::default(),
             client_address: ClientAddressSource::Connection,
             proxy_protocol: GrpcProxyProtocol::default(),
@@ -292,6 +301,50 @@ async fn public_status_exposes_no_other_operational_route() -> Result<()> {
             response.headers
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_status_without_grpc_web_opens_http1_only_for_status() -> Result<()> {
+    let listener = PublicListener::start_with(true, true, false).await?;
+    for (protocol, client) in http_clients() {
+        let status = get_json(&client, &listener.url("/status")).await?;
+        ensure!(status["status"] == "ready", "{protocol}: {status}");
+    }
+    let refused = [
+        (http::Method::POST, "/status".to_owned(), "application/json"),
+        (
+            http::Method::POST,
+            format!("/{SERVICE_NAME}/GetLatestBlock"),
+            "application/grpc",
+        ),
+        (
+            http::Method::POST,
+            "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo".to_owned(),
+            "application/grpc",
+        ),
+    ];
+    for (method, path, content_type) in refused {
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(listener.url(&path))
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Full::new(grpc_frame(&lightwalletd::ChainSpec::default())?))?;
+        let response = tokio::time::timeout(CALL_LIMIT, h1_client().request(request)).await??;
+        ensure!(
+            response.status() == http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "HTTP/1.1 {method} {path}: {:?} {:?}",
+            response.status(),
+            response.headers()
+        );
+    }
+    let latest = listener
+        .call("GetLatestBlock", &lightwalletd::ChainSpec::default())
+        .await?;
+    ensure!(
+        latest.status()? == ("0".to_owned(), false),
+        "native gRPC stopped answering"
+    );
     Ok(())
 }
 

@@ -269,6 +269,12 @@ pub fn set_wallet_rpc_log_sampling_rate(rate: f64) {
     WALLET_RPC_LOG_SAMPLING_RATE.store(rate.to_bits(), Ordering::Relaxed);
 }
 
+/// Held by unit tests that set the process-wide wallet RPC log sampling rate,
+/// so a parallel test cannot change it while another still depends on it.
+#[cfg(test)]
+pub(crate) static WALLET_RPC_LOG_SAMPLING_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 fn wallet_rpc_log_sampling_rate() -> f64 {
     f64::from_bits(WALLET_RPC_LOG_SAMPLING_RATE.load(Ordering::Relaxed))
 }
@@ -684,6 +690,7 @@ mod export_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn otlp_flush_exports_correlated_wallet_and_ingest_control_spans() -> eyre::Result<()> {
+        let _sampling_rate = super::WALLET_RPC_LOG_SAMPLING_TEST_LOCK.lock().await;
         let shutdown = CancellationToken::new();
         let collector_listener = TcpListener::bind("127.0.0.1:0").await?;
         let collector_addr = collector_listener.local_addr()?;

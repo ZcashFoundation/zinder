@@ -953,6 +953,9 @@ mod tests {
 
     #[tokio::test]
     async fn wallet_rpc_completed_logs_a_status_sent_in_trailers_after_data() -> Result<()> {
+        let _sampling_rate = crate::logging::WALLET_RPC_LOG_SAMPLING_TEST_LOCK
+            .lock()
+            .await;
         crate::set_wallet_rpc_log_sampling_rate(1.0);
         let capture = zinder_testkit::LogCapture::install_for_target("zinder::wallet_rpc");
         let service = WalletRpcMetricsLayer::Lightwalletd.layer(service_fn(|_| async {
