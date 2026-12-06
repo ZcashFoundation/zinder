@@ -1,7 +1,0 @@
-kind: changed
-body: The documentation now describes the `postgres` topology as it runs in production. The Zcash Foundation's public lightwalletd endpoints, `lwd.zfnd.org` and `testnet.lwd.zfnd.org`, serve the `light-wallet` preset from stateless readers over PostgreSQL and an S3-compatible segment store, and the deployment runbook covers that setup on Cloud Run, Cloudflare Containers, and Kubernetes. The Foundation no longer hosts `zinder.zfnd.org`, `testnet.zinder.zfnd.org`, or `explorer.zinder.zfnd.org`; native `WalletQuery` and Explorer users run their own `wallet` or `explorer` deployment.
-time: 2026-12-05T12:00:00.000000000Z
-custom:
-    Bump: patch
-    PR: "1007"
-    Upgrade: compatible

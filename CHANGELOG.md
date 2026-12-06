@@ -8,6 +8,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.35.0] - 2026-12-06
+
+**Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
+
+### Serve status and control discovery on the wallet port
+
+A lightwalletd-compatible reader on a single-port platform can now answer `GET /status` alongside wallet RPCs. Set `compat.public_status = true` to enable it. The reader returns HTTP 200 over HTTP/1.1 or HTTP/2 even while it is catching up. Read the JSON `status` field for readiness. This response omits the supervisor’s `preset` and `mode` fields. Keep readiness probes on the operational listener, which also owns `/healthz` and `/metrics`. Public status defaults to off.
+
+Reflection stays on by default. Set `compat.grpc_reflection = false` to disable discovery through both gRPC reflection versions. Clients that use discovery, including `grpcurl`, can load the lightwalletd protocol definitions locally. [Listener configuration](https://github.com/ZcashFoundation/zinder/blob/v0.35.0/docs/reference/configuration.md#public-status-and-reflection)
+
+### See how wallet calls finish
+
+A wallet RPC can return HTTP 200 and still fail in its gRPC trailers. On the native wallet query and lightwalletd-compatible listeners, set `observability.wallet_rpc_log_sampling_rate = 0.05` to log every non-OK completion and about one in twenty successful calls. Each `wallet_rpc_completed` event records the method, transport, terminal gRPC code, and elapsed time through completion or cancellation. The default rate of 0 disables these events. [Wallet RPC log fields and filtering](https://github.com/ZcashFoundation/zinder/blob/v0.35.0/docs/reference/metrics.md#wallet-rpc-completion-events)
+
+### Choose an endpoint and plan the upgrade
+
+The Foundation’s hosted lightwalletd endpoints are `lwd.zfnd.org` for Mainnet and `testnet.lwd.zfnd.org` for Testnet. They use stateless light-wallet readers over PostgreSQL and an S3-compatible segment store. Native WalletQuery and Explorer clients need a self-hosted deployment. The deployment guide now describes this topology, and ADR-0004 records the remaining PostgreSQL performance qualification work for each preset. [Public endpoints](https://github.com/ZcashFoundation/zinder/blob/v0.35.0/docs/reference/public-endpoints.md) · [PostgreSQL qualification](https://github.com/ZcashFoundation/zinder/blob/v0.35.0/docs/adrs/0004-storage-and-deployment-topologies.md)
+
+Upgrading from v0.34.0 reuses the same stores and projections. All three new settings are optional. To roll back, redeploy v0.34.0 with its previous configuration.
+
+
 ## [0.34.0] - 2026-12-04
 
 **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
