@@ -46,7 +46,9 @@
 //! [`TrafficReadinessInterceptor`], and gRPC reflection and
 //! `grpc.health.v1.Health` outside it, so both keep answering while the
 //! runtime refuses application calls. Both reflection versions apply the public
-//! request size bound. Every call on the listener also passes through
+//! request size bound, and [`PublicGrpcServer::with_reflection`] can leave
+//! reflection out. [`PublicGrpcServer::with_public_status`] adds the
+//! runtime's `GET /status` summary in front of every gRPC layer. Every call on the listener also passes through
 //! [`GrpcCallTerminationLayer`], outside every other layer, which ends the
 //! calls still open once the runtime's drain deadline passes.
 
@@ -54,6 +56,7 @@ mod call_termination;
 mod grpc_timeout;
 mod message_boundaries;
 mod proxy_protocol;
+mod public_status_route;
 mod range_admission;
 mod receive_slots;
 mod release_gate;
@@ -294,9 +297,13 @@ where
         application_service,
         TrafficReadinessInterceptor::new(readiness.clone()),
     );
+    let reflection = server.reflection();
     let mut router = server
         .add_service(gated_application_service)
         .add_service(health);
+    if !reflection {
+        return Ok(router);
+    }
     let descriptors = || {
         ReflectionBuilder::configure()
             .register_encoded_file_descriptor_set(descriptor_set)

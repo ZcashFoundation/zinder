@@ -455,6 +455,8 @@ impl ServingMode {
             proxy_protocol: GrpcProxyProtocol::default(),
             tls: None,
             range_admission: RangeAdmissionPolicy::default(),
+            public_status: None,
+            reflection: true,
         };
         let server = tokio::spawn(serve_listener(
             &runtime, service, listener, &settings, &readiness,

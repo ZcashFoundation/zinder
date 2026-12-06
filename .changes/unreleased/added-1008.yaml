@@ -1,0 +1,7 @@
+kind: added
+body: The lightwalletd-compatible listener can run without a reverse proxy on a platform that exposes one port, such as Cloud Run. `compat.public_status = true` answers `GET /status` on the listener port with the operational endpoint's JSON, while `/healthz`, `/readyz`, and `/metrics` stay on the private operational listener. `observability.wallet_rpc_log_sampling_rate` logs a `wallet_rpc_completed` event with the method, terminal gRPC code, transport, and duration for every call that fails and for the given fraction of successful calls, on both the `zinder-query` and compatibility listeners; it defaults to 0, which logs nothing. `compat.grpc_reflection = false` stops the listener from serving gRPC reflection, which stays on by default.
+time: 2026-12-06T14:12:45.749833553Z
+custom:
+    Bump: minor
+    PR: "1008"
+    Upgrade: compatible

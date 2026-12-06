@@ -159,6 +159,7 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
     match toml_path {
         "observability.otlp_endpoint" => "https://collector.internal:4317",
         "observability.sampling_rate"
+        | "observability.wallet_rpc_log_sampling_rate"
         | "node.health.verification_progress_floor"
         | "node_fallbacks.<N>.health.verification_progress_floor" => "0.5",
         "network.name" => "zcash-regtest",
@@ -176,6 +177,8 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "ingest.tree_state_verification.enabled"
         | "query.trust_proxy_client_address"
         | "compat.ping_very_insecure"
+        | "compat.public_status"
+        | "compat.grpc_reflection"
         | "compat.trust_proxy_client_address"
         | "explorer.trust_proxy_client_address" => "false",
         "storage.raw_blob_policy" => "none",

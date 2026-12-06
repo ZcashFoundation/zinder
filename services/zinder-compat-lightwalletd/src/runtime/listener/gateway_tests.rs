@@ -114,6 +114,8 @@ impl GatewayFixture {
             proxy_protocol: GrpcProxyProtocol::default(),
             tls: None,
             range_admission,
+            public_status: None,
+            reflection: true,
         };
         tokio::spawn(serve_listener(
             &runtime,

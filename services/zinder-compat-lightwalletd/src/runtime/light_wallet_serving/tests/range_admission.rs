@@ -66,6 +66,8 @@ async fn a_wallet_over_its_range_quota_does_not_interrupt_independent_wallets() 
         tls: None,
         proxy_protocol: GrpcProxyProtocol::default(),
         range_admission: one_range_per_client()?,
+        public_status: None,
+        reflection: true,
     };
     let server = tokio::spawn(serve_listener(
         &runtime,

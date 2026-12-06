@@ -389,6 +389,27 @@ flight until the listener releases its final status or the stream ends. A
 stream reset before that release records cancellation. To measure what arrived
 at a wallet, collect the client's outcome as well.
 
+### Wallet RPC completion events
+
+With [`observability.wallet_rpc_log_sampling_rate`](configuration.md#wallet-rpc-logs)
+above 0, each finished call on these listeners can log one
+`wallet_rpc_completed` event at `info` under the `zinder::wallet_rpc` target.
+Every call whose `grpc_code` is not `ok` logs; a successful call logs with the
+configured probability. The event records the same outcome as
+`zinder_wallet_rpc_requests_total`, whether the status arrived in trailers
+after data or alone in the response headers.
+
+| Field | Meaning |
+| --- | --- |
+| `surface` | `wallet_query` or `lightwalletd`. |
+| `method` | The protobuf method, as in the metric's `method` label. Calls that name no wallet method record no metric and log `health_check` or `health_watch` for gRPC health, `reflection` for either reflection version, and `other` for any other path. |
+| `grpc_code` | The terminal gRPC code in snake case, as in the metric's `grpc_code` label. |
+| `error_class` | The typed Zinder wire reason, or `none`. |
+| `transport` | `grpc` for native gRPC, or `grpc_web` for a call the gRPC-Web transport admitted. |
+| `duration_seconds` | Seconds from arrival through the final status or cancellation, as in `zinder_wallet_rpc_duration_seconds`. |
+
+Events carry no client address, request field, or error message.
+
 ### Wallet requests
 
 | Metric | Type | Labels | Meaning |
@@ -758,6 +779,7 @@ the full set.
 | `wallet_node_verified`, `wallet_node_verification_failed`, `wallet_node_excluded`, `wallet_node_reverification_inconclusive` | query, compatibility | Broadcast endpoint verification. |
 | `broadcast_endpoint_switched`, `broadcast_reported_accepted_after_unreachable_endpoint` | query, compatibility | A broadcast moved endpoints, or a duplicate answer was reported as accepted. |
 | `compat_started` | compatibility | Startup, with its stream limits. |
+| `wallet_rpc_completed` | query, compatibility | A call on the public listener finished. Off unless `observability.wallet_rpc_log_sampling_rate` is above 0. See [Wallet RPC completion events](#wallet-rpc-completion-events). |
 | `compat_block_range_ended_by_reorg` | compatibility | A block-range stream ended at a reorg. |
 | `compat_block_range_continued_at_newer_epoch` | compatibility | Debug level: a stream continued across a publication. |
 | `block_range_wait_timeout_under_cgroup_memory_pressure` | compatibility | A block-range request timed out waiting for a stream slot while the cgroup used at least 80% of its memory limit. It logs at most once every 30 seconds, with the cgroup's current memory, limit, and file cache. See [Public high-concurrency Mainnet endpoint](../runbooks/deploying.md#public-high-concurrency-mainnet-endpoint). |

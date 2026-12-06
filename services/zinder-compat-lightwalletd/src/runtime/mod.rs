@@ -32,8 +32,9 @@ use crate::{
 
 pub use config::{
     CompatServing, LightwalletdConfig, LightwalletdConfigError, LightwalletdConfigOverrides,
-    lightwalletd_config_toml, load_lightwalletd_config, load_lightwalletd_config_from_merged,
-    load_lightwalletd_config_with_env, resolve_lightwalletd_config_from_raw,
+    PublicRoutes, lightwalletd_config_toml, load_lightwalletd_config,
+    load_lightwalletd_config_from_merged, load_lightwalletd_config_with_env,
+    resolve_lightwalletd_config_from_raw,
 };
 pub use light_wallet_serving::LightWalletServingError;
 use supervision::{LightWalletServingTasks, WalletServingTasks};

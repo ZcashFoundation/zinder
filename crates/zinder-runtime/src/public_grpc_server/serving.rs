@@ -52,11 +52,15 @@ use super::{
     GrpcDeadline, GrpcProxyProtocol, HTTP2_KEEPALIVE_INTERVAL, HTTP2_KEEPALIVE_TIMEOUT,
     HTTP2_MAX_LOCAL_ERROR_RESETS, HTTP2_MAX_SEND_BUF_SIZE, MAX_CONCURRENT_STREAMS_PER_CONNECTION,
     grpc_timeout, proxy_protocol,
+    public_status_route::PublicStatusRoute,
     release_gate::{GateObserver, ReleaseGate},
     stream_reset::{ResettableStreams, resettable},
     tls::{HTTP1_ALPN, HTTP2_ALPN, ListenerTls, PublicGrpcTls, TLS_HANDSHAKE_TIMEOUT},
 };
-use crate::http_listener::{accept_failure_needs_backoff, connection_io::ConnectionIo};
+use crate::{
+    PublicStatus,
+    http_listener::{accept_failure_needs_backoff, connection_io::ConnectionIo},
+};
 
 /// Pause after a failed `accept` so descriptor exhaustion does not spin the
 /// loop.
@@ -77,6 +81,8 @@ pub struct PublicGrpcServer<L = Identity, T = Identity> {
     write_stall_timeout: Duration,
     proxy_protocol: GrpcProxyProtocol,
     tls: Option<PublicGrpcTls>,
+    public_status: Option<PublicStatus>,
+    reflection: bool,
     gate_observer: GateObserver,
 }
 
@@ -93,6 +99,8 @@ impl PublicGrpcServer {
             write_stall_timeout: send_stall_timeout,
             proxy_protocol: GrpcProxyProtocol::default(),
             tls: None,
+            public_status: None,
+            reflection: true,
             gate_observer: GateObserver::default(),
         }
     }
@@ -140,6 +148,31 @@ impl<L, T> PublicGrpcServer<L, T> {
         self
     }
 
+    /// Answers `GET /status` with `status` on this listener, over HTTP/1.1
+    /// and HTTP/2, before any gRPC layer sees the request. `None` leaves the
+    /// path to the gRPC services, which do not serve it.
+    ///
+    /// The listener accepts HTTP/1.1 connections while it serves the status,
+    /// even without [`Self::accept_http1`].
+    #[must_use]
+    pub fn with_public_status(mut self, status: Option<PublicStatus>) -> Self {
+        self.public_status = status;
+        self
+    }
+
+    /// Whether a supervised listener registers gRPC reflection v1, and
+    /// v1alpha for `CompactTxStreamer`. Enabled by default.
+    #[must_use]
+    pub const fn with_reflection(mut self, reflection: bool) -> Self {
+        self.reflection = reflection;
+        self
+    }
+
+    /// Whether the listener registers gRPC reflection.
+    pub(in crate::public_grpc_server) const fn reflection(&self) -> bool {
+        self.reflection
+    }
+
     /// Wraps every service in `layer`, inside the deadline and the layers added before it.
     #[must_use]
     pub fn layer<NewLayer>(self, layer: NewLayer) -> PublicGrpcServer<Stack<NewLayer, L>, T> {
@@ -151,6 +184,8 @@ impl<L, T> PublicGrpcServer<L, T> {
             write_stall_timeout: self.write_stall_timeout,
             proxy_protocol: self.proxy_protocol,
             tls: self.tls,
+            public_status: self.public_status,
+            reflection: self.reflection,
             gate_observer: self.gate_observer,
         }
     }
@@ -171,6 +206,8 @@ impl<L, T> PublicGrpcServer<L, T> {
             write_stall_timeout: self.write_stall_timeout,
             proxy_protocol: self.proxy_protocol,
             tls: self.tls,
+            public_status: self.public_status,
+            reflection: self.reflection,
             gate_observer: self.gate_observer,
         }
     }
@@ -301,18 +338,21 @@ where
     {
         let routes = self.routes.routes().prepare();
         let middleware = self.server.layers.service(routes);
-        let service = self
-            .server
-            .transport_layers
-            .service(GrpcDeadline::new(middleware));
+        let accept_http1 = self.server.accept_http1 || self.server.public_status.is_some();
+        let service = PublicStatusRoute::new(
+            self.server
+                .transport_layers
+                .service(GrpcDeadline::new(middleware)),
+            self.server.public_status,
+        );
         let drain = CancellationToken::new();
         let tls = self
             .server
             .tls
-            .map(|settings| ListenerTls::start(settings, self.server.accept_http1, drain.clone()));
+            .map(|settings| ListenerTls::start(settings, accept_http1, drain.clone()));
         let connections = Connections {
             builder: connection_builder(
-                self.server.accept_http1 || tls.is_some(),
+                accept_http1 || tls.is_some(),
                 self.server.send_stall_timeout,
             ),
             send_stall_timeout: self.server.send_stall_timeout,

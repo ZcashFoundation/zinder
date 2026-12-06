@@ -45,6 +45,17 @@ use crate::{
     StaleTipLimit,
 };
 
+/// The routes besides `CompactTxStreamer` and gRPC health that the gRPC
+/// listener answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicRoutes {
+    /// Whether the listener also answers `GET /status`, as the operational
+    /// endpoint does (`compat.public_status`).
+    pub status: bool,
+    /// Whether the listener serves gRPC reflection (`compat.grpc_reflection`).
+    pub reflection: bool,
+}
+
 /// Resolved lightwalletd compatibility runtime configuration.
 #[derive(Clone, Debug)]
 pub struct LightwalletdConfig {
@@ -87,6 +98,8 @@ pub struct LightwalletdConfig {
     pub cors_origins: CorsOrigins,
     /// Response encodings the gRPC listener may send. Disabled by default.
     pub response_compression: ResponseCompression,
+    /// The routes besides the wallet service that the gRPC listener answers.
+    pub public_routes: PublicRoutes,
     /// Operational HTTP endpoint address, or `None` when disabled.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Optional trace export settings.
@@ -418,6 +431,8 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         grpc_web: Some(config.grpc_web),
         cors_origins: config.cors_origins.clone(),
         response_compression: config.response_compression,
+        public_status: Some(config.public_routes.status),
+        grpc_reflection: Some(config.public_routes.reflection),
         grpc_drain_timeout_ms: NonZeroU64::new(zinder_runtime::duration_as_millis_u64(
             config.grpc_drain_timeout,
         )),
@@ -658,6 +673,13 @@ pub fn resolve_lightwalletd_config_from_raw(
         grpc_web,
         cors_origins,
         response_compression: config.compat.response_compression,
+        public_routes: PublicRoutes {
+            status: config.compat.public_status.unwrap_or(false),
+            reflection: config
+                .compat
+                .grpc_reflection
+                .unwrap_or(zinder_runtime::section_defaults::DEFAULT_GRPC_REFLECTION),
+        },
         grpc_drain_timeout: config
             .compat
             .grpc_drain_timeout_ms

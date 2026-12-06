@@ -498,6 +498,17 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
         description: "Fraction of new traces to sample when OTLP export is enabled. Accepts 0 through 1 and defaults to 0.1.",
     },
     EnvVarDoc {
+        name: "ZINDER_OBSERVABILITY__WALLET_RPC_LOG_SAMPLING_RATE",
+        toml_path: "observability.wallet_rpc_log_sampling_rate",
+        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Fraction of successful wallet RPCs that log a `wallet_rpc_completed` event with the \
+                      method, terminal gRPC code, transport, and duration. Above zero, every call \
+                      that ends with another code logs too. Accepts 0 through 1 and defaults to 0, \
+                      which logs no wallet RPC. See [Wallet RPC logs](#wallet-rpc-logs).",
+    },
+    EnvVarDoc {
         name: "ZINDER_NETWORK__NAME",
         toml_path: "network.name",
         used_by: &[
@@ -1154,6 +1165,27 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       TOML) to send every response uncompressed (the default); empty environment \
                       values are rejected. Compression costs server CPU on every response. See \
                       [Response compression](#response-compression).",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__PUBLIC_STATUS",
+        toml_path: "compat.public_status",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Whether the CompactTxStreamer listener also answers `GET /status` with the same JSON \
+                      as the operational endpoint, over HTTP/1.1 and HTTP/2, for a platform that \
+                      exposes one port. No other operational route becomes public. Defaults to \
+                      false. See [Public status and reflection](#public-status-and-reflection).",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__GRPC_REFLECTION",
+        toml_path: "compat.grpc_reflection",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Whether the CompactTxStreamer listener serves gRPC reflection v1 and v1alpha. Defaults \
+                      to `true`; set `false` to stop clients from discovering the schema through \
+                      the listener. See [Public status and reflection](#public-status-and-reflection).",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__SERVING",
@@ -2663,15 +2695,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wallet_serving_protocols_document_their_own_settings() {
-        let query_specific = ENVIRONMENT_VARIABLES
+    fn documented_with_prefix(prefix: &str) -> Vec<&'static str> {
+        ENVIRONMENT_VARIABLES
             .iter()
-            .filter(|env_var| env_var.name.starts_with("ZINDER_QUERY__"))
+            .filter(|env_var| env_var.name.starts_with(prefix))
             .map(|env_var| env_var.name)
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    #[test]
+    fn wallet_query_documents_its_own_settings() {
         assert_eq!(
-            query_specific,
+            documented_with_prefix("ZINDER_QUERY__"),
             [
                 "ZINDER_QUERY__LISTEN_ADDR",
                 "ZINDER_QUERY__GRPC_WEB",
@@ -2699,13 +2734,12 @@ mod tests {
                 "ZINDER_QUERY__TLS__CLIENT_CA_PEM",
             ]
         );
-        let compat_specific = ENVIRONMENT_VARIABLES
-            .iter()
-            .filter(|env_var| env_var.name.starts_with("ZINDER_COMPAT__"))
-            .map(|env_var| env_var.name)
-            .collect::<Vec<_>>();
+    }
+
+    #[test]
+    fn lightwalletd_compatibility_documents_its_own_settings() {
         assert_eq!(
-            compat_specific,
+            documented_with_prefix("ZINDER_COMPAT__"),
             [
                 "ZINDER_COMPAT__LISTEN_ADDR",
                 "ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS",
@@ -2713,6 +2747,8 @@ mod tests {
                 "ZINDER_COMPAT__GRPC_WEB",
                 "ZINDER_COMPAT__CORS_ORIGINS",
                 "ZINDER_COMPAT__RESPONSE_COMPRESSION",
+                "ZINDER_COMPAT__PUBLIC_STATUS",
+                "ZINDER_COMPAT__GRPC_REFLECTION",
                 "ZINDER_COMPAT__SERVING",
                 "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
                 "ZINDER_COMPAT__PAIR_CONVERGENCE_ATTEMPTS",

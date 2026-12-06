@@ -1,4 +1,4 @@
-//! Shared trace-export configuration.
+//! Shared trace-export and wallet RPC log configuration.
 
 use http::Uri;
 use serde::{Deserialize, Serialize, Serializer};
@@ -18,6 +18,8 @@ pub struct ObservabilityConfig {
     pub(crate) otlp_endpoint: Option<Uri>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sampling_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wallet_rpc_log_sampling_rate: Option<f64>,
 }
 
 impl std::fmt::Debug for ObservabilityConfig {
@@ -29,6 +31,10 @@ impl std::fmt::Debug for ObservabilityConfig {
                 &self.otlp_endpoint.as_ref().map(|_| "[REDACTED]"),
             )
             .field("sampling_rate", &self.sampling_rate)
+            .field(
+                "wallet_rpc_log_sampling_rate",
+                &self.wallet_rpc_log_sampling_rate,
+            )
             .finish()
     }
 }
@@ -37,7 +43,17 @@ impl ObservabilityConfig {
     /// Whether the section has settings to include in redacted configuration output.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.otlp_endpoint.is_none() && self.sampling_rate.is_none()
+        self.otlp_endpoint.is_none()
+            && self.sampling_rate.is_none()
+            && self.wallet_rpc_log_sampling_rate.is_none()
+    }
+
+    /// Fraction of successful wallet RPCs that log `wallet_rpc_completed`.
+    /// Zero, the default, logs no wallet RPC; above zero, every failed call
+    /// also logs.
+    #[must_use]
+    pub fn wallet_rpc_log_sampling_rate(&self) -> f64 {
+        self.wallet_rpc_log_sampling_rate.unwrap_or_default()
     }
 }
 
@@ -54,6 +70,7 @@ fn redact_endpoint<S: Serializer>(_: &Option<Uri>, serializer: S) -> Result<S::O
 struct ObservabilitySection {
     otlp_endpoint: Toggle<String>,
     sampling_rate: Option<f64>,
+    wallet_rpc_log_sampling_rate: Option<f64>,
 }
 
 impl TryFrom<ObservabilitySection> for ObservabilityConfig {
@@ -70,12 +87,19 @@ impl TryFrom<ObservabilitySection> for ObservabilityConfig {
         {
             return Err("observability.sampling_rate must be between 0 and 1");
         }
+        if section
+            .wallet_rpc_log_sampling_rate
+            .is_some_and(|rate| !(0.0..=1.0).contains(&rate))
+        {
+            return Err("observability.wallet_rpc_log_sampling_rate must be between 0 and 1");
+        }
         let sampling_rate = section
             .sampling_rate
             .or_else(|| otlp_endpoint.as_ref().map(|_| DEFAULT_SAMPLING_RATE));
         Ok(Self {
             otlp_endpoint,
             sampling_rate,
+            wallet_rpc_log_sampling_rate: section.wallet_rpc_log_sampling_rate,
         })
     }
 }

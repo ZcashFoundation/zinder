@@ -1,5 +1,6 @@
 //! Counts wallet calls at the native gRPC boundary, including early refusals
-//! and the terminal status of a streaming response.
+//! and the terminal status of a streaming response, and logs each finished
+//! call that the wallet RPC log sampling rate selects.
 
 use std::{
     cell::RefCell,
@@ -10,7 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::future::{BoxFuture, Either};
+use futures_util::future::{BoxFuture, Either, TryFuture, TryFutureExt};
 use http::{HeaderMap, Request, Response};
 use http_body::{Body as _, Frame, SizeHint};
 use tonic::{Code, Status, body::Body};
@@ -21,6 +22,8 @@ use zinder_proto::{
     compat::lightwalletd,
     v1::{ops::ErrorReason, wallet},
 };
+
+use crate::logging::{WalletRpcCompletion, log_wallet_rpc_completion, wallet_rpc_log_enabled};
 
 use super::{
     ClientAddressSource, MessageBoundaries, RangeAdmissionPolicy,
@@ -313,8 +316,23 @@ where
     }
 
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        let transport = if crate::is_grpc_web_request(&request) {
+            "grpc_web"
+        } else {
+            "grpc"
+        };
         let Some((method, shape)) = self.surface.method(request.uri().path()) else {
-            return Either::Left(self.inner.call(request));
+            if !wallet_rpc_log_enabled() {
+                return Either::Left(self.inner.call(request));
+            }
+            let mut rpc = ObservedRpc::start_unrecognized(
+                self.surface.label(),
+                unrecognized_method(request.uri().path()),
+                transport,
+            );
+            rpc.deadline = request.extensions().get::<GrpcRequestDeadline>().cloned();
+            let response = self.inner.call(request);
+            return Either::Right(Box::pin(rpc.observe(response)));
         };
         if request.method() != http::Method::POST {
             return Either::Right(Box::pin(async {
@@ -331,7 +349,7 @@ where
             name: method,
         };
         request.extensions_mut().insert(method);
-        let mut rpc = ObservedRpc::start(method, shape);
+        let mut rpc = ObservedRpc::start(method, shape, transport);
         rpc.deadline = request.extensions().get::<GrpcRequestDeadline>().cloned();
         if let Some(admissions) = self.range_admissions.as_ref().filter(|_| rpc.is_range()) {
             match admissions.claim(&request, self.surface) {
@@ -359,16 +377,7 @@ where
             self.inner.call(request)
         };
         let span = rpc.span.clone();
-        let observed = async move {
-            match response.await {
-                Ok(response) => Ok(rpc.observe_response(response)),
-                Err(error) => {
-                    rpc.outcome = Outcome::plain(Code::Unknown);
-                    drop(rpc);
-                    Err(error)
-                }
-            }
-        };
+        let observed = rpc.observe(response);
         Either::Right(match span {
             Some(span) => Box::pin(tracing::Instrument::instrument(observed, span)),
             None => Box::pin(observed),
@@ -455,11 +464,27 @@ impl WalletRpcMethod {
     }
 }
 
+/// The logged method of a call whose path names no wallet method. Health and
+/// reflection keep a name of their own, and every other path collapses into
+/// `other`, so a client cannot add log values.
+fn unrecognized_method(path: &str) -> &'static str {
+    match path {
+        "/grpc.health.v1.Health/Check" => "health_check",
+        "/grpc.health.v1.Health/Watch" => "health_watch",
+        "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"
+        | "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo" => "reflection",
+        _ => "other",
+    }
+}
+
 struct ObservedRpc {
     span: Option<tracing::Span>,
     method: WalletRpcMethod,
     shape: RpcShape,
-    in_flight: metrics::Gauge,
+    /// The in-flight gauge of a recognized wallet method. A call on any other
+    /// path has none and records no metric, only its log event.
+    in_flight: Option<metrics::Gauge>,
+    transport: &'static str,
     started: Instant,
     stream_opened: Option<Instant>,
     range_messages: f64,
@@ -472,21 +497,54 @@ struct ObservedRpc {
 }
 
 impl ObservedRpc {
-    fn start(method: WalletRpcMethod, shape: RpcShape) -> Self {
+    fn start(method: WalletRpcMethod, shape: RpcShape, transport: &'static str) -> Self {
         let in_flight =
             metrics::gauge!(IN_FLIGHT, "surface" => method.surface, "method" => method.name);
         in_flight.increment(1);
+        let mut rpc = Self::unmeasured(method, shape, transport);
+        rpc.span = crate::logging::wallet_rpc_span(method.surface, method.name);
+        rpc.in_flight = Some(in_flight);
+        rpc
+    }
+
+    /// Observes a call whose path names no wallet method, only to log it.
+    fn start_unrecognized(
+        surface: &'static str,
+        name: &'static str,
+        transport: &'static str,
+    ) -> Self {
+        let method = WalletRpcMethod { surface, name };
+        Self::unmeasured(method, RpcShape::Unary, transport)
+    }
+
+    fn unmeasured(method: WalletRpcMethod, shape: RpcShape, transport: &'static str) -> Self {
         Self {
-            span: crate::logging::wallet_rpc_span(method.surface, method.name),
+            span: None,
             method,
             shape,
-            in_flight,
+            in_flight: None,
+            transport,
             started: Instant::now(),
             stream_opened: None,
             range_messages: 0.0,
             range_permit: None,
             outcome: Outcome::plain(Code::Cancelled),
             deadline: None,
+        }
+    }
+
+    /// Records the outcome of `response`, an error from the service counting
+    /// as `UNKNOWN`.
+    async fn observe<F>(mut self, response: F) -> Result<Response<Body>, F::Error>
+    where
+        F: TryFuture<Ok = Response<Body>>,
+    {
+        match TryFutureExt::into_future(response).await {
+            Ok(response) => Ok(self.observe_response(response)),
+            Err(error) => {
+                self.outcome = Outcome::plain(Code::Unknown);
+                Err(error)
+            }
         }
     }
 
@@ -531,15 +589,29 @@ impl Drop for ObservedRpc {
         {
             self.outcome = Outcome::plain(Code::DeadlineExceeded);
         }
+        let grpc_code = code_label(self.outcome.code);
+        let duration = self.started.elapsed();
+        log_wallet_rpc_completion(&WalletRpcCompletion {
+            surface: self.method.surface,
+            method: self.method.name,
+            grpc_code: self.outcome.code,
+            grpc_code_label: grpc_code,
+            error_class: self.outcome.class,
+            transport: self.transport,
+            duration,
+        });
+        let Some(in_flight) = &self.in_flight else {
+            return;
+        };
         let labels = [
             ("surface", self.method.surface),
             ("method", self.method.name),
-            ("grpc_code", code_label(self.outcome.code)),
+            ("grpc_code", grpc_code),
             ("error_class", self.outcome.class),
         ];
-        self.in_flight.decrement(1);
+        in_flight.decrement(1);
         metrics::counter!(REQUESTS, &labels).increment(1);
-        metrics::histogram!(DURATION, &labels).record(self.started.elapsed());
+        metrics::histogram!(DURATION, &labels).record(duration);
         if let Some(opened) = self.stream_opened {
             metrics::gauge!(OPEN_STREAMS, "surface" => self.method.surface, "method" => self.method.name)
                 .decrement(1);
@@ -876,6 +948,60 @@ mod tests {
         }
         assert!(!finished.contains("unrecognized-name"));
         assert!(!finished.contains("opaque diagnostic"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wallet_rpc_completed_logs_a_status_sent_in_trailers_after_data() -> Result<()> {
+        let _sampling_rate = crate::logging::WALLET_RPC_LOG_SAMPLING_TEST_LOCK
+            .lock()
+            .await;
+        crate::set_wallet_rpc_log_sampling_rate(1.0);
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::wallet_rpc");
+        let service = WalletRpcMetricsLayer::Lightwalletd.layer(service_fn(|_| async {
+            let mut trailers = HeaderMap::new();
+            Status::internal("opaque diagnostic").add_header(&mut trailers)?;
+            let frames = [
+                Frame::data(Bytes::from_static(b"\0\0\0\0\x01x")),
+                Frame::trailers(trailers),
+            ];
+            Ok::<_, Status>(Response::new(Body::new(StreamBody::new(
+                tokio_stream::iter(frames.map(Ok::<_, Status>)),
+            ))))
+        }));
+        let mut stream = service.oneshot(range_request()?).await?.into_body();
+        while let Some(frame) = stream.frame().await {
+            frame?;
+        }
+        drop(stream);
+        let events = capture.events();
+        let [event] = events.as_slice() else {
+            return Err(eyre::eyre!("logged {events:?}"));
+        };
+        let logged = [
+            "event",
+            "surface",
+            "method",
+            "grpc_code",
+            "error_class",
+            "transport",
+        ]
+        .map(|field| event.field(field));
+        assert_eq!(
+            logged,
+            [
+                Some("wallet_rpc_completed"),
+                Some("lightwalletd"),
+                Some("GetBlockRange"),
+                Some("internal"),
+                Some("none"),
+                Some("grpc"),
+            ]
+        );
+        assert!(
+            !format!("{event:?}").contains("opaque diagnostic"),
+            "{event:?}"
+        );
         Ok(())
     }
 
