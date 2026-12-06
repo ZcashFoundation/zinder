@@ -708,15 +708,9 @@ async fn a_lean_transaction_recovery_reports_a_body_timeout_after_finding_the_lo
 }
 
 #[tokio::test]
-async fn a_lean_transaction_miss_verifies_the_tip_published_during_recovery() -> eyre::Result<()> {
+async fn a_lean_transaction_miss_recovered_at_the_writer_epoch_is_not_found() -> eyre::Result<()> {
     for status in recover_lean_transaction(false).await? {
-        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
-        assert!(
-            status
-                .message()
-                .contains("another block at the served tip height"),
-            "{status:?}"
-        );
+        assert_eq!(status.code(), Code::NotFound, "{status:?}");
     }
     Ok(())
 }
@@ -786,13 +780,10 @@ async fn recover_lean_transaction(mined: bool) -> eyre::Result<[Status; 2]> {
     if mined {
         assert_eq!(node.requests_for("getrawtransaction")?.len(), 2);
     } else {
-        let checks = node.requests_for("getblockhash")?;
-        assert_eq!(
-            checks
-                .iter()
-                .filter(|check| check.params == serde_json::json!([2]))
-                .count(),
-            2
+        let calls = node.requests()?;
+        assert!(
+            calls.is_empty(),
+            "a recovered miss called the node: {calls:?}"
         );
     }
     control.shutdown().await?;

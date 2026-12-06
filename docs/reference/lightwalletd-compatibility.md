@@ -124,7 +124,7 @@ Every forwarded read first confirms that the node's network-upgrade schedule mat
 | Method | Separate tip check |
 | --- | --- |
 | `GetTransaction` for a mined transaction | None. The reply names the mining block, and the bytes match the recorded digest. |
-| `GetTransaction` for a transaction the served chain does not hold | Before the mempool answers |
+| `GetTransaction` for a transaction the served chain does not hold | None. The node is not called; the canonical view and the live mempool answer. |
 | `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`, `GetTaddressBalanceStream` | None. Each `getaddressutxos` page reports the tip it answered at, and it must be the served tip. If the node answers ahead of the served tip, the listener releases any response slot and [waits briefly](#waiting-for-a-height-just-past-the-tip) before retrying once; if it still mismatches or pages disagree, it refuses with `UNAVAILABLE`, `SERVED_TIP_MISMATCH`, and `grpc-retry-pushback-ms: 1000`. |
 | `GetTaddressTxids`, `GetTaddressTransactions` | Before and after each page of IDs, and once at the end of the stream |
 | `SendTransaction`, live `GetStandardFee` | Before the call |
@@ -371,7 +371,7 @@ Light-wallet serving requires every completed root from index zero in each pool 
 
 ### `GetTransaction`
 
-The request must carry a transaction id; an empty hash is `INVALID_ARGUMENT`. Zinder reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, for up to 8 seconds within the [unary response budget](#rpc-wait-budgets).
+The request must carry a transaction id; an empty hash is `INVALID_ARGUMENT`. Zinder reads the canonical chain first. On a miss, it asks the writer's live mempool, for up to 8 seconds within the [unary response budget](#rpc-wait-budgets), and never calls the node. On the `rocksdb` topology the mempool answers through ingest control; on the `postgres` topology the reader reads it from PostgreSQL.
 
 - A pending transaction is returned at height 0, the protocol's "in the mempool" marker, as lightwalletd returns it from Zebra.
 - A transaction in neither place is `NOT_FOUND` only when the writer answered at the same chain epoch as the canonical read.
@@ -384,7 +384,7 @@ If the epoch mismatch remains unresolved, the reader returns `UNAVAILABLE` with 
 
 Wallet SDKs treat height 0 as pending and `NOT_FOUND` as an unknown id, so a just-broadcast transaction reads as pending.
 
-Light-wallet serving uses the admitted store's persisted retention. A missing body in a store that retains transaction bodies returns `NOT_FOUND` with `ARTIFACT_UNAVAILABLE`. If the store omits transaction bodies, Zinder looks up the transaction's canonical location and reads the body as [Verified transaction bytes](#verified-transaction-bytes) describes. A digest mismatch returns `DATA_LOSS`. A transaction absent from the captured canonical view goes through the ingest mempool lookup after a served-tip check when the store omits transaction bodies. A recovery read verifies the forwarding node against the fresh tip before it reports absence.
+Light-wallet serving uses the admitted store's persisted retention. A missing body in a store that retains transaction bodies returns `NOT_FOUND` with `ARTIFACT_UNAVAILABLE`. If the store omits transaction bodies, Zinder looks up the transaction's canonical location and reads the body as [Verified transaction bytes](#verified-transaction-bytes) describes. A digest mismatch returns `DATA_LOSS`. A transaction absent from the captured canonical view goes through the same mempool lookup with no node call, whatever the store retains, so a pending transaction or an absence still answers while the node is down. A recovery read reports absence from the fresh canonical view without calling the node.
 
 In wallet and light-wallet serving, an initial lookup or recovery read that finds the canonical location and then runs out of time reading the forwarded body returns `TRANSACTION_BODY_UNAVAILABLE` with retry pushback.
 
@@ -605,7 +605,7 @@ A timed-out `SendTransaction` may already have reached the node. Check transacti
 | `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState` | 9 s unary limit for local reads | 10 s unary in Zingo, Edge, legacy ZODL Android, and the OHTTP gateway. 30 s in Slipstream |
 | `GetBlock`, `GetBlockNullifiers` | Up to 3 s for tip catch-up within the 9 s unary limit | Same unary budgets |
 | `GetTreeState` | Up to 3 s for tip catch-up. RocksDB allows up to 2 s for replay admission by default. PostgreSQL allows up to 2 s for preparation admission, then reads storage and allows a fresh 2 s for hashing admission. `compat.tree_state_replay_wait_ms` controls each admission wait. All stages share the 9 s unary limit or the earlier deadline derived from `grpc-timeout`. If that deadline expires first, the listener returns `UNAVAILABLE` with `lightwalletd unary response budget expired` | Same unary budgets |
-| `GetTransaction` | Up to 8 s for forwarded-read admission, up to 8 s for the mempool lookup (including up to 5 s for PostgreSQL tip certification), and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
+| `GetTransaction` | Up to 8 s for forwarded-read admission of a mined body the store omits, up to 8 s for the mempool lookup (including up to 5 s for PostgreSQL tip certification), and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
 | `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | Same unary budgets |
 | `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | Same unary budgets |
 | `Ping` | Requested sleep within the 9 s unary limit, when enabled | Same unary budgets |

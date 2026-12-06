@@ -737,83 +737,134 @@ async fn history_floor_miss_still_reports_a_pending_transaction() -> eyre::Resul
     Ok(())
 }
 
-/// A store without transaction bodies verifies its node before the mempool.
+/// A store without transaction bodies answers a canonical miss from the
+/// mempool and never calls its node.
 ///
-/// A node that is down never yields an absence, and an epoch-pinned lookup
-/// stays a canonical read that never calls the node.
+/// A pending hit and a same-epoch absence answer the same whether the node is
+/// unreachable, behind the served tip, or on another chain, and an
+/// epoch-pinned lookup stays a canonical read.
 #[tokio::test]
-async fn lean_wallet_transaction_miss_verifies_the_forwarding_node_before_the_mempool()
--> eyre::Result<()> {
+async fn lean_wallet_transaction_miss_answers_from_the_mempool_without_the_node() -> eyre::Result<()>
+{
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(1);
-    let tip = chain
-        .blocks()
-        .last()
-        .ok_or_else(|| eyre!("missing fixture tip"))?;
     let schedule = one_upgrade_per_height()?;
     let mut store_fixture = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
-    let node = verifiable_node(&schedule, tip.hash)?;
     let (canonical, wallet) = store_fixture.take_readers()?;
     let pair = Arc::new(WalletServingReadPair::new(
         Arc::new(RocksDbCanonicalReader::new(canonical)?),
         Arc::new(RocksDbWalletReader::new(wallet)),
     )?);
     let chain_epoch = pair.chain_epoch();
-    let ingest_control = StaticIngestControl::new();
+    let ingest_control = StaticIngestControl::new()
+        .with_mempool_transaction_response(in_mempool_status_response(MISS_PENDING, vec![0x04]));
     ingest_control.set_mempool_transaction_miss(
         TransactionAbsence::at_epoch(chain_epoch, true).into_status("not in the test mempool"),
     );
     let mempool = ingest_control.clone();
     let (ingest_control_addr, cancel, server_task) =
         spawn_ingest_control_server(ingest_control).await?;
-    let admitted = AdmittedIngestControl::connect(
-        &format!("http://{ingest_control_addr}"),
-        None,
-        Network::ZcashRegtest,
-    )
-    .await?;
-    let source = zinder_source::ZebraJsonRpcSource::new(
-        Network::ZcashRegtest,
-        node.url(),
-        zinder_source::NodeAuth::None,
-        Duration::from_secs(2),
-    )?;
-    let query = WalletServingQuery::from_admitted_native_serving_pair(
-        WalletServingPairSlot::new(pair),
-        admitted,
-    )
-    .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
-    .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
-    assert!(query.has_verified_cold_tx_source());
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
-    let missing = TransactionId::from_bytes([0x49; 32]);
 
-    // A verified node lets the mempool complete the absence.
-    let absent = transaction_status(&adapter, missing, None).await?;
-    assert_eq!(
-        TransactionAbsence::from_status(&absent)?,
-        Some(TransactionAbsence::at_epoch(chain_epoch, true))
-    );
-    assert_eq!(mempool.mempool_transaction_call_count(), 1);
-
-    // A pinned lookup consults neither the mempool nor the node.
-    drop(node);
-    let pinned = transaction_status(&adapter, missing, Some(chain_epoch.id)).await?;
-    assert_eq!(
-        TransactionAbsence::from_status(&pinned)?,
-        Some(TransactionAbsence::at_epoch(chain_epoch, false))
-    );
-    assert_eq!(mempool.mempool_transaction_call_count(), 1);
-
-    // An unreachable node is `UNAVAILABLE`, and the mempool is not consulted.
-    let unverified = transaction_status(&adapter, missing, None).await?;
-    assert_eq!(unverified.code(), Code::Unavailable, "{unverified:?}");
-    assert_eq!(TransactionAbsence::from_status(&unverified)?, None);
-    assert_eq!(mempool.mempool_transaction_call_count(), 1);
+    let unreachable = JsonRpcTestServer::start([])?;
+    let unreachable_url = unreachable.url();
+    drop(unreachable);
+    let behind =
+        JsonRpcTestServer::start([method("getblockhash")
+            .reply_with(|_| RpcReply::error("block height not in best chain"))])?;
+    let forked = verifiable_node(&schedule, zinder_core::BlockHash::from_bytes([0xdd; 32]))?;
+    for (state, node_url) in [
+        ("unreachable", unreachable_url),
+        ("behind", behind.url()),
+        ("forked", forked.url()),
+    ] {
+        let admitted = AdmittedIngestControl::connect(
+            &format!("http://{ingest_control_addr}"),
+            None,
+            Network::ZcashRegtest,
+        )
+        .await?;
+        let source = zinder_source::ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            node_url,
+            zinder_source::NodeAuth::None,
+            Duration::from_secs(2),
+        )?;
+        let query = WalletServingQuery::from_admitted_native_serving_pair(
+            WalletServingPairSlot::new(Arc::clone(&pair)),
+            admitted,
+        )
+        .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
+        .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
+        assert!(query.has_verified_cold_tx_source());
+        let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+        assert_miss_answers_from_the_mempool(&adapter, &mempool, chain_epoch, state).await?;
+    }
+    assert!(behind.requests()?.is_empty());
+    assert!(forked.requests()?.is_empty());
 
     cancel.cancel();
     server_task.await??;
+    Ok(())
+}
+
+const MISS_PENDING: TransactionId = TransactionId::from_bytes([0x48; 32]);
+const MISS_ABSENT: TransactionId = TransactionId::from_bytes([0x49; 32]);
+
+/// Asserts that `adapter` answers [`MISS_PENDING`] and [`MISS_ABSENT`] from
+/// the mempool at `chain_epoch`, and a pinned lookup from the canonical view.
+async fn assert_miss_answers_from_the_mempool<Q>(
+    adapter: &WalletQueryGrpcAdapter<Q>,
+    mempool: &StaticIngestControl,
+    chain_epoch: ChainEpoch,
+    state: &str,
+) -> eyre::Result<()>
+where
+    WalletQueryGrpcAdapter<Q>: WalletQueryService,
+{
+    let (pending, missing) = (MISS_PENDING, MISS_ABSENT);
+    let calls = mempool.mempool_transaction_call_count();
+
+    let found = WalletQueryService::transaction(
+        adapter,
+        Request::new(wallet::TransactionRequest {
+            transaction_id: encode_rpc_transaction_id_hex(pending),
+            at_epoch_id: None,
+        }),
+    )
+    .await?
+    .into_inner();
+    assert_eq!(
+        in_mempool_transaction_id(&found),
+        Some(encode_rpc_transaction_id_hex(pending).as_str()),
+        "{state}"
+    );
+    let absent = transaction_status(adapter, missing, None).await?;
+    assert_eq!(
+        TransactionAbsence::from_status(&absent)?,
+        Some(TransactionAbsence::at_epoch(chain_epoch, true)),
+        "{state}: {absent:?}"
+    );
+    assert_eq!(
+        mempool.mempool_transaction_call_count(),
+        calls + 2,
+        "{state}"
+    );
+
+    // A pinned lookup consults neither the mempool nor the node.
+    let pinned = transaction_status(adapter, missing, Some(chain_epoch.id)).await?;
+    assert_eq!(
+        TransactionAbsence::from_status(&pinned)?,
+        Some(TransactionAbsence::at_epoch(chain_epoch, false)),
+        "{state}"
+    );
+    assert_eq!(
+        mempool.mempool_transaction_call_count(),
+        calls + 2,
+        "{state}"
+    );
     Ok(())
 }
 
@@ -974,11 +1025,12 @@ fn verifiable_node_with_storage(
     ])
 }
 
-/// An unpinned lookup below the history floor of a lean store verifies the
-/// forwarding node first, so a stopped node is `UNAVAILABLE` and the mempool
-/// is never consulted.
+/// An unpinned lookup below the history floor of a lean store consults the
+/// mempool without its node, so a stopped node leaves the history-floor
+/// answer intact.
 #[tokio::test]
-async fn lean_wallet_history_floor_miss_verifies_the_forwarding_node_first() -> eyre::Result<()> {
+async fn lean_wallet_history_floor_miss_consults_the_mempool_without_the_node() -> eyre::Result<()>
+{
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(3);
@@ -1022,11 +1074,18 @@ async fn lean_wallet_history_floor_miss_verifies_the_forwarding_node_first() -> 
     .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
     let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
     let unknown = TransactionId::from_bytes([0x4a; 32]);
+    let chain_epoch_id = visible_chain_epoch(&adapter).await?.id;
 
     drop(node);
-    let unverified = transaction_status(&adapter, unknown, None).await?;
-    assert_eq!(unverified.code(), Code::Unavailable, "{unverified:?}");
-    assert_eq!(mempool.mempool_transaction_call_count(), 0);
+    let below_floor = transaction_status(&adapter, unknown, None).await?;
+    assert_eq!(mempool.mempool_transaction_call_count(), 1);
+    let pinned = transaction_status(&adapter, unknown, Some(chain_epoch_id)).await?;
+    assert_eq!(mempool.mempool_transaction_call_count(), 1);
+    assert_ne!(below_floor.code(), Code::Unavailable, "{below_floor:?}");
+    assert_eq!(
+        (below_floor.code(), below_floor.message()),
+        (pinned.code(), pinned.message())
+    );
 
     cancel.cancel();
     server_task.await??;

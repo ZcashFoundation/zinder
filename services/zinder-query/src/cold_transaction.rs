@@ -10,7 +10,7 @@ use zinder_source::ZebraJsonRpcSource;
 
 use crate::{
     CanonicalReader, ForwardedReadKind, ForwardedReadLimit, MinedTransactionDigest, QueryError,
-    node_broadcast::{AdmittedTipCheck, LightWalletNodeVerification, VerificationTarget},
+    node_broadcast::{LightWalletNodeVerification, VerificationTarget},
 };
 
 /// Reads mined transaction bytes the store omits from the primary node,
@@ -87,36 +87,6 @@ impl ColdTransactionSource {
         archive
     }
 
-    /// Verifies the node against the served schedule and tip of `reader`, so
-    /// a caller that consults live state after a canonical miss knows the
-    /// node follows the served chain.
-    ///
-    /// Schedule and capability checks use the readiness view; the foreground
-    /// served-tip check takes one `Transaction` slot of `reads` inside its
-    /// shared tip check.
-    pub(crate) async fn verify_served_tip(
-        &self,
-        reader: &dyn CanonicalReader,
-    ) -> Result<(), QueryError> {
-        let deadline = self.reads.deadline();
-        let target = VerificationTarget::from_canonical(reader).map_err(QueryError::Node)?;
-        self.verification
-            .verify_schedule_and_capabilities(&self.node, &target)
-            .await
-            .map_err(QueryError::Node)?;
-        self.verification
-            .verify_served_tip_admitted(
-                &self.node,
-                &target,
-                AdmittedTipCheck {
-                    limit: &self.reads,
-                    kind: ForwardedReadKind::Transaction,
-                    deadline,
-                },
-            )
-            .await
-    }
-
     /// Returns the cached verified bytes of `mined` without contacting the node.
     pub(crate) fn cached(&self, mined: &MinedTransactionDigest) -> Option<std::sync::Arc<[u8]>> {
         self.reads.cached_transaction(mined)
@@ -170,6 +140,7 @@ impl ColdTransactionSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node_broadcast::AdmittedTipCheck;
 
     use std::{sync::Arc, time::Duration};
 
@@ -734,8 +705,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canonical_miss_tip_check_waits_for_the_forwarding_budget_and_coalesces() -> Result<()>
-    {
+    async fn admitted_tip_check_waits_for_the_forwarding_budget_and_coalesces() -> Result<()> {
         let (_store, reader, schedule) = cold_fetch_fixture()?;
         let tip = reader.event_fence().visible_tip();
         let mined_loc = TransactionLocation {
@@ -780,7 +750,18 @@ mod tests {
         );
         assert!(node.requests_for("getblockhash")?.is_empty());
 
-        let refused = source.verify_served_tip(reader.as_ref()).await;
+        let check = || {
+            source.verification.holds_block_admitted(
+                &source.node,
+                tip,
+                AdmittedTipCheck {
+                    limit: &limit,
+                    kind: ForwardedReadKind::Transaction,
+                    deadline: limit.deadline(),
+                },
+            )
+        };
+        let refused = check().await;
         assert!(
             matches!(
                 refused,
@@ -793,7 +774,7 @@ mod tests {
         );
         assert!(
             node.requests_for("getblockhash")?.is_empty(),
-            "canonical-miss tip check bypassed the forwarding budget"
+            "admitted tip check bypassed the forwarding budget"
         );
 
         let (released, ready) = &*gate;
@@ -801,12 +782,8 @@ mod tests {
         ready.notify_all();
         assert_eq!(mined_task.await??, [0x55]);
 
-        let (a, b) = tokio::join!(
-            source.verify_served_tip(reader.as_ref()),
-            source.verify_served_tip(reader.as_ref()),
-        );
-        a?;
-        b?;
+        let (a, b) = tokio::join!(check(), check());
+        assert!(a? && b?);
         assert_eq!(node.requests_for("getblockhash")?.len(), 1);
         assert_eq!(
             limit.node_call_counts(ForwardedReadKind::Transaction),

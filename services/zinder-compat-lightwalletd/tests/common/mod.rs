@@ -169,13 +169,6 @@ macro_rules! delegate_wallet_query_api {
                     .await
             }
 
-            async fn verify_forwarding_node(
-                &self,
-                at_epoch_id: Option<zinder_core::ChainEpochId>,
-            ) -> Result<(), zinder_query::QueryError> {
-                self.$field.verify_forwarding_node(at_epoch_id).await
-            }
-
             async fn transparent_addresses_unspent_outputs(
                 &self,
                 addresses: Vec<zinder_core::TransparentAddressScriptHash>,

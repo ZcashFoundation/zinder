@@ -1615,28 +1615,6 @@ where
         .await
     }
 
-    async fn verify_forwarding_node(
-        &self,
-        at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<(), QueryError> {
-        let Some(source) = &self.cold_transactions else {
-            return Ok(());
-        };
-        serving_read::run(
-            "verify_forwarding_node",
-            self.pin(at_epoch_id),
-            move |pair| async move {
-                Self::chain_epoch(&pair, at_epoch_id)?;
-                tokio::select! {
-                    biased;
-                    () = pair.reads_revoked() => Err(pair.revoked_read_error()),
-                    verified = source.verify_served_tip(pair.canonical()) => verified,
-                }
-            },
-        )
-        .await
-    }
-
     async fn transparent_addresses_unspent_outputs(
         &self,
         mut addresses: Vec<TransparentAddressScriptHash>,

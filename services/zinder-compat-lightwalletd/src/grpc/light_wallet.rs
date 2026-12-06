@@ -293,19 +293,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
                     height,
                 })
             }
-            ForwardedTransactionEvidence::Missing(miss) => {
-                super::verify_transaction_miss_before(
-                    deadline,
-                    self.query_api.query.verify_admitted_node(
-                        &view.target,
-                        reads,
-                        ForwardedReadKind::Transaction,
-                        reads.deadline().min(deadline),
-                    ),
-                )
-                .await?;
-                CanonicalTransactionRead::Missing(miss)
-            }
+            ForwardedTransactionEvidence::Missing(miss) => CanonicalTransactionRead::Missing(miss),
         };
         Ok(Some(resolved))
     }
