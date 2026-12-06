@@ -573,10 +573,6 @@ where
             Err(error @ QueryError::CanonicalHistoryUnavailable { .. })
                 if at_epoch_id.is_none() =>
             {
-                self.query_api
-                    .verify_forwarding_node(None)
-                    .await
-                    .map_err(query_status)?;
                 let client = self.ingest_control_client()?;
                 return mempool_transaction_below_history_floor(
                     client,
@@ -595,10 +591,6 @@ where
                 .into_status(TRANSACTION_NOT_FOUND_IN_CHAIN));
         }
 
-        self.query_api
-            .verify_forwarding_node(Some(chain_epoch.id))
-            .await
-            .map_err(query_status)?;
         let client = self.ingest_control_client()?;
         mempool_transaction_after_canonical_miss(client, transaction_id, chain_epoch)
             .await

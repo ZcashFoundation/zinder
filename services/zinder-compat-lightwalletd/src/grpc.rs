@@ -1236,15 +1236,6 @@ where
             CanonicalTransactionRead::Found(transaction) => return Ok(transaction),
             CanonicalTransactionRead::Missing(miss) => miss,
         };
-
-        // A store without transaction bodies verifies its forwarding node
-        // against the captured tip before the mempool answers or an absence
-        // is reported.
-        verify_transaction_miss_before(
-            deadline,
-            adapter.query_api.verify_forwarding_node(Some(at_epoch_id)),
-        )
-        .await?;
         adapter
             .pending_transaction(transaction_id, canonical_miss, deadline, |writer_epoch| {
                 adapter.recover_transaction(
@@ -1266,20 +1257,7 @@ where
                             Err(QueryError::CanonicalTransactionReadTimedOut) => return Ok(None),
                             other => other,
                         };
-                        let read = wallet_canonical_transaction(lookup, at_epoch_id)?;
-                        if matches!(
-                            read,
-                            CanonicalTransactionRead::Missing(
-                                CanonicalTransactionMiss::NotInChain { .. }
-                            )
-                        ) {
-                            verify_transaction_miss_before(
-                                deadline,
-                                adapter.query_api.verify_forwarding_node(Some(at_epoch_id)),
-                            )
-                            .await?;
-                        }
-                        Ok(Some(read))
+                        wallet_canonical_transaction(lookup, at_epoch_id).map(Some)
                     },
                 )
             })
@@ -2675,21 +2653,6 @@ fn canonical_transaction_timeout() -> Status {
     RetryPushback::Backoff.apply(Status::unavailable(
         "canonical transaction lookup timed out",
     ))
-}
-
-async fn verify_transaction_miss_before<T>(
-    deadline: TokioInstant,
-    verify: impl Future<Output = Result<T, QueryError>>,
-) -> Result<(), Status> {
-    timeout_at(deadline, verify)
-        .await
-        .map_err(|_| {
-            RetryPushback::Backoff.apply(Status::unavailable(
-                "verifying the forwarding node against the served tip timed out",
-            ))
-        })?
-        .map(|_| ())
-        .map_err(|error| forwarded_read_status(&error))
 }
 
 /// Maps a read that may be forwarded to the node to the lightwalletd status.

@@ -1455,28 +1455,6 @@ impl LightWalletNodeVerification {
         }
     }
 
-    /// Verifies that the node's best chain holds the served tip of `target`,
-    /// charging one `check.kind` slot of `check.limit` inside the shared tip
-    /// check.
-    pub(crate) async fn verify_served_tip_admitted<Source>(
-        &self,
-        source: &Source,
-        target: &VerificationTarget,
-        check: AdmittedTipCheck<'_>,
-    ) -> Result<(), crate::QueryError>
-    where
-        Source: BroadcastNodeProbe + Clone,
-    {
-        if self
-            .holds_block_admitted(source, target.fence.visible_tip(), check)
-            .await?
-        {
-            Ok(())
-        } else {
-            Err(crate::QueryError::Node(served_tip_mismatch()))
-        }
-    }
-
     /// Returns whether the node's best chain holds `block`, sharing one
     /// `getblockhash` call with concurrent callers asking about the same
     /// block. The answer is not kept after the call returns.

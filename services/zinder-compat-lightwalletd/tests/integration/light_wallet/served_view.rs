@@ -214,21 +214,6 @@ fn utxo_request() -> Request<lightwalletd::GetAddressUtxosArg> {
     })
 }
 
-fn node_unavailable(answer: Result<impl Sized, Status>) -> Result<()> {
-    let status = answer
-        .err()
-        .ok_or_else(|| eyre!("expected UNAVAILABLE, got an answer"))?;
-    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
-    assert_eq!(
-        status
-            .get_error_details()
-            .error_info()
-            .map(|detail| detail.reason.as_str()),
-        Some("NODE_UNAVAILABLE")
-    );
-    Ok(())
-}
-
 pub(super) fn served_tip_mismatch(answer: Result<impl Sized, Status>) -> Result<()> {
     let status = answer
         .err()
@@ -444,10 +429,25 @@ async fn a_node_on_another_chain_at_the_served_height_answers_only_self_attested
         .await?
         .into_inner();
     assert_eq!((mined.height, mined.data), (1, vec![0x55]));
+    // A transaction the served view does not mine is absent from it, and
+    // the node on another chain is never asked.
     let missing = TransactionId::from_bytes([3; 32]);
     for id in [ABOVE, missing] {
-        node_unavailable(fixture.adapter.get_transaction(transaction(id)).await)?;
+        let absent = fixture
+            .adapter
+            .get_transaction(transaction(id))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("served a transaction the view does not mine"))?;
+        assert_eq!(absent.code(), Code::NotFound, "{absent:?}");
     }
+    assert!(
+        fixture
+            .node
+            .requests_for("getrawtransaction")?
+            .iter()
+            .all(|read| read.params[0] == encode_rpc_transaction_id_hex(SERVED))
+    );
     // The node attests its own tip with every unspent-output page, and the
     // history page request checks the served tip before it asks.
     address_state_unavailable(&fixture).await?;

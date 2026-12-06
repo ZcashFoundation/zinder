@@ -417,8 +417,7 @@ async fn a_forwarded_transaction_that_waits_past_the_wait_is_unavailable() -> Re
 }
 
 #[tokio::test]
-async fn canonical_miss_get_transaction_charges_the_forwarding_budget_before_tip_check()
--> Result<()> {
+async fn a_canonical_miss_answers_while_every_forwarding_slot_is_held() -> Result<()> {
     let reads = zinder_query::ForwardedReadLimit::new(zinder_query::ForwardedReadConfig::resolve(
         Some(1),
         Some(50),
@@ -436,16 +435,16 @@ async fn canonical_miss_get_transaction_charges_the_forwarding_budget_before_tip
     });
     gate.wait_for_entered(1).await?;
 
-    let refused = fixture
+    let absent = fixture
         .adapter
         .get_transaction(transaction(TransactionId::from_bytes([0x99; 32])))
         .await
         .err()
-        .ok_or_else(|| eyre!("canonical miss bypassed the one-slot forwarding budget"))?;
-    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        .ok_or_else(|| eyre!("an absent transaction was found"))?;
+    assert_eq!(absent.code(), Code::NotFound, "{absent:?}");
     assert!(
         fixture.node.requests_for("getblockhash")?.is_empty(),
-        "getblockhash ran while the sole forwarding slot was held"
+        "a canonical miss called the node"
     );
 
     gate.open();
@@ -656,9 +655,17 @@ async fn get_transaction_without_retention_reads_node_bytes_only_for_the_served_
     );
     assert_eq!(fixture.node.requests_for("getrawtransaction")?.len(), 3);
     drop(fixture.node);
-    node_unavailable(&refusal(
-        adapter.get_transaction(transaction(missing)).await,
-    )?);
+    // Without its node, the reader still answers a pending transaction and
+    // a canonical absence.
+    let reply = adapter
+        .get_transaction(transaction(pending.transaction_id()))
+        .await?
+        .into_inner();
+    assert_eq!((reply.height, reply.data), (0, vec![0x22]));
+    assert_eq!(
+        refusal(fixture.adapter.get_transaction(transaction(missing)).await)?.code(),
+        Code::NotFound
+    );
     control.shutdown().await?;
     Ok(())
 }
@@ -1035,7 +1042,6 @@ async fn forwarding_rechecks_the_captured_tip_and_recovers_after_a_fork() -> Res
                 initial.hash
             )))),
             method("getblockhash").reply(RpcReply::result(json!("fe".repeat(32)))),
-            method("getblockhash").reply(RpcReply::result(json!("fe".repeat(32)))),
             method("getblockhash").reply(RpcReply::result(json!(encode_rpc_block_hash_hex(
                 next.hash
             )))),
@@ -1062,13 +1068,15 @@ async fn forwarding_rechecks_the_captured_tip_and_recovers_after_a_fork() -> Res
             .err()
             .ok_or_else(|| eyre!("expected an RPC refusal"))?,
     );
-    node_unavailable(
-        &fixture
+    // A canonical miss answers from the served view and makes no node call.
+    assert_eq!(
+        fixture
             .adapter
             .get_transaction(transaction(TransactionId::from_bytes([1; 32])))
             .await
             .err()
-            .ok_or_else(|| eyre!("expected an RPC refusal"))?,
+            .map(|status| status.code()),
+        Some(Code::NotFound)
     );
     assert!(fixture.node.requests_for("getrawtransaction")?.is_empty());
     assert_eq!(fixture.node.requests_for("sendrawtransaction")?.len(), 1);
@@ -1080,7 +1088,7 @@ async fn forwarding_rechecks_the_captured_tip_and_recovers_after_a_fork() -> Res
             .into_iter()
             .map(|request| request.params)
             .collect::<Vec<_>>(),
-        [json!([12]), json!([13]), json!([13]), json!([13])],
+        [json!([12]), json!([13]), json!([13])],
     );
     // Failed tip checks leave the schedule verification in force.
     assert_eq!(fixture.node.requests_for("rpc.discover")?.len(), 1);
@@ -1424,7 +1432,7 @@ async fn verification_lookup_and_submission_leave_generations_recyclable() -> Re
     assert_unleased_during(
         &fixture,
         "getblockhash",
-        fixture.adapter.get_transaction(transaction(id)),
+        fixture.adapter.send_transaction(send()),
     )
     .await?;
     let (fixture, _) = mined_without_retention(id, Duration::from_secs(2), |_| {
@@ -2009,41 +2017,113 @@ async fn lean_wallet_verifies_and_caches_mined_bytes_without_forwarding_address_
     Ok(())
 }
 
-/// A lean `wallet` miss verifies its node before the mempool answers.
+/// A `GetTransaction` miss answers from the mempool and never calls the node.
 ///
-/// An unreachable or skewed node is `UNAVAILABLE`. A store that retains
-/// bodies consults the mempool without the node.
+/// A pending hit and a same-epoch absence answer the same on the lean
+/// `wallet` and `light-wallet` readers, with or without retained bodies,
+/// whether the node is unreachable, behind the served tip, or on another
+/// chain.
 #[tokio::test]
-async fn lean_wallet_miss_verifies_the_node_before_the_mempool_and_retained_bodies_do_not()
--> Result<()> {
+async fn get_transaction_miss_answers_from_the_mempool_without_the_node() -> Result<()> {
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     for retention in [RawBlobRetention::None, RawBlobRetention::All] {
-        assert_miss_behavior(retention, &control).await?;
+        for node in [MissNode::Unreachable, MissNode::Behind, MissNode::Forked] {
+            assert_miss_behavior(retention, node, &control).await?;
+        }
     }
     control.shutdown().await?;
     Ok(())
 }
 
+/// The forwarding node a miss test serves with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MissNode {
+    /// The node stops before any lookup.
+    Unreachable,
+    /// The node's best chain does not reach the served tip.
+    Behind,
+    /// The node holds another block at the served tip height.
+    Forked,
+}
+
+impl MissNode {
+    /// Node replies that make the next served-tip check fail as this state.
+    fn tip_replies(self) -> Vec<zinder_testkit::JsonRpcStub> {
+        match self {
+            Self::Unreachable => Vec::new(),
+            Self::Behind => vec![
+                method("getblockhash").reply(RpcReply::error("block height not in best chain")),
+            ],
+            Self::Forked => {
+                vec![method("getblockhash").reply(RpcReply::result(json!("dd".repeat(32))))]
+            }
+        }
+    }
+}
+
 async fn assert_miss_behavior(
     retention: RawBlobRetention,
+    node_state: MissNode,
     control: &IngestControlFixture,
 ) -> Result<()> {
     let schedule = super::one_upgrade_per_height()?;
     let tip = super::served_tip(1)?;
-    let pending_id = TransactionId::from_bytes([0x22; 32]);
-    let missing = TransactionId::from_bytes([0x33; 32]);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(retention)
         .extend_blocks(1);
     let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
-    let node = super::verifiable_node(&schedule, tip.hash, [])?;
+    let node = super::verifiable_node(&schedule, tip.hash, node_state.tip_replies())?;
     let query = lean_wallet_query(&mut store, &node)?
         .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
-    let lean = retention == RawBlobRetention::None;
-    assert_eq!(query.has_verified_cold_tx_source(), lean);
-    let epoch = zinder_query::WalletQueryApi::visible_tip_block(&query, None)
+    assert_eq!(
+        query.has_verified_cold_tx_source(),
+        retention == RawBlobRetention::None
+    );
+    let wallet_epoch = zinder_query::WalletQueryApi::visible_tip_block(&query, None)
         .await?
         .chain_epoch;
+    let wallet = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
+    let light = Fixture::from_chain(
+        &chain,
+        &schedule,
+        node_state.tip_replies(),
+        Duration::from_secs(2),
+    )?;
+    let light_epoch = light.slot.capture().chain_epoch();
+    let (light_adapter, light_node) = (light.adapter.clone(), light.node);
+    let live_nodes = if node_state == MissNode::Unreachable {
+        drop((node, light_node));
+        Vec::new()
+    } else {
+        vec![node, light_node]
+    };
+
+    assert_mempool_answers(control, &wallet, wallet_epoch, node_state).await?;
+    assert_mempool_answers(control, &light_adapter, light_epoch, node_state).await?;
+    for node in live_nodes {
+        let calls = node.requests()?;
+        assert!(
+            calls.is_empty(),
+            "{retention:?} {node_state:?}: a miss called the node: {calls:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Asserts that `adapter` answers a pending hit and a same-epoch absence from
+/// the mempool, and an absence without a mempool surface as `NOT_FOUND`.
+async fn assert_mempool_answers<QueryApi>(
+    control: &IngestControlFixture,
+    adapter: &LightwalletdGrpcAdapter<QueryApi>,
+    epoch: zinder_core::ChainEpoch,
+    node_state: MissNode,
+) -> Result<()>
+where
+    LightwalletdGrpcAdapter<QueryApi>:
+        lightwalletd::compact_tx_streamer_server::CompactTxStreamer + Clone,
+{
+    let pending_id = TransactionId::from_bytes([0x22; 32]);
+    let missing = TransactionId::from_bytes([0x33; 32]);
     let pending = MempoolEntry::new(
         pending_id,
         None,
@@ -2055,85 +2135,38 @@ async fn assert_miss_behavior(
         },
     )?;
     control.set_mempool_entries(std::slice::from_ref(&pending));
-    // The fixture's mempool answers at an epoch of its own, so an absence
-    // is read from an adapter without a mempool surface.
-    let bare = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query.clone())?;
-    let adapter = bare
-        .clone()
-        .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(
-            control.endpoint().to_owned(),
-        )));
+    control.set_mempool_transaction_error(None);
+    let with_mempool =
+        adapter
+            .clone()
+            .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(
+                control.endpoint().to_owned(),
+            )));
 
-    let reply = adapter
+    let reply = with_mempool
         .get_transaction(transaction(pending_id))
         .await?
         .into_inner();
-    assert_eq!((reply.height, reply.data), (0, vec![0x22]));
-    let status = bare
-        .get_transaction(transaction(missing))
-        .await
-        .err()
-        .ok_or_else(|| eyre!("an absent transaction was found"))?;
-    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(
+        (reply.height, reply.data),
+        (0, vec![0x22]),
+        "{node_state:?}"
+    );
 
-    let skewed_result = skewed_pending_lookup(&chain, control, pending_id).await;
-
-    drop(node);
-    let outage = [
-        adapter.get_transaction(transaction(pending_id)).await,
-        bare.get_transaction(transaction(missing)).await,
-    ];
-    if lean {
-        assert_eq!(
-            skewed_result.err().map(|status| status.code()),
-            Some(Code::Unavailable)
-        );
-        for answer in outage {
-            node_unavailable(
-                &answer
-                    .err()
-                    .ok_or_else(|| eyre!("a stopped node answered"))?,
-            );
-        }
-    } else {
-        assert!(skewed_result.is_ok());
-        assert_eq!(
-            outage[0].as_ref().ok().map(|reply| reply.get_ref().height),
-            Some(0)
-        );
-        assert_eq!(
-            outage[1].as_ref().err().map(Status::code),
-            Some(Code::NotFound)
-        );
+    control.set_mempool_transaction_error(Some(
+        TransactionAbsence::at_epoch(epoch, true).into_status("not in the mempool"),
+    ));
+    for status in [
+        with_mempool.get_transaction(transaction(missing)).await,
+        adapter.get_transaction(transaction(missing)).await,
+    ] {
+        let status = status
+            .err()
+            .ok_or_else(|| eyre!("an absent transaction was found"))?;
+        assert_eq!(status.code(), Code::NotFound, "{node_state:?}: {status:?}");
     }
+    control.set_mempool_transaction_error(None);
     Ok(())
-}
-
-/// Looks up a pending transaction through a node that sits on another tip
-/// than the served one.
-async fn skewed_pending_lookup(
-    chain: &ChainFixture,
-    control: &IngestControlFixture,
-    pending_id: TransactionId,
-) -> Result<lightwalletd::RawTransaction, Status> {
-    let schedule =
-        super::one_upgrade_per_height().map_err(|error| Status::internal(error.to_string()))?;
-    let skewed_tip = super::served_tip(2).map_err(|error| Status::internal(error.to_string()))?;
-    let internal = |error: eyre::Report| Status::internal(error.to_string());
-    let skewed = super::verifiable_node(&schedule, skewed_tip.hash, []).map_err(internal)?;
-    let mut store = WalletServingStoreFixture::from_chain(chain, &schedule)
-        .map_err(|error| Status::internal(error.to_string()))?;
-    let query = lean_wallet_query(&mut store, &skewed)
-        .map_err(internal)?
-        .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
-    LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)
-        .map_err(|error| Status::internal(error.to_string()))?
-        .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(
-            control.endpoint().to_owned(),
-        )))
-        .get_transaction(transaction(pending_id))
-        .await
-        .map(tonic::Response::into_inner)
 }
 
 #[tokio::test]

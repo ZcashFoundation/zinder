@@ -394,23 +394,6 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         ))
     }
 
-    /// Verifies the node that supplies this query's transaction bytes against
-    /// the served tip of `at_epoch_id`, or of the current epoch when `None`.
-    ///
-    /// A caller consults the live mempool after a canonical miss only once
-    /// this succeeds, so a lookup never reports a pending answer or an
-    /// absence while the forwarding node is unreachable, behind the served
-    /// tip, or on a different chain from the served tip. A node that holds
-    /// the served tip on its best chain passes even when it has mined further.
-    /// A query whose store retains transaction bodies, or that
-    /// has no forwarding node, has nothing to verify and succeeds.
-    async fn verify_forwarding_node(
-        &self,
-        _at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<(), QueryError> {
-        Ok(())
-    }
-
     /// Streams unspent transparent outputs at one pinned chain epoch across a
     /// bounded list of addresses.
     ///
