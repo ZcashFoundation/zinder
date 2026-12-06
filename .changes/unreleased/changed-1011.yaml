@@ -1,0 +1,7 @@
+kind: changed
+body: A `GetTransaction` lookup for a transaction the served chain does not hold no longer calls the node, on lean `wallet` and `light-wallet` compatibility serving and on native `WalletQuery.Transaction`. The live mempool answers it, as it already did for stores that retain transaction bodies, so a miss no longer pays a round trip to a remote node, takes no forwarded-read slot, and still returns a pending transaction or `NOT_FOUND` while the node is down. A reader whose node follows a different chain from the writer's node now reports a served-view absence as `NOT_FOUND` instead of `UNAVAILABLE`.
+time: 2026-12-06T21:33:05.047197744Z
+custom:
+    Bump: patch
+    PR: "1011"
+    Upgrade: compatible
