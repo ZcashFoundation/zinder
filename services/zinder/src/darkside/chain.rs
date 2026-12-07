@@ -3,11 +3,6 @@ use std::sync::Arc;
 use prost::Message;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
-use zebra_chain::{
-    block::{Block, Hash, Header},
-    serialization::{ZcashDeserializeInto as _, ZcashSerialize as _},
-    transaction::{Hash as TxHash, Transaction},
-};
 use zinder_core::{
     BlockHash, CompactShieldedAction, CompactTransactionData, TransactionId,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
@@ -16,6 +11,10 @@ use zinder_ingest::compact_transaction_data;
 use zinder_proto::compat::lightwalletd::{
     BlockId, ChainMetadata, CompactBlock, CompactOrchardAction, CompactSaplingOutput,
     CompactSaplingSpend, CompactTx, CompactTxIn, DarksideMetaState, RawTransaction, TxOut,
+};
+use zinder_source::decode::{
+    DecodeError, DecodedBlockHeader, DecodedTransaction, decode_block_without_merkle_check,
+    decode_transaction, transaction_merkle_root,
 };
 
 pub(super) const MAX_RAW_BYTES: usize = 2 * 1024 * 1024;
@@ -37,18 +36,13 @@ impl FixtureTx {
                 "transaction exceeds the fixture size limit",
             ));
         }
-        let mut unread = bytes.as_slice();
-        let tx: Transaction = (&mut unread)
-            .zcash_deserialize_into()
-            .map_err(|error| Status::invalid_argument(format!("invalid transaction: {error}")))?;
-        if !unread.is_empty() {
-            return Err(Status::invalid_argument("trailing bytes after transaction"));
-        }
+        let tx =
+            decode_transaction(&bytes).map_err(|error| invalid_fixture(&error, "transaction"))?;
         Self::from_transaction(&tx, bytes)
     }
 
-    fn from_transaction(tx: &Transaction, bytes: Vec<u8>) -> Result<Self, Status> {
-        let id = TransactionId::from_bytes(tx.hash().0);
+    fn from_transaction(tx: &DecodedTransaction, bytes: Vec<u8>) -> Result<Self, Status> {
+        let id = tx.transaction_id();
         let scan = compact_transaction_data(tx).map_err(|error| {
             Status::invalid_argument(format!("invalid compact transaction: {error}"))
         })?;
@@ -138,7 +132,7 @@ fn action_message(action: &CompactShieldedAction) -> CompactOrchardAction {
 
 #[derive(Clone)]
 enum BlockTemplate {
-    Serialized(Box<Header>),
+    Serialized(DecodedBlockHeader),
     Synthetic(i32),
 }
 
@@ -178,28 +172,24 @@ impl FixtureBlock {
 
     pub(super) fn parse(hex_block: &str) -> Result<Self, Status> {
         let bytes = decode_fixture(hex_block)?;
-        let mut unread = bytes.as_slice();
-        let block: Block = (&mut unread)
-            .zcash_deserialize_into()
-            .map_err(|error| Status::invalid_argument(format!("invalid block: {error}")))?;
-        if !unread.is_empty() {
-            return Err(Status::invalid_argument("trailing bytes after block"));
-        }
+        // Hand-built fixture blocks need not commit to their transactions.
+        let block = decode_block_without_merkle_check(&bytes)
+            .map_err(|error| invalid_fixture(&error, "block"))?;
         let height = block
             .coinbase_height()
             .ok_or_else(|| Status::invalid_argument("block lacks a coinbase height"))?;
-        let time = u32::try_from(block.header.time.timestamp())
+        let time = u32::try_from(block.header().time())
             .map_err(|_| Status::invalid_argument("block timestamp is outside the wire range"))?;
         let mut fixture = Self::new(
-            u64::from(height.0),
-            BlockTemplate::Serialized(Box::new(*block.header)),
+            u64::from(height.value()),
+            BlockTemplate::Serialized(block.header().clone()),
             time,
         );
-        for tx in &block.transactions {
-            let mut raw_tx = Vec::new();
-            tx.zcash_serialize(&mut raw_tx).map_err(|error| {
-                Status::invalid_argument(format!("cannot encode transaction: {error}"))
-            })?;
+        for tx in block.transactions() {
+            let raw_tx = bytes
+                .get(tx.byte_range())
+                .ok_or_else(|| Status::invalid_argument("transaction range leaves the block"))?
+                .to_vec();
             fixture.push_tx(Arc::new(FixtureTx::from_transaction(tx, raw_tx)?))?;
         }
         Ok(fixture)
@@ -220,9 +210,7 @@ impl FixtureBlock {
 
     fn original_parent(&self) -> BlockHash {
         match &self.template {
-            BlockTemplate::Serialized(header) => {
-                BlockHash::from_bytes(header.previous_block_hash.0)
-            }
+            BlockTemplate::Serialized(header) => header.previous_block_hash(),
             BlockTemplate::Synthetic(_) => BlockHash::from_bytes([0; 32]),
         }
     }
@@ -235,16 +223,13 @@ impl FixtureBlock {
         self.parent = parent;
         self.hash = match &self.template {
             BlockTemplate::Serialized(header) => {
-                let mut header = **header;
-                header.previous_block_hash = Hash(encode_internal_block_hash(parent));
-                if self.appended_transactions {
-                    header.merkle_root = self
-                        .transactions
-                        .iter()
-                        .map(|tx| TxHash(encode_internal_transaction_id(tx.id)))
-                        .collect();
-                }
-                BlockHash::from_bytes(header.hash().0)
+                let merkle_root = if self.appended_transactions {
+                    transaction_merkle_root(self.transactions.iter().map(|tx| tx.id))
+                        .unwrap_or_else(|| header.merkle_root())
+                } else {
+                    header.merkle_root()
+                };
+                header.relinked_hash(parent, merkle_root)
             }
             BlockTemplate::Synthetic(nonce) => {
                 let mut hash = Sha256::new();
@@ -313,6 +298,14 @@ fn add_commitments(size: u32, additions: usize) -> Result<u32, Status> {
         .ok()
         .and_then(|additions| size.checked_add(additions))
         .ok_or_else(|| Status::out_of_range("commitment tree size overflow"))
+}
+
+fn invalid_fixture(error: &DecodeError, kind: &str) -> Status {
+    if matches!(error, DecodeError::TrailingBytes { .. }) {
+        Status::invalid_argument(format!("trailing bytes after {kind}"))
+    } else {
+        Status::invalid_argument(format!("invalid {kind}: {error}"))
+    }
 }
 
 pub(super) fn decode_fixture(line: &str) -> Result<Vec<u8>, Status> {
@@ -466,4 +459,34 @@ fn block_index(start: u64, height: u64) -> Result<usize, Status> {
         .and_then(|index| usize::try_from(index).ok())
         .filter(|index| *index < MAX_BLOCKS)
         .ok_or_else(|| Status::out_of_range("height is outside the fixture chain window"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FixtureBlock;
+    use zinder_core::BlockHeight;
+    use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8RegtestChain};
+
+    #[test]
+    fn nu8_blocks_load_as_fixtures_with_their_coinbase_heights() -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        let mut version_7_coinbases = 0;
+        for (height, source_block) in chain.source_blocks().range(NU8_ACTIVATION_HEIGHT..) {
+            let fixture = FixtureBlock::parse(&hex::encode(&source_block.raw_block_bytes))
+                .map_err(|status| eyre::eyre!("block {height:?}: {}", status.message()))?;
+            assert_eq!(fixture.height, u64::from(height.value()));
+            let oracles = chain.oracles(*height);
+            assert_eq!(fixture.transactions.len(), oracles.len());
+            for (transaction, oracle) in fixture.transactions.iter().zip(oracles) {
+                assert_eq!(transaction.id, oracle.transaction_id);
+                assert_eq!(transaction.coinbase, oracle.is_coinbase);
+                if oracle.is_coinbase && oracle.version == 7 {
+                    version_7_coinbases += 1;
+                }
+            }
+        }
+        assert!(version_7_coinbases > 0);
+        assert!(chain.source_blocks().contains_key(&BlockHeight::new(120)));
+        Ok(())
+    }
 }

@@ -4,9 +4,9 @@
 //! public [`MempoolEntry`] consumed by the live `MempoolIndex` and by the
 //! mempool surface RPCs. The translation:
 //!
-//! 1. Parses the raw transaction bytes via `zebra-chain` so the same
-//!    consensus parser used by chain ingestion drives mempool hydration,
-//!    and rejects bytes left after the transaction.
+//! 1. Decodes the raw transaction bytes through `zinder_source::decode`, the
+//!    decoder chain ingestion uses. Every refusal, including bytes left after
+//!    the transaction, fails hydration.
 //! 2. Builds native structured wallet scan data on the ingest write side.
 //! 3. Extracts the transparent outputs and outpoint spends carried by every
 //!    snapshot entry and checked by the index's live-outpoint invariants.
@@ -16,10 +16,11 @@
 //!    consumer reads the entry.
 
 use thiserror::Error;
-use zebra_chain::serialization::{SerializationError, ZcashDeserializeInto};
-use zebra_chain::transaction::Transaction as ZebraTransaction;
 use zinder_core::{AuthDigest, ChainEpoch, MempoolEntry, MempoolObservation, TransactionId};
-use zinder_source::MempoolSourceEntry;
+use zinder_source::{
+    MempoolSourceEntry,
+    decode::{DecodeError, decode_transaction},
+};
 
 use crate::artifact_builder::compact_transaction_data;
 
@@ -27,12 +28,13 @@ use crate::artifact_builder::compact_transaction_data;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum MempoolEntryBuildError {
-    /// Raw transaction bytes did not parse as a Zcash transaction.
-    #[error("mempool transaction parse failed: {source}")]
-    TransactionParseFailed {
-        /// Underlying parse error.
+    /// The decoder refused the bytes, such as a malformed, truncated, or
+    /// empty payload, or bytes after the transaction.
+    #[error("mempool transaction bytes do not decode: {source}")]
+    TransactionDecodeFailed {
+        /// The decoder's refusal.
         #[source]
-        source: zebra_chain::serialization::SerializationError,
+        source: DecodeError,
     },
 
     /// The source-reported identifier disagrees with the parsed transaction.
@@ -74,27 +76,18 @@ pub fn build_mempool_entry(
     source_entry: MempoolSourceEntry,
     visible_chain_epoch: ChainEpoch,
 ) -> Result<MempoolEntry, MempoolEntryBuildError> {
-    let mut unread_bytes = source_entry.raw_transaction_bytes.as_slice();
-    let parsed_transaction: ZebraTransaction = (&mut unread_bytes)
-        .zcash_deserialize_into()
-        .map_err(|source| MempoolEntryBuildError::TransactionParseFailed { source })?;
-    // The entry keeps the source bytes, which readers parse as exactly one
-    // transaction, so bytes after it are a parse failure here too.
-    if !unread_bytes.is_empty() {
-        return Err(MempoolEntryBuildError::TransactionParseFailed {
-            source: SerializationError::Parse("bytes remain after the mempool transaction"),
-        });
-    }
-    let parsed_transaction_id = TransactionId::from_bytes(parsed_transaction.hash().0);
+    // Readers parse an entry's bytes as exactly one transaction, so bytes
+    // after it are refused rather than kept unchecked.
+    let parsed_transaction = decode_transaction(source_entry.raw_transaction_bytes.as_slice())
+        .map_err(|source| MempoolEntryBuildError::TransactionDecodeFailed { source })?;
+    let parsed_transaction_id = parsed_transaction.transaction_id();
     if parsed_transaction_id != source_entry.transaction_id {
         return Err(MempoolEntryBuildError::TransactionIdMismatch {
             source_id: source_entry.transaction_id,
             parsed_id: parsed_transaction_id,
         });
     }
-    let parsed_auth_digest = parsed_transaction
-        .auth_digest()
-        .map(|digest| AuthDigest::from_bytes(digest.0));
+    let parsed_auth_digest = parsed_transaction.auth_digest();
     if let Some(source_digest) = source_entry.auth_digest
         && parsed_auth_digest != Some(source_digest)
     {
@@ -168,7 +161,7 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            Err(MempoolEntryBuildError::TransactionParseFailed { .. })
+            Err(MempoolEntryBuildError::TransactionDecodeFailed { .. })
         ));
     }
 
@@ -185,7 +178,7 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            Err(MempoolEntryBuildError::TransactionParseFailed { .. })
+            Err(MempoolEntryBuildError::TransactionDecodeFailed { .. })
         ));
     }
 
@@ -371,7 +364,7 @@ mod tests {
                 with_trailing_byte.push(0);
                 assert!(matches!(
                     build_mempool_entry(source_entry(with_trailing_byte), synthetic_chain_epoch()),
-                    Err(MempoolEntryBuildError::TransactionParseFailed { .. })
+                    Err(MempoolEntryBuildError::TransactionDecodeFailed { .. })
                 ));
             }
         }

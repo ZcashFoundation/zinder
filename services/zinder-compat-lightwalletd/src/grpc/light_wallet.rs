@@ -742,7 +742,7 @@ fn utxo_page_replies(
     let mut height = None;
     let mut height_start = 0;
     for row in rows {
-        let reply = utxo_reply(row)?;
+        let reply = utxo_reply(&row)?;
         if height != Some(reply.height) {
             height = Some(reply.height);
             height_start = replies.len();
@@ -769,14 +769,19 @@ fn utxo_page_replies(
 }
 
 fn utxo_reply(
-    row: SourceTransparentUnspentOutput,
+    row: &SourceTransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
+    // The lookup holds script addresses only, and the source refuses a row
+    // for a receiver the lookup does not hold.
+    let script = row.receiver.script_pub_key().ok_or_else(|| {
+        Status::internal("a script address lookup returned a post-quantum output")
+    })?;
     Ok(lightwalletd::GetAddressUtxosReply {
-        address: row.address.to_string(),
+        address: row.receiver.canonical_text(),
         txid: encode_internal_transaction_id(row.outpoint.transaction_id).to_vec(),
         index: i32::try_from(row.outpoint.output_index)
             .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?,
-        script: row.script_pub_key,
+        script,
         value_zat: i64::try_from(row.value_zat)
             .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
         height: u64::from(row.block_height.value()),
@@ -1414,24 +1419,20 @@ mod tests {
             zebra_chain::parameters::NetworkKind::Mainnet,
             [0xff; 20],
         );
-        let script = address.script().as_raw_bytes().to_vec();
         let node_rows: Vec<SourceTransparentUnspentOutput> = (0..rows)
             .map(|_| SourceTransparentUnspentOutput {
-                address,
+                receiver: address.into(),
                 outpoint: zinder_core::TransparentOutPoint {
                     transaction_id: zinder_core::TransactionId::from_bytes([0xff; 32]),
                     output_index: i32::MAX.unsigned_abs(),
                 },
-                script_pub_key: script.clone(),
                 value_zat: 21_000_000 * 100_000_000,
                 block_height: BlockHeight::new(u32::MAX),
             })
             .collect();
-        let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>()
-            + node_rows
-                .iter()
-                .map(|row| row.script_pub_key.capacity())
-                .sum::<usize>();
+        // A script receiver holds its address inline, so a row owns no heap
+        // bytes beyond itself.
+        let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>();
 
         let replies = utxo_page_replies(node_rows, 0, rows)?;
         assert_eq!(replies.len(), rows);

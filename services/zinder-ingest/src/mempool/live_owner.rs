@@ -1949,7 +1949,7 @@ fn apply_to_index(
 
 fn hydration_failure_reason(error: &MempoolEntryBuildError) -> MempoolHydrationFailureReason {
     match error {
-        MempoolEntryBuildError::TransactionParseFailed { .. } => {
+        MempoolEntryBuildError::TransactionDecodeFailed { .. } => {
             MempoolHydrationFailureReason::TransactionParseFailed
         }
         MempoolEntryBuildError::TransactionIdMismatch { .. } => {
