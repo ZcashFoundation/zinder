@@ -2300,16 +2300,14 @@ fn lean_history_chain(
     block: zinder_core::BlockId,
     transactions: [(TransactionId, u8, bool); 3],
 ) -> Result<ChainFixture> {
-    use zinder_core::{
-        TransparentAddressScriptHash, TransparentOutPoint, TransparentUnspentOutput,
-    };
+    use zinder_core::{TransparentLockHash, TransparentOutPoint, TransparentUnspentOutput};
     use zinder_source::parse_transparent_address;
 
     let script = parse_transparent_address(super::ADDRESS)?
         .script()
         .as_raw_bytes()
         .to_vec();
-    let hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+    let hash = TransparentLockHash::of_script_pub_key(&script);
     let mut chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(1);

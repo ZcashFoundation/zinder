@@ -154,7 +154,7 @@ async fn build_store(
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan, [0x42; 32]).await?;
     builder
-        .bulk_load_blocks(vec![empty_block(block, network)], Vec::new())
+        .bulk_load_blocks(vec![empty_block(block, network)?], Vec::new())
         .await?;
     let (writer, _) = builder
         .finish_baseline(tip, UnixTimestampMillis::new(1), schedule)
@@ -162,7 +162,10 @@ async fn build_store(
     Ok(writer)
 }
 
-fn empty_block(block: &zinder_testkit::FixtureBlock, network: Network) -> CanonicalBuildBlock {
+fn empty_block(
+    block: &zinder_testkit::FixtureBlock,
+    network: Network,
+) -> Result<CanonicalBuildBlock> {
     let mut header = block.block_header_artifact();
     header.parent_hash = network.genesis_hash();
     let tip = BlockId::new(header.height, header.block_hash);
@@ -172,12 +175,12 @@ fn empty_block(block: &zinder_testkit::FixtureBlock, network: Network) -> Canoni
         transactions: Vec::new(),
     };
     let compact = block.compact_block_artifact();
-    CanonicalBuildBlock {
+    Ok(CanonicalBuildBlock {
         replay_envelope: encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::V1,
-        ),
+        )?,
         compact_block: zinder_core::CompactBlockArtifact::empty(
             tip,
             facts.block_header.parent_hash,
@@ -193,5 +196,5 @@ fn empty_block(block: &zinder_testkit::FixtureBlock, network: Network) -> Canoni
         )),
         transaction_blobs: Vec::new(),
         block_blob: None,
-    }
+    })
 }

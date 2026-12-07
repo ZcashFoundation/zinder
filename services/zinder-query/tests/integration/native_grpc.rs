@@ -20,11 +20,11 @@ use zinder_core::{
     BlockHeight, ChainEpoch, ChainEpochId, MAX_SUBTREE_ROOTS_PER_REQUEST, Network, TransactionId,
 };
 use zinder_proto::capabilities::{
-    INGEST_CONTROL_MEMPOOL_EVENTS_V2, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3,
-    INGEST_CONTROL_MEMPOOL_TRANSACTION_V2, INGEST_CONTROL_SERVER_INFO_V1,
+    INGEST_CONTROL_MEMPOOL_EVENTS_V3, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
+    INGEST_CONTROL_MEMPOOL_TRANSACTION_V3, INGEST_CONTROL_SERVER_INFO_V1,
     INGEST_CONTROL_WRITER_STATUS_V1, WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_CHAIN_V1,
-    WALLET_EVENTS_MEMPOOL_V2, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_TRANSACTION_BY_ID_V2,
-    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2, WALLET_SNAPSHOT_MEMPOOL_V3,
+    WALLET_EVENTS_MEMPOOL_V3, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_TRANSACTION_BY_ID_V3,
+    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2, WALLET_SNAPSHOT_MEMPOOL_V4,
 };
 use zinder_proto::v1::{
     ingest::{
@@ -299,9 +299,9 @@ async fn ingest_control_admission_reports_each_missing_required_capability() -> 
     for missing_capability in [
         INGEST_CONTROL_SERVER_INFO_V1,
         INGEST_CONTROL_WRITER_STATUS_V1,
-        INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3,
-        INGEST_CONTROL_MEMPOOL_TRANSACTION_V2,
-        INGEST_CONTROL_MEMPOOL_EVENTS_V2,
+        INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
+        INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+        INGEST_CONTROL_MEMPOOL_EVENTS_V3,
     ] {
         let ingest_control = StaticIngestControl::new().without_capability(missing_capability);
         let (ingest_control_addr, cancel, server_handle) =
@@ -1496,10 +1496,10 @@ async fn assert_native_retention_case(
             .info
             .ok_or_else(|| eyre!("native ServerInfo omitted its binding-time descriptor"))?;
     assert!(
-        has_capability(&server_info, WALLET_READ_TRANSACTION_BY_ID_V2),
+        has_capability(&server_info, WALLET_READ_TRANSACTION_BY_ID_V3),
         "{raw_blob_retention} retention must admit typed canonical and live transaction lookup"
     );
-    for live_capability in [WALLET_SNAPSHOT_MEMPOOL_V3, WALLET_EVENTS_MEMPOOL_V2] {
+    for live_capability in [WALLET_SNAPSHOT_MEMPOOL_V4, WALLET_EVENTS_MEMPOOL_V3] {
         assert!(
             has_capability(&server_info, live_capability),
             "{raw_blob_retention} retention omitted admitted live capability {live_capability}"
@@ -1888,7 +1888,7 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
 -> eyre::Result<()> {
     let (adapter, _store, _ingest) = native_adapter().await?;
     let address = wallet::AddressLookup {
-        selector: Some(wallet::address_lookup::Selector::ScriptHash(vec![0x51; 32])),
+        selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x51; 32])),
     };
     let status = WalletQueryService::transparent_address_balances(
         &adapter,
@@ -2102,9 +2102,9 @@ impl StaticIngestControl {
                 capabilities: [
                     INGEST_CONTROL_SERVER_INFO_V1,
                     INGEST_CONTROL_WRITER_STATUS_V1,
-                    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3,
-                    INGEST_CONTROL_MEMPOOL_TRANSACTION_V2,
-                    INGEST_CONTROL_MEMPOOL_EVENTS_V2,
+                    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
+                    INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+                    INGEST_CONTROL_MEMPOOL_EVENTS_V3,
                 ]
                 .into_iter()
                 .map(str::to_owned)
@@ -2666,9 +2666,7 @@ fn project_balance_epoch(
 }
 
 fn balance_chain() -> eyre::Result<ChainFixture> {
-    use zinder_core::{
-        TransparentAddressScriptHash, TransparentOutPoint, TransparentUnspentOutput,
-    };
+    use zinder_core::{TransparentLockHash, TransparentOutPoint, TransparentUnspentOutput};
 
     let mut chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
     for (height, address, amount) in [(1, 0x51, 5), (2, 0x52, 13), (3, 0x51, 21)] {
@@ -2676,7 +2674,7 @@ fn balance_chain() -> eyre::Result<ChainFixture> {
             .block_at(BlockHeight::new(height))
             .ok_or_else(|| eyre!("missing block {height}"))?;
         let output = TransparentUnspentOutput::new(
-            TransparentAddressScriptHash::from_bytes([address; 32]),
+            TransparentLockHash::of_script_pub_key(&[address]),
             vec![address],
             TransparentOutPoint::new(TransactionId::from_bytes([u8::try_from(height)?; 32]), 0),
             amount,
@@ -2693,10 +2691,11 @@ fn balance_batch(at_epoch_id: Option<ChainEpochId>) -> wallet::TransparentAddres
         addresses: [0x52, 0x51, 0x52]
             .into_iter()
             .map(|address| wallet::AddressLookup {
-                selector: Some(wallet::address_lookup::Selector::ScriptHash(vec![
-                    address;
-                    32
-                ])),
+                selector: Some(wallet::address_lookup::Selector::LockHash(
+                    zinder_core::TransparentLockHash::of_script_pub_key(&[address])
+                        .as_bytes()
+                        .to_vec(),
+                )),
             })
             .collect(),
         at_epoch_id: at_epoch_id.map(ChainEpochId::value),

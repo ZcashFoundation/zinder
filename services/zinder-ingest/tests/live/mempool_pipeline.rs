@@ -60,31 +60,34 @@ async fn build_mempool_entry_decodes_real_zebra_coinbase_into_canonical_form() -
         mempool_entry.raw_transaction_bytes().as_slice(),
         coinbase.raw_bytes.as_slice()
     );
+    let decoded = mempool_entry
+        .decoded()
+        .ok_or_else(|| eyre!("a node coinbase must decode, not stay opaque"))?;
     assert!(
-        mempool_entry.transparent_spends().is_empty(),
+        decoded.transparent_spends().is_empty(),
         "coinbase contributes no transparent spends; got {} spends",
-        mempool_entry.transparent_spends().len()
+        decoded.transparent_spends().len()
     );
     assert_eq!(
-        mempool_entry.transparent_outputs().len(),
+        decoded.transparent_outputs().len(),
         coinbase.transparent_output_count,
         "transparent overlay must carry every transparent coinbase output"
     );
-    for transparent_output in mempool_entry.transparent_outputs() {
+    for transparent_output in decoded.transparent_outputs() {
         assert_eq!(
             transparent_output.outpoint.transaction_id, coinbase.transaction_id,
             "transparent overlay outpoint must reference the coinbase txid"
         );
     }
 
-    let scan_data = mempool_entry.compact_transaction_data();
+    let scan_data = decoded.compact_transaction_data();
     assert_eq!(
         scan_data.transparent_inputs,
         [] as [zinder_core::CompactTransparentInput; 0]
     );
     assert_eq!(
         scan_data.transparent_outputs.len(),
-        mempool_entry.transparent_outputs().len()
+        decoded.transparent_outputs().len()
     );
     Ok(())
 }

@@ -40,8 +40,8 @@ use zinder_core::{
     CompactTransactionData, Network, NetworkUpgradeActivations, RawTransactionBytes,
     SUBTREE_LEAF_COUNT, ShieldedProtocol, StandardFee, SubtreeRootHash, SubtreeRootIndex,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionComponentCounts, TransactionId,
-    TransactionLocation, TransparentAddressBalance, TransparentAddressScriptHash,
-    TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
+    TransactionLocation, TransparentAddressBalance, TransparentLockHash, TransparentOutPoint,
+    TransparentSpendFact, TransparentUnspentOutput,
     wire::{
         encode_height_key_ascending, encode_internal_block_hash, encode_rpc_block_hash_bytes,
         encode_rpc_block_hash_hex,
@@ -4118,7 +4118,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
 
     async fn transparent_addresses_unspent_outputs(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
@@ -4164,7 +4164,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
 
     async fn transparent_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressBalance, QueryError> {
         self.record(at_epoch_id);
@@ -4741,7 +4741,7 @@ async fn get_address_utxos_stream_returns_indexed_unspent_transparent_outputs() 
             (
                 vec![
                     TransparentUnspentOutput::new(
-                        TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
+                        TransparentLockHash::of_script_pub_key(&script_pub_key),
                         script_pub_key.clone(),
                         unspent_outpoint,
                         12,
@@ -4749,7 +4749,7 @@ async fn get_address_utxos_stream_returns_indexed_unspent_transparent_outputs() 
                         block.hash,
                     ),
                     TransparentUnspentOutput::new(
-                        TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
+                        TransparentLockHash::of_script_pub_key(&script_pub_key),
                         script_pub_key.clone(),
                         spent_outpoint,
                         13,
@@ -4765,7 +4765,7 @@ async fn get_address_utxos_stream_returns_indexed_unspent_transparent_outputs() 
                     block.height,
                     block.hash,
                     13,
-                    TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
+                    TransparentLockHash::of_script_pub_key(&script_pub_key),
                     block.height,
                     block.hash,
                 )],
@@ -4807,7 +4807,7 @@ async fn get_address_utxos_honors_start_height_floor() -> eyre::Result<()> {
         ZebraTransparentAddress::from_pub_key_hash(ZebraNetworkKind::Regtest, [0x12; 20]);
     let address = transparent_address.to_string();
     let script_pub_key = transparent_address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script_pub_key);
+    let address_script_hash = TransparentLockHash::of_script_pub_key(&script_pub_key);
     let before_floor_transaction_id = TransactionId::from_bytes([0x12; 32]);
     let at_floor_transaction_id = TransactionId::from_bytes([0x13; 32]);
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
@@ -4891,7 +4891,7 @@ async fn get_address_utxos_txid_round_trips_through_get_transaction_by_hash() ->
         |block| {
             (
                 vec![TransparentUnspentOutput::new(
-                    TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
+                    TransparentLockHash::of_script_pub_key(&script_pub_key),
                     script_pub_key.clone(),
                     TransparentOutPoint::new(transaction_id, 0),
                     21,
@@ -4956,7 +4956,7 @@ async fn get_address_utxos_applies_max_entries_across_address_set() -> eyre::Res
             (
                 vec![
                     TransparentUnspentOutput::new(
-                        TransparentAddressScriptHash::of_script_pub_key(&script_pub_key_a),
+                        TransparentLockHash::of_script_pub_key(&script_pub_key_a),
                         script_pub_key_a.clone(),
                         TransparentOutPoint::new(first_transaction_id, 0),
                         30,
@@ -4964,7 +4964,7 @@ async fn get_address_utxos_applies_max_entries_across_address_set() -> eyre::Res
                         block.hash,
                     ),
                     TransparentUnspentOutput::new(
-                        TransparentAddressScriptHash::of_script_pub_key(&script_pub_key_b),
+                        TransparentLockHash::of_script_pub_key(&script_pub_key_b),
                         script_pub_key_b.clone(),
                         TransparentOutPoint::new(second_transaction_id, 0),
                         10,
@@ -4972,7 +4972,7 @@ async fn get_address_utxos_applies_max_entries_across_address_set() -> eyre::Res
                         block.hash,
                     ),
                     TransparentUnspentOutput::new(
-                        TransparentAddressScriptHash::of_script_pub_key(&script_pub_key_b),
+                        TransparentLockHash::of_script_pub_key(&script_pub_key_b),
                         script_pub_key_b.clone(),
                         TransparentOutPoint::new(third_transaction_id, 0),
                         20,

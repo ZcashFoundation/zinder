@@ -16,7 +16,7 @@ use tonic::{
 use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockHeight, BlockId, ChainEpoch, CompactTransactionData, MempoolEntry, MempoolObservation,
-    Network, RawTransactionBytes, TransactionId, TransparentAddressScriptHash, TransparentOutPoint,
+    Network, RawTransactionBytes, TransactionId, TransparentLockHash, TransparentOutPoint,
     TransparentUnspentOutput, UnixTimestampMillis,
     wire::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
@@ -25,8 +25,8 @@ use zinder_core::{
 use zinder_proto::{
     CONTRACT_REVISION,
     capabilities::{
-        INGEST_CONTROL_MEMPOOL_EVENTS_V2, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3,
-        INGEST_CONTROL_MEMPOOL_TRANSACTION_V2, INGEST_CONTROL_SERVER_INFO_V1,
+        INGEST_CONTROL_MEMPOOL_EVENTS_V3, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
+        INGEST_CONTROL_MEMPOOL_TRANSACTION_V3, INGEST_CONTROL_SERVER_INFO_V1,
         INGEST_CONTROL_WRITER_STATUS_V1,
     },
     v1::{
@@ -71,8 +71,8 @@ const FORGED_CURSOR_AUTH_KEY: [u8; 32] = [0xEE; 32];
 const SCRIPT_PUB_KEY: [u8; 4] = [0x51, 0x01, 0x02, 0x03];
 const MAX_REORG_BLOCKS: u32 = 100;
 
-fn target_script_hash() -> TransparentAddressScriptHash {
-    TransparentAddressScriptHash::from_bytes([0xA7; 32])
+fn target_lock_hash() -> TransparentLockHash {
+    TransparentLockHash::of_script_pub_key(&SCRIPT_PUB_KEY)
 }
 
 fn synthetic_tx_id(tag: u8, seq: u32) -> TransactionId {
@@ -126,14 +126,14 @@ fn attach_transparent_output(
         tx_index,
         vec![0x01; 64],
     );
-    let output = TransparentUnspentOutput {
-        address_script_hash: target_script_hash(),
-        script_pub_key: SCRIPT_PUB_KEY.to_vec(),
-        outpoint: TransparentOutPoint::new(tx_id, 0),
-        value_zat: zatoshis,
-        block_height: block.height,
-        block_hash: block.hash,
-    };
+    let output = TransparentUnspentOutput::new(
+        target_lock_hash(),
+        SCRIPT_PUB_KEY.to_vec(),
+        TransparentOutPoint::new(tx_id, 0),
+        zatoshis,
+        block.height,
+        block.hash,
+    );
     chain
         .with_transaction_rows(rows)
         .with_address_output_index(output)
@@ -201,7 +201,7 @@ async fn verify_transparent_history_alternating(
         let page = active_reader
             .transparent_address_tx_ids_in_range(
                 TransparentAddressTxIdsInRangeRequest {
-                    address_script_hash: target_script_hash(),
+                    lock_hash: target_lock_hash(),
                     start_height: BlockHeight::new(1),
                     end_height: BlockHeight::new(4),
                     max_entries: NonZeroU32::MIN,
@@ -475,9 +475,9 @@ impl IngestControl for SharedKeyMempoolIngest {
             capabilities: vec![
                 INGEST_CONTROL_SERVER_INFO_V1.to_owned(),
                 INGEST_CONTROL_WRITER_STATUS_V1.to_owned(),
-                INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3.to_owned(),
-                INGEST_CONTROL_MEMPOOL_TRANSACTION_V2.to_owned(),
-                INGEST_CONTROL_MEMPOOL_EVENTS_V2.to_owned(),
+                INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4.to_owned(),
+                INGEST_CONTROL_MEMPOOL_TRANSACTION_V3.to_owned(),
+                INGEST_CONTROL_MEMPOOL_EVENTS_V3.to_owned(),
             ],
         };
         Ok(Response::new(ingest::ServerInfoResponse {
@@ -823,7 +823,7 @@ pub(crate) async fn append_and_max_depth_reorg_invalidate_pinned_walks_without_m
     let first_page = pre_reorg_a
         .transparent_address_tx_ids_in_range(
             TransparentAddressTxIdsInRangeRequest {
-                address_script_hash: target_script_hash(),
+                lock_hash: target_lock_hash(),
                 start_height: BlockHeight::new(1),
                 end_height: BlockHeight::new(103),
                 max_entries: NonZeroU32::MIN,
@@ -881,7 +881,7 @@ async fn verify_pinned_walk_rejected(
         let resumed = reader
             .transparent_address_tx_ids_in_range(
                 TransparentAddressTxIdsInRangeRequest {
-                    address_script_hash: target_script_hash(),
+                    lock_hash: target_lock_hash(),
                     start_height: BlockHeight::new(1),
                     end_height: BlockHeight::new(103),
                     max_entries: NonZeroU32::MIN,

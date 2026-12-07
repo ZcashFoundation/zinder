@@ -36,7 +36,7 @@ use zinder_bench::{
 };
 use zinder_core::{
     BlockHeight, Network, ShieldedProtocol,
-    wire::{encode_address_script_hash, encode_internal_transaction_id},
+    wire::{encode_internal_transaction_id, encode_transparent_lock_hash},
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
@@ -339,7 +339,7 @@ fn wallet_oracle(blocks: &[PreparedSettledBlock], fork_height: u32) -> Result<Wa
         }
         for row in delta.address_tx_rows {
             oracle.history.push((
-                encode_address_script_hash(row.script_hash),
+                encode_transparent_lock_hash(row.script_hash),
                 row.block_height.value(),
                 row.tx_index,
                 encode_internal_transaction_id(row.txid),
@@ -351,7 +351,7 @@ fn wallet_oracle(blocks: &[PreparedSettledBlock], fork_height: u32) -> Result<Wa
         .into_iter()
         .map(|(outpoint, entry)| {
             (
-                encode_address_script_hash(entry.script_hash),
+                encode_transparent_lock_hash(entry.script_hash),
                 encode_internal_transaction_id(outpoint.transaction_id),
                 outpoint.output_index,
                 entry.block_height.value(),

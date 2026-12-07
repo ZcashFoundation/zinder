@@ -171,7 +171,7 @@ macro_rules! delegate_wallet_query_api {
 
             async fn transparent_addresses_unspent_outputs(
                 &self,
-                addresses: Vec<zinder_core::TransparentAddressScriptHash>,
+                addresses: Vec<zinder_core::TransparentLockHash>,
                 start_height: zinder_core::BlockHeight,
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
             ) -> Result<zinder_query::TransparentAddressUnspentOutputs, zinder_query::QueryError> {
@@ -217,7 +217,7 @@ macro_rules! delegate_wallet_query_api {
 
             async fn transparent_address_balance(
                 &self,
-                addresses: Vec<zinder_core::TransparentAddressScriptHash>,
+                addresses: Vec<zinder_core::TransparentLockHash>,
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
             ) -> Result<zinder_core::TransparentAddressBalance, zinder_query::QueryError> {
                 self.$field

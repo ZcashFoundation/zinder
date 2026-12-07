@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
 use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-    TransparentAddressScriptHash, TransparentOutPoint,
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts, TransparentLockHash,
+    TransparentOutPoint,
 };
 
 use super::ProducedOutput;
@@ -47,7 +47,7 @@ pub struct PrevoutCache {
 #[derive(Clone, Copy, Debug)]
 struct CachedOutput {
     value_zat: u64,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     block_height: BlockHeight,
 }
 
@@ -77,7 +77,7 @@ impl BlockPrevoutDelta {
                         TransparentOutPoint::new(transaction_id, output.output_index),
                         CachedOutput {
                             value_zat: output.value_zat,
-                            address_script_hash: output.address_script_hash,
+                            lock_hash: output.lock_hash(),
                             block_height: header.height,
                         },
                     )
@@ -309,7 +309,7 @@ impl PrevoutCache {
         let height = self.heights.get(&output.block_height)?;
         Some(ProducedOutput {
             value_zat: output.value_zat,
-            address_script_hash: output.address_script_hash,
+            lock_hash: output.lock_hash,
             block_height: output.block_height,
             block_hash: height.block_hash,
         })
@@ -398,10 +398,10 @@ mod tests {
         TransactionId::from_bytes(bytes)
     }
 
-    fn script_hash(seed: u32) -> TransparentAddressScriptHash {
+    fn script_hash(seed: u32) -> TransparentLockHash {
         let mut bytes = [0x11_u8; 32];
         bytes[..4].copy_from_slice(&seed.to_be_bytes());
-        TransparentAddressScriptHash::from_bytes(bytes)
+        TransparentLockHash::from_bytes(bytes)
     }
 
     /// One block at `height` whose single transaction spends `spends` and
@@ -448,6 +448,8 @@ mod tests {
                 intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
                 transparent_inputs,
                 transparent_outputs,
+                lockbox_deposits: Vec::new(),
+                post_quantum_inputs: Vec::new(),
             }],
         }
     }
@@ -467,10 +469,7 @@ mod tests {
         let output = lookup(&cache, produced);
         assert_eq!(output.map(|output| output.value_zat), Some(1_001));
         assert_eq!(output.map(|output| output.block_hash), Some(hash(1)));
-        assert_eq!(
-            output.map(|output| output.address_script_hash),
-            Some(script_hash(1))
-        );
+        assert_eq!(output.map(|output| output.lock_hash), Some(script_hash(1)));
 
         cache.connect(&block(2, hash(1), &[], 0).block_header);
         cache.apply(&[block(2, hash(1), &[produced], 0)]);

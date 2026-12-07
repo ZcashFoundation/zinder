@@ -10,20 +10,21 @@
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 use zinder_core::wire::{
-    decode_address_script_hash, decode_height_key_descending, decode_rpc_block_hash_hex,
-    encode_address_script_hash, encode_rpc_transaction_id_hex,
+    decode_height_key_descending, decode_rpc_block_hash_hex, decode_transparent_lock_hash,
+    encode_rpc_transaction_id_hex, encode_transparent_lock_hash,
 };
-use zinder_core::{BlockHeight, BlockId, Network, TransparentAddressScriptHash};
-use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2;
+use zinder_core::{BlockHeight, BlockId, Network, TransparentLock, TransparentLockHash};
+use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3;
 use zinder_proto::v1::explorer::{
     TransparentAddressActivityEntry, TransparentAddressActivityRecord,
     TransparentAddressActivityRequest, TransparentAddressActivityResponse,
     TransparentAddressRankingCoverage, TransparentAddressSummary as WireTransparentAddressSummary,
 };
 use zinder_proto::v1::wallet::{
-    self, AddressLookup, address_lookup::Selector as AddressSelector, block_selector,
-    wallet_query_client::WalletQueryClient,
+    self, AddressLookup, PostQuantumLock, address_lookup::Selector as AddressSelector,
+    block_selector, wallet_query_client::WalletQueryClient,
 };
+use zinder_proto::wire::post_quantum_lock_message;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::{epoch_block, resolve_chain_epoch};
@@ -91,7 +92,7 @@ pub(crate) async fn query_transparent_address_activity(
             &resolved_address,
             block,
             &ActivityScanParameters {
-                script_hash: resolved_address.script_hash,
+                lock_hash: resolved_address.lock_hash,
                 offset: inner.offset,
                 start_height: inner.start_height,
                 end_height: inner.end_height,
@@ -117,7 +118,7 @@ pub(crate) async fn query_transparent_address_activity(
         upstream_observation_cache,
         build_explorer_freshness(
             Some(materialized_view_store),
-            EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2,
+            EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
             Some(chain_epoch),
             0,
         )?,
@@ -185,7 +186,7 @@ fn read_address_at_block(
     super::error::require_current_views(&snapshot, "TransparentAddressActivity")?;
     let summary_at_block = TransparentAddressRankingConsumer::summary_at_block(
         &snapshot,
-        resolved_address.script_hash,
+        resolved_address.lock_hash,
         block,
     )
     .map_err(|error| ranking_read_status(&error))?
@@ -205,10 +206,7 @@ fn read_address_at_block(
     Ok(AddressReadAtBlock {
         entries,
         next_cursor,
-        summary: encode_address_summary(
-            summary_at_block.summary,
-            resolved_address.script_pub_key.as_deref(),
-        ),
+        summary: encode_address_summary(summary_at_block.summary, resolved_address.lock.as_ref()),
         coverage: encode_ranking_coverage(summary_at_block.coverage),
         trailing_tip: summary_at_block.trailing_tip,
     })
@@ -244,7 +242,7 @@ fn validate_activity_pagination(offset: u64, from_cursor: &[u8]) -> Result<(), S
 /// Bundled inputs to [`scan_address_activity`].
 #[derive(Clone, Copy)]
 struct ActivityScanParameters<'a> {
-    script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     offset: u64,
     start_height: u32,
     end_height: u32,
@@ -256,7 +254,7 @@ fn scan_address_activity(
     snapshot: &MaterializedViewStoreReadSnapshot<'_>,
     parameters: &ActivityScanParameters<'_>,
 ) -> Result<(Vec<TransparentAddressActivityEntry>, Vec<u8>), Status> {
-    let prefix = encode_address_script_hash(parameters.script_hash);
+    let prefix = encode_transparent_lock_hash(parameters.lock_hash);
     let ScanKeys {
         mut start_key,
         end_key,
@@ -288,9 +286,9 @@ fn scan_address_activity(
             if resume_cursor.is_some_and(|cursor| key_array == cursor) {
                 continue;
             }
-            let key_address = decode_address_script_hash(&key_array[0..ADDRESS_HASH_LEN])
+            let key_address = decode_transparent_lock_hash(&key_array[0..ADDRESS_HASH_LEN])
                 .map_err(|error| ExplorerError::internal(error.to_string()))?;
-            if key_address != parameters.script_hash {
+            if key_address != parameters.lock_hash {
                 break 'scan;
             }
             last_scanned_key = Some(key_array);
@@ -356,23 +354,25 @@ fn activity_entry_from_record(
 
 fn encode_address_summary(
     summary: Option<ProjectedTransparentAddressSummary>,
-    requested_script_pub_key: Option<&[u8]>,
+    requested_lock: Option<&TransparentLock>,
 ) -> WireTransparentAddressSummary {
     let Some(summary) = summary else {
+        let (script_pub_key, post_quantum) = encode_summary_lock(requested_lock);
         return WireTransparentAddressSummary {
-            script_pub_key: requested_script_pub_key.map(<[u8]>::to_vec),
+            script_pub_key,
             balance_zat: 0,
             total_received_zat: None,
             total_sent_zat: None,
             distinct_transaction_count: None,
             first_seen_unix_seconds: None,
             last_seen_unix_seconds: None,
+            post_quantum,
         };
     };
+    let (script_pub_key, post_quantum) =
+        encode_summary_lock(summary.lock.as_ref().or(requested_lock));
     WireTransparentAddressSummary {
-        script_pub_key: summary
-            .script_pub_key
-            .or_else(|| requested_script_pub_key.map(<[u8]>::to_vec)),
+        script_pub_key,
         balance_zat: summary.balance_zat,
         total_received_zat: Some(summary.total_received_zat),
         total_sent_zat: Some(summary.total_sent_zat),
@@ -385,6 +385,28 @@ fn encode_address_summary(
             summary.last_seen_unix_seconds,
             summary.snapshot_last_seen_unix_seconds,
         ),
+        post_quantum,
+    }
+}
+
+/// Splits an address's lock into the summary's script and post-quantum
+/// fields, at most one of which is set.
+fn encode_summary_lock(
+    lock: Option<&TransparentLock>,
+) -> (Option<Vec<u8>>, Option<PostQuantumLock>) {
+    match lock {
+        Some(TransparentLock::Script { script_pub_key, .. }) => {
+            (Some(script_pub_key.clone()), None)
+        }
+        Some(TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        }) => (
+            None,
+            Some(post_quantum_lock_message(*format, *scheme, commitment)),
+        ),
+        None => (None, None),
     }
 }
 
@@ -468,18 +490,18 @@ fn decode_row_height(key: &RowKey) -> Result<u32, Status> {
         .map_err(|error| ExplorerError::internal(error.to_string()).into())
 }
 
-/// Resolves an [`AddressLookup`] selector to a transparent script hash,
+/// Resolves an [`AddressLookup`] selector to a transparent lock hash,
 /// rejecting addresses whose network does not match the server network.
-pub(crate) fn address_lookup_to_script_hash(
+pub(crate) fn address_lookup_to_lock_hash(
     address: &AddressLookup,
     network: Network,
-) -> Result<TransparentAddressScriptHash, Status> {
-    resolve_address_lookup(address, network).map(|resolved| resolved.script_hash)
+) -> Result<TransparentLockHash, Status> {
+    resolve_address_lookup(address, network).map(|resolved| resolved.lock_hash)
 }
 
 struct ResolvedAddressLookup {
-    script_hash: TransparentAddressScriptHash,
-    script_pub_key: Option<Vec<u8>>,
+    lock_hash: TransparentLockHash,
+    lock: Option<TransparentLock>,
 }
 
 fn resolve_address_lookup(
@@ -491,14 +513,14 @@ fn resolve_address_lookup(
         .as_ref()
         .ok_or_else(|| ExplorerError::invalid_request("address selector arm is required"))?;
     match selector {
-        AddressSelector::ScriptHash(bytes) => {
+        AddressSelector::LockHash(bytes) => {
             let hash_bytes: [u8; 32] = bytes
                 .as_slice()
                 .try_into()
-                .map_err(|_| ExplorerError::invalid_request("script_hash must be 32 bytes"))?;
+                .map_err(|_| ExplorerError::invalid_request("lock_hash must be 32 bytes"))?;
             Ok(ResolvedAddressLookup {
-                script_hash: TransparentAddressScriptHash::from_bytes(hash_bytes),
-                script_pub_key: None,
+                lock_hash: TransparentLockHash::from_bytes(hash_bytes),
+                lock: None,
             })
         }
         AddressSelector::Address(text) => {
@@ -519,8 +541,8 @@ fn resolve_address_lookup(
             }
             let script_pub_key = parsed.script().as_raw_bytes().to_vec();
             Ok(ResolvedAddressLookup {
-                script_hash: TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
-                script_pub_key: Some(script_pub_key),
+                lock_hash: TransparentLockHash::of_script_pub_key(&script_pub_key),
+                lock: Some(TransparentLock::script(script_pub_key)),
             })
         }
     }
@@ -707,7 +729,7 @@ mod tests {
                 reorg_policy: None,
             },
         )?;
-        let script_hash = TransparentAddressScriptHash::from_bytes([0x11; 32]);
+        let lock_hash = TransparentLockHash::from_bytes([0x11; 32]);
         for (height, seed) in [(103, 3_u8), (102, 2_u8), (101, 1_u8)] {
             let record = TransparentAddressActivityRecord {
                 transaction_id: encode_internal_transaction_id(TransactionId::from_bytes(
@@ -724,7 +746,7 @@ mod tests {
             store.put_consumer(
                 TRANSPARENT_ADDRESS_ACTIVITY_COLUMN_FAMILY,
                 &TransparentAddressActivityConsumer::key_for_row(
-                    script_hash,
+                    lock_hash,
                     BlockHeight::new(height),
                     0,
                 ),
@@ -735,7 +757,7 @@ mod tests {
         let (entries, next_cursor) = scan_address_activity(
             &store.read_snapshot(),
             &ActivityScanParameters {
-                script_hash,
+                lock_hash,
                 offset: 1,
                 start_height: 0,
                 end_height: u32::MAX,
@@ -762,7 +784,7 @@ mod tests {
                 reorg_policy: None,
             },
         )?;
-        let script_hash = TransparentAddressScriptHash::from_bytes([0x11; 32]);
+        let lock_hash = TransparentLockHash::from_bytes([0x11; 32]);
         let mut internal_bytes = [0x44; 32];
         internal_bytes[0] = 0x01;
         let internal = TransactionId::from_bytes(internal_bytes);
@@ -786,7 +808,7 @@ mod tests {
             store.put_consumer(
                 TRANSPARENT_ADDRESS_ACTIVITY_COLUMN_FAMILY,
                 &TransparentAddressActivityConsumer::key_for_row(
-                    script_hash,
+                    lock_hash,
                     BlockHeight::new(height),
                     0,
                 ),
@@ -797,7 +819,7 @@ mod tests {
         let (entries, _next_cursor) = scan_address_activity(
             &store.read_snapshot(),
             &ActivityScanParameters {
-                script_hash,
+                lock_hash,
                 offset: 0,
                 start_height: 0,
                 end_height: u32::MAX,
@@ -822,7 +844,7 @@ mod tests {
     #[test]
     fn missing_summary_maps_to_valid_zero_state_with_requested_script() {
         let script = vec![0x76, 0xa9, 0x14, 0x88, 0xac];
-        let summary = encode_address_summary(None, Some(&script));
+        let summary = encode_address_summary(None, Some(&TransparentLock::script(script.clone())));
 
         assert_eq!(summary.script_pub_key, Some(script));
         assert_eq!(summary.balance_zat, 0);
@@ -837,7 +859,7 @@ mod tests {
     fn summary_uses_snapshot_and_tail_timestamp_extrema() {
         let summary = encode_address_summary(
             Some(ProjectedTransparentAddressSummary {
-                script_pub_key: None,
+                lock: None,
                 balance_zat: 900,
                 total_received_zat: 1_200,
                 total_sent_zat: 300,
@@ -847,7 +869,7 @@ mod tests {
                 snapshot_first_seen_unix_seconds: Some(100),
                 snapshot_last_seen_unix_seconds: Some(200),
             }),
-            Some(&[0x51]),
+            Some(&TransparentLock::script(vec![0x51])),
         );
 
         assert_eq!(summary.script_pub_key, Some(vec![0x51]));
@@ -879,14 +901,14 @@ mod tests {
         script_pub_key.extend_from_slice(&[0x42; 20]);
         script_pub_key.extend_from_slice(&[0x88, 0xac]);
         ResolvedAddressLookup {
-            script_hash: TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
-            script_pub_key: Some(script_pub_key),
+            lock_hash: TransparentLockHash::of_script_pub_key(&script_pub_key),
+            lock: Some(TransparentLock::script(script_pub_key)),
         }
     }
 
     fn full_scan(address: &ResolvedAddressLookup) -> ActivityScanParameters<'static> {
         ActivityScanParameters {
-            script_hash: address.script_hash,
+            lock_hash: address.lock_hash,
             offset: 0,
             start_height: 0,
             end_height: u32::MAX,
@@ -966,9 +988,11 @@ mod tests {
         let block_hash = test_block_hash(height);
         let transaction_id = TransactionId::from_bytes(block_hash.as_bytes());
         let script_pub_key = address
-            .script_pub_key
-            .clone()
-            .ok_or("receiving address has no script")?;
+            .lock
+            .as_ref()
+            .and_then(TransparentLock::script_pub_key)
+            .ok_or("receiving address has no script")?
+            .to_vec();
         let transaction = TransactionFactsArtifact::new(
             TransactionLocation::new(transaction_id, block_height, block_hash, 0),
             TransactionPublicFacts {
@@ -982,11 +1006,12 @@ mod tests {
                 0,
                 value_zat,
                 script_pub_key,
-                address.script_hash,
+                address.lock_hash,
             )],
         );
         Ok(BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: block_height,
                 block_hash,
                 previous_block_hash: test_block_hash(height.saturating_sub(1)),

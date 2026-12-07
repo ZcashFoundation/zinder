@@ -523,9 +523,9 @@ fn sparse_blocks(
             )?,
             replay_envelope: encode_canonical_block_replay(
                 &facts,
-                CanonicalBlockReplayFormatVersion::V1,
+                CanonicalBlockReplayFormatVersion::CURRENT,
                 CanonicalBlockFactsDigestVersion::V1,
-            ),
+            )?,
             facts,
             tip_metadata,
             tree_state_checkpoint: checkpoint,

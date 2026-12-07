@@ -20,7 +20,7 @@ use zinder_core::{
         encode_rpc_transaction_id_hex, encode_rpc_wtxid_hex,
     },
 };
-use zinder_proto::capabilities::EXPLORER_TRANSACTION_DETAIL_V4;
+use zinder_proto::capabilities::EXPLORER_TRANSACTION_DETAIL_V5;
 use zinder_proto::wire::{TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, encode_privacy_shape};
 
 use zinder_materialized_views::MaterializedViewRead;
@@ -152,7 +152,7 @@ fn transaction_detail_response(
     )?;
     let mut freshness = build_explorer_freshness(
         materialized_view_store,
-        EXPLORER_TRANSACTION_DETAIL_V4,
+        EXPLORER_TRANSACTION_DETAIL_V5,
         Some(chain_epoch),
         0,
     )?;
@@ -175,6 +175,9 @@ fn transaction_detail_response(
         intrinsic_value_balances: is_mined.then(|| {
             encode_intrinsic_value_balances(transaction.fact_set.intrinsic_value_balances)
         }),
+        post_quantum_inputs: Vec::new(),
+        post_quantum_outputs: Vec::new(),
+        zip317_conventional_fee_zat: None,
     })
 }
 
@@ -348,7 +351,6 @@ fn resolve_fee_record(
     TransactionFeesConsumer::read_fees_record(
         materialized_view_store,
         transaction.facts.transaction_id,
-        transaction.facts.privacy_shape,
     )
     .map_err(|error| ExplorerError::internal(error.to_string()).into())
 }
@@ -474,16 +476,16 @@ fn encode_transparent_output_facts(
 ) -> Vec<WireTransparentOutput> {
     outputs
         .iter()
-        .map(|output| {
+        .filter_map(|output| {
             let outpoint = TransparentOutPoint::new(transaction_id, output.output_index);
-            WireTransparentOutput {
+            Some(WireTransparentOutput {
                 output_index: output.output_index,
                 output: Some(wallet::TransparentOutput {
                     value_zat: output.value_zat,
-                    script_pub_key: output.script_pub_key.clone(),
+                    script_pub_key: output.script_pub_key()?.to_vec(),
                 }),
                 spent_by: spends.get(&outpoint).cloned(),
-            }
+            })
         })
         .collect()
 }
@@ -539,6 +541,7 @@ fn encode_transaction_version(version: CoreTransactionVersion) -> WireVersion {
         CoreTransactionVersion::V4 => (TransactionVersionKind::V4, None),
         CoreTransactionVersion::V5 => (TransactionVersionKind::V5, None),
         CoreTransactionVersion::V6 => (TransactionVersionKind::V6, None),
+        CoreTransactionVersion::V7 => (TransactionVersionKind::V7, None),
         CoreTransactionVersion::Unsupported {
             version_group_id, ..
         } => (TransactionVersionKind::Unsupported, version_group_id),
@@ -565,8 +568,8 @@ mod tests {
 
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash, ChainEpochId, ChainTipMetadata, Network, TransactionId,
-        TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint,
-        TransparentSpendFact, UnixTimestampMillis,
+        TransparentInputFact, TransparentLockHash, TransparentOutPoint, TransparentSpendFact,
+        UnixTimestampMillis,
     };
     use zinder_materialized_views::{MaterializedViewCoverage, MaterializedViewStoreOptions};
     use zinder_proto::v1::explorer::TransparentInputValueRecord;
@@ -768,7 +771,7 @@ mod tests {
             BlockHeight::new(2),
             block_hash(2),
             1_000,
-            TransparentAddressScriptHash::of_script_pub_key(&[0x51]),
+            TransparentLockHash::of_script_pub_key(&[0x51]),
             BlockHeight::new(1),
             block_hash(1),
         )

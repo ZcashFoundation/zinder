@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use eyre::{Result, eyre};
 use parking_lot::RwLock;
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -22,7 +21,7 @@ use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_TRANSACTIONS_V2, EXPLORER_MIGRATION_OVERVIEW_V1,
-    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2,
+    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
 };
 use zinder_proto::v1::explorer::{
     BlockActivityDistributionRequest, BlockDetailRequest, ExplorerFreshness, FeeSummaryRequest,
@@ -48,7 +47,8 @@ async fn views_ahead_of_a_trailing_wallet_tip_serve_only_fenced_methods() -> Res
     let secondary_dir = TempDir::new()?;
     let (canonical_primary, mut baseline) =
         publish_baseline_store(&canonical_path, secondary_dir.path(), &activations)?;
-    let script_hash: [u8; 32] = Sha256::digest(&baseline.tx_b1_script).into();
+    let script_hash: [u8; 32] =
+        zinder_core::TransparentLockHash::of_script_pub_key(&baseline.tx_b1_script).as_bytes();
     // The Explorer's canonical secondary opens before the reorg and append,
     // so it trails the views, which reach block 3.
     let (canonical_secondary, mv_secondary) =
@@ -126,7 +126,7 @@ async fn views_ahead_of_a_trailing_wallet_tip_serve_only_fenced_methods() -> Res
 fn deltas_through_block_three(script_hash: [u8; 32]) -> TransparentAddressDeltasRequest {
     TransparentAddressDeltasRequest {
         address: Some(AddressLookup {
-            selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+            selector: Some(address_lookup::Selector::LockHash(script_hash.to_vec())),
         }),
         start_height: 0,
         end_height: 3,
@@ -143,7 +143,8 @@ async fn methods_with_their_own_fence_are_advertised_and_serve_ahead_views() -> 
         .canonical_secondary
         .take()
         .ok_or_else(|| eyre!("missing canonical secondary"))?;
-    let script_hash: [u8; 32] = Sha256::digest(&fixture.tx_b1_script).into();
+    let script_hash: [u8; 32] =
+        zinder_core::TransparentLockHash::of_script_pub_key(&fixture.tx_b1_script).as_bytes();
     // The views and the canonical secondary reach block 3; WalletQuery still
     // reports block 2 of the same branch.
     let wallet = spawn_scripted_wallet(
@@ -173,7 +174,7 @@ async fn methods_with_their_own_fence_are_advertised_and_serve_ahead_views() -> 
     let activity = client
         .transparent_address_activity(TransparentAddressActivityRequest {
             address: Some(AddressLookup {
-                selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+                selector: Some(address_lookup::Selector::LockHash(script_hash.to_vec())),
             }),
             ..TransparentAddressActivityRequest::default()
         })
@@ -189,7 +190,7 @@ async fn methods_with_their_own_fence_are_advertised_and_serve_ahead_views() -> 
     wallet.shutdown().await?;
 
     for capability in [
-        EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2,
+        EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
         EXPLORER_BLOCK_TRANSACTIONS_V2,
     ] {
         assert!(

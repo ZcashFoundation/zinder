@@ -498,8 +498,8 @@ mod tests {
     use parking_lot::RwLock;
     use zinder_core::{
         LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
-        TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
+        TransactionPublicFacts, TransactionVersion, TransparentLockHash, TransparentOutPoint,
+        TransparentSpendFact, TransparentUnspentOutput,
     };
     use zinder_testkit::{
         ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,
@@ -549,6 +549,7 @@ mod tests {
             },
             is_coinbase,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         }
     }
 
@@ -562,7 +563,7 @@ mod tests {
             output_zat,
         } = step;
         let script = vec![0x76, 0xa9, 0x14];
-        let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let script_hash = TransparentLockHash::of_script_pub_key(&script);
         chain = chain
             .with_address_output_index(TransparentUnspentOutput::new(
                 script_hash,

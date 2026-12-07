@@ -13,7 +13,7 @@ use zinder_core::wire::{
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockSelector, ChainEpoch, ChainEpochId, CompactPool,
     MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes, ShieldedProtocol,
-    SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentAddressScriptHash,
+    SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentLockHash,
 };
 use zinder_proto::{
     capabilities, status_for_reason, status_with_reason,
@@ -52,7 +52,7 @@ use super::compact_block_stream_limit::{
     CompactBlockStreamLimit, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS,
 };
 use super::encode::{
-    WalletEndpointMetadata, address_lookup_to_script_hash, build_block_header_response,
+    WalletEndpointMetadata, address_lookup_to_lock_hash, build_block_header_response,
     build_block_id_response, build_broadcast_transaction_response, build_chain_view_message,
     build_compact_block_response, build_full_block_message, build_full_block_response,
     build_network_upgrade_activations_response, build_node_capabilities_descriptor,
@@ -278,7 +278,7 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
     fn decode_address_batch(
         &self,
         addresses: Vec<wallet::AddressLookup>,
-    ) -> Result<Vec<TransparentAddressScriptHash>, Status> {
+    ) -> Result<Vec<TransparentLockHash>, Status> {
         if !(1..=MAX_TRANSPARENT_ADDRESSES_PER_BATCH).contains(&addresses.len()) {
             return Err(Status::invalid_argument(format!(
                 "addresses must contain between 1 and {MAX_TRANSPARENT_ADDRESSES_PER_BATCH} selectors",
@@ -288,7 +288,7 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         addresses
             .into_iter()
             .map(|address| {
-                address_lookup_to_script_hash(Some(address), network).map_err(query_status)
+                address_lookup_to_lock_hash(Some(address), network).map_err(query_status)
             })
             .collect()
     }
@@ -410,7 +410,7 @@ where
         &self,
         request: Request<wallet::TransparentAddressBalancesRequest>,
     ) -> Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V1)?;
+        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2)?;
         let request = request.into_inner();
         let addresses = self.decode_address_batch(request.addresses)?;
         let balance = self
@@ -433,7 +433,7 @@ where
         request: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
     ) -> Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
+            capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
         )?;
         let request = request.into_inner();
         let addresses = self.decode_address_batch(request.addresses)?;
@@ -550,7 +550,7 @@ where
         &self,
         request: Request<wallet::TransactionRequest>,
     ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_TRANSACTION_BY_ID_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_READ_TRANSACTION_BY_ID_V3)?;
         let request = request.into_inner();
         let transaction_id = transaction_id_from_request(&request.transaction_id)?;
         let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
@@ -815,7 +815,7 @@ where
         &self,
         request: Request<wallet::MempoolSnapshotRequest>,
     ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_SNAPSHOT_MEMPOOL_V3)?;
+        self.require_endpoint_capability(capabilities::WALLET_SNAPSHOT_MEMPOOL_V4)?;
         let started_at = Instant::now();
         let outcome = async {
             let mut client = self.ingest_control_client()?;
@@ -833,7 +833,7 @@ where
         &self,
         request: Request<wallet::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_EVENTS_MEMPOOL_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_EVENTS_MEMPOOL_V3)?;
         let started_at = Instant::now();
         let outcome: Result<Response<MempoolEventsStream>, Status> = async {
             let mut client = self.ingest_control_client()?;
@@ -877,17 +877,16 @@ where
         request: Request<wallet::TransparentAddressUnspentOutputsRequest>,
     ) -> Result<Response<Self::TransparentAddressUnspentOutputsStream>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
         )?;
         let request = request.into_inner();
         let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
-        let address_script_hash =
-            address_lookup_to_script_hash(request.address, self.server_info_network()?)
-                .map_err(query_status)?;
+        let lock_hash = address_lookup_to_lock_hash(request.address, self.server_info_network()?)
+            .map_err(query_status)?;
         let response = self
             .query_api
             .transparent_addresses_unspent_outputs(
-                vec![address_script_hash],
+                vec![lock_hash],
                 BlockHeight::new(request.start_height),
                 at_epoch_id,
             )
@@ -900,7 +899,7 @@ where
         &self,
         request: Request<wallet::TransparentAddressTxIdsInRangeRequest>,
     ) -> Result<Response<Self::TransparentAddressTxIdsInRangeStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V1)?;
+        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2)?;
         let request = request.into_inner();
         let typed_request = transparent_address_tx_ids_in_range_request_from_message(
             request,
@@ -939,7 +938,7 @@ where
         request: Request<wallet::TransparentOutpointSpendStatusRequest>,
     ) -> Result<Response<wallet::TransparentOutpointSpendStatusResponse>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
+            capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
         )?;
         let request = request.into_inner();
         let outpoints = request
@@ -1045,8 +1044,7 @@ fn transparent_address_tx_ids_in_range_request_from_message(
     request: wallet::TransparentAddressTxIdsInRangeRequest,
     network: Network,
 ) -> Result<TransparentAddressTxIdsInRangeRequest, Status> {
-    let address_script_hash =
-        address_lookup_to_script_hash(request.address, network).map_err(query_status)?;
+    let lock_hash = address_lookup_to_lock_hash(request.address, network).map_err(query_status)?;
     let max_entries =
         max_entries_from_u32(request.max_entries, DEFAULT_MAX_TRANSPARENT_HISTORY_ENTRIES);
     let from_cursor = if request.from_cursor.is_empty() {
@@ -1056,7 +1054,7 @@ fn transparent_address_tx_ids_in_range_request_from_message(
     };
 
     Ok(TransparentAddressTxIdsInRangeRequest {
-        address_script_hash,
+        lock_hash,
         start_height: BlockHeight::new(request.start_height),
         end_height: BlockHeight::new(request.end_height),
         max_entries,

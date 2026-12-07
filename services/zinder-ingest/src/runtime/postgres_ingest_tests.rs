@@ -929,7 +929,7 @@ async fn publish_postgres_ingest_test_chain(
     let mut parent = activations.network().genesis_hash();
     let mut blocks = Vec::with_capacity(chain.len());
     for block_id in chain {
-        blocks.push(test_build_block(*block_id, parent));
+        blocks.push(test_build_block(*block_id, parent)?);
         parent = block_id.hash;
     }
     let plan =
@@ -949,7 +949,7 @@ async fn publish_postgres_ingest_test_chain(
 fn test_build_block(
     block_id: zinder_core::BlockId,
     parent: zinder_core::BlockHash,
-) -> zinder_store::CanonicalBuildBlock {
+) -> eyre::Result<zinder_store::CanonicalBuildBlock> {
     use zinder_core::{
         BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
@@ -973,12 +973,12 @@ fn test_build_block(
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
         transactions: Vec::new(),
     };
-    zinder_store::CanonicalBuildBlock {
+    Ok(zinder_store::CanonicalBuildBlock {
         replay_envelope: encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::V1,
-        ),
+        )?,
         facts,
         compact_block: CompactBlockArtifact::empty(
             block_id,
@@ -998,5 +998,5 @@ fn test_build_block(
         )),
         transaction_blobs: Vec::new(),
         block_blob: None,
-    }
+    })
 }

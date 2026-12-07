@@ -3159,7 +3159,7 @@ pub(crate) mod test_support {
             plan,
             RocksDbResourceBudget::for_local_tests(),
         )?;
-        builder.bulk_load_blocks(&activations, [Ok::<_, std::io::Error>(fixture_block())])?;
+        builder.bulk_load_blocks(&activations, [Ok::<_, std::io::Error>(fixture_block()?)])?;
         builder.load_subtree_roots(std::iter::empty())?;
         builder.confirm_source_tip_checkpoint(&zinder_core::CommitmentTreeCheckpoint::new(
             tip,
@@ -3204,7 +3204,8 @@ pub(crate) mod test_support {
         zinder_core::NetworkUpgradeActivations::new(Network::ZcashTestnet, activations)
     }
 
-    fn fixture_block() -> CanonicalBuildBlock {
+    fn fixture_block() -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError>
+    {
         let raw_transaction_bytes = vec![7];
         let transaction_id = TransactionId::from_bytes([7; 32]);
         let transaction = fixture_transaction(&raw_transaction_bytes, transaction_id);
@@ -3227,10 +3228,10 @@ pub(crate) mod test_support {
         };
         let replay_envelope = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::V1,
-        );
-        CanonicalBuildBlock {
+        )?;
+        Ok(CanonicalBuildBlock {
             compact_block: CompactBlockArtifact::empty(
                 BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,
@@ -3251,7 +3252,7 @@ pub(crate) mod test_support {
             transaction_blobs: Vec::new(),
             block_blob: None,
             facts,
-        }
+        })
     }
 
     fn fixture_transaction(
@@ -3278,6 +3279,7 @@ pub(crate) mod test_support {
                 privacy_shape: PrivacyShape::Unclassified,
                 is_coinbase: true,
                 unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 raw_transaction_bytes,
@@ -3285,6 +3287,8 @@ pub(crate) mod test_support {
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
+            post_quantum_inputs: Vec::new(),
         }
     }
 }

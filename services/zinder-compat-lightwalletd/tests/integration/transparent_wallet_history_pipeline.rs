@@ -32,8 +32,8 @@ use zebra_chain::{
 };
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
-    BlockHash, BlockHeight, Network, NetworkUpgradeActivations, TransactionId,
-    TransparentAddressScriptHash, TransparentOutPoint, TransparentUnspentOutput,
+    BlockHash, BlockHeight, Network, NetworkUpgradeActivations, TransactionId, TransparentLockHash,
+    TransparentOutPoint, TransparentUnspentOutput,
     wire::{
         encode_branch_id_hex, encode_internal_transaction_id, encode_rpc_block_hash_hex,
         encode_rpc_transaction_id_hex,
@@ -456,7 +456,7 @@ pub(crate) fn build_multi_block_cold_fixture(
         let seed = 0x40_u8.wrapping_add(addr_idx);
         let address = regtest_address(seed);
         let script = address.script().as_raw_bytes().to_vec();
-        let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let script_hash = TransparentLockHash::of_script_pub_key(&script);
         let mut expected = Vec::with_capacity(usize::try_from(txs_per_address)?);
         for seq in 0..txs_per_address {
             let block_offset = (seq * block_count) / txs_per_address;

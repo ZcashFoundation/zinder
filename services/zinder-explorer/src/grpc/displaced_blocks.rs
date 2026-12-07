@@ -35,6 +35,7 @@ use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, optional_view_freshness,
 };
+use super::post_quantum_parts::encode_displaced_post_quantum_coinbase_outputs;
 
 const DEFAULT_DISPLACED_BLOCK_HISTORY_PAGE_SIZE: u32 = 64;
 const MAX_DISPLACED_BLOCK_HISTORY_PAGE_SIZE: u32 = 4_096;
@@ -279,6 +280,7 @@ struct DisplacedSummaryFields<'a> {
     header: &'a zinder_core::BlockHeaderArtifact,
     transaction_ids: &'a [zinder_core::TransactionId],
     coinbase_outputs: &'a [zinder_core::DisplacedBlockCoinbaseOutput],
+    post_quantum_coinbase_outputs: &'a [zinder_core::DisplacedBlockPostQuantumCoinbaseOutput],
     displacement_event_sequence: u64,
     displacement_epoch_id: u64,
     displaced_at_millis: u64,
@@ -290,6 +292,7 @@ fn encode_displaced_block_summary(block: &ArchivedDisplacedBlockSummary) -> Disp
         header: &block.header,
         transaction_ids: &block.transaction_ids,
         coinbase_outputs: &block.coinbase_outputs,
+        post_quantum_coinbase_outputs: &block.post_quantum_coinbase_outputs,
         displacement_event_sequence: block.displacement_event_sequence,
         displacement_epoch_id: block.displacement_epoch.value(),
         displaced_at_millis: block.displaced_at.value(),
@@ -302,6 +305,7 @@ fn encode_full_displaced_block_summary(block: &DisplacedBlock) -> DisplacedBlock
         header: &block.header,
         transaction_ids: &block.transaction_ids,
         coinbase_outputs: &block.coinbase_outputs,
+        post_quantum_coinbase_outputs: &block.post_quantum_coinbase_outputs,
         displacement_event_sequence: block.displacement_event_sequence,
         displacement_epoch_id: block.displacement_epoch.value(),
         displaced_at_millis: block.displaced_at.value(),
@@ -331,6 +335,9 @@ fn encode_displaced_summary_fields(fields: &DisplacedSummaryFields<'_>) -> Displ
                 script_pub_key: output.script_pub_key.clone(),
             })
             .collect(),
+        post_quantum_coinbase_outputs: encode_displaced_post_quantum_coinbase_outputs(
+            fields.post_quantum_coinbase_outputs,
+        ),
         displacement_event_sequence: fields.displacement_event_sequence,
         displacement_epoch_id: fields.displacement_epoch_id,
         displaced_at_millis: fields.displaced_at_millis,
@@ -420,10 +427,41 @@ mod tests {
             ),
             transaction_ids: vec![TransactionId::from_bytes([hash_byte; 32])],
             coinbase_outputs: Vec::new(),
+            post_quantum_coinbase_outputs: Vec::new(),
             displacement_event_sequence: seq,
             displacement_epoch: ChainEpochId::new(seq),
             displaced_at: UnixTimestampMillis::new(1_750_000_000_000),
         }
+    }
+
+    #[test]
+    fn displaced_summaries_list_post_quantum_coinbase_outputs_with_their_lock() {
+        let mut block = synthetic_displaced_summary(5, 0x11, 10);
+        block.post_quantum_coinbase_outputs =
+            vec![zinder_core::DisplacedBlockPostQuantumCoinbaseOutput {
+                output_index: 1,
+                value_zat: 77,
+                format: 1,
+                scheme: 2,
+                commitment: [0x5a; 32],
+            }];
+
+        let summary = encode_displaced_block_summary(&block);
+
+        assert_eq!(
+            summary.post_quantum_coinbase_outputs,
+            [
+                zinder_proto::v1::explorer::DisplacedBlockPostQuantumCoinbaseOutput {
+                    output_index: 1,
+                    value_zat: 77,
+                    lock: Some(zinder_proto::wire::post_quantum_lock_message(
+                        1,
+                        2,
+                        &[0x5a; 32]
+                    )),
+                }
+            ]
+        );
     }
 
     #[test]

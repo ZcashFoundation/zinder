@@ -16,7 +16,8 @@ use tonic_types::StatusExt as _;
 use zinder_core::wire::{decode_rpc_transaction_id_hex, encode_rpc_transaction_id_hex};
 use zinder_core::{
     NetworkUpgradeActivations, TransactionPublicFacts as CoreFacts,
-    TransactionVersion as CoreTransactionVersion,
+    TransactionVersion as CoreTransactionVersion, ZIP317_GRACE_ACTIONS,
+    ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT,
 };
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{EXPLORER_MEMPOOL_ACTIVITY_V1, EXPLORER_MEMPOOL_SUMMARY_V1};
@@ -535,7 +536,10 @@ fn build_mempool_activity_entry(entry: &MempoolEntry, facts: &CoreFacts) -> Memp
         size_bytes: facts.size_bytes,
         privacy_shape: encode_privacy_shape(facts.privacy_shape) as i32,
         version: Some(encode_transaction_version(facts.version)),
-        zip317_conventional_fee_zat: counts.zip317_conventional_fee_zat(),
+        zip317_conventional_fee_zat: Some(
+            ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT
+                * u64::from(counts.logical_actions().max(ZIP317_GRACE_ACTIONS)),
+        ),
         paid_fee_zat: None,
         logical_actions: counts.logical_actions(),
         component_counts: Some(encode_component_counts(counts)),
@@ -558,6 +562,7 @@ const fn encode_transaction_version_kind(
         CoreTransactionVersion::V4 => TransactionVersionKind::V4,
         CoreTransactionVersion::V5 => TransactionVersionKind::V5,
         CoreTransactionVersion::V6 => TransactionVersionKind::V6,
+        CoreTransactionVersion::V7 => TransactionVersionKind::V7,
         CoreTransactionVersion::Unsupported { .. } => TransactionVersionKind::Unsupported,
     }
 }
@@ -573,7 +578,8 @@ fn encode_transaction_version(version: CoreTransactionVersion) -> WireVersion {
         | CoreTransactionVersion::V3
         | CoreTransactionVersion::V4
         | CoreTransactionVersion::V5
-        | CoreTransactionVersion::V6 => None,
+        | CoreTransactionVersion::V6
+        | CoreTransactionVersion::V7 => None,
     };
     WireVersion {
         kind: kind as i32,
@@ -761,7 +767,7 @@ mod tests {
         script_pub_key: Vec<u8>,
     ) -> wallet::TransparentMempoolOutput {
         wallet::TransparentMempoolOutput {
-            address_script_hash: vec![0xA5; 32],
+            lock_hash: vec![0xA5; 32],
             script_pub_key,
             outpoint: Some(wallet::OutPoint {
                 transaction_id: encode_rpc_transaction_id_hex(transaction_id),

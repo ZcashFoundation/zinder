@@ -20,7 +20,7 @@ use zinder_core::{
     MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
     ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
-    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
+    TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
@@ -73,7 +73,7 @@ pub use forwarded_read::{
 };
 pub use grpc::{
     DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, WALLET_QUERY_FIELD_LIMITS,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, address_lookup_to_script_hash,
+    WalletEndpointMetadata, WalletQueryGrpcAdapter, address_lookup_to_lock_hash,
     compact_blocks_in_range_header, compact_blocks_in_range_item,
     parse_receivable_transparent_address, status_from_query_error,
 };
@@ -403,7 +403,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// consumes them.
     async fn transparent_addresses_unspent_outputs(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError>;
@@ -432,7 +432,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
         let _ = first_page_size;
         self.transparent_addresses_unspent_outputs(
-            vec![request.address_script_hash],
+            vec![request.lock_hash],
             request.start_height,
             at_epoch_id,
         )
@@ -480,7 +480,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// cannot fan out into an unbounded number of unspent-set reads.
     async fn transparent_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressBalance, QueryError>;
 
@@ -976,13 +976,13 @@ pub struct TransactionStatus {
 
 /// Transparent-address unspent output request.
 ///
-/// Address inputs are typed: the wire boundary parses string addresses and
-/// SHA-256-hashes them to `address_script_hash` before constructing this
-/// request. The native API never carries a `String` form on the read path.
+/// Address inputs are typed: the wire boundary parses string addresses into
+/// their [`TransparentLockHash`] before constructing this request. The
+/// native API never carries a `String` form on the read path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressUnspentOutputsRequest {
-    /// SHA-256 of the transparent address scriptPubKey.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// Lock hash of the address.
+    pub lock_hash: TransparentLockHash,
     /// Wallet-birthday floor: minimum mined height to include.
     /// `BlockHeight::new(0)` means scan from genesis.
     pub start_height: BlockHeight,
@@ -1000,8 +1000,8 @@ pub struct TransparentOutpointSpendStatuses {
 /// Transparent-address tx-history range request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressTxIdsInRangeRequest {
-    /// SHA-256 of the transparent address scriptPubKey.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// Lock hash of the address.
+    pub lock_hash: TransparentLockHash,
     /// Inclusive minimum block height. Ignored when `from_cursor` is `Some`.
     pub start_height: BlockHeight,
     /// Inclusive maximum block height.

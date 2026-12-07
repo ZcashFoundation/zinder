@@ -1417,7 +1417,7 @@ mod tests {
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
         activations: &NetworkUpgradeActivations,
-    ) -> Result<CanonicalBuildBlock, CommitmentTreeFrontiersError> {
+    ) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,
@@ -1436,9 +1436,9 @@ mod tests {
         };
         let replay_envelope = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::V1,
-        );
+        )?;
         let tree_state_checkpoint = (height.value() >= 2)
             .then(|| {
                 test_frontiers(activations, height).map(|frontiers| {

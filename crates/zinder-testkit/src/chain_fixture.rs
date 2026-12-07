@@ -15,15 +15,16 @@
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId,
     BlockTransactionIndexArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts,
-    ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeFrontiers, CompactBlockArtifact,
-    CompactChainMetadata, CompactTransaction, CompactTransactionData, CompactTransparentInput,
-    CompactTransparentOutput, LockTime, Network, PrivacyShape, SerializedBytesDigest,
-    TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
+    CanonicalBlockReplayEncodeError, CanonicalBlockReplayEnvelope,
+    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainEpoch, ChainEpochId,
+    ChainTipMetadata, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
+    CompactTransaction, CompactTransactionData, CompactTransparentInput, CompactTransparentOutput,
+    LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact,
+    TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
     TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-    TransactionVersion, TransparentInputFact, TransparentOutputArtifact, TransparentOutputFact,
-    TransparentSpendFact, TransparentUnspentOutput, TreeStateArtifact, UnixTimestampMillis,
-    UnsupportedSection, encode_canonical_block_replay,
+    TransactionVersion, TransparentInputFact, TransparentLock, TransparentOutputArtifact,
+    TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput, TreeStateArtifact,
+    UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
 };
 use zinder_source::{SourceBlock, SourceBlockHeader};
 use zinder_store::{CURRENT_ARTIFACT_SCHEMA_VERSION, RawBlobRetention};
@@ -146,6 +147,8 @@ pub struct FixtureTransactionRows {
     /// canonical schema rows remain exact by default. `None` is reserved for
     /// tests that deliberately construct an invalid or incomplete artifact set.
     pub intrinsic_value_balances: Option<TransactionIntrinsicValueBalances>,
+    /// Ordered post-quantum inputs, which only a version 7 transaction holds.
+    pub post_quantum_inputs: Vec<TransparentInputFact>,
 }
 
 impl FixtureTransactionRows {
@@ -177,6 +180,7 @@ impl FixtureTransactionRows {
                 raw_transaction_bytes,
             )),
             intrinsic_value_balances: Some(TransactionIntrinsicValueBalances::default()),
+            post_quantum_inputs: Vec::new(),
         }
     }
 
@@ -219,6 +223,7 @@ impl FixtureTransactionRows {
             facts: TransactionFactsArtifact::new(location, public_facts),
             blob: None,
             intrinsic_value_balances: Some(TransactionIntrinsicValueBalances::default()),
+            post_quantum_inputs: Vec::new(),
         }
     }
 
@@ -327,7 +332,7 @@ pub fn build_fixture_transaction_rows(
             output.outpoint.output_index,
             output.value_zat,
             output.script_pub_key.clone(),
-            output.address_script_hash,
+            output.lock_hash,
         ));
     }
 
@@ -359,23 +364,31 @@ fn next_fixture_transaction_index(
 /// remain separate fixture artifacts. Missing intrinsic balances are
 /// represented by the all-zero transaction-intrinsic value so
 /// malformed-fixture tests can still reach store validation deliberately.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns an error when a transaction earlier than version 7 carries a
+/// version 7 fact, which the replay encoder refuses.
 pub fn encode_fixture_block_replay(
     block_header: &BlockHeaderArtifact,
     ordered_transaction_rows: &[FixtureTransactionRows],
-) -> CanonicalBlockReplayEnvelope {
+) -> Result<CanonicalBlockReplayEnvelope, CanonicalBlockReplayEncodeError> {
     encode_fixture_block_replay_with_raw_block(block_header, &[], ordered_transaction_rows)
 }
 
 /// Encodes semantic replay facts bound to the supplied synthetic raw block.
 ///
 /// Use this variant whenever the fixture commit also retains a block blob.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns an error when a transaction earlier than version 7 carries a
+/// version 7 fact, which the replay encoder refuses.
 pub fn encode_fixture_block_replay_with_raw_block(
     block_header: &BlockHeaderArtifact,
     raw_block_bytes: &[u8],
     ordered_transaction_rows: &[FixtureTransactionRows],
-) -> CanonicalBlockReplayEnvelope {
+) -> Result<CanonicalBlockReplayEnvelope, CanonicalBlockReplayEncodeError> {
     let facts = CanonicalBlockFacts {
         block_header: block_header.clone(),
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(raw_block_bytes),
@@ -394,6 +407,8 @@ pub fn encode_fixture_block_replay_with_raw_block(
                     .unwrap_or_default(),
                 transparent_inputs: transaction_rows.facts.transparent_inputs.clone(),
                 transparent_outputs: transaction_rows.facts.transparent_outputs.clone(),
+                post_quantum_inputs: transaction_rows.post_quantum_inputs.clone(),
+                lockbox_deposits: Vec::new(),
             })
             .collect(),
     };
@@ -429,6 +444,7 @@ pub fn synthetic_transaction_public_facts(
         privacy_shape: PrivacyShape::Unclassified,
         is_coinbase: false,
         unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+        explicit_fee_zat: None,
     }
 }
 
@@ -694,21 +710,28 @@ impl ChainFixture {
     ///
     /// The store derives address-output projection rows from the canonical
     /// transparent-output artifacts at commit, so the fixture stores only
-    /// the [`TransparentOutputArtifact`] form.
+    /// the [`TransparentOutputArtifact`] form. That form holds a script, so
+    /// the fixture leaves out an output with a post-quantum lock.
     #[must_use]
     pub fn with_address_output_index(
         mut self,
         address_output_index: TransparentUnspentOutput,
     ) -> Self {
-        self.transparent_outputs_by_outpoint
-            .push(TransparentOutputArtifact::new(
-                address_output_index.outpoint,
-                address_output_index.value_zat,
-                address_output_index.script_pub_key,
-                address_output_index.address_script_hash,
-                address_output_index.block_height,
-                address_output_index.block_hash,
-            ));
+        if let TransparentLock::Script {
+            script_pub_key,
+            lock_hash,
+        } = address_output_index.lock
+        {
+            self.transparent_outputs_by_outpoint
+                .push(TransparentOutputArtifact::new(
+                    address_output_index.outpoint,
+                    address_output_index.value_zat,
+                    script_pub_key,
+                    lock_hash,
+                    address_output_index.block_height,
+                    address_output_index.block_hash,
+                ));
+        }
         self
     }
 
@@ -779,8 +802,14 @@ impl ChainFixture {
 
     /// Returns complete semantic replay envelopes for every block in ascending
     /// height order.
-    #[must_use]
-    pub fn block_replay_envelopes(&self) -> Vec<CanonicalBlockReplayEnvelope> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a fixture transaction earlier than version 7
+    /// carries a version 7 fact, which the replay encoder refuses.
+    pub fn block_replay_envelopes(
+        &self,
+    ) -> Result<Vec<CanonicalBlockReplayEnvelope>, CanonicalBlockReplayEncodeError> {
         let transaction_rows = self.canonical_transaction_rows();
         self.block_replay_envelopes_for(&transaction_rows)
     }
@@ -788,7 +817,7 @@ impl ChainFixture {
     fn block_replay_envelopes_for(
         &self,
         canonical_transaction_rows: &[FixtureTransactionRows],
-    ) -> Vec<CanonicalBlockReplayEnvelope> {
+    ) -> Result<Vec<CanonicalBlockReplayEnvelope>, CanonicalBlockReplayEncodeError> {
         self.blocks
             .iter()
             .map(|block| {
@@ -856,9 +885,11 @@ impl ChainFixture {
                                     .facts
                                     .transparent_outputs
                                     .iter()
-                                    .map(|output| CompactTransparentOutput {
-                                        value_zat: output.value_zat,
-                                        script_pub_key: output.script_pub_key.clone(),
+                                    .filter_map(|output| {
+                                        Some(CompactTransparentOutput {
+                                            value_zat: output.value_zat,
+                                            script_pub_key: output.script_pub_key()?.to_vec(),
+                                        })
                                     })
                                     .collect::<Vec<_>>();
                                 if transparent_inputs.is_empty() && transparent_outputs.is_empty() {
@@ -1044,7 +1075,7 @@ mod tests {
             .ok_or("chain epoch should be available for a 4-block fixture")?;
 
         assert_eq!(fixture.block_header_artifacts().len(), 4);
-        assert_eq!(fixture.block_replay_envelopes().len(), 4);
+        assert_eq!(fixture.block_replay_envelopes()?.len(), 4);
         assert_eq!(fixture.compact_block_artifacts().len(), 4);
         assert_eq!(chain_epoch.visible_tip_height.value(), 4);
         assert_eq!(chain_epoch.network, Network::ZcashRegtest);
@@ -1083,7 +1114,7 @@ mod tests {
             .with_transaction_rows(second_transaction)
             .with_transaction_rows(first_transaction);
 
-        let replay_envelopes = fixture.block_replay_envelopes();
+        let replay_envelopes = fixture.block_replay_envelopes()?;
         let replay = decode_canonical_block_replay(
             replay_envelopes
                 .first()

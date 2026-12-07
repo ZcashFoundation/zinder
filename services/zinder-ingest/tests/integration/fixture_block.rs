@@ -108,9 +108,9 @@ fn fixture_block_builds_canonical_facts() -> Result<(), Box<dyn Error>> {
         &block_header_artifact,
         &source_block.raw_block_bytes,
         &transaction_rows,
-    );
+    )?;
     assert_eq!(block.replay_envelope, expected_replay_envelope);
-    let expected_block_summary = project_block_summary_record(&block.facts);
+    let expected_block_summary = project_block_summary_record(&block.facts, source_block.network);
     let replay_envelope = block.replay_envelope;
     let compact_block_artifact = block.compact_block;
 
@@ -175,7 +175,7 @@ fn fixture_block_builds_canonical_facts() -> Result<(), Box<dyn Error>> {
 
     let decoded_replay = decode_canonical_block_replay(replay_envelope.as_bytes())?;
     assert_eq!(
-        project_block_summary_record(decoded_replay.facts()),
+        project_block_summary_record(decoded_replay.facts(), source_block.network),
         expected_block_summary,
         "the replay envelope must reproduce the BlockSummary materialized view without hydration"
     );

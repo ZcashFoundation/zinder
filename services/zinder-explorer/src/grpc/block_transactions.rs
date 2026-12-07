@@ -31,6 +31,7 @@ use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
 };
+use super::post_quantum_parts::{encode_post_quantum_inputs, encode_post_quantum_outputs};
 use super::transaction_detail::encode_public_facts;
 
 /// Bounded request-wide parent-block replay budget matching block-production fee hydration.
@@ -38,8 +39,9 @@ const DEFAULT_MAX_PARENT_REPLAYS: usize = 256;
 /// Maximum distinct historical parent heights replayed under one canonical read guard.
 const PARENT_REPLAY_SUBBATCH_HEIGHTS: usize = 64;
 
-/// Resolved prevout amount and script for one non-coinbase transparent input.
-type ResolvedPrevout = (u64, Vec<u8>);
+/// Resolved prevout amount and script for one non-coinbase input. The script
+/// is `None` for the post-quantum output a post-quantum input spends.
+type ResolvedPrevout = (u64, Option<Vec<u8>>);
 
 /// Shared dependencies for `BlockTransactions`.
 pub(crate) struct BlockTransactionsContext<'store> {
@@ -384,7 +386,7 @@ fn partition_needed_prevouts(
     let mut intra_block_needed = Vec::new();
     let mut external_by_height: ExternalOutpointsByHeight = BTreeMap::new();
     for tx in transactions {
-        for input in &tx.transparent_inputs {
+        for input in tx.transparent_inputs.iter().chain(&tx.post_quantum_inputs) {
             if input.spent_outpoint.is_coinbase_sentinel() {
                 continue;
             }
@@ -416,7 +418,7 @@ fn partition_needed_prevouts(
 fn collect_unique_parent_txids(transactions: &[CanonicalTransactionFacts]) -> Vec<TransactionId> {
     let mut txids = Vec::new();
     for tx in transactions {
-        for input in &tx.transparent_inputs {
+        for input in tx.transparent_inputs.iter().chain(&tx.post_quantum_inputs) {
             if !input.spent_outpoint.is_coinbase_sentinel() {
                 txids.push(input.spent_outpoint.transaction_id);
             }
@@ -460,7 +462,10 @@ fn insert_prevout_from_facts(
     if let Some(output) = out_opt {
         resolved.insert(
             TransparentOutPoint::new(txid, out_idx),
-            (output.value_zat, output.script_pub_key.clone()),
+            (
+                output.value_zat,
+                output.script_pub_key().map(<[u8]>::to_vec),
+            ),
         );
     }
 }
@@ -473,12 +478,16 @@ fn encode_block_transactions(
     for (idx, tx) in transactions.iter().enumerate() {
         let transaction_index = u32::try_from(idx)
             .map_err(|_| ExplorerError::internal("block transaction index exceeds u32"))?;
+        // Post-quantum outputs have no script; `post_quantum_outputs` lists
+        // them.
         let transparent_outputs = tx
             .transparent_outputs
             .iter()
-            .map(|output| wallet::TransparentOutput {
-                value_zat: output.value_zat,
-                script_pub_key: output.script_pub_key.clone(),
+            .filter_map(|output| {
+                Some(wallet::TransparentOutput {
+                    value_zat: output.value_zat,
+                    script_pub_key: output.script_pub_key()?.to_vec(),
+                })
             })
             .collect();
         let transparent_inputs = tx
@@ -496,7 +505,7 @@ fn encode_block_transactions(
                         output_index: input.spent_outpoint.output_index,
                     }),
                     value_zat: spent.map(|(zat_amount, _)| *zat_amount),
-                    script_pub_key: spent.map(|(_, script)| script.clone()),
+                    script_pub_key: spent.and_then(|(_, script)| script.clone()),
                 }
             })
             .collect();
@@ -506,6 +515,16 @@ fn encode_block_transactions(
             public_facts: Some(encode_public_facts(&tx.public_facts)),
             transparent_outputs,
             transparent_inputs,
+            post_quantum_outputs: encode_post_quantum_outputs(
+                tx.public_facts.transaction_id,
+                &tx.transparent_outputs,
+                &HashMap::new(),
+            ),
+            post_quantum_inputs: encode_post_quantum_inputs(&tx.post_quantum_inputs, |input| {
+                prevouts
+                    .get(&input.spent_outpoint)
+                    .map(|(zat_amount, _)| *zat_amount)
+            }),
         });
     }
     Ok(rows)
@@ -553,9 +572,8 @@ mod tests {
     use tempfile::TempDir;
     use zinder_core::{
         LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
-        TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
-        wire::encode_rpc_block_hash_hex,
+        TransactionPublicFacts, TransactionVersion, TransparentLockHash, TransparentOutPoint,
+        TransparentSpendFact, TransparentUnspentOutput, wire::encode_rpc_block_hash_hex,
     };
     use zinder_materialized_views::{
         BlockSummaryConsumer, MaterializedViewStore, MaterializedViewStoreOptions,
@@ -598,6 +616,7 @@ mod tests {
             },
             is_coinbase,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         }
     }
 
@@ -606,7 +625,7 @@ mod tests {
         let mut chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(5);
         let blocks = chain.blocks().to_vec();
         let script = vec![0x76, 0xa9, 0x14];
-        let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let script_hash = TransparentLockHash::of_script_pub_key(&script);
 
         for (idx, block) in blocks.iter().enumerate() {
             let cb_tag = u8::try_from(idx + 1)?;
@@ -658,7 +677,7 @@ mod tests {
         parent_block: &zinder_testkit::FixtureBlock,
         target_block: &zinder_testkit::FixtureBlock,
         parent_idx: usize,
-        script_parts: (&[u8], TransparentAddressScriptHash),
+        script_parts: (&[u8], TransparentLockHash),
     ) -> Result<ChainFixture, Box<dyn std::error::Error>> {
         let (script, script_hash) = script_parts;
         let prev_txid = TransactionId::from_bytes([u8::try_from(parent_idx + 1)?; 32]);

@@ -28,8 +28,8 @@ use zinder_core::{
     BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch, ChainEpochId,
     CompactBlockArtifact, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction,
     Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
-    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressScriptHash,
-    TransparentAddressTxIndexArtifact, TransparentUnspentOutput, TxStatus,
+    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
     wire::{
         decode_internal_transaction_id, decode_rpc_block_hash_bytes, encode_bip70_chain_name,
         encode_internal_transaction_id, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex,
@@ -43,7 +43,7 @@ use zinder_query::{
     StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus,
     TransactionsInOrder, TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
     TransparentAddressUnspentOutputsRequest, TreeState, WalletQueryApi, WalletServingQuery,
-    address_lookup_to_script_hash, status_from_query_error,
+    address_lookup_to_lock_hash, status_from_query_error,
 };
 use zinder_runtime::{RepeatedFieldGuard, ResponseCompression, RetryPushback};
 use zinder_source::{
@@ -988,7 +988,7 @@ where
     /// confirmed total and rejects a total above the `int64` wire ceiling.
     async fn compat_balance_response(
         &self,
-        script_hashes: Vec<TransparentAddressScriptHash>,
+        script_hashes: Vec<TransparentLockHash>,
     ) -> Result<Response<lightwalletd::Balance>, Status> {
         if script_hashes.is_empty() {
             return Err(Status::invalid_argument(EMPTY_BALANCE_ADDRESSES));
@@ -1078,12 +1078,12 @@ fn parse_compat_receivable_address(
 /// is stored.
 #[derive(Default)]
 struct DistinctBalanceAddresses {
-    script_hashes: Vec<TransparentAddressScriptHash>,
-    seen: HashSet<TransparentAddressScriptHash>,
+    script_hashes: Vec<TransparentLockHash>,
+    seen: HashSet<TransparentLockHash>,
 }
 
 impl DistinctBalanceAddresses {
-    fn admit(&mut self, script_hash: TransparentAddressScriptHash) -> Result<(), Status> {
+    fn admit(&mut self, script_hash: TransparentLockHash) -> Result<(), Status> {
         if self.seen.contains(&script_hash) {
             return Ok(());
         }
@@ -1106,8 +1106,8 @@ impl DistinctBalanceAddresses {
 fn compat_address_script_hash(
     address: String,
     network: Network,
-) -> Result<TransparentAddressScriptHash, Status> {
-    address_lookup_to_script_hash(
+) -> Result<TransparentLockHash, Status> {
+    address_lookup_to_lock_hash(
         Some(wallet_proto::AddressLookup {
             selector: Some(address_lookup::Selector::Address(address)),
         }),
@@ -2539,8 +2539,7 @@ fn transparent_address_tx_history_request(
     visible_tip_height: BlockHeight,
 ) -> Result<TransparentAddressTxIdsInRangeRequest, Status> {
     let zebra_address = parse_compat_receivable_address(filter.address.as_str(), network)?;
-    let address_script_hash =
-        TransparentAddressScriptHash::of_script_pub_key(zebra_address.script().as_raw_bytes());
+    let lock_hash = TransparentLockHash::of_script_pub_key(zebra_address.script().as_raw_bytes());
     let range = filter
         .range
         .as_ref()
@@ -2560,7 +2559,7 @@ fn transparent_address_tx_history_request(
         ));
     }
     Ok(TransparentAddressTxIdsInRangeRequest {
-        address_script_hash,
+        lock_hash,
         start_height,
         end_height,
         max_entries: NonZeroU32::MIN.saturating_add(999),
@@ -2581,7 +2580,7 @@ fn transparent_address_unspent_outputs_request(
 ) -> Result<TransparentAddressUnspentOutputsRequest, Status> {
     let transparent_address = parse_compat_receivable_address(address, network)?;
     Ok(TransparentAddressUnspentOutputsRequest {
-        address_script_hash: TransparentAddressScriptHash::of_script_pub_key(
+        lock_hash: TransparentLockHash::of_script_pub_key(
             transparent_address.script().as_raw_bytes(),
         ),
         start_height,
@@ -2592,12 +2591,18 @@ fn lightwalletd_address_utxo(
     address: &str,
     utxo: TransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
+    // A script address's lock hash never names a post-quantum output.
+    let zinder_core::TransparentLock::Script { script_pub_key, .. } = utxo.lock else {
+        return Err(Status::internal(
+            "a script address lookup returned a post-quantum output",
+        ));
+    };
     Ok(lightwalletd::GetAddressUtxosReply {
         address: address.to_owned(),
         txid: encode_internal_transaction_id(utxo.outpoint.transaction_id).to_vec(),
         index: i32::try_from(utxo.outpoint.output_index)
             .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?,
-        script: utxo.script_pub_key,
+        script: script_pub_key,
         value_zat: i64::try_from(utxo.value_zat)
             .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
         height: u64::from(utxo.block_height.value()),
@@ -3055,10 +3060,14 @@ fn encode_mempool_transaction(
     entry: zinder_core::MempoolEntry,
 ) -> Result<Option<lightwalletd::CompactTx>, Status> {
     let entry = entry.into_parts();
+    // An opaque entry has no compact data to scan, so GetMempoolTx omits it.
+    let Some(compact_transaction_data) = entry.compact_transaction_data else {
+        return Ok(None);
+    };
     shape.encode_transaction(CompactTransaction {
         index: 0,
         transaction_id: entry.transaction_id,
-        data: entry.compact_transaction_data,
+        data: compact_transaction_data,
     })
 }
 
@@ -3903,6 +3912,36 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::DataLoss);
         tokio::time::timeout(Duration::from_secs(2), dropped_rx).await??;
         assert!(tx_stream.next().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mempool_compact_tx_stream_omits_opaque_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let opaque_entry = zinder_core::MempoolEntry::opaque(
+            TransactionId::from_bytes([0x22; 32]),
+            None,
+            RawTransactionBytes::new(vec![0xff; 4]),
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
+                first_seen_chain_epoch: test_chain_epoch(),
+            },
+        );
+        let upstream = stream::iter(vec![
+            Ok(unit_mempool_entry(0x11, Some(10))?),
+            Ok(opaque_entry),
+            Ok(unit_mempool_entry(0x33, Some(10))?),
+        ]);
+        let shape = CompactBlockShape::for_mempool(&[])?;
+
+        let txids = MempoolCompactTxStream::new(upstream, shape)
+            .map(|message| message.map(|message| message.txid))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, Status>>()?;
+
+        assert_eq!(txids, vec![vec![0x11; 32], vec![0x33; 32]]);
         Ok(())
     }
 

@@ -21,6 +21,7 @@ mod migration;
 mod network_upgrade_activations;
 mod network_upgrade_status;
 mod overview_snapshot;
+mod post_quantum_parts;
 mod recent_transactions;
 mod request_limits;
 mod search;

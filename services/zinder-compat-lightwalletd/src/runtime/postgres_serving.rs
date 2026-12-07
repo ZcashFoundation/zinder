@@ -1003,7 +1003,7 @@ mod tests {
             .commit_live_replacement(
                 replacement.height,
                 vec![(
-                    fixture_build_block(&replacement, epoch.settled_tip_hash),
+                    fixture_build_block(&replacement, epoch.settled_tip_hash)?,
                     Vec::new(),
                 )],
                 schedule,
@@ -1076,7 +1076,7 @@ mod tests {
         Ok(writer
             .commit_live_append(
                 zinder_postgres::LiveAppendCommit {
-                    block: fixture_build_block(block, tip.hash),
+                    block: fixture_build_block(block, tip.hash)?,
                     subtree_roots: Vec::new(),
                     settled_tip: tip,
                     created_at: UnixTimestampMillis::now(),
@@ -1156,7 +1156,7 @@ mod tests {
             .first()
             .ok_or_else(|| eyre::eyre!("missing fixture block"))?;
         let tip = BlockId::new(block.height, block.hash);
-        let build_block = fixture_build_block(block, network.genesis_hash());
+        let build_block = fixture_build_block(block, network.genesis_hash())?;
         let plan = zinder_store::CanonicalStoreBuildPlan::complete(
             schedule,
             0,
@@ -1179,7 +1179,7 @@ mod tests {
     fn fixture_build_block(
         block: &zinder_testkit::FixtureBlock,
         parent_hash: BlockHash,
-    ) -> zinder_store::CanonicalBuildBlock {
+    ) -> eyre::Result<zinder_store::CanonicalBuildBlock> {
         let tip = BlockId::new(block.height, block.hash);
         let mut header = block.block_header_artifact();
         header.parent_hash = parent_hash;
@@ -1188,12 +1188,12 @@ mod tests {
             serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]),
             transactions: Vec::new(),
         };
-        zinder_store::CanonicalBuildBlock {
+        Ok(zinder_store::CanonicalBuildBlock {
             replay_envelope: zinder_core::encode_canonical_block_replay(
                 &facts,
-                zinder_core::CanonicalBlockReplayFormatVersion::V1,
+                zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
                 zinder_core::CanonicalBlockFactsDigestVersion::V1,
-            ),
+            )?,
             compact_block: zinder_core::CompactBlockArtifact::empty(
                 tip,
                 facts.block_header.parent_hash,
@@ -1209,7 +1209,7 @@ mod tests {
             )),
             transaction_blobs: Vec::new(),
             block_blob: None,
-        }
+        })
     }
 
     #[test]

@@ -4,9 +4,9 @@ use std::num::NonZeroU16;
 
 use eyre::{ensure, eyre};
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, Network, TransactionId, TransparentAddressScriptHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TransparentSpendFact,
-    TransparentUnspentOutput,
+    BlockHeight, BlockHeightRange, BlockId, Network, TransactionId, TransparentInputKind,
+    TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    TransparentSpendFact, TransparentUnspentOutput,
 };
 use zinder_query::{CanonicalReader, SpendStatusReadEnd, WalletProjectionReader};
 use zinder_store::RawBlobRetention;
@@ -73,13 +73,13 @@ pub(crate) async fn unspent_output_pages_are_bounded_and_resume<H: WalletReaderH
             "page size {page_size}"
         );
         for output in &outputs {
-            assert_eq!(output.address_script_hash, address);
-            assert_eq!(output.script_pub_key, SCRIPT_PUB_KEY);
+            assert_eq!(output.lock_hash(), address);
+            assert_eq!(output.lock, TransparentLock::script(SCRIPT_PUB_KEY));
             assert_eq!(output.value_zat, OUTPUT_ZAT);
         }
     }
 
-    let unknown = TransparentAddressScriptHash::of_script_pub_key(&[0x53]);
+    let unknown = TransparentLockHash::of_script_pub_key(&[0x53]);
     let page = wallet
         .address_unspent_outputs_page_from_height(
             unknown,
@@ -150,7 +150,7 @@ pub(crate) async fn transaction_history_pages_stay_in_their_range<H: WalletReade
         }
     }
     for transaction in &history {
-        assert_eq!(transaction.key.address_script_hash(), address);
+        assert_eq!(transaction.key.lock_hash(), address);
     }
     let touched = history
         .iter()
@@ -203,8 +203,8 @@ pub(crate) async fn address_balances_sum_and_count_an_absent_address_as_zero<
     let mut harness = published::<H>(&wallet_chain.chain)?;
     let wallet = harness.wallet_reader()?;
     let address = address();
-    let other = TransparentAddressScriptHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
-    let absent = TransparentAddressScriptHash::of_script_pub_key(&[0x53]);
+    let other = TransparentLockHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
+    let absent = TransparentLockHash::of_script_pub_key(&[0x53]);
     let address_balance = OUTPUT_ZAT * u64::try_from(wallet_chain.unspent_outpoints().len())?;
 
     assert_eq!(
@@ -425,6 +425,7 @@ impl WalletChain {
     fn spent_status(&self) -> TransparentOutpointSpendStatus {
         TransparentOutpointSpendStatus::SpentBy {
             transaction_id: self.spender,
+            input_kind: TransparentInputKind::Script,
             input_index: 0,
             block: self.block_two,
         }
@@ -444,7 +445,7 @@ fn wallet_chain() -> eyre::Result<WalletChain> {
     let block_one = fixture_block(&chain, 1)?;
     let block_two = fixture_block(&chain, 2)?;
     let address = address();
-    let other = TransparentAddressScriptHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
+    let other = TransparentLockHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
     let mut chain = chain.with_transaction_rows(FixtureTransactionRows::coinbase(
         transaction_id(0x2c, 0),
         block_two.height,
@@ -533,7 +534,7 @@ fn published<H: WalletReaderHarness>(chain: &ChainFixture) -> eyre::Result<H> {
 /// `page_size` at a time, checking each page's bound and continuation.
 async fn all_unspent_outputs(
     wallet: &impl WalletProjectionReader,
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     start_height: BlockHeight,
     page_size: usize,
 ) -> eyre::Result<Vec<zinder_wallet_projection::WalletUnspentOutput>> {
@@ -564,7 +565,7 @@ async fn all_unspent_outputs(
 /// a time, checking each page's bound and continuation.
 async fn all_history(
     wallet: &impl WalletProjectionReader,
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     height_range: BlockHeightRange,
     page_size: usize,
 ) -> eyre::Result<Vec<zinder_wallet_projection::WalletAddressTransaction>> {
@@ -591,12 +592,12 @@ async fn all_history(
     }
 }
 
-fn address() -> TransparentAddressScriptHash {
-    TransparentAddressScriptHash::of_script_pub_key(SCRIPT_PUB_KEY)
+fn address() -> TransparentLockHash {
+    TransparentLockHash::of_script_pub_key(SCRIPT_PUB_KEY)
 }
 
 fn output(
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     script_pub_key: &[u8],
     creator: TransactionId,
     block: &FixtureBlock,

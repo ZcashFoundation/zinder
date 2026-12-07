@@ -28,7 +28,7 @@ use zinder_proto::capabilities::{
     EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
     EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
     EXPLORER_TRANSACTION_HISTORY_V1, EXPLORER_TRANSACTION_HISTORY_V2,
-    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2, EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
+    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3, EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
     EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1, EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
     EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1, EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
@@ -497,8 +497,8 @@ impl ExplorerQueryGrpcAdapter {
             .filter(|spec| {
                 !matches!(
                     spec.string,
-                    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2
-                        | EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1
+                    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3
+                        | EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2
                 ) || ranking_active
             })
             .filter(|spec| {
@@ -563,7 +563,7 @@ const UNFENCED_VIEW_CAPABILITIES: &[&str] = &[
     EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
     EXPLORER_TRANSACTION_HISTORY_V1,
     EXPLORER_TRANSACTION_HISTORY_V2,
-    EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
+    EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
     EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
     EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1,
@@ -2036,7 +2036,7 @@ mod tests {
         EXPLORER_BLOCK_SUMMARY_V1, EXPLORER_BLOCK_TRANSACTIONS_V2,
         EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1, EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1,
         EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1, EXPLORER_COMMITMENT_ROOT_SEARCH_V1,
-        EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_DETAIL_V4,
+        EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_DETAIL_V5,
         EXPLORER_TRANSACTION_HISTORY_V1, EXPLORER_TRANSACTION_HISTORY_V2,
         EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
     };
@@ -2320,7 +2320,7 @@ mod tests {
         assert!(
             !wallet_only
                 .advertised_capabilities()
-                .contains(&EXPLORER_TRANSACTION_DETAIL_V4)
+                .contains(&EXPLORER_TRANSACTION_DETAIL_V5)
         );
 
         let tempdir = tempdir()?;
@@ -2337,7 +2337,7 @@ mod tests {
         assert!(
             !materialized_views_only
                 .advertised_capabilities()
-                .contains(&EXPLORER_TRANSACTION_DETAIL_V4)
+                .contains(&EXPLORER_TRANSACTION_DETAIL_V5)
         );
 
         let adapter =
@@ -2345,7 +2345,7 @@ mod tests {
         assert!(
             adapter
                 .advertised_capabilities()
-                .contains(&EXPLORER_TRANSACTION_DETAIL_V4)
+                .contains(&EXPLORER_TRANSACTION_DETAIL_V5)
         );
         Ok(())
     }
@@ -2513,8 +2513,8 @@ mod tests {
             .with_materialized_view_store(materialized_view_store.clone())
             .with_wallet_query_endpoint(String::from("http://127.0.0.1:1"));
         let ranking_capabilities = [
-            EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2,
-            EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
+            EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
+            EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
         ];
         for capability in &ranking_capabilities {
             assert!(!adapter.advertised_capabilities().contains(capability));

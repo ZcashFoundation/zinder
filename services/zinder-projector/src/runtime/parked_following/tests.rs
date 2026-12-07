@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
 use zinder_core::{
     BlockHash, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    Network, TransactionComponentCounts, TransactionVersion, TransparentAddressScriptHash,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
+    Network, TransactionComponentCounts, TransactionVersion, TransparentInputFact,
+    TransparentLockHash, TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
     encode_canonical_block_replay,
 };
 use zinder_proto::v1::ingest::{
@@ -770,7 +770,7 @@ fn dense_canonical_block(
     height: u32,
     parent_hash: [u8; 32],
     block_hash: [u8; 32],
-) -> Result<CanonicalBuildBlock, zinder_core::CommitmentTreeFrontiersError> {
+) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
     let mut block = empty_canonical_block(height, parent_hash, block_hash)?;
     let outputs: Vec<TransparentOutputFact> = (0..DENSE_BLOCK_OUTPUTS)
         .map(|output_index| {
@@ -780,7 +780,7 @@ fn dense_canonical_block(
                 output_index,
                 1_000,
                 vec![0x76, 0xa9],
-                TransparentAddressScriptHash::from_bytes(address),
+                TransparentLockHash::from_bytes(address),
             )
         })
         .collect();
@@ -800,9 +800,9 @@ fn dense_canonical_block(
     }
     block.replay_envelope = encode_canonical_block_replay(
         &block.facts,
-        CanonicalBlockReplayFormatVersion::V1,
+        CanonicalBlockReplayFormatVersion::CURRENT,
         CanonicalBlockFactsDigestVersion::V1,
-    );
+    )?;
     Ok(block)
 }
 

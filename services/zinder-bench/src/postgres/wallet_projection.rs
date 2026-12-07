@@ -15,10 +15,10 @@ use futures_util::TryStreamExt;
 use tokio_postgres::{Client, types::ToSql};
 use zinder_core::{
     BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, TransactionId,
-    TransparentAddressScriptHash, TransparentOutPoint,
+    TransparentLockHash, TransparentOutPoint,
     wire::{
-        decode_address_script_hash, decode_internal_transaction_id, encode_address_script_hash,
-        encode_internal_transaction_id,
+        decode_internal_transaction_id, decode_transparent_lock_hash,
+        encode_internal_transaction_id, encode_transparent_lock_hash,
     },
 };
 
@@ -31,7 +31,7 @@ use super::schema::WALLET_PACKED_ENTRY_BYTES;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletUtxoRow {
     /// Transparent script-hash owning the output.
-    pub script_hash: TransparentAddressScriptHash,
+    pub script_hash: TransparentLockHash,
     /// Creating transaction identifier.
     pub txid: TransactionId,
     /// Creating output index within `txid`.
@@ -50,7 +50,7 @@ pub struct WalletUtxoRow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletAddressTxRow {
     /// Transparent script-hash affected by this transaction.
-    pub script_hash: TransparentAddressScriptHash,
+    pub script_hash: TransparentLockHash,
     /// Height of the containing block.
     pub block_height: BlockHeight,
     /// Canonical zero-based transaction index inside the block.
@@ -96,7 +96,7 @@ pub struct StagedWalletBlock {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LiveUtxoEntry {
     /// Transparent script-hash owning the output.
-    pub script_hash: TransparentAddressScriptHash,
+    pub script_hash: TransparentLockHash,
     /// Height of the block that created this output.
     pub block_height: BlockHeight,
     /// Output amount in zatoshis.
@@ -300,7 +300,7 @@ impl ProvisionalWalletProjection {
         for (tx_position, tx_facts) in facts.transactions.iter().enumerate() {
             let tx_index = u32::try_from(tx_position)
                 .map_err(|_| candidate_error("transaction index overflow in wallet projection"))?;
-            let mut per_script_delta = HashMap::<TransparentAddressScriptHash, i128>::new();
+            let mut per_script_delta = HashMap::<TransparentLockHash, i128>::new();
             self.collect_tx_spends(block_height, tx_facts, &mut per_script_delta, &mut buffers)?;
             self.collect_tx_outputs(block_height, tx_facts, &mut per_script_delta, &mut buffers)?;
             append_address_tx_rows(
@@ -389,11 +389,17 @@ impl ProvisionalWalletProjection {
         &self,
         block_height: BlockHeight,
         tx_facts: &CanonicalTransactionFacts,
-        per_script_delta: &mut HashMap<TransparentAddressScriptHash, i128>,
+        per_script_delta: &mut HashMap<TransparentLockHash, i128>,
         buffers: &mut StageBuffers,
     ) -> Result<(), BenchError> {
         let txid = tx_facts.public_facts.transaction_id;
-        for spent in &tx_facts.transparent_inputs {
+        // Rows key every coin by its lock hash, so a post-quantum input
+        // spends like a script input.
+        for spent in tx_facts
+            .transparent_inputs
+            .iter()
+            .chain(&tx_facts.post_quantum_inputs)
+        {
             let outpoint = spent.spent_outpoint;
             if buffers.staged_spends.contains(&outpoint) {
                 return Err(candidate_error(format!(
@@ -424,11 +430,12 @@ impl ProvisionalWalletProjection {
         &self,
         block_height: BlockHeight,
         tx_facts: &CanonicalTransactionFacts,
-        per_script_delta: &mut HashMap<TransparentAddressScriptHash, i128>,
+        per_script_delta: &mut HashMap<TransparentLockHash, i128>,
         buffers: &mut StageBuffers,
     ) -> Result<(), BenchError> {
         let txid = tx_facts.public_facts.transaction_id;
         for output in &tx_facts.transparent_outputs {
+            let script_hash = output.lock_hash();
             let zatoshis = i64::try_from(output.value_zat)
                 .map_err(|_| candidate_error("transparent output zatoshis exceed SQL BIGINT"))?;
             let outpoint = TransparentOutPoint::new(txid, output.output_index);
@@ -441,7 +448,7 @@ impl ProvisionalWalletProjection {
                 )));
             }
             let utxo = WalletUtxoRow {
-                script_hash: output.address_script_hash,
+                script_hash,
                 txid,
                 output_index: output.output_index,
                 block_height,
@@ -449,9 +456,7 @@ impl ProvisionalWalletProjection {
                 spent_by_txid: None,
                 spent_at_height: None,
             };
-            let delta = per_script_delta
-                .entry(output.address_script_hash)
-                .or_insert(0);
+            let delta = per_script_delta.entry(script_hash).or_insert(0);
             *delta += i128::from(zatoshis);
             buffers.staged_outputs.insert(
                 outpoint,
@@ -484,7 +489,7 @@ fn unspent_output_sort_key(
     entry: &LiveUtxoEntry,
 ) -> ([u8; 32], [u8; 32], u32) {
     (
-        encode_address_script_hash(entry.script_hash),
+        encode_transparent_lock_hash(entry.script_hash),
         encode_internal_transaction_id(outpoint.transaction_id),
         outpoint.output_index,
     )
@@ -495,7 +500,7 @@ fn unspent_output_sort_key(
 pub(super) fn decode_unspent_output_row(
     row: &tokio_postgres::Row,
 ) -> Result<(TransparentOutPoint, LiveUtxoEntry), BenchError> {
-    let script_hash = decode_address_script_hash(row.get(0))
+    let script_hash = decode_transparent_lock_hash(row.get(0))
         .map_err(|err| candidate_error(format!("invalid wallet address_key: {err}")))?;
     let txid = decode_internal_transaction_id(row.get(1))
         .map_err(|err| candidate_error(format!("invalid wallet creating_txid: {err}")))?;
@@ -514,12 +519,11 @@ fn append_address_tx_rows(
     block_height: BlockHeight,
     tx_index: u32,
     txid: TransactionId,
-    per_script_delta: HashMap<TransparentAddressScriptHash, i128>,
+    per_script_delta: HashMap<TransparentLockHash, i128>,
     address_tx_rows: &mut Vec<WalletAddressTxRow>,
 ) -> Result<(), BenchError> {
-    let mut entries: Vec<(TransparentAddressScriptHash, i128)> =
-        per_script_delta.into_iter().collect();
-    entries.sort_by_key(|(script_hash, _)| encode_address_script_hash(*script_hash));
+    let mut entries: Vec<(TransparentLockHash, i128)> = per_script_delta.into_iter().collect();
+    entries.sort_by_key(|(script_hash, _)| encode_transparent_lock_hash(*script_hash));
     for (script_hash, net_delta) in entries {
         let net_delta_zatoshis = i64::try_from(net_delta)
             .map_err(|_| candidate_error("address net delta overflows SQL BIGINT"))?;
@@ -562,7 +566,7 @@ mod tests {
                     idx,
                     zats,
                     vec![0x76, script_byte],
-                    TransparentAddressScriptHash::from_bytes([script_byte; 32]),
+                    TransparentLockHash::from_bytes([script_byte; 32]),
                 )
             })
             .collect();
@@ -591,6 +595,7 @@ mod tests {
                 privacy_shape: zinder_core::PrivacyShape::TransparentOnly,
                 is_coinbase: false,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[txid_byte]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances {
@@ -601,6 +606,8 @@ mod tests {
             },
             transparent_inputs,
             transparent_outputs,
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         })
     }
 
@@ -703,8 +710,8 @@ mod tests {
         assert_eq!(live_refs[0].0, &out_b);
         assert_eq!(live_refs[1].1.block_height, BlockHeight::new(2));
         assert!(
-            encode_address_script_hash(live_refs[0].1.script_hash)
-                < encode_address_script_hash(live_refs[1].1.script_hash)
+            encode_transparent_lock_hash(live_refs[0].1.script_hash)
+                < encode_transparent_lock_hash(live_refs[1].1.script_hash)
         );
 
         // Tip persistence evicts spent outputs without re-queuing bulk buffers.

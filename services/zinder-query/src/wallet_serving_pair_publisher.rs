@@ -2399,20 +2399,20 @@ mod tests {
         CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
         ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ConsensusBranchId,
         Network, NetworkUpgradeActivation, NetworkUpgradeActivations, SerializedBytesDigest,
-        TransparentAddressScriptHash, UnixTimestampMillis, encode_canonical_block_replay,
+        TransparentLockHash, UnixTimestampMillis, encode_canonical_block_replay,
         wire::encode_zinder_native_chain_name,
     };
     use zinder_proto::{
         capabilities::{
-            WALLET_ADDRESS_TRANSPARENT_HISTORY_V1, WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            WALLET_ADDRESS_TRANSPARENT_HISTORY_V2, WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
             WALLET_EVENTS_CHAIN_V1, WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1,
             WALLET_READ_BLOCK_ID_BY_SELECTOR_V1, WALLET_READ_COMPACT_BLOCK_AT_V2,
             WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V2,
             WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
             WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, WALLET_READ_SERVER_INFO_V2,
             WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
-            WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1, WALLET_READ_TRANSACTION_BY_ID_V2,
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1, WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
+            WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1, WALLET_READ_TRANSACTION_BY_ID_V3,
+            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2, WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
             WALLET_READ_VISIBLE_TIP_BLOCK_V1,
         },
         v1::{
@@ -4705,7 +4705,7 @@ mod tests {
     /// output only, leaving the read mid-stream.
     async fn started_unspent_output_read(
         query: &WalletServingQuery<()>,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
     ) -> Result<crate::TransparentAddressUnspentOutputs, Box<dyn std::error::Error>> {
         let mut read = query
             .transparent_addresses_unspent_outputs(vec![address], BlockHeight::new(0), None)
@@ -4733,14 +4733,14 @@ mod tests {
     /// A chain whose block 1 creates `output_count` outputs for one address.
     fn address_with_unspent_outputs(
         output_count: usize,
-    ) -> Result<(ChainFixture, TransparentAddressScriptHash), Box<dyn std::error::Error>> {
+    ) -> Result<(ChainFixture, TransparentLockHash), Box<dyn std::error::Error>> {
         const SCRIPT_PUB_KEY: &[u8] = &[0x51];
         let mut chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
         let block = chain
             .block_at(BlockHeight::new(1))
             .cloned()
             .ok_or("fixture must contain height 1")?;
-        let address = TransparentAddressScriptHash::of_script_pub_key(SCRIPT_PUB_KEY);
+        let address = TransparentLockHash::of_script_pub_key(SCRIPT_PUB_KEY);
         let creator = zinder_core::TransactionId::from_bytes([0x10; 32]);
         for output_index in 0..u32::try_from(output_count)? {
             chain = chain.with_address_output_index(zinder_core::TransparentUnspentOutput::new(
@@ -4830,7 +4830,7 @@ mod tests {
                     BlockHeight::new(2),
                     BlockHash::from_bytes([0x22; 32]),
                     initial_fence.visible_tip().hash,
-                ),
+                )?,
                 Vec::new(),
                 initial_settled_tip,
                 UnixTimestampMillis::new(1_750_000_000_001),
@@ -6134,11 +6134,11 @@ mod tests {
             WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
             WALLET_READ_SERVER_INFO_V2,
             WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-            WALLET_READ_TRANSACTION_BY_ID_V2,
+            WALLET_READ_TRANSACTION_BY_ID_V3,
             WALLET_EVENTS_CHAIN_V1,
-            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
-            WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+            WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
+            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
         ] {
             assert!(
                 advertised.iter().any(|capability| capability == required),
@@ -6247,7 +6247,7 @@ mod tests {
             .into_inner();
         assert!(ironwood_roots.chain_view.is_some());
         let address = wallet::AddressLookup {
-            selector: Some(wallet::address_lookup::Selector::ScriptHash(vec![0x51; 32])),
+            selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x51; 32])),
         };
         let mut empty_outputs = wallet_client
             .transparent_address_unspent_outputs(wallet::TransparentAddressUnspentOutputsRequest {
@@ -6353,7 +6353,7 @@ mod tests {
                     BlockHeight::new(2),
                     BlockHash::from_bytes([0x22; 32]),
                     initial_fence.visible_tip().hash,
-                ),
+                )?,
                 Vec::new(),
                 initial_settled_tip,
                 UnixTimestampMillis::new(1_750_000_000_001),
@@ -8633,7 +8633,7 @@ mod tests {
             } else {
                 BlockHash::from_bytes([u8::try_from(height.value())?.wrapping_add(0x40); 32])
             };
-            let mut block = lifecycle_build_block(height, block_hash, parent_hash);
+            let mut block = lifecycle_build_block(height, block_hash, parent_hash)?;
             // A bulk load holds checkpoints only at the build tip and on the
             // global cadence.
             if height != tip_height
@@ -8677,7 +8677,7 @@ mod tests {
         height: BlockHeight,
         block_hash: BlockHash,
         parent_hash: BlockHash,
-    ) -> CanonicalBuildBlock {
+    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,
@@ -8696,12 +8696,12 @@ mod tests {
             ),
             transactions: Vec::new(),
         };
-        CanonicalBuildBlock {
+        Ok(CanonicalBuildBlock {
             replay_envelope: encode_canonical_block_replay(
                 &facts,
-                CanonicalBlockReplayFormatVersion::V1,
+                CanonicalBlockReplayFormatVersion::CURRENT,
                 CanonicalBlockFactsDigestVersion::V1,
-            ),
+            )?,
             compact_block: zinder_core::CompactBlockArtifact::empty(
                 BlockId::new(height, block_hash),
                 parent_hash,
@@ -8721,7 +8721,7 @@ mod tests {
             transaction_blobs: Vec::new(),
             block_blob: None,
             facts,
-        }
+        })
     }
 
     fn reconcile_wallet_primary(
@@ -9017,7 +9017,7 @@ mod tests {
                         height,
                         BlockHash::from_bytes([hash_byte; 32]),
                         parent.visible_tip().hash,
-                    ),
+                    )?,
                     Vec::new(),
                     self.settled_tip,
                     UnixTimestampMillis::new(1_750_000_000_000 + u64::from(height.value())),
@@ -9079,7 +9079,7 @@ mod tests {
     struct UnspentOutputPrimaries {
         activations: NetworkUpgradeActivations,
         chain: ChainFixture,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         writer: CanonicalWriterFixture,
         wallet_primary_path: PathBuf,
         wallet_source: WalletCanonicalSourceIdentity,
@@ -9182,7 +9182,7 @@ mod tests {
                 slot.clone(),
                 pair,
                 &crate::TransparentAddressUnspentOutputsRequest {
-                    address_script_hash: self.address,
+                    lock_hash: self.address,
                     start_height: BlockHeight::new(0),
                 },
                 chain_epoch,
@@ -9405,7 +9405,7 @@ mod retention_tests {
 
     use tokio::time::Instant;
     use zinder_core::{
-        BlockHeight, ChainEpochId, Network, TransactionId, TransparentAddressScriptHash,
+        BlockHeight, ChainEpochId, Network, TransactionId, TransparentLockHash,
         TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
     };
     use zinder_testkit::{
@@ -9425,7 +9425,7 @@ mod retention_tests {
     /// 2 spends `spent` and creates `created`.
     struct AddressHistory {
         chain: ChainFixture,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         kept: TransparentOutPoint,
         spent: TransparentOutPoint,
         created: TransparentOutPoint,
@@ -9906,7 +9906,7 @@ mod retention_tests {
         from_cursor: Option<zinder_store::StreamCursorTokenV1>,
     ) -> crate::TransparentAddressTxIdsInRangeRequest {
         crate::TransparentAddressTxIdsInRangeRequest {
-            address_script_hash: history.address,
+            lock_hash: history.address,
             start_height: BlockHeight::new(0),
             end_height: BlockHeight::new(3),
             max_entries: std::num::NonZeroU32::MIN,
@@ -9953,7 +9953,7 @@ mod retention_tests {
             .block_at(BlockHeight::new(2))
             .cloned()
             .ok_or("fixture must contain height 2")?;
-        let address = TransparentAddressScriptHash::of_script_pub_key(SCRIPT_PUB_KEY);
+        let address = TransparentLockHash::of_script_pub_key(SCRIPT_PUB_KEY);
         let creator = TransactionId::from_bytes([0x10; 32]);
         let spender = TransactionId::from_bytes([0x20; 32]);
         let kept = TransparentOutPoint::new(creator, 0);

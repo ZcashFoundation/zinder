@@ -31,7 +31,7 @@ use zinder_core::{
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
     CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
     Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentAddressScriptHash,
+    TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentLockHash,
     TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
@@ -532,7 +532,7 @@ pub trait WalletProjectionReader: Send + Sync + 'static {
     /// `next_page_after` is set exactly when more outputs may follow.
     async fn address_unspent_outputs_page_from_height(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
@@ -545,7 +545,7 @@ pub trait WalletProjectionReader: Send + Sync + 'static {
     /// `next_page_after` is set exactly when more transactions may follow.
     async fn address_transaction_history_range_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
         after: Option<WalletAddressTransactionKey>,
         page_size: NonZeroU16,
@@ -557,7 +557,7 @@ pub trait WalletProjectionReader: Send + Sync + 'static {
     /// The caller removes duplicates: an address listed twice counts twice.
     async fn total_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
     ) -> Result<u64, StorageReadError>;
 
     /// Reads how the projection holds each outpoint, one status per outpoint

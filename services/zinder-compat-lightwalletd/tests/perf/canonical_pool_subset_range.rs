@@ -20,8 +20,8 @@ use zinder_core::{
     CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, Network,
     NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
-    TransparentAddressScriptHash, TransparentOutPoint,
+    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance, TransparentLockHash,
+    TransparentOutPoint,
 };
 use zinder_proto::compat::lightwalletd::{
     self, PoolType, compact_tx_streamer_client::CompactTxStreamerClient,
@@ -200,7 +200,7 @@ impl WalletQueryApi for CanonicalFallbackQuery {
 
     async fn transparent_addresses_unspent_outputs(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
@@ -242,7 +242,7 @@ impl WalletQueryApi for CanonicalFallbackQuery {
 
     async fn transparent_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressBalance, QueryError> {
         self.inner

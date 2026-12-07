@@ -2953,7 +2953,7 @@ mod tests {
         height: u32,
         parent_hash: [u8; 32],
         block_hash: [u8; 32],
-    ) -> Result<CanonicalBuildBlock, zinder_core::CommitmentTreeFrontiersError> {
+    ) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
         let height = BlockHeight::new(height);
         let block_hash = BlockHash::from_bytes(block_hash);
         let parent_hash = BlockHash::from_bytes(parent_hash);
@@ -2978,9 +2978,9 @@ mod tests {
         };
         let replay_envelope = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::V1,
-        );
+        )?;
         Ok(CanonicalBuildBlock {
             facts,
             replay_envelope,
@@ -3032,6 +3032,7 @@ mod tests {
                 privacy_shape: PrivacyShape::Unclassified,
                 is_coinbase: true,
                 unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 &raw_transaction_bytes,
@@ -3039,6 +3040,8 @@ mod tests {
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
+            post_quantum_inputs: Vec::new(),
         };
         let blob = TransactionBlobArtifact::new(
             TransactionLocation::new(transaction_id, height, block_hash, 0),

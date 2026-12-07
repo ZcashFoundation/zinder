@@ -15,8 +15,8 @@ use zebra_chain::{
 use zinder_core::{
     AuthDigest, BlockHeight, ConsensusBranchId, LockTime, NetworkUpgradeActivations,
     TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash, TransparentInputFact,
-    TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid, classify_privacy_shape,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+    TransparentOutputFact, UnsupportedSection, Wtxid, classify_privacy_shape,
 };
 
 use crate::SourceError;
@@ -210,6 +210,7 @@ fn transaction_public_facts(
         privacy_shape,
         is_coinbase,
         unsupported_sections,
+        explicit_fee_zat: None,
     })
 }
 
@@ -239,12 +240,10 @@ fn transaction_transparent_facts(
                 component: "transparent output",
             }
         })?;
-        let script_pub_key = output.lock_script.as_raw_bytes().to_vec();
-        outputs.push(TransparentOutputFact::new(
+        outputs.push(TransparentOutputFact::script(
             output_index,
             u64::from(output.value()),
-            script_pub_key.clone(),
-            TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
+            output.lock_script.as_raw_bytes(),
         ));
     }
     Ok((inputs, outputs))

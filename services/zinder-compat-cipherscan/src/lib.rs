@@ -65,7 +65,7 @@ use zebra_chain::{
 use zinder_core::{
     Network, NetworkUpgradeActivations,
     TransactionComponentCounts as CoreTransactionComponentCounts,
-    TransactionPublicFacts as CoreTransactionPublicFacts,
+    TransactionPublicFacts as CoreTransactionPublicFacts, ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT,
     wire::{
         encode_bip70_chain_name, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
     },
@@ -3896,11 +3896,17 @@ fn rich_list_entry_json(
     lifetime_statistics_complete: bool,
     entry: &explorer::TransparentAddressRankingEntry,
 ) -> Result<(Value, bool), CipherscanRestError> {
-    let address = cipherscan_transparent_address(network, &entry.script_pub_key).ok_or(
-        CipherscanRestError::InvalidUpstreamField(
+    let script_pub_key = match entry.lock.as_ref() {
+        Some(explorer::transparent_address_ranking_entry::Lock::ScriptPubKey(script_pub_key)) => {
+            Some(script_pub_key)
+        }
+        Some(explorer::transparent_address_ranking_entry::Lock::PostQuantum(_)) | None => None,
+    };
+    let address = script_pub_key
+        .and_then(|script_pub_key| cipherscan_transparent_address(network, script_pub_key))
+        .ok_or(CipherscanRestError::InvalidUpstreamField(
             "transparent_address_ranking.entries.script_pub_key",
-        ),
-    )?;
+        ))?;
     let has_missing_lifetime_fields = lifetime_statistics_complete
         && (entry.total_received_zat.is_none()
             || entry.total_sent_zat.is_none()
@@ -7559,7 +7565,7 @@ fn cipherscan_transaction_detail_fee(
     }
 
     let conventional_fee_zat = facts.counts.as_ref().map(|counts| {
-        CoreTransactionComponentCounts {
+        let logical_actions = CoreTransactionComponentCounts {
             transparent_input_count: counts.transparent_input_count,
             transparent_output_count: counts.transparent_output_count,
             sapling_spend_count: counts.sapling_spend_count,
@@ -7568,7 +7574,9 @@ fn cipherscan_transaction_detail_fee(
             sprout_joinsplit_count: counts.sprout_joinsplit_count,
             ironwood_action_count: counts.ironwood_action_count,
         }
-        .zip317_conventional_fee_zat()
+        .logical_actions();
+        ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT
+            * u64::from(logical_actions.max(ZIP317_GRACE_ACTIONS))
     });
     conventional_fee_zat.map_or(
         CipherscanTransactionDetailFee {
@@ -14743,6 +14751,7 @@ mod tests {
         http::Request as HttpRequest,
     };
     use tower::ServiceExt;
+    use zinder_proto::v1::explorer::transparent_address_ranking_entry::Lock::ScriptPubKey;
 
     const SAMPLE_TRANSACTION_ID: &str =
         "73af76ccff3d661fb028d04325f2e93d88efe22525b01c6e8fab5e680a9cbbc8";
@@ -16273,6 +16282,8 @@ mod tests {
                 value_zat: Some(150_000_000),
                 script_pub_key: Some(script_pub_key),
             }],
+            post_quantum_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
         };
 
         let row =
@@ -17449,6 +17460,7 @@ mod tests {
                 value_zat: 625_000_000,
                 script_pub_key: p2pkh_script(0x42),
             }],
+            post_quantum_coinbase_outputs: Vec::new(),
             displacement_event_sequence: 42,
             displacement_epoch_id: 43,
             displaced_at_millis: 1_700_000_001_000,
@@ -17466,6 +17478,7 @@ mod tests {
                 value_zat: 625_000_000,
                 script_pub_key: p2pkh_script(0x24),
             }],
+            post_quantum_coinbase_outputs: Vec::new(),
         };
         let history = DisplacedBlockHistoryResponse {
             entries: vec![explorer::DisplacedBlockHistoryEntry {
@@ -17617,6 +17630,7 @@ mod tests {
                         value_zat: 137_500_000,
                         script_pub_key,
                     }],
+                    post_quantum_outputs: Vec::new(),
                     has_shielded_outputs: Some(false),
                 }),
             },
@@ -18472,7 +18486,7 @@ mod tests {
             freshness: Some(rich_list_freshness(200)),
             entries: vec![explorer::TransparentAddressRankingEntry {
                 rank: 1,
-                script_pub_key,
+                lock: Some(ScriptPubKey(script_pub_key)),
                 balance_zat: 150_000_000,
                 total_received_zat: Some(250_000_000),
                 total_sent_zat: Some(100_000_000),
@@ -18523,7 +18537,7 @@ mod tests {
             freshness: Some(rich_list_freshness(200)),
             entries: vec![explorer::TransparentAddressRankingEntry {
                 rank: 1,
-                script_pub_key: vec![0x51],
+                lock: Some(ScriptPubKey(vec![0x51])),
                 balance_zat: 1,
                 ..Default::default()
             }],
@@ -18577,7 +18591,7 @@ mod tests {
             entries: vec![
                 explorer::TransparentAddressRankingEntry {
                     rank: 101,
-                    script_pub_key: public_key_hash_script,
+                    lock: Some(ScriptPubKey(public_key_hash_script)),
                     balance_zat: 150_000_000,
                     total_received_zat: Some(250_000_000),
                     total_sent_zat: Some(100_000_000),
@@ -18587,7 +18601,7 @@ mod tests {
                 },
                 explorer::TransparentAddressRankingEntry {
                     rank: 102,
-                    script_pub_key: script_hash_script,
+                    lock: Some(ScriptPubKey(script_hash_script)),
                     balance_zat: 50_000_000,
                     total_received_zat: Some(75_000_000),
                     total_sent_zat: Some(25_000_000),

@@ -116,7 +116,7 @@ held in write-ahead log files, and `canonical_preparation_stages` lists the
 summed seconds and sample count of every canonical preparation stage the ingest
 writer recorded. The validator recomputes
 the limits and checkpoint counts and requires wallet schema 1 and the
-`lthash16-chacha12` UTXO commitment scheme.
+`lthash16-chacha12-locks` UTXO commitment scheme.
 
 ### Build from a captured fixture
 
