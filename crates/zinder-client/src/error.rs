@@ -389,8 +389,11 @@ impl IndexerError {
                 None
             }
         }) else {
-            return Self::ServiceUnavailable {
-                reason: format!("missing zinder.dev ErrorInfo: {message}"),
+            let reason = format!("missing zinder.dev ErrorInfo: {message}");
+            return if refuses_retries(&status) {
+                Self::FailedPrecondition { reason }
+            } else {
+                Self::ServiceUnavailable { reason }
             };
         };
 
@@ -1004,6 +1007,33 @@ mod tests {
         ] {
             let error = IndexerError::from_status(status);
             assert_eq!(error.reason(), Some(ErrorReason::ServiceNotReady));
+            assert_eq!(error.retry_policy(), expected, "{error:?}");
+        }
+    }
+
+    /// A status without Zinder error details, such as one a proxy or an
+    /// older server sends, keeps the pushback mark's meaning.
+    #[test]
+    fn a_bare_unavailable_status_marked_not_retryable_requires_an_operator() {
+        let with_pushback = |pushback: &'static str| {
+            let mut status = tonic::Status::unavailable("upstream refused the call");
+            status.metadata_mut().insert(
+                "grpc-retry-pushback-ms",
+                tonic::metadata::MetadataValue::from_static(pushback),
+            );
+            status
+        };
+
+        for (status, expected) in [
+            (with_pushback("-1"), RetryPolicy::OperatorActionRequired),
+            (with_pushback("750"), RetryPolicy::RetryWithBackoff),
+            (
+                tonic::Status::unavailable("upstream refused the call"),
+                RetryPolicy::RetryWithBackoff,
+            ),
+        ] {
+            let error = IndexerError::from_status(status);
+            assert_eq!(error.reason(), None);
             assert_eq!(error.retry_policy(), expected, "{error:?}");
         }
     }
