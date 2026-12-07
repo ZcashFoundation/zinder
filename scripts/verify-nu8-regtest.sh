@@ -970,10 +970,24 @@ check_spend_status() {
     jq -c --arg t "$txid" '{txid: $t, detail: {postQuantumOutputs}}' "$dir/detail.json" >>"$dir/details.jsonl"
   done
   rm -f "$dir/detail.json"
-  lines=$(jq -rn --argjson want "$expected" --slurpfile details "$dir/details.jsonl" '
+  lines=$(post_quantum_detail_mismatches "$expected" "$dir/details.jsonl")
+  total=$(jq '[.[] | select(.status != "not_found")] | length' <<<"$expected")
+  tally "$id" "$total" "$lines"
+  jq -c '.[]' <<<"$expected" >"$dir/spend-status.jsonl"
+}
+
+# Prints one line for each post-quantum output that the
+# ExplorerQuery.TransactionDetail answers in DETAILS_FILE omit, add, or
+# describe differently from EXPECTED, the node's post-quantum outputs keyed by
+# txid:index.
+post_quantum_detail_mismatches() {
+  jq -rn --argjson want "$1" --slurpfile details "$2" '
     INDEX($want[]; .key) as $w | $details[] | .txid as $t
     | if (.detail.postQuantumOutputs // null) == null then "\($t): ExplorerQuery.TransactionDetail failed or lists no post-quantum outputs"
-      else .detail.postQuantumOutputs[] | "\($t):\(.outputIndex)" as $k | $w[$k] as $e
+      else [.detail.postQuantumOutputs[] | "\($t):\(.outputIndex)"] as $listed
+      | ($want[] | select(.txid == $t and .status != "not_found" and (.key | IN($listed[]) | not))
+        | "\(.key): ExplorerQuery.TransactionDetail omits a post-quantum output the node chain has"),
+        (.detail.postQuantumOutputs[] | "\($t):\(.outputIndex)" as $k | $w[$k] as $e
         | (.spentBy // null) as $z
         | if $e == null then "\($k): ExplorerQuery.TransactionDetail lists a post-quantum output the node chain does not have"
           elif $e.status == "unspent" and $z != null then
@@ -982,11 +996,8 @@ check_spend_status() {
               or $z.inputIndex != $e.spender.input
               or $z.spendingBlock != {height: $e.spender.height, hash: $e.spender.hash}) then
             "\($k): ExplorerQuery.TransactionDetail spent_by \($z), node: post-quantum input \($e.spender.input) of \($e.spender.txid) at \($e.spender.height)"
-          else empty end
-      end')
-  total=$(jq '[.[] | select(.status != "not_found")] | length' <<<"$expected")
-  tally "$id" "$total" "$lines"
-  jq -c '.[]' <<<"$expected" >"$dir/spend-status.jsonl"
+          else empty end)
+      end'
 }
 
 # Reads WalletQuery.Transaction and ExplorerQuery.TransactionDetail for each

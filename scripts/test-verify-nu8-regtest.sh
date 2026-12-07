@@ -108,4 +108,16 @@ sent=$(
 ) || true
 [[ "$sent" == 200000 ]] || fail "rpc did not send a 200,000-character parameter (sent: ${sent:-nothing})"
 
+# Every post-quantum output the node chain has must appear in the Explorer
+# answer; one the answer omits is a mismatch.
+eval "$(extract_function post_quantum_detail_mismatches)"
+expected='[{"key":"t:0","txid":"t","status":"unspent"},{"key":"t:1","txid":"t","status":"unspent"}]'
+details="$fixture_root/details.jsonl"
+echo '{"txid":"t","detail":{"postQuantumOutputs":[{"outputIndex":0},{"outputIndex":1}]}}' >"$details"
+[[ -z "$(post_quantum_detail_mismatches "$expected" "$details")" ]] \
+  || fail "matching post-quantum outputs reported a mismatch"
+echo '{"txid":"t","detail":{"postQuantumOutputs":[{"outputIndex":0}]}}' >"$details"
+grep -q '^t:1: ' <<<"$(post_quantum_detail_mismatches "$expected" "$details")" \
+  || fail "an omitted post-quantum output was not reported"
+
 echo "verify-nu8-regtest checks passed"
