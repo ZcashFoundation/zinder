@@ -1,0 +1,7 @@
+kind: changed
+body: Zinder now certifies Zebra 7.2.0 and parses blocks with zebra-chain 16.1.0, the release Zebra 7.2.0 uses. Zebra 7.1.0 is expected to keep working but is no longer tested; upgrade to 7.2.0 for its security fixes, without a store rebuild.
+time: 2026-12-07T10:20:16.180302007Z
+custom:
+    Bump: patch
+    PR: "1023"
+    Upgrade: compatible
