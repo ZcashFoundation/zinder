@@ -534,6 +534,61 @@ async fn postgres_mempool_worker_stops_when_another_writer_takes_its_lease() -> 
     drop_fixture_schema(&config.pool).await
 }
 
+/// A node transaction that fails hydration abandons the generation, as in the
+/// `rocksdb` live index.
+///
+/// Malformed bytes and a transaction ID that disagrees with the bytes each
+/// fail hydration while the snapshot loads and after it is certified. The
+/// worker withdraws certification, persists no event for the transaction, and
+/// reopens the node's mempool after the recovery backoff.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_abandons_a_generation_when_a_transaction_fails_hydration()
+-> eyre::Result<()> {
+    let mut harness = PostgresMempoolHarness::start("mempool_hydration_failure", None).await?;
+    let kept = synthetic_mempool_source_entry(1)?;
+    let malformed = zinder_source::MempoolSourceEntry {
+        transaction_id: zinder_core::TransactionId::from_bytes([0xEF; 32]),
+        raw_transaction_bytes: zinder_core::RawTransactionBytes::new(vec![0; 4]),
+        ..kept.clone()
+    };
+    let mismatched = zinder_source::MempoolSourceEntry {
+        transaction_id: zinder_core::TransactionId::from_bytes([0xEE; 32]),
+        ..synthetic_mempool_source_entry(2)?
+    };
+    let mut generation = 1;
+    for failing in [&malformed, &mismatched] {
+        harness.source.push_added(kept.clone())?;
+        harness.source.push_added(failing.clone())?;
+        harness.source.complete_initial_snapshot(harness.tip)?;
+        generation += 1;
+        harness.wait_for_generation(generation).await?;
+        harness.assert_certification_withdrawn().await?;
+    }
+    harness.source.push_added(kept.clone())?;
+    harness.certify_generation().await?;
+    for failing in [&malformed, &mismatched] {
+        harness.source.push_added(failing.clone())?;
+        generation += 1;
+        harness.wait_for_generation(generation).await?;
+        harness.assert_certification_withdrawn().await?;
+        harness.source.push_added(kept.clone())?;
+        harness.certify_generation().await?;
+    }
+
+    assert_eq!(
+        harness.events_after(0).await?,
+        [(
+            kept.transaction_id,
+            zinder_store::MempoolEvent::Added {
+                entry: crate::build_mempool_entry(kept.clone(), harness.epoch)?,
+            },
+        )]
+    );
+    assert_eq!(harness.live_transactions().await?, [kept.transaction_id]);
+    harness.finish().await
+}
+
 /// A PostgreSQL mempool worker following a scripted source at the baseline tip.
 struct PostgresMempoolHarness {
     _fixture: PostgresIngestFixture,
@@ -676,6 +731,23 @@ impl PostgresMempoolHarness {
         })
         .await
         .map_err(|_| eyre::eyre!("the worker never stored transaction {transaction_id:?}"))?
+    }
+
+    /// Checks that neither the worker nor the store certifies a mempool.
+    async fn assert_certification_withdrawn(&self) -> eyre::Result<()> {
+        assert_eq!(self.ready_gate.certified_source_tip(), None);
+        let read = self
+            .reader
+            .events_after(None, std::num::NonZeroU32::MIN)
+            .await;
+        assert!(
+            matches!(
+                read,
+                Err(zinder_postgres::PostgresStoreError::MempoolTipCertificationPending)
+            ),
+            "{read:?}"
+        );
+        Ok(())
     }
 
     async fn latest_sequence(&self) -> eyre::Result<u64> {
