@@ -1,3 +1,4 @@
+mod decoder_containment;
 mod node_set;
 mod nu7_activation_boundary;
 mod nu8_forwarded_address_reads;
