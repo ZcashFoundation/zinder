@@ -19,7 +19,7 @@
 )]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
@@ -45,7 +45,10 @@ use zinder_ingest::{
     canonical_control_channel, run_canonical_writer_with_control,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_store::{RawBlobRetention, RocksDbCanonicalStore, RocksDbResourceBudget};
+use zinder_store::{
+    CanonicalReorgPolicy, CanonicalReplayScan, CanonicalStoreRequirements, RawBlobRetention,
+    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
+};
 use zinder_testkit::live::{LiveTestEnv, init, require_live_for};
 
 use crate::common::{
@@ -77,7 +80,8 @@ async fn follower_crosses_nu8_and_stores_the_node_post_quantum_facts() -> Result
     let writer = LiveWriter::start(&env, &node)?;
     let tip = writer.wait_for_node_tip(&env).await?;
     let stopped = writer.stop().await?;
-    let coverage = assert_stored_chain_matches_node(&env, &stopped.store, tip.height).await?;
+    let stored = stored_chain(stopped.store.scan_canonical_replay()?)?;
+    let coverage = assert_stored_chain_matches_node(&env, &stored, tip.height).await?;
     coverage.assert_crosses_nu8_with_a_post_quantum_spend(node.nu8_height)
 }
 
@@ -104,7 +108,8 @@ async fn follower_follows_reorgs_that_remove_and_restore_a_post_quantum_spend() 
     );
 
     let mut invalidated = Vec::new();
-    let reorgs = reorganize_out_and_back(&env, &writer, spend_height, &mut invalidated).await;
+    let reorgs =
+        reorganize_out_and_back(&env, &node, &writer, spend_height, &mut invalidated).await;
     for block_hash in &invalidated {
         rpc_reconsider_block(&env, block_hash).await?;
     }
@@ -112,29 +117,48 @@ async fn follower_follows_reorgs_that_remove_and_restore_a_post_quantum_spend() 
 
     let final_tip = writer.wait_for_node_tip(&env).await?;
     let stopped = writer.stop().await?;
-    let coverage = assert_stored_chain_matches_node(&env, &stopped.store, final_tip.height).await?;
+    let stored = stored_chain(stopped.store.scan_canonical_replay()?)?;
+    let coverage = assert_stored_chain_matches_node(&env, &stored, final_tip.height).await?;
     coverage.assert_crosses_nu8_with_a_post_quantum_spend(node.nu8_height)
 }
 
 /// Reorganizes the blocks from `spend_height` to the tip out and back in.
 ///
 /// The node first switches to a replacement branch longer than the original
-/// one, then returns to the original blocks once that branch is invalid, which
-/// is a switch to a shorter branch, and finally extends them past the
+/// one that spends none of the post-quantum coins the block at `spend_height`
+/// spends. The writer's stored chain must then match that branch. The node
+/// then returns to the original blocks once the replacement branch is invalid,
+/// which is a switch to a shorter branch, and finally extends them past the
 /// replacement branch. The writer must reach the node's tip after each switch
 /// without an upgrade hold.
 async fn reorganize_out_and_back(
     env: &LiveTestEnv,
+    node: &Nu8Node,
     writer: &LiveWriter,
     spend_height: BlockHeight,
     invalidated: &mut Vec<String>,
 ) -> Result<()> {
     let original_tip = node_tip(env).await?;
     let original = rpc_block_hash_at_height(env, spend_height.value()).await?;
+    let spent = post_quantum_outpoints_spent_at(env, spend_height).await?;
     rpc_invalidate_block(env, &original).await?;
     invalidated.push(original.clone());
-    // The node may move to an older side branch rather than to the parent, so
-    // mine from wherever it is to one block above the original tip.
+    // The node may move to an older side branch, such as one an earlier
+    // verification run left, that spends the same coins. Invalidate each of
+    // its blocks that does, so the replacement branch removes the spend. The
+    // node keeps one invalidated block per height, so a second one at a height
+    // would make the first impossible to reconsider.
+    let mut invalidated_heights = HashSet::from([spend_height.value()]);
+    while let Some((height, block_hash)) = block_spending_any(env, node.nu8_height, &spent).await? {
+        ensure!(
+            invalidated_heights.insert(height),
+            "block {block_hash} at {height} spends a post-quantum coin block {} spent, but the block at {height} is already invalidated",
+            spend_height.value()
+        );
+        rpc_invalidate_block(env, &block_hash).await?;
+        invalidated.push(block_hash);
+    }
+    // Mine from wherever the node is to one block above the original tip.
     let rewound_tip = node_tip(env).await?;
     let blocks_to_mine = (original_tip.height.value() + 1)
         .saturating_sub(rewound_tip.height.value())
@@ -147,7 +171,17 @@ async fn reorganize_out_and_back(
         replaced_tip.height.value(),
         original_tip.height.value()
     );
+    ensure!(
+        block_spending_any(env, node.nu8_height, &spent)
+            .await?
+            .is_none(),
+        "the replacement branch spends a post-quantum coin that block {} spent",
+        spend_height.value()
+    );
     writer.assert_no_upgrade_hold()?;
+    writer
+        .assert_visible_chain_matches_node(env, replaced_tip.height)
+        .await?;
 
     let replacement = rpc_block_hash_at_height(env, spend_height.value()).await?;
     rpc_reconsider_block(env, &original).await?;
@@ -243,6 +277,7 @@ async fn node_tip(env: &LiveTestEnv) -> Result<NodeTip> {
 /// The production canonical writer, running against the live node.
 struct LiveWriter {
     canonical: CanonicalControlHandle,
+    reorg_window_blocks: u32,
     task: JoinHandle<Result<RocksDbCanonicalStore, CanonicalWriterError>>,
     cancel: CancellationToken,
     readiness: ComposedReadiness,
@@ -307,6 +342,7 @@ impl LiveWriter {
         });
         Ok(Self {
             canonical,
+            reorg_window_blocks: node.reorg_window_blocks,
             task,
             cancel,
             readiness,
@@ -343,6 +379,27 @@ impl LiveWriter {
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// Compares the chain the running writer has made visible, read through
+    /// a canonical secondary, with the node from height 1 to `tip_height`.
+    async fn assert_visible_chain_matches_node(
+        &self,
+        env: &LiveTestEnv,
+        tip_height: BlockHeight,
+    ) -> Result<Coverage> {
+        let secondary = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+            self.temporary.path().join("canonical"),
+            self.temporary
+                .path()
+                .join(format!("secondary-{}", tip_height.value())),
+            Network::ZcashRegtest,
+            CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+            CanonicalReorgPolicy::new(self.reorg_window_blocks)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let stored = stored_chain(secondary.scan_canonical_replay()?)?;
+        assert_stored_chain_matches_node(env, &stored, tip_height).await
     }
 
     fn assert_no_upgrade_hold(&self) -> Result<()> {
@@ -471,6 +528,51 @@ async fn newest_post_quantum_spend_height(
     Ok(None)
 }
 
+/// The outpoints the post-quantum inputs of the block at `height` spend.
+async fn post_quantum_outpoints_spent_at(
+    env: &LiveTestEnv,
+    height: BlockHeight,
+) -> Result<HashSet<TransparentOutPoint>> {
+    let mut spent = HashSet::new();
+    for transaction in node_block(env, height).await?.tx {
+        spent.extend(
+            transaction
+                .post_quantum_inputs()?
+                .into_iter()
+                .map(|input| input.spent_outpoint),
+        );
+    }
+    ensure!(
+        !spent.is_empty(),
+        "block {} spends no post-quantum coin",
+        height.value()
+    );
+    Ok(spent)
+}
+
+/// The height and hash of the newest block from `nu8_height` to the node's tip
+/// whose post-quantum inputs spend one of `spent`.
+async fn block_spending_any(
+    env: &LiveTestEnv,
+    nu8_height: BlockHeight,
+    spent: &HashSet<TransparentOutPoint>,
+) -> Result<Option<(u32, String)>> {
+    let tip = node_tip(env).await?;
+    for height in (nu8_height.value()..=tip.height.value()).rev() {
+        let block = node_block(env, BlockHeight::new(height)).await?;
+        for transaction in &block.tx {
+            if transaction
+                .post_quantum_inputs()?
+                .iter()
+                .any(|input| spent.contains(&input.spent_outpoint))
+            {
+                return Ok(Some((height, block.hash)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// What the compared chain covers.
 #[derive(Default)]
 struct Coverage {
@@ -510,24 +612,29 @@ impl Coverage {
     }
 }
 
+/// Every block a canonical replay scan yields, by height.
+fn stored_chain(replay: CanonicalReplayScan<'_>) -> Result<BTreeMap<u32, CanonicalBlockFacts>> {
+    let mut stored = BTreeMap::new();
+    for block in replay {
+        let facts = block?.into_facts();
+        stored.insert(facts.block_header.height.value(), facts);
+    }
+    Ok(stored)
+}
+
 /// Compares every stored block from height 1 to `tip_height` with the node.
 async fn assert_stored_chain_matches_node(
     env: &LiveTestEnv,
-    store: &RocksDbCanonicalStore,
+    stored: &BTreeMap<u32, CanonicalBlockFacts>,
     tip_height: BlockHeight,
 ) -> Result<Coverage> {
-    let mut stored = BTreeMap::new();
-    for replay in store.scan_canonical_replay()? {
-        let facts = replay?.into_facts();
-        stored.insert(facts.block_header.height.value(), facts);
-    }
     assert_eq!(
         stored.keys().copied().collect::<Vec<_>>(),
         (1..=tip_height.value()).collect::<Vec<_>>(),
         "stored heights"
     );
     let mut coverage = Coverage::default();
-    for (height, facts) in &stored {
+    for (height, facts) in stored {
         let node = node_block(env, BlockHeight::new(*height)).await?;
         assert_stored_block_matches_node(facts, &node, &mut coverage)?;
     }
