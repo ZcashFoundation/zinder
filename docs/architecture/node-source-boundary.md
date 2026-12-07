@@ -94,7 +94,7 @@ calculates confirmed balances from the verified outputs.
 Every method takes a `TransparentAddressLookup`: 1 to 10,000 distinct
 addresses of the source's network. TEX addresses are refused, because the
 index holds the P2PKH address a TEX address encodes; Zebra refuses one and
-Zakura matches nothing for it. Zebra 7.2.0 and Zakura 1.9.0 answer
+Zakura matches nothing for it. Zebra 7.3.0 and Zakura 1.9.1 answer
 differently, and the source gives both the same result:
 
 - **Row limit.** One answer holds at most 100,000 rows. Zebra refuses a

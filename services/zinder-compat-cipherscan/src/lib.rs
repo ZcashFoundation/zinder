@@ -14542,6 +14542,7 @@ fn cipherscan_upgrade_name(upgrade: NetworkUpgrade) -> &'static str {
         NetworkUpgrade::Nu6_2 => "NU6.2",
         NetworkUpgrade::Nu6_3 => "NU6.3",
         NetworkUpgrade::Nu7 => "NU7",
+        NetworkUpgrade::Nu8 => "NU8",
     }
 }
 

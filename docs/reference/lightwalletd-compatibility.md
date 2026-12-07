@@ -436,8 +436,8 @@ An unreachable endpoint, or one still awaiting verification, takes precedence ov
 
 | Certified runtime | Reported fee, with estimator version 0 |
 | --- | --- |
-| Zebra 7.2.0 | Mainnet: 5,000 before block 3,590,000 and 1,000 from it. Testnet and Regtest: 1,000 at every height. |
-| Zakura 1.9.0 | 1,000 at every height on every network. |
+| Zebra 7.3.0 | Mainnet: 5,000 before block 3,590,000 and 1,000 from it. Testnet and Regtest: 1,000 at every height. |
+| Zakura 1.9.1 | 1,000 at every height on every network. |
 
 Both runtimes report Revision 2 on a Regtest chain below NU7, where zingolib's Regtest schedule gives 5,000. The live NU7 test records that as a known divergence, requires 1,000 with estimator version 0 from NU7 on both runtimes, and rejects any other fee below NU7. A node that still reports 5,000 after `FEE_REDUCTION_HEIGHT` makes wallets overpay by a factor of five, because they price at the reported fee, but it does not make them fail.
 
@@ -656,7 +656,7 @@ The vendored protocol and the images the parity suite runs are:
 - `lightwallet-protocol` `v0.6.0` (`299805c19011a027d2c48c5e912dd05041f76156`);
 - `lightwalletd` `v0.6.3` (`becbf995922d54a778ca360bfc3c743677679ab1`) as the source reference, which parses the version-6 transactions that NU6.3 introduced;
 - `electriccoinco/lightwalletd:v0.6.3@sha256:40d72a159150e152e099f888c154077273babb21ade60b2281ab932b7d2c752e`;
-- `docker.io/zfnd/zebra:7.2.0@sha256:1584e661f3aecfc29e7e2f815ea83629dac7b7dec09bb30ef58cfb97d3d43492`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
-- `docker.io/zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
+- `docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
+- `docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
 
 A release needs the parity suite to pass with both node images. The test setup is in [Testing](../runbooks/testing.md).

@@ -1,4 +1,4 @@
-# Zakura 1.9.0 Regtest configuration for capturing shielded block fixtures.
+# Zakura 1.9.1 Regtest configuration for capturing shielded block fixtures.
 #
 # Maintainers use this configuration to capture fixtures. The existing
 # zakura-1.8.6-regtest-*.json fixtures in services/zinder-ingest/tests/fixtures/

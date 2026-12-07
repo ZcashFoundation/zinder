@@ -1384,7 +1384,6 @@ checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
 dependencies = [
  "futures-channel",
  "futures-core",
- "futures-executor",
  "futures-io",
  "futures-sink",
  "futures-task",
@@ -6170,9 +6169,9 @@ dependencies = [
 
 [[package]]
 name = "zebra-chain"
-version = "16.1.0"
+version = "17.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c021ab756df86e782641a427b667792dbc1e604317f8dc7e11446d984d70c29"
+checksum = "8447963ee9e6531d8c769de779a21e5728b43e5097b386ecd740ebe87674dd54"
 dependencies = [
  "bech32",
  "bitflags",
@@ -6188,7 +6187,6 @@ dependencies = [
  "dirs",
  "ed25519-zebra",
  "equihash",
- "futures",
  "group",
  "halo2_proofs",
  "hex",
