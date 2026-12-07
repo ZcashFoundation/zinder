@@ -2435,7 +2435,14 @@ async fn fetch_chain_value_pools_at_tip_preserves_source_tip_and_pool_entries() 
                     "id": "lockbox",
                     "monitored": false
                 }
-            ]
+            ],
+            // Zebra 7.2.0 reports the NU7 NSM balance beside `valuePools`, not in it.
+            "nsmValueBalance": {
+                "id": "nsm",
+                "monitored": true,
+                "chainValue": 0.0,
+                "chainValueZat": 0
+            }
         })))])?;
     let source = regtest_source(&server)?;
 
@@ -2498,7 +2505,15 @@ async fn fetch_block_value_pool_balances_binds_exact_block_and_preserves_pool_or
             {"id": "transparent", "monitored": true, "chainValueZat": 11},
             {"id": "future-pool", "monitored": false},
             {"id": "orchard", "monitored": true, "chainValueZat": 33}
-        ]
+        ],
+        "nsmValueBalance": {
+            "id": "nsm",
+            "monitored": true,
+            "chainValue": 0.0,
+            "chainValueZat": 0,
+            "valueDelta": 0.0,
+            "valueDeltaZat": 0
+        }
     })))])?;
     let source = regtest_source(&server)?;
     assert!(
