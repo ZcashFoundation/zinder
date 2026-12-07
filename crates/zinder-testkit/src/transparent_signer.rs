@@ -379,7 +379,7 @@ impl TransparentTestKey {
     /// The note's value is the spent value less the ZIP-317 fee, which counts
     /// the transparent input and the padded shielded actions: 15,000 zatoshis
     /// for one input and one note. The bundle's anchor is the empty tree,
-    /// which Zebra 7.1.0 and Zakura 1.9.0 accept for a bundle without real
+    /// which Zebra 7.2.0 and Zakura 1.9.0 accept for a bundle without real
     /// spends.
     ///
     /// Orchard accepts new value only before NU6.3 and Ironwood only from

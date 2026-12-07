@@ -3,7 +3,7 @@ name: live-tests
 # T3 (live) tests under tests/live/, double-gated by #[ignore] and
 # require_live():
 #   - regtest runs nightly, and on pull requests that touch node-facing code,
-#     once against a Dockerized Zebra 7.1.0 and once against a Dockerized
+#     once against a Dockerized Zebra 7.2.0 and once against a Dockerized
 #     Zakura 1.9.0 Regtest node. Both activate every upgrade through NU7 on the
 #     same schedule (deploy/zebra/regtest.toml, deploy/zakura/regtest.toml).
 #     The Zebra leg reads the indexer over plaintext and the Zakura leg over
@@ -171,7 +171,7 @@ jobs:
             -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
             -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
             -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-            docker.io/zfnd/zebra:7.1.0@sha256:4f9536c8061e407f9f2ec81b7e0dd2f1762f81deec316abb1530dca8796a33ba
+            docker.io/zfnd/zebra:7.2.0@sha256:1584e661f3aecfc29e7e2f815ea83629dac7b7dec09bb30ef58cfb97d3d43492
 
       # The Zakura leg serves its indexer over mutual TLS, so the indexer tests
       # run Zinder's TLS client against a real node while the Zebra leg covers

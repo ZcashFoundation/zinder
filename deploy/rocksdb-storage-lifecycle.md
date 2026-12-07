@@ -94,7 +94,7 @@ The runner validates the report with `scripts/validate-rocksdb-storage-lifecycle
 Use the deployed runtimes for this measurement. The Testnet lifecycle harness
 above measures store builds in sequence. Start from empty Zinder volumes for
 each arm, and follow the [Mainnet fixture runbook](../docs/runbooks/mainnet-benchmark-fixture.md)
-to provision an archive node. Use one pinned node runtime per run (Zebra 7.1.0
+to provision an archive node. Use one pinned node runtime per run (Zebra 7.2.0
 or Zakura 1.9.0). Record the fixture or node state at startup, including whether
 the node resumed a restored database.
 

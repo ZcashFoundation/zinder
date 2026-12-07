@@ -10,8 +10,8 @@
 #   and `zinder-explorer` when reproducing a historical pinned release).
 set -euo pipefail
 
-# Zebra 7.1.0, the node runtime pinned in CLAUDE.md and the live lanes.
-ZEBRA_IMAGE=docker.io/zfnd/zebra:7.1.0@sha256:4f9536c8061e407f9f2ec81b7e0dd2f1762f81deec316abb1530dca8796a33ba
+# Zebra 7.2.0, the node runtime pinned in CLAUDE.md and the live lanes.
+ZEBRA_IMAGE=docker.io/zfnd/zebra:7.2.0@sha256:1584e661f3aecfc29e7e2f815ea83629dac7b7dec09bb30ef58cfb97d3d43492
 JQ_URL=https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64
 JQ_SHA256=b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
 GRPCURL_URL=https://github.com/fullstorydev/grpcurl/releases/download/v1.9.4/grpcurl_1.9.4_linux_x86_64.tar.gz
