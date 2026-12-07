@@ -592,6 +592,13 @@ and invalidated events. Mempool state is not part of block commits. Readers get 
 through the private control API. See
 [ADR-0012](../adrs/0012-mempool-topology-and-retention.md).
 
+When a new snapshot replaces the served one, ingest appends events only for
+the transactions that left or joined: a removal for each transaction the node
+no longer lists, and an `Added` event for each new one. A removal of a
+transaction that is not live, or a second addition of one that is, appends
+nothing. A client that follows events from an earlier snapshot therefore
+stays in sync, on either storage engine.
+
 After a tip change, the certified mempool can serve at its own tip for up to
 30 seconds while ingest stages a replacement. Further tip changes do not
 restart the clock. At expiry, ingest withdraws mempool readiness and live

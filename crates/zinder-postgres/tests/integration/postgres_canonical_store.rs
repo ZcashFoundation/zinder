@@ -40,6 +40,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod fee_commit_proxy;
 mod memory_seal_parity;
+mod mempool_membership;
 mod replica_admission;
 mod tree_state_replay;
 
@@ -1492,6 +1493,22 @@ async fn mempool_writer_and_reader_enforce_byte_cap_and_heartbeat_liveness() -> 
         assert!(DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES >= 3_670_016);
     }
     let env = PostgresTestEnv::setup("mempool").await?;
+    let (writer, reader, epoch) = open_mempool_store(&env, Duration::from_secs(1)).await?;
+    let mut mp_writer = writer.open_mempool_writer().await?;
+    let mp_reader = reader.mempool_reader();
+    verify_mempool_lifecycle(&mut mp_writer, &mp_reader, epoch).await?;
+    env.cleanup().await
+}
+
+/// Builds a two-block store and opens a reader at its visible tip.
+async fn open_mempool_store(
+    env: &PostgresTestEnv,
+    lease_ttl: Duration,
+) -> Result<(
+    PostgresCanonicalWriter,
+    PostgresCanonicalReader,
+    zinder_core::ChainEpoch,
+)> {
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let initial = build_synthetic_chain(network, 2, 1, false);
@@ -1508,7 +1525,7 @@ async fn mempool_writer_and_reader_enforce_byte_cap_and_heartbeat_liveness() -> 
     )?;
 
     let mut builder = PostgresCanonicalBuilder::begin_construction(
-        env.writer_config("writer-mp", 2, Duration::from_secs(1)),
+        env.writer_config("writer-mp", 2, lease_ttl),
         plan,
         CURSOR_AUTH_KEY,
     )
@@ -1524,10 +1541,7 @@ async fn mempool_writer_and_reader_enforce_byte_cap_and_heartbeat_liveness() -> 
 
     let (reader, snap, _) =
         PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
-    let mut mp_writer = writer.open_mempool_writer().await?;
-    let mp_reader = reader.mempool_reader();
-    verify_mempool_lifecycle(&mut mp_writer, &mp_reader, snap.chain_epoch()).await?;
-    env.cleanup().await
+    Ok((writer, reader, snap.chain_epoch()))
 }
 
 async fn verify_mempool_lifecycle(
@@ -1598,14 +1612,40 @@ async fn verify_mempool_lifecycle(
             .await?,
         PostgresMempoolTransactionLookup::Pending(_)
     ));
-    let events = mp_reader
-        .events_after(None, NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN))
-        .await?;
-    assert_eq!(events.len(), 5);
+    assert_membership_history(mp_reader).await?;
     verify_mempool_recertification(mp_writer, mp_reader, tip, absent).await?;
 
     tokio::time::sleep(Duration::from_millis(1_300)).await;
     assert_mempool_unavailable_without_wait(mp_reader).await
+}
+
+async fn assert_membership_history(reader: &zinder_postgres::PostgresMempoolReader) -> Result<()> {
+    let events = reader
+        .events_after(None, NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN))
+        .await?;
+    // Seeds 1-3 join with the first snapshot and 0 and 4 with a delta. The
+    // second snapshot drops 0 and 4, and the last delta drops 2 and adds 0.
+    assert_eq!(
+        events
+            .iter()
+            .map(|envelope| (
+                matches!(envelope.event, zinder_store::MempoolEvent::Added { .. }),
+                envelope.transaction_id().as_bytes()[0],
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (true, 1),
+            (true, 2),
+            (true, 3),
+            (true, 0),
+            (true, 4),
+            (false, 0),
+            (false, 4),
+            (false, 2),
+            (true, 0),
+        ]
+    );
+    Ok(())
 }
 
 async fn assert_mempool_unavailable_without_wait(
@@ -1699,7 +1739,15 @@ async fn verify_snapshot_walk_survives_inserts(
             100,
         )
         .await?;
-    assert_snapshot_expired(reader, first).await
+    let repeated = reader
+        .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
+        .await?;
+    assert_eq!(repeated.len(), added_txids.len());
+    let resumed = reader
+        .snapshot_page(first.next_cursor.as_ref(), NonZeroU32::MIN, 1_200)
+        .await?;
+    assert_eq!(resumed.entries, [make_mempool_entry(2, 700, epoch)?]);
+    Ok(())
 }
 
 async fn assert_snapshot_expired(

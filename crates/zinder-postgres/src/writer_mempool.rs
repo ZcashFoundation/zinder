@@ -1,23 +1,26 @@
 //! PostgreSQL live mempool writer (`mempool_writer_state`, `mempool_tx`, `mempool_event`).
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
-use zinder_core::{BlockId, MempoolEntry, Network, TransactionId, UnixTimestampMillis};
+use zinder_core::{
+    BlockId, MempoolEntry, MempoolEvictionReason, Network, TransactionId, UnixTimestampMillis,
+};
 use zinder_store::{
     MempoolEvent, MempoolEventEnvelope, encode_mempool_entry, encode_mempool_event_envelope,
 };
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
-use crate::encoding::{i64_to_u64, u64_to_i64};
+use crate::encoding::{i64_to_u64, slice_to_array32, u64_to_i64};
 use zinder_store::ArtifactFamily;
 
 /// One mempool write batch against `mempool_writer_state`, `mempool_tx`, and `mempool_event`.
 #[derive(Clone, Debug)]
 pub struct PostgresMempoolDelta {
-    /// Additions replacing or inserting active entries.
+    /// Additions of transactions that are not yet live.
     pub added: Vec<(MempoolEntry, UnixTimestampMillis)>,
     /// Evictions/expirations removing active entries.
     pub invalidated: Vec<(
@@ -123,6 +126,13 @@ impl PostgresMempoolWriter {
     }
 
     /// Replaces the snapshot and certifies its source tip in the same transaction.
+    ///
+    /// The event log records only membership changes, as the `rocksdb` live index does. Each
+    /// live transaction the snapshot no longer lists gets an `Invalidated` event with an
+    /// unknown reason, and each listed transaction that is not live gets an `Added` event.
+    /// Transactions that stay live keep their rows and get no event, and a transaction the
+    /// snapshot lists twice is added once. Retained events stay readable, so a client
+    /// following the log from an earlier snapshot stays in sync.
     pub async fn replace_snapshot(
         &mut self,
         entries: &[MempoolEntry],
@@ -132,19 +142,18 @@ impl PostgresMempoolWriter {
         let owner_owned = self.writer_identity.clone();
         let tip_height = i64::from(source_tip.height.value());
         let tip_hash = source_tip.hash.as_bytes();
-        let rows = self.prepare_snapshot_rows(entries, observed_at)?;
+        let snapshot = entries.to_vec();
+        let encoder = self.event_encoder();
+        let latest_sequence = self.latest_sequence;
         let schema = self.pool.schema_name().to_owned();
         let ttl_secs = self.lease_ttl.as_secs_f64().max(1.0);
         let term_i64 = u64_to_i64(self.writer_term, "writer_term")?;
         let next_epoch = self.snapshot_epoch.saturating_add(1);
         let next_epoch_i64 = u64_to_i64(next_epoch, "snapshot_epoch")?;
-        let new_latest_i64 = u64_to_i64(rows.new_latest, "latest_sequence")?;
-        let floor_i64 = u64_to_i64(rows.old_floor, "oldest_retained_sequence")?;
         let expected_term = self.writer_term;
-        let new_latest = rows.new_latest;
-        let old_floor = rows.old_floor;
 
-        self.pool
+        let new_latest = self
+            .pool
             .with_write_transaction("replacing postgres mempool snapshot", move |txn| {
                 Box::pin(async move {
                     let lease = MempoolLeaseExpectation {
@@ -154,21 +163,24 @@ impl PostgresMempoolWriter {
                         expected_term,
                     };
                     verify_mempool_lease_txn(&txn, &schema, &lease).await?;
-                    write_snapshot_rows_txn(&txn, &schema, &rows).await?;
+                    let live = read_live_transaction_ids_txn(&txn, &schema, None).await?;
+                    let changes =
+                        snapshot_changes(encoder, latest_sequence, &live, &snapshot, observed_at)?;
+                    apply_mempool_rows_txn(&txn, &schema, &changes).await?;
+                    let new_latest_i64 = u64_to_i64(changes.latest_sequence, "latest_sequence")?;
                     let upd = format!(
                         "UPDATE {schema}.mempool_writer_state \
-                         SET snapshot_epoch = $1, latest_sequence = $2, oldest_retained_sequence = $3, \
-                             heartbeat_expires_at = clock_timestamp() + make_interval(secs => $4), \
+                         SET snapshot_epoch = $1, latest_sequence = $2, \
+                             heartbeat_expires_at = clock_timestamp() + make_interval(secs => $3), \
                              updated_at = clock_timestamp(), \
-                             certified_tip_height = $6, certified_tip_hash = $7 \
-                         WHERE id = 1 AND writer_term = $5"
+                             certified_tip_height = $5, certified_tip_hash = $6 \
+                         WHERE id = 1 AND writer_term = $4"
                     );
                     txn.execute_typed(
                         &upd,
                         &[
                             (&next_epoch_i64, Type::INT8),
                             (&new_latest_i64, Type::INT8),
-                            (&floor_i64, Type::INT8),
                             (&ttl_secs, Type::FLOAT8),
                             (&term_i64, Type::INT8),
                             (&tip_height, Type::INT8),
@@ -179,14 +191,13 @@ impl PostgresMempoolWriter {
                     .map_err(|err| {
                         PostgresStoreError::sql("advancing mempool_writer_state snapshot", &err)
                     })?;
-                    Ok((txn, ()))
+                    Ok((txn, changes.latest_sequence))
                 })
             })
             .await?;
 
         self.snapshot_epoch = next_epoch;
         self.latest_sequence = new_latest;
-        self.oldest_retained_sequence = old_floor;
         Ok(())
     }
 
@@ -217,86 +228,32 @@ impl PostgresMempoolWriter {
         Ok(())
     }
 
-    fn prepare_snapshot_rows(
-        &self,
-        entries: &[MempoolEntry],
-        observed_at: UnixTimestampMillis,
-    ) -> Result<PreparedSnapshotRows, PostgresStoreError> {
-        let mut txids: Vec<[u8; 32]> = Vec::with_capacity(entries.len());
-        let mut seqs: Vec<i64> = Vec::with_capacity(entries.len());
-        let mut entry_blobs: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
-        let mut envelopes: Vec<(i64, Vec<u8>)> = Vec::with_capacity(entries.len());
-
-        let mut seq = self.latest_sequence;
-        for entry in entries {
-            seq = seq.saturating_add(1);
-            let seq_i64 = u64_to_i64(seq, "mempool_event_sequence")?;
-            let txid = entry.transaction_id();
-            let cursor = zinder_store::StreamCursorTokenV1::mempool_event(
-                self.network,
-                seq,
-                txid,
-                self.cursor_auth_key,
-            )
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
-            })?;
-            let env = MempoolEventEnvelope {
-                cursor,
-                event_sequence: seq,
-                source_observed_unix_millis: observed_at.value(),
-                event: MempoolEvent::Added {
-                    entry: entry.clone(),
-                },
-            };
-            let env_bytes = encode_mempool_event_envelope(&env).map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
-            })?;
-            txids.push(txid.as_bytes());
-            seqs.push(seq_i64);
-            entry_blobs.push(encode_mempool_entry(entry));
-            envelopes.push((seq_i64, env_bytes));
-        }
-        let old_floor = self
-            .oldest_retained_sequence
-            .max(self.latest_sequence.saturating_add(1))
-            .min(seq.saturating_add(1));
-        Ok(PreparedSnapshotRows {
-            txids,
-            seqs,
-            entry_blobs,
-            envelopes,
-            new_latest: seq,
-            old_floor,
-        })
-    }
-
     /// Applies an incremental mempool delta (adds, evictions, mined confirmations) atomically.
+    ///
+    /// Removals apply first, then additions. As in the `rocksdb` live index, a removal of a
+    /// transaction that is not live and an addition of one that is already live change
+    /// nothing and append no event.
     pub async fn apply_delta(
         &mut self,
         delta: &PostgresMempoolDelta,
         max_retained_events: u64,
     ) -> Result<(), PostgresStoreError> {
-        let prepared = self.prepare_delta_rows(delta)?;
-        if prepared.envelopes.is_empty() {
+        if delta.added.is_empty() && delta.invalidated.is_empty() && delta.mined.is_empty() {
             return self.refresh_heartbeat().await;
         }
 
+        let delta = delta.clone();
+        let encoder = self.event_encoder();
+        let latest_sequence = self.latest_sequence;
+        let oldest_retained_sequence = self.oldest_retained_sequence;
+        let snapshot_epoch = self.snapshot_epoch;
         let schema = self.pool.schema_name().to_owned();
         let owner_owned = self.writer_identity.clone();
         let term_i64 = u64_to_i64(self.writer_term, "writer_term")?;
         let ttl_secs = self.lease_ttl.as_secs_f64().max(1.0);
-        let new_latest = prepared.new_latest;
-        let new_latest_i64 = u64_to_i64(new_latest, "latest_sequence")?;
-        let pruned_floor = new_latest
-            .saturating_sub(max_retained_events)
-            .saturating_add(1)
-            .max(self.oldest_retained_sequence);
-        let floor_i64 = u64_to_i64(pruned_floor, "oldest_retained_sequence")?;
         let expected_term = self.writer_term;
 
-        let snapshot_epoch = self.snapshot_epoch;
-        self.snapshot_epoch = self
+        let applied = self
             .pool
             .with_write_transaction("applying postgres mempool delta", move |txn| {
                 Box::pin(async move {
@@ -307,122 +264,59 @@ impl PostgresMempoolWriter {
                         expected_term,
                     };
                     verify_mempool_lease_txn(&txn, &schema, &lease).await?;
-                    let invalidates_snapshot = apply_mempool_rows_txn(
-                        &txn,
-                        &schema,
-                        &prepared.removals,
-                        &prepared.additions,
-                        &prepared.envelopes,
-                    )
-                    .await?;
-                    let next_snapshot_epoch = snapshot_epoch + u64::from(invalidates_snapshot);
+                    let mentioned = delta.transaction_ids();
+                    let live =
+                        read_live_transaction_ids_txn(&txn, &schema, Some(&mentioned)).await?;
+                    let changes = delta_changes(encoder, latest_sequence, live, &delta)?;
+                    if changes.envelopes.is_empty() {
+                        return Ok((txn, None));
+                    }
+                    apply_mempool_rows_txn(&txn, &schema, &changes).await?;
+                    let advanced = AdvancedMempoolLog {
+                        latest_sequence: changes.latest_sequence,
+                        oldest_retained_sequence: changes
+                            .latest_sequence
+                            .saturating_sub(max_retained_events)
+                            .saturating_add(1)
+                            .max(oldest_retained_sequence),
+                        snapshot_epoch: snapshot_epoch + u64::from(!changes.removals.is_empty()),
+                    };
                     prune_and_advance_mempool_state_txn(
                         &txn,
                         &schema,
                         MempoolStateAdvance {
-                            floor_i64,
-                            snapshot_epoch: u64_to_i64(next_snapshot_epoch, "snapshot_epoch")?,
-                            new_latest_i64,
+                            floor_i64: u64_to_i64(
+                                advanced.oldest_retained_sequence,
+                                "oldest_retained_sequence",
+                            )?,
+                            snapshot_epoch: u64_to_i64(advanced.snapshot_epoch, "snapshot_epoch")?,
+                            new_latest_i64: u64_to_i64(
+                                advanced.latest_sequence,
+                                "latest_sequence",
+                            )?,
                             ttl_secs,
                             term_i64,
                         },
                     )
                     .await?;
-                    Ok((txn, next_snapshot_epoch))
+                    Ok((txn, Some(advanced)))
                 })
             })
             .await?;
 
-        self.latest_sequence = new_latest;
-        self.oldest_retained_sequence = pruned_floor;
+        if let Some(advanced) = applied {
+            self.latest_sequence = advanced.latest_sequence;
+            self.oldest_retained_sequence = advanced.oldest_retained_sequence;
+            self.snapshot_epoch = advanced.snapshot_epoch;
+        }
         Ok(())
     }
 
-    fn prepare_delta_rows(
-        &self,
-        delta: &PostgresMempoolDelta,
-    ) -> Result<PreparedDeltaRows, PostgresStoreError> {
-        let mut removals: Vec<[u8; 32]> = Vec::new();
-        let mut additions: Vec<([u8; 32], i64, Vec<u8>)> = Vec::new();
-        let mut envelopes: Vec<(i64, Vec<u8>)> = Vec::new();
-        let mut seq = self.latest_sequence;
-
-        for (txid, reason, observed_at) in &delta.invalidated {
-            seq = seq.saturating_add(1);
-            removals.push(txid.as_bytes());
-            envelopes.push(self.build_envelope_row(
-                seq,
-                *txid,
-                *observed_at,
-                MempoolEvent::Invalidated {
-                    transaction_id: *txid,
-                    reason: *reason,
-                },
-            )?);
+    const fn event_encoder(&self) -> MempoolEventEncoder {
+        MempoolEventEncoder {
+            network: self.network,
+            cursor_auth_key: self.cursor_auth_key,
         }
-        for (txid, block_id, observed_at) in &delta.mined {
-            seq = seq.saturating_add(1);
-            removals.push(txid.as_bytes());
-            envelopes.push(self.build_envelope_row(
-                seq,
-                *txid,
-                *observed_at,
-                MempoolEvent::Mined {
-                    transaction_id: *txid,
-                    mined_height: block_id.height,
-                    block_hash: block_id.hash,
-                },
-            )?);
-        }
-        for (entry, observed_at) in &delta.added {
-            seq = seq.saturating_add(1);
-            let seq_i64 = u64_to_i64(seq, "mempool_event_sequence")?;
-            let txid = entry.transaction_id();
-            additions.push((txid.as_bytes(), seq_i64, encode_mempool_entry(entry)));
-            envelopes.push(self.build_envelope_row(
-                seq,
-                txid,
-                *observed_at,
-                MempoolEvent::Added {
-                    entry: entry.clone(),
-                },
-            )?);
-        }
-        Ok(PreparedDeltaRows {
-            removals,
-            additions,
-            envelopes,
-            new_latest: seq,
-        })
-    }
-
-    fn build_envelope_row(
-        &self,
-        seq: u64,
-        txid: TransactionId,
-        observed_at: UnixTimestampMillis,
-        event: MempoolEvent,
-    ) -> Result<(i64, Vec<u8>), PostgresStoreError> {
-        let seq_i64 = u64_to_i64(seq, "mempool_event_sequence")?;
-        let cursor = zinder_store::StreamCursorTokenV1::mempool_event(
-            self.network,
-            seq,
-            txid,
-            self.cursor_auth_key,
-        )
-        .map_err(|err| {
-            PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
-        })?;
-        let env = MempoolEventEnvelope {
-            cursor,
-            event_sequence: seq,
-            source_observed_unix_millis: observed_at.value(),
-            event,
-        };
-        let bytes = encode_mempool_event_envelope(&env).map_err(|err| {
-            PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
-        })?;
-        Ok((seq_i64, bytes))
     }
 
     /// Renews the mempool writer heartbeat TTL via DB `clock_timestamp()`.
@@ -460,20 +354,205 @@ impl PostgresMempoolWriter {
     }
 }
 
-struct PreparedSnapshotRows {
-    txids: Vec<[u8; 32]>,
-    seqs: Vec<i64>,
-    entry_blobs: Vec<Vec<u8>>,
-    envelopes: Vec<(i64, Vec<u8>)>,
-    new_latest: u64,
-    old_floor: u64,
+impl PostgresMempoolDelta {
+    fn transaction_ids(&self) -> Vec<[u8; 32]> {
+        self.invalidated
+            .iter()
+            .map(|(transaction_id, _, _)| *transaction_id)
+            .chain(
+                self.mined
+                    .iter()
+                    .map(|(transaction_id, _, _)| *transaction_id),
+            )
+            .chain(self.added.iter().map(|(entry, _)| entry.transaction_id()))
+            .map(TransactionId::as_bytes)
+            .collect()
+    }
 }
 
-struct PreparedDeltaRows {
+/// Encodes mempool event envelopes with cursors signed for one network and key.
+#[derive(Clone, Copy)]
+struct MempoolEventEncoder {
+    network: Network,
+    cursor_auth_key: [u8; 32],
+}
+
+impl MempoolEventEncoder {
+    fn encode(
+        self,
+        sequence: u64,
+        transaction_id: TransactionId,
+        observed_at: UnixTimestampMillis,
+        event: MempoolEvent,
+    ) -> Result<Vec<u8>, PostgresStoreError> {
+        let cursor = zinder_store::StreamCursorTokenV1::mempool_event(
+            self.network,
+            sequence,
+            transaction_id,
+            self.cursor_auth_key,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
+        })?;
+        let envelope = MempoolEventEnvelope {
+            cursor,
+            event_sequence: sequence,
+            source_observed_unix_millis: observed_at.value(),
+            event,
+        };
+        encode_mempool_event_envelope(&envelope).map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
+        })
+    }
+}
+
+/// Events one mempool write appends, with the `mempool_tx` rows they remove and insert.
+struct MempoolRowChanges {
+    latest_sequence: u64,
     removals: Vec<[u8; 32]>,
     additions: Vec<([u8; 32], i64, Vec<u8>)>,
     envelopes: Vec<(i64, Vec<u8>)>,
-    new_latest: u64,
+}
+
+impl MempoolRowChanges {
+    const fn after(latest_sequence: u64) -> Self {
+        Self {
+            latest_sequence,
+            removals: Vec::new(),
+            additions: Vec::new(),
+            envelopes: Vec::new(),
+        }
+    }
+
+    fn remove(
+        &mut self,
+        encoder: MempoolEventEncoder,
+        event: MempoolEvent,
+        observed_at: UnixTimestampMillis,
+    ) -> Result<(), PostgresStoreError> {
+        let transaction_id = event.transaction_id();
+        self.append(encoder, transaction_id, observed_at, event)?;
+        self.removals.push(transaction_id.as_bytes());
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        encoder: MempoolEventEncoder,
+        entry: &MempoolEntry,
+        observed_at: UnixTimestampMillis,
+    ) -> Result<(), PostgresStoreError> {
+        let transaction_id = entry.transaction_id();
+        let sequence = self.append(
+            encoder,
+            transaction_id,
+            observed_at,
+            MempoolEvent::Added {
+                entry: entry.clone(),
+            },
+        )?;
+        self.additions.push((
+            transaction_id.as_bytes(),
+            sequence,
+            encode_mempool_entry(entry),
+        ));
+        Ok(())
+    }
+
+    fn append(
+        &mut self,
+        encoder: MempoolEventEncoder,
+        transaction_id: TransactionId,
+        observed_at: UnixTimestampMillis,
+        event: MempoolEvent,
+    ) -> Result<i64, PostgresStoreError> {
+        let sequence = self.latest_sequence.saturating_add(1);
+        let sequence_i64 = u64_to_i64(sequence, "mempool_event_sequence")?;
+        let envelope = encoder.encode(sequence, transaction_id, observed_at, event)?;
+        self.latest_sequence = sequence;
+        self.envelopes.push((sequence_i64, envelope));
+        Ok(sequence_i64)
+    }
+}
+
+/// Membership changes from the live rows to a complete node snapshot.
+fn snapshot_changes(
+    encoder: MempoolEventEncoder,
+    latest_sequence: u64,
+    live: &BTreeSet<TransactionId>,
+    snapshot: &[MempoolEntry],
+    observed_at: UnixTimestampMillis,
+) -> Result<MempoolRowChanges, PostgresStoreError> {
+    let listed: BTreeSet<TransactionId> =
+        snapshot.iter().map(MempoolEntry::transaction_id).collect();
+    let mut changes = MempoolRowChanges::after(latest_sequence);
+    for transaction_id in live.difference(&listed) {
+        changes.remove(
+            encoder,
+            MempoolEvent::Invalidated {
+                transaction_id: *transaction_id,
+                reason: MempoolEvictionReason::Unknown,
+            },
+            observed_at,
+        )?;
+    }
+    let mut added = BTreeSet::new();
+    for entry in snapshot {
+        let transaction_id = entry.transaction_id();
+        if !live.contains(&transaction_id) && added.insert(transaction_id) {
+            changes.add(encoder, entry, observed_at)?;
+        }
+    }
+    Ok(changes)
+}
+
+/// Membership changes a delta makes to the live rows it names.
+fn delta_changes(
+    encoder: MempoolEventEncoder,
+    latest_sequence: u64,
+    mut live: BTreeSet<TransactionId>,
+    delta: &PostgresMempoolDelta,
+) -> Result<MempoolRowChanges, PostgresStoreError> {
+    let mut changes = MempoolRowChanges::after(latest_sequence);
+    for (transaction_id, reason, observed_at) in &delta.invalidated {
+        if live.remove(transaction_id) {
+            changes.remove(
+                encoder,
+                MempoolEvent::Invalidated {
+                    transaction_id: *transaction_id,
+                    reason: *reason,
+                },
+                *observed_at,
+            )?;
+        }
+    }
+    for (transaction_id, block_id, observed_at) in &delta.mined {
+        if live.remove(transaction_id) {
+            changes.remove(
+                encoder,
+                MempoolEvent::Mined {
+                    transaction_id: *transaction_id,
+                    mined_height: block_id.height,
+                    block_hash: block_id.hash,
+                },
+                *observed_at,
+            )?;
+        }
+    }
+    for (entry, observed_at) in &delta.added {
+        if live.insert(entry.transaction_id()) {
+            changes.add(encoder, entry, *observed_at)?;
+        }
+    }
+    Ok(changes)
+}
+
+/// Mempool log position and snapshot epoch after an applied delta.
+#[derive(Clone, Copy)]
+struct AdvancedMempoolLog {
+    latest_sequence: u64,
+    oldest_retained_sequence: u64,
+    snapshot_epoch: u64,
 }
 
 struct MempoolLeaseExpectation<'a> {
@@ -483,35 +562,43 @@ struct MempoolLeaseExpectation<'a> {
     expected_term: u64,
 }
 
-async fn write_snapshot_rows_txn(
+/// Reads the live transaction IDs, or only those among `among` when given.
+async fn read_live_transaction_ids_txn(
     txn: &Transaction<'_>,
     schema: &str,
-    rows: &PreparedSnapshotRows,
-) -> Result<(), PostgresStoreError> {
-    txn.execute_typed(&format!("DELETE FROM {schema}.mempool_tx"), &[])
-        .await
-        .map_err(|err| PostgresStoreError::sql("clearing mempool_tx", &err))?;
-
-    if !rows.txids.is_empty() {
-        let tx_slices: Vec<&[u8]> = rows.txids.iter().map(AsRef::as_ref).collect();
-        let blob_slices: Vec<&[u8]> = rows.entry_blobs.iter().map(AsRef::as_ref).collect();
-        let ins_tx = format!(
-            "INSERT INTO {schema}.mempool_tx (transaction_id, added_sequence, entry_bytes) \
-             SELECT * FROM unnest($1::bytea[], $2::int8[], $3::bytea[])"
-        );
-        txn.execute_typed(
-            &ins_tx,
-            &[
-                (&tx_slices, Type::BYTEA_ARRAY),
-                (&rows.seqs, Type::INT8_ARRAY),
-                (&blob_slices, Type::BYTEA_ARRAY),
-            ],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql("inserting mempool_tx baseline", &err))?;
-        insert_mempool_envelopes(txn, schema, &rows.envelopes).await?;
+    among: Option<&[[u8; 32]]>,
+) -> Result<BTreeSet<TransactionId>, PostgresStoreError> {
+    let rows = match among {
+        None => {
+            txn.query_typed(
+                &format!("SELECT transaction_id FROM {schema}.mempool_tx"),
+                &[],
+            )
+            .await
+        }
+        Some(transaction_ids) => {
+            let id_slices: Vec<&[u8]> = transaction_ids.iter().map(AsRef::as_ref).collect();
+            txn.query_typed(
+                &format!(
+                    "SELECT transaction_id FROM {schema}.mempool_tx \
+                     WHERE transaction_id = ANY($1::bytea[])"
+                ),
+                &[(&id_slices, Type::BYTEA_ARRAY)],
+            )
+            .await
+        }
     }
-    Ok(())
+    .map_err(|err| PostgresStoreError::sql("reading live mempool_tx rows", &err))?;
+    rows.iter()
+        .map(|row| {
+            slice_to_array32(
+                row.get(0),
+                ArtifactFamily::MempoolEvent,
+                "mempool_tx.transaction_id",
+            )
+            .map(TransactionId::from_bytes)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -618,54 +705,39 @@ async fn insert_mempool_envelopes(
 async fn apply_mempool_rows_txn(
     txn: &Transaction<'_>,
     schema: &str,
-    removals: &[[u8; 32]],
-    additions: &[([u8; 32], i64, Vec<u8>)],
-    envelopes: &[(i64, Vec<u8>)],
-) -> Result<bool, PostgresStoreError> {
-    let mut invalidates_snapshot = if removals.is_empty() {
-        false
-    } else {
-        let rm_slices: Vec<&[u8]> = removals.iter().map(AsRef::as_ref).collect();
+    changes: &MempoolRowChanges,
+) -> Result<(), PostgresStoreError> {
+    if !changes.removals.is_empty() {
+        let rm_slices: Vec<&[u8]> = changes.removals.iter().map(AsRef::as_ref).collect();
         txn.execute_typed(
             &format!("DELETE FROM {schema}.mempool_tx WHERE transaction_id = ANY($1::bytea[])"),
             &[(&rm_slices, Type::BYTEA_ARRAY)],
         )
         .await
-        .map_err(|err| PostgresStoreError::sql("deleting removed mempool_tx rows", &err))?
-            > 0
-    };
-    if !additions.is_empty() {
-        let mut txids: Vec<&[u8]> = Vec::with_capacity(additions.len());
-        let mut seqs = Vec::with_capacity(additions.len());
-        let mut blobs: Vec<&[u8]> = Vec::with_capacity(additions.len());
-        for (txid, seq, blob) in additions {
+        .map_err(|err| PostgresStoreError::sql("deleting removed mempool_tx rows", &err))?;
+    }
+    if !changes.additions.is_empty() {
+        let mut txids: Vec<&[u8]> = Vec::with_capacity(changes.additions.len());
+        let mut seqs = Vec::with_capacity(changes.additions.len());
+        let mut blobs: Vec<&[u8]> = Vec::with_capacity(changes.additions.len());
+        for (txid, seq, blob) in &changes.additions {
             txids.push(txid.as_slice());
             seqs.push(*seq);
             blobs.push(blob.as_slice());
         }
-        // The outer SELECT shares the upsert's statement snapshot and sees only preexisting rows.
-        let sql = format!(
-            "WITH upserted AS (
-                 INSERT INTO {schema}.mempool_tx (transaction_id, added_sequence, entry_bytes)
-                 SELECT * FROM unnest($1::bytea[], $2::int8[], $3::bytea[])
-                 ON CONFLICT (transaction_id) DO UPDATE
-                 SET added_sequence = EXCLUDED.added_sequence, entry_bytes = EXCLUDED.entry_bytes
-             )
-             SELECT EXISTS (SELECT 1 FROM {schema}.mempool_tx WHERE transaction_id = ANY($1))"
-        );
-        let row = txn
-            .query_typed_one(
-                &sql,
-                &[
-                    (&txids, Type::BYTEA_ARRAY),
-                    (&seqs, Type::INT8_ARRAY),
-                    (&blobs, Type::BYTEA_ARRAY),
-                ],
-            )
-            .await
-            .map_err(|err| PostgresStoreError::sql("upserting added mempool_tx rows", &err))?;
-        invalidates_snapshot |= row.get::<_, bool>(0);
+        txn.execute_typed(
+            &format!(
+                "INSERT INTO {schema}.mempool_tx (transaction_id, added_sequence, entry_bytes) \
+                 SELECT * FROM unnest($1::bytea[], $2::int8[], $3::bytea[])"
+            ),
+            &[
+                (&txids, Type::BYTEA_ARRAY),
+                (&seqs, Type::INT8_ARRAY),
+                (&blobs, Type::BYTEA_ARRAY),
+            ],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("inserting added mempool_tx rows", &err))?;
     }
-    insert_mempool_envelopes(txn, schema, envelopes).await?;
-    Ok(invalidates_snapshot)
+    insert_mempool_envelopes(txn, schema, &changes.envelopes).await
 }
