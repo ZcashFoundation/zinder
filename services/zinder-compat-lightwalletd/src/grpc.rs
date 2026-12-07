@@ -1062,7 +1062,7 @@ fn parse_compat_receivable_address(
             "transparent address network does not match server network",
         ));
     }
-    if address.script().as_raw_bytes().is_empty() {
+    if matches!(address, zebra_chain::transparent::Address::Tex { .. }) {
         return Err(Status::invalid_argument(
             "transparent address does not produce a receivable script",
         ));

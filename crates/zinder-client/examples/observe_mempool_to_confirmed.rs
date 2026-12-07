@@ -242,12 +242,12 @@ fn transparent_address_script_hash(
             .map_err(|_| IndexerError::InvalidRequest {
                 reason: format!("transparent address {address:?} could not be parsed"),
             })?;
-    let script_pub_key = zebra_address.script().as_raw_bytes().to_vec();
-    if script_pub_key.is_empty() {
+    if matches!(zebra_address, ZebraTransparentAddress::Tex { .. }) {
         return Err(IndexerError::InvalidRequest {
             reason: format!("transparent address {address:?} has no receivable script"),
         });
     }
+    let script_pub_key = zebra_address.script().as_raw_bytes().to_vec();
     let mut hasher = Sha256::new();
     hasher.update(&script_pub_key);
     let digest: [u8; 32] = hasher.finalize().into();
