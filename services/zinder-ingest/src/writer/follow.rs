@@ -1464,12 +1464,7 @@ where
     let settled_tip = anchor.settled_tip();
     let configured_window_blocks = store.reorg_policy().reorg_window_blocks();
     if observed_tip.height <= settled_tip.height && is_local_canonical_block(store, observed_tip)? {
-        return Err(CanonicalFollowError::Source(
-            SourceError::BlockReorgDuringFetch {
-                height: observed_tip.height,
-                reason: "source tip is a canonical block at or below the settled tip",
-            },
-        ));
+        return Err(source_behind_settled_tip(observed_tip));
     }
     let search_start = local_tip.height.min(observed_tip.height);
     let mut memory = ReplacementMemory::new(config.max_replacement_bytes);
@@ -1570,16 +1565,12 @@ where
             .saturating_add(configured_window_blocks),
     );
     let replacement_tip_height = requested_target.min(replacement_window_tip);
-    if first_replacement_height > replacement_tip_height
-        || first_replacement_height > local_tip.height
-    {
-        return Err(CanonicalFollowError::Source(
-            SourceError::BlockReorgDuringFetch {
-                height: observed_tip.height,
-                reason: "source rewind did not yet expose a nonempty replacement suffix",
-            },
-        ));
-    }
+    require_nonempty_replacement(
+        first_replacement_height,
+        replacement_tip_height,
+        local_tip.height,
+        observed_tip.height,
+    )?;
 
     let mut predecessor_checkpoint =
         store.replacement_parent_checkpoint(common_parent, network_upgrade_activations.as_ref())?;
@@ -1690,6 +1681,41 @@ where
         )),
         common_parent,
         observed_tip,
+    })
+}
+
+/// Refuses a replacement that would hold no block.
+///
+/// A node that rewinds below the visible tip before it serves the competing
+/// branch reports a tip at or below the fork's common parent. The refusal is a
+/// retryable source error, so the follower reads the node again rather than
+/// committing an empty replacement.
+pub(crate) fn require_nonempty_replacement(
+    first_replaced_height: BlockHeight,
+    replacement_tip_height: BlockHeight,
+    local_tip_height: BlockHeight,
+    observed_tip_height: BlockHeight,
+) -> Result<(), CanonicalFollowError> {
+    if first_replaced_height > replacement_tip_height || first_replaced_height > local_tip_height {
+        return Err(CanonicalFollowError::Source(
+            SourceError::BlockReorgDuringFetch {
+                height: observed_tip_height,
+                reason: "source rewind did not yet expose a nonempty replacement suffix",
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a source tip that is the store's own block at or below the settled tip.
+///
+/// That node is behind, not forked below settlement, so the refusal is a
+/// retryable source error and the follower reads the node again instead of
+/// parking with `reorg_window_exceeded`.
+pub(crate) fn source_behind_settled_tip(observed_tip: BlockId) -> CanonicalFollowError {
+    CanonicalFollowError::Source(SourceError::BlockReorgDuringFetch {
+        height: observed_tip.height,
+        reason: "source tip is a canonical block at or below the settled tip",
     })
 }
 
@@ -2321,10 +2347,10 @@ mod tests {
     };
 
     use super::{
-        CheckpointComponent, ControlInbox, ReplacementMemory,
+        CanonicalFollowError, CheckpointComponent, ControlInbox, ReplacementMemory, SourceError,
         await_follow_preparation_or_mempool_change, differing_checkpoint_component,
         follow_readiness, live_subtree_root_ranges, next_settled_height, publish_follow_readiness,
-        update_follow_wait, wait_for_mempool_hydration_change,
+        require_nonempty_replacement, update_follow_wait, wait_for_mempool_hydration_change,
     };
     use crate::{
         mempool_ready_channel,
@@ -2497,6 +2523,26 @@ mod tests {
             })
             .await?;
         Ok(response)
+    }
+
+    #[test]
+    fn a_replacement_waits_until_the_node_serves_a_block_above_the_fork() {
+        let at = BlockHeight::new;
+        let refused = |first, replacement_tip, local_tip, observed_tip| {
+            matches!(
+                require_nonempty_replacement(at(first), at(replacement_tip), at(local_tip), at(observed_tip)),
+                Err(CanonicalFollowError::Source(SourceError::BlockReorgDuringFetch { height, .. }))
+                    if height == at(observed_tip)
+            )
+        };
+        // The node rewound from 131 to 128 and has not mined the other branch.
+        assert!(refused(129, 128, 131, 128));
+        // A fork above the visible tip leaves nothing to replace.
+        assert!(refused(132, 133, 131, 133));
+        // Once the node serves a block at 129, the suffix holds it, also when
+        // that block is the visible tip's height.
+        assert!(require_nonempty_replacement(at(129), at(129), at(131), at(129)).is_ok());
+        assert!(require_nonempty_replacement(at(131), at(131), at(131), at(131)).is_ok());
     }
 
     #[test]

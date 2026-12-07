@@ -1,0 +1,7 @@
+kind: fixed
+body: A PostgreSQL-backed `zinder index` now reports `node_unavailable` and keeps reading when its node reports an older block of the store's own chain, as the RocksDB writer does. Before, the writer exited when the node rewound below the visible tip before it reorged, and stopped with `reorg_window_exceeded` when a restarted node's tip was at or below the settled tip. A failed node read during a follow step also no longer stops the writer, and three consecutive connection failures of such a read now switch to a `[node_fallbacks.N]` endpoint even while the node keeps answering tip reads.
+time: 2026-12-07T10:58:21.267923617Z
+custom:
+    Bump: patch
+    PR: "1024"
+    Upgrade: compatible

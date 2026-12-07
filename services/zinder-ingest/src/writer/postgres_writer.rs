@@ -56,7 +56,8 @@ use crate::{
         follow::{
             ReplacementMemory, confirm_live_subtree_roots, follow_readiness, next_settled_height,
             prepare_live_block, prepared_replacement_bytes, publish_follow_readiness,
-            reorg_window_exceeded, source_block_bytes, source_request,
+            reorg_window_exceeded, require_nonempty_replacement, source_behind_settled_tip,
+            source_block_bytes, source_request,
         },
         require_archive_construction_source, resolve_construction_range,
         validate_first_available_height,
@@ -724,16 +725,36 @@ async fn follow_postgres_writer(
                 }
                 Err(other) => return Err(other),
             };
-        state.source_outage = None;
-        if !step_postgres_follow_iteration(
+        let stepped = step_postgres_follow_iteration(
             writer,
             nodes,
             &config,
             observed_tip,
             (&mut state, activations, readiness, cancel, epoch_tx),
         )
-        .await?
-        {
+        .await;
+        let keep_following = match stepped {
+            // An outage ends only once every read of an iteration answered, so
+            // a read that keeps failing after the tip read counts toward
+            // failover.
+            Ok(keep_following) => {
+                state.source_outage = None;
+                keep_following
+            }
+            // A step commits only after every read answered, so a failed read
+            // leaves the store as it was and the node is read again.
+            Err(CanonicalFollowError::Source(source_err)) => {
+                recover_postgres_source_failure(
+                    writer,
+                    source_err,
+                    (&mut state.source_outage, &mut state.last_lease_renewal),
+                    (readiness, &config, cancel),
+                )
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
+        if !keep_following {
             return Ok(());
         }
     }
@@ -817,17 +838,7 @@ async fn step_postgres_follow_iteration(
         )
         .await;
     }
-    let Some(source_block) = fetch_next_postgres_block(
-        writer,
-        nodes,
-        visible_tip,
-        config,
-        (state, readiness, cancel),
-    )
-    .await?
-    else {
-        return Ok(true);
-    };
+    let source_block = fetch_next_postgres_block(nodes, visible_tip, config, cancel).await?;
     if source_block.parent_hash != visible_tip.hash {
         state.tip_checkpoint = apply_postgres_replacement(
             writer,
@@ -888,16 +899,11 @@ fn publish_postgres_follow_epoch(
 }
 
 async fn fetch_next_postgres_block(
-    writer: &PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     visible_tip: BlockId,
     config: &crate::CanonicalFollowConfig,
-    (state, readiness, cancel): (
-        &mut PostgresFollowState,
-        &ComposedReadiness,
-        &CancellationToken,
-    ),
-) -> Result<Option<SourceBlock>, CanonicalFollowError> {
+    cancel: &CancellationToken,
+) -> Result<SourceBlock, CanonicalFollowError> {
     let next_height = visible_tip
         .height
         .next()
@@ -905,30 +911,12 @@ async fn fetch_next_postgres_block(
             local_tip: visible_tip,
             source_tip: visible_tip,
         })?;
-    match source_request(
+    source_request(
         config.request_timeout,
         cancel,
         nodes.fetch_block_at(next_height),
     )
     .await
-    {
-        Ok(block) => Ok(Some(block)),
-        Err(CanonicalFollowError::Cancelled) => Err(CanonicalFollowError::Cancelled),
-        Err(CanonicalFollowError::Source(source_err)) => {
-            if !recover_postgres_source_failure(
-                writer,
-                source_err,
-                (&mut state.source_outage, &mut state.last_lease_renewal),
-                (readiness, config, cancel),
-            )
-            .await?
-            {
-                return Err(CanonicalFollowError::Cancelled);
-            }
-            Ok(None)
-        }
-        Err(other) => Err(other),
-    }
 }
 
 #[allow(
@@ -1087,6 +1075,15 @@ async fn apply_postgres_replacement(
                 local_tip,
                 source_tip: observed_tip,
             })?;
+    let replacement_tip_height = config.target_height.map_or(observed_tip.height, |target| {
+        target.min(observed_tip.height)
+    });
+    require_nonempty_replacement(
+        first_replaced_height,
+        replacement_tip_height,
+        local_tip.height,
+        observed_tip.height,
+    )?;
     let mut predecessor_cp = writer
         .tree_state_checkpoint_at_or_before(common_parent.height)
         .await?
@@ -1095,9 +1092,6 @@ async fn apply_postgres_replacement(
             local_tip,
             source_tip: observed_tip,
         })?;
-    let replacement_tip_height = config.target_height.map_or(observed_tip.height, |target| {
-        target.min(observed_tip.height)
-    });
     let (pairs, final_cp) = prepare_postgres_replacement_suffix(
         nodes,
         config,
@@ -1135,6 +1129,11 @@ async fn discover_postgres_fork(
     let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
     let local_tip = writer.event_fence().visible_tip();
     let configured_window = writer.reorg_policy().reorg_window_blocks();
+    if observed_tip.height <= settled_tip.height
+        && writer.block_hash_at_height(observed_tip.height).await? == Some(observed_tip.hash)
+    {
+        return Err(source_behind_settled_tip(observed_tip));
+    }
     let mut source_blocks = BTreeMap::new();
     if let Some(block) = prefetched {
         memory.retain_source(&block);
