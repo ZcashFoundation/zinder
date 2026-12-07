@@ -1409,16 +1409,19 @@ enum MempoolGenerationEnd {
 /// As in the `rocksdb` live index, a removal the source reports while the
 /// snapshot loads takes the transaction out of the snapshot, and the snapshot
 /// records that removal instead of an `Invalidated` event with an unknown reason.
+/// Entries are keyed by transaction, so the snapshot lists them in transaction
+/// order and keeps the first copy of a repeated one, as that index does.
 #[derive(Default)]
 struct StagedPostgresMempool {
-    entries: Vec<MempoolEntry>,
+    entries: BTreeMap<TransactionId, MempoolEntry>,
     removals: HashMap<TransactionId, (MempoolEvent, UnixTimestampMillis)>,
 }
 
 impl StagedPostgresMempool {
     fn add(&mut self, entry: MempoolEntry) {
-        self.removals.remove(&entry.transaction_id());
-        self.entries.push(entry);
+        let transaction_id = entry.transaction_id();
+        self.removals.remove(&transaction_id);
+        self.entries.entry(transaction_id).or_insert(entry);
     }
 
     /// Stages an `Invalidated` or `Mined` source event and ignores any other.
@@ -1447,14 +1450,17 @@ impl StagedPostgresMempool {
             _ => return,
         };
         let transaction_id = event.transaction_id();
-        self.entries
-            .retain(|entry| entry.transaction_id() != transaction_id);
+        self.entries.remove(&transaction_id);
         self.removals
             .insert(transaction_id, (event, UnixTimestampMillis::now()));
     }
 
-    fn reported_removals(&self) -> Vec<(MempoolEvent, UnixTimestampMillis)> {
-        self.removals.values().cloned().collect()
+    /// Returns the snapshot entries and the removals reported while it loaded.
+    fn into_snapshot(self) -> (Vec<MempoolEntry>, Vec<(MempoolEvent, UnixTimestampMillis)>) {
+        (
+            self.entries.into_values().collect(),
+            self.removals.into_values().collect(),
+        )
     }
 }
 
@@ -1615,10 +1621,11 @@ async fn complete_postgres_mempool_snapshot(
     if !observed_endpoint.is_active() {
         return Ok(false);
     }
+    let (entries, reported_removals) = std::mem::take(staged).into_snapshot();
     if let Err(error) = mempool_writer
         .replace_snapshot(
-            &staged.entries,
-            &staged.reported_removals(),
+            &entries,
+            &reported_removals,
             UnixTimestampMillis::now(),
             source_tip,
         )
@@ -1631,7 +1638,6 @@ async fn complete_postgres_mempool_snapshot(
         }
         return Ok(false);
     }
-    *staged = StagedPostgresMempool::default();
     *hydrated = true;
     ready_signal.certify_source_tip(source_tip, observed_endpoint.clone());
     Ok(true)

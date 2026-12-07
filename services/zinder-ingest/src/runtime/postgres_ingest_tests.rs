@@ -115,6 +115,9 @@ async fn drop_fixture_schema(pool: &zinder_postgres::PostgresPoolConfig) -> eyre
 /// A removal the node reports while a mempool snapshot loads takes the
 /// transaction out of that snapshot and keeps its reason, as the `rocksdb` live
 /// index stages it.
+///
+/// A transaction added again after its removal stays, and a removal of a
+/// transaction the store never listed appends nothing.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_mempool_snapshot_applies_removals_reported_while_it_loads() -> eyre::Result<()> {
@@ -122,8 +125,10 @@ async fn postgres_mempool_snapshot_applies_removals_reported_while_it_loads() ->
     use zinder_store::MempoolEvent;
 
     let mut harness = PostgresMempoolHarness::start("mempool_removals").await?;
-    let [expired, mined, added, transient] = [1, 2, 3, 4].map(synthetic_mempool_source_entry);
+    let [expired, mined, added, transient, returned, unknown] =
+        [1, 2, 3, 4, 5, 6].map(synthetic_mempool_source_entry);
     let (expired, mined, added, transient) = (expired?, mined?, added?, transient?);
+    let (returned, unknown) = (returned?, unknown?);
     let tip = harness.tip;
     harness.source.push_added(expired.clone())?;
     harness.source.push_added(mined.clone())?;
@@ -132,13 +137,16 @@ async fn postgres_mempool_snapshot_applies_removals_reported_while_it_loads() ->
 
     harness.source.close_stream();
     harness.wait_for_generation(2).await?;
-    for entry in [&mined, &added, &transient] {
+    for entry in [&mined, &added, &transient, &returned] {
         harness.source.push_added(entry.clone())?;
     }
     let source = &harness.source;
     source.push_invalidated(expired.transaction_id, MempoolEvictionReason::Expired)?;
     source.push_mined(mined.transaction_id, tip.height, tip.hash)?;
     source.push_invalidated(transient.transaction_id, MempoolEvictionReason::LowFee)?;
+    source.push_invalidated(returned.transaction_id, MempoolEvictionReason::LowFee)?;
+    source.push_added(returned.clone())?;
+    source.push_invalidated(unknown.transaction_id, MempoolEvictionReason::Expired)?;
     harness.certify_generation().await?;
 
     let expected = std::collections::BTreeMap::from([
@@ -163,12 +171,26 @@ async fn postgres_mempool_snapshot_applies_removals_reported_while_it_loads() ->
                 entry: crate::build_mempool_entry(added.clone(), harness.epoch)?,
             },
         ),
+        (
+            returned.transaction_id,
+            MempoolEvent::Added {
+                entry: crate::build_mempool_entry(returned.clone(), harness.epoch)?,
+            },
+        ),
     ]);
+    let live = std::collections::BTreeSet::from([added.transaction_id, returned.transaction_id]);
     assert_eq!(
         harness.events_after(anchor).await?,
         expected.into_iter().collect::<Vec<_>>()
     );
-    assert_eq!(harness.live_transactions().await?, [added.transaction_id]);
+    assert_eq!(
+        harness
+            .live_transactions()
+            .await?
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        live
+    );
     harness.finish().await
 }
 
