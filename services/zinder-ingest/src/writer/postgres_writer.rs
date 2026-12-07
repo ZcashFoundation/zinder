@@ -1,7 +1,7 @@
 //! PostgreSQL + object-storage canonical writer and live mempool coordinator.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     future::Future,
     sync::Arc,
     time::{Duration, Instant},
@@ -42,7 +42,9 @@ use zinder_store::{CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage};
 use crate::{
     CanonicalFollowError, CanonicalWriterConfig, CanonicalWriterError, HistoricalWorkGate,
     IngestError, MempoolReadySignal, NodeEndpointMonitor, build_mempool_entry,
-    configured_first_available_height, mempool_ready_channel,
+    configured_first_available_height,
+    mempool::StagedMempoolRemovals,
+    mempool_ready_channel,
     runtime::{IngestCommandConfig, IngestConfigError, IngestNodeEndpoint},
     source_recovery::{
         SourceOutage, SourceRecoveryDecision, decide_recovery, default_recovery_backoff,
@@ -66,11 +68,6 @@ use crate::{
 };
 
 const MAX_POSTGRES_MEMPOOL_RETAINED_EVENTS: u64 = 16_384;
-/// Most reported removals a loading mempool snapshot keeps.
-///
-/// A removal past it still takes its transaction out of the snapshot, and a
-/// live transaction it names gets an `Invalidated` event with reason `Unknown`.
-const MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS: usize = 16_384;
 const MEMPOOL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const MEMPOOL_TIP_RESTART_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -1415,19 +1412,18 @@ enum MempoolGenerationEnd {
 /// records that removal instead of an `Invalidated` event with an unknown reason.
 /// Entries are keyed by transaction, so the snapshot lists them in transaction
 /// order and keeps the first copy of a repeated one, as that index does. The
-/// source admission limits bound the entries, and
-/// `MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS` bounds the removals.
+/// source admission limits bound the entries, and `StagedMempoolRemovals`
+/// bounds the removals, as in that index.
 #[derive(Default)]
 struct StagedPostgresMempool {
     entries: BTreeMap<TransactionId, MempoolEntry>,
-    removals: HashMap<TransactionId, (PostgresMempoolRemoval, UnixTimestampMillis)>,
-    removals_capped: bool,
+    removals: StagedMempoolRemovals<(PostgresMempoolRemoval, UnixTimestampMillis)>,
 }
 
 impl StagedPostgresMempool {
     fn add(&mut self, entry: MempoolEntry) {
         let transaction_id = entry.transaction_id();
-        self.removals.remove(&transaction_id);
+        self.removals.take(&transaction_id);
         self.entries.entry(transaction_id).or_insert(entry);
     }
 
@@ -1462,22 +1458,8 @@ impl StagedPostgresMempool {
             _ => return,
         };
         self.entries.remove(&transaction_id);
-        if self.removals.len() >= MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS
-            && !self.removals.contains_key(&transaction_id)
-        {
-            if !self.removals_capped {
-                self.removals_capped = true;
-                tracing::warn!(
-                    target: "zinder::ingest",
-                    event = "postgres_mempool_staged_removals_capped",
-                    limit = MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS,
-                    "loading mempool snapshot keeps no more reported removals"
-                );
-            }
-            return;
-        }
         self.removals
-            .insert(transaction_id, (removal, UnixTimestampMillis::now()));
+            .stage(transaction_id, (removal, UnixTimestampMillis::now()));
     }
 
     /// Returns the snapshot entries and the removals reported while it loaded.
@@ -1489,7 +1471,7 @@ impl StagedPostgresMempool {
     ) {
         (
             self.entries.into_values().collect(),
-            self.removals.into_values().collect(),
+            self.removals.into_removals().collect(),
         )
     }
 }
@@ -1731,6 +1713,7 @@ mod tests {
     use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
     use super::*;
+    use crate::mempool::MAX_STAGED_MEMPOOL_REMOVALS;
 
     #[tokio::test(start_paused = true)]
     async fn follow_schedules_renewal_from_the_start_of_a_slow_postgres_append() -> eyre::Result<()>
@@ -1872,7 +1855,7 @@ mod tests {
     /// cap still takes its transaction out of the snapshot.
     #[test]
     fn staged_removals_stop_at_the_cap_under_churn_and_unknown_bursts() -> eyre::Result<()> {
-        let past_cap = u32::try_from(MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS)? + 1_000;
+        let past_cap = u32::try_from(MAX_STAGED_MEMPOOL_REMOVALS)? + 1_000;
         let mined = BlockId::new(BlockHeight::new(7), BlockHash::from_bytes([7; 32]));
         for churned in [true, false] {
             let mut staged = StagedPostgresMempool::default();
@@ -1892,7 +1875,7 @@ mod tests {
 
             let (entries, removals) = staged.into_snapshot();
             assert_eq!(entries, []);
-            assert_eq!(removals.len(), MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS);
+            assert_eq!(removals.len(), MAX_STAGED_MEMPOOL_REMOVALS);
             let updated = PostgresMempoolRemoval::Mined {
                 transaction_id: staged_transaction(0),
                 block: mined,

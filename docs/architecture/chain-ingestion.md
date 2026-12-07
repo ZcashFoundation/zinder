@@ -598,11 +598,13 @@ no longer lists, and an `Added` event for each new one. A removal the node
 reports while the snapshot loads takes the transaction out of that snapshot,
 and the appended removal keeps the reported block or eviction reason. A
 transaction that left without a reported removal gets an `Invalidated` event
-with reason `Unknown`. On PostgreSQL, a loading snapshot keeps at most 16,384
-reported removals, and a transaction removed past that limit also gets reason
-`Unknown`. A removal of a transaction that is not live, or a
-second addition of one that is, appends nothing. A client that follows events from an earlier snapshot therefore
-stays in sync, on either storage engine.
+with reason `Unknown`. On either storage engine, a loading snapshot keeps at
+most 16,384 reported removals. A removal past that limit still takes its
+transaction out of the snapshot, the transaction gets reason `Unknown`, and
+ingest logs one `mempool_staged_removals_capped` warning for that snapshot. A
+removal of a transaction that is not live, or a second addition of one that is,
+appends nothing. A client that follows events from an earlier snapshot
+therefore stays in sync, on either storage engine.
 
 After a tip change, the certified mempool can serve at its own tip for up to
 30 seconds while ingest stages a replacement. Further tip changes do not

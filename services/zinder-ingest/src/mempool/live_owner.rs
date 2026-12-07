@@ -6,7 +6,7 @@
 //! canonical control channel.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     future::Future,
     num::NonZeroU64,
     sync::{
@@ -52,7 +52,7 @@ use crate::writer::{
 
 use super::{
     MempoolApplyOutcome, MempoolEntryBuildError, MempoolIndex, MempoolIndexPreflight,
-    MempoolReadySignal, ObservedNodeEndpoint, build_mempool_entry,
+    MempoolReadySignal, ObservedNodeEndpoint, StagedMempoolRemovals, build_mempool_entry,
     index::snapshot_page_from_pinned_entries, ready_gate::MEMPOOL_TIP_TRANSITION_GRACE,
 };
 
@@ -83,7 +83,7 @@ pub const DEFAULT_RECONCILIATION_BATCH_TARGET_RAW_TRANSACTION_BYTES: u64 = 16_00
 #[derive(Debug)]
 struct StagedMempoolGeneration {
     index: MempoolIndex,
-    terminal_events: HashMap<TransactionId, (MempoolEvent, UnixTimestampMillis)>,
+    terminal_events: StagedMempoolRemovals<(MempoolEvent, UnixTimestampMillis)>,
     next_synthetic_sequence: u64,
     /// Blocks staged `Mined` transitions reported. Any block but the
     /// snapshot's tip means the source's chain moved away from that tip.
@@ -94,7 +94,7 @@ impl StagedMempoolGeneration {
     fn new() -> Self {
         Self {
             index: MempoolIndex::new(),
-            terminal_events: HashMap::new(),
+            terminal_events: StagedMempoolRemovals::default(),
             next_synthetic_sequence: 0,
             mined_blocks: HashSet::new(),
         }
@@ -875,13 +875,13 @@ impl LiveMempoolOwner {
 
         match &event {
             MempoolEvent::Added { .. } => {
-                staged_generation.terminal_events.remove(&transaction_id);
+                staged_generation.terminal_events.take(&transaction_id);
             }
             MempoolEvent::Invalidated { .. } | MempoolEvent::Mined { .. } => {
                 staged_generation.record_mined_block(&event);
                 staged_generation
                     .terminal_events
-                    .insert(transaction_id, (event.clone(), observed_at));
+                    .stage(transaction_id, (event.clone(), observed_at));
             }
             _ => {
                 self.mark_rebuild_required();
@@ -1112,7 +1112,7 @@ impl LiveMempoolOwner {
                 }
                 let (terminal_event, observed_at) = staged_generation
                     .terminal_events
-                    .remove(&transaction_id)
+                    .take(&transaction_id)
                     .unwrap_or_else(|| {
                         (
                             MempoolEvent::Invalidated {
@@ -1239,6 +1239,14 @@ impl LiveMempoolOwner {
             .lock()
             .as_ref()
             .map_or(0, |generation| generation.index.entry_count())
+    }
+
+    #[cfg(test)]
+    fn staged_removal_count(&self) -> usize {
+        self.staged_generation
+            .lock()
+            .as_ref()
+            .map_or(0, |generation| generation.terminal_events.kept_count())
     }
 }
 
@@ -2097,7 +2105,9 @@ mod tests {
     use zinder_testkit::{MockMempoolSource, MockMempoolSourceControl};
 
     use crate::{
-        MempoolReadyGate, MempoolReadySignal, mempool_ready_channel,
+        MempoolReadyGate, MempoolReadySignal,
+        mempool::MAX_STAGED_MEMPOOL_REMOVALS,
+        mempool_ready_channel,
         writer::control::{
             CanonicalControlCommand, CanonicalControlHandle, CanonicalWriterSnapshot,
             ParkedWriterHalt, apply_canonical_control_command, canonical_control_channel,
@@ -4178,6 +4188,116 @@ mod tests {
         Ok(())
     }
 
+    /// A replacement snapshot keeps at most the cap of reported removals.
+    ///
+    /// The cap holds whether the source churns transactions through the
+    /// snapshot or names transactions it never listed. A live transaction
+    /// whose removal arrived before the cap keeps its reported reason, and one
+    /// whose removal arrived past it gets reason `Unknown`.
+    #[tokio::test]
+    async fn staged_removals_stop_at_the_cap_under_churn_and_unknown_bursts()
+    -> Result<(), Box<dyn Error>> {
+        for churned in [true, false] {
+            replace_past_the_staged_removal_cap(churned).await?;
+        }
+        Ok(())
+    }
+
+    async fn replace_past_the_staged_removal_cap(churned: bool) -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::TempDir::new()?;
+        let mut store = published_fixture_store(&temporary.path().join("canonical"))?;
+        let (canonical, mut commands) = canonical_control_channel();
+        let command_task = tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                apply_canonical_control_command(&mut store, command);
+            }
+        });
+        let chain_epoch = canonical.chain_epoch().await?.chain_epoch;
+        let endpoint = mempool_ready_channel().0.observe_node_endpoint();
+        let owner = LiveMempoolOwner::default();
+        for transaction_tag in [0xA1, 0xA2] {
+            let (added, observed_at) = added_transition(transaction_tag, 8, chain_epoch)?;
+            owner.apply_event(&canonical, added, observed_at).await?;
+        }
+        let certified = owner
+            .try_complete_hydration(&canonical, fixture_source_tip(), &endpoint)
+            .await?;
+        assert_eq!(certified, SnapshotCertification::Certified);
+
+        let _deadline = owner.begin_next_generation().await;
+        let (kept, capped) = (
+            TransactionId::from_bytes([0xA1; 32]),
+            TransactionId::from_bytes([0xA2; 32]),
+        );
+        let expired = MempoolEvictionReason::Expired;
+        stage(&owner, &canonical, invalidated_transition(kept, expired)).await?;
+        for nonce in 0..u32::try_from(MAX_STAGED_MEMPOOL_REMOVALS)? {
+            let mut transaction_id = [0xEE; 32];
+            transaction_id[..4].copy_from_slice(&nonce.to_be_bytes());
+            let transaction_id = TransactionId::from_bytes(transaction_id);
+            if churned {
+                let added = transaction_added_transition(transaction_id, vec![1; 8], chain_epoch)?;
+                stage(&owner, &canonical, added).await?;
+            }
+            let low_fee = MempoolEvictionReason::LowFee;
+            stage(
+                &owner,
+                &canonical,
+                invalidated_transition(transaction_id, low_fee),
+            )
+            .await?;
+        }
+        stage(&owner, &canonical, invalidated_transition(capped, expired)).await?;
+        assert_eq!(owner.staged_entry_count(), 0);
+        assert_eq!(owner.staged_removal_count(), MAX_STAGED_MEMPOOL_REMOVALS);
+
+        let certified = owner
+            .try_complete_hydration(&canonical, fixture_source_tip(), &endpoint)
+            .await?;
+        assert_eq!(certified, SnapshotCertification::Certified);
+        assert_eq!(owner.index.entry_count(), 0);
+        let history = canonical
+            .mempool_event_page(None, NonZeroU32::new(8).ok_or("page size is nonzero")?)
+            .await?;
+        let removals: Vec<_> = history
+            .into_iter()
+            .skip(2)
+            .map(|envelope| envelope.event)
+            .collect();
+        assert_eq!(
+            removals,
+            [
+                invalidated_transition(kept, expired).0,
+                invalidated_transition(capped, MempoolEvictionReason::Unknown).0,
+            ]
+        );
+        command_task.abort();
+        let _ = command_task.await;
+        Ok(())
+    }
+
+    async fn stage(
+        owner: &LiveMempoolOwner,
+        canonical: &CanonicalControlHandle,
+        (event, observed_at): (MempoolEvent, UnixTimestampMillis),
+    ) -> Result<(), Box<dyn Error>> {
+        owner.apply_event(canonical, event, observed_at).await?;
+        Ok(())
+    }
+
+    const fn invalidated_transition(
+        transaction_id: TransactionId,
+        reason: MempoolEvictionReason,
+    ) -> (MempoolEvent, UnixTimestampMillis) {
+        (
+            MempoolEvent::Invalidated {
+                transaction_id,
+                reason,
+            },
+            UnixTimestampMillis::new(1_750_000_000_000),
+        )
+    }
+
     fn source_entry(transaction_tag: u8) -> Result<MempoolSourceEntry, Box<dyn Error>> {
         source_entry_with_nonce(u32::from(transaction_tag))
     }
@@ -4203,12 +4323,23 @@ mod tests {
         raw_transaction_bytes: usize,
         chain_epoch: ChainEpoch,
     ) -> Result<(MempoolEvent, UnixTimestampMillis), Box<dyn Error>> {
-        let transaction_id = TransactionId::from_bytes([transaction_tag; 32]);
+        transaction_added_transition(
+            TransactionId::from_bytes([transaction_tag; 32]),
+            vec![transaction_tag; raw_transaction_bytes],
+            chain_epoch,
+        )
+    }
+
+    fn transaction_added_transition(
+        transaction_id: TransactionId,
+        raw_transaction_bytes: Vec<u8>,
+        chain_epoch: ChainEpoch,
+    ) -> Result<(MempoolEvent, UnixTimestampMillis), Box<dyn Error>> {
         let observed_at = UnixTimestampMillis::new(1_750_000_000_000);
         let entry = MempoolEntry::new(
             transaction_id,
             None,
-            RawTransactionBytes::new(vec![transaction_tag; raw_transaction_bytes]),
+            RawTransactionBytes::new(raw_transaction_bytes),
             CompactTransactionData::default(),
             MempoolObservation {
                 first_seen_unix_millis: observed_at,
