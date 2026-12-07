@@ -141,17 +141,6 @@ A version 7 transaction adds facts that earlier versions lack:
 - A coinbase states its height and its lockbox deposits in its coinbase
   bundle.
 
-The `decoder_containment` integration test in `zinder-source` fails in two
-cases:
-
-- Another crate lists `zebra-chain` as a normal dependency or names it in its
-  sources. The exceptions are the test-support `zinder-testkit`, the private
-  `zinder-bench`, and the query, Explorer, and compatibility runtimes, which
-  read transparent addresses and network parameters through `zebra-chain` and
-  decode no blocks or transactions.
-- Code outside `zinder_source::decode`, production or test, lists or names
-  `zakura-primitives` or `zakura-protocol`.
-
 ## Transparent address lookups
 
 The source exposes the transparent address methods below. Light-wallet
