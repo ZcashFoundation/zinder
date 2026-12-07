@@ -81,6 +81,7 @@ cargo mutants \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
   --file crates/zinder-segments/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
+  --file services/zinder-ingest/src/writer/upgrade_park.rs \
   --file crates/zinder-rocksdb-bulk-load/src/bulk_load/variable_value_sort.rs \
   --file crates/zinder-wallet-rocksdb/src/accumulator_hashing.rs \
   --file crates/zinder-wallet-rocksdb/src/projection_load.rs \
@@ -104,6 +105,7 @@ cargo mutants \
   --re 'decode/zakura\.rs:.*\b(backend_for|check_transaction_rules|is_null_outpoint|admits_transaction_version|knows_consensus_branch|minimum_transaction_size|refusal|undecoded_bundle|undefined_post_quantum_pair|post_quantum_pair_offsets|transparent_sizes)\b' \
   --re 'transaction_public_facts\.rs:.*\b(logical_actions|transparent_sizes_fit_counts)\b|canonical_block_replay\.rs:.*\bcheck_format_facts\b' \
   --re 'transaction_fee\.rs:.*\b(derive_lightwalletd_compact_fee|transaction_fee_zat|TransactionFeeBasis::new|TransactionFeeBasis::fee_zat|PendingTransactionFee::fee_zat|reads_value_flow|settled_fee_zat|zip317_fee_reduction_height|zip317_marginal_fee_zat|zip317_fee_for_logical_actions_zat|zip317_conventional_fee_zat)\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
+  --re 'upgrade_park\.rs:.*\b(first_undecodable_activation|UpgradeSchedules::boundary|newer_protocol_refusal|classify_preparation_failure|corroborate|UndecodableUpgrade::detail|UpgradePark::bound|release_unless_scheduled|release_after_commit)\b' \
   --re 'lthash16\.rs:.*\bexpand_lthash16_element\b' \
   --re 'transparent_lock_hash\.rs:.*\b(of_script_pub_key|of_post_quantum|of_address|transparent_address_text_kind|from_lookup_error|classify_long_script_text)\b' \
   --re 'post_quantum_lookup\.rs:.*\b(has_post_quantum_lookup_prefix|parse_post_quantum_lookup|other_unified_hrps|decode_unified_hrp|post_quantum_receiver)\b' \
