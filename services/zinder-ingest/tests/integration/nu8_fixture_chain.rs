@@ -324,23 +324,25 @@ fn assert_served_outputs_are_scripts(
         return;
     };
     assert_eq!(
-        served_transaction.data.transparent_outputs.len(),
+        oracle.script_pub_keys.len(),
         oracle.script_outputs.len(),
-        "served outputs of {transaction_id}"
+        "node script outputs of {transaction_id}"
     );
-    let script_outputs = oracle
+    let served_outputs = served_transaction
+        .data
+        .transparent_outputs
+        .iter()
+        .map(|output| (output.value_zat, output.script_pub_key.as_slice()))
+        .collect::<Vec<_>>();
+    let node_outputs = oracle
         .script_outputs
         .iter()
-        .map(|(output_index, _)| *output_index)
+        .zip(&oracle.script_pub_keys)
+        .map(|((_, value_zat), script_pub_key)| (*value_zat, script_pub_key.as_slice()))
         .collect::<Vec<_>>();
-    assert!(
-        stored_transaction
-            .transparent_outputs
-            .iter()
-            .filter(|output| output.script_pub_key().is_some())
-            .map(|output| output.output_index)
-            .eq(script_outputs),
-        "script outputs of {transaction_id}"
+    assert_eq!(
+        served_outputs, node_outputs,
+        "served outputs of {transaction_id}"
     );
 }
 
