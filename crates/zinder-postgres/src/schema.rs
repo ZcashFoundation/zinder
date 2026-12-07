@@ -27,6 +27,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "mempool_writer_state",
     "mempool_tx",
     "mempool_event",
+    "canonical_standard_fee",
     "canonical_writer_park",
 ];
 
@@ -82,16 +83,7 @@ pub(crate) async fn ensure_schema_initialized(
                 "unsupported schema_version {version}"
             )));
         }
-        add_mempool_certification_timestamps(pool, schema).await?;
-        verify_required_tables_present(pool, schema).await?;
-        initialize_optional_table(
-            pool,
-            schema,
-            "canonical_standard_fee",
-            &render_standard_fee_ddl(schema),
-        )
-        .await;
-        return Ok(());
+        return verify_required_tables_present(pool, schema).await;
     }
 
     let schema_exists: bool = pool
@@ -110,93 +102,6 @@ pub(crate) async fn ensure_schema_initialized(
     };
     pool.batch_execute("initializing postgres canonical schema DDL", &ddl)
         .await
-}
-
-/// Creates the optional table `name` with `ddl` in a store created before
-/// it existed, when this role may create tables in `schema`.
-///
-/// Readers and writers treat a missing optional table as an older store, so
-/// a failure here is logged and opening continues.
-async fn initialize_optional_table(
-    pool: &PostgresClientPool,
-    schema: &str,
-    name: &'static str,
-    ddl: &str,
-) {
-    let table = format!("{schema}.{name}");
-    let provision = async {
-        let can_create = pool
-            .query_typed_opt(
-                "checking postgres optional table provisioning",
-                "SELECT to_regclass($1) IS NULL AND has_schema_privilege($2, 'CREATE')",
-                &[(&table, Type::TEXT), (&schema, Type::TEXT)],
-            )
-            .await?
-            .is_some_and(|row| row.get::<_, bool>(0));
-        if can_create {
-            pool.batch_execute("provisioning postgres optional table", ddl)
-                .await?;
-        }
-        Ok::<(), PostgresStoreError>(())
-    };
-    if let Err(error) = provision.await {
-        tracing::warn!(%error, table = name, "could not provision optional postgres table");
-    }
-}
-
-/// Adds the mempool certification timestamp columns to a store created
-/// before they existed, when this role owns both tables.
-async fn add_mempool_certification_timestamps(
-    pool: &PostgresClientPool,
-    schema: &str,
-) -> Result<(), PostgresStoreError> {
-    // ALTER takes an ACCESS EXCLUSIVE lock even when the column exists, so
-    // only run it for a store that lacks a column, and bound the lock wait.
-    let missing_and_owned = pool
-        .query_typed_opt(
-            "checking postgres mempool certification columns",
-            "SELECT (SELECT COUNT(*) FROM pg_tables \
-                     WHERE schemaname = $1 \
-                       AND tablename IN ('store_metadata', 'mempool_writer_state') \
-                       AND tableowner = current_user) = 2 \
-                AND (SELECT COUNT(*) FROM pg_attribute \
-                     WHERE NOT attisdropped AND ( \
-                       (attrelid = to_regclass($1 || '.store_metadata') \
-                          AND attname = 'visible_tip_published_at') \
-                       OR (attrelid = to_regclass($1 || '.mempool_writer_state') \
-                          AND attname = 'certification_lost_at'))) < 2",
-            &[(&schema, Type::TEXT)],
-        )
-        .await?
-        .is_some_and(|row| row.get::<_, bool>(0));
-    if missing_and_owned {
-        let ddl = format!(
-            "SET LOCAL lock_timeout = '5s'; {}",
-            render_certification_timestamp_ddl(schema)
-        );
-        pool.with_write_transaction("adding postgres mempool certification timestamps", |txn| {
-            Box::pin(async move {
-                txn.batch_execute(&ddl).await.map_err(|err| {
-                    PostgresStoreError::sql(
-                        "adding postgres mempool certification timestamps",
-                        &err,
-                    )
-                })?;
-                Ok((txn, ()))
-            })
-        })
-        .await?;
-    }
-    Ok(())
-}
-
-fn render_certification_timestamp_ddl(schema: &str) -> String {
-    format!(
-        "ALTER TABLE {schema}.store_metadata ADD COLUMN IF NOT EXISTS \
-             visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(); \
-         ALTER TABLE {schema}.mempool_writer_state ADD COLUMN IF NOT EXISTS \
-             certification_lost_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();"
-    )
 }
 
 async fn verify_required_tables_present(
@@ -224,26 +129,6 @@ async fn verify_required_tables_present(
                 ),
             });
         }
-    }
-    let mempool_table = format!("{schema}.mempool_writer_state");
-    let metadata_table = format!("{schema}.store_metadata");
-    let certified_columns = pool
-        .query_typed_opt(
-            "verifying PostgreSQL mempool certification columns",
-            "SELECT COUNT(*) FROM pg_attribute WHERE NOT attisdropped AND (
-                (attrelid = to_regclass($1) AND attname IN (
-                    'certified_tip_height', 'certified_tip_hash', 'certification_lost_at'
-                )) OR (attrelid = to_regclass($2) AND attname = 'visible_tip_published_at')
-            )",
-            &[(&mempool_table, Type::TEXT), (&metadata_table, Type::TEXT)],
-        )
-        .await?
-        .map(|row| row.get::<_, i64>(0));
-    if certified_columns != Some(4) {
-        return Err(PostgresStoreError::admission(format!(
-            "schema '{schema}' lacks mempool certification columns; as its owner run: {}",
-            render_certification_timestamp_ddl(schema)
-        )));
     }
     Ok(())
 }

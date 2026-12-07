@@ -528,25 +528,15 @@ pub(crate) struct PersistedChainEventRecord {
     pub(crate) range_start: u32,
     pub(crate) range_end: u32,
     pub(crate) locator_entries: Vec<(u32, [u8; 32])>,
-    #[serde(default)]
     pub(crate) reverted_epoch_id: Option<u64>,
-    #[serde(default)]
     pub(crate) reverted_tip_height: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_tip_hash: Option<[u8; 32]>,
-    #[serde(default)]
     pub(crate) reverted_settled_height: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_settled_hash: Option<[u8; 32]>,
-    #[serde(default)]
     pub(crate) reverted_created_at_ms: Option<u64>,
-    #[serde(default)]
     pub(crate) reverted_sapling_size: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_orchard_size: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_ironwood_size: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_range_end: Option<u32>,
 }
 

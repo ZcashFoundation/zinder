@@ -509,7 +509,7 @@ impl PostgresCanonicalSnapshot {
     }
 
     /// Reads the fee for this pinned tip while its publishing writer's lease
-    /// is live. Older schemas without the optional table return `None`.
+    /// is live.
     pub async fn published_standard_fee(&self) -> Result<Option<StandardFee>, PostgresStoreError> {
         let schema = self.shared.pool.schema_name();
         let epoch = self.chain_epoch;
@@ -542,15 +542,7 @@ impl PostgresCanonicalSnapshot {
                     (&self.shared.admission.generation.as_ref(), Type::TEXT),
                 ],
             )
-            .await;
-        let rows = match rows {
-            Err(PostgresStoreError::Sql {
-                code: Some(code), ..
-            }) if code == "42P01" => {
-                return Ok(None);
-            }
-            other => other?,
-        };
+            .await?;
         Ok(rows.first().and_then(|row| {
             let fee = u64::try_from(row.try_get::<_, Option<i64>>(0).ok()??).ok()?;
             let version = u32::try_from(row.try_get::<_, Option<i64>>(1).ok()??).ok()?;

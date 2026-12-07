@@ -1596,49 +1596,6 @@ async fn writer_release_has_a_deadline_when_postgres_holds_the_fence_row() -> Re
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn writer_adds_mempool_certification_timestamps_to_an_existing_store() -> Result<()> {
-    let env = PostgresTestEnv::setup("certification_columns").await?;
-    let writer = build_fee_test_writer(&env).await?;
-    writer.release_lease().await?;
-    let (client, connection) =
-        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
-    let driver = tokio::spawn(connection);
-    client
-        .batch_execute(&format!(
-            "ALTER TABLE {schema}.store_metadata DROP COLUMN visible_tip_published_at; \
-             ALTER TABLE {schema}.mempool_writer_state DROP COLUMN certification_lost_at;",
-            schema = env.schema_name
-        ))
-        .await?;
-    drop(client);
-    driver.abort();
-
-    let activations = sample_regtest_upgrade_activations();
-    let reopened = PostgresCanonicalWriter::open_ready(
-        env.writer_config("reopen", 3, Duration::from_secs(60)),
-        activations.network(),
-        RawBlobRetention::None,
-        CanonicalReorgPolicy::new(10)?,
-        &activations,
-    )
-    .await?;
-    assert_eq!(
-        env.count_query(
-            "SELECT COUNT(*) FROM pg_attribute WHERE NOT attisdropped AND ( \
-               (attrelid = '{schema}.store_metadata'::regclass \
-                  AND attname = 'visible_tip_published_at') \
-               OR (attrelid = '{schema}.mempool_writer_state'::regclass \
-                  AND attname = 'certification_lost_at'))"
-        )
-        .await?,
-        2
-    );
-    reopened.release_lease().await?;
-    env.cleanup().await
-}
-
-#[tokio::test]
-#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
     let env = PostgresTestEnv::setup("truncate_reset").await?;
     let activations = sample_regtest_upgrade_activations();
