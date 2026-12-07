@@ -302,6 +302,12 @@ fn parse_block(raw_block_bytes: &[u8]) -> Result<ParsedBlock, DecodeError> {
         )));
     }
 
+    // A refused transaction is classified from the bytes the limited reader
+    // can reach, so one cut off by the block byte limit is malformed whatever
+    // the bytes past the limit name.
+    let readable_bytes = raw_block_bytes
+        .get(..usize::try_from(MAX_BLOCK_BYTES).unwrap_or(usize::MAX))
+        .unwrap_or(raw_block_bytes);
     let remaining_at_first_transaction = reader.limit();
     let first_transaction_offset = bytes_consumed(&reader);
     let mut transactions = Vec::new();
@@ -312,9 +318,7 @@ fn parse_block(raw_block_bytes: &[u8]) -> Result<ParsedBlock, DecodeError> {
         let transaction_offset = bytes_consumed(&reader);
         let transaction = read_library_transaction(
             &mut reader,
-            raw_block_bytes
-                .get(transaction_offset..)
-                .unwrap_or_default(),
+            readable_bytes.get(transaction_offset..).unwrap_or_default(),
         )?;
         let transaction_size =
             usize::try_from(remaining_before_transaction - reader.limit()).unwrap_or(usize::MAX);

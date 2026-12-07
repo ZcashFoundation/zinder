@@ -572,6 +572,22 @@ fn zero_subsidy_coinbase(
 /// The NU8 fixture block at `height` with its transactions replaced by
 /// `transaction` and its header committing to it.
 fn block_of_one_transaction(height: u32, transaction: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut block = block_of_one_uncommitted_transaction(height, transaction)?;
+    let merkle_root = transaction_merkle_root([decode_transaction(transaction)?.transaction_id()])
+        .ok_or("one transaction has a merkle root")?;
+    block
+        .get_mut(36..68)
+        .ok_or("block header has no merkle root")?
+        .copy_from_slice(&merkle_root);
+    Ok(block)
+}
+
+/// The NU8 fixture block at `height` with its transactions replaced by
+/// `transaction`, under a header that still commits to the fixture's.
+fn block_of_one_uncommitted_transaction(
+    height: u32,
+    transaction: &[u8],
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let fixture = Nu8RegtestChain::load()?;
     let raw_block = fixture
         .raw_block_bytes(BlockHeight::new(height))
@@ -589,12 +605,6 @@ fn block_of_one_transaction(height: u32, transaction: &[u8]) -> Result<Vec<u8>, 
         .get(..first_transaction - 1)
         .ok_or("fixture block has no header")?
         .to_vec();
-    let merkle_root = transaction_merkle_root([decode_transaction(transaction)?.transaction_id()])
-        .ok_or("one transaction has a merkle root")?;
-    block
-        .get_mut(36..68)
-        .ok_or("block header has no merkle root")?
-        .copy_from_slice(&merkle_root);
     block.push(1);
     block.extend_from_slice(transaction);
     Ok(block)
@@ -652,6 +662,44 @@ fn standalone_version_7_decode_stops_at_the_block_byte_limit() -> Result<(), Box
     assert_eq!(over_limit.len(), max_block_bytes + 1);
     assert!(matches!(
         decode_transaction(&over_limit),
+        Err(DecodeError::Malformed { .. })
+    ));
+    Ok(())
+}
+
+/// A block transaction that runs past the block byte limit is malformed, even
+/// when bytes past the limit name a bundle this build does not decode.
+#[test]
+fn a_block_transaction_past_the_byte_limit_is_malformed_whatever_it_names()
+-> Result<(), Box<dyn Error>> {
+    let max_block_bytes = usize::try_from(zebra_chain::block::MAX_BLOCK_BYTES)?;
+    let block_naming_bundle_7 = |output_script_len| {
+        let coinbase = zero_subsidy_coinbase(116, 116, output_script_len)?;
+        let transaction = rewritten_envelope(&coinbase, |_, _, effects| {
+            effects.push(BundleData {
+                bundle: BundleId::new(BundleType::new(7), BundleVariant::V0),
+                data: Vec::new(),
+            });
+        })?;
+        block_of_one_uncommitted_transaction(116, &transaction)
+    };
+    assert!(matches!(
+        decode_block(&block_naming_bundle_7(1_000)?),
+        Err(DecodeError::UnsupportedBundleType { bundle_type: 7, .. })
+    ));
+
+    let probe = block_naming_bundle_7(max_block_bytes - 100_000)?;
+    let script_len = max_block_bytes - 100_000 + (max_block_bytes - probe.len());
+    let at_limit = block_naming_bundle_7(script_len)?;
+    assert_eq!(at_limit.len(), max_block_bytes);
+    assert!(matches!(
+        decode_block(&at_limit),
+        Err(DecodeError::UnsupportedBundleType { bundle_type: 7, .. })
+    ));
+    let past_limit = block_naming_bundle_7(script_len + 1)?;
+    assert_eq!(past_limit.len(), max_block_bytes + 1);
+    assert!(matches!(
+        decode_block(&past_limit),
         Err(DecodeError::Malformed { .. })
     ));
     Ok(())
