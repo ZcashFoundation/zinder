@@ -47,7 +47,9 @@ When the canonical writer holds below the first block of a network upgrade this 
 - Routes that report the visible tip: `/api/info`, `/api/blockchain-info`, `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/network/halving`, `/api/network/mining-metrics`, `/api/mining/rewards`, `/api/network/fees`, `/api/network/protocol-stats`, `/api/circulating-supply`, `/api/crosslink/fork-monitor`, `/api/migration/overview`, and `/api/analytics/usage-clock`.
 - Routes that report value pools at the tip: `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, `/api/network/emission`, `/api/pools/overview`, and `/api/privacy-stats`.
 - The mempool: `/api/mempool`, and `/api/mempool/tx/{id}` for a transaction the served chain does not hold.
-- The transaction routes, `/api/tx/{id}` and its verbose, raw, and linkability variants, `/api/tx/raw/batch`, and `/api/scan/orchard`, for a transaction the served chain does not hold. A mined transaction keeps serving.
+- The transaction routes, `/api/tx/{id}` and its verbose, raw, and linkability variants, and `/api/scan/orchard`, for a transaction the served chain does not hold. A mined transaction keeps serving.
+
+`/api/tx/raw/batch` keeps its partial-success shape instead. It answers HTTP 200 and lists each transaction the served chain does not hold under `failed`, with the upstream refusal's message as its `error`. A batch in which every transaction fails therefore carries no `upgrade_not_decodable` code.
 
 The realtime WebSocket loses its mempool event source, so the adapter closes open connections with code 1013, as [Realtime WebSocket](#realtime-websocket) describes, and closes new ones the same way while the hold lasts. Every other route keeps serving the chain below the held block.
 
