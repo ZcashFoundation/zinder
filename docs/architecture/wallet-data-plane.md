@@ -178,7 +178,7 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 `Transaction(transaction_id, at_epoch_id)` returns where a transaction is, as a `TransactionLocation` with one of two arms:
 
 - `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `wallet.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#wallet-capabilities).
-- `in_mempool`: the live `MempoolEntry`, including raw bytes and transparent outputs and spends.
+- `in_mempool`: the live `MempoolEntry`, including raw bytes and transparent outputs and spends. An [opaque entry](#opaque-mempool-entries) carries the raw bytes only.
 
 Without `at_epoch_id`, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With `at_epoch_id`, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
@@ -227,9 +227,30 @@ The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards
 
 Mempool events are retained for 60 minutes after mining and 24 hours after invalidation by default. An expired cursor fails with `MEMPOOL_EVENT_CURSOR_EXPIRED`.
 
-A mempool entry's `compact_transaction_data.fee_zat` is always absent, because Zinder derives fees when it indexes a block.
+A mempool entry's `compact_transaction_data.fee_zat` carries the fee a version 7 transaction states, when it fits `uint32`, as the mined transaction's compact data will. Every other mempool entry leaves it absent, because Zinder derives those fees when it indexes a block.
 
 A client that watches transparent addresses filters mempool entries itself, using the `transparent_outputs` and `transparent_spends` each `MempoolEntry` carries. The mempool has no lookup by address or outpoint. Shielded mempool interest is found the same way, by scanning `compact_transaction_data` locally. A pending version 7 transaction lists its post-quantum outputs after its script outputs, numbered from the script output count, and its post-quantum spends after its script spends. A post-quantum output carries a post-quantum lock instead of a `script_pub_key`, and a post-quantum spend sets `post_quantum_input`. `compact_transaction_data` holds the script coins only.
+
+### Opaque mempool entries
+
+When the decoder refuses a node mempool transaction because it uses a newer protocol than the running Zinder build, ingest keeps the transaction as an opaque entry instead of dropping it ([ADR-0012](../adrs/0012-mempool-topology-and-retention.md) decision 8). A newer protocol means a version 5 or later transaction that names a consensus branch ID the build does not know, an Overwintered transaction whose version is above every version the build decodes, a version 7 transaction under a version group ID the build does not decode, or a version 7 transaction that carries a bundle type or bundle variant the build does not decode. An opaque `MempoolEntry` carries the node-reported `transaction_id` and `auth_digest`, `raw_transaction_bytes`, and the first-seen fields. It has no `compact_transaction_data` and no `transparent_outputs` or `transparent_spends`. In `zinder-client`, its `decoded()` returns `None`. Operators see these entries through `zinder_mempool_opaque_entries_total` and the `mempool_transaction_kept_opaque` ingest log event.
+
+Every other refusal fails hydration, in the RocksDB and PostgreSQL writers alike. That covers malformed, truncated, or empty bytes, bytes followed by trailing data, and decoded bytes that contradict the node-reported transaction ID or authorization digest. Ingest ends the mempool generation, logs `mempool_transaction_hydration_failed`, counts the failure in `zinder_mempool_hydration_failures_total` with the step as `reason`, and reopens the node's mempool after 10 seconds.
+
+Each reader treats an opaque entry as follows. None of them reports it as absent or invents facts for it.
+
+| Reader | Behavior |
+| --- | --- |
+| `MempoolSnapshot`, `MempoolEvents`, `Transaction` | Included like any other entry. `Transaction` answers `in_mempool`, never `TRANSACTION_NOT_FOUND`. An `Invalidated` or `Mined` event removes it. |
+| Transparent address and outpoint overlays, conflict checks | Excluded, because its outputs and spends are unknown. A conflicting spend from an opaque entry is not detected. |
+| Lightwalletd `GetMempoolTx` | Omitted, because it has no compact form. |
+| Lightwalletd `GetMempoolStream`, `GetTransaction` | Included with its raw bytes, at height 0 like any pending transaction. |
+| Explorer `MempoolSummary`, `MempoolSnapshot`, `MempoolActivity`, `OverviewSnapshot` | Omitted from rows and totals. |
+| Explorer `TransactionDetail` | Fails with `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED`. |
+| Cipherscan `/api/tx/:txid`, `/api/mempool/tx/:txid` | HTTP 501 with `code` `transaction_format_unsupported`, `inMempool: true`, `status: "mempool"`, the first-seen time, and the raw size. [Cipherscan](cipherscan-adapter.md) describes the body. |
+| Cipherscan realtime WebSocket | No `mempool_tx` frame. Its removal still sends `mempool_removed`. |
+
+An entry stays opaque while the running build cannot decode it. After an upgrade to a build that decodes it, the next mempool generation replaces the stored opaque entry with the decoded one and emits one `Added` event for it, in both writer backends. A decoded entry is never replaced by an opaque one. A consumer that needs an opaque entry's contents decodes `raw_transaction_bytes` itself or waits for the transaction to be mined.
 
 ## Transparent address data
 

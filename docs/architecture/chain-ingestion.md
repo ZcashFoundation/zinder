@@ -607,6 +607,17 @@ removal of a transaction that is not live, or a second addition of one that is,
 appends nothing. A client that follows events from an earlier snapshot
 therefore stays in sync, on either storage engine.
 
+Ingest decodes each added transaction with the same decoder as block commits.
+Bytes the decoder refuses because they use a newer protocol than the release
+decodes become an
+[opaque entry](wallet-data-plane.md#opaque-mempool-entries) with the
+node-reported ID and no decoded facts, so an unfamiliar transaction format
+never withdraws the snapshot. Every other refusal, and decoded bytes that
+contradict the node-reported ID or authorization digest, fail hydration: the
+owner ends the generation and reopens the node's mempool after 10 seconds.
+A release that decodes an entry an earlier release kept opaque replaces it
+with the decoded entry.
+
 After a tip change, the certified mempool can serve at its own tip for up to
 30 seconds while ingest stages a replacement. Further tip changes do not
 restart the clock. At expiry, ingest withdraws mempool readiness and live
