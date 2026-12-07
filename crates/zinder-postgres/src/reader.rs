@@ -330,7 +330,7 @@ impl PostgresCanonicalReader {
             )));
         }
 
-        let mut init = load_admitted_state(
+        let init = load_admitted_state(
             &pool,
             &schema,
             config.expected_network,
@@ -341,7 +341,6 @@ impl PostgresCanonicalReader {
         if !init.ready {
             return Err(PostgresStoreError::StoreNotReady { schema });
         }
-        init.fence_status.upgrade_not_decodable = read_writer_upgrade_park(&pool, &schema).await?;
         if config.require_raw_blobs && init.raw_blob_retention == RawBlobRetention::None {
             return Err(PostgresStoreError::admission(
                 "raw block retention is disabled in store_metadata while require_raw_blobs is set",
@@ -405,7 +404,7 @@ impl PostgresCanonicalReader {
         let schema = self.shared.pool.schema_name().to_owned();
         let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.shared.network);
         let mut catalog = self.shared.catalog.lock().await;
-        let mut state = load_admitted_state(
+        let state = load_admitted_state(
             &self.shared.pool,
             &schema,
             self.shared.network,
@@ -434,8 +433,6 @@ impl PostgresCanonicalReader {
         }
         *catalog = Arc::clone(&state.catalog);
         drop(catalog);
-        state.fence_status.upgrade_not_decodable =
-            read_writer_upgrade_park(&self.shared.pool, &schema).await?;
         let snapshot = PostgresCanonicalSnapshot {
             catalog: state.catalog,
             history_predecessor_digest: state.history_predecessor_digest,
@@ -2468,7 +2465,7 @@ async fn load_admitted_state(
                     CatalogRead::Skip | CatalogRead::Open => None,
                 };
                 let meta_sql = admission_metadata_sql(&schema_owned);
-                let (row_opt, fence) = tokio::try_join!(
+                let (row_opt, fence, upgrade_park) = tokio::try_join!(
                     async {
                         txn.query_typed_opt(&meta_sql, &[(&admission_lsn, Type::TEXT)])
                             .await
@@ -2480,6 +2477,7 @@ async fn load_admitted_state(
                             })
                     },
                     read_writer_fence_row(&txn, &schema_owned),
+                    read_writer_upgrade_park_row(&txn, &schema_owned),
                 )?;
                 let row = row_opt.ok_or_else(|| PostgresStoreError::StoreNotReady {
                     schema: schema_owned.clone(),
@@ -2507,7 +2505,8 @@ async fn load_admitted_state(
                 let decoded =
                     decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
                 let sealed_tip = row.get("sealed_tip");
-                let mut state = build_admitted_store_state(decoded, fence, sealed_tip);
+                let mut state =
+                    build_admitted_store_state(decoded, fence, upgrade_park, sealed_tip);
                 load_ready_catalog(&txn, &schema_owned, &row, catalog_read, &mut state).await?;
                 Ok((txn, Some(state)))
             })
@@ -2913,6 +2912,7 @@ async fn read_writer_fence_row(
 fn build_admitted_store_state(
     meta: DecodedAdmittedMetadata,
     fence_tuple: (Option<String>, Option<u64>, bool, i64),
+    upgrade_not_decodable: Option<PostgresWriterUpgradePark>,
     sealed_tip: i64,
 ) -> AdmittedStoreState {
     let (owner_id, lease_term, lease_active, lease_expires_in_ms) = fence_tuple;
@@ -2943,7 +2943,7 @@ fn build_admitted_store_state(
             lease_expires_in_ms,
             metadata_updated_age_ms: meta.metadata_updated_age_ms,
             activation_schedule: meta.activation_schedule,
-            upgrade_not_decodable: None,
+            upgrade_not_decodable,
         },
     }
 }
@@ -2956,14 +2956,29 @@ pub(crate) async fn read_writer_upgrade_park(
     pool: &PostgresClientPool,
     schema: &str,
 ) -> Result<Option<PostgresWriterUpgradePark>, PostgresStoreError> {
+    let schema = schema.to_owned();
+    pool.with_read_transaction("reading postgres writer upgrade park", move |txn| {
+        Box::pin(async move {
+            let park = read_writer_upgrade_park_row(&txn, &schema).await?;
+            Ok((txn, park))
+        })
+    })
+    .await
+}
+
+async fn read_writer_upgrade_park_row(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<Option<PostgresWriterUpgradePark>, PostgresStoreError> {
     let sql = format!(
         "SELECT undecodable_height, consensus_branch_id, transaction_version, tip_unconfirmed
          FROM {schema}.canonical_writer_park WHERE id = 1"
     );
-    let rows = pool
-        .read_typed("reading postgres writer upgrade park", &sql, &[])
-        .await?;
-    let Some(row) = rows.first() else {
+    let Some(row) = txn
+        .query_typed_opt(&sql, &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading canonical_writer_park", &err))?
+    else {
         return Ok(None);
     };
     let family = ArtifactFamily::BlockHeader;

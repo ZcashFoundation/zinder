@@ -118,6 +118,19 @@ impl PostgresTestEnv {
         }
     }
 
+    /// Returns the direct `PostgreSQL` URL with `statement_timeout` set for
+    /// every session, as a role or database setting sets it.
+    ///
+    /// A transaction-mode pooler refuses the startup option, so both pools
+    /// that use it connect directly.
+    fn backend_statement_timeout_url(&self, timeout_ms: u32) -> SecretString {
+        let url = self.write_url.expose_secret();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        SecretString::from(format!(
+            "{url}{separator}options=-c%20statement_timeout%3D{timeout_ms}"
+        ))
+    }
+
     async fn count_query(&self, sql_suffix: &str) -> Result<i64> {
         let (client, connection) =
             tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
@@ -1352,6 +1365,38 @@ async fn the_upgrade_park_outlives_the_lease_term_that_recorded_it() -> Result<(
     successor.clear_upgrade_park().await?;
     let (_, after_successor_clear) = reader.refresh_snapshot().await?;
     assert_eq!(after_successor_clear.upgrade_not_decodable, None);
+    env.cleanup().await
+}
+
+/// Readers and writers read the upgrade park when the backend
+/// `statement_timeout` lies inside the read budget, with or without a park.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_upgrade_park_reads_under_a_backend_statement_timeout() -> Result<()> {
+    let env = PostgresTestEnv::setup("upgrade_park_timeout").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let timeout_url = env.backend_statement_timeout_url(5_000);
+    let mut writer_config = env.writer_config("fee-test", 2, Duration::from_secs(60));
+    writer_config.pool.database_url = timeout_url.clone();
+    let writer = build_fee_test_writer_with_config(writer_config).await?;
+    let mut reader_config = env.reader_config(activations.network(), false);
+    reader_config.pool.database_url = timeout_url;
+    let (reader, _, opened) = PostgresCanonicalReader::open(reader_config).await?;
+    assert_eq!(opened.upgrade_not_decodable, None);
+    assert_eq!(writer.upgrade_park().await?, None);
+    let (_, refreshed) = reader.refresh_snapshot().await?;
+    assert_eq!(refreshed.upgrade_not_decodable, None);
+
+    let park = PostgresWriterUpgradePark {
+        height: BlockHeight::new(3),
+        consensus_branch_id: ConsensusBranchId::new(0xFFFF_FFF0),
+        transaction_version: None,
+        tip_unconfirmed: true,
+    };
+    writer.record_upgrade_park(park).await?;
+    assert_eq!(writer.upgrade_park().await?, Some(park));
+    let (_, held) = reader.refresh_snapshot().await?;
+    assert_eq!(held.upgrade_not_decodable, Some(park));
     env.cleanup().await
 }
 
