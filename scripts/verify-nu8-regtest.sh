@@ -29,7 +29,7 @@
 #   ZINDER_NODE__INDEXER_GRPC_ADDR  plaintext node indexer URL (optional)
 #   ZINDER_NODE__AUTH__METHOD       none (default), basic, or cookie, with
 #                                   the matching ZINDER_NODE__AUTH__* fields
-#   ZINDER_BIN                      zinder binary (default: target/debug/zinder)
+#   VERIFY_NU8_ZINDER_BIN           zinder binary (default: target/debug/zinder)
 #   VERIFY_NU8_WORK_DIR             scratch directory, emptied first
 #                                   (default: .tmp/verify-nu8-regtest)
 #   VERIFY_NU8_PORT_BASE            first of fourteen free loopback ports
@@ -55,7 +55,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 rpc_addr="${ZINDER_NODE__JSON_RPC_ADDR:?set ZINDER_NODE__JSON_RPC_ADDR to the NU8 Regtest node JSON-RPC URL}"
 [[ "$rpc_addr" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+/?$ ]] \
   || { echo >&2 "expected a loopback node URL, got $rpc_addr"; exit 2; }
-zinder_bin="${ZINDER_BIN:-$repo_root/target/debug/zinder}"
+zinder_bin="${VERIFY_NU8_ZINDER_BIN:-$repo_root/target/debug/zinder}"
 work="${VERIFY_NU8_WORK_DIR:-$repo_root/.tmp/verify-nu8-regtest}"
 port_base="${VERIFY_NU8_PORT_BASE:-31400}"
 timeout_secs="${VERIFY_NU8_TIMEOUT_SECS:-180}"
@@ -70,7 +70,7 @@ for tool in curl jq grpcurl xxd base64 ss sha256sum python3; do
     || { echo >&2 "$tool is required (install grpcurl with scripts/install-ci-tool.sh grpcurl)"; exit 2; }
 done
 [[ -x "$zinder_bin" ]] \
-  || { echo >&2 "no zinder binary at $zinder_bin; run cargo build -p zinder or set ZINDER_BIN"; exit 2; }
+  || { echo >&2 "no zinder binary at $zinder_bin; run cargo build -p zinder or set VERIFY_NU8_ZINDER_BIN"; exit 2; }
 
 # IngestControl enforces a bearer token. Zinder generates one for its own
 # roles unless the operator sets it, so the script sets both IngestControl

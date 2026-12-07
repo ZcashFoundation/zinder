@@ -83,4 +83,11 @@ grep -q 'docker run postgres:17.6-alpine failed: pull access denied' "$fixture_r
 [[ ! -s "$fixture_root/problem-runs" ]] \
   || fail "a successful start reported a problem: $(cat "$fixture_root/problem-runs")"
 
-echo "verify-nu8-regtest port and container cleanup checks passed"
+# Zinder refuses unknown ZINDER_ variables, and every child inherits the
+# script's environment, so the script reads only the node settings it shares
+# with them.
+if grep -n '${ZINDER_' "$verify_script" | grep -v '${ZINDER_NODE__'; then
+  fail "the script reads a ZINDER_ variable of its own, which its Zinder children refuse"
+fi
+
+echo "verify-nu8-regtest checks passed"
