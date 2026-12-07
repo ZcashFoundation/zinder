@@ -32,6 +32,55 @@ pub struct PostgresMempoolDelta {
     pub mined: Vec<(TransactionId, zinder_core::BlockId, UnixTimestampMillis)>,
 }
 
+/// A removal the source reported while a mempool snapshot loaded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostgresMempoolRemoval {
+    /// The source evicted the transaction without mining it.
+    Invalidated {
+        /// Identifier of the evicted transaction.
+        transaction_id: TransactionId,
+        /// Source-classified eviction reason.
+        reason: MempoolEvictionReason,
+    },
+    /// The source observed the transaction mined into a block.
+    Mined {
+        /// Identifier of the mined transaction.
+        transaction_id: TransactionId,
+        /// Block the source reported as mining the transaction.
+        block: BlockId,
+    },
+}
+
+impl PostgresMempoolRemoval {
+    const fn transaction_id(&self) -> TransactionId {
+        match *self {
+            Self::Invalidated { transaction_id, .. } | Self::Mined { transaction_id, .. } => {
+                transaction_id
+            }
+        }
+    }
+
+    const fn event(self) -> MempoolEvent {
+        match self {
+            Self::Invalidated {
+                transaction_id,
+                reason,
+            } => MempoolEvent::Invalidated {
+                transaction_id,
+                reason,
+            },
+            Self::Mined {
+                transaction_id,
+                block,
+            } => MempoolEvent::Mined {
+                transaction_id,
+                mined_height: block.height,
+                block_hash: block.hash,
+            },
+        }
+    }
+}
+
 /// Fenced writer handle updating `mempool_writer_state`, `mempool_tx`, and `mempool_event`.
 #[derive(Clone, Debug)]
 pub struct PostgresMempoolWriter {
@@ -129,16 +178,15 @@ impl PostgresMempoolWriter {
     ///
     /// The event log records only membership changes, as the `rocksdb` live index does. Each
     /// live transaction the snapshot no longer lists gets its event from `reported_removals`,
-    /// the `Invalidated` and `Mined` events the source reported while the snapshot loaded, or
-    /// an `Invalidated` event with an unknown reason when the source reported none. Each
-    /// listed transaction that is not live gets an `Added` event. Transactions that stay live
-    /// keep their rows and get no event, and a transaction the snapshot lists twice is added
-    /// once. Retained events stay readable, so a client following the log from an earlier
-    /// snapshot stays in sync.
+    /// the removals the source reported while the snapshot loaded, or an `Invalidated` event
+    /// with an unknown reason when the source reported none. Each listed transaction that is
+    /// not live gets an `Added` event. Transactions that stay live keep their rows and get no
+    /// event, and a transaction the snapshot lists twice is added once. Retained events stay
+    /// readable, so a client following the log from an earlier snapshot stays in sync.
     pub async fn replace_snapshot(
         &mut self,
         entries: &[MempoolEntry],
-        reported_removals: &[(MempoolEvent, UnixTimestampMillis)],
+        reported_removals: &[(PostgresMempoolRemoval, UnixTimestampMillis)],
         observed_at: UnixTimestampMillis,
         source_tip: BlockId,
     ) -> Result<(), PostgresStoreError> {
@@ -489,15 +537,19 @@ fn snapshot_changes(
     encoder: MempoolEventEncoder,
     latest_sequence: u64,
     live: &BTreeSet<TransactionId>,
-    (snapshot, reported_removals): (&[MempoolEntry], &[(MempoolEvent, UnixTimestampMillis)]),
+    (snapshot, reported_removals): (
+        &[MempoolEntry],
+        &[(PostgresMempoolRemoval, UnixTimestampMillis)],
+    ),
     observed_at: UnixTimestampMillis,
 ) -> Result<MempoolRowChanges, PostgresStoreError> {
     let listed: BTreeSet<TransactionId> =
         snapshot.iter().map(MempoolEntry::transaction_id).collect();
-    let reported: BTreeMap<TransactionId, &(MempoolEvent, UnixTimestampMillis)> = reported_removals
-        .iter()
-        .map(|removal| (removal.0.transaction_id(), removal))
-        .collect();
+    let reported: BTreeMap<TransactionId, &(PostgresMempoolRemoval, UnixTimestampMillis)> =
+        reported_removals
+            .iter()
+            .map(|removal| (removal.0.transaction_id(), removal))
+            .collect();
     let mut changes = MempoolRowChanges::after(latest_sequence);
     for transaction_id in live.difference(&listed) {
         let (event, removed_at) = reported.get(transaction_id).map_or_else(
@@ -510,7 +562,7 @@ fn snapshot_changes(
                     observed_at,
                 )
             },
-            |(event, removed_at)| (event.clone(), *removed_at),
+            |(removal, removed_at)| (removal.event(), *removed_at),
         );
         changes.remove(encoder, event, removed_at)?;
     }

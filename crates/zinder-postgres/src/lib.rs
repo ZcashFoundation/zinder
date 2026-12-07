@@ -43,4 +43,4 @@ pub use writer::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,
     PostgresStandardFeePublisher, PostgresWriterConfig,
 };
-pub use writer_mempool::{PostgresMempoolDelta, PostgresMempoolWriter};
+pub use writer_mempool::{PostgresMempoolDelta, PostgresMempoolRemoval, PostgresMempoolWriter};

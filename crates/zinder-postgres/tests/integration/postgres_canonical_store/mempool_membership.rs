@@ -1,3 +1,4 @@
+use zinder_postgres::PostgresMempoolRemoval;
 use zinder_store::MempoolEvent;
 
 use super::*;
@@ -85,6 +86,47 @@ async fn a_delta_ignores_removals_of_absent_and_additions_of_live_transactions()
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_snapshot_records_the_removals_reported_for_the_transactions_that_left() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_snapshot_reported").await?;
+    let mut store = MembershipStore::open(&env).await?;
+    store.replace_snapshot(&[1, 2]).await?;
+    let anchor = store.latest_sequence().await?;
+    let tip = store.tip();
+
+    store
+        .replace_snapshot_reporting(
+            &[3],
+            &[
+                PostgresMempoolRemoval::Mined {
+                    transaction_id: transaction(1),
+                    block: tip,
+                },
+                PostgresMempoolRemoval::Invalidated {
+                    transaction_id: transaction(9),
+                    reason: MempoolEvictionReason::Expired,
+                },
+            ],
+        )
+        .await?;
+
+    assert_eq!(
+        store.events_after(Some(anchor)).await?,
+        [
+            MempoolEvent::Mined {
+                transaction_id: transaction(1),
+                mined_height: tip.height,
+                block_hash: tip.hash,
+            },
+            invalidated(2),
+            store.added(3)?,
+        ]
+    );
+    assert_eq!(store.live_transactions().await?, [3]);
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_snapshot_adds_a_repeated_transaction_once() -> Result<()> {
     let env = PostgresTestEnv::setup("mempool_snapshot_repeat").await?;
     let mut store = MembershipStore::open(&env).await?;
@@ -134,18 +176,23 @@ impl MembershipStore {
     }
 
     async fn replace_snapshot(&mut self, seeds: &[u8]) -> Result<()> {
+        self.replace_snapshot_reporting(seeds, &[]).await
+    }
+
+    async fn replace_snapshot_reporting(
+        &mut self,
+        seeds: &[u8],
+        removals: &[PostgresMempoolRemoval],
+    ) -> Result<()> {
         let entries = seeds
             .iter()
             .map(|seed| self.entry(*seed))
             .collect::<Result<Vec<_>>>()?;
+        let at = UnixTimestampMillis::new(1_700_000_001_000);
+        let removals: Vec<_> = removals.iter().map(|removal| (*removal, at)).collect();
         let tip = self.tip();
         self.mempool
-            .replace_snapshot(
-                &entries,
-                &[],
-                UnixTimestampMillis::new(1_700_000_001_000),
-                tip,
-            )
+            .replace_snapshot(&entries, &removals, at, tip)
             .await?;
         Ok(())
     }

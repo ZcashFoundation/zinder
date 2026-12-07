@@ -21,9 +21,9 @@ use zinder_core::{
 };
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
-    PostgresMempoolDelta, PostgresMempoolWriter, PostgresPoolConfig, PostgresReaderConfig,
-    PostgresSslMode, PostgresStandardFeePublisher, PostgresStoreError, PostgresWriterConfig,
-    probe_ready_store,
+    PostgresMempoolDelta, PostgresMempoolRemoval, PostgresMempoolWriter, PostgresPoolConfig,
+    PostgresReaderConfig, PostgresSslMode, PostgresStandardFeePublisher, PostgresStoreError,
+    PostgresWriterConfig, probe_ready_store,
 };
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, PostgresSslModeSetting, ReadinessState,
@@ -37,7 +37,7 @@ use zinder_source::{
     MempoolSource, MempoolSourceEvent, MempoolSourceEventStream, NodeSet, NodeSource, SourceBlock,
     SourceError, TransactionBroadcaster as _,
 };
-use zinder_store::{CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage, MempoolEvent};
+use zinder_store::{CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage};
 
 use crate::{
     CanonicalFollowError, CanonicalWriterConfig, CanonicalWriterError, HistoricalWorkGate,
@@ -65,6 +65,11 @@ use crate::{
 };
 
 const MAX_POSTGRES_MEMPOOL_RETAINED_EVENTS: u64 = 16_384;
+/// Most reported removals a loading mempool snapshot keeps.
+///
+/// A removal past it still takes its transaction out of the snapshot, and a
+/// live transaction it names gets an `Invalidated` event with reason `Unknown`.
+const MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS: usize = 16_384;
 const MEMPOOL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const MEMPOOL_TIP_RESTART_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -1410,11 +1415,14 @@ enum MempoolGenerationEnd {
 /// snapshot loads takes the transaction out of the snapshot, and the snapshot
 /// records that removal instead of an `Invalidated` event with an unknown reason.
 /// Entries are keyed by transaction, so the snapshot lists them in transaction
-/// order and keeps the first copy of a repeated one, as that index does.
+/// order and keeps the first copy of a repeated one, as that index does. The
+/// source admission limits bound the entries, and
+/// `MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS` bounds the removals.
 #[derive(Default)]
 struct StagedPostgresMempool {
     entries: BTreeMap<TransactionId, MempoolEntry>,
-    removals: HashMap<TransactionId, (MempoolEvent, UnixTimestampMillis)>,
+    removals: HashMap<TransactionId, (PostgresMempoolRemoval, UnixTimestampMillis)>,
+    removals_capped: bool,
 }
 
 impl StagedPostgresMempool {
@@ -1430,33 +1438,56 @@ impl StagedPostgresMempool {
         reason = "MempoolSourceEvent is #[non_exhaustive]"
     )]
     fn stage_removal(&mut self, source_event: &MempoolSourceEvent) {
-        let event = match *source_event {
+        let (transaction_id, removal) = match *source_event {
             MempoolSourceEvent::Invalidated {
                 transaction_id,
                 reason,
-            } => MempoolEvent::Invalidated {
+            } => (
                 transaction_id,
-                reason,
-            },
+                PostgresMempoolRemoval::Invalidated {
+                    transaction_id,
+                    reason,
+                },
+            ),
             MempoolSourceEvent::Mined {
                 transaction_id,
                 mined_height,
                 block_hash,
-            } => MempoolEvent::Mined {
+            } => (
                 transaction_id,
-                mined_height,
-                block_hash,
-            },
+                PostgresMempoolRemoval::Mined {
+                    transaction_id,
+                    block: BlockId::new(mined_height, block_hash),
+                },
+            ),
             _ => return,
         };
-        let transaction_id = event.transaction_id();
         self.entries.remove(&transaction_id);
+        if self.removals.len() >= MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS
+            && !self.removals.contains_key(&transaction_id)
+        {
+            if !self.removals_capped {
+                self.removals_capped = true;
+                tracing::warn!(
+                    target: "zinder::ingest",
+                    event = "postgres_mempool_staged_removals_capped",
+                    limit = MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS,
+                    "loading mempool snapshot keeps no more reported removals"
+                );
+            }
+            return;
+        }
         self.removals
-            .insert(transaction_id, (event, UnixTimestampMillis::now()));
+            .insert(transaction_id, (removal, UnixTimestampMillis::now()));
     }
 
     /// Returns the snapshot entries and the removals reported while it loaded.
-    fn into_snapshot(self) -> (Vec<MempoolEntry>, Vec<(MempoolEvent, UnixTimestampMillis)>) {
+    fn into_snapshot(
+        self,
+    ) -> (
+        Vec<MempoolEntry>,
+        Vec<(PostgresMempoolRemoval, UnixTimestampMillis)>,
+    ) {
         (
             self.entries.into_values().collect(),
             self.removals.into_values().collect(),
@@ -1833,5 +1864,79 @@ mod tests {
             assert_eq!(server.requests_for("getstandardfee")?.len(), fee_calls);
         }
         Ok(())
+    }
+
+    /// A loading snapshot keeps at most the cap of reported removals.
+    ///
+    /// The cap holds whether the source churns transactions through the
+    /// snapshot or names transactions it never listed, and a removal past the
+    /// cap still takes its transaction out of the snapshot.
+    #[test]
+    fn staged_removals_stop_at_the_cap_under_churn_and_unknown_bursts() -> eyre::Result<()> {
+        let past_cap = u32::try_from(MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS)? + 1_000;
+        let mined = BlockId::new(BlockHeight::new(7), BlockHash::from_bytes([7; 32]));
+        for churned in [true, false] {
+            let mut staged = StagedPostgresMempool::default();
+            for nonce in 0..past_cap {
+                if churned {
+                    staged.add(staged_entry(nonce)?);
+                }
+                staged.stage_removal(&invalidated(nonce));
+            }
+            staged.add(staged_entry(past_cap)?);
+            staged.stage_removal(&invalidated(past_cap));
+            staged.stage_removal(&MempoolSourceEvent::Mined {
+                transaction_id: staged_transaction(0),
+                mined_height: mined.height,
+                block_hash: mined.hash,
+            });
+
+            let (entries, removals) = staged.into_snapshot();
+            assert_eq!(entries, []);
+            assert_eq!(removals.len(), MAX_STAGED_POSTGRES_MEMPOOL_REMOVALS);
+            let updated = PostgresMempoolRemoval::Mined {
+                transaction_id: staged_transaction(0),
+                block: mined,
+            };
+            assert!(removals.iter().any(|(removal, _)| *removal == updated));
+        }
+        Ok(())
+    }
+
+    fn staged_transaction(nonce: u32) -> TransactionId {
+        let mut transaction_id = [0; 32];
+        transaction_id[..4].copy_from_slice(&nonce.to_be_bytes());
+        TransactionId::from_bytes(transaction_id)
+    }
+
+    fn invalidated(nonce: u32) -> MempoolSourceEvent {
+        MempoolSourceEvent::Invalidated {
+            transaction_id: staged_transaction(nonce),
+            reason: zinder_core::MempoolEvictionReason::LowFee,
+        }
+    }
+
+    fn staged_entry(nonce: u32) -> eyre::Result<MempoolEntry> {
+        let epoch = ChainEpoch {
+            id: zinder_core::ChainEpochId::new(7),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(7),
+            visible_tip_hash: BlockHash::from_bytes([7; 32]),
+            settled_tip_height: BlockHeight::new(7),
+            settled_tip_hash: BlockHash::from_bytes([7; 32]),
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
+            tip_metadata: zinder_core::ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(1_700_000_000_000),
+        };
+        Ok(MempoolEntry::new(
+            staged_transaction(nonce),
+            None,
+            zinder_core::RawTransactionBytes::new(vec![1; 64]),
+            zinder_core::CompactTransactionData::default(),
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
+                first_seen_chain_epoch: epoch,
+            },
+        )?)
     }
 }
