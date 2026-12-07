@@ -23,7 +23,7 @@ use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
     PostgresMempoolDelta, PostgresMempoolRemoval, PostgresMempoolWriter, PostgresPoolConfig,
     PostgresReaderConfig, PostgresSslMode, PostgresStandardFeePublisher, PostgresStoreError,
-    PostgresWriterConfig, probe_ready_store,
+    PostgresWriterConfig, PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, PostgresSslModeSetting, ReadinessState,
@@ -63,6 +63,10 @@ use crate::{
             source_block_bytes, source_request,
         },
         require_archive_construction_source, resolve_construction_range,
+        upgrade_park::{
+            DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, UndecodableActivation, UndecodableUpgrade,
+            UpgradePark, UpgradeSchedules, classify_preparation_failure,
+        },
         validate_first_available_height,
     },
 };
@@ -673,6 +677,43 @@ struct PostgresFollowState {
     lease_renew_interval: Duration,
     last_lease_renewal: TokioInstant,
     next_event_retention_check: TokioInstant,
+    upgrade_schedules: UpgradeSchedules,
+    upgrade_park: UpgradePark,
+    /// The upgrade park row the store holds, as this writer last read or
+    /// wrote it.
+    stored_park: Option<PostgresWriterUpgradePark>,
+    /// Whether this writer's lease term wrote `stored_park`.
+    stored_park_is_ours: bool,
+}
+
+impl PostgresFollowState {
+    async fn open(
+        writer: &PostgresCanonicalWriter,
+        activations: &NetworkUpgradeActivations,
+        readiness: &ComposedReadiness,
+    ) -> Result<Self, CanonicalFollowError> {
+        let mut state = Self {
+            tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
+            source_outage: None,
+            lease_renew_interval: lease_renewal_cadence(writer.lease_ttl()),
+            last_lease_renewal: TokioInstant::now(),
+            next_event_retention_check: TokioInstant::now(),
+            upgrade_schedules: UpgradeSchedules::new(Arc::new(activations.clone())),
+            upgrade_park: UpgradePark::default(),
+            stored_park: writer.upgrade_park().await?,
+            stored_park_is_ours: false,
+        };
+        // A hold an earlier writer recorded stays in force until this writer
+        // commits past it or finds the block decodable.
+        if let Some(park) = state.stored_park {
+            state.upgrade_park.hold(
+                recorded_upgrade(park),
+                readiness,
+                writer.event_fence().visible_tip(),
+            );
+        }
+        Ok(state)
+    }
 }
 
 async fn follow_postgres_writer(
@@ -691,13 +732,7 @@ async fn follow_postgres_writer(
         return Ok(());
     }
     observe_postgres_failover_fence(writer, config.node_failover.as_ref());
-    let mut state = PostgresFollowState {
-        tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
-        source_outage: None,
-        lease_renew_interval: lease_renewal_cadence(writer.lease_ttl()),
-        last_lease_renewal: TokioInstant::now(),
-        next_event_retention_check: TokioInstant::now(),
-    };
+    let mut state = PostgresFollowState::open(writer, activations, readiness).await?;
     while !cancel.is_cancelled() {
         if postgres_target_reached(writer, &config, readiness, epoch_tx) {
             return Ok(());
@@ -709,6 +744,14 @@ async fn follow_postgres_writer(
             writer.renew_lease(),
         )
         .await?;
+        state
+            .upgrade_schedules
+            .read_node_table_if_due(
+                DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+                nodes,
+                (config.request_timeout, cancel),
+            )
+            .await;
         let observed_tip =
             match source_request(config.request_timeout, cancel, nodes.tip_id()).await {
                 Ok(tip) => tip,
@@ -728,7 +771,7 @@ async fn follow_postgres_writer(
                 }
                 Err(other) => return Err(other),
             };
-        let stepped = step_postgres_follow_iteration(
+        let stepped = step_or_park_postgres_follow_iteration(
             writer,
             nodes,
             &config,
@@ -762,6 +805,16 @@ async fn follow_postgres_writer(
         }
     }
     Ok(())
+}
+
+/// The undecodable upgrade an earlier writer recorded in the store.
+fn recorded_upgrade(park: PostgresWriterUpgradePark) -> UndecodableUpgrade {
+    UndecodableUpgrade {
+        height: park.height,
+        consensus_branch_id: park.consensus_branch_id,
+        transaction_version: park.transaction_version,
+        reason: "an earlier canonical writer recorded this hold in the store".to_owned(),
+    }
 }
 
 fn postgres_target_reached(
@@ -798,7 +851,32 @@ async fn maybe_prune_postgres_events(
     Ok(())
 }
 
-async fn step_postgres_follow_iteration(
+/// What one PostgreSQL follow iteration did.
+enum PostgresStep {
+    /// Following continues.
+    Continue,
+    /// Shutdown began.
+    Stopped,
+    /// The writer holds below an upgrade this build cannot decode.
+    Held {
+        upgrade: UndecodableUpgrade,
+        /// Whether the node abandoned the visible tip at or above the
+        /// upgrade, or `None` when the iteration did not check.
+        tip_unconfirmed: Option<bool>,
+        /// Whether the writer checks again at once rather than after its
+        /// recheck interval, because a refusal taught it the upgrade.
+        recheck_now: bool,
+    },
+}
+
+/// Runs one follow iteration, and holds the writer below the first block at
+/// or above which an upgrade table activates a consensus branch this build
+/// cannot decode.
+///
+/// A hold is recorded in the store for PostgreSQL readers and waits one
+/// recheck interval. It ends only once the writer commits a block at or
+/// above the held height, or no upgrade table reaches it any longer.
+async fn step_or_park_postgres_follow_iteration(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     config: &crate::CanonicalFollowConfig,
@@ -811,49 +889,187 @@ async fn step_postgres_follow_iteration(
         &watch::Sender<ChainEpoch>,
     ),
 ) -> Result<bool, CanonicalFollowError> {
+    if state.upgrade_park.release_unless_scheduled(
+        &state.upgrade_schedules,
+        readiness,
+        writer.event_fence().visible_tip(),
+    ) {
+        clear_stored_postgres_park(writer, state).await?;
+    }
+    let boundary = state.upgrade_park.bound(state.upgrade_schedules.boundary());
+    let stepped = step_postgres_follow_iteration(
+        writer,
+        nodes,
+        config,
+        (observed_tip, boundary),
+        (state, activations, readiness, cancel, epoch_tx),
+    )
+    .await;
+    let (upgrade, tip_unconfirmed, recheck_now) = match stepped {
+        Ok(PostgresStep::Continue) => {
+            if state
+                .upgrade_park
+                .release_after_commit(readiness, writer.event_fence().visible_tip())
+            {
+                clear_stored_postgres_park(writer, state).await?;
+            }
+            return Ok(true);
+        }
+        Ok(PostgresStep::Stopped) => return Ok(false),
+        Ok(PostgresStep::Held {
+            upgrade,
+            tip_unconfirmed,
+            recheck_now,
+        }) => (upgrade, tip_unconfirmed, recheck_now),
+        // The refusal left the store untouched, and the corroborating table
+        // now names the upgrade, so the next iteration commits the decodable
+        // part of the node's branch below it. Any other failure, a failed
+        // node read included, goes to the caller's recovery.
+        Err(error) => (
+            classify_preparation_failure(
+                error,
+                &state.upgrade_schedules,
+                nodes,
+                (config.request_timeout, cancel),
+            )
+            .await?,
+            None,
+            true,
+        ),
+    };
+    hold_postgres_upgrade_park(writer, (upgrade, tip_unconfirmed), state, readiness).await?;
+    if recheck_now {
+        return Ok(true);
+    }
+    wait_postgres_tip_or_cancel(
+        || writer.renew_lease(),
+        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
+        cancel,
+    )
+    .await
+}
+
+/// Holds the writer below `upgrade` and records the hold for PostgreSQL
+/// readers under this writer's lease term.
+///
+/// A recording that fails, or that finds this writer no longer holds the
+/// fence, stops the writer rather than leaving readers without the hold.
+async fn hold_postgres_upgrade_park(
+    writer: &PostgresCanonicalWriter,
+    (upgrade, tip_unconfirmed): (UndecodableUpgrade, Option<bool>),
+    state: &mut PostgresFollowState,
+    readiness: &ComposedReadiness,
+) -> Result<(), CanonicalFollowError> {
+    state
+        .upgrade_park
+        .hold(upgrade, readiness, writer.event_fence().visible_tip());
+    let Some(held) = state.upgrade_park.holding() else {
+        return Ok(());
+    };
+    let park = PostgresWriterUpgradePark {
+        height: held.height,
+        consensus_branch_id: held.consensus_branch_id,
+        transaction_version: held.transaction_version,
+        tip_unconfirmed: tip_unconfirmed.unwrap_or_else(|| {
+            state
+                .stored_park
+                .is_some_and(|stored| stored.tip_unconfirmed)
+        }),
+    };
+    if state.stored_park_is_ours && state.stored_park == Some(park) {
+        return Ok(());
+    }
+    writer.record_upgrade_park(park).await?;
+    state.stored_park = Some(park);
+    state.stored_park_is_ours = true;
+    Ok(())
+}
+
+/// Removes the upgrade park row from the store, whatever lease term wrote
+/// it. A failure stops the writer rather than leaving readers held.
+async fn clear_stored_postgres_park(
+    writer: &PostgresCanonicalWriter,
+    state: &mut PostgresFollowState,
+) -> Result<(), CanonicalFollowError> {
+    if state.stored_park.is_none() {
+        return Ok(());
+    }
+    writer.clear_upgrade_park().await?;
+    state.stored_park = None;
+    state.stored_park_is_ours = false;
+    Ok(())
+}
+
+async fn step_postgres_follow_iteration(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    (observed_tip, boundary): (BlockId, Option<UndecodableActivation>),
+    (state, activations, readiness, cancel, epoch_tx): (
+        &mut PostgresFollowState,
+        &NetworkUpgradeActivations,
+        &ComposedReadiness,
+        &CancellationToken,
+        &watch::Sender<ChainEpoch>,
+    ),
+) -> Result<PostgresStep, CanonicalFollowError> {
     let visible_tip = writer.event_fence().visible_tip();
-    if observed_tip.height < visible_tip.height
-        || (observed_tip.height == visible_tip.height && observed_tip.hash != visible_tip.hash)
-    {
-        state.tip_checkpoint = apply_postgres_replacement(
+    if let Some(boundary) = boundary.filter(|boundary| visible_tip.height >= boundary.height) {
+        return hold_postgres_at_upgrade(
             writer,
             nodes,
             config,
-            (activations, cancel),
-            (observed_tip, None),
+            (observed_tip, boundary),
+            (state, activations, readiness, cancel, epoch_tx),
         )
-        .await?;
-        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
-        state.last_lease_renewal = TokioInstant::now();
-        return Ok(true);
+        .await;
+    }
+    if observed_tip.height < visible_tip.height
+        || (observed_tip.height == visible_tip.height && observed_tip.hash != visible_tip.hash)
+    {
+        return follow_postgres_replacement(
+            writer,
+            nodes,
+            config,
+            (observed_tip, None, boundary),
+            (state, activations, readiness, cancel, epoch_tx),
+        )
+        .await;
     }
     let effective_target = config.target_height.map_or(observed_tip.height, |target| {
         target.min(observed_tip.height)
     });
     if effective_target <= visible_tip.height {
         publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
-        return wait_postgres_tip_or_cancel(
-            || writer.renew_lease(),
-            config.poll_interval,
-            state.lease_renew_interval,
-            &mut state.last_lease_renewal,
-            cancel,
+        return wait_postgres_poll(writer, config.poll_interval, state, cancel).await;
+    }
+    if let Some(boundary) = boundary.filter(|boundary| {
+        visible_tip
+            .height
+            .next()
+            .is_some_and(|next_height| next_height >= boundary.height)
+    }) {
+        return hold_postgres_at_upgrade(
+            writer,
+            nodes,
+            config,
+            (observed_tip, boundary),
+            (state, activations, readiness, cancel, epoch_tx),
         )
         .await;
     }
     let source_block = fetch_next_postgres_block(nodes, visible_tip, config, cancel).await?;
     if source_block.parent_hash != visible_tip.hash {
-        state.tip_checkpoint = apply_postgres_replacement(
+        return follow_postgres_replacement(
             writer,
             nodes,
             config,
-            (activations, cancel),
-            (observed_tip, Some(source_block)),
+            (observed_tip, Some(source_block), boundary),
+            (state, activations, readiness, cancel, epoch_tx),
         )
-        .await?;
-        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
-        state.last_lease_renewal = TokioInstant::now();
-        return Ok(true);
+        .await;
     }
     commit_postgres_live_append(
         writer,
@@ -863,7 +1079,118 @@ async fn step_postgres_follow_iteration(
         (state, config, activations, readiness, cancel, epoch_tx),
     )
     .await?;
-    Ok(true)
+    Ok(PostgresStep::Continue)
+}
+
+async fn wait_postgres_poll(
+    writer: &PostgresCanonicalWriter,
+    poll_interval: Duration,
+    state: &mut PostgresFollowState,
+    cancel: &CancellationToken,
+) -> Result<PostgresStep, CanonicalFollowError> {
+    let proceed = wait_postgres_tip_or_cancel(
+        || writer.renew_lease(),
+        poll_interval,
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
+        cancel,
+    )
+    .await?;
+    Ok(if proceed {
+        PostgresStep::Continue
+    } else {
+        PostgresStep::Stopped
+    })
+}
+
+/// Holds below `boundary` without reading any block at or above it, once
+/// the node's best chain is known to hold the visible tip; otherwise follows
+/// the node's branch below `boundary`.
+async fn hold_postgres_at_upgrade(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    (observed_tip, boundary): (BlockId, UndecodableActivation),
+    (state, activations, readiness, cancel, epoch_tx): (
+        &mut PostgresFollowState,
+        &NetworkUpgradeActivations,
+        &ComposedReadiness,
+        &CancellationToken,
+        &watch::Sender<ChainEpoch>,
+    ),
+) -> Result<PostgresStep, CanonicalFollowError> {
+    let visible_tip = writer.event_fence().visible_tip();
+    let holds_visible_tip = match observed_tip.height.cmp(&visible_tip.height) {
+        std::cmp::Ordering::Equal => observed_tip.hash == visible_tip.hash,
+        std::cmp::Ordering::Greater => {
+            source_request(
+                config.request_timeout,
+                cancel,
+                nodes.fetch_block_at(visible_tip.height),
+            )
+            .await?
+            .hash
+                == visible_tip.hash
+        }
+        std::cmp::Ordering::Less => false,
+    };
+    if holds_visible_tip {
+        return Ok(PostgresStep::Held {
+            upgrade: UndecodableUpgrade::scheduled(boundary),
+            tip_unconfirmed: Some(false),
+            recheck_now: false,
+        });
+    }
+    follow_postgres_replacement(
+        writer,
+        nodes,
+        config,
+        (observed_tip, None, Some(boundary)),
+        (state, activations, readiness, cancel, epoch_tx),
+    )
+    .await
+}
+
+/// Replaces the visible tip's branch by the node's below `boundary`, or
+/// holds with an unconfirmed tip when the fork lies at or above it.
+async fn follow_postgres_replacement(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    (observed_tip, prefetched, boundary): (
+        BlockId,
+        Option<SourceBlock>,
+        Option<UndecodableActivation>,
+    ),
+    (state, activations, readiness, cancel, epoch_tx): (
+        &mut PostgresFollowState,
+        &NetworkUpgradeActivations,
+        &ComposedReadiness,
+        &CancellationToken,
+        &watch::Sender<ChainEpoch>,
+    ),
+) -> Result<PostgresStep, CanonicalFollowError> {
+    match apply_postgres_replacement(
+        writer,
+        nodes,
+        config,
+        (activations, cancel),
+        (observed_tip, prefetched, boundary),
+    )
+    .await?
+    {
+        PostgresReplacement::Committed(tip_checkpoint) => {
+            state.tip_checkpoint = tip_checkpoint;
+            publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+            state.last_lease_renewal = TokioInstant::now();
+            Ok(PostgresStep::Continue)
+        }
+        PostgresReplacement::ForkAtOrAbove(boundary) => Ok(PostgresStep::Held {
+            upgrade: UndecodableUpgrade::scheduled(boundary),
+            tip_unconfirmed: Some(true),
+            recheck_now: false,
+        }),
+    }
 }
 
 fn observe_postgres_failover_fence(
@@ -1058,20 +1385,35 @@ async fn resolve_append_settled_tip(
     Ok(BlockId::new(selected_h, hash))
 }
 
+/// The outcome of following a node's branch that abandoned the visible tip.
+enum PostgresReplacement {
+    /// The replacement committed; the new tip's tree-state checkpoint.
+    Committed(CommitmentTreeCheckpoint),
+    /// The fork lies at or above an undecodable activation, so nothing the
+    /// node serves can replace the visible tip.
+    ForkAtOrAbove(UndecodableActivation),
+}
+
 async fn apply_postgres_replacement(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     config: &crate::CanonicalFollowConfig,
     (activations, cancel): (&NetworkUpgradeActivations, &CancellationToken),
-    (observed_tip, prefetched): (BlockId, Option<SourceBlock>),
-) -> Result<CommitmentTreeCheckpoint, CanonicalFollowError> {
+    (observed_tip, prefetched, boundary): (
+        BlockId,
+        Option<SourceBlock>,
+        Option<UndecodableActivation>,
+    ),
+) -> Result<PostgresReplacement, CanonicalFollowError> {
     let mut memory = ReplacementMemory::new(config.max_replacement_bytes);
+    let below_boundary =
+        boundary.map(|boundary| BlockHeight::new(boundary.height.value().saturating_sub(1)));
     let (common_parent, mut source_blocks) = discover_postgres_fork(
         writer,
         nodes,
         config,
         cancel,
-        (observed_tip, prefetched, &mut memory),
+        (observed_tip, prefetched, below_boundary, &mut memory),
     )
     .await?;
     let local_tip = writer.event_fence().visible_tip();
@@ -1083,9 +1425,15 @@ async fn apply_postgres_replacement(
                 local_tip,
                 source_tip: observed_tip,
             })?;
-    let replacement_tip_height = config.target_height.map_or(observed_tip.height, |target| {
-        target.min(observed_tip.height)
-    });
+    if let Some(boundary) = boundary.filter(|boundary| first_replaced_height >= boundary.height) {
+        return Ok(PostgresReplacement::ForkAtOrAbove(boundary));
+    }
+    let replacement_tip_height = config
+        .target_height
+        .map_or(observed_tip.height, |target| {
+            target.min(observed_tip.height)
+        })
+        .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX)));
     require_nonempty_replacement(
         first_replaced_height,
         replacement_tip_height,
@@ -1123,7 +1471,7 @@ async fn apply_postgres_replacement(
             UnixTimestampMillis::now(),
         )
         .await?;
-    Ok(final_cp)
+    Ok(PostgresReplacement::Committed(final_cp))
 }
 
 async fn discover_postgres_fork(
@@ -1131,7 +1479,12 @@ async fn discover_postgres_fork(
     nodes: &NodeSet<IngestNodeEndpoint>,
     config: &crate::CanonicalFollowConfig,
     cancel: &CancellationToken,
-    (observed_tip, prefetched, memory): (BlockId, Option<SourceBlock>, &mut ReplacementMemory),
+    (observed_tip, prefetched, below_boundary, memory): (
+        BlockId,
+        Option<SourceBlock>,
+        Option<BlockHeight>,
+        &mut ReplacementMemory,
+    ),
 ) -> Result<(BlockId, BTreeMap<BlockHeight, SourceBlock>), CanonicalFollowError> {
     let epoch = writer.visible_epoch();
     let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
@@ -1151,7 +1504,13 @@ async fn discover_postgres_fork(
         source_blocks.insert(block.height, block);
     }
 
-    let mut search_height = Some(local_tip.height.min(observed_tip.height));
+    // No block at or above an undecodable activation is read.
+    let mut search_height = Some(
+        local_tip
+            .height
+            .min(observed_tip.height)
+            .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX))),
+    );
     let mut common_parent = None;
     let mut discovered_blocks = 0_u32;
     while let Some(height) = search_height.filter(|h| *h > settled_tip.height) {

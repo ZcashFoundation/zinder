@@ -34,7 +34,9 @@ use zinder_proto::v1::ingest::{
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
 };
 use zinder_proto::v1::ops;
-use zinder_runtime::{BearerToken, BearerTokenServerInterceptor, ReadinessCause, not_ready_status};
+use zinder_runtime::{
+    BearerToken, BearerTokenServerInterceptor, ComposedReadiness, ReadinessCause, not_ready_status,
+};
 use zinder_store::{
     CanonicalEventCursor, CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalEventKind,
     CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart,
@@ -1057,6 +1059,7 @@ pub struct CanonicalControlGrpcAdapter {
     checkpoint_staging_root: CanonicalCheckpointStagingRoot,
     checkpoint_admission_resource_budget: RocksDbResourceBudget,
     store_damage: CanonicalStoreDamageSignal,
+    writer_readiness: Option<ComposedReadiness>,
     bearer_token: Option<BearerToken>,
     checkpoint_bearer_token: Option<BearerToken>,
 }
@@ -1079,9 +1082,21 @@ impl CanonicalControlGrpcAdapter {
             checkpoint_staging_root,
             checkpoint_admission_resource_budget,
             store_damage,
+            writer_readiness: None,
             bearer_token: None,
             checkpoint_bearer_token: None,
         }
+    }
+
+    /// Reports, in every `WriterStatus` answer's `upgrade_not_decodable`, the
+    /// block the writer publishing `writer_readiness` holds below because it
+    /// cannot decode the network upgrade activated there, whatever readiness
+    /// cause the writer reports meanwhile. See
+    /// [`ComposedReadiness::writer_upgrade_park`].
+    #[must_use]
+    pub fn with_writer_readiness(mut self, writer_readiness: ComposedReadiness) -> Self {
+        self.writer_readiness = Some(writer_readiness);
+        self
     }
 
     /// Applies the optional private-control bearer token.
@@ -1157,6 +1172,10 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
             .store_damage
             .current()
             .map(CanonicalStoreDamage::detail);
+        status.upgrade_not_decodable = self
+            .writer_readiness
+            .as_ref()
+            .and_then(ComposedReadiness::writer_upgrade_park);
         Ok(Response::new(status))
     }
 
@@ -1306,6 +1325,7 @@ fn writer_status_response(
         reorg_window_exceeded: None,
         tip_unconfirmed: false,
         canonical_store_damaged: None,
+        upgrade_not_decodable: None,
     })
 }
 

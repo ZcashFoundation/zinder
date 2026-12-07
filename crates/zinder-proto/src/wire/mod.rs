@@ -24,6 +24,7 @@ mod privacy_shape;
 mod reorg_window_exceeded;
 mod transaction_lookup;
 mod transparent_delta_kind;
+mod upgrade_not_decodable;
 mod wallet;
 
 pub use activation_schedule::{
@@ -60,6 +61,12 @@ pub use transaction_lookup::{
 pub use transparent_delta_kind::{
     TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE,
     UnknownTransparentDeltaKindByte, decode_transparent_delta_kind,
+};
+#[cfg(feature = "grpc")]
+pub use upgrade_not_decodable::upgrade_not_decodable_refusal;
+pub use upgrade_not_decodable::{
+    READINESS_CAUSE_KEY, UPGRADE_NOT_DECODABLE_READINESS_CAUSE,
+    decode_upgrade_not_decodable_metadata, encode_upgrade_not_decodable_metadata,
 };
 pub use wallet::{
     WalletWireDecodeError, chain_epoch_from_message, chain_epoch_message,

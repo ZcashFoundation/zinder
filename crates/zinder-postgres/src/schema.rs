@@ -27,6 +27,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "mempool_writer_state",
     "mempool_tx",
     "mempool_event",
+    "canonical_writer_park",
 ];
 
 /// Validates that a PostgreSQL schema identifier is a clean unquoted identifier (`^[a-z_][a-z0-9_]{0,62}$`).
@@ -83,7 +84,13 @@ pub(crate) async fn ensure_schema_initialized(
         }
         add_mempool_certification_timestamps(pool, schema).await?;
         verify_required_tables_present(pool, schema).await?;
-        initialize_standard_fee_table(pool, schema).await;
+        initialize_optional_table(
+            pool,
+            schema,
+            "canonical_standard_fee",
+            &render_standard_fee_ddl(schema),
+        )
+        .await;
         return Ok(());
     }
 
@@ -105,28 +112,35 @@ pub(crate) async fn ensure_schema_initialized(
         .await
 }
 
-async fn initialize_standard_fee_table(pool: &PostgresClientPool, schema: &str) {
-    let table = format!("{schema}.canonical_standard_fee");
+/// Creates the optional table `name` with `ddl` in a store created before
+/// it existed, when this role may create tables in `schema`.
+///
+/// Readers and writers treat a missing optional table as an older store, so
+/// a failure here is logged and opening continues.
+async fn initialize_optional_table(
+    pool: &PostgresClientPool,
+    schema: &str,
+    name: &'static str,
+    ddl: &str,
+) {
+    let table = format!("{schema}.{name}");
     let provision = async {
         let can_create = pool
             .query_typed_opt(
-                "checking postgres standard fee table provisioning",
+                "checking postgres optional table provisioning",
                 "SELECT to_regclass($1) IS NULL AND has_schema_privilege($2, 'CREATE')",
                 &[(&table, Type::TEXT), (&schema, Type::TEXT)],
             )
             .await?
             .is_some_and(|row| row.get::<_, bool>(0));
         if can_create {
-            pool.batch_execute(
-                "provisioning postgres standard fee table",
-                &render_standard_fee_ddl(schema),
-            )
-            .await?;
+            pool.batch_execute("provisioning postgres optional table", ddl)
+                .await?;
         }
         Ok::<(), PostgresStoreError>(())
     };
     if let Err(error) = provision.await {
-        tracing::warn!(%error, "could not provision optional postgres standard fee table");
+        tracing::warn!(%error, table = name, "could not provision optional postgres table");
     }
 }
 
@@ -245,11 +259,34 @@ pub fn render_schema_ddl(schema: &str) -> String {
 
 fn render_tables_ddl(schema: &str) -> String {
     format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
         render_standard_fee_ddl(schema),
+        render_writer_park_ddl(schema),
+    )
+}
+
+/// The first block a writer cannot decode because a network upgrade
+/// activates a consensus branch its build does not support, and whether the
+/// writer's node abandoned the visible tip at or above it.
+///
+/// The row outlives the lease term that wrote it: a successor writer clears
+/// it only once it commits a block at or above `undecodable_height` or finds
+/// that no upgrade table activates an undecodable branch at or below it, and
+/// otherwise records it again.
+fn render_writer_park_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_park (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            undecodable_height INT8 NOT NULL CHECK (undecodable_height BETWEEN 0 AND 4294967295),
+            consensus_branch_id INT8 NOT NULL CHECK (consensus_branch_id BETWEEN 0 AND 4294967295),
+            transaction_version INT8 NULL CHECK (transaction_version BETWEEN 0 AND 4294967295),
+            tip_unconfirmed BOOLEAN NOT NULL,
+            lease_term INT8 NOT NULL,
+            observed_at TIMESTAMPTZ NOT NULL
+        );"
     )
 }
 

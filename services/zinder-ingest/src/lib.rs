@@ -85,6 +85,7 @@ pub use writer::ingest_control::{
     MAX_MEMPOOL_SNAPSHOT_PAGE_SIZE as CANONICAL_WRITER_MAX_MEMPOOL_SNAPSHOT_PAGE_SIZE,
     MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES as CANONICAL_WRITER_MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES,
 };
+pub use writer::upgrade_park::DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL;
 pub use writer::{
     CanonicalWriterConfig, CanonicalWriterError, admit_canonical_store,
     configured_first_available_height, follow_admitted_canonical_store, read_ready_store_summary,

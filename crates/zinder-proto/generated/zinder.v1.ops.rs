@@ -104,7 +104,7 @@ pub struct ReadinessDependency {
 pub struct ReadinessCauseDetail {
     #[prost(
         oneof = "readiness_cause_detail::Payload",
-        tags = "1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13"
+        tags = "1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14"
     )]
     pub payload: ::core::option::Option<readiness_cause_detail::Payload>,
 }
@@ -135,6 +135,8 @@ pub mod readiness_cause_detail {
         CanonicalStoreDamaged(super::CanonicalStoreDamagedDetail),
         #[prost(message, tag = "13")]
         NodeRetainedHistoryInsufficient(super::NodeRetainedHistoryInsufficientDetail),
+        #[prost(message, tag = "14")]
+        UpgradeNotDecodable(super::UpgradeNotDecodableDetail),
     }
 }
 /// Detail for READINESS_CAUSE_SYNCING.
@@ -260,6 +262,26 @@ pub struct NodeRetainedHistoryInsufficientDetail {
     /// its reorg window, and never below the store's first retained height.
     #[prost(uint32, tag = "2")]
     pub required_recovery_floor: u32,
+}
+/// Detail for READINESS_CAUSE_UPGRADE_NOT_DECODABLE.
+///
+/// Names the first block the canonical writer cannot decode and the network
+/// upgrade the node activates there.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UpgradeNotDecodableDetail {
+    /// Height of the first block the writer cannot decode. The writer's store
+    /// ends at the block below it.
+    #[prost(uint32, tag = "1")]
+    pub height: u32,
+    /// Consensus branch ID the node's upgrade schedule activates at `height`,
+    /// which this build does not know.
+    #[prost(uint32, tag = "2")]
+    pub consensus_branch_id: u32,
+    /// Transaction version the refused transaction uses, when the decoder
+    /// refused its version rather than its consensus branch.
+    #[prost(uint32, optional, tag = "3")]
+    pub transaction_version: ::core::option::Option<u32>,
 }
 /// Detail for READINESS_CAUSE_NODE_UNAVAILABLE.
 ///
@@ -392,6 +414,12 @@ pub enum ReadinessCause {
     /// is covered again or an operator points ingest at a validator that covers
     /// it.
     NodeRetainedHistoryInsufficient = 22,
+    /// The canonical writer reached a block this build cannot decode because
+    /// the node activated a network upgrade the build does not support. The
+    /// writer holds its store at the last block it decoded and checks the node
+    /// again until the block decodes or the node no longer serves it. Readers
+    /// keep admitting traffic but refuse calls that answer with the chain tip.
+    UpgradeNotDecodable = 23,
 }
 impl ReadinessCause {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -426,6 +454,7 @@ impl ReadinessCause {
             Self::NodeRetainedHistoryInsufficient => {
                 "READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT"
             }
+            Self::UpgradeNotDecodable => "READINESS_CAUSE_UPGRADE_NOT_DECODABLE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -465,6 +494,7 @@ impl ReadinessCause {
             "READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT" => {
                 Some(Self::NodeRetainedHistoryInsufficient)
             }
+            "READINESS_CAUSE_UPGRADE_NOT_DECODABLE" => Some(Self::UpgradeNotDecodable),
             _ => None,
         }
     }

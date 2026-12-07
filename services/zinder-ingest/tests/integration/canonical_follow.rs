@@ -120,6 +120,7 @@ pub(super) struct RecordingParseableSource {
     switch_before_subtree_read: Arc<Mutex<Option<PendingChainSwitch>>>,
     switch_back_after_subtree_read: Arc<Mutex<Option<(BlockHeight, PendingChainSwitch)>>>,
     subtree_roots: Arc<Mutex<Vec<(ShieldedProtocol, SourceSubtreeRoot)>>>,
+    upgrade_schedule: Arc<Mutex<Option<NetworkUpgradeActivations>>>,
 }
 
 /// A best-chain switch the source applies before a later read, after it
@@ -176,7 +177,14 @@ impl RecordingParseableSource {
             switch_before_subtree_read: Arc::new(Mutex::new(None)),
             switch_back_after_subtree_read: Arc::new(Mutex::new(None)),
             subtree_roots: Arc::new(Mutex::new(Vec::new())),
+            upgrade_schedule: Arc::default(),
         }
+    }
+
+    /// Serves `schedule` as the node's network upgrade table. Without one,
+    /// the source reports the table unavailable, as the default source does.
+    pub(super) fn serve_upgrade_schedule(&self, schedule: NetworkUpgradeActivations) {
+        *self.upgrade_schedule.lock() = Some(schedule);
     }
 
     /// Switches to `switch` when the tree state at `height` is next read.
@@ -301,6 +309,17 @@ impl NodeSource for RecordingParseableSource {
 
     fn capabilities(&self) -> NodeCapabilities {
         NodeCapabilities::default()
+    }
+
+    async fn fetch_network_upgrade_activations(
+        &self,
+    ) -> Result<NetworkUpgradeActivations, SourceError> {
+        self.upgrade_schedule
+            .lock()
+            .clone()
+            .ok_or(SourceError::NodeCapabilityMissing {
+                capability: zinder_source::NodeCapability::JsonRpc,
+            })
     }
 
     async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {

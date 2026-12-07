@@ -314,6 +314,212 @@ fn block_stub(block: &[u8]) -> zinder_testkit::JsonRpcStub {
         .reply_with(move |_| zinder_testkit::RpcReply::result(block.clone()))
 }
 
+/// A PostgreSQL writer whose node schedules a branch this build cannot
+/// decode holds below it and records the hold for readers.
+///
+/// A writer that starts later, in a new lease term, keeps the hold while its
+/// node is unreachable, and a writer whose node no longer schedules the
+/// branch clears it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_holds_at_an_undecodable_upgrade_across_lease_terms() -> eyre::Result<()> {
+    use zinder_core::{BlockHeight, ConsensusBranchId};
+    use zinder_postgres::PostgresWriterUpgradePark;
+    use zinder_runtime::ReadinessCause;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
+    let (fixture, config, reader) =
+        upgrade_hold_fixture(&activations, upgrade_test_node(&activations, Some(2), 2)?).await?;
+    let recorded = Some(PostgresWriterUpgradePark {
+        height: BlockHeight::new(2),
+        consensus_branch_id: ConsensusBranchId::new(UPGRADE_TEST_BRANCH),
+        transaction_version: None,
+        tip_unconfirmed: false,
+    });
+    let stored_park = || async {
+        Ok::<_, eyre::Report>(reader.refresh_snapshot().await?.1.upgrade_not_decodable)
+    };
+
+    let held = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(&fixture, &fixture.nodes, &activations, &held, || async {
+        Ok(stored_park().await?.is_some())
+    })
+    .await?;
+    let report = held.runtime_readiness().report();
+    assert!(matches!(
+        report.cause,
+        ReadinessCause::UpgradeNotDecodable { .. }
+    ));
+    assert!(report.is_ready, "readers keep serving below the held block");
+    assert_eq!(stored_park().await?, recorded);
+
+    let offline = JsonRpcTestServer::start([method("getbestblockheightandhash")
+        .reply_with(|_| RpcReply::error("the node is restarting"))])?;
+    let restarted = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &fixture,
+        &json_rpc_nodes(&offline)?,
+        &activations,
+        &restarted,
+        || async {
+            Ok(matches!(
+                restarted.runtime_readiness().report().cause,
+                ReadinessCause::NodeUnavailable(_)
+            ))
+        },
+    )
+    .await?;
+    assert_eq!(
+        restarted.writer_upgrade_park().map(|park| park.height),
+        Some(2),
+        "a writer in a new lease term keeps the recorded hold through a node outage"
+    );
+    assert_eq!(stored_park().await?, recorded);
+
+    let upgraded = upgrade_test_node(&activations, None, 1)?;
+    let released = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &fixture,
+        &json_rpc_nodes(&upgraded)?,
+        &activations,
+        &released,
+        || async { Ok(stored_park().await?.is_none()) },
+    )
+    .await?;
+    assert_eq!(released.writer_upgrade_park(), None);
+    drop(reader);
+    drop_fixture_schema(&config.pool).await
+}
+
+/// A consensus branch no build knows.
+const UPGRADE_TEST_BRANCH: u32 = 0xFFFF_FFF0;
+
+/// A fixture writing against `server`, a published one-block baseline, and
+/// a reader of its store.
+///
+/// The baseline's tip is the genesis hash, because [`upgrade_test_node`]
+/// serves the genesis block at every height and the writer compares the
+/// block at its tip height with that tip.
+async fn upgrade_hold_fixture(
+    activations: &zinder_core::NetworkUpgradeActivations,
+    server: zinder_testkit::JsonRpcTestServer,
+) -> eyre::Result<(
+    PostgresIngestFixture,
+    zinder_postgres::PostgresWriterConfig,
+    zinder_postgres::PostgresCanonicalReader,
+)> {
+    let network = zinder_core::Network::ZcashRegtest;
+    let fixture = postgres_ingest_fixture(None, "upgrade_hold", CancellationToken::new(), server)?;
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
+    publish_postgres_ingest_test_baseline_at(
+        config.clone(),
+        reorg,
+        activations,
+        network.genesis_hash(),
+    )
+    .await?;
+    let (reader, _, _) =
+        zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
+            config.pool.clone(),
+            Arc::clone(&config.blob_store),
+            network,
+        ))
+        .await?;
+    Ok((fixture, config, reader))
+}
+
+/// A node whose tip is at `tip_height` and that serves the genesis block at
+/// every height, advertising `activations` and, when `unknown_at` is set,
+/// [`UPGRADE_TEST_BRANCH`] activating there.
+fn upgrade_test_node(
+    activations: &zinder_core::NetworkUpgradeActivations,
+    unknown_at: Option<u32>,
+    tip_height: u32,
+) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+    use serde_json::json;
+    use zinder_core::{ConsensusBranchId, Network, wire::encode_branch_id_hex};
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let mut upgrades: serde_json::Map<_, _> = activations
+        .activations()
+        .iter()
+        .map(|activation| {
+            (
+                encode_branch_id_hex(activation.branch_id),
+                json!({
+                    "name": activation.name,
+                    "activationheight": activation.activation_height.value(),
+                }),
+            )
+        })
+        .collect();
+    if let Some(height) = unknown_at {
+        upgrades.insert(
+            encode_branch_id_hex(ConsensusBranchId::new(UPGRADE_TEST_BRANCH)),
+            json!({"name": "Unknown", "activationheight": height}),
+        );
+    }
+    let tip_hash = if tip_height == 1 {
+        Network::ZcashRegtest.genesis_hash().as_bytes()
+    } else {
+        [7; 32]
+    };
+    let genesis = hex::encode(zinder_testkit::regtest_genesis_block_bytes()?);
+    let blockchain_info = json!({"upgrades": upgrades});
+    let tip = json!({"height": tip_height, "hash": tip_hash.to_vec()});
+    JsonRpcTestServer::start([
+        method("getblockchaininfo").reply_with(move |_| RpcReply::result(blockchain_info.clone())),
+        method("getbestblockheightandhash").reply_with(move |_| RpcReply::result(tip.clone())),
+        method("getblock")
+            .reply_with(move |_| RpcReply::result(serde_json::Value::String(genesis.clone()))),
+    ])
+}
+
+/// Runs the fixture's writer against `nodes` until `reached` holds, then
+/// stops it.
+async fn run_until<Check, Checked>(
+    fixture: &PostgresIngestFixture,
+    nodes: &zinder_source::NodeSet<super::IngestNodeEndpoint>,
+    activations: &Arc<zinder_core::NetworkUpgradeActivations>,
+    readiness: &ComposedReadiness,
+    reached: Check,
+) -> eyre::Result<()>
+where
+    Check: Fn() -> Checked + Sync,
+    Checked: std::future::Future<Output = eyre::Result<bool>> + Send,
+{
+    let cancel = CancellationToken::new();
+    let observe = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let outcome = loop {
+            match reached().await {
+                Ok(true) => break Ok(()),
+                Ok(false) if tokio::time::Instant::now() < deadline => {}
+                Ok(false) => {
+                    break Err(eyre::eyre!(
+                        "the writer never reached the awaited state; readiness {:?}",
+                        readiness.runtime_readiness().report().cause
+                    ));
+                }
+                Err(error) => break Err(error),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        cancel.cancel();
+        outcome
+    };
+    let (observed, ran) = tokio::join!(
+        observe,
+        Box::pin(fixture.run_with(nodes, Arc::clone(activations), (readiness, &cancel))),
+    );
+    ran?;
+    observed
+}
+
 async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
     let fixture = postgres_ingest_test_context(target)?;
     let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());

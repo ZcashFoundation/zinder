@@ -1249,6 +1249,7 @@ fn canonical_writer_status_admitted_schedule_round_trips_through_prost() -> eyre
         reorg_window_exceeded: None,
         tip_unconfirmed: false,
         canonical_store_damaged: None,
+        upgrade_not_decodable: None,
     };
     let schedule = round_trip(&response)?
         .network_upgrade_schedule
@@ -1341,6 +1342,7 @@ fn parked_canonical_writer_status_round_trips_its_reorg_halt_with_the_frozen_fen
         reorg_window_exceeded: Some(halt),
         tip_unconfirmed: true,
         canonical_store_damaged: None,
+        upgrade_not_decodable: None,
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded.reorg_window_exceeded, Some(halt));
@@ -1366,6 +1368,7 @@ fn canonical_writer_status_round_trips_an_unconfirmed_tip() -> eyre::Result<()> 
         reorg_window_exceeded: None,
         tip_unconfirmed: true,
         canonical_store_damaged: None,
+        upgrade_not_decodable: None,
     };
     let decoded = round_trip(&response)?;
     assert!(decoded.tip_unconfirmed);
@@ -1399,6 +1402,7 @@ fn canonical_writer_status_round_trips_store_damage_beside_the_fence() -> eyre::
         reorg_window_exceeded: None,
         tip_unconfirmed: false,
         canonical_store_damaged: Some(damage),
+        upgrade_not_decodable: None,
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded, response);
@@ -2080,6 +2084,85 @@ fn ops_readiness_report_round_trips_a_retained_history_shortfall() -> eyre::Resu
         ops::ReadinessCause::NodeRetainedHistoryInsufficient.as_str_name(),
         "READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT"
     );
+    Ok(())
+}
+
+#[test]
+fn ops_readiness_report_round_trips_an_undecodable_upgrade() -> eyre::Result<()> {
+    for transaction_version in [None, Some(7)] {
+        let park = ops::UpgradeNotDecodableDetail {
+            height: 3_000_000,
+            consensus_branch_id: 0xFFFF_FFFF,
+            transaction_version,
+        };
+        let report = ops::ReadinessReport {
+            cause: ops::ReadinessCause::UpgradeNotDecodable as i32,
+            current_height: Some(2_999_999),
+            target_height: None,
+            detail: Some(ops::ReadinessCauseDetail {
+                payload: Some(ops::readiness_cause_detail::Payload::UpgradeNotDecodable(
+                    park,
+                )),
+            }),
+            materialized_view_identities: Vec::new(),
+            degraded: Vec::new(),
+            served_epoch_age_seconds: None,
+            active_node: None,
+        };
+
+        let decoded = round_trip(&report)?;
+
+        assert_eq!(decoded, report);
+        let Some(ops::readiness_cause_detail::Payload::UpgradeNotDecodable(decoded_park)) =
+            decoded.detail.and_then(|detail| detail.payload)
+        else {
+            return Err(eyre!("decoded report lost its undecodable-upgrade detail"));
+        };
+        assert_eq!(decoded_park, park);
+    }
+    assert_eq!(
+        ops::ReadinessCause::try_from(23)?,
+        ops::ReadinessCause::UpgradeNotDecodable
+    );
+    assert_eq!(
+        ops::ReadinessCause::UpgradeNotDecodable.as_str_name(),
+        "READINESS_CAUSE_UPGRADE_NOT_DECODABLE"
+    );
+    Ok(())
+}
+
+#[test]
+fn canonical_writer_status_round_trips_an_undecodable_upgrade_beside_the_fence() -> eyre::Result<()>
+{
+    let park = ops::UpgradeNotDecodableDetail {
+        height: 2_001,
+        consensus_branch_id: 0xFFFF_FFFF,
+        transaction_version: None,
+    };
+    let response = ingest::CanonicalWriterStatusResponse {
+        network_name: "zcash-regtest".to_owned(),
+        fence: Some(ingest::CanonicalWriterFence {
+            chain_epoch_id: 7,
+            event_sequence: 7,
+            visible_tip_height: 2_000,
+            ..ingest::CanonicalWriterFence::default()
+        }),
+        oldest_retained_event_sequence: 1,
+        network_upgrade_schedule: None,
+        reorg_window_exceeded: None,
+        tip_unconfirmed: false,
+        canonical_store_damaged: None,
+        upgrade_not_decodable: Some(park),
+    };
+    let decoded = round_trip(&response)?;
+    assert_eq!(decoded, response);
+    // A writer that predates the field encodes nothing, which decodes as a
+    // writer that decodes every block it reached.
+    let legacy = ingest::CanonicalWriterStatusResponse {
+        upgrade_not_decodable: None,
+        ..decoded
+    };
+    assert_eq!(round_trip(&legacy)?.upgrade_not_decodable, None);
     Ok(())
 }
 

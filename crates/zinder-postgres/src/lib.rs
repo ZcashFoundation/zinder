@@ -30,8 +30,8 @@ pub use mempool::{
 };
 pub use reader::{
     LocatedMinedTransaction, PostgresCanonicalReader, PostgresCanonicalSnapshot,
-    PostgresReaderConfig, PostgresWriterFenceStatus, PreparedTreeState, PreparedTreeStateReplay,
-    probe_ready_store, probe_ready_store_summary,
+    PostgresReaderConfig, PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
+    PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
 pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_LABEL, render_schema_ddl,

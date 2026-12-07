@@ -48,6 +48,10 @@ use crate::{
         answer_canonical_control_read, apply_following_canonical_control_command,
         apply_parked_canonical_control_command,
     },
+    writer::upgrade_park::{
+        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, UndecodableActivation, UndecodableUpgrade,
+        UpgradePark, UpgradeSchedules, classify_preparation_failure,
+    },
 };
 
 /// Polling and bounded-source settings for canonical following.
@@ -111,6 +115,8 @@ pub struct CanonicalFollower<'a, Source> {
     network_upgrade_activations: Arc<NetworkUpgradeActivations>,
     config: CanonicalFollowConfig,
     event_retention_step_budget: CanonicalEventRetentionStepBudget,
+    upgrade_schedules: UpgradeSchedules,
+    upgrade_park_recheck_interval: Duration,
     readiness: &'a ComposedReadiness,
     cancel: &'a CancellationToken,
 }
@@ -130,9 +136,11 @@ where
     ) -> Self {
         Self {
             source,
+            upgrade_schedules: UpgradeSchedules::new(Arc::clone(&network_upgrade_activations)),
             network_upgrade_activations,
             config,
             event_retention_step_budget: CanonicalEventRetentionStepBudget::default(),
+            upgrade_park_recheck_interval: DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
             readiness,
             cancel,
         }
@@ -145,6 +153,16 @@ where
         budget: CanonicalEventRetentionStepBudget,
     ) -> Self {
         self.event_retention_step_budget = budget;
+        self
+    }
+
+    /// Overrides how long the follower waits between checks of its node
+    /// while it holds below a network upgrade this build cannot decode, and
+    /// how often it reads its node's upgrade table again. Defaults to
+    /// [`DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL`].
+    #[must_use]
+    pub const fn with_upgrade_park_recheck_interval(mut self, interval: Duration) -> Self {
+        self.upgrade_park_recheck_interval = interval;
         self
     }
 
@@ -228,9 +246,10 @@ where
         tip_confirmation_after_switch(switch)
     }
 
-    /// Waits `interval` while the node's retained history holds the writer,
-    /// applying control commands, mempool and maintenance writes included, as
-    /// they arrive. Returns `true` on cancellation.
+    /// Waits `interval` while the writer holds, on a retained-history
+    /// shortfall or an undecodable upgrade, applying control commands,
+    /// mempool and maintenance writes included, as they arrive. Returns
+    /// `true` on cancellation.
     async fn wait_while_holding(
         &self,
         store: &mut RocksDbCanonicalStore,
@@ -681,6 +700,7 @@ where
         .config
         .retained_history_check_interval
         .map(RetainedHistoryCheck::due_now);
+    let mut upgrade_park = UpgradePark::default();
 
     // Recovers from a failed source read, wherever in the iteration it
     // happened, with one classification, backoff, outage count, and
@@ -817,6 +837,11 @@ where
         if let (Some(check), Some(sampled_at)) = (retained_history.as_mut(), due_sample) {
             check.passed(sampled_at);
         }
+        upgrade_park.release_unless_scheduled(
+            &follower.upgrade_schedules,
+            follower.readiness,
+            store.event_fence().visible_tip(),
+        );
 
         // Preparation is read-only. Shutdown at this boundary must preserve
         // the previously admitted canonical fence and displaced archive.
@@ -864,6 +889,7 @@ where
                 }
             }
             iteration @ (FollowIteration::RetainedHistoryShortfall(_)
+            | FollowIteration::UpgradeNotDecodable { .. }
             | FollowIteration::AtTip { .. }
             | FollowIteration::Append { .. }
             | FollowIteration::Replacement { .. }) => iteration,
@@ -888,6 +914,32 @@ where
                 if follower
                     .wait_while_holding(&mut store, &mut control, tip_confirmation, interval)
                     .await
+                {
+                    return Ok(store);
+                }
+            }
+            FollowIteration::UpgradeNotDecodable {
+                upgrade,
+                tip_confirmation: confirmation,
+                recheck_now,
+            } => {
+                if let Some(confirmation) = confirmation {
+                    tip_confirmation = confirmation;
+                }
+                upgrade_park.hold(
+                    upgrade,
+                    follower.readiness,
+                    store.event_fence().visible_tip(),
+                );
+                if !recheck_now
+                    && follower
+                        .wait_while_holding(
+                            &mut store,
+                            &mut control,
+                            tip_confirmation,
+                            follower.upgrade_park_recheck_interval,
+                        )
+                        .await
                 {
                     return Ok(store);
                 }
@@ -928,6 +980,8 @@ where
                 // committed store extends the node's branch.
                 store = follower.commit_append(store, *append, observed_tip)?;
                 tip_confirmation = TipConfirmation::Confirmed;
+                upgrade_park
+                    .release_after_commit(follower.readiness, store.event_fence().visible_tip());
             }
             FollowIteration::Replacement {
                 replacement,
@@ -941,6 +995,8 @@ where
                     observed_tip,
                 )?;
                 tip_confirmation = TipConfirmation::Confirmed;
+                upgrade_park
+                    .release_after_commit(follower.readiness, store.event_fence().visible_tip());
             }
         }
     }
@@ -1293,8 +1349,16 @@ async fn prepare_follow_iteration<Source>(
 where
     Source: NodeSource,
 {
+    follower
+        .upgrade_schedules
+        .read_node_table_if_due(
+            follower.upgrade_park_recheck_interval,
+            follower.source,
+            (follower.config.request_timeout, follower.cancel),
+        )
+        .await;
     if gate == RetainedHistoryGate::NotDue {
-        return Ok((read_follow_iteration(store, follower).await?, None));
+        return Ok((read_or_park_follow_iteration(store, follower).await?, None));
     }
     let settled_tip = store.append_anchor()?.settled_tip();
     let sample = retained_history_sample(store, follower, settled_tip).await?;
@@ -1302,15 +1366,60 @@ where
         return Ok((FollowIteration::RetainedHistoryShortfall(shortfall), None));
     }
     Ok((
-        read_follow_iteration(store, follower).await?,
+        read_or_park_follow_iteration(store, follower).await?,
         Some(sample.sampled_at),
     ))
+}
+
+/// Reads one follow iteration, and turns a block refused for a network
+/// upgrade this build cannot decode, which an upgrade table corroborates,
+/// into a hold.
+///
+/// The refusal leaves the store untouched. The corroborating table now names
+/// the upgrade, so the next iteration, which runs at once, commits the
+/// decodable part of the node's branch below it and holds there.
+async fn read_or_park_follow_iteration<Source>(
+    store: &RocksDbCanonicalStore,
+    follower: &CanonicalFollower<'_, Source>,
+) -> Result<FollowIteration, CanonicalFollowError>
+where
+    Source: NodeSource,
+{
+    let error = match read_follow_iteration(store, follower).await {
+        Ok(iteration) => return Ok(iteration),
+        Err(error) => error,
+    };
+    let upgrade = classify_preparation_failure(
+        error,
+        &follower.upgrade_schedules,
+        follower.source,
+        (follower.config.request_timeout, follower.cancel),
+    )
+    .await?;
+    Ok(FollowIteration::UpgradeNotDecodable {
+        upgrade,
+        // The next iteration, which runs at once, finds whether the node
+        // still holds the visible tip, as it would after any node reorg.
+        tip_confirmation: None,
+        recheck_now: true,
+    })
 }
 
 enum FollowIteration {
     /// The node's retained history does not reach the store's recovery
     /// floor, so the iteration reads nothing else from it.
     RetainedHistoryShortfall(RetainedHistoryShortfall),
+    /// The next block uses a network upgrade this build cannot decode, so the
+    /// writer holds at its visible tip.
+    UpgradeNotDecodable {
+        upgrade: UndecodableUpgrade,
+        /// Whether the node's best chain still holds the visible tip, or
+        /// `None` when the iteration did not check.
+        tip_confirmation: Option<TipConfirmation>,
+        /// Whether the follower checks again at once rather than after its
+        /// recheck interval, because a refusal taught it the upgrade.
+        recheck_now: bool,
+    },
     AtTip {
         observed_tip: BlockId,
     },
@@ -1340,6 +1449,7 @@ where
     let source = follower.source;
     let cancel = follower.cancel;
     let network_upgrade_activations = &follower.network_upgrade_activations;
+    let boundary = follower.upgrade_schedules.boundary();
     let anchor = store.append_anchor()?;
     let observed_tip = source_request(config.request_timeout, cancel, source.tip_id()).await?;
     let local_tip = anchor.event_fence().visible_tip();
@@ -1351,6 +1461,9 @@ where
             config.mempool_ready_gate.as_ref(),
         );
     }
+    if let Some(boundary) = boundary.filter(|boundary| local_tip.height >= boundary.height) {
+        return hold_at_upgrade(store, follower, anchor, observed_tip, boundary).await;
+    }
     if observed_tip.height < local_tip.height
         || (observed_tip.height == local_tip.height && observed_tip.hash != local_tip.hash)
     {
@@ -1361,8 +1474,7 @@ where
             config.clone(),
             cancel,
             anchor,
-            observed_tip,
-            None,
+            (observed_tip, None, boundary),
         )
         .await;
     }
@@ -1379,6 +1491,9 @@ where
             local_tip,
             source_tip: observed_tip,
         })?;
+    if let Some(boundary) = boundary.filter(|boundary| next_height >= boundary.height) {
+        return hold_at_upgrade(store, follower, anchor, observed_tip, boundary).await;
+    }
     let settled_tip = next_append_settled_tip(store, &anchor, next_height)?;
     let source_block = source_request(
         config.request_timeout,
@@ -1395,8 +1510,7 @@ where
             config.clone(),
             cancel,
             anchor,
-            observed_tip,
-            Some(source_block),
+            (observed_tip, Some(source_block), boundary),
         )
         .await;
     }
@@ -1448,6 +1562,61 @@ where
     })
 }
 
+/// Holds below `boundary` without reading any block at or above it, once
+/// the node's best chain is known to hold the visible tip.
+///
+/// A node that abandoned the visible tip is followed by a replacement that
+/// stops below `boundary`, or by a hold with an unconfirmed tip when the
+/// fork lies at or above it.
+async fn hold_at_upgrade<Source>(
+    store: &RocksDbCanonicalStore,
+    follower: &CanonicalFollower<'_, Source>,
+    anchor: CanonicalAppendAnchor,
+    observed_tip: BlockId,
+    boundary: UndecodableActivation,
+) -> Result<FollowIteration, CanonicalFollowError>
+where
+    Source: NodeSource,
+{
+    let local_tip = anchor.event_fence().visible_tip();
+    let holds_visible_tip = match observed_tip.height.cmp(&local_tip.height) {
+        std::cmp::Ordering::Equal => observed_tip.hash == local_tip.hash,
+        std::cmp::Ordering::Greater => {
+            source_request(
+                follower.config.request_timeout,
+                follower.cancel,
+                follower.source.fetch_block_at(local_tip.height),
+            )
+            .await?
+            .hash
+                == local_tip.hash
+        }
+        std::cmp::Ordering::Less => false,
+    };
+    if holds_visible_tip {
+        return Ok(FollowIteration::UpgradeNotDecodable {
+            upgrade: UndecodableUpgrade::scheduled(boundary),
+            tip_confirmation: Some(TipConfirmation::Confirmed),
+            recheck_now: false,
+        });
+    }
+    prepare_replacement_iteration(
+        store,
+        follower.source,
+        Arc::clone(&follower.network_upgrade_activations),
+        follower.config.clone(),
+        follower.cancel,
+        anchor,
+        (observed_tip, None, Some(boundary)),
+    )
+    .await
+}
+
+/// Prepares the replacement of the visible tip's branch by the node's.
+///
+/// Fork discovery and the replacement stop below `boundary`, the lowest
+/// undecodable activation, so no block at or above it is read. A fork at or
+/// above `boundary` holds the writer with an unconfirmed tip instead.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -1460,8 +1629,11 @@ async fn prepare_replacement_iteration<Source>(
     config: CanonicalFollowConfig,
     cancel: &CancellationToken,
     anchor: CanonicalAppendAnchor,
-    observed_tip: BlockId,
-    prefetched_source_block: Option<SourceBlock>,
+    (observed_tip, prefetched_source_block, boundary): (
+        BlockId,
+        Option<SourceBlock>,
+        Option<UndecodableActivation>,
+    ),
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
     Source: NodeSource,
@@ -1472,7 +1644,12 @@ where
     if observed_tip.height <= settled_tip.height && is_local_canonical_block(store, observed_tip)? {
         return Err(source_behind_settled_tip(observed_tip));
     }
-    let search_start = local_tip.height.min(observed_tip.height);
+    let below_boundary =
+        boundary.map(|boundary| BlockHeight::new(boundary.height.value().saturating_sub(1)));
+    let search_start = local_tip
+        .height
+        .min(observed_tip.height)
+        .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX)));
     let mut memory = ReplacementMemory::new(config.max_replacement_bytes);
     let mut source_blocks = BTreeMap::new();
     if let Some(block) = prefetched_source_block {
@@ -1570,7 +1747,19 @@ where
             .value()
             .saturating_add(configured_window_blocks),
     );
-    let replacement_tip_height = requested_target.min(replacement_window_tip);
+    let replacement_tip_height = requested_target
+        .min(replacement_window_tip)
+        .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX)));
+    if let Some(boundary) = boundary.filter(|boundary| first_replacement_height >= boundary.height)
+    {
+        // The node abandoned the visible tip for a branch that forks at or
+        // above the undecodable upgrade, so nothing it serves can replace it.
+        return Ok(FollowIteration::UpgradeNotDecodable {
+            upgrade: UndecodableUpgrade::scheduled(boundary),
+            tip_confirmation: Some(TipConfirmation::Unconfirmed),
+            recheck_now: false,
+        });
+    }
     require_nonempty_replacement(
         first_replacement_height,
         replacement_tip_height,
@@ -2284,6 +2473,7 @@ fn update_follow_wait(
     } else {
         FollowWaitReason::CanonicalProgress
     };
+    let upgrade_park = readiness.writer_upgrade_park();
     readiness.update_admission(|state| {
         if let ReadinessCause::Syncing { wait_reason, .. } = &mut state.cause {
             *wait_reason = Some(reason);
@@ -2291,6 +2481,13 @@ fn update_follow_wait(
             && matches!(state.cause, ReadinessCause::NodeUnavailable(_))
         {
             let current = canonical_tip.height.value();
+            if let Some(park) = upgrade_park {
+                // A held writer that sees its node again is still held, not
+                // syncing toward the node's tip.
+                *state = ReadinessState::upgrade_not_decodable(park, Some(current))
+                    .with_phase(IngestPhase::FollowingTip);
+                return;
+            }
             let target = target.height.value();
             *state = ReadinessState::follow_syncing(
                 reason,
@@ -2298,7 +2495,10 @@ fn update_follow_wait(
                 Some(current),
                 Some(target),
             );
-        } else if state.cause.permits_traffic() && waiting_for_mempool {
+        } else if state.cause.permits_traffic()
+            && waiting_for_mempool
+            && state.cause.upgrade_not_decodable_detail().is_none()
+        {
             state.cause = ReadinessCause::Syncing {
                 lag_blocks: None,
                 wait_reason: Some(reason),
