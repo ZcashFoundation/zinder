@@ -7,6 +7,7 @@ mod entry;
 mod index;
 mod live_owner;
 mod ready_gate;
+mod staged_removals;
 
 pub use entry::{MempoolEntryBuildError, build_mempool_entry};
 pub(crate) use index::MempoolIndexPreflight;
@@ -20,3 +21,6 @@ pub use live_owner::{
 pub use ready_gate::{
     MempoolReadyGate, MempoolReadySignal, ObservedNodeEndpoint, mempool_ready_channel,
 };
+#[cfg(test)]
+pub(crate) use staged_removals::MAX_STAGED_MEMPOOL_REMOVALS;
+pub(crate) use staged_removals::StagedMempoolRemovals;
