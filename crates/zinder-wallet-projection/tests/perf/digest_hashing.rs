@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use zinder_core::wire::UtxoSetCommitmentElement;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, Network, TransactionId, TransparentAddressScriptHash,
+    BlockHash, BlockHeight, BlockId, Network, TransactionId, TransparentLock, TransparentLockHash,
     TransparentOutPoint, TransparentUtxoSetCommitment,
 };
 use zinder_wallet_projection::{
@@ -44,7 +44,7 @@ fn row_hashing_reports_nanoseconds_per_call() -> Result<(), WalletProjectionCont
     let unspent_value = output.encode_value()?;
     let by_address_key = WalletAddressUnspentOutputKey::new(&output);
     let balance = WalletAddressBalance {
-        address_script_hash: output.address_script_hash,
+        lock_hash: output.lock_hash(),
         balance_zat: output.value_zat,
     };
 
@@ -67,7 +67,7 @@ fn row_hashing_reports_nanoseconds_per_call() -> Result<(), WalletProjectionCont
         network_id: Network::ZcashTestnet.id(),
         outpoint: output.outpoint,
         value_zat: output.value_zat,
-        script_pub_key: &output.script_pub_key,
+        lock: (&output.lock).into(),
         block_height: output.created_at.block.height,
     });
 
@@ -91,9 +91,11 @@ fn representative_output() -> Result<WalletUnspentOutput, WalletProjectionContra
     let transaction_id = TransactionId::from_bytes([0x11; 32]);
     WalletUnspentOutput::new(
         TransparentOutPoint::new(transaction_id, 1),
-        TransparentAddressScriptHash::from_bytes([0x22; 32]),
+        TransparentLock::Script {
+            script_pub_key: P2PKH_SCRIPT.to_vec(),
+            lock_hash: TransparentLockHash::from_bytes([0x22; 32]),
+        },
         150_000,
-        P2PKH_SCRIPT,
         WalletTransactionPosition::new(
             transaction_id,
             7,

@@ -8,9 +8,10 @@ use zinder_core::{
     BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsDigestVersion, CanonicalBlockReplayEnvelope,
     CanonicalBlockReplayFormatVersion, CompactBlockArtifact, CompactTransparentInput,
-    CompactTransparentOutput, ConsensusBranchId, LockTime, PrivacyShape, SerializedBytesDigest,
-    TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionPublicFacts,
-    TransactionVersion, UnsupportedSection, decode_canonical_block_replay,
+    CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
+    SerializedBytesDigest, TransactionComponentCounts, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
+    TransparentOutPoint, UnsupportedSection, decode_canonical_block_replay,
     encode_canonical_block_replay,
     wire::{
         decode_internal_auth_digest, decode_internal_block_hash, decode_internal_transaction_id,
@@ -30,9 +31,10 @@ use crate::{
     settled_supplement_segment::{
         BlockSupplementRecord, CanonicalBlockSupplement, CanonicalTransactionSupplement,
         CompactTransparentSupplementTx, SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES,
-        SupplementShieldedAnchors, SupplementTxFeeAndBurn,
-        exact_zip317_logical_actions_from_outputs, reconstruct_compact_block_artifact,
-        transparent_supplement_from_compact, validate_and_inspect_shielded_block_wire,
+        SupplementShieldedAnchors, SupplementTxFeeAndBurn, Version7FactsViolation,
+        Version7TransactionFacts, exact_zip317_logical_actions_from_outputs,
+        reconstruct_compact_block_artifact, transparent_supplement_from_compact,
+        validate_and_inspect_shielded_block_wire,
     },
 };
 
@@ -776,15 +778,18 @@ impl LiveTailBlockRecord {
 
     #[cfg(test)]
     pub(crate) fn predict_encoded_v1_len(&self) -> Result<usize, SettledSegmentsError> {
-        let replay_len = self.canonical_facts.as_ref().map(|facts| {
-            encode_canonical_block_replay(
-                facts,
-                CanonicalBlockReplayFormatVersion::V1,
-                CanonicalBlockFactsDigestVersion::V1,
-            )
-            .as_bytes()
-            .len()
-        });
+        let replay_len = self
+            .canonical_facts
+            .as_ref()
+            .map(|facts| {
+                encode_canonical_block_replay(
+                    facts,
+                    CanonicalBlockReplayFormatVersion::CURRENT,
+                    CanonicalBlockFactsDigestVersion::V1,
+                )
+                .map(|envelope| envelope.as_bytes().len())
+            })
+            .transpose()?;
         self.predict_encoded_len(replay_len)
     }
 
@@ -1339,7 +1344,7 @@ fn scan_canonical_tx_supplement_for_wide_fee(
     cursor: &mut ByteReader<'_>,
 ) -> Result<bool, SettledSegmentsError> {
     let _ = cursor.read_slice(8, "canonical_tx_sup.tx_index")?;
-    skip_public_facts(cursor)?;
+    let is_version_7 = skip_public_facts(cursor)?;
     let _ = cursor.read_slice(32 + 32, "canonical_tx_sup.digest_and_balances")?;
     skip_opt(cursor, 32, "canonical_tx_sup.orchard_anchor")?;
     skip_opt(cursor, 32, "canonical_tx_sup.ironwood_anchor")?;
@@ -1347,26 +1352,34 @@ fn scan_canonical_tx_supplement_for_wide_fee(
     skip_opt(cursor, 4, "canonical_tx_sup.zip317")?;
     let wide_fee = opt_u64_exceeds_u32(cursor, "canonical_tx_sup.fee_zat")?;
     skip_opt(cursor, 8, "canonical_tx_sup.burn_zat")?;
-    skip_explicit_transparent_facts(cursor)?;
+    skip_explicit_transparent_facts(cursor, is_version_7)?;
+    if is_version_7 {
+        let _ = decode_version_7_trailer(cursor)?;
+    }
     Ok(wide_fee)
 }
 
-fn skip_public_facts(cursor: &mut ByteReader<'_>) -> Result<(), SettledSegmentsError> {
+fn skip_public_facts(cursor: &mut ByteReader<'_>) -> Result<bool, SettledSegmentsError> {
     let _ = cursor.read_slice(32, "public_facts.txid")?;
     skip_opt(cursor, 32, "public_facts.auth_digest")?;
     skip_opt(cursor, 64, "public_facts.wtxid")?;
-    match cursor.read_u8("public_facts.tx_version")? {
-        1..=6 => {}
-        7 => {
+    let is_version_7 = match cursor.read_u8("public_facts.tx_version")? {
+        1..=6 => false,
+        TX_VERSION_KIND_UNSUPPORTED => {
             let _ = cursor.read_slice(4, "tx_version.effective_version")?;
             skip_opt(cursor, 4, "tx_version.version_group_id")?;
+            false
+        }
+        TX_VERSION_KIND_V7 => {
+            skip_opt(cursor, 8, "public_facts.explicit_fee_zat")?;
+            true
         }
         kind => {
             return Err(SettledSegmentsError::InvalidFormat(format!(
                 "unknown transaction version discriminant {kind}"
             )));
         }
-    }
+    };
     skip_opt(cursor, 4, "public_facts.branch_id")?;
     match cursor.read_u8("public_facts.lock_time")? {
         1 => {}
@@ -1404,23 +1417,52 @@ fn skip_public_facts(cursor: &mut ByteReader<'_>) -> Result<(), SettledSegmentsE
             }
         }
     }
-    Ok(())
+    Ok(is_version_7)
 }
 
 const EXPLICIT_TRANSPARENT_FACTS_VERSION_V1: u8 = 1;
+/// Explicit transparent facts whose outputs each carry a lock kind, written
+/// only when an output is a post-quantum coin.
+const EXPLICIT_TRANSPARENT_FACTS_VERSION_V2: u8 = 2;
+const OUTPUT_LOCK_SCRIPT: u8 = 0;
+const OUTPUT_LOCK_POST_QUANTUM: u8 = 1;
+const TX_VERSION_KIND_UNSUPPORTED: u8 = 7;
+const TX_VERSION_KIND_V7: u8 = 8;
+
+/// Reads the explicit transparent facts version and returns whether each
+/// output carries a lock kind.
+///
+/// Only version 7 transactions have post-quantum outputs, so the decoder and
+/// the skip path refuse version 2 for an earlier transaction, as the encoder
+/// does.
+fn read_explicit_transparent_facts_version(
+    cursor: &mut ByteReader<'_>,
+    is_version_7: bool,
+) -> Result<bool, SettledSegmentsError> {
+    match cursor.read_u8("explicit_transparent.version")? {
+        EXPLICIT_TRANSPARENT_FACTS_VERSION_V1 => Ok(false),
+        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2 if is_version_7 => Ok(true),
+        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2 => Err(post_quantum_output_before_version_7()),
+        version => Err(SettledSegmentsError::InvalidFormat(format!(
+            "unsupported explicit transparent facts version {version}"
+        ))),
+    }
+}
+
+fn post_quantum_output_before_version_7() -> SettledSegmentsError {
+    SettledSegmentsError::InvalidFormat(
+        Version7FactsViolation::PostQuantumOutputBeforeVersion7.to_string(),
+    )
+}
 
 fn skip_explicit_transparent_facts(
     cursor: &mut ByteReader<'_>,
+    is_version_7: bool,
 ) -> Result<(), SettledSegmentsError> {
     if !cursor.read_bool("canonical_tx_sup.has_explicit_transparent")? {
         return Ok(());
     }
-    let version = cursor.read_u8("explicit_transparent.version")?;
-    if version != EXPLICIT_TRANSPARENT_FACTS_VERSION_V1 {
-        return Err(SettledSegmentsError::InvalidFormat(format!(
-            "unsupported explicit transparent facts version {version}"
-        )));
-    }
+    let locked_outputs = read_explicit_transparent_facts_version(cursor, is_version_7)?;
     let vin_count = read_bounded_count(
         cursor,
         MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
@@ -1437,11 +1479,25 @@ fn skip_explicit_transparent_facts(
     )?;
     for _ in 0..vout_count {
         let _ = cursor.read_slice(4 + 8, "explicit_transparent.vout_head")?;
+        if locked_outputs {
+            match cursor.read_u8("explicit_transparent.lock_kind")? {
+                OUTPUT_LOCK_SCRIPT => {}
+                OUTPUT_LOCK_POST_QUANTUM => {
+                    let _ = cursor.read_slice(1 + 1 + 32, "explicit_transparent.post_quantum")?;
+                    continue;
+                }
+                kind => {
+                    return Err(SettledSegmentsError::InvalidFormat(format!(
+                        "unknown explicit output lock kind {kind}"
+                    )));
+                }
+            }
+        }
         let _ = cursor.read_len_prefixed_slice(
             MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES,
             "explicit_transparent.script_pub_key",
         )?;
-        let _ = cursor.read_slice(32, "explicit_transparent.address_script_hash")?;
+        let _ = cursor.read_slice(32, "explicit_transparent.script_digest")?;
     }
     Ok(())
 }
@@ -1574,7 +1630,7 @@ fn validate_canonical_tx_zip317_actions(
                 explicit
                     .transparent_outputs
                     .iter()
-                    .map(|out| out.script_pub_key.len()),
+                    .map(|out| out.script_pub_key().map(<[u8]>::len)),
             )
         } else if let Some(compact_tx) = matched_compact_tx {
             exact_zip317_logical_actions_from_outputs(
@@ -1583,7 +1639,7 @@ fn validate_canonical_tx_zip317_actions(
                     .data
                     .transparent_outputs
                     .iter()
-                    .map(|out| out.script_pub_key.len()),
+                    .map(|out| Some(out.script_pub_key.len())),
             )
         } else {
             None
@@ -1713,9 +1769,9 @@ fn validate_canonical_facts_replay(
 ) -> Result<CanonicalBlockReplayEnvelope, SettledSegmentsError> {
     let envelope = encode_canonical_block_replay(
         facts,
-        CanonicalBlockReplayFormatVersion::V1,
+        CanonicalBlockReplayFormatVersion::CURRENT,
         CanonicalBlockFactsDigestVersion::V1,
-    );
+    )?;
     if envelope.as_bytes().len() > SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES {
         return Err(SettledSegmentsError::InvalidFormat(format!(
             "live-tail canonical block replay ({} bytes) exceeds {} byte limit",
@@ -1797,11 +1853,26 @@ fn validate_canonical_block_supplement_limits(
             )?;
             for tx_out in &explicit.transparent_outputs {
                 ensure_within_limit(
-                    tx_out.script_pub_key.len(),
+                    tx_out.script_pub_key().map_or(0, <[u8]>::len),
                     MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES,
                     "explicit_transparent.script_pub_key",
                 )?;
             }
+        }
+        if let Some(violation) = tx_sup.version_7_facts_violation() {
+            return Err(SettledSegmentsError::InvalidFormat(violation.to_string()));
+        }
+        if let Some(facts) = &tx_sup.version_7_facts {
+            ensure_within_limit(
+                facts.post_quantum_inputs.len(),
+                MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
+                "version_7.post_quantum_input_count",
+            )?;
+            ensure_within_limit(
+                facts.lockbox_deposits.len(),
+                MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
+                "version_7.lockbox_deposit_count",
+            )?;
         }
     }
     Ok(())
@@ -1948,7 +2019,104 @@ fn encode_canonical_tx_supplement(
     encode_opt_u32(out, tx_sup.zip317_logical_actions);
     encode_opt_u64(out, tx_sup.fee_and_burn.fee_zat);
     encode_opt_u64(out, tx_sup.fee_and_burn.burn_zat);
-    encode_explicit_transparent_facts(out, tx_sup.explicit_transparent_facts.as_ref())
+    encode_explicit_transparent_facts(out, tx_sup.explicit_transparent_facts.as_ref())?;
+    if tx_sup.public_facts.version == TransactionVersion::V7 {
+        encode_version_7_trailer(out, tx_sup.version_7_facts.as_ref())?;
+    }
+    Ok(())
+}
+
+fn encode_version_7_trailer(
+    out: &mut Vec<u8>,
+    facts: Option<&Version7TransactionFacts>,
+) -> Result<(), SettledSegmentsError> {
+    let Some(facts) = facts else {
+        out.push(0);
+        return Ok(());
+    };
+    out.push(1);
+    encode_explicit_inputs(
+        out,
+        &facts.post_quantum_inputs,
+        "version_7.post_quantum_input_count",
+    )?;
+    push_count_u32(
+        out,
+        facts.lockbox_deposits.len(),
+        "version_7.lockbox_deposit_count",
+    )?;
+    for deposit in &facts.lockbox_deposits {
+        out.extend_from_slice(&deposit.lockbox_id.to_be_bytes());
+        out.extend_from_slice(&deposit.amount_zat.to_be_bytes());
+    }
+    Ok(())
+}
+
+fn decode_version_7_trailer(
+    cursor: &mut ByteReader<'_>,
+) -> Result<Option<Version7TransactionFacts>, SettledSegmentsError> {
+    if !cursor.read_bool("canonical_tx_sup.has_version_7_facts")? {
+        return Ok(None);
+    }
+    let post_quantum_inputs = decode_explicit_inputs(cursor, "version_7.post_quantum_input_count")?;
+    let deposit_count = read_bounded_count(
+        cursor,
+        MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
+        "version_7.lockbox_deposit_count",
+    )?;
+    let mut lockbox_deposits = Vec::with_capacity(deposit_count.min(MAX_LIVE_TAIL_PREALLOC_COUNT));
+    for _ in 0..deposit_count {
+        lockbox_deposits.push(LockboxDeposit::new(
+            cursor.read_u32_be("version_7.lockbox_id")?,
+            cursor.read_u64_be("version_7.lockbox_amount_zat")?,
+        ));
+    }
+    if post_quantum_inputs.is_empty() && lockbox_deposits.is_empty() {
+        return Err(SettledSegmentsError::InvalidFormat(
+            "version 7 facts trailer is present but empty".to_owned(),
+        ));
+    }
+    Ok(Some(Version7TransactionFacts {
+        post_quantum_inputs,
+        lockbox_deposits,
+    }))
+}
+
+fn encode_explicit_inputs(
+    out: &mut Vec<u8>,
+    inputs: &[TransparentInputFact],
+    count_field: &'static str,
+) -> Result<(), SettledSegmentsError> {
+    push_count_u32(out, inputs.len(), count_field)?;
+    for tx_in in inputs {
+        out.extend_from_slice(&tx_in.input_index.to_be_bytes());
+        out.extend_from_slice(&encode_internal_transaction_id(
+            tx_in.spent_outpoint.transaction_id,
+        ));
+        out.extend_from_slice(&tx_in.spent_outpoint.output_index.to_be_bytes());
+    }
+    Ok(())
+}
+
+fn decode_explicit_inputs(
+    cursor: &mut ByteReader<'_>,
+    count_field: &'static str,
+) -> Result<Vec<TransparentInputFact>, SettledSegmentsError> {
+    let vin_count = read_bounded_count(cursor, MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT, count_field)?;
+    let mut inputs = Vec::with_capacity(vin_count.min(MAX_LIVE_TAIL_PREALLOC_COUNT));
+    for _ in 0..vin_count {
+        let input_index = cursor.read_u32_be("explicit_transparent.input_index")?;
+        let txid_bytes = cursor.read_array::<32>("explicit_transparent.prev_txid")?;
+        let transaction_id = decode_internal_transaction_id(&txid_bytes).map_err(|err| {
+            SettledSegmentsError::InvalidFormat(format!("invalid explicit vin txid: {err}"))
+        })?;
+        let output_index = cursor.read_u32_be("explicit_transparent.prev_vout")?;
+        inputs.push(TransparentInputFact::new(
+            input_index,
+            TransparentOutPoint::new(transaction_id, output_index),
+        ));
+    }
+    Ok(inputs)
 }
 
 fn decode_canonical_tx_supplement(
@@ -1980,7 +2148,13 @@ fn decode_canonical_tx_supplement(
         fee_zat: decode_opt_u64(cursor, "canonical_tx_sup.fee_zat")?,
         burn_zat: decode_opt_u64(cursor, "canonical_tx_sup.burn_zat")?,
     };
-    let explicit_transparent_facts = decode_explicit_transparent_facts(cursor)?;
+    let explicit_transparent_facts =
+        decode_explicit_transparent_facts(cursor, public_facts.version == TransactionVersion::V7)?;
+    let version_7_facts = if public_facts.version == TransactionVersion::V7 {
+        decode_version_7_trailer(cursor)?
+    } else {
+        None
+    };
     Ok(CanonicalTransactionSupplement {
         tx_index,
         public_facts,
@@ -1990,6 +2164,7 @@ fn decode_canonical_tx_supplement(
         zip317_logical_actions,
         fee_and_burn,
         explicit_transparent_facts,
+        version_7_facts,
     })
 }
 
@@ -2008,76 +2183,77 @@ fn encode_explicit_transparent_facts(
             "explicit transparent facts IO count exceeds limit".to_owned(),
         ));
     }
+    let locked_outputs = has_post_quantum_output(explicit);
     out.push(1);
-    out.push(EXPLICIT_TRANSPARENT_FACTS_VERSION_V1);
-    push_count_u32(
+    out.push(if locked_outputs {
+        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2
+    } else {
+        EXPLICIT_TRANSPARENT_FACTS_VERSION_V1
+    });
+    encode_explicit_inputs(
         out,
-        explicit.transparent_inputs.len(),
+        &explicit.transparent_inputs,
         "explicit_transparent.vin_count",
     )?;
-    for tx_in in &explicit.transparent_inputs {
-        out.extend_from_slice(&tx_in.input_index.to_be_bytes());
-        out.extend_from_slice(&encode_internal_transaction_id(
-            tx_in.spent_outpoint.transaction_id,
-        ));
-        out.extend_from_slice(&tx_in.spent_outpoint.output_index.to_be_bytes());
-    }
     push_count_u32(
         out,
         explicit.transparent_outputs.len(),
         "explicit_transparent.vout_count",
     )?;
     for tx_out in &explicit.transparent_outputs {
-        if tx_out.script_pub_key.len() > MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES {
-            return Err(SettledSegmentsError::InvalidFormat(
-                "explicit transparent script_pub_key exceeds size limit".to_owned(),
-            ));
-        }
         out.extend_from_slice(&tx_out.output_index.to_be_bytes());
         out.extend_from_slice(&tx_out.value_zat.to_be_bytes());
-        push_len_prefixed_bytes(
-            out,
-            &tx_out.script_pub_key,
-            "explicit_transparent.script_pub_key",
-        )?;
-        out.extend_from_slice(&zinder_core::wire::encode_address_script_hash(
-            tx_out.address_script_hash,
-        ));
+        match &tx_out.lock {
+            TransparentLock::Script { script_pub_key, .. } => {
+                if script_pub_key.len() > MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES {
+                    return Err(SettledSegmentsError::InvalidFormat(
+                        "explicit transparent script_pub_key exceeds size limit".to_owned(),
+                    ));
+                }
+                if locked_outputs {
+                    out.push(OUTPUT_LOCK_SCRIPT);
+                }
+                push_len_prefixed_bytes(
+                    out,
+                    script_pub_key,
+                    "explicit_transparent.script_pub_key",
+                )?;
+                out.extend_from_slice(&zinder_core::wire::canonical_script_digest(script_pub_key));
+            }
+            TransparentLock::PostQuantum {
+                format,
+                scheme,
+                commitment,
+            } => {
+                out.push(OUTPUT_LOCK_POST_QUANTUM);
+                out.push(*format);
+                out.push(*scheme);
+                out.extend_from_slice(commitment);
+            }
+        }
     }
     Ok(())
 }
 
+fn has_post_quantum_output(
+    explicit: &crate::settled_supplement_segment::ExplicitTransparentFacts,
+) -> bool {
+    explicit
+        .transparent_outputs
+        .iter()
+        .any(|output| matches!(output.lock, TransparentLock::PostQuantum { .. }))
+}
+
 fn decode_explicit_transparent_facts(
     cursor: &mut ByteReader<'_>,
+    is_version_7: bool,
 ) -> Result<Option<crate::settled_supplement_segment::ExplicitTransparentFacts>, SettledSegmentsError>
 {
     if !cursor.read_bool("canonical_tx_sup.has_explicit_transparent")? {
         return Ok(None);
     }
-    let version = cursor.read_u8("explicit_transparent.version")?;
-    if version != EXPLICIT_TRANSPARENT_FACTS_VERSION_V1 {
-        return Err(SettledSegmentsError::InvalidFormat(format!(
-            "unsupported explicit transparent facts version {version}"
-        )));
-    }
-    let vin_count = read_bounded_count(
-        cursor,
-        MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
-        "explicit_transparent.vin_count",
-    )?;
-    let mut transparent_inputs = Vec::with_capacity(vin_count.min(MAX_LIVE_TAIL_PREALLOC_COUNT));
-    for _ in 0..vin_count {
-        let input_index = cursor.read_u32_be("explicit_transparent.input_index")?;
-        let txid_bytes = cursor.read_array::<32>("explicit_transparent.prev_txid")?;
-        let transaction_id = decode_internal_transaction_id(&txid_bytes).map_err(|err| {
-            SettledSegmentsError::InvalidFormat(format!("invalid explicit vin txid: {err}"))
-        })?;
-        let output_index = cursor.read_u32_be("explicit_transparent.prev_vout")?;
-        transparent_inputs.push(zinder_core::TransparentInputFact::new(
-            input_index,
-            zinder_core::TransparentOutPoint::new(transaction_id, output_index),
-        ));
-    }
+    let locked_outputs = read_explicit_transparent_facts_version(cursor, is_version_7)?;
+    let transparent_inputs = decode_explicit_inputs(cursor, "explicit_transparent.vin_count")?;
     let vout_count = read_bounded_count(
         cursor,
         MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
@@ -2087,30 +2263,49 @@ fn decode_explicit_transparent_facts(
     for _ in 0..vout_count {
         let output_index = cursor.read_u32_be("explicit_transparent.output_index")?;
         let amount_zat = cursor.read_u64_be("explicit_transparent.value_zat")?;
+        if locked_outputs {
+            match cursor.read_u8("explicit_transparent.lock_kind")? {
+                OUTPUT_LOCK_SCRIPT => {}
+                OUTPUT_LOCK_POST_QUANTUM => {
+                    transparent_outputs.push(zinder_core::TransparentOutputFact::post_quantum(
+                        output_index,
+                        amount_zat,
+                        cursor.read_u8("explicit_transparent.post_quantum_format")?,
+                        cursor.read_u8("explicit_transparent.post_quantum_scheme")?,
+                        cursor.read_array::<32>("explicit_transparent.post_quantum_commitment")?,
+                    ));
+                    continue;
+                }
+                kind => {
+                    return Err(SettledSegmentsError::InvalidFormat(format!(
+                        "unknown explicit output lock kind {kind}"
+                    )));
+                }
+            }
+        }
         let script_pub_key = cursor.read_len_prefixed_vec(
             MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES,
             "explicit_transparent.script_pub_key",
         )?;
-        let hash_bytes = cursor.read_array::<32>("explicit_transparent.address_script_hash")?;
-        let address_script_hash = zinder_core::wire::decode_address_script_hash(&hash_bytes)
-            .map_err(|err| {
-                SettledSegmentsError::InvalidFormat(format!(
-                    "invalid explicit address_script_hash: {err}"
-                ))
-            })?;
-        transparent_outputs.push(zinder_core::TransparentOutputFact::new(
+        // The stored script digest is a format field, not an index key: the
+        // lock hash is derived from the script.
+        let _ = cursor.read_array::<32>("explicit_transparent.script_digest")?;
+        transparent_outputs.push(zinder_core::TransparentOutputFact {
             output_index,
-            amount_zat,
-            script_pub_key,
-            address_script_hash,
+            value_zat: amount_zat,
+            lock: zinder_core::TransparentLock::script(script_pub_key),
+        });
+    }
+    let explicit = crate::settled_supplement_segment::ExplicitTransparentFacts {
+        transparent_inputs,
+        transparent_outputs,
+    };
+    if locked_outputs && !has_post_quantum_output(&explicit) {
+        return Err(SettledSegmentsError::InvalidFormat(
+            "explicit transparent facts version 2 holds no post-quantum output".to_owned(),
         ));
     }
-    Ok(Some(
-        crate::settled_supplement_segment::ExplicitTransparentFacts {
-            transparent_inputs,
-            transparent_outputs,
-        },
-    ))
+    Ok(Some(explicit))
 }
 
 fn encode_public_facts(
@@ -2121,6 +2316,13 @@ fn encode_public_facts(
     encode_opt_fixed(out, facts.auth_digest.map(encode_internal_auth_digest));
     encode_opt_fixed(out, facts.wtxid.map(encode_internal_wtxid));
     encode_tx_version(out, facts.version);
+    if facts.version == TransactionVersion::V7 {
+        encode_opt_u64(out, facts.explicit_fee_zat);
+    } else if facts.explicit_fee_zat.is_some() {
+        return Err(SettledSegmentsError::InvalidFormat(
+            "an explicit fee requires a version 7 transaction".to_owned(),
+        ));
+    }
     encode_opt_u32(out, facts.consensus_branch_id.map(ConsensusBranchId::value));
     encode_lock_time(out, facts.lock_time);
     encode_opt_u32(out, facts.expiry_height.map(BlockHeight::value));
@@ -2155,6 +2357,11 @@ fn decode_public_facts(
         })
         .transpose()?;
     let version = decode_tx_version(cursor)?;
+    let explicit_fee_zat = if version == TransactionVersion::V7 {
+        decode_opt_u64(cursor, "public_facts.explicit_fee_zat")?
+    } else {
+        None
+    };
     let consensus_branch_id =
         decode_opt_u32(cursor, "public_facts.branch_id")?.map(ConsensusBranchId::new);
     let lock_time = decode_lock_time(cursor)?;
@@ -2183,6 +2390,7 @@ fn decode_public_facts(
         privacy_shape,
         is_coinbase,
         unsupported_sections,
+        explicit_fee_zat,
     })
 }
 
@@ -2194,11 +2402,12 @@ fn encode_tx_version(out: &mut Vec<u8>, version: TransactionVersion) {
         TransactionVersion::V4 => out.push(4),
         TransactionVersion::V5 => out.push(5),
         TransactionVersion::V6 => out.push(6),
+        TransactionVersion::V7 => out.push(TX_VERSION_KIND_V7),
         TransactionVersion::Unsupported {
             effective_version,
             version_group_id,
         } => {
-            out.push(7);
+            out.push(TX_VERSION_KIND_UNSUPPORTED);
             out.extend_from_slice(&effective_version.to_be_bytes());
             encode_opt_u32(out, version_group_id);
         }
@@ -2215,7 +2424,8 @@ fn decode_tx_version(
         4 => Ok(TransactionVersion::V4),
         5 => Ok(TransactionVersion::V5),
         6 => Ok(TransactionVersion::V6),
-        7 => Ok(TransactionVersion::Unsupported {
+        TX_VERSION_KIND_V7 => Ok(TransactionVersion::V7),
+        TX_VERSION_KIND_UNSUPPORTED => Ok(TransactionVersion::Unsupported {
             effective_version: cursor.read_u32_be("tx_version.effective_version")?,
             version_group_id: decode_opt_u32(cursor, "tx_version.version_group_id")?,
         }),
@@ -2461,6 +2671,7 @@ fn encoded_canonical_tx_sup_len(
         | TransactionVersion::V4
         | TransactionVersion::V5
         | TransactionVersion::V6 => 1_usize,
+        TransactionVersion::V7 => 1_usize + encoded_opt_u64_len(facts.explicit_fee_zat),
     };
     let lock_len = match facts.lock_time {
         LockTime::Unlocked => 1_usize,
@@ -2492,9 +2703,37 @@ fn encoded_canonical_tx_sup_len(
         + encoded_opt_u64_len(tx_sup.fee_and_burn.burn_zat);
     let explicit_len =
         encoded_explicit_transparent_facts_len(tx_sup.explicit_transparent_facts.as_ref())?;
+    let version_7_len = if facts.version == TransactionVersion::V7 {
+        encoded_version_7_trailer_len(tx_sup.version_7_facts.as_ref())?
+    } else {
+        0
+    };
     fixed_len
         .checked_add(facts.unsupported_sections.len())
         .and_then(|acc| acc.checked_add(explicit_len))
+        .and_then(|acc| acc.checked_add(version_7_len))
+        .ok_or_else(live_tail_size_overflow)
+}
+
+fn encoded_version_7_trailer_len(
+    facts: Option<&Version7TransactionFacts>,
+) -> Result<usize, SettledSegmentsError> {
+    let Some(facts) = facts else {
+        return Ok(1);
+    };
+    let input_bytes = facts
+        .post_quantum_inputs
+        .len()
+        .checked_mul(40)
+        .ok_or_else(live_tail_size_overflow)?;
+    let deposit_bytes = facts
+        .lockbox_deposits
+        .len()
+        .checked_mul(12)
+        .ok_or_else(live_tail_size_overflow)?;
+    9_usize
+        .checked_add(input_bytes)
+        .and_then(|acc| acc.checked_add(deposit_bytes))
         .ok_or_else(live_tail_size_overflow)
 }
 
@@ -2512,9 +2751,17 @@ fn encoded_explicit_transparent_facts_len(
     let mut total = 10_usize
         .checked_add(vin_bytes)
         .ok_or_else(live_tail_size_overflow)?;
+    let lock_kind_len = usize::from(has_post_quantum_output(explicit));
     for tx_out in &explicit.transparent_outputs {
-        let out_bytes = 48_usize
-            .checked_add(tx_out.script_pub_key.len())
+        let lock_bytes = match &tx_out.lock {
+            TransparentLock::Script { script_pub_key, .. } => 4_usize
+                .checked_add(script_pub_key.len())
+                .and_then(|acc| acc.checked_add(32))
+                .ok_or_else(live_tail_size_overflow)?,
+            TransparentLock::PostQuantum { .. } => 1 + 1 + 32,
+        };
+        let out_bytes = (12 + lock_kind_len)
+            .checked_add(lock_bytes)
             .ok_or_else(live_tail_size_overflow)?;
         total = total
             .checked_add(out_bytes)
@@ -2702,24 +2949,27 @@ mod tests {
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
         CanonicalTransactionFacts, CompactBlockArtifact, CompactChainMetadata, CompactTransaction,
-        CompactTransactionData, ConsensusBranchId, LockTime, PrivacyShape, SerializedBytesDigest,
-        TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
+        CompactTransactionData, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
+        SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
         TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
     };
 
     use super::{
         LiveTailBlockRecord, LiveTailEncodeOptions, decode_explicit_transparent_facts,
-        encode_explicit_transparent_facts,
+        decode_version_7_trailer, encode_explicit_transparent_facts, encode_supplement_record,
+        skip_explicit_transparent_facts,
     };
-    use crate::canonical_store::settled_segments::ByteReader;
-    use crate::settled_supplement_segment::ExplicitTransparentFacts;
+    use crate::canonical_store::settled_segments::{ByteReader, SettledSegmentsError};
+    use crate::settled_supplement_segment::{
+        BlockSupplementRecord, CanonicalBlockSupplement, CanonicalTransactionSupplement,
+        ExplicitTransparentFacts, Version7TransactionFacts,
+    };
     use zinder_proto::compat::lightwalletd;
 
     fn roundtrip_test_transaction(
         txid: TransactionId,
         script: Vec<u8>,
-        custom_hash: TransparentAddressScriptHash,
     ) -> CanonicalTransactionFacts {
         CanonicalTransactionFacts {
             public_facts: TransactionPublicFacts {
@@ -2746,6 +2996,7 @@ mod tests {
                 privacy_shape: PrivacyShape::Coinbase,
                 is_coinbase: true,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_bytes([0x77; 32]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
@@ -2753,7 +3004,9 @@ mod tests {
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            transparent_outputs: vec![TransparentOutputFact::new(0, 50_000, script, custom_hash)],
+            transparent_outputs: vec![TransparentOutputFact::script(0, 50_000, script)],
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 
@@ -2765,7 +3018,9 @@ mod tests {
         let block_id = BlockId::new(height, block_hash);
         let txid = TransactionId::from_bytes([0x22; 32]);
         let script = vec![0x76, 0xa9, 0x14, 0x01];
-        let custom_hash = TransparentAddressScriptHash::from_bytes([0xcd; 32]);
+        // The facts carry a script the compact block does not, which forces
+        // the explicit transparent facts section.
+        let facts_script = vec![0x76, 0xa9, 0x14, 0x02];
         let compact = CompactBlockArtifact::new(
             block_id,
             prev_hash,
@@ -2777,7 +3032,7 @@ mod tests {
                     fee_zat: Some(1_000),
                     transparent_outputs: vec![zinder_core::CompactTransparentOutput {
                         value_zat: 50_000,
-                        script_pub_key: script.clone(),
+                        script_pub_key: script,
                     }],
                     ..Default::default()
                 },
@@ -2802,7 +3057,7 @@ mod tests {
                 128,
             ),
             serialized_bytes_digest: SerializedBytesDigest::from_bytes([0x66; 32]),
-            transactions: vec![roundtrip_test_transaction(txid, script, custom_hash)],
+            transactions: vec![roundtrip_test_transaction(txid, facts_script)],
         };
         Ok((compact, facts))
     }
@@ -2848,14 +3103,14 @@ mod tests {
         assert_eq!(raw_explicit[0], 1);
         let mut cursor = ByteReader::new(&raw_explicit);
         let roundtrip: Option<ExplicitTransparentFacts> =
-            decode_explicit_transparent_facts(&mut cursor)?;
+            decode_explicit_transparent_facts(&mut cursor, false)?;
         assert_eq!(
             roundtrip,
             sup_meta.transactions[0].explicit_transparent_facts
         );
-        raw_explicit[1] = 2;
+        raw_explicit[1] = 3;
         let mut bad_cursor = ByteReader::new(&raw_explicit);
-        assert!(decode_explicit_transparent_facts(&mut bad_cursor).is_err());
+        assert!(decode_explicit_transparent_facts(&mut bad_cursor, false).is_err());
 
         let (encoded_min, _) = LiveTailBlockRecord::encode_from_compact_block_v1(
             &compact,
@@ -2871,6 +3126,171 @@ mod tests {
             LiveTailBlockRecord::decode_canonical_facts_v1(&encoded_min, height)?,
             None
         );
+        Ok(())
+    }
+
+    fn version_7_test_facts(
+        facts: &CanonicalBlockFacts,
+    ) -> Result<CanonicalBlockFacts, Box<dyn std::error::Error>> {
+        let mut facts = facts.clone();
+        let transaction = facts
+            .transactions
+            .first_mut()
+            .ok_or("fixture has no transaction")?;
+        transaction.public_facts.version = TransactionVersion::V7;
+        transaction.public_facts.consensus_branch_id = Some(ConsensusBranchId::new(0x42E1_3092));
+        transaction.public_facts.explicit_fee_zat = Some(21_200);
+        transaction
+            .transparent_outputs
+            .push(TransparentOutputFact::post_quantum(
+                1, 9_000, 1, 1, [0x5a; 32],
+            ));
+        transaction.post_quantum_inputs = vec![TransparentInputFact::new(
+            0,
+            TransparentOutPoint::new(TransactionId::from_bytes([0x99; 32]), 1),
+        )];
+        transaction.lockbox_deposits = vec![LockboxDeposit::new(0, 12_720)];
+        Ok(facts)
+    }
+
+    #[test]
+    fn version_7_facts_roundtrip_through_the_live_tail() -> Result<(), Box<dyn std::error::Error>> {
+        let (compact, legacy_facts) = roundtrip_test_fixture()?;
+        let facts = version_7_test_facts(&legacy_facts)?;
+        let height = compact.height();
+        let record = LiveTailBlockRecord::from_compact_block(&compact, true, Some(facts.clone()))?;
+        let encoded = record.encode_v1()?;
+        assert_eq!(record.predict_encoded_v1_len()?, encoded.len());
+        assert_eq!(LiveTailBlockRecord::decode_v1(&encoded)?, record);
+        assert_eq!(
+            LiveTailBlockRecord::decode_canonical_facts_v1(&encoded, height)?,
+            Some(facts.clone())
+        );
+        assert_eq!(
+            LiveTailBlockRecord::decode_compact_block_v1(&encoded, height)?.0,
+            compact
+        );
+        let wire = LiveTailBlockRecord::decode_shielded_wire_v1(&encoded, height)?;
+        assert!(!wire.has_unrepresentable_wire_fee);
+
+        let transaction = record
+            .supplement
+            .as_ref()
+            .and_then(|sup| sup.canonical_metadata.as_ref())
+            .and_then(|meta| meta.transactions.first())
+            .ok_or("canonical metadata missing")?;
+        assert_eq!(transaction.public_facts.explicit_fee_zat, Some(21_200));
+        let mut raw_explicit = Vec::new();
+        encode_explicit_transparent_facts(
+            &mut raw_explicit,
+            transaction.explicit_transparent_facts.as_ref(),
+        )?;
+        assert_eq!(raw_explicit.get(1), Some(&2));
+        let mut cursor = ByteReader::new(&raw_explicit);
+        assert_eq!(
+            decode_explicit_transparent_facts(&mut cursor, true)?,
+            transaction.explicit_transparent_facts
+        );
+        let reconstructed = crate::settled_supplement_segment::reconstruct_canonical_block_facts(
+            facts.block_header.clone(),
+            record.supplement.as_ref().ok_or("supplement missing")?,
+        )?;
+        assert_eq!(reconstructed, facts);
+        Ok(())
+    }
+
+    /// The first canonical transaction supplement of a live-tail record
+    /// built from the version 7 test facts.
+    fn version_7_test_supplement()
+    -> Result<CanonicalTransactionSupplement, Box<dyn std::error::Error>> {
+        let (compact, legacy_facts) = roundtrip_test_fixture()?;
+        let facts = version_7_test_facts(&legacy_facts)?;
+        let record = LiveTailBlockRecord::from_compact_block(&compact, true, Some(facts))?;
+        Ok(record
+            .supplement
+            .and_then(|sup| sup.canonical_metadata)
+            .and_then(|meta| meta.transactions.into_iter().next())
+            .ok_or("canonical metadata missing")?)
+    }
+
+    /// Encodes a supplement record whose only canonical transaction is
+    /// `tx_sup`.
+    fn encode_record_of(
+        tx_sup: &CanonicalTransactionSupplement,
+    ) -> Result<(), SettledSegmentsError> {
+        encode_supplement_record(
+            &mut Vec::new(),
+            &BlockSupplementRecord {
+                transparent_transactions: Vec::new(),
+                canonical_metadata: Some(CanonicalBlockSupplement {
+                    serialized_bytes_digest: SerializedBytesDigest::from_bytes([0; 32]),
+                    transactions: vec![tx_sup.clone()],
+                }),
+            },
+        )
+    }
+
+    fn is_invalid_format(error: &SettledSegmentsError, phrase: &str) -> bool {
+        matches!(error, SettledSegmentsError::InvalidFormat(reason) if reason.contains(phrase))
+    }
+
+    #[test]
+    fn version_7_facts_on_an_earlier_transaction_are_refused_on_encode_and_decode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let version_7 = version_7_test_supplement()?;
+        let mut earlier = version_7.clone();
+        earlier.public_facts.version = TransactionVersion::V5;
+        earlier.public_facts.explicit_fee_zat = None;
+
+        // Post-quantum inputs or lockbox deposits on a version 5 transaction.
+        let refusal = encode_record_of(&earlier)
+            .err()
+            .ok_or("version 7 facts on version 5 encoded")?;
+        assert!(is_invalid_format(&refusal, "earlier transaction version"));
+
+        // A post-quantum output on a version 5 transaction.
+        earlier.version_7_facts = None;
+        let refusal = encode_record_of(&earlier)
+            .err()
+            .ok_or("a post-quantum output on version 5 encoded")?;
+        assert!(is_invalid_format(&refusal, "post-quantum output"));
+
+        // The bytes the version 7 encoder writes, relabelled as version 5:
+        // the decoder and the skip path both refuse the post-quantum output.
+        let mut encoded = Vec::new();
+        encode_explicit_transparent_facts(
+            &mut encoded,
+            version_7.explicit_transparent_facts.as_ref(),
+        )?;
+        let refusal = decode_explicit_transparent_facts(&mut ByteReader::new(&encoded), false)
+            .err()
+            .ok_or("a post-quantum output on version 5 decoded")?;
+        assert!(is_invalid_format(&refusal, "post-quantum output"));
+        let refusal = skip_explicit_transparent_facts(&mut ByteReader::new(&encoded), false)
+            .err()
+            .ok_or("the skip path read a post-quantum output on version 5")?;
+        assert!(is_invalid_format(&refusal, "post-quantum output"));
+        skip_explicit_transparent_facts(&mut ByteReader::new(&encoded), true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_version_7_facts_are_never_encoded() -> Result<(), Box<dyn std::error::Error>> {
+        let mut empty = version_7_test_supplement()?;
+        empty.version_7_facts = Some(Version7TransactionFacts {
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
+        });
+        let refusal = encode_record_of(&empty)
+            .err()
+            .ok_or("empty version 7 facts encoded")?;
+        assert!(is_invalid_format(&refusal, "no post-quantum input"));
+
+        // The decoder refuses the same shape, written by hand.
+        let refusal = decode_version_7_trailer(&mut ByteReader::new(&[1, 0, 0, 0, 0, 0, 0, 0, 0]))
+            .err()
+            .ok_or("an empty version 7 trailer decoded")?;
+        assert!(is_invalid_format(&refusal, "empty"));
         Ok(())
     }
 

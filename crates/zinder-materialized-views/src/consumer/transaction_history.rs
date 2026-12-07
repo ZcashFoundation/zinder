@@ -15,7 +15,7 @@ use zinder_core::wire::{
     decode_height_key_descending, decode_in_block_position, encode_height_key_descending,
     encode_in_block_position, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
 };
-use zinder_core::{BlockHeight, TransactionFactsArtifact};
+use zinder_core::{BlockHeight, TransactionFactsArtifact, zip317_conventional_fee_zat};
 use zinder_proto::v1::explorer::{
     TransactionComponentCounts as WireComponentCounts, TransactionHistoryEntry,
 };
@@ -37,13 +37,13 @@ pub const TRANSACTION_HISTORY_CONSUMER_NAME: MaterializedViewConsumerName =
 
 /// On-disk schema declaration for canonical transaction history.
 ///
-/// Version 1 includes the full history entry and atomic materialized-view state
-/// maintenance. The consumer has no predecessor because it is additive to
-/// the separately retained `recent_transactions` consumer.
+/// Version 2 prices each entry's ZIP 317 conventional fee with the network's
+/// marginal fee at the block height. The consumer is additive to the
+/// separately retained `recent_transactions` consumer.
 pub const TRANSACTION_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSACTION_HISTORY_CONSUMER_NAME,
-        1,
+        2,
         &[TRANSACTION_HISTORY_COLUMN_FAMILY],
     );
 
@@ -113,8 +113,11 @@ impl TransactionHistoryConsumer {
                 sprout_joinsplit_count: counts.sprout_joinsplit_count,
             }),
             size_bytes: facts.size_bytes,
-            zip317_conventional_fee_zat: (!facts.is_coinbase)
-                .then(|| counts.zip317_conventional_fee_zat()),
+            zip317_conventional_fee_zat: zip317_conventional_fee_zat(
+                facts,
+                block.network,
+                block.height,
+            ),
             paid_fee_zat: None,
             logical_actions: counts.logical_actions(),
             transaction_index: in_block_position,
@@ -443,6 +446,7 @@ mod tests {
                 orchard_anchor: None,
                 ironwood_value_balance_zat: None,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
         )
     }

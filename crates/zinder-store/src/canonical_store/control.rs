@@ -613,7 +613,7 @@ impl<'encoded> Decoder<'encoded> {
         ready_evidence: &CanonicalStoreReadyEvidence,
     ) -> Result<(), CanonicalStoreError> {
         if ready_evidence.block_digest_version != CanonicalBlockFactsDigestVersion::V1
-            || ready_evidence.replay_format_version != CanonicalBlockReplayFormatVersion::V1
+            || ready_evidence.replay_format_version != CanonicalBlockReplayFormatVersion::CURRENT
             || ready_evidence.sequence_digest_version
                 != CanonicalBlockFactsSequenceDigestVersion::V1
             || ready_evidence.construction_manifest_version
@@ -948,10 +948,10 @@ mod tests {
             },
             {
                 let mut encoded = base.clone();
-                encoded[identity_end..identity_end + 2].copy_from_slice(&1_u16.to_le_bytes());
+                encoded[identity_end..identity_end + 2].copy_from_slice(&2_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 1 does not equal required version 2",
+                    "store schema version 2 does not equal required version 3",
                 )
             },
             {
@@ -959,7 +959,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&7_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 7 does not equal required version 2",
+                    "store schema version 7 does not equal required version 3",
                 )
             },
             {
@@ -1092,7 +1092,11 @@ mod tests {
         encoded.extend_from_slice(&1_u64.to_le_bytes());
         encoded.extend_from_slice(&2_u64.to_le_bytes());
         encoded.extend_from_slice(&CanonicalBlockFactsDigestVersion::V1.value().to_le_bytes());
-        encoded.extend_from_slice(&CanonicalBlockReplayFormatVersion::V1.value().to_le_bytes());
+        encoded.extend_from_slice(
+            &CanonicalBlockReplayFormatVersion::CURRENT
+                .value()
+                .to_le_bytes(),
+        );
         encoded.extend_from_slice(
             &CanonicalBlockFactsSequenceDigestVersion::V1
                 .value()
@@ -1179,7 +1183,7 @@ mod tests {
                 visible_event_sequence: 1,
                 visible_block_count: 2,
                 block_digest_version: CanonicalBlockFactsDigestVersion::V1,
-                replay_format_version: CanonicalBlockReplayFormatVersion::V1,
+                replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
                 sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
                 visible_sequence_digest: [3; 32],
                 visible_logical_replay_bytes: 1,

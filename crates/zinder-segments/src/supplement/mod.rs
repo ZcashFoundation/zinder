@@ -46,9 +46,10 @@ pub use index::{
 pub use section::{
     BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
     CanonicalTransactionSupplement, CompactTransparentSupplementTx, ExplicitTransparentFacts,
-    SupplementShieldedAnchors, SupplementTxFeeAndBurn, block_hash_wire_to_domain,
-    decode_block_record, encode_block_record, exact_zip317_logical_actions_from_outputs,
-    reconstruct_canonical_block_facts, transparent_supplement_from_compact,
+    SupplementShieldedAnchors, SupplementTxFeeAndBurn, Version7FactsViolation,
+    Version7TransactionFacts, block_hash_wire_to_domain, decode_block_record, encode_block_record,
+    exact_zip317_logical_actions_from_outputs, reconstruct_canonical_block_facts,
+    transparent_supplement_from_compact,
 };
 pub use wire_splice::{
     CompactBlockSpliceSelection, ShieldedWireBlock, SpliceChunkRowsParams, SpliceScratch,

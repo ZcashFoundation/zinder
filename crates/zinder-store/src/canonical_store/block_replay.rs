@@ -738,7 +738,7 @@ pub(super) fn validate_persisted_block_replays_with_checkpoints(
         live_tail_block_count,
         live_tail_block_logical_bytes,
         logical_replay_bytes: finished.logical_replay_bytes,
-        replay_format_version: CanonicalBlockReplayFormatVersion::V1,
+        replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
         block_digest_version: CanonicalBlockFactsDigestVersion::V1,
         sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
         sequence_digest: finished.sequence_digest,
@@ -1236,11 +1236,11 @@ fn validate_replay_versions(
     format_version: CanonicalBlockReplayFormatVersion,
     reference_digest: CanonicalBlockFactsDigest,
 ) -> Result<(), CanonicalStoreError> {
-    if format_version != CanonicalBlockReplayFormatVersion::V1
+    if format_version != CanonicalBlockReplayFormatVersion::CURRENT
         || reference_digest.version() != CanonicalBlockFactsDigestVersion::V1
     {
         return Err(CanonicalStoreError::block_replay_sequence(
-            "replay and semantic digest contracts must both be version 1",
+            "replay must use the current format and the version 1 semantic digest",
         ));
     }
     Ok(())
@@ -1474,7 +1474,7 @@ mod tests {
             .hash
             .as_bytes();
         wrong_parent[0] ^= 0xff;
-        let replacement = canonical_block(BlockHeight::new(2), [0x22; 32], wrong_parent, 2);
+        let replacement = canonical_block(BlockHeight::new(2), [0x22; 32], wrong_parent, 2)?;
         let (encoded_replacement, _) = LiveTailBlockRecord::encode_from_compact_block_v1(
             &replacement.compact_block,
             Some(replacement.facts.clone()),
@@ -1520,7 +1520,7 @@ mod tests {
             [0x99; 32],
             ready.visible_tip.hash.as_bytes(),
             9,
-        );
+        )?;
         let (encoded_trailing, _) = LiveTailBlockRecord::encode_from_compact_block_v1(
             &trailing.compact_block,
             Some(trailing.facts.clone()),

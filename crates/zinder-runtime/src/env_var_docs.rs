@@ -1672,7 +1672,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       4, and to 1 when that count cannot be detected. With 1, scanning, hashing, \
                       SST writing, and secondary drains run synchronously. A higher value \
                       partitions outpoint events (`txid` prefix) and secondary address rows \
-                      (`address_script_hash` prefix) into disjoint ascending key-prefix shards \
+                      (`lock_hash` prefix) into disjoint ascending key-prefix shards \
                       across up to that many workers (at most 8, clamped by a 256 MiB per-shard \
                       drain sort-memory floor, 64 MiB per `address_index` push partition, and \
                       active `MAX_MERGE_FAN_IN` headroom), drains outpoints and address \

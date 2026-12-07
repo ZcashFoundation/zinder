@@ -747,7 +747,7 @@ pub(in crate::canonical_store) fn replay_step_from_validated(
         replay.facts(),
         CanonicalBlockReplayFormatVersion::CURRENT,
         CanonicalBlockFactsDigestVersion::CURRENT,
-    )
+    )?
     .as_bytes()
     .len();
     let logical_replay_bytes = u64::try_from(encoded_len).map_err(|_| {
@@ -1496,8 +1496,8 @@ mod tests {
         CanonicalHistoryBounds, CanonicalTransactionFacts, ChainEpochId, CompactTransparentOutput,
         ConsensusBranchId, LockTime, PrivacyShape, TransactionComponentCounts, TransactionId,
         TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-        TransactionVersion, TransparentAddressScriptHash, TransparentOutputFact,
-        decode_canonical_block_replay, encode_canonical_block_replay,
+        TransactionVersion, TransparentOutputFact, decode_canonical_block_replay,
+        encode_canonical_block_replay,
     };
 
     use super::super::super::{
@@ -1578,16 +1578,14 @@ mod tests {
                 privacy_shape: PrivacyShape::TransparentOnly,
                 is_coinbase: false,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(tx_bytes),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, 0, 0, 0),
             transparent_inputs: Vec::new(),
-            transparent_outputs: vec![TransparentOutputFact::new(
-                0,
-                5_000,
-                script,
-                TransparentAddressScriptHash::of_script_pub_key(&[0x51]),
-            )],
+            transparent_outputs: vec![TransparentOutputFact::script(0, 5_000, script)],
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         };
         let blob = TransactionBlobArtifact::new(loc, tx_bytes.to_vec());
         Ok((compact_tx, tx_fact, blob))
@@ -1680,9 +1678,9 @@ mod tests {
             bridge_compact_block(height_num, block_hash, parent_hash, compact_txs)?;
         let replay_envelope = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::V1,
-        );
+        )?;
         let build_block = CanonicalBuildBlock {
             facts,
             replay_envelope,

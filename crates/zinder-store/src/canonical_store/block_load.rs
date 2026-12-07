@@ -1131,12 +1131,12 @@ fn validate_block(
 ) -> Result<(), CanonicalStoreError> {
     let header = &block.facts.block_header;
     let height = header.height;
-    if block.replay_envelope.format_version() != CanonicalBlockReplayFormatVersion::V1
+    if block.replay_envelope.format_version() != CanonicalBlockReplayFormatVersion::CURRENT
         || block.replay_envelope.reference_digest().version()
             != CanonicalBlockFactsDigestVersion::V1
     {
         return Err(CanonicalStoreError::block_load_sequence(format!(
-            "block {} does not use the version-1 replay and fact-digest contracts",
+            "block {} does not use the current replay format and the version 1 fact digest",
             height.value()
         )));
     }
@@ -1755,7 +1755,7 @@ impl BlockSequence {
             logical_bytes,
             sst_file_bytes,
             sst_file_count,
-            replay_format_version: CanonicalBlockReplayFormatVersion::V1,
+            replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
             block_digest_version: CanonicalBlockFactsDigestVersion::V1,
             sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
             sequence_digest: self.sequence_digest.finish(),

@@ -7,8 +7,8 @@ use tokio_postgres::types::Type;
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
     ChainEpochId, DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedBlockCoinbaseOutput,
-    DisplacedRootArchiveCoverage, DisplacedRootCandidate, FinalNoteCommitmentRoot, Network,
-    TransactionId, UnixTimestampMillis,
+    DisplacedBlockPostQuantumCoinbaseOutput, DisplacedRootArchiveCoverage, DisplacedRootCandidate,
+    FinalNoteCommitmentRoot, Network, TransactionId, UnixTimestampMillis,
 };
 use zinder_store::{
     ArchivedDisplacedBlockSummary, ArtifactFamily, ChainEpochCommitted, ChainEvent,
@@ -21,9 +21,9 @@ use zinder_store::{
 use crate::PostgresStoreError;
 use crate::encoding::{
     PersistedChainEventRecord, PersistedDisplacedDetail, PersistedDisplacedSummary,
-    decode_block_header_bytes, decode_canonical_replay_for_block, decode_displaced_roots_tuple,
-    decode_frontiers_bytes, i16_to_protocol, i64_to_u32, i64_to_u64, protocol_to_i16,
-    slice_to_array32, u64_to_i64,
+    PersistedPostQuantumCoinbaseOutput, decode_block_header_bytes,
+    decode_canonical_replay_for_block, decode_displaced_roots_tuple, decode_frontiers_bytes,
+    i16_to_protocol, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32, u64_to_i64,
 };
 
 /// Shared snapshot identity needed for displaced archive and wallet event decoding.
@@ -157,10 +157,30 @@ fn parse_displaced_summary_row(
         header,
         transaction_ids,
         coinbase_outputs,
+        post_quantum_coinbase_outputs: post_quantum_coinbase_outputs(
+            summary.post_quantum_coinbase_outputs,
+        ),
         displacement_event_sequence: seq,
         displacement_epoch: ChainEpochId::new(summary.displacement_epoch_id),
         displaced_at: UnixTimestampMillis::new(summary.displaced_at_ms),
     })
+}
+
+fn post_quantum_coinbase_outputs(
+    persisted: Vec<PersistedPostQuantumCoinbaseOutput>,
+) -> Vec<DisplacedBlockPostQuantumCoinbaseOutput> {
+    persisted
+        .into_iter()
+        .map(|(output_index, value_zat, format, scheme, commitment)| {
+            DisplacedBlockPostQuantumCoinbaseOutput {
+                output_index,
+                value_zat,
+                format,
+                scheme,
+                commitment,
+            }
+        })
+        .collect()
 }
 
 pub(crate) async fn read_displaced_block_count(
@@ -279,6 +299,9 @@ pub(crate) async fn read_displaced_block_by_hash(
         header,
         transaction_ids,
         coinbase_outputs,
+        post_quantum_coinbase_outputs: post_quantum_coinbase_outputs(
+            summary.post_quantum_coinbase_outputs,
+        ),
         raw_block_bytes: detail.raw_block_bytes,
         final_note_commitment_roots,
         displacement_event_sequence: seq,

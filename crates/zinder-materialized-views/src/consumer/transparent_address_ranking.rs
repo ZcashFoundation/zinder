@@ -13,8 +13,8 @@
 use std::collections::{HashMap, HashSet};
 
 use rust_rocksdb::WriteBatch;
-use zinder_core::wire::{encode_address_script_hash, encode_height_key_ascending};
-use zinder_core::{BlockHash, BlockHeight, BlockId, TransparentAddressScriptHash};
+use zinder_core::wire::{encode_height_key_ascending, encode_transparent_lock_hash};
+use zinder_core::{BlockHash, BlockHeight, BlockId, TransparentLock, TransparentLockHash};
 
 use crate::MaterializedViewRead;
 use crate::consumer::address_value_event::{AddressValueEventKind, address_value_events};
@@ -28,7 +28,7 @@ use crate::store::{MaterializedViewStore, MaterializedViewStoreReadSnapshot};
 /// Generation-prefixed per-address summary rows.
 pub const TRANSPARENT_ADDRESS_RANKING_SUMMARY_COLUMN_FAMILY: &str =
     "transparent_address_ranking_summary";
-/// Generation-prefixed `(balance descending, script hash ascending)` rows.
+/// Generation-prefixed `(balance descending, lock hash ascending)` rows.
 pub const TRANSPARENT_ADDRESS_RANKING_INDEX_COLUMN_FAMILY: &str =
     "transparent_address_ranking_index";
 /// Per-height before-image journals used by steady-state reorg rollback.
@@ -49,13 +49,14 @@ pub const TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES: &[&str] = &[
 pub const TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME: MaterializedViewConsumerName =
     MaterializedViewConsumerName::from_static("transparent_address_ranking");
 
-/// Second on-disk contract for transparent-address ranking.
+/// On-disk contract for transparent-address ranking.
 ///
-/// Version 2 adds incrementally maintained P2PKH and P2SH aggregate totals.
+/// Version 3 ranks post-quantum keys beside P2PKH and P2SH scripts and keeps
+/// an aggregate total for each of the three kinds.
 pub const TRANSPARENT_ADDRESS_RANKING_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME,
-        2,
+        3,
         TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES,
     );
 
@@ -68,7 +69,10 @@ const ADDRESS_HASH_LEN: usize = 32;
 const SUMMARY_KEY_LEN: usize = GENERATION_LEN + ADDRESS_HASH_LEN;
 const RANKING_KEY_LEN: usize = GENERATION_LEN + 8 + ADDRESS_HASH_LEN;
 const SUMMARY_FIXED_LEN: usize = 2 + (4 * 8) + (4 * 8) + 4;
-const METADATA_LEN: usize = 1 + (9 * 8) + 4 + 1 + 4 + 4 + 1;
+const METADATA_LEN: usize = 1 + (11 * 8) + 4 + 1 + 4 + 4 + 1;
+const SCRIPT_LOCK_FLAG: u8 = 1;
+const POST_QUANTUM_LOCK_FLAG: u8 = 1 << 5;
+const POST_QUANTUM_LOCK_LEN: usize = 2 + 32;
 const SNAPSHOT_BUILD_MANIFEST_LEN: usize = 1 + 8 + 4 + 32 + 1 + 4 + 4 + 1 + 4 + 32 + 8 + 8 + 1;
 const UNDO_KEY_LEN: usize = GENERATION_LEN + 4;
 const UNDO_HEADER_LEN: usize = 1 + 8 + 32 + 4 + METADATA_LEN + 4;
@@ -84,11 +88,12 @@ pub const TRANSPARENT_ADDRESS_RANKING_MAX_PAGE_SIZE: usize = 500;
 /// without refusing ordinary reads.
 pub const TRANSPARENT_ADDRESS_RANKING_MAX_REWIND_BLOCKS: u32 = 1_000;
 
-/// Lifetime facts and current balance for one transparent script hash.
+/// Lifetime facts and current balance for one transparent lock hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressSummary {
-    /// Raw `scriptPubKey`, when a snapshot or received output supplied it.
-    pub script_pub_key: Option<Vec<u8>>,
+    /// The address's lock, its script or post-quantum key, when a snapshot or
+    /// received output supplied it.
+    pub lock: Option<TransparentLock>,
     /// Current confirmed balance in zatoshis.
     pub balance_zat: u64,
     /// Confirmed value ever received over covered history.
@@ -127,7 +132,7 @@ impl TransparentAddressSummary {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressRankingSnapshotRow {
     /// SHA-256 of the row's raw transparent script.
-    pub address_script_hash: TransparentAddressScriptHash,
+    pub lock_hash: TransparentLockHash,
     /// Snapshot summary to persist in the target generation.
     pub summary: TransparentAddressSummary,
 }
@@ -206,7 +211,8 @@ pub struct TransparentAddressScriptTypeTotals {
 pub struct TransparentAddressRankingMetadata {
     /// Generation prefix used by summary and ranking keys.
     pub generation: u64,
-    /// Number of positive-balance standard P2PKH/P2SH summaries.
+    /// Number of positive-balance ranked summaries: standard P2PKH and P2SH
+    /// scripts and post-quantum keys.
     pub positive_address_count: u64,
     /// Balance sum over those positive standard summaries.
     pub total_positive_balance_zat: u64,
@@ -218,6 +224,8 @@ pub struct TransparentAddressRankingMetadata {
     pub p2pkh: TransparentAddressScriptTypeTotals,
     /// Aggregate for positive exact P2SH scripts.
     pub p2sh: TransparentAddressScriptTypeTotals,
+    /// Aggregate for positive post-quantum keys.
+    pub post_quantum: TransparentAddressScriptTypeTotals,
     /// Balance and lifetime-history completeness.
     pub coverage: TransparentAddressRankingCoverage,
 }
@@ -232,6 +240,7 @@ impl TransparentAddressRankingMetadata {
             top_100_balance_zat: 0,
             p2pkh: TransparentAddressScriptTypeTotals::default(),
             p2sh: TransparentAddressScriptTypeTotals::default(),
+            post_quantum: TransparentAddressScriptTypeTotals::default(),
             coverage,
         }
     }
@@ -242,8 +251,8 @@ impl TransparentAddressRankingMetadata {
 pub struct TransparentAddressRankingEntry {
     /// One-based rank in deterministic ranking order.
     pub rank: u64,
-    /// Address script hash identifying the summary.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// Lock hash identifying the summary.
+    pub lock_hash: TransparentLockHash,
     /// Full summary associated with the rank.
     pub summary: TransparentAddressSummary,
 }
@@ -283,7 +292,7 @@ struct AddressBlockDelta {
     received_zat: u64,
     sent_zat: u64,
     transaction_positions: HashSet<u32>,
-    script_pub_key: Option<Vec<u8>>,
+    lock: Option<TransparentLock>,
 }
 
 #[derive(Clone, Debug)]
@@ -291,10 +300,7 @@ struct UndoJournal {
     generation: u64,
     block_hash: BlockHash,
     metadata_before: TransparentAddressRankingMetadata,
-    summaries_before: Vec<(
-        TransparentAddressScriptHash,
-        Option<TransparentAddressSummary>,
-    )>,
+    summaries_before: Vec<(TransparentLockHash, Option<TransparentAddressSummary>)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -305,7 +311,7 @@ struct SnapshotBuildManifest {
 }
 
 struct SummaryTransition<'summary> {
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     before: Option<&'summary TransparentAddressSummary>,
     after: Option<TransparentAddressSummary>,
 }
@@ -313,9 +319,9 @@ struct SummaryTransition<'summary> {
 /// Materializes generation-scoped transparent-address ranking state.
 #[derive(Default)]
 pub struct TransparentAddressRankingConsumer {
-    pending_summaries: HashMap<TransparentAddressScriptHash, Option<TransparentAddressSummary>>,
+    pending_summaries: HashMap<TransparentLockHash, Option<TransparentAddressSummary>>,
     pending_metadata: Option<TransparentAddressRankingMetadata>,
-    reverted_addresses: HashSet<TransparentAddressScriptHash>,
+    reverted_addresses: HashSet<TransparentLockHash>,
     restored_revert_metadata: bool,
 }
 
@@ -453,11 +459,11 @@ impl TransparentAddressRankingConsumer {
         let ranking_cf =
             store.consumer_column_family(TRANSPARENT_ADDRESS_RANKING_INDEX_COLUMN_FAMILY)?;
         for row in rows {
-            if !seen.insert(row.address_script_hash) {
+            if !seen.insert(row.lock_hash) {
                 return Err(TransparentAddressRankingConsumerError::DuplicateSnapshotAddress);
             }
-            validate_summary(row.address_script_hash, &row.summary)?;
-            let key = summary_key(generation, row.address_script_hash);
+            validate_summary(row.lock_hash, &row.summary)?;
+            let key = summary_key(generation, row.lock_hash);
             let existing = store
                 .get_consumer(TRANSPARENT_ADDRESS_RANKING_SUMMARY_COLUMN_FAMILY, &key)?
                 .map(|payload| decode_summary(&payload))
@@ -469,13 +475,7 @@ impl TransparentAddressRankingConsumer {
                     .ok_or(TransparentAddressRankingConsumerError::ArithmeticOverflow)?;
             }
             if let Some(existing) = &existing {
-                stage_ranking_delete(
-                    &mut batch,
-                    &ranking_cf,
-                    generation,
-                    row.address_script_hash,
-                    existing,
-                );
+                stage_ranking_delete(&mut batch, &ranking_cf, generation, row.lock_hash, existing);
                 remove_from_aggregate(&mut metadata, existing)?;
             }
             let encoded = encode_summary(&row.summary)?;
@@ -484,7 +484,7 @@ impl TransparentAddressRankingConsumer {
                 &mut batch,
                 &ranking_cf,
                 generation,
-                row.address_script_hash,
+                row.lock_hash,
                 &row.summary,
             )?;
             add_to_aggregate(&mut metadata, &row.summary)?;
@@ -712,12 +712,12 @@ impl TransparentAddressRankingConsumer {
     /// Reads one summary from the active generation.
     pub fn summary(
         store: &MaterializedViewStore,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
     ) -> Result<Option<TransparentAddressSummary>, MaterializedViewStoreError> {
         let Some(metadata) = Self::active_metadata(store)? else {
             return Ok(None);
         };
-        let key = summary_key(metadata.generation, address_script_hash);
+        let key = summary_key(metadata.generation, lock_hash);
         store
             .get_consumer(TRANSPARENT_ADDRESS_RANKING_SUMMARY_COLUMN_FAMILY, &key)?
             .map(|payload| decode_summary(&payload).map_err(store_decode_error))
@@ -745,7 +745,7 @@ impl TransparentAddressRankingConsumer {
     /// generation's snapshot base.
     pub fn summary_at_block(
         snapshot: &MaterializedViewStoreReadSnapshot<'_>,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         block: BlockId,
     ) -> Result<Option<TransparentAddressSummaryAtBlock>, TransparentAddressRankingConsumerError>
     {
@@ -763,7 +763,7 @@ impl TransparentAddressRankingConsumer {
         let current = snapshot
             .get_consumer(
                 TRANSPARENT_ADDRESS_RANKING_SUMMARY_COLUMN_FAMILY,
-                &summary_key(generation, address_script_hash),
+                &summary_key(generation, lock_hash),
             )?
             .map(|payload| decode_summary(&payload))
             .transpose()?;
@@ -782,7 +782,7 @@ impl TransparentAddressRankingConsumer {
         let (summary, coverage) = if applied_through == block.height {
             (current, active.coverage)
         } else {
-            rewind_summary(snapshot, active, address_script_hash, current, block.height)?
+            rewind_summary(snapshot, active, lock_hash, current, block.height)?
         };
         Ok(Some(TransparentAddressSummaryAtBlock {
             generation,
@@ -818,7 +818,7 @@ impl TransparentAddressRankingConsumer {
         )?;
         let mut entries = Vec::with_capacity(rows.len());
         for (index, (key, payload)) in rows.into_iter().enumerate() {
-            let (generation, balance_zat, address_script_hash) =
+            let (generation, balance_zat, lock_hash) =
                 decode_ranking_key(&key).map_err(store_decode_error)?;
             if generation != metadata.generation {
                 return Err(store_decode_error(
@@ -841,7 +841,7 @@ impl TransparentAddressRankingConsumer {
                 })?;
             entries.push(TransparentAddressRankingEntry {
                 rank,
-                address_script_hash,
+                lock_hash,
                 summary,
             });
         }
@@ -863,15 +863,15 @@ impl TransparentAddressRankingConsumer {
         &self,
         store: &MaterializedViewStore,
         generation: u64,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
     ) -> Result<Option<TransparentAddressSummary>, TransparentAddressRankingConsumerError> {
-        if let Some(summary) = self.pending_summaries.get(&address_script_hash) {
+        if let Some(summary) = self.pending_summaries.get(&lock_hash) {
             return Ok(summary.clone());
         }
         store
             .get_consumer(
                 TRANSPARENT_ADDRESS_RANKING_SUMMARY_COLUMN_FAMILY,
-                &summary_key(generation, address_script_hash),
+                &summary_key(generation, lock_hash),
             )?
             .map(|payload| decode_summary(&payload))
             .transpose()
@@ -934,11 +934,11 @@ impl TransparentAddressRankingConsumer {
                 ctx.batch,
                 &ranking_cf,
                 generation,
-                transition.address_script_hash,
+                transition.lock_hash,
                 before,
             );
         }
-        let key = summary_key(generation, transition.address_script_hash);
+        let key = summary_key(generation, transition.lock_hash);
         match &transition.after {
             Some(summary) => {
                 let encoded = encode_summary(summary)?;
@@ -947,14 +947,14 @@ impl TransparentAddressRankingConsumer {
                     ctx.batch,
                     &ranking_cf,
                     generation,
-                    transition.address_script_hash,
+                    transition.lock_hash,
                     summary,
                 )?;
             }
             None => ctx.batch.delete_cf(&summary_cf, key),
         }
         self.pending_summaries
-            .insert(transition.address_script_hash, transition.after);
+            .insert(transition.lock_hash, transition.after);
         Ok(())
     }
 }
@@ -1004,12 +1004,11 @@ impl BlockKeyedConsumer for TransparentAddressRankingConsumer {
         let mut deltas = aggregate_block_deltas(block, spends.as_deref())?
             .into_iter()
             .collect::<Vec<_>>();
-        deltas.sort_unstable_by_key(|(address_script_hash, _delta)| address_script_hash.as_bytes());
+        deltas.sort_unstable_by_key(|(lock_hash, _delta)| lock_hash.as_bytes());
         let mut before_images = Vec::with_capacity(deltas.len());
-        for (address_script_hash, delta) in deltas {
-            let before =
-                self.current_summary(ctx.store, metadata.generation, address_script_hash)?;
-            before_images.push((address_script_hash, before.clone()));
+        for (lock_hash, delta) in deltas {
+            let before = self.current_summary(ctx.store, metadata.generation, lock_hash)?;
+            before_images.push((lock_hash, before.clone()));
             let after = apply_delta(before.as_ref(), &delta, block.block_time_unix_seconds)?;
             if let Some(before) = &before {
                 remove_from_aggregate(&mut metadata, before)?;
@@ -1019,7 +1018,7 @@ impl BlockKeyedConsumer for TransparentAddressRankingConsumer {
                 ctx,
                 metadata.generation,
                 SummaryTransition {
-                    address_script_hash,
+                    lock_hash,
                     before: before.as_ref(),
                     after: Some(after),
                 },
@@ -1087,17 +1086,16 @@ impl BlockKeyedConsumer for TransparentAddressRankingConsumer {
             self.pending_metadata = Some(journal.metadata_before);
             self.restored_revert_metadata = true;
         }
-        for (address_script_hash, before) in journal.summaries_before {
-            if !self.reverted_addresses.insert(address_script_hash) {
+        for (lock_hash, before) in journal.summaries_before {
+            if !self.reverted_addresses.insert(lock_hash) {
                 continue;
             }
-            let current =
-                self.current_summary(ctx.store, journal.generation, address_script_hash)?;
+            let current = self.current_summary(ctx.store, journal.generation, lock_hash)?;
             self.stage_summary_transition(
                 ctx,
                 journal.generation,
                 SummaryTransition {
-                    address_script_hash,
+                    lock_hash,
                     before: current.as_ref(),
                     after: before,
                 },
@@ -1142,7 +1140,11 @@ fn validate_transparent_spends(
         if transaction.public_facts.is_coinbase {
             continue;
         }
-        for input in &transaction.transparent_inputs {
+        let inputs = transaction
+            .transparent_inputs
+            .iter()
+            .chain(&transaction.post_quantum_inputs);
+        for input in inputs {
             let spends = spends.ok_or_else(|| {
                 TransparentAddressRankingConsumerError::TransparentSpendsUnavailable {
                     height: block.height.value(),
@@ -1164,13 +1166,11 @@ fn validate_transparent_spends(
 fn aggregate_block_deltas(
     block: &BlockCommitContext,
     spends: Option<&HashMap<zinder_core::TransparentOutPoint, zinder_core::TransparentSpendFact>>,
-) -> Result<
-    HashMap<TransparentAddressScriptHash, AddressBlockDelta>,
-    TransparentAddressRankingConsumerError,
-> {
-    let mut deltas = HashMap::<TransparentAddressScriptHash, AddressBlockDelta>::new();
+) -> Result<HashMap<TransparentLockHash, AddressBlockDelta>, TransparentAddressRankingConsumerError>
+{
+    let mut deltas = HashMap::<TransparentLockHash, AddressBlockDelta>::new();
     for event in address_value_events(block, spends) {
-        let delta = deltas.entry(event.address_script_hash).or_default();
+        let delta = deltas.entry(event.lock_hash).or_default();
         delta.transaction_positions.insert(event.in_block_position);
         match event.kind {
             AddressValueEventKind::Received => {
@@ -1189,22 +1189,42 @@ fn aggregate_block_deltas(
     }
     for transaction in &block.transactions {
         for output in &transaction.transparent_outputs {
-            if TransparentAddressScriptHash::of_script_pub_key(&output.script_pub_key)
-                != output.address_script_hash
-            {
-                return Err(TransparentAddressRankingConsumerError::ScriptHashMismatch);
+            let lock_hash = output.lock_hash();
+            if computed_lock_hash(&output.lock) != lock_hash {
+                return Err(TransparentAddressRankingConsumerError::LockHashMismatch);
             }
-            let delta = deltas.entry(output.address_script_hash).or_default();
-            match &delta.script_pub_key {
-                Some(existing) if existing != &output.script_pub_key => {
-                    return Err(TransparentAddressRankingConsumerError::ConflictingScript);
-                }
-                Some(_) => {}
-                None => delta.script_pub_key = Some(output.script_pub_key.clone()),
-            }
+            record_lock(&mut deltas.entry(lock_hash).or_default().lock, &output.lock)?;
         }
     }
     Ok(deltas)
+}
+
+/// Hashes a lock from its script or key, ignoring any hash it carries.
+fn computed_lock_hash(lock: &TransparentLock) -> TransparentLockHash {
+    match lock {
+        TransparentLock::Script { script_pub_key, .. } => {
+            TransparentLockHash::of_script_pub_key(script_pub_key)
+        }
+        TransparentLock::PostQuantum { .. } => lock.lock_hash(),
+    }
+}
+
+/// Records the lock one address's coins carry, refusing a second lock that
+/// differs under the same hash.
+fn record_lock(
+    slot: &mut Option<TransparentLock>,
+    lock: &TransparentLock,
+) -> Result<(), TransparentAddressRankingConsumerError> {
+    match slot {
+        Some(existing) if existing != lock => {
+            Err(TransparentAddressRankingConsumerError::ConflictingScript)
+        }
+        Some(_) => Ok(()),
+        None => {
+            *slot = Some(lock.clone());
+            Ok(())
+        }
+    }
 }
 
 fn apply_delta(
@@ -1213,7 +1233,7 @@ fn apply_delta(
     block_time_unix_seconds: i64,
 ) -> Result<TransparentAddressSummary, TransparentAddressRankingConsumerError> {
     let mut summary = before.cloned().unwrap_or(TransparentAddressSummary {
-        script_pub_key: None,
+        lock: None,
         balance_zat: 0,
         total_received_zat: 0,
         total_sent_zat: 0,
@@ -1223,14 +1243,8 @@ fn apply_delta(
         snapshot_first_seen_unix_seconds: None,
         snapshot_last_seen_unix_seconds: None,
     });
-    if let Some(script_pub_key) = &delta.script_pub_key {
-        match &summary.script_pub_key {
-            Some(existing) if existing != script_pub_key => {
-                return Err(TransparentAddressRankingConsumerError::ConflictingScript);
-            }
-            Some(_) => {}
-            None => summary.script_pub_key = Some(script_pub_key.clone()),
-        }
+    if let Some(lock) = &delta.lock {
+        record_lock(&mut summary.lock, lock)?;
     }
     summary.balance_zat = summary
         .balance_zat
@@ -1269,22 +1283,28 @@ fn apply_delta(
     Ok(summary)
 }
 
+/// Returns whether a summary takes a rank: a positive balance behind a
+/// standard P2PKH or P2SH script or a post-quantum key.
 fn is_ranked_summary(summary: &TransparentAddressSummary) -> bool {
     summary.balance_zat > 0
-        && summary
-            .script_pub_key
-            .as_deref()
-            .is_some_and(TransparentAddressRankingConsumer::is_standard_transparent_script)
+        && summary.lock.as_ref().is_some_and(|lock| match lock {
+            TransparentLock::Script { script_pub_key, .. } => {
+                TransparentAddressRankingConsumer::is_standard_transparent_script(script_pub_key)
+            }
+            TransparentLock::PostQuantum { .. } => true,
+        })
 }
 
 fn validate_summary(
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     summary: &TransparentAddressSummary,
 ) -> Result<(), TransparentAddressRankingConsumerError> {
-    if summary.script_pub_key.as_deref().is_some_and(|script| {
-        TransparentAddressScriptHash::of_script_pub_key(script) != address_script_hash
-    }) {
-        return Err(TransparentAddressRankingConsumerError::ScriptHashMismatch);
+    if summary
+        .lock
+        .as_ref()
+        .is_some_and(|lock| computed_lock_hash(lock) != lock_hash)
+    {
+        return Err(TransparentAddressRankingConsumerError::LockHashMismatch);
     }
     Ok(())
 }
@@ -1321,18 +1341,21 @@ fn validate_coverage(
 fn validate_metadata(
     metadata: TransparentAddressRankingMetadata,
 ) -> Result<(), TransparentAddressRankingConsumerError> {
-    let script_address_count = metadata
-        .p2pkh
-        .positive_address_count
-        .checked_add(metadata.p2sh.positive_address_count)
+    let kinds = [metadata.p2pkh, metadata.p2sh, metadata.post_quantum];
+    let address_count = kinds
+        .iter()
+        .try_fold(0u64, |sum, kind| {
+            sum.checked_add(kind.positive_address_count)
+        })
         .ok_or(TransparentAddressRankingConsumerError::MalformedMetadata)?;
-    let script_balance_zat = metadata
-        .p2pkh
-        .total_positive_balance_zat
-        .checked_add(metadata.p2sh.total_positive_balance_zat)
+    let balance_zat = kinds
+        .iter()
+        .try_fold(0u64, |sum, kind| {
+            sum.checked_add(kind.total_positive_balance_zat)
+        })
         .ok_or(TransparentAddressRankingConsumerError::MalformedMetadata)?;
-    if script_address_count != metadata.positive_address_count
-        || script_balance_zat != metadata.total_positive_balance_zat
+    if address_count != metadata.positive_address_count
+        || balance_zat != metadata.total_positive_balance_zat
     {
         return Err(TransparentAddressRankingConsumerError::MalformedMetadata);
     }
@@ -1410,16 +1433,17 @@ fn script_type_totals_mut<'metadata>(
     summary: &TransparentAddressSummary,
 ) -> Result<&'metadata mut TransparentAddressScriptTypeTotals, TransparentAddressRankingConsumerError>
 {
-    let script_pub_key = summary
-        .script_pub_key
-        .as_deref()
-        .ok_or(TransparentAddressRankingConsumerError::MalformedSummary)?;
-    if is_p2pkh_script(script_pub_key) {
-        Ok(&mut metadata.p2pkh)
-    } else if is_p2sh_script(script_pub_key) {
-        Ok(&mut metadata.p2sh)
-    } else {
-        Err(TransparentAddressRankingConsumerError::MalformedSummary)
+    match summary.lock.as_ref() {
+        Some(TransparentLock::PostQuantum { .. }) => Ok(&mut metadata.post_quantum),
+        Some(TransparentLock::Script { script_pub_key, .. }) if is_p2pkh_script(script_pub_key) => {
+            Ok(&mut metadata.p2pkh)
+        }
+        Some(TransparentLock::Script { script_pub_key, .. }) if is_p2sh_script(script_pub_key) => {
+            Ok(&mut metadata.p2sh)
+        }
+        Some(TransparentLock::Script { .. }) | None => {
+            Err(TransparentAddressRankingConsumerError::MalformedSummary)
+        }
     }
 }
 
@@ -1433,13 +1457,10 @@ fn is_p2sh_script(script_pub_key: &[u8]) -> bool {
     script_pub_key.len() == 23 && script_pub_key[0..2] == [0xa9, 0x14] && script_pub_key[22] == 0x87
 }
 
-fn summary_key(
-    generation: u64,
-    address_script_hash: TransparentAddressScriptHash,
-) -> [u8; SUMMARY_KEY_LEN] {
+fn summary_key(generation: u64, lock_hash: TransparentLockHash) -> [u8; SUMMARY_KEY_LEN] {
     let mut key = [0u8; SUMMARY_KEY_LEN];
     key[..GENERATION_LEN].copy_from_slice(&generation.to_be_bytes());
-    key[GENERATION_LEN..].copy_from_slice(&encode_address_script_hash(address_script_hash));
+    key[GENERATION_LEN..].copy_from_slice(&encode_transparent_lock_hash(lock_hash));
     key
 }
 
@@ -1506,7 +1527,7 @@ fn verify_read_block(
 fn rewind_summary(
     snapshot: &MaterializedViewStoreReadSnapshot<'_>,
     active: TransparentAddressRankingMetadata,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     current: Option<TransparentAddressSummary>,
     height: BlockHeight,
 ) -> Result<
@@ -1535,7 +1556,7 @@ fn rewind_summary(
         };
         let coverage = *coverage_at_height.get_or_insert(header.metadata_before.coverage);
         if let UndoSummaryBefore::Touched(before) =
-            decode_undo_summary_before(&payload, &header, address_script_hash)?
+            decode_undo_summary_before(&payload, &header, lock_hash)?
         {
             return Ok((before, coverage));
         }
@@ -1673,13 +1694,13 @@ fn stage_generation_clear(
 fn ranking_key(
     generation: u64,
     balance_zat: u64,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
 ) -> [u8; RANKING_KEY_LEN] {
     let mut key = [0u8; RANKING_KEY_LEN];
     key[..GENERATION_LEN].copy_from_slice(&generation.to_be_bytes());
     key[GENERATION_LEN..GENERATION_LEN + 8]
         .copy_from_slice(&(u64::MAX - balance_zat).to_be_bytes());
-    key[GENERATION_LEN + 8..].copy_from_slice(&encode_address_script_hash(address_script_hash));
+    key[GENERATION_LEN + 8..].copy_from_slice(&encode_transparent_lock_hash(lock_hash));
     key
 }
 
@@ -1693,7 +1714,7 @@ fn generation_range(generation: u64) -> ([u8; RANKING_KEY_LEN], [u8; RANKING_KEY
 
 fn decode_ranking_key(
     key: &[u8],
-) -> Result<(u64, u64, TransparentAddressScriptHash), TransparentAddressRankingConsumerError> {
+) -> Result<(u64, u64, TransparentLockHash), TransparentAddressRankingConsumerError> {
     if key.len() != RANKING_KEY_LEN {
         return Err(TransparentAddressRankingConsumerError::MalformedRankingKey);
     }
@@ -1707,25 +1728,25 @@ fn decode_ranking_key(
             .try_into()
             .map_err(|_| TransparentAddressRankingConsumerError::MalformedRankingKey)?,
     );
-    let address_script_hash = TransparentAddressScriptHash::from_bytes(
+    let lock_hash = TransparentLockHash::from_bytes(
         key[GENERATION_LEN + 8..]
             .try_into()
             .map_err(|_| TransparentAddressRankingConsumerError::MalformedRankingKey)?,
     );
-    Ok((generation, u64::MAX - inverted_balance, address_script_hash))
+    Ok((generation, u64::MAX - inverted_balance, lock_hash))
 }
 
 fn stage_ranking_delete(
     batch: &mut WriteBatch,
     ranking_cf: &std::sync::Arc<rust_rocksdb::BoundColumnFamily<'_>>,
     generation: u64,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     summary: &TransparentAddressSummary,
 ) {
     if is_ranked_summary(summary) {
         batch.delete_cf(
             ranking_cf,
-            ranking_key(generation, summary.balance_zat, address_script_hash),
+            ranking_key(generation, summary.balance_zat, lock_hash),
         );
     }
 }
@@ -1734,14 +1755,14 @@ fn stage_ranking_put(
     batch: &mut WriteBatch,
     ranking_cf: &std::sync::Arc<rust_rocksdb::BoundColumnFamily<'_>>,
     generation: u64,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     summary: &TransparentAddressSummary,
 ) -> Result<(), TransparentAddressRankingConsumerError> {
     if is_ranked_summary(summary) {
         let encoded_summary = encode_summary(summary)?;
         batch.put_cf(
             ranking_cf,
-            ranking_key(generation, summary.balance_zat, address_script_hash),
+            ranking_key(generation, summary.balance_zat, lock_hash),
             encoded_summary.as_slice(),
         );
     }
@@ -1751,7 +1772,7 @@ fn stage_ranking_put(
 fn top_balance_sums_with_overlay(
     store: &MaterializedViewStore,
     generation: u64,
-    pending_summaries: &HashMap<TransparentAddressScriptHash, Option<TransparentAddressSummary>>,
+    pending_summaries: &HashMap<TransparentLockHash, Option<TransparentAddressSummary>>,
 ) -> Result<(u64, u64), TransparentAddressRankingConsumerError> {
     let cap = TOP_ONE_HUNDRED
         .checked_add(pending_summaries.len())
@@ -1765,17 +1786,17 @@ fn top_balance_sums_with_overlay(
     )?;
     let mut keys = Vec::with_capacity(cap);
     for (key, _) in persisted {
-        let (_, _, address_script_hash) = decode_ranking_key(&key)?;
-        if !pending_summaries.contains_key(&address_script_hash) {
+        let (_, _, lock_hash) = decode_ranking_key(&key)?;
+        if !pending_summaries.contains_key(&lock_hash) {
             keys.push(key);
         }
     }
-    for (address_script_hash, summary) in pending_summaries {
+    for (lock_hash, summary) in pending_summaries {
         if let Some(summary) = summary
             .as_ref()
             .filter(|summary| is_ranked_summary(summary))
         {
-            keys.push(ranking_key(generation, summary.balance_zat, *address_script_hash).to_vec());
+            keys.push(ranking_key(generation, summary.balance_zat, *lock_hash).to_vec());
         }
     }
     keys.sort_unstable();
@@ -1804,12 +1825,22 @@ fn top_balance_sums(
 fn encode_summary(
     summary: &TransparentAddressSummary,
 ) -> Result<Vec<u8>, TransparentAddressRankingConsumerError> {
-    let script_len = summary.script_pub_key.as_ref().map_or(Ok(0u32), |script| {
-        u32::try_from(script.len())
-            .map_err(|_| TransparentAddressRankingConsumerError::SummaryTooLarge)
-    })?;
-    let mut flags = 0u8;
-    flags |= u8::from(summary.script_pub_key.is_some());
+    let post_quantum_lock;
+    let (lock_flag, lock_bytes): (u8, &[u8]) = match &summary.lock {
+        None => (0, &[]),
+        Some(TransparentLock::Script { script_pub_key, .. }) => (SCRIPT_LOCK_FLAG, script_pub_key),
+        Some(TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        }) => {
+            post_quantum_lock = encode_post_quantum_lock(*format, *scheme, commitment);
+            (POST_QUANTUM_LOCK_FLAG, &post_quantum_lock)
+        }
+    };
+    let script_len = u32::try_from(lock_bytes.len())
+        .map_err(|_| TransparentAddressRankingConsumerError::SummaryTooLarge)?;
+    let mut flags = lock_flag;
     flags |= u8::from(summary.first_seen_unix_seconds.is_some()) << 1;
     flags |= u8::from(summary.last_seen_unix_seconds.is_some()) << 2;
     flags |= u8::from(summary.snapshot_first_seen_unix_seconds.is_some()) << 3;
@@ -1840,16 +1871,49 @@ fn encode_summary(
         bytes.extend_from_slice(&timestamp.unwrap_or_default().to_be_bytes());
     }
     bytes.extend_from_slice(&script_len.to_be_bytes());
-    if let Some(script) = &summary.script_pub_key {
-        bytes.extend_from_slice(script);
-    }
+    bytes.extend_from_slice(lock_bytes);
     Ok(bytes)
+}
+
+fn encode_post_quantum_lock(
+    format: u8,
+    scheme: u8,
+    commitment: &[u8; 32],
+) -> [u8; POST_QUANTUM_LOCK_LEN] {
+    let mut bytes = [0u8; POST_QUANTUM_LOCK_LEN];
+    bytes[0] = format;
+    bytes[1] = scheme;
+    bytes[2..].copy_from_slice(commitment);
+    bytes
+}
+
+fn decode_summary_lock(
+    flags: u8,
+    lock_bytes: &[u8],
+) -> Result<Option<TransparentLock>, TransparentAddressRankingConsumerError> {
+    match (
+        flags & (SCRIPT_LOCK_FLAG | POST_QUANTUM_LOCK_FLAG),
+        lock_bytes,
+    ) {
+        (0, []) => Ok(None),
+        (SCRIPT_LOCK_FLAG, script_pub_key) => Ok(Some(TransparentLock::script(script_pub_key))),
+        (POST_QUANTUM_LOCK_FLAG, [format, scheme, commitment @ ..]) => {
+            let commitment = <[u8; 32]>::try_from(commitment)
+                .map_err(|_| TransparentAddressRankingConsumerError::MalformedSummary)?;
+            Ok(Some(TransparentLock::PostQuantum {
+                format: *format,
+                scheme: *scheme,
+                commitment,
+            }))
+        }
+        _ => Err(TransparentAddressRankingConsumerError::MalformedSummary),
+    }
 }
 
 fn decode_summary(
     bytes: &[u8],
 ) -> Result<TransparentAddressSummary, TransparentAddressRankingConsumerError> {
-    if bytes.len() < SUMMARY_FIXED_LEN || bytes[0] != FORMAT_VERSION || bytes[1] & !0x1f != 0 {
+    if bytes.len() < SUMMARY_FIXED_LEN || bytes[0] != FORMAT_VERSION || bytes[1] & !0x3f != 0 {
         return Err(TransparentAddressRankingConsumerError::MalformedSummary);
     }
     let flags = bytes[1];
@@ -1867,15 +1931,9 @@ fn decode_summary(
     if bytes.len() != offset.saturating_add(script_len) {
         return Err(TransparentAddressRankingConsumerError::MalformedSummary);
     }
-    let script_pub_key = if flags & 1 != 0 {
-        Some(bytes[offset..].to_vec())
-    } else if script_len == 0 {
-        None
-    } else {
-        return Err(TransparentAddressRankingConsumerError::MalformedSummary);
-    };
+    let lock = decode_summary_lock(flags, &bytes[offset..])?;
     Ok(TransparentAddressSummary {
-        script_pub_key,
+        lock,
         balance_zat,
         total_received_zat,
         total_sent_zat,
@@ -1902,6 +1960,8 @@ fn encode_metadata(metadata: TransparentAddressRankingMetadata) -> [u8; METADATA
         metadata.p2pkh.total_positive_balance_zat,
         metadata.p2sh.positive_address_count,
         metadata.p2sh.total_positive_balance_zat,
+        metadata.post_quantum.positive_address_count,
+        metadata.post_quantum.total_positive_balance_zat,
     ] {
         bytes[offset..offset + 8].copy_from_slice(&statistic.to_be_bytes());
         offset += 8;
@@ -1958,6 +2018,10 @@ fn decode_metadata(
         positive_address_count: take_u64(bytes, &mut offset)?,
         total_positive_balance_zat: take_u64(bytes, &mut offset)?,
     };
+    let post_quantum = TransparentAddressScriptTypeTotals {
+        positive_address_count: take_u64(bytes, &mut offset)?,
+        total_positive_balance_zat: take_u64(bytes, &mut offset)?,
+    };
     let balance_complete_through_height = BlockHeight::new(take_u32(bytes, &mut offset)?);
     let history_present = take_u8(bytes, &mut offset)?;
     if history_present > 1 {
@@ -1984,6 +2048,7 @@ fn decode_metadata(
         top_100_balance_zat: top_hundred_sum,
         p2pkh,
         p2sh,
+        post_quantum,
         coverage,
     };
     validate_metadata(metadata)?;
@@ -2151,8 +2216,8 @@ fn encode_undo_journal(
     );
     bytes.extend_from_slice(&encode_metadata(journal.metadata_before));
     bytes.extend_from_slice(&entry_count.to_be_bytes());
-    for (address_script_hash, summary) in &journal.summaries_before {
-        bytes.extend_from_slice(&encode_address_script_hash(*address_script_hash));
+    for (lock_hash, summary) in &journal.summaries_before {
+        bytes.extend_from_slice(&encode_transparent_lock_hash(*lock_hash));
         match summary {
             Some(summary) => {
                 let encoded = encode_summary(summary)?;
@@ -2223,15 +2288,12 @@ fn decode_undo_journal_header(
 fn take_undo_entry<'bytes>(
     bytes: &'bytes [u8],
     offset: &mut usize,
-) -> Result<
-    (TransparentAddressScriptHash, Option<&'bytes [u8]>),
-    TransparentAddressRankingConsumerError,
-> {
+) -> Result<(TransparentLockHash, Option<&'bytes [u8]>), TransparentAddressRankingConsumerError> {
     let address_end = offset
         .checked_add(ADDRESS_HASH_LEN)
         .filter(|end| *end <= bytes.len())
         .ok_or(TransparentAddressRankingConsumerError::MalformedUndoJournal)?;
-    let address_script_hash = TransparentAddressScriptHash::from_bytes(
+    let lock_hash = TransparentLockHash::from_bytes(
         bytes[*offset..address_end]
             .try_into()
             .map_err(|_| TransparentAddressRankingConsumerError::MalformedUndoJournal)?,
@@ -2239,7 +2301,7 @@ fn take_undo_entry<'bytes>(
     *offset = address_end;
     let summary_len = take_u32(bytes, offset)?;
     if summary_len == ABSENT_SUMMARY_LEN {
-        return Ok((address_script_hash, None));
+        return Ok((lock_hash, None));
     }
     let summary_end = offset
         .checked_add(
@@ -2250,7 +2312,7 @@ fn take_undo_entry<'bytes>(
         .ok_or(TransparentAddressRankingConsumerError::MalformedUndoJournal)?;
     let payload = &bytes[*offset..summary_end];
     *offset = summary_end;
-    Ok((address_script_hash, Some(payload)))
+    Ok((lock_hash, Some(payload)))
 }
 
 fn decode_undo_journal(
@@ -2260,11 +2322,8 @@ fn decode_undo_journal(
     let mut offset = header.entries_offset;
     let mut summaries_before = Vec::with_capacity(header.entry_count.min(64));
     for _ in 0..header.entry_count {
-        let (address_script_hash, payload) = take_undo_entry(bytes, &mut offset)?;
-        summaries_before.push((
-            address_script_hash,
-            payload.map(decode_summary).transpose()?,
-        ));
+        let (lock_hash, payload) = take_undo_entry(bytes, &mut offset)?;
+        summaries_before.push((lock_hash, payload.map(decode_summary).transpose()?));
     }
     if offset != bytes.len() {
         return Err(TransparentAddressRankingConsumerError::MalformedUndoJournal);
@@ -2289,12 +2348,12 @@ enum UndoSummaryBefore {
 fn decode_undo_summary_before(
     bytes: &[u8],
     header: &UndoJournalHeader,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
 ) -> Result<UndoSummaryBefore, TransparentAddressRankingConsumerError> {
     let mut offset = header.entries_offset;
     for _ in 0..header.entry_count {
         let (entry_address, payload) = take_undo_entry(bytes, &mut offset)?;
-        if entry_address == address_script_hash {
+        if entry_address == lock_hash {
             return payload
                 .map(decode_summary)
                 .transpose()
@@ -2476,9 +2535,9 @@ pub enum TransparentAddressRankingConsumerError {
     /// Snapshot plan boundaries disagree with its base coverage.
     #[error("transparent-address ranking snapshot plan is inconsistent")]
     InvalidSnapshotPlan,
-    /// A raw script did not hash to the row's address script hash.
+    /// A raw script did not hash to the row's lock hash.
     #[error("transparent-address ranking script does not match its script hash")]
-    ScriptHashMismatch,
+    LockHashMismatch,
     /// Two outputs for one script hash supplied different raw scripts.
     #[error("transparent-address ranking observed conflicting scripts for one script hash")]
     ConflictingScript,
@@ -2620,12 +2679,13 @@ mod tests {
 
     use super::{
         AddressBlockDelta, TRANSPARENT_ADDRESS_RANKING_SCHEMA, TransparentAddressRankingConsumer,
-        TransparentAddressRankingCoverage, TransparentAddressRankingSnapshotPlan,
-        TransparentAddressRankingSnapshotRow, TransparentAddressScriptTypeTotals,
-        TransparentAddressSummary, TransparentAddressSummaryAtBlock, UndoJournal,
-        UndoSummaryBefore, apply_delta, decode_summary, decode_undo_journal,
-        decode_undo_journal_header, decode_undo_summary_before, encode_summary,
-        encode_undo_journal, ranking_key,
+        TransparentAddressRankingCoverage, TransparentAddressRankingMetadata,
+        TransparentAddressRankingSnapshotPlan, TransparentAddressRankingSnapshotRow,
+        TransparentAddressScriptTypeTotals, TransparentAddressSummary,
+        TransparentAddressSummaryAtBlock, UndoJournal, UndoSummaryBefore, apply_delta,
+        decode_metadata, decode_summary, decode_undo_journal, decode_undo_journal_header,
+        decode_undo_summary_before, encode_metadata, encode_summary, encode_undo_journal,
+        ranking_key,
     };
     use crate::consumer::{
         BlockCommitContext, BlockCommitInput, BlockKeyedConsumer, MaterializedViewConsumerCtx,
@@ -2637,7 +2697,7 @@ mod tests {
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, LockTime, PrivacyShape, TransactionComponentCounts,
         TransactionFactsArtifact, TransactionId, TransactionLocation, TransactionPublicFacts,
-        TransactionVersion, TransparentAddressScriptHash, TransparentInputFact,
+        TransactionVersion, TransparentInputFact, TransparentLock, TransparentLockHash,
         TransparentOutPoint, TransparentOutputFact,
     };
     use zinder_store::RocksDbResourceBudget;
@@ -2660,7 +2720,7 @@ mod tests {
 
     fn summary(script_pub_key: Option<Vec<u8>>, balance_zat: u64) -> TransparentAddressSummary {
         TransparentAddressSummary {
-            script_pub_key,
+            lock: script_pub_key.map(TransparentLock::script),
             balance_zat,
             total_received_zat: balance_zat,
             total_sent_zat: 0,
@@ -2755,13 +2815,14 @@ mod tests {
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         }
     }
 
     fn receive_block(height: u32, script_pub_key: Vec<u8>, value_zat: u64) -> BlockCommitContext {
         let block_height = BlockHeight::new(height);
         let block_hash = BlockHash::from_bytes([height.to_le_bytes()[0]; 32]);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script_pub_key);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script_pub_key);
         let location = TransactionLocation::new(
             transaction_id(height.to_le_bytes()[0]),
             block_height,
@@ -2776,11 +2837,12 @@ mod tests {
                         0,
                         value_zat,
                         script_pub_key,
-                        address_script_hash,
+                        lock_hash,
                     )],
                 );
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: block_height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes(
@@ -2809,6 +2871,7 @@ mod tests {
             );
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: block_height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes([0; 32]),
@@ -2855,9 +2918,59 @@ mod tests {
     }
 
     #[test]
+    fn post_quantum_outputs_rank_under_their_key() -> TestResult {
+        let script_pub_key = p2pkh(5);
+        let address = TransparentLockHash::of_script_pub_key(&script_pub_key);
+        let post_quantum = TransparentOutputFact::post_quantum(1, 7_000, 1, 1, [0x5a; 32]);
+        let post_quantum_address = post_quantum.lock_hash();
+        let mut block = receive_block(100, script_pub_key, 5_000);
+        block
+            .transactions
+            .first_mut()
+            .ok_or("the block has a transaction")?
+            .transparent_outputs
+            .push(post_quantum.clone());
+
+        let deltas = super::aggregate_block_deltas(&block, None)?;
+        let post_quantum_delta = deltas
+            .get(&post_quantum_address)
+            .ok_or("the post-quantum key has a delta")?;
+        let ranked = apply_delta(None, post_quantum_delta, 1_700_000_100)?;
+        let mut metadata = TransparentAddressRankingMetadata::empty(
+            1,
+            TransparentAddressRankingCoverage {
+                balance_complete_through_height: BlockHeight::new(100),
+                history_complete_from_height: None,
+                history_complete_through_height: None,
+                lifetime_statistics_complete: false,
+            },
+        );
+        super::add_to_aggregate(&mut metadata, &ranked)?;
+
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(
+            deltas.get(&address).map(|delta| delta.received_zat),
+            Some(5_000)
+        );
+        assert_eq!(ranked.lock, Some(post_quantum.lock));
+        assert_eq!(ranked.balance_zat, 7_000);
+        assert!(super::is_ranked_summary(&ranked));
+        assert_eq!(metadata.positive_address_count, 1);
+        assert_eq!(metadata.post_quantum.total_positive_balance_zat, 7_000);
+        assert_eq!(metadata.p2pkh.positive_address_count, 0);
+        assert_eq!(
+            decode_metadata(&encode_metadata(metadata))?,
+            metadata,
+            "the metadata round-trips with its post-quantum totals"
+        );
+        assert_eq!(decode_summary(&encode_summary(&ranked)?)?, ranked);
+        Ok(())
+    }
+
+    #[test]
     fn ranking_key_orders_balance_descending_then_hash_ascending() {
-        let low_hash = TransparentAddressScriptHash::from_bytes([1; 32]);
-        let high_hash = TransparentAddressScriptHash::from_bytes([2; 32]);
+        let low_hash = TransparentLockHash::from_bytes([1; 32]);
+        let high_hash = TransparentLockHash::from_bytes([2; 32]);
         assert!(ranking_key(7, 20, high_hash) < ranking_key(7, 10, low_hash));
         assert!(ranking_key(7, 20, low_hash) < ranking_key(7, 20, high_hash));
         assert!(ranking_key(7, 20, low_hash) < ranking_key(8, 20, low_hash));
@@ -2868,7 +2981,7 @@ mod tests {
         let expected = summary(Some(p2pkh(4)), 50);
         assert_eq!(decode_summary(&encode_summary(&expected)?)?, expected);
         let expected_without_options = TransparentAddressSummary {
-            script_pub_key: None,
+            lock: None,
             balance_zat: 0,
             total_received_zat: 0,
             total_sent_zat: 0,
@@ -2919,9 +3032,9 @@ mod tests {
     fn snapshot_batches_are_idempotent_and_activation_is_atomic() -> TestResult {
         let (_tempdir, store) = open_store()?;
         let script = p2pkh(1);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         let row = TransparentAddressRankingSnapshotRow {
-            address_script_hash,
+            lock_hash,
             summary: summary(Some(script), 70),
         };
         initialize(&store, 1, 10, 1)?;
@@ -2959,7 +3072,7 @@ mod tests {
             .zip(balances)
             .map(
                 |(script, balance_zat)| TransparentAddressRankingSnapshotRow {
-                    address_script_hash: TransparentAddressScriptHash::of_script_pub_key(&script),
+                    lock_hash: TransparentLockHash::of_script_pub_key(&script),
                     summary: summary(Some(script), balance_zat),
                 },
             )
@@ -2985,9 +3098,9 @@ mod tests {
         let (_tempdir, store) = open_store()?;
         initialize(&store, 3, 30, 1)?;
         let script = p2pkh(7);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         let row = |balance_zat| TransparentAddressRankingSnapshotRow {
-            address_script_hash,
+            lock_hash,
             summary: summary(Some(script.clone()), balance_zat),
         };
         TransparentAddressRankingConsumer::write_snapshot_batch(&store, 3, &[row(80)])?;
@@ -3006,13 +3119,13 @@ mod tests {
     fn steady_state_apply_updates_summary_ranking_statistics_and_coverage() -> TestResult {
         let (_tempdir, store) = open_store()?;
         let script = p2pkh(8);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         initialize(&store, 4, 9, 1)?;
         TransparentAddressRankingConsumer::write_snapshot_batch(
             &store,
             4,
             &[TransparentAddressRankingSnapshotRow {
-                address_script_hash,
+                lock_hash,
                 summary: summary(Some(script.clone()), 100),
             }],
         )?;
@@ -3020,7 +3133,7 @@ mod tests {
         let mut consumer = TransparentAddressRankingConsumer::new();
         apply_and_commit(&store, &mut consumer, &receive_block(10, script, 20))?;
 
-        let updated = TransparentAddressRankingConsumer::summary(&store, address_script_hash)?
+        let updated = TransparentAddressRankingConsumer::summary(&store, lock_hash)?
             .ok_or("updated summary missing")?;
         assert_eq!(updated.balance_zat, 120);
         assert_eq!(updated.total_received_zat, 120);
@@ -3051,7 +3164,7 @@ mod tests {
             &store,
             7,
             &[TransparentAddressRankingSnapshotRow {
-                address_script_hash: TransparentAddressScriptHash::of_script_pub_key(&script),
+                lock_hash: TransparentLockHash::of_script_pub_key(&script),
                 summary: summary(Some(script), 10),
             }],
         )?;
@@ -3073,7 +3186,7 @@ mod tests {
     fn snapshot_tail_is_cursor_neutral_reorg_ready_and_idempotent() -> TestResult {
         let (_tempdir, store) = open_store()?;
         let script = p2pkh(10);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         let block = receive_block(10, script.clone(), 20);
         TransparentAddressRankingConsumer::initialize_snapshot_generation(
             &store,
@@ -3091,7 +3204,7 @@ mod tests {
             &store,
             8,
             &[TransparentAddressRankingSnapshotRow {
-                address_script_hash,
+                lock_hash,
                 summary: summary(Some(script), 100),
             }],
         )?;
@@ -3119,7 +3232,7 @@ mod tests {
         )?;
         let mut consumer = TransparentAddressRankingConsumer::new();
         apply_and_commit(&store, &mut consumer, &block)?;
-        let unchanged = TransparentAddressRankingConsumer::summary(&store, address_script_hash)?
+        let unchanged = TransparentAddressRankingConsumer::summary(&store, lock_hash)?
             .ok_or("summary missing after idempotent replay")?;
         assert_eq!(unchanged.balance_zat, 120);
         assert_eq!(unchanged.total_received_zat, 120);
@@ -3133,7 +3246,7 @@ mod tests {
         consumer.revert_block(BlockHeight::new(10), &mut context)?;
         consumer.finish_batch(&mut context)?;
         store.write_batch(&batch)?;
-        let restored = TransparentAddressRankingConsumer::summary(&store, address_script_hash)?
+        let restored = TransparentAddressRankingConsumer::summary(&store, lock_hash)?
             .ok_or("summary missing after snapshot-tail revert")?;
         assert_eq!(restored.balance_zat, 100);
         Ok(())
@@ -3178,13 +3291,13 @@ mod tests {
     fn ascending_multi_height_revert_restores_earliest_before_image() -> TestResult {
         let (_tempdir, store) = open_store()?;
         let script = p2pkh(9);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         initialize(&store, 5, 9, 1)?;
         TransparentAddressRankingConsumer::write_snapshot_batch(
             &store,
             5,
             &[TransparentAddressRankingSnapshotRow {
-                address_script_hash,
+                lock_hash,
                 summary: summary(Some(script.clone()), 100),
             }],
         )?;
@@ -3208,7 +3321,7 @@ mod tests {
         consumer.finish_batch(&mut context)?;
         store.write_batch(&batch)?;
 
-        let restored = TransparentAddressRankingConsumer::summary(&store, address_script_hash)?
+        let restored = TransparentAddressRankingConsumer::summary(&store, lock_hash)?
             .ok_or("restored summary missing")?;
         assert_eq!(restored.balance_zat, 100);
         assert_eq!(restored.total_received_zat, 100);
@@ -3241,7 +3354,7 @@ mod tests {
         assert!(
             TransparentAddressRankingConsumer::summary(
                 &store,
-                TransparentAddressScriptHash::from_bytes([0; 32])
+                TransparentLockHash::from_bytes([0; 32])
             )?
             .is_none()
         );
@@ -3274,7 +3387,7 @@ mod tests {
     fn genesis_generation_applies_height_one_with_complete_lifetime_coverage() -> TestResult {
         let (_tempdir, store) = open_store()?;
         let script = p2pkh(11);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         let activated = TransparentAddressRankingConsumer::activate_genesis_generation(&store)?;
         assert_eq!(activated.generation, 1);
         assert_eq!(
@@ -3298,7 +3411,7 @@ mod tests {
             .ok_or("active metadata missing")?;
         assert_eq!(metadata.coverage, coverage(1));
         assert_eq!(metadata.total_positive_balance_zat, 40);
-        let summary = TransparentAddressRankingConsumer::summary(&store, address_script_hash)?
+        let summary = TransparentAddressRankingConsumer::summary(&store, lock_hash)?
             .ok_or("summary missing")?;
         assert_eq!(summary.balance_zat, 40);
         assert_eq!(summary.distinct_transaction_count, 1);
@@ -3317,13 +3430,13 @@ mod tests {
     fn genesis_generation_discards_an_inactive_build() -> TestResult {
         let (_tempdir, store) = open_store()?;
         let script = p2pkh(12);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         initialize(&store, 3, 9, 1)?;
         TransparentAddressRankingConsumer::write_snapshot_batch(
             &store,
             3,
             &[TransparentAddressRankingSnapshotRow {
-                address_script_hash,
+                lock_hash,
                 summary: summary(Some(script), 50),
             }],
         )?;
@@ -3333,7 +3446,7 @@ mod tests {
         assert_eq!(activated.generation, 3);
         assert_eq!(activated.positive_address_count, 0);
         assert!(TransparentAddressRankingConsumer::build_metadata(&store)?.is_none());
-        assert!(TransparentAddressRankingConsumer::summary(&store, address_script_hash)?.is_none());
+        assert!(TransparentAddressRankingConsumer::summary(&store, lock_hash)?.is_none());
         Ok(())
     }
 
@@ -3341,7 +3454,7 @@ mod tests {
     fn genesis_build_keeps_its_tail_while_the_target_advances() -> TestResult {
         let (_tempdir, store) = open_store()?;
         let script = p2sh(13);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         let blocks = (1..=4)
             .map(|height| receive_block(height, script.clone(), u64::from(height)))
             .collect::<Vec<_>>();
@@ -3378,7 +3491,7 @@ mod tests {
                 .as_deref(),
             Some([1, 2, 3].as_slice())
         );
-        let summary = TransparentAddressRankingConsumer::summary(&store, address_script_hash)?
+        let summary = TransparentAddressRankingConsumer::summary(&store, lock_hash)?
             .ok_or("summary missing")?;
         assert_eq!(summary.balance_zat, 10);
         assert_eq!(summary.distinct_transaction_count, 4);
@@ -3393,7 +3506,7 @@ mod tests {
         consumer.revert_block(BlockHeight::new(4), &mut context)?;
         consumer.finish_batch(&mut context)?;
         store.write_batch(&batch)?;
-        let reverted = TransparentAddressRankingConsumer::summary(&store, address_script_hash)?
+        let reverted = TransparentAddressRankingConsumer::summary(&store, lock_hash)?
             .ok_or("summary missing after reverting the activation tail")?;
         assert_eq!(reverted.balance_zat, 6);
         Ok(())
@@ -3430,6 +3543,7 @@ mod tests {
         let target = receive_block(1, p2pkh(15), 5);
         let replacement = BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: target.height,
                 block_hash: BlockHash::from_bytes([0xee; 32]),
                 previous_block_hash: target.previous_block_hash,
@@ -3464,7 +3578,7 @@ mod tests {
     fn a_build_joins_at_the_block_it_covers_and_continues_with_the_next_height() -> TestResult {
         let (_tempdir, store) = open_store()?;
         let script = p2pkh(17);
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         let built = (1..=2)
             .map(|height| receive_block(height, script.clone(), 5))
             .collect::<Vec<_>>();
@@ -3516,7 +3630,7 @@ mod tests {
         let mut consumer = TransparentAddressRankingConsumer::new();
         apply_and_commit(&store, &mut consumer, &built[1])?;
         apply_and_commit(&store, &mut consumer, &receive_block(3, script, 5))?;
-        let summary = TransparentAddressRankingConsumer::summary(&store, address_script_hash)?
+        let summary = TransparentAddressRankingConsumer::summary(&store, lock_hash)?
             .ok_or("summary missing after the joined generation applied height 3")?;
         assert_eq!(summary.balance_zat, 15);
         assert_eq!(
@@ -3537,6 +3651,7 @@ mod tests {
         let template = receive_block(3, script, 7);
         let replacement = BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: template.height,
                 block_hash: template.block_hash,
                 previous_block_hash: BlockHash::from_bytes([0xd2; 32]),
@@ -3611,7 +3726,7 @@ mod tests {
 
     fn summary_at(
         store: &MaterializedViewStore,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         block: BlockId,
     ) -> Result<
         Option<TransparentAddressSummaryAtBlock>,
@@ -3619,7 +3734,7 @@ mod tests {
     > {
         TransparentAddressRankingConsumer::summary_at_block(
             &store.read_snapshot(),
-            address_script_hash,
+            lock_hash,
             block,
         )
     }
@@ -3627,6 +3742,7 @@ mod tests {
     fn empty_block(height: u32) -> BlockCommitContext {
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: BlockHeight::new(height),
                 block_hash: BlockHash::from_bytes([height.to_le_bytes()[0]; 32]),
                 previous_block_hash: BlockHash::from_bytes(
@@ -3646,9 +3762,9 @@ mod tests {
         let (_tempdir, store) = open_store()?;
         TransparentAddressRankingConsumer::activate_genesis_generation(&store)?;
         let mut consumer = TransparentAddressRankingConsumer::new();
-        let first = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(1));
-        let second = TransparentAddressScriptHash::of_script_pub_key(&p2sh(2));
-        let untouched = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(3));
+        let first = TransparentLockHash::of_script_pub_key(&p2pkh(1));
+        let second = TransparentLockHash::of_script_pub_key(&p2sh(2));
+        let untouched = TransparentLockHash::of_script_pub_key(&p2pkh(3));
         apply_and_commit(&store, &mut consumer, &receive_block(1, p2pkh(1), 100))?;
         apply_and_commit(&store, &mut consumer, &receive_block(2, p2sh(2), 50))?;
         let first_at_two = TransparentAddressRankingConsumer::summary(&store, first)?;
@@ -3693,7 +3809,7 @@ mod tests {
         let mut consumer = TransparentAddressRankingConsumer::new();
         apply_and_commit(&store, &mut consumer, &receive_block(1, p2pkh(1), 100))?;
         apply_and_commit(&store, &mut consumer, &receive_block(2, p2pkh(1), 200))?;
-        let address = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(1));
+        let address = TransparentLockHash::of_script_pub_key(&p2pkh(1));
 
         for height in [1, 2] {
             let replaced =
@@ -3715,7 +3831,7 @@ mod tests {
         TransparentAddressRankingConsumer::activate_genesis_generation(&store)?;
         let mut consumer = TransparentAddressRankingConsumer::new();
         apply_and_commit(&store, &mut consumer, &receive_block(1, p2pkh(1), 100))?;
-        let address = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(1));
+        let address = TransparentLockHash::of_script_pub_key(&p2pkh(1));
 
         let read = summary_at(&store, address, read_point(9))?
             .ok_or("ranking generation is not active")?;
@@ -3736,7 +3852,7 @@ mod tests {
     fn summary_at_block_names_no_trailing_tip_for_a_settled_generation_tip() -> TestResult {
         let (_tempdir, store) = open_store()?;
         TransparentAddressRankingConsumer::activate_genesis_generation(&store)?;
-        let address = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(1));
+        let address = TransparentLockHash::of_script_pub_key(&p2pkh(1));
 
         let read = summary_at(&store, address, read_point(9))?
             .ok_or("ranking generation is not active")?;
@@ -3749,7 +3865,7 @@ mod tests {
     #[test]
     fn summary_at_block_without_an_active_generation_is_absent() -> TestResult {
         let (_tempdir, store) = open_store()?;
-        let address = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(1));
+        let address = TransparentLockHash::of_script_pub_key(&p2pkh(1));
 
         assert_eq!(summary_at(&store, address, read_point(1))?, None);
         Ok(())
@@ -3772,7 +3888,7 @@ mod tests {
         }
         consumer.finish_batch(&mut context)?;
         store.write_batch(&batch)?;
-        let address = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(1));
+        let address = TransparentLockHash::of_script_pub_key(&p2pkh(1));
 
         let deepest = summary_at(&store, address, read_point(1))?
             .ok_or("ranking generation is not active")?;
@@ -3797,7 +3913,7 @@ mod tests {
         activate(&store, 1)?;
         let mut consumer = TransparentAddressRankingConsumer::new();
         apply_and_commit(&store, &mut consumer, &receive_block(6, p2pkh(1), 100))?;
-        let address = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(1));
+        let address = TransparentLockHash::of_script_pub_key(&p2pkh(1));
 
         let at_base = summary_at(&store, address, read_point(5))?
             .ok_or("ranking generation is not active")?;
@@ -3816,11 +3932,11 @@ mod tests {
     }
     #[test]
     fn undo_summary_lookup_matches_the_full_journal_decode() -> TestResult {
-        let touched = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(1));
-        let created = TransparentAddressScriptHash::of_script_pub_key(&p2sh(2));
-        let untouched = TransparentAddressScriptHash::of_script_pub_key(&p2pkh(3));
+        let touched = TransparentLockHash::of_script_pub_key(&p2pkh(1));
+        let created = TransparentLockHash::of_script_pub_key(&p2sh(2));
+        let untouched = TransparentLockHash::of_script_pub_key(&p2pkh(3));
         let before = TransparentAddressSummary {
-            script_pub_key: Some(p2pkh(1)),
+            lock: Some(TransparentLock::script(p2pkh(1))),
             balance_zat: 70,
             total_received_zat: 100,
             total_sent_zat: 30,

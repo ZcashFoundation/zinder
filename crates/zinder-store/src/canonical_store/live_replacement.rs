@@ -608,9 +608,9 @@ fn capture_displaced_blocks(
             let validated = read_persisted_replay(store.segment_context(), height)?;
             let replay_bytes = encode_canonical_block_replay(
                 validated.replay.facts(),
-                CanonicalBlockReplayFormatVersion::V1,
+                CanonicalBlockReplayFormatVersion::CURRENT,
                 CanonicalBlockFactsDigestVersion::V1,
-            )
+            )?
             .into_bytes();
             let block_id = BlockId::new(height, validated.replay.facts().block_header.block_hash);
             let raw_block_bytes =

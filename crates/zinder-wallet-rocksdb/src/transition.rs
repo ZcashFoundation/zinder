@@ -16,8 +16,8 @@ use rust_rocksdb::{IteratorMode, WriteBatch, WriteOptions};
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockReplayFormatVersion, Network, TransparentAddressScriptHash, TransparentOutPoint,
-    ValidatedCanonicalBlockReplay,
+    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, Network, TransparentInputFact,
+    TransparentInputKind, TransparentLockHash, TransparentOutPoint, ValidatedCanonicalBlockReplay,
 };
 use zinder_store::{
     BoundedRocksDbOpen, CanonicalEventFence, CanonicalEventKind, CanonicalRetainedEvent,
@@ -27,10 +27,11 @@ use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
     WalletAddressTransaction, WalletAddressTransactionKey, WalletAddressUnspentOutputKey,
     WalletBlockHash, WalletCanonicalSourceIdentity, WalletOutpointKey, WalletProjectionAccumulator,
-    WalletProjectionBuildState, WalletProjectionDigest, WalletProjectionDigestBuilder,
-    WalletProjectionEventCursor, WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence,
-    WalletProjectionRowFamily, WalletProjectionSourcePosition, WalletReorgUndo,
-    WalletStoreControlRecord, WalletStoredTransactionPosition, WalletUtxoSetSummary,
+    WalletProjectionBuildState, WalletProjectionContractError, WalletProjectionDigest,
+    WalletProjectionDigestBuilder, WalletProjectionEventCursor, WalletProjectionFamilyRowCounts,
+    WalletProjectionReadyEvidence, WalletProjectionRowFamily, WalletProjectionSourcePosition,
+    WalletReorgUndo, WalletStoreControlRecord, WalletStoredTransactionPosition,
+    WalletUtxoSetSummary,
 };
 
 use crate::store::{
@@ -1285,6 +1286,45 @@ fn logical_entry_bytes(
     checked_transition_bytes(key_bytes, value_bytes)
 }
 
+/// Each input of `transaction` that spends a coin, script inputs first, with
+/// its kind. A coinbase input spends no coin and is skipped.
+///
+/// Yields an error for an input whose index is not its position among the
+/// inputs of its kind.
+pub(crate) fn spending_inputs(
+    transaction: &CanonicalTransactionFacts,
+) -> impl Iterator<
+    Item = Result<(TransparentInputKind, &TransparentInputFact), WalletProjectionContractError>,
+> {
+    [
+        (
+            TransparentInputKind::Script,
+            &transaction.transparent_inputs,
+        ),
+        (
+            TransparentInputKind::PostQuantum,
+            &transaction.post_quantum_inputs,
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(input_kind, inputs)| {
+        inputs
+            .iter()
+            .enumerate()
+            .map(move |(position, input)| (input_kind, position, input))
+    })
+    .filter_map(|(input_kind, position, input)| {
+        let Ok(expected_input_index) = u32::try_from(position) else {
+            return Some(Err(WalletProjectionContractError::FactIndexOverflow));
+        };
+        if input.input_index != expected_input_index {
+            return Some(Err(WalletProjectionContractError::FactIndexMismatch));
+        }
+        (input_kind != TransparentInputKind::Script || !input.spent_outpoint.is_coinbase_sentinel())
+            .then_some(Ok((input_kind, input)))
+    })
+}
+
 fn checked_transition_bytes(left: u64, right: u64) -> Result<u64, RocksDbWalletError> {
     left.checked_add(right)
         .ok_or(RocksDbWalletError::TransitionLogicalByteAccountingOverflow)
@@ -1665,7 +1705,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         &mut self,
         replay: &ValidatedCanonicalBlockReplay,
     ) -> Result<(), RocksDbWalletError> {
-        if replay.format_version() != CanonicalBlockReplayFormatVersion::V1
+        if replay.format_version() != CanonicalBlockReplayFormatVersion::CURRENT
             || replay.reference_digest()
                 != replay.facts().digest(CanonicalBlockFactsDigestVersion::V1)
         {
@@ -1732,9 +1772,8 @@ impl<'store> WalletTransitionPlanner<'store> {
         let mut address_transaction_keys = Vec::new();
 
         for (transaction_index, transaction) in facts.transactions.iter().enumerate() {
-            let tx_index_in_block = u32::try_from(transaction_index).map_err(|_| {
-                zinder_wallet_projection::WalletProjectionContractError::FactIndexOverflow
-            })?;
+            let tx_index_in_block = u32::try_from(transaction_index)
+                .map_err(|_| WalletProjectionContractError::FactIndexOverflow)?;
             let transaction_id = transaction.public_facts.transaction_id;
             let transaction_position = WalletStoredTransactionPosition::new(
                 transaction_id,
@@ -1743,37 +1782,30 @@ impl<'store> WalletTransitionPlanner<'store> {
             );
             let mut touched_addresses = BTreeSet::new();
 
-            for (input_position, input) in transaction.transparent_inputs.iter().enumerate() {
-                let expected_input_index = u32::try_from(input_position).map_err(|_| {
-                    zinder_wallet_projection::WalletProjectionContractError::FactIndexOverflow
-                })?;
-                if input.input_index != expected_input_index {
-                    return Err(
-                        zinder_wallet_projection::WalletProjectionContractError::FactIndexMismatch
-                            .into(),
-                    );
-                }
-                if input.spent_outpoint.is_coinbase_sentinel() {
-                    continue;
-                }
+            for spending in spending_inputs(transaction) {
+                let (input_kind, input) = spending?;
                 let key = WalletOutpointKey::new(input.spent_outpoint);
                 let output = match self.read_unspent(key)? {
                     Some(output) => output,
                     None if self.read_spent(key)?.is_some() => {
-                        return Err(
-                            zinder_wallet_projection::WalletProjectionContractError::DuplicateSpend
-                                .into(),
-                        );
+                        return Err(WalletProjectionContractError::DuplicateSpend.into());
                     }
                     None => {
-                        return Err(zinder_wallet_projection::WalletProjectionContractError::MissingTransparentPredecessor.into());
+                        return Err(
+                            WalletProjectionContractError::MissingTransparentPredecessor.into()
+                        );
                     }
                 };
+                output.check_spending_input_kind(input_kind)?;
                 let encoded_output_len = self.remove_unspent(&output)?;
-                touched_addresses.insert(output.address_script_hash.as_bytes());
+                touched_addresses.insert(output.lock_hash().as_bytes());
                 self.insert_spent(
                     key,
-                    StoredWalletSpentOutput::new(transaction_position, input.input_index),
+                    StoredWalletSpentOutput::new(
+                        transaction_position,
+                        input_kind,
+                        input.input_index,
+                    ),
                 )?;
                 if retains_undo && !created_outpoint_keys.contains(&key) {
                     let displaced_entry_bytes = DISPLACED_OUTPUT_PREFIX_BYTES
@@ -1791,26 +1823,21 @@ impl<'store> WalletTransitionPlanner<'store> {
             }
 
             for (output_position, output) in transaction.transparent_outputs.iter().enumerate() {
-                let expected_output_index = u32::try_from(output_position).map_err(|_| {
-                    zinder_wallet_projection::WalletProjectionContractError::FactIndexOverflow
-                })?;
+                let expected_output_index = u32::try_from(output_position)
+                    .map_err(|_| WalletProjectionContractError::FactIndexOverflow)?;
                 if output.output_index != expected_output_index {
-                    return Err(
-                        zinder_wallet_projection::WalletProjectionContractError::FactIndexMismatch
-                            .into(),
-                    );
+                    return Err(WalletProjectionContractError::FactIndexMismatch.into());
                 }
                 let outpoint = TransparentOutPoint::new(transaction_id, output.output_index);
                 let key = WalletOutpointKey::new(outpoint);
                 let unspent = StoredWalletUnspentOutput::new(
                     outpoint,
-                    output.address_script_hash,
+                    output.lock.clone(),
                     output.value_zat,
-                    output.script_pub_key.clone(),
                     transaction_position,
                 )?;
                 self.insert_unspent(&unspent)?;
-                touched_addresses.insert(output.address_script_hash.as_bytes());
+                touched_addresses.insert(output.lock_hash().as_bytes());
                 if retains_undo {
                     self.stage_undo_bytes(
                         &mut staged_block_undo_bytes,
@@ -1823,7 +1850,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             }
 
             for address_bytes in touched_addresses {
-                let address = TransparentAddressScriptHash::from_bytes(address_bytes);
+                let address = TransparentLockHash::from_bytes(address_bytes);
                 let key =
                     WalletAddressTransactionKey::new(address, block.height, tx_index_in_block);
                 self.insert_address_transaction(WalletAddressTransaction::new(
@@ -2165,9 +2192,7 @@ impl<'store> WalletTransitionPlanner<'store> {
     ) -> Result<(), RocksDbWalletError> {
         let key = WalletOutpointKey::new(output.outpoint);
         if self.read_unspent(key)?.is_some() || self.read_spent(key)?.is_some() {
-            return Err(
-                zinder_wallet_projection::WalletProjectionContractError::DuplicateOutput.into(),
-            );
+            return Err(WalletProjectionContractError::DuplicateOutput.into());
         }
         self.validate_add_unspent(output)?;
         let encoded = output.encode_value()?;
@@ -2178,7 +2203,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             encoded,
         )?;
         let address_key = WalletAddressUnspentOutputKey::from_parts(
-            output.address_script_hash,
+            output.lock_hash(),
             output.created_at.block_height,
             output.outpoint,
         );
@@ -2188,7 +2213,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             address_key.as_bytes(),
             Vec::new(),
         )?;
-        self.add_balance(output.address_script_hash, output.value_zat)?;
+        self.add_balance(output.lock_hash(), output.value_zat)?;
         self.commit_add_unspent(output);
         Ok(())
     }
@@ -2211,7 +2236,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         }
         let encoded_len = observed.len();
         let address_key = WalletAddressUnspentOutputKey::from_parts(
-            output.address_script_hash,
+            output.lock_hash(),
             output.created_at.block_height,
             output.outpoint,
         );
@@ -2241,7 +2266,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             address_key.as_bytes(),
             &address_index,
         )?;
-        self.subtract_balance(output.address_script_hash, output.value_zat)?;
+        self.subtract_balance(output.lock_hash(), output.value_zat)?;
         self.commit_remove_unspent(output);
         Ok(encoded_len)
     }
@@ -2252,9 +2277,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         spent: StoredWalletSpentOutput,
     ) -> Result<(), RocksDbWalletError> {
         if self.read_spent(key)?.is_some() {
-            return Err(
-                zinder_wallet_projection::WalletProjectionContractError::DuplicateSpend.into(),
-            );
+            return Err(WalletProjectionContractError::DuplicateSpend.into());
         }
         let encoded = spent.encode_value();
         self.insert_row_after_absence_observed(
@@ -2366,17 +2389,15 @@ impl<'store> WalletTransitionPlanner<'store> {
         self.utxo_summary
             .utxo_count
             .checked_add(1)
-            .ok_or(zinder_wallet_projection::WalletProjectionContractError::UtxoCountOverflow)?;
+            .ok_or(WalletProjectionContractError::UtxoCountOverflow)?;
         self.utxo_summary
             .total_value_zat
             .checked_add(output.value_zat)
-            .ok_or(zinder_wallet_projection::WalletProjectionContractError::UtxoValueOverflow)?;
+            .ok_or(WalletProjectionContractError::UtxoValueOverflow)?;
         if output.value_zat > 0 {
-            self.current_balance(output.address_script_hash)?
+            self.current_balance(output.lock_hash())?
                 .checked_add(output.value_zat)
-                .ok_or(
-                    zinder_wallet_projection::WalletProjectionContractError::AddressBalanceOverflow,
-                )?;
+                .ok_or(WalletProjectionContractError::AddressBalanceOverflow)?;
         }
         Ok(())
     }
@@ -2388,15 +2409,15 @@ impl<'store> WalletTransitionPlanner<'store> {
         self.utxo_summary
             .utxo_count
             .checked_sub(1)
-            .ok_or(zinder_wallet_projection::WalletProjectionContractError::UtxoCountUnderflow)?;
+            .ok_or(WalletProjectionContractError::UtxoCountUnderflow)?;
         self.utxo_summary
             .total_value_zat
             .checked_sub(output.value_zat)
-            .ok_or(zinder_wallet_projection::WalletProjectionContractError::UtxoValueUnderflow)?;
+            .ok_or(WalletProjectionContractError::UtxoValueUnderflow)?;
         if output.value_zat > 0 {
-            self.current_balance(output.address_script_hash)?
+            self.current_balance(output.lock_hash())?
                 .checked_sub(output.value_zat)
-                .ok_or(zinder_wallet_projection::WalletProjectionContractError::AddressBalanceUnderflow)?;
+                .ok_or(WalletProjectionContractError::AddressBalanceUnderflow)?;
         }
         Ok(())
     }
@@ -2419,44 +2440,41 @@ impl<'store> WalletTransitionPlanner<'store> {
 
     fn add_balance(
         &mut self,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         value_zat: u64,
     ) -> Result<(), RocksDbWalletError> {
         if value_zat == 0 {
             return Ok(());
         }
         let current = self.current_balance(address)?;
-        let next = current.checked_add(value_zat).ok_or(
-            zinder_wallet_projection::WalletProjectionContractError::AddressBalanceOverflow,
-        )?;
+        let next = current
+            .checked_add(value_zat)
+            .ok_or(WalletProjectionContractError::AddressBalanceOverflow)?;
         self.replace_balance(address, current, next)
     }
 
     fn subtract_balance(
         &mut self,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         value_zat: u64,
     ) -> Result<(), RocksDbWalletError> {
         if value_zat == 0 {
             return Ok(());
         }
         let current = self.current_balance(address)?;
-        let next = current.checked_sub(value_zat).ok_or(
-            zinder_wallet_projection::WalletProjectionContractError::AddressBalanceUnderflow,
-        )?;
+        let next = current
+            .checked_sub(value_zat)
+            .ok_or(WalletProjectionContractError::AddressBalanceUnderflow)?;
         self.replace_balance(address, current, next)
     }
 
-    fn current_balance(
-        &mut self,
-        address: TransparentAddressScriptHash,
-    ) -> Result<u64, RocksDbWalletError> {
+    fn current_balance(&mut self, address: TransparentLockHash) -> Result<u64, RocksDbWalletError> {
         let key = address.as_bytes();
         let Some(encoded) = self.raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &key)? else {
             return Ok(0);
         };
         let balance = WalletAddressBalance::decode(&key, &encoded)?;
-        if balance.address_script_hash != address || balance.balance_zat == 0 {
+        if balance.lock_hash != address || balance.balance_zat == 0 {
             return Err(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "wallet address balance row is malformed or non-canonical",
             });
@@ -2466,14 +2484,14 @@ impl<'store> WalletTransitionPlanner<'store> {
 
     fn replace_balance(
         &mut self,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         current: u64,
         next: u64,
     ) -> Result<(), RocksDbWalletError> {
         let key = address.as_bytes();
         if current > 0 {
             let previous = WalletAddressBalance {
-                address_script_hash: address,
+                lock_hash: address,
                 balance_zat: current,
             };
             let observed = self
@@ -2497,7 +2515,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         self.initial_balances.entry(key).or_insert(current);
         if next > 0 {
             let replacement = WalletAddressBalance {
-                address_script_hash: address,
+                lock_hash: address,
                 balance_zat: next,
             };
             self.put_raw(
@@ -2514,7 +2532,7 @@ impl<'store> WalletTransitionPlanner<'store> {
     fn flush_balance_accumulator(&mut self) -> Result<(), RocksDbWalletError> {
         let initial_balances = std::mem::take(&mut self.initial_balances);
         for (key, initial) in initial_balances {
-            let address = TransparentAddressScriptHash::from_bytes(key);
+            let address = TransparentLockHash::from_bytes(key);
             let overlay_value = self
                 .overlay
                 .get(&(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, key.to_vec()))
@@ -2530,7 +2548,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             }
             if initial > 0 {
                 let previous = WalletAddressBalance {
-                    address_script_hash: address,
+                    lock_hash: address,
                     balance_zat: initial,
                 };
                 self.accumulator.remove_row(
@@ -2541,7 +2559,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             }
             if final_balance > 0 {
                 let replacement = WalletAddressBalance {
-                    address_script_hash: address,
+                    lock_hash: address,
                     balance_zat: final_balance,
                 };
                 self.accumulator.append_row(
@@ -2687,8 +2705,8 @@ mod tests {
         CompactBlockArtifact, CompactChainMetadata, ConsensusBranchId, LockTime, Network,
         NetworkUpgradeActivation, NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest,
         TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
-        TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentInputKind,
+        TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
         TransparentUtxoSetCommitment, UnixTimestampMillis, UnsupportedSection,
         encode_canonical_block_replay,
     };
@@ -2717,8 +2735,9 @@ mod tests {
         source_identity_from_fence, take_undo_row_work,
     };
     use crate::{
-        RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError,
-        RocksDbWalletFollowingStore, RocksDbWalletStore, build_wallet_from_canonical,
+        RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildStore,
+        RocksDbWalletError, RocksDbWalletFollowingStore, RocksDbWalletStore,
+        build_wallet_from_canonical,
         store::{
             BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, REORG_UNDO_COLUMN_FAMILY, RocksDbWalletBuilder,
             TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY,
@@ -2875,6 +2894,8 @@ mod tests {
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: vec![TransparentInputFact::new(0, precheckpoint_outpoint)],
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         };
         let missing_predecessor_block = checkpointed_append_block(
             &mut append_accumulator,
@@ -3078,7 +3099,7 @@ mod tests {
     #[test]
     fn wallet_transition_reopens_at_one_complete_publication_across_process_abort()
     -> Result<(), Box<dyn std::error::Error>> {
-        let address = TransparentAddressScriptHash::from_bytes([0xc7; 32]);
+        let address = TransparentLockHash::of_script_pub_key(&[0xc9]);
         let crash_transaction_id = TransactionId::from_bytes([0xc8; 32]);
         let created_outpoint = TransparentOutPoint::new(crash_transaction_id, 0);
         for crash_point in ["before_atomic_write", "after_atomic_write"] {
@@ -3176,7 +3197,7 @@ mod tests {
     #[cfg(unix)]
     fn seed_canonical_with_crash_append(
         root: &Path,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         crash_transaction_id: TransactionId,
     ) -> Result<CanonicalEventFence, Box<dyn std::error::Error>> {
         let published = publish_checkpointed_wallet(root)?;
@@ -3214,7 +3235,7 @@ mod tests {
     #[test]
     fn build_publication_crashes_preserve_atomic_publish_across_process_abort()
     -> Result<(), Box<dyn std::error::Error>> {
-        let address = TransparentAddressScriptHash::from_bytes([0xc7; 32]);
+        let address = TransparentLockHash::of_script_pub_key(&[0xc9]);
         let crash_transaction_id = TransactionId::from_bytes([0xc8; 32]);
         let created_outpoint = TransparentOutPoint::new(crash_transaction_id, 0);
         let options = crate::RocksDbWalletBuildOptions::for_local_tests();
@@ -3293,7 +3314,7 @@ mod tests {
     fn assert_crash_transition_rows(
         root: &Path,
         expected_fence: CanonicalEventFence,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         created_outpoint: TransparentOutPoint,
         committed: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -3314,7 +3335,7 @@ mod tests {
         let unspent = wallet.find_unspent_output(created_outpoint)?;
         assert_eq!(unspent.is_some(), committed);
         if let Some(output) = &unspent {
-            assert_eq!(output.address_script_hash, address);
+            assert_eq!(output.lock_hash(), address);
             assert_eq!(output.value_zat, CRASH_OUTPUT_VALUE_ZAT);
             assert_eq!(output.created_at.block.height, BlockHeight::new(101));
         }
@@ -3417,7 +3438,7 @@ mod tests {
             &activations,
             [Ok::<_, std::io::Error>(checkpointed_build_block(
                 100, [0x99; 32], [0xa0; 32], true,
-            ))],
+            )?)],
         )?;
         canonical_builder.load_subtree_roots(std::iter::empty())?;
         canonical_builder.confirm_source_tip_checkpoint(&CommitmentTreeCheckpoint::new(
@@ -3535,7 +3556,7 @@ mod tests {
             block_hash,
             false,
             transactions,
-        );
+        )?;
         let block_id = BlockId::new(
             block.facts.block_header.height,
             block.facts.block_header.block_hash,
@@ -3603,6 +3624,7 @@ mod tests {
             privacy_shape: PrivacyShape::Unclassified,
             is_coinbase: false,
             unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+            explicit_fee_zat: None,
         }
     }
 
@@ -3640,6 +3662,8 @@ mod tests {
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs,
             transparent_outputs,
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 
@@ -3648,7 +3672,7 @@ mod tests {
         parent_hash: [u8; 32],
         block_hash: [u8; 32],
         is_tip: bool,
-    ) -> CanonicalBuildBlock {
+    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
         checkpointed_build_block_with_transactions(
             height,
             parent_hash,
@@ -3664,7 +3688,7 @@ mod tests {
         block_hash: [u8; 32],
         is_tip: bool,
         transactions: Vec<CanonicalTransactionFacts>,
-    ) -> CanonicalBuildBlock {
+    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
         let block_height = BlockHeight::new(height);
         let block_hash = BlockHash::from_bytes(block_hash);
         let facts = CanonicalBlockFacts {
@@ -3697,10 +3721,10 @@ mod tests {
         );
         let replay_envelope = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::V1,
-        );
-        CanonicalBuildBlock {
+        )?;
+        Ok(CanonicalBuildBlock {
             facts,
             replay_envelope,
             compact_block,
@@ -3714,7 +3738,7 @@ mod tests {
             }),
             transaction_blobs: Vec::new(),
             block_blob: None,
-        }
+        })
     }
 
     /// Durable outputs the read-gate transition spends, each at its own address.
@@ -3955,6 +3979,511 @@ mod tests {
         let created_outputs = READ_GATE_CREATED_OUTPUTS as u64;
         let touched_addresses = spends + created_outputs + 1;
         7 * spends + 6 * created_outputs + 1 + touched_addresses + 3
+    }
+
+    /// Which input of the spending block names which coin of the funding
+    /// coinbase.
+    #[derive(Clone, Copy)]
+    enum FundedSpend {
+        /// A post-quantum input spends the post-quantum coin.
+        Matched,
+        /// A post-quantum input names the script output.
+        PostQuantumInputNamesScriptOutput,
+        /// A script input names the post-quantum output.
+        ScriptInputNamesPostQuantumOutput,
+        /// Two post-quantum inputs of one transaction spend the post-quantum
+        /// coin.
+        PostQuantumCoinSpentTwice,
+    }
+
+    /// Where the canonical store settles the last block of a test chain.
+    ///
+    /// A cold build bulk-loads blocks at or below the settled tip and replays
+    /// the blocks above it as the live tail, so each placement sends the
+    /// block through a different projection path.
+    #[derive(Clone, Copy, Debug)]
+    enum LastBlockSettlement {
+        /// The last block stays above the settled tip.
+        AboveSettledTip,
+        /// The last block is the settled tip.
+        AtSettledTip,
+    }
+
+    impl LastBlockSettlement {
+        const BOTH: [Self; 2] = [Self::AboveSettledTip, Self::AtSettledTip];
+
+        /// The settled tip that accompanies appending `block` above
+        /// `previous_tip`.
+        const fn settled_tip(self, previous_tip: BlockId, block: BlockId) -> BlockId {
+            match self {
+                Self::AboveSettledTip => previous_tip,
+                Self::AtSettledTip => block,
+            }
+        }
+    }
+
+    /// Applies the next retained event, settling its block as `settlement`
+    /// says.
+    fn apply_next_event_settling(
+        wallet: &mut RocksDbWalletStore,
+        secondary: &RocksDbCanonicalSecondary,
+        settlement: LastBlockSettlement,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let event = next_retained_event(secondary, wallet)?;
+        let settled_tip = settlement.settled_tip(
+            wallet.ready_evidence().source_position.tip,
+            event.resulting_fence().visible_tip(),
+        );
+        apply_next_event_settling_at(wallet, secondary, settled_tip)
+    }
+
+    /// Commits a funding coinbase and a spending block, and returns the
+    /// coinbase transaction ID.
+    ///
+    /// The version 7 coinbase pays a script output and a post-quantum output.
+    /// The spending block's transaction spends one of them as `funded_spend`
+    /// says, and `settlement` places that block.
+    fn commit_post_quantum_fund_and_spend(
+        root: &Path,
+        funded_spend: FundedSpend,
+        settlement: LastBlockSettlement,
+    ) -> Result<TransactionId, Box<dyn std::error::Error>> {
+        let PublishedCheckpointedWallet {
+            activations,
+            canonical_store,
+            initial_fence,
+        } = publish_checkpointed_wallet(root)?;
+        let mut accumulator = checkpoint_accumulator(&activations, initial_fence)?;
+        let funding_id = TransactionId::from_bytes([0x81; 32]);
+        let mut funding = coinbase_output_transaction(funding_id, vec![read_gate_output(0, 0x81)]);
+        funding.public_facts.version = TransactionVersion::V7;
+        funding
+            .transparent_outputs
+            .push(TransparentOutputFact::post_quantum(
+                1, 9_000, 1, 1, [0x5a; 32],
+            ));
+        let funded_block = checkpointed_append_block(
+            &mut accumulator,
+            101,
+            [0xa0; 32],
+            [0xb1; 32],
+            vec![funding],
+        )?;
+        let (canonical_store, funded_fence) = canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                initial_fence,
+                funded_block,
+                Vec::new(),
+                initial_fence.visible_tip(),
+                UnixTimestampMillis::new(1_750_000_100_101),
+            ),
+            &activations,
+        )?;
+        let script_coin = TransparentOutPoint::new(funding_id, 0);
+        let post_quantum_coin = TransparentOutPoint::new(funding_id, 1);
+        let (script_inputs, post_quantum_inputs) = match funded_spend {
+            FundedSpend::Matched => (Vec::new(), vec![post_quantum_coin]),
+            FundedSpend::PostQuantumInputNamesScriptOutput => (Vec::new(), vec![script_coin]),
+            FundedSpend::ScriptInputNamesPostQuantumOutput => (vec![post_quantum_coin], Vec::new()),
+            FundedSpend::PostQuantumCoinSpentTwice => {
+                (Vec::new(), vec![post_quantum_coin, post_quantum_coin])
+            }
+        };
+        let mut spend = transparent_spend_transaction(
+            TransactionId::from_bytes([0x82; 32]),
+            script_inputs
+                .into_iter()
+                .map(|outpoint| TransparentInputFact::new(0, outpoint))
+                .collect(),
+            vec![read_gate_output(0, 0x82)],
+        );
+        spend.public_facts.version = TransactionVersion::V7;
+        spend.public_facts.unsupported_sections = Vec::new();
+        spend.post_quantum_inputs = (0..)
+            .zip(post_quantum_inputs)
+            .map(|(input_index, outpoint)| TransparentInputFact::new(input_index, outpoint))
+            .collect();
+        let spending_block =
+            checkpointed_append_block(&mut accumulator, 102, [0xb1; 32], [0xb2; 32], vec![spend])?;
+        let settled_tip = settlement.settled_tip(
+            funded_fence.visible_tip(),
+            BlockId::new(BlockHeight::new(102), BlockHash::from_bytes([0xb2; 32])),
+        );
+        let (_canonical_store, _fence) = canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                funded_fence,
+                spending_block,
+                Vec::new(),
+                settled_tip,
+                UnixTimestampMillis::new(1_750_000_100_102),
+            ),
+            &activations,
+        )?;
+        Ok(funding_id)
+    }
+
+    #[test]
+    fn post_quantum_coins_are_tracked_by_followed_and_cold_wallets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for settlement in LastBlockSettlement::BOTH {
+            follow_and_build_over_post_quantum_spend(settlement)?;
+        }
+        Ok(())
+    }
+
+    /// Follows and cold-builds a chain that funds and spends a post-quantum
+    /// coin, and checks that both wallets track the coin identically.
+    fn follow_and_build_over_post_quantum_spend(
+        settlement: LastBlockSettlement,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let funding_id =
+            commit_post_quantum_fund_and_spend(temporary.path(), FundedSpend::Matched, settlement)?;
+        let post_quantum_coin = TransparentOutPoint::new(funding_id, 1);
+        let lock_hash = TransparentLockHash::of_post_quantum(1, 1, &[0x5a; 32]);
+        let secondary = open_checkpointed_secondary(temporary.path(), "canonical-secondary")?;
+        let following = RocksDbWalletStore::open_ready_for_following(
+            temporary.path().join("wallet"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let source = WalletCanonicalSourceIdentity::from_ready_evidence(following.ready_evidence());
+        let mut wallet = following.into_ready_store(source)?;
+
+        let settled_tip = wallet.ready_evidence().source_position.tip;
+        apply_next_event_settling_at(&mut wallet, &secondary, settled_tip)?;
+        let coin = wallet
+            .find_unspent_output(post_quantum_coin)?
+            .ok_or("the funding block creates the post-quantum coin")?;
+        assert_eq!(
+            coin.lock,
+            TransparentLock::PostQuantum {
+                format: 1,
+                scheme: 1,
+                commitment: [0x5a; 32],
+            }
+        );
+        assert_eq!(wallet.address_balance(lock_hash)?, 9_000);
+        let funded = wallet.ready_evidence().clone();
+
+        apply_next_event_settling(&mut wallet, &secondary, settlement)?;
+        assert_eq!(wallet.find_unspent_output(post_quantum_coin)?, None);
+        let spend = wallet
+            .find_spent_output(post_quantum_coin)?
+            .ok_or("the spending block spends the post-quantum coin")?;
+        assert_eq!(spend.input_kind, TransparentInputKind::PostQuantum);
+        assert_eq!(spend.input_index, 0);
+        assert_eq!(wallet.address_balance(lock_hash)?, 0);
+        let history =
+            wallet.address_transaction_history_page(lock_hash, None, std::num::NonZeroU16::MAX)?;
+        assert_eq!(
+            history
+                .transactions
+                .iter()
+                .map(|transaction| transaction.transaction_id)
+                .collect::<Vec<_>>(),
+            [funding_id, TransactionId::from_bytes([0x82; 32])]
+        );
+        assert_ne!(
+            wallet.ready_evidence().utxo_summary,
+            funded.utxo_summary,
+            "spending the coin changes the UTXO set commitment"
+        );
+
+        let cold = build_wallet_from_canonical(
+            &secondary,
+            temporary.path().join("wallet-cold"),
+            RocksDbWalletBuildOptions {
+                supported_reorg_depth: 1,
+                ..RocksDbWalletBuildOptions::for_local_tests()
+            },
+        )?;
+        assert_eq!(
+            wallet.ready_evidence(),
+            cold.store.ready_evidence(),
+            "{settlement:?}"
+        );
+        assert_eq!(
+            cold.store.find_spent_output(post_quantum_coin)?,
+            Some(spend),
+            "{settlement:?}"
+        );
+        Ok(())
+    }
+
+    /// Commits one version 7 coinbase block per entry of `coinbase_outputs`
+    /// after the checkpoint, each settled as `settlement` says, and returns
+    /// the coinbase transaction IDs in block order.
+    fn commit_coinbase_blocks(
+        root: &Path,
+        coinbase_outputs: Vec<Vec<TransparentOutputFact>>,
+        settlement: LastBlockSettlement,
+    ) -> Result<Vec<TransactionId>, Box<dyn std::error::Error>> {
+        let PublishedCheckpointedWallet {
+            activations,
+            mut canonical_store,
+            initial_fence,
+        } = publish_checkpointed_wallet(root)?;
+        let mut accumulator = checkpoint_accumulator(&activations, initial_fence)?;
+        let mut fence = initial_fence;
+        let mut parent_hash = [0xa0; 32];
+        let mut transaction_ids = Vec::new();
+        for (offset, outputs) in (1_u8..).zip(coinbase_outputs) {
+            let transaction_id = TransactionId::from_bytes([0x90 + offset; 32]);
+            let mut coinbase = coinbase_output_transaction(transaction_id, outputs);
+            coinbase.public_facts.version = TransactionVersion::V7;
+            let height = 100 + u32::from(offset);
+            let block_hash = [0xc0 + offset; 32];
+            let block = checkpointed_append_block(
+                &mut accumulator,
+                height,
+                parent_hash,
+                block_hash,
+                vec![coinbase],
+            )?;
+            let settled_tip = settlement.settled_tip(
+                fence.visible_tip(),
+                BlockId::new(BlockHeight::new(height), BlockHash::from_bytes(block_hash)),
+            );
+            let (next_store, next_fence) = canonical_store.commit_live_append(
+                CanonicalLiveAppend::new(
+                    fence,
+                    block,
+                    Vec::new(),
+                    settled_tip,
+                    UnixTimestampMillis::new(1_750_000_100_000 + u64::from(height)),
+                ),
+                &activations,
+            )?;
+            canonical_store = next_store;
+            fence = next_fence;
+            parent_hash = block_hash;
+            transaction_ids.push(transaction_id);
+        }
+        Ok(transaction_ids)
+    }
+
+    /// Balance, unspent outpoints, and history transactions of one lock hash.
+    type LockHashState = (u64, Vec<TransparentOutPoint>, Vec<TransactionId>);
+
+    fn lock_hash_state(
+        wallet: &RocksDbWalletStore,
+        lock_hash: TransparentLockHash,
+    ) -> Result<LockHashState, Box<dyn std::error::Error>> {
+        let page_size = std::num::NonZeroU16::MAX;
+        let unspent = wallet.address_unspent_outputs_page(lock_hash, None, page_size)?;
+        let history = wallet.address_transaction_history_page(lock_hash, None, page_size)?;
+        Ok((
+            wallet.address_balance(lock_hash)?,
+            unspent
+                .outputs
+                .iter()
+                .map(|output| output.outpoint)
+                .collect(),
+            history
+                .transactions
+                .iter()
+                .map(|transaction| transaction.transaction_id)
+                .collect(),
+        ))
+    }
+
+    /// A post-quantum commitment equal to a script's untagged SHA-256 gets
+    /// its own key, balance, unspent outputs, and history.
+    ///
+    /// An untagged scheme keyed the script by exactly that digest, so a payer
+    /// who chose such a commitment could merge the two addresses' coins.
+    #[test]
+    fn a_post_quantum_commitment_equal_to_a_script_digest_keeps_its_own_coins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for settlement in LastBlockSettlement::BOTH {
+            follow_and_build_over_colliding_commitment(settlement)?;
+        }
+        Ok(())
+    }
+
+    /// Follows and cold-builds a script payment and a post-quantum payment
+    /// whose commitment is the script's untagged digest, and checks that each
+    /// key keeps only its own coins.
+    fn follow_and_build_over_colliding_commitment(
+        settlement: LastBlockSettlement,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let script_pub_key = vec![0x76, 0xa9, 0x14, 0x3c, 0x88, 0xac];
+        let commitment = zinder_core::wire::canonical_script_digest(&script_pub_key);
+        let transaction_ids = commit_coinbase_blocks(
+            temporary.path(),
+            vec![
+                vec![TransparentOutputFact::script(
+                    0,
+                    5_000,
+                    script_pub_key.clone(),
+                )],
+                vec![TransparentOutputFact::post_quantum(
+                    0, 9_000, 0, 1, commitment,
+                )],
+            ],
+            settlement,
+        )?;
+        let [script_payment, post_quantum_payment] = transaction_ids.as_slice() else {
+            return Err("two coinbase blocks".into());
+        };
+        let script_key = TransparentLockHash::of_script_pub_key(&script_pub_key);
+        let post_quantum_key = TransparentLockHash::of_post_quantum(0, 1, &commitment);
+        assert_ne!(script_key, post_quantum_key);
+
+        let secondary = open_checkpointed_secondary(temporary.path(), "canonical-secondary")?;
+        let cold = build_wallet_from_canonical(
+            &secondary,
+            temporary.path().join("wallet-cold"),
+            RocksDbWalletBuildOptions {
+                supported_reorg_depth: 1,
+                ..RocksDbWalletBuildOptions::for_local_tests()
+            },
+        )?;
+        assert_eq!(
+            lock_hash_state(&cold.store, script_key)?,
+            (
+                5_000,
+                vec![TransparentOutPoint::new(*script_payment, 0)],
+                vec![*script_payment],
+            )
+        );
+        assert_eq!(
+            lock_hash_state(&cold.store, post_quantum_key)?,
+            (
+                9_000,
+                vec![TransparentOutPoint::new(*post_quantum_payment, 0)],
+                vec![*post_quantum_payment],
+            )
+        );
+        let untagged_script_key = TransparentLockHash::from_bytes(commitment);
+        assert_eq!(
+            lock_hash_state(&cold.store, untagged_script_key)?,
+            (0, Vec::new(), Vec::new())
+        );
+
+        let following = RocksDbWalletStore::open_ready_for_following(
+            temporary.path().join("wallet"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let source = WalletCanonicalSourceIdentity::from_ready_evidence(following.ready_evidence());
+        let mut wallet = following.into_ready_store(source)?;
+        for _ in 0..transaction_ids.len() {
+            apply_next_event_settling(&mut wallet, &secondary, settlement)?;
+        }
+        assert_eq!(
+            wallet.ready_evidence(),
+            cold.store.ready_evidence(),
+            "{settlement:?}"
+        );
+        for lock_hash in [script_key, post_quantum_key, untagged_script_key] {
+            assert_eq!(
+                lock_hash_state(&wallet, lock_hash)?,
+                lock_hash_state(&cold.store, lock_hash)?,
+                "{settlement:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// What following a block and building a cold wallet answer.
+    type FollowedAndCold = (
+        Result<(), Box<dyn std::error::Error>>,
+        Result<RocksDbWalletBuildOutcome, RocksDbWalletError>,
+    );
+
+    /// Follows the funding block, then returns what following the spending
+    /// block and building a cold wallet over both blocks answer.
+    fn follow_and_build_over_funded_spend(
+        funded_spend: FundedSpend,
+        settlement: LastBlockSettlement,
+    ) -> Result<FollowedAndCold, Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        commit_post_quantum_fund_and_spend(temporary.path(), funded_spend, settlement)?;
+        let secondary = open_checkpointed_secondary(temporary.path(), "canonical-secondary")?;
+        let following = RocksDbWalletStore::open_ready_for_following(
+            temporary.path().join("wallet"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let source = WalletCanonicalSourceIdentity::from_ready_evidence(following.ready_evidence());
+        let mut wallet = following.into_ready_store(source)?;
+        let settled_tip = wallet.ready_evidence().source_position.tip;
+        apply_next_event_settling_at(&mut wallet, &secondary, settled_tip)?;
+        let followed = apply_next_event_settling(&mut wallet, &secondary, settlement);
+        let cold = build_wallet_from_canonical(
+            &secondary,
+            temporary.path().join("wallet-cold"),
+            RocksDbWalletBuildOptions {
+                supported_reorg_depth: 1,
+                ..RocksDbWalletBuildOptions::for_local_tests()
+            },
+        );
+        Ok((followed, cold))
+    }
+
+    fn is_contract_error(
+        error: &(dyn std::error::Error + 'static),
+        expected: &WalletProjectionContractError,
+    ) -> bool {
+        matches!(
+            error.downcast_ref::<RocksDbWalletError>(),
+            Some(RocksDbWalletError::Contract(contract)) if contract == expected
+        )
+    }
+
+    /// Checks that following the spending block and cold-building over it
+    /// both refuse `funded_spend` with `expected`, whether the cold build
+    /// replays the spending block or bulk-loads it.
+    fn assert_followed_and_cold_wallets_refuse(
+        funded_spend: FundedSpend,
+        expected: &WalletProjectionContractError,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for settlement in LastBlockSettlement::BOTH {
+            let (followed, cold) = follow_and_build_over_funded_spend(funded_spend, settlement)?;
+            assert!(
+                followed
+                    .as_ref()
+                    .is_err_and(|error| is_contract_error(error.as_ref(), expected)),
+                "{settlement:?}: {followed:?}"
+            );
+            assert!(
+                cold.as_ref()
+                    .is_err_and(|error| is_contract_error(error, expected)),
+                "{settlement:?}: {:?}",
+                cold.as_ref().err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn post_quantum_input_of_a_script_coin_is_refused_by_followed_and_cold_wallets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_followed_and_cold_wallets_refuse(
+            FundedSpend::PostQuantumInputNamesScriptOutput,
+            &WalletProjectionContractError::PostQuantumInputSpendsScriptOutput,
+        )
+    }
+
+    #[test]
+    fn script_input_of_a_post_quantum_coin_is_refused_by_followed_and_cold_wallets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_followed_and_cold_wallets_refuse(
+            FundedSpend::ScriptInputNamesPostQuantumOutput,
+            &WalletProjectionContractError::ScriptInputSpendsPostQuantumOutput,
+        )
+    }
+
+    #[test]
+    fn a_post_quantum_coin_spent_twice_is_refused_by_followed_and_cold_wallets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_followed_and_cold_wallets_refuse(
+            FundedSpend::PostQuantumCoinSpentTwice,
+            &WalletProjectionContractError::DuplicateSpend,
+        )
     }
 
     #[test]
@@ -4433,7 +4962,7 @@ mod tests {
             u32::from(output_index),
             5,
             [0x76, lane],
-            TransparentAddressScriptHash::from_bytes(address),
+            TransparentLockHash::from_bytes(address),
         )
     }
 
@@ -4920,6 +5449,8 @@ mod tests {
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 
@@ -5376,7 +5907,7 @@ mod tests {
         height: u32,
         branch: HotAddressBranch,
     ) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
-        let address = TransparentAddressScriptHash::from_bytes([0xd7; 32]);
+        let address = TransparentLockHash::of_script_pub_key(&[0x76, 0xd7]);
         let coinbase_id = hot_address_transaction_id(height, branch, false);
         let coinbase = coinbase_output_transaction(
             coinbase_id,
@@ -5510,7 +6041,7 @@ mod tests {
                 {
                     keys.insert((TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, spent_key.1));
                     let index_key = WalletAddressUnspentOutputKey::from_parts(
-                        TransparentAddressScriptHash::from_bytes([0xd7; 32]),
+                        TransparentLockHash::of_script_pub_key(&[0x76, 0xd7]),
                         undo.block.height,
                         outpoint.outpoint(),
                     );
@@ -5535,7 +6066,7 @@ mod tests {
     fn reorg_and_secondary_catchup_invalidate_cached_block_hashes()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut fixture = HotAddressReorg::publish(HotAddressBranch::SameTransactions)?;
-        let hot_address = TransparentAddressScriptHash::from_bytes([0xd7; 32]);
+        let hot_address = TransparentLockHash::of_script_pub_key(&[0x76, 0xd7]);
         let page_size = NonZeroU16::new(64).ok_or("nonzero page size")?;
         let mut wallet_secondary = crate::RocksDbWalletSecondary::open_ready(
             fixture.temporary.path().join("wallet"),
@@ -5706,7 +6237,7 @@ mod tests {
         let mut accumulator =
             checkpoint_accumulator(&published.activations, published.initial_fence)?;
         let script = vec![0x75_u8; SCRIPT_LEN];
-        let address = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let address = TransparentLockHash::of_script_pub_key(&script);
         let coinbase_txid = TransactionId::from_bytes([0xd1; 32]);
         let block_101 = checkpointed_append_block(
             &mut accumulator,

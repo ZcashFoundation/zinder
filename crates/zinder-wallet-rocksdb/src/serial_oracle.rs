@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, Network, TransparentAddressScriptHash,
+    CanonicalBlockFactsSequenceDigestVersion, Network, TransparentInputKind, TransparentLockHash,
     TransparentOutPoint, TransparentUtxoSetCommitment, wire::UtxoSetCommitmentElement,
 };
 
@@ -107,9 +107,9 @@ impl WalletProjectionSerialOracle {
 
     /// Returns one address's current balance, with absent rows represented as zero.
     #[must_use]
-    pub(crate) fn address_balance(&self, address_script_hash: TransparentAddressScriptHash) -> u64 {
+    pub(crate) fn address_balance(&self, lock_hash: TransparentLockHash) -> u64 {
         self.balance_by_address
-            .get(&address_script_hash.as_bytes())
+            .get(&lock_hash.as_bytes())
             .copied()
             .unwrap_or_default()
     }
@@ -213,10 +213,10 @@ impl WalletProjectionSerialOracle {
             )?;
         }
 
-        for (address_script_hash, balance_zat) in &self.balance_by_address {
+        for (lock_hash, balance_zat) in &self.balance_by_address {
             digest.append_row(
                 WalletProjectionRowFamily::TransparentAddressBalance,
-                address_script_hash,
+                lock_hash,
                 &balance_zat.to_be_bytes(),
             )?;
         }
@@ -270,13 +270,25 @@ impl WalletProjectionSerialOracle {
                 WalletTransactionPosition::new(transaction_id, tx_index_in_block, block);
             let mut touched_addresses = BTreeSet::new();
 
-            for (input_position, input) in transaction.transparent_inputs.iter().enumerate() {
+            let script_inputs = transaction
+                .transparent_inputs
+                .iter()
+                .enumerate()
+                .map(|(position, input)| (TransparentInputKind::Script, position, input));
+            let post_quantum_inputs = transaction
+                .post_quantum_inputs
+                .iter()
+                .enumerate()
+                .map(|(position, input)| (TransparentInputKind::PostQuantum, position, input));
+            for (input_kind, input_position, input) in script_inputs.chain(post_quantum_inputs) {
                 let expected_input_index = u32::try_from(input_position)
                     .map_err(|_| WalletProjectionContractError::FactIndexOverflow)?;
                 if input.input_index != expected_input_index {
                     return Err(WalletProjectionContractError::FactIndexMismatch);
                 }
-                if input.spent_outpoint.is_coinbase_sentinel() {
+                if input_kind == TransparentInputKind::Script
+                    && input.spent_outpoint.is_coinbase_sentinel()
+                {
                     continue;
                 }
                 let key = WalletOutpointKey::new(input.spent_outpoint);
@@ -287,14 +299,16 @@ impl WalletProjectionSerialOracle {
                     .unspent_outputs
                     .remove(&key)
                     .ok_or(WalletProjectionContractError::MissingTransparentPredecessor)?;
+                let stored_output = StoredWalletUnspentOutput::from_unspent(&output);
+                stored_output.check_spending_input_kind(input_kind)?;
                 self.subtract_unspent_output(&output)?;
-                touched_addresses.insert(output.address_script_hash.as_bytes());
+                touched_addresses.insert(output.lock_hash().as_bytes());
                 self.spent_outputs.insert(
                     key,
-                    WalletSpentOutput::new(transaction_position, input.input_index),
+                    WalletSpentOutput::new(transaction_position, input_kind, input.input_index),
                 );
                 if !created_outpoint_keys.contains(&key) {
-                    displaced_outputs.push(StoredWalletUnspentOutput::from_unspent(&output));
+                    displaced_outputs.push(stored_output);
                 }
             }
 
@@ -312,25 +326,21 @@ impl WalletProjectionSerialOracle {
                 }
                 let unspent_output = WalletUnspentOutput::new(
                     outpoint,
-                    output.address_script_hash,
+                    output.lock.clone(),
                     output.value_zat,
-                    output.script_pub_key.clone(),
                     transaction_position,
                 )?;
                 self.add_unspent_output(&unspent_output)?;
-                touched_addresses.insert(output.address_script_hash.as_bytes());
+                touched_addresses.insert(output.lock_hash().as_bytes());
                 self.unspent_outputs.insert(key, unspent_output);
                 created_outpoints.push(key);
                 created_outpoint_keys.insert(key);
             }
 
             for address_bytes in touched_addresses {
-                let address_script_hash = TransparentAddressScriptHash::from_bytes(address_bytes);
-                let key = WalletAddressTransactionKey::new(
-                    address_script_hash,
-                    block.height,
-                    tx_index_in_block,
-                );
+                let lock_hash = TransparentLockHash::from_bytes(address_bytes);
+                let key =
+                    WalletAddressTransactionKey::new(lock_hash, block.height, tx_index_in_block);
                 self.address_transactions.insert(
                     key,
                     WalletAddressTransaction::new(key, transaction_id, block.hash),
@@ -387,7 +397,7 @@ impl WalletProjectionSerialOracle {
         output: &WalletUnspentOutput,
     ) -> Result<(), WalletProjectionContractError> {
         if output.value_zat > 0 {
-            let address = output.address_script_hash.as_bytes();
+            let address = output.lock_hash().as_bytes();
             let balance = self.balance_by_address.entry(address).or_default();
             *balance = balance
                 .checked_add(output.value_zat)
@@ -411,7 +421,7 @@ impl WalletProjectionSerialOracle {
         output: &WalletUnspentOutput,
     ) -> Result<(), WalletProjectionContractError> {
         if output.value_zat > 0 {
-            let address = output.address_script_hash.as_bytes();
+            let address = output.lock_hash().as_bytes();
             let balance = self
                 .balance_by_address
                 .get_mut(&address)
@@ -445,7 +455,7 @@ fn commitment_element(
         network_id: network.id(),
         outpoint: output.outpoint,
         value_zat: output.value_zat,
-        script_pub_key: &output.script_pub_key,
+        lock: (&output.lock).into(),
         block_height: output.created_at.block.height,
     }
 }
@@ -470,8 +480,8 @@ mod tests {
         reason = "one end-to-end oracle test keeps the create, spend, and atomic refusal proof together"
     )]
     fn serial_oracle_projects_create_then_spend() {
-        let address_one = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
-        let address_two = TransparentAddressScriptHash::from_bytes([0xa2; 32]);
+        let address_one = TransparentLockHash::from_bytes([0xa1; 32]);
+        let address_two = TransparentLockHash::from_bytes([0xa2; 32]);
         let transaction_one = TransactionId::from_bytes([0xb1; 32]);
         let transaction_two = TransactionId::from_bytes([0xb2; 32]);
         let outpoint_one = TransparentOutPoint::new(transaction_one, 0);
@@ -569,8 +579,90 @@ mod tests {
     }
 
     #[test]
+    fn serial_oracle_refuses_a_post_quantum_input_of_a_script_coin() {
+        let address = TransparentLockHash::from_bytes([0xa1; 32]);
+        let funding_id = TransactionId::from_bytes([0xb1; 32]);
+        let funding = block_facts(
+            1,
+            [0x00; 32],
+            [0xc1; 32],
+            transaction_facts(
+                funding_id,
+                Vec::new(),
+                vec![TransparentOutputFact::new(0, 7, [0x51], address)],
+            ),
+        );
+        let mut oracle = WalletProjectionSerialOracle::new(Network::ZcashRegtest);
+        assert!(oracle.apply_block(&funding).is_ok());
+        let mut spend = transaction_facts(
+            TransactionId::from_bytes([0xb2; 32]),
+            Vec::new(),
+            Vec::new(),
+        );
+        spend.post_quantum_inputs = vec![TransparentInputFact::new(
+            0,
+            TransparentOutPoint::new(funding_id, 0),
+        )];
+        assert_eq!(
+            oracle.apply_block(&block_facts(2, [0xc1; 32], [0xc2; 32], spend)),
+            Err(WalletProjectionContractError::PostQuantumInputSpendsScriptOutput)
+        );
+    }
+
+    #[test]
+    fn serial_oracle_tracks_a_post_quantum_coin_and_its_spend() {
+        let funding_id = TransactionId::from_bytes([0xb1; 32]);
+        let mut funding = transaction_facts(funding_id, Vec::new(), Vec::new());
+        funding.transparent_outputs =
+            vec![TransparentOutputFact::post_quantum(0, 9, 0, 1, [0x5c; 32])];
+        let lock_hash = TransparentLockHash::of_post_quantum(0, 1, &[0x5c; 32]);
+        let coin = TransparentOutPoint::new(funding_id, 0);
+        let mut oracle = WalletProjectionSerialOracle::new(Network::ZcashRegtest);
+        assert!(
+            oracle
+                .apply_block(&block_facts(1, [0x00; 32], [0xc1; 32], funding))
+                .is_ok()
+        );
+        assert_eq!(oracle.address_balance(lock_hash), 9);
+        assert!(oracle.find_unspent_output(coin).is_some());
+
+        let script_spend = transaction_facts(
+            TransactionId::from_bytes([0xb2; 32]),
+            vec![TransparentInputFact::new(0, coin)],
+            Vec::new(),
+        );
+        let mut refusing = oracle.clone();
+        assert_eq!(
+            refusing.apply_block(&block_facts(2, [0xc1; 32], [0xc2; 32], script_spend)),
+            Err(WalletProjectionContractError::ScriptInputSpendsPostQuantumOutput)
+        );
+
+        let mut spend = transaction_facts(
+            TransactionId::from_bytes([0xb2; 32]),
+            Vec::new(),
+            Vec::new(),
+        );
+        spend.post_quantum_inputs = vec![TransparentInputFact::new(0, coin)];
+        assert!(
+            oracle
+                .apply_block(&block_facts(2, [0xc1; 32], [0xc2; 32], spend))
+                .is_ok()
+        );
+        assert_eq!(oracle.address_balance(lock_hash), 0);
+        assert!(oracle.find_unspent_output(coin).is_none());
+        assert!(matches!(
+            oracle.find_spent_output(coin),
+            Some(WalletSpentOutput {
+                input_kind: TransparentInputKind::PostQuantum,
+                input_index: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn serial_oracle_retains_only_the_configured_reorg_window() {
-        let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
+        let address = TransparentLockHash::from_bytes([0xa1; 32]);
         let block_one = block_facts(
             1,
             [0x00; 32],
@@ -611,7 +703,7 @@ mod tests {
 
     #[test]
     fn zero_value_utxo_does_not_create_an_address_balance_row() {
-        let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
+        let address = TransparentLockHash::from_bytes([0xa1; 32]);
         let transaction = TransactionId::from_bytes([0xb1; 32]);
         let outpoint = TransparentOutPoint::new(transaction, 0);
         let block = block_facts(
@@ -646,7 +738,7 @@ mod tests {
 
     #[test]
     fn mixed_zero_and_positive_utxos_create_one_positive_balance_row() {
-        let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
+        let address = TransparentLockHash::from_bytes([0xa1; 32]);
         let transaction = TransactionId::from_bytes([0xb1; 32]);
         let zero_outpoint = TransparentOutPoint::new(transaction, 0);
         let positive_outpoint = TransparentOutPoint::new(transaction, 1);
@@ -680,7 +772,7 @@ mod tests {
 
     #[test]
     fn same_block_spend_is_deleted_but_not_restored_by_reorg_undo() {
-        let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
+        let address = TransparentLockHash::from_bytes([0xa1; 32]);
         let creating_transaction = TransactionId::from_bytes([0xb1; 32]);
         let spending_transaction = TransactionId::from_bytes([0xb2; 32]);
         let same_block_outpoint = TransparentOutPoint::new(creating_transaction, 0);
@@ -733,7 +825,7 @@ mod tests {
                         0,
                         1,
                         [0x51],
-                        TransparentAddressScriptHash::from_bytes([0xff; 32]),
+                        TransparentLockHash::from_bytes([0xff; 32]),
                     )],
                 ),
                 transaction_facts(
@@ -743,7 +835,7 @@ mod tests {
                         0,
                         2,
                         [0x52],
-                        TransparentAddressScriptHash::from_bytes([0x00; 32]),
+                        TransparentLockHash::from_bytes([0x00; 32]),
                     )],
                 ),
             ],
@@ -772,7 +864,7 @@ mod tests {
                     .unwrap_or_else(|error| unreachable!("valid ordering digest: {error}"))
                     .as_bytes()
             ),
-            "eb3d6ff31dae348093067a8ab913239ba4f1ea10c23e5cb1e58d5d49a2e5deb4"
+            "ced90dba2bb31335820875038dffd7c95da93ca1da7bdb3ec3916089f8e95640"
         );
     }
 
@@ -834,11 +926,14 @@ mod tests {
                 privacy_shape: PrivacyShape::Unclassified,
                 is_coinbase: false,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs,
             transparent_outputs,
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 }

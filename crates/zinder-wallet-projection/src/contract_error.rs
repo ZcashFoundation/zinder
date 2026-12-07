@@ -142,6 +142,14 @@ pub enum WalletProjectionContractError {
     /// Canonical facts repeat a transparent spend.
     #[error("canonical facts contain a duplicate transparent spend")]
     DuplicateSpend,
+    /// A post-quantum input names a script output, which only a script input
+    /// can spend.
+    #[error("a post-quantum input names a script output")]
+    PostQuantumInputSpendsScriptOutput,
+    /// A script input names a post-quantum output, which only a post-quantum
+    /// input can spend.
+    #[error("a script input names a post-quantum output")]
+    ScriptInputSpendsPostQuantumOutput,
     /// Canonical transaction or transparent fact order cannot fit its `u32` contract.
     #[error("canonical fact position exceeds the version-1 u32 index limit")]
     FactIndexOverflow,

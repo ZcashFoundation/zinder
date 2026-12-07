@@ -1,10 +1,13 @@
 //! Exact ZIP-317 conventional-fee frequencies by block time and UTC day.
 //!
-//! This materialized view intentionally does not contain paid fees. It derives the
-//! ZIP-317 conventional fee from canonical transaction component counts,
-//! stores one contribution per block, and maintains exact UTC-day aggregates.
+//! This materialized view intentionally does not contain paid fees. It prices
+//! each non-coinbase transaction with
+//! [`zip317_conventional_fee_zat`](zinder_core::zip317_conventional_fee_zat)
+//! at the block height, counts a transaction that function cannot price as
+//! unavailable, stores one contribution per block, and maintains exact UTC-day
+//! aggregates.
 
-use zinder_core::BlockHeight;
+use zinder_core::{BlockHeight, zip317_conventional_fee_zat};
 use zinder_proto::capabilities::EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1;
 
 use crate::consumer::coverage_codec::{
@@ -48,7 +51,7 @@ pub const CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME: MaterializedViewConsumerN
 pub const CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
-        1,
+        2,
         CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILIES,
     );
 
@@ -300,10 +303,9 @@ fn contribution_for_block(
         if facts.is_coinbase {
             continue;
         }
-        if facts.unsupported_sections.is_empty() {
-            contribution.record_fee(facts.counts.zip317_conventional_fee_zat())?;
-        } else {
-            contribution.record_unavailable()?;
+        match zip317_conventional_fee_zat(facts, block.network, block.height) {
+            Some(fee_zat) => contribution.record_fee(fee_zat)?,
+            None => contribution.record_unavailable()?,
         }
     }
     Ok(contribution)
@@ -568,10 +570,13 @@ mod tests {
                 orchard_anchor: None,
                 ironwood_value_balance_zat: None,
                 unsupported_sections,
+                explicit_fee_zat: None,
             },
         )
     }
 
+    /// Builds a Mainnet block below the fee reduction height, where ZIP 317
+    /// charges 5,000 zatoshis per logical action.
     fn block(
         height: u32,
         hash_seed: u8,
@@ -582,6 +587,7 @@ mod tests {
         let hash = block_hash(hash_seed);
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashMainnet,
                 height,
                 block_hash: hash,
                 previous_block_hash: block_hash(hash_seed.wrapping_sub(1)),

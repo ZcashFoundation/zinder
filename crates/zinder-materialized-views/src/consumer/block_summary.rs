@@ -13,8 +13,9 @@ use zinder_core::wire::{
     encode_rpc_transaction_id_hex,
 };
 use zinder_core::{
-    BlockHash, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts,
+    BlockHash, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, Network,
     TransactionFactsArtifact, TransactionPublicFacts, TransparentOutputFact,
+    zip317_conventional_fee_zat,
 };
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_DETAIL_V1, EXPLORER_BLOCK_SUMMARY_V1,
@@ -48,7 +49,7 @@ pub const BLOCK_SUMMARY_CAPABILITIES: &[&str] = &[
 pub const BLOCK_SUMMARY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         BLOCK_SUMMARY_CONSUMER_NAME,
-        1,
+        2,
         &[BLOCK_SUMMARY_COLUMN_FAMILY],
     );
 
@@ -112,15 +113,24 @@ impl BlockKeyedConsumer for BlockSummaryConsumer {
 /// The materialized view is pure: it does not parse retained raw bytes, resolve
 /// previous outputs, read a store, or consult transaction-intrinsic value
 /// balances. Transaction order in `facts` is preserved in the record.
-///
+/// `network` selects the ZIP 317 marginal fee at the block's height.
 #[must_use]
-pub fn project_block_summary_record(facts: &CanonicalBlockFacts) -> BlockSummaryRecord {
+pub fn project_block_summary_record(
+    facts: &CanonicalBlockFacts,
+    network: Network,
+) -> BlockSummaryRecord {
     let transaction_ids = facts
         .transactions
         .iter()
         .map(|transaction| encode_rpc_transaction_id_hex(transaction.public_facts.transaction_id))
         .collect();
-    let aggregates = aggregate_canonical_transaction_facts(&facts.transactions);
+    let aggregates = aggregate_canonical_transaction_facts(
+        &facts.transactions,
+        FeeSchedule {
+            network,
+            height: facts.block_header.height,
+        },
+    );
     build_block_summary_record(
         BlockSummaryInput {
             height: facts.block_header.height,
@@ -142,7 +152,13 @@ fn project_block_summary_record_from_commit_context(
         .iter()
         .map(|transaction| encode_rpc_transaction_id_hex(transaction.location.transaction_id))
         .collect();
-    let aggregates = aggregate_committed_transaction_facts(&block.transactions);
+    let aggregates = aggregate_committed_transaction_facts(
+        &block.transactions,
+        FeeSchedule {
+            network: block.network,
+            height: block.height,
+        },
+    );
     build_block_summary_record(
         BlockSummaryInput {
             height: block.height,
@@ -208,8 +224,16 @@ struct BlockFactsAggregate {
     max_zip317_conventional_fee_zat: Option<u64>,
 }
 
+/// Network and block height that select the ZIP 317 marginal fee.
+#[derive(Clone, Copy, Debug)]
+struct FeeSchedule {
+    network: Network,
+    height: BlockHeight,
+}
+
 fn aggregate_canonical_transaction_facts(
     transactions: &[CanonicalTransactionFacts],
+    schedule: FeeSchedule,
 ) -> BlockFactsAggregate {
     let mut aggregate = BlockFactsAggregate::default();
     for transaction in transactions {
@@ -217,6 +241,7 @@ fn aggregate_canonical_transaction_facts(
             &mut aggregate,
             &transaction.public_facts,
             &transaction.transparent_outputs,
+            schedule,
         );
     }
     aggregate
@@ -224,6 +249,7 @@ fn aggregate_canonical_transaction_facts(
 
 fn aggregate_committed_transaction_facts(
     transactions: &[TransactionFactsArtifact],
+    schedule: FeeSchedule,
 ) -> BlockFactsAggregate {
     let mut aggregate = BlockFactsAggregate::default();
     for transaction in transactions {
@@ -231,6 +257,7 @@ fn aggregate_committed_transaction_facts(
             &mut aggregate,
             &transaction.public_facts,
             &transaction.transparent_outputs,
+            schedule,
         );
     }
     aggregate
@@ -240,6 +267,7 @@ fn accumulate_transaction_facts(
     aggregate: &mut BlockFactsAggregate,
     public_facts: &TransactionPublicFacts,
     transparent_outputs: &[TransparentOutputFact],
+    schedule: FeeSchedule,
 ) {
     let counts = public_facts.counts;
     aggregate.sapling_output_count = aggregate
@@ -259,8 +287,12 @@ fn accumulate_transaction_facts(
         }
         return;
     }
+    let Some(conventional_fee_zat) =
+        zip317_conventional_fee_zat(public_facts, schedule.network, schedule.height)
+    else {
+        return;
+    };
     aggregate.fee_transaction_count = aggregate.fee_transaction_count.saturating_add(1);
-    let conventional_fee_zat = counts.zip317_conventional_fee_zat();
     aggregate.min_zip317_conventional_fee_zat = Some(
         aggregate
             .min_zip317_conventional_fee_zat
@@ -311,19 +343,21 @@ mod tests {
         CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
         CanonicalTransactionFacts, LockTime, PrivacyShape, TransactionComponentCounts,
         TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
-        TransactionLocation, TransactionPublicFacts, TransactionVersion,
-        TransparentAddressScriptHash, TransparentOutputFact, decode_canonical_block_replay,
-        encode_canonical_block_replay,
+        TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentLockHash,
+        TransparentOutputFact, decode_canonical_block_replay, encode_canonical_block_replay,
     };
 
     use super::{project_block_summary_record, project_block_summary_record_from_commit_context};
     use crate::consumer::{BlockCommitContext, BlockCommitInput, TransparentSpendFacts};
 
+    /// Mainnet before the fee reduction height charges 5,000 zatoshis per logical action.
+    const NETWORK: zinder_core::Network = zinder_core::Network::ZcashMainnet;
+
     #[test]
     fn canonical_facts_projection_matches_commit_context_consumer() {
         let facts = representative_block_facts();
 
-        let canonical_record = project_block_summary_record(&facts);
+        let canonical_record = project_block_summary_record(&facts, NETWORK);
         let commit_context_record =
             project_block_summary_record_from_commit_context(&block_commit_context_from(&facts));
 
@@ -356,12 +390,12 @@ mod tests {
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::CURRENT,
-        );
+        )?;
         let replay = decode_canonical_block_replay(replay_envelope.as_bytes())?;
 
         assert_eq!(
-            project_block_summary_record(replay.facts()),
-            project_block_summary_record(&facts)
+            project_block_summary_record(replay.facts(), NETWORK),
+            project_block_summary_record(&facts, NETWORK)
         );
         Ok(())
     }
@@ -381,8 +415,8 @@ mod tests {
         }
 
         assert_eq!(
-            project_block_summary_record(&baseline_facts),
-            project_block_summary_record(&changed_facts)
+            project_block_summary_record(&baseline_facts, NETWORK),
+            project_block_summary_record(&changed_facts, NETWORK)
         );
     }
 
@@ -394,7 +428,7 @@ mod tests {
             .iter()
             .map(|transaction| u64::from(transaction.public_facts.size_bytes))
             .sum::<u64>();
-        let record = project_block_summary_record(&facts);
+        let record = project_block_summary_record(&facts, NETWORK);
 
         assert_eq!(
             record
@@ -404,6 +438,44 @@ mod tests {
             Some(facts.block_header.block_size_bytes)
         );
         assert_ne!(transaction_size_sum, facts.block_header.block_size_bytes);
+    }
+
+    #[test]
+    fn version_7_coinbase_without_a_coinbase_input_is_the_whole_reward()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut facts = representative_block_facts();
+        let counts = TransactionComponentCounts {
+            transparent_input_count: 0,
+            transparent_output_count: 2,
+            ..TransactionComponentCounts::EMPTY
+        };
+        let mut coinbase = transaction_facts(0x11, true, counts, &[600_000_000]);
+        coinbase.public_facts.version = TransactionVersion::V7;
+        coinbase
+            .transparent_outputs
+            .push(TransparentOutputFact::post_quantum(
+                1, 25_000_000, 1, 1, [0x5a; 32],
+            ));
+        *facts
+            .transactions
+            .first_mut()
+            .ok_or("the block has a coinbase")? = coinbase;
+
+        let record = project_block_summary_record(&facts, NETWORK);
+
+        assert_eq!(
+            record,
+            project_block_summary_record_from_commit_context(&block_commit_context_from(&facts))
+        );
+        assert_eq!(record.fee_transaction_count, 2);
+        assert_eq!(
+            record
+                .summary
+                .as_ref()
+                .map(|summary| (summary.coinbase_reward_zat, summary.fees_collected_zat)),
+            Some((625_000_000, 60_000))
+        );
+        Ok(())
     }
 
     fn representative_block_facts() -> CanonicalBlockFacts {
@@ -497,6 +569,7 @@ mod tests {
                 },
                 is_coinbase,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[
                 seed,
@@ -516,10 +589,12 @@ mod tests {
                         u32::try_from(output_index).unwrap_or(u32::MAX),
                         *value_zat,
                         [0x51],
-                        TransparentAddressScriptHash::from_bytes([seed; 32]),
+                        TransparentLockHash::from_bytes([seed; 32]),
                     )
                 })
                 .collect(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 
@@ -546,6 +621,7 @@ mod tests {
             .collect();
         BlockCommitContext::new(
             BlockCommitInput {
+                network: NETWORK,
                 height: facts.block_header.height,
                 block_hash: facts.block_header.block_hash,
                 previous_block_hash: facts.block_header.parent_hash,

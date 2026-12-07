@@ -5,7 +5,7 @@ use thiserror::Error;
 use zinder_core::wire::{
     decode_rpc_block_hash_hex, decode_rpc_transaction_id_hex, decode_zinder_native_chain_name,
     encode_internal_transaction_id, encode_rpc_auth_digest_hex, encode_rpc_block_hash_hex,
-    encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
+    encode_rpc_transaction_id_hex, encode_transparent_lock_hash, encode_zinder_native_chain_name,
 };
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
@@ -90,29 +90,36 @@ fn chain_range_reverted_message(reverted: ChainRangeReverted) -> wallet::ChainRa
 }
 
 /// Encodes a mempool entry into the wallet protocol message.
+///
+/// An opaque entry omits `compact_transaction_data` and carries no transparent
+/// outputs or spends.
 #[must_use]
 pub fn mempool_entry_message(entry: &MempoolEntry) -> wallet::MempoolEntry {
+    let decoded = entry.decoded();
     wallet::MempoolEntry {
         transaction_id: encode_rpc_transaction_id_hex(entry.transaction_id()),
         auth_digest: entry
             .auth_digest()
             .map_or_default(encode_rpc_auth_digest_hex),
         raw_transaction_bytes: entry.raw_transaction_bytes().as_slice().into(),
-        compact_transaction_data: Some(compact_transaction_data_message(
-            entry.compact_transaction_data(),
-        )),
+        compact_transaction_data: decoded
+            .map(|decoded| compact_transaction_data_message(decoded.compact_transaction_data())),
         first_seen_unix_millis: entry.first_seen_unix_millis().value(),
         first_seen_chain_epoch: Some(chain_epoch_message(entry.first_seen_chain_epoch())),
-        transparent_outputs: entry
-            .transparent_outputs()
-            .iter()
-            .map(transparent_mempool_output_message)
-            .collect(),
-        transparent_spends: entry
-            .transparent_spends()
-            .iter()
-            .map(transparent_mempool_spend_message)
-            .collect(),
+        transparent_outputs: decoded.map_or_default(|decoded| {
+            decoded
+                .transparent_outputs()
+                .iter()
+                .map(transparent_mempool_output_message)
+                .collect()
+        }),
+        transparent_spends: decoded.map_or_default(|decoded| {
+            decoded
+                .transparent_spends()
+                .iter()
+                .map(transparent_mempool_spend_message)
+                .collect()
+        }),
     }
 }
 
@@ -461,7 +468,7 @@ fn transparent_mempool_output_message(
     transparent_output: &TransparentMempoolOutput,
 ) -> wallet::TransparentMempoolOutput {
     wallet::TransparentMempoolOutput {
-        address_script_hash: transparent_output.address_script_hash.as_bytes().into(),
+        lock_hash: encode_transparent_lock_hash(transparent_output.lock_hash).to_vec(),
         script_pub_key: transparent_output.script_pub_key.clone(),
         outpoint: Some(outpoint_message(&transparent_output.outpoint)),
         value_zat: transparent_output.value_zat,

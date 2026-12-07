@@ -141,9 +141,42 @@ async fn a_snapshot_adds_a_repeated_transaction_once() -> Result<()> {
     env.cleanup().await
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_snapshot_replaces_an_opaque_entry_it_now_decodes() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_snapshot_upgrade").await?;
+    let mut store = MembershipStore::open(&env).await?;
+    let at = UnixTimestampMillis::new(1_700_000_001_000);
+    let tip = store.tip();
+    let with_opaque = [store.opaque(1), store.entry(2)?];
+    store
+        .mempool
+        .replace_snapshot(&with_opaque, &[], at, tip)
+        .await?;
+    let anchor = store.latest_sequence().await?;
+    // A new lease term reads which live rows are opaque from the table.
+    store.mempool = store.writer.open_mempool_writer().await?;
+
+    store.replace_snapshot(&[1, 2]).await?;
+
+    assert_eq!(store.events_after(Some(anchor)).await?, [store.added(1)?]);
+    let upgraded = store.latest_sequence().await?;
+    store
+        .mempool
+        .replace_snapshot(&with_opaque, &[], at, tip)
+        .await?;
+    assert_eq!(
+        store.latest_sequence().await?,
+        upgraded,
+        "an opaque form of a decoded live transaction changes nothing"
+    );
+    assert_eq!(store.opaque_live_transactions().await?, Vec::<u8>::new());
+    env.cleanup().await
+}
+
 /// A certified mempool whose transactions are named by one-byte seeds.
 struct MembershipStore {
-    _writer: PostgresCanonicalWriter,
+    writer: PostgresCanonicalWriter,
     reader: zinder_postgres::PostgresMempoolReader,
     mempool: zinder_postgres::PostgresMempoolWriter,
     epoch: zinder_core::ChainEpoch,
@@ -154,7 +187,7 @@ impl MembershipStore {
         let (writer, reader, epoch) = open_mempool_store(env, Duration::from_secs(30)).await?;
         let mempool = writer.open_mempool_writer().await?;
         Ok(Self {
-            _writer: writer,
+            writer,
             reader: reader.mempool_reader(),
             mempool,
             epoch,
@@ -167,6 +200,18 @@ impl MembershipStore {
 
     fn entry(&self, seed: u8) -> Result<MempoolEntry> {
         make_mempool_entry(seed, 128, self.epoch)
+    }
+
+    fn opaque(&self, seed: u8) -> MempoolEntry {
+        MempoolEntry::opaque(
+            transaction(seed),
+            None,
+            RawTransactionBytes::new(vec![0xFF; 64]),
+            MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_900),
+                first_seen_chain_epoch: self.epoch,
+            },
+        )
     }
 
     fn added(&self, seed: u8) -> Result<MempoolEvent> {
@@ -213,6 +258,19 @@ impl MembershipStore {
             .snapshot_page(None, NonZeroU32::MIN, DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES)
             .await?
             .latest_sequence)
+    }
+
+    async fn opaque_live_transactions(&self) -> Result<Vec<u8>> {
+        let page = self
+            .reader
+            .snapshot_page(None, NonZeroU32::MAX, DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES)
+            .await?;
+        Ok(page
+            .entries
+            .iter()
+            .filter(|entry| entry.is_opaque())
+            .map(|entry| entry.transaction_id().as_bytes()[0])
+            .collect())
     }
 
     async fn live_transactions(&self) -> Result<Vec<u8>> {

@@ -1,7 +1,7 @@
 //! `TransparentAddressDeltas` materialized-view consumer.
 //!
 //! Materializes one row per transparent-address value event keyed by
-//! `(address_script_hash, ascending_height, in_block_position, kind, event_index)`.
+//! `(lock_hash, ascending_height, in_block_position, kind, event_index)`.
 //! The height segment is ascending, so a forward range scan serves a
 //! single-address series oldest-first with no post-fetch reversal, matching
 //! the zcashd `getaddressdeltas` order.
@@ -26,7 +26,7 @@
 //!
 //! ## Rewind correctness
 //!
-//! The primary key starts with the address script hash, so a height-prefixed
+//! The primary key starts with the address lock hash, so a height-prefixed
 //! range-delete cannot target one height across address ranges. The consumer
 //! maintains a per-height index keyed by ascending height whose value lists
 //! the `(address, in_block_position, kind, event_index)` tuples written at
@@ -36,10 +36,10 @@
 
 use prost::Message as _;
 use zinder_core::wire::{
-    WireDecodeError, encode_address_script_hash, encode_height_key_ascending,
-    encode_in_block_position,
+    WireDecodeError, encode_height_key_ascending, encode_in_block_position,
+    encode_transparent_lock_hash,
 };
-use zinder_core::{BlockHeight, TransactionId, TransparentAddressScriptHash};
+use zinder_core::{BlockHeight, TransactionId, TransparentLockHash};
 use zinder_proto::v1::explorer::TransparentAddressDeltasRecord;
 
 use crate::consumer::address_value_event::{
@@ -57,7 +57,7 @@ pub const TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILY: &str = "transparent_address_
 /// Per-height index column family.
 ///
 /// Key: 4-byte ascending block height. Value: concatenated
-/// `(address_script_hash_32 | in_block_position_4 | kind_1 | event_index_4)`
+/// `(lock_hash_32 | in_block_position_4 | kind_1 | event_index_4)`
 /// for every row the consumer wrote at that height.
 pub const TRANSPARENT_ADDRESS_DELTAS_INDEX_COLUMN_FAMILY: &str = "transparent_address_deltas_index";
 
@@ -75,7 +75,7 @@ pub const TRANSPARENT_ADDRESS_DELTAS_CONSUMER_NAME: MaterializedViewConsumerName
 pub const TRANSPARENT_ADDRESS_DELTAS_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_ADDRESS_DELTAS_CONSUMER_NAME,
-        1,
+        2,
         TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILIES,
     )
     .with_height_undo_index(TRANSPARENT_ADDRESS_DELTAS_INDEX_COLUMN_FAMILY);
@@ -112,9 +112,7 @@ const UNDO_INDEX: HeightUndoIndex<
         let (position, rest) = rest.split_at(POSITION_LEN);
         let (kind, event_index) = rest.split_at(KIND_LEN);
         TransparentAddressDeltasConsumer::key_for_event(
-            TransparentAddressScriptHash::from_bytes(
-                address.try_into().unwrap_or([0; ADDRESS_HASH_LEN]),
-            ),
+            TransparentLockHash::from_bytes(address.try_into().unwrap_or([0; ADDRESS_HASH_LEN])),
             height,
             u32::from_be_bytes(position.try_into().unwrap_or([0; POSITION_LEN])),
             kind.first().copied().unwrap_or_default(),
@@ -137,7 +135,7 @@ impl TransparentAddressDeltasConsumer {
     /// Returns the primary storage key for one value event.
     #[must_use]
     pub fn key_for_event(
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         height: BlockHeight,
         in_block_position: u32,
         kind_byte: u8,
@@ -146,7 +144,7 @@ impl TransparentAddressDeltasConsumer {
         let mut key = [0u8; TRANSPARENT_ADDRESS_DELTAS_KEY_LEN];
         let position_end = ADDRESS_HASH_LEN + HEIGHT_LEN + POSITION_LEN;
         let kind_end = position_end + KIND_LEN;
-        key[0..ADDRESS_HASH_LEN].copy_from_slice(&encode_address_script_hash(address));
+        key[0..ADDRESS_HASH_LEN].copy_from_slice(&encode_transparent_lock_hash(address));
         key[ADDRESS_HASH_LEN..ADDRESS_HASH_LEN + HEIGHT_LEN]
             .copy_from_slice(&encode_height_key_ascending(height));
         key[ADDRESS_HASH_LEN + HEIGHT_LEN..position_end]
@@ -159,10 +157,8 @@ impl TransparentAddressDeltasConsumer {
     /// Returns the address prefix (32 bytes) shared by every row for one
     /// address.
     #[must_use]
-    pub const fn key_prefix_for_address(
-        address: TransparentAddressScriptHash,
-    ) -> [u8; ADDRESS_HASH_LEN] {
-        encode_address_script_hash(address)
+    pub const fn key_prefix_for_address(address: TransparentLockHash) -> [u8; ADDRESS_HASH_LEN] {
+        encode_transparent_lock_hash(address)
     }
 
     /// Returns the transaction id one stored delta row names.
@@ -204,7 +200,7 @@ impl BlockKeyedConsumer for TransparentAddressDeltasConsumer {
             };
             let kind_byte = event.kind.storage_byte();
             let key = Self::key_for_event(
-                event.address_script_hash,
+                event.lock_hash,
                 block.height,
                 event.in_block_position,
                 kind_byte,
@@ -223,7 +219,7 @@ impl BlockKeyedConsumer for TransparentAddressDeltasConsumer {
                 TransparentAddressDeltasConsumerError::Encode(error.to_string())
             })?;
             ctx.batch.put_cf(&primary_cf, key, payload);
-            index_payload.extend_from_slice(&encode_address_script_hash(event.address_script_hash));
+            index_payload.extend_from_slice(&encode_transparent_lock_hash(event.lock_hash));
             index_payload.extend_from_slice(&encode_in_block_position(event.in_block_position));
             index_payload.push(kind_byte);
             index_payload.extend_from_slice(&encode_in_block_position(event.event_index));
@@ -343,11 +339,12 @@ mod tests {
         let mut transaction_bytes = [0x5c; 32];
         transaction_bytes[0] = 0x01;
         let transaction_id = TransactionId::from_bytes(transaction_bytes);
-        let address = TransparentAddressScriptHash::from_bytes([0x03; 32]);
+        let address = TransparentLockHash::from_bytes([0x03; 32]);
         let height = BlockHeight::new(7);
         let block_hash = BlockHash::from_bytes([0x07; 32]);
         let block = BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes([0x06; 32]),

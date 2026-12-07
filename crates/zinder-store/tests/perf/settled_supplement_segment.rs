@@ -187,11 +187,14 @@ fn build_dense_canonical_facts(block: &CompactBlockArtifact) -> CanonicalBlockFa
                 privacy_shape: PrivacyShape::ShieldedOnly,
                 is_coinbase: pos == 0,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0x33; 16]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, 0, 25_000, 0),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         })
         .collect();
     CanonicalBlockFacts {

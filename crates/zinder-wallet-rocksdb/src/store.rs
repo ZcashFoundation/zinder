@@ -22,7 +22,7 @@ use rust_rocksdb::{
     checkpoint::Checkpoint,
 };
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, Network, TransparentAddressScriptHash,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, Network, TransparentLockHash,
     TransparentOutPoint, TransparentUtxoSetCommitment, ValidatedCanonicalBlockReplay,
 };
 use zinder_store::{
@@ -872,12 +872,12 @@ impl RocksDbWalletStore {
     /// work and returned memory to at most 65,535 outputs.
     pub fn address_unspent_outputs_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressUnspentOutputsPage, RocksDbWalletError> {
         self.address_unspent_outputs_page_from_height(
-            address_script_hash,
+            lock_hash,
             BlockHeight::new(0),
             after,
             page_size,
@@ -892,19 +892,19 @@ impl RocksDbWalletStore {
     /// index scan plus one multi-get rather than one point read per output.
     pub fn address_unspent_outputs_page_from_height(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressUnspentOutputsPage, RocksDbWalletError> {
-        if after.is_some_and(|key| key.address_script_hash() != address_script_hash) {
+        if after.is_some_and(|key| key.lock_hash() != lock_hash) {
             return Err(RocksDbWalletError::ContinuationAddressMismatch {
                 index: TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
             });
         }
         let (index_keys, more_rows) =
-            self.address_unspent_index_page(address_script_hash, start_height, after, page_size)?;
-        let outputs = self.unspent_outputs_for_index_keys(address_script_hash, &index_keys)?;
+            self.address_unspent_index_page(lock_hash, start_height, after, page_size)?;
+        let outputs = self.unspent_outputs_for_index_keys(lock_hash, &index_keys)?;
         Ok(WalletAddressUnspentOutputsPage {
             outputs,
             next_page_after: if more_rows {
@@ -919,7 +919,7 @@ impl RocksDbWalletStore {
     /// the address has more rows beyond them.
     fn address_unspent_index_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
@@ -928,9 +928,8 @@ impl RocksDbWalletStore {
             &self.bounded_open,
             TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
         )?;
-        let address_prefix = address_script_hash.as_bytes();
-        let lower_bound =
-            WalletAddressUnspentOutputKey::first_at_or_after(address_script_hash, start_height);
+        let address_prefix = lock_hash.as_bytes();
+        let lower_bound = WalletAddressUnspentOutputKey::first_at_or_after(lock_hash, start_height);
         let start = after
             .as_ref()
             .map_or(lower_bound.as_bytes().as_slice(), |key| {
@@ -984,7 +983,7 @@ impl RocksDbWalletStore {
     )]
     fn unspent_outputs_for_index_keys(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         index_keys: &[WalletAddressUnspentOutputKey],
     ) -> Result<Vec<WalletUnspentOutput>, RocksDbWalletError> {
         if index_keys.is_empty() {
@@ -1015,7 +1014,7 @@ impl RocksDbWalletStore {
                         reason: "address unspent index references a missing primary output",
                     })?;
                 let output = StoredWalletUnspentOutput::decode_value(*outpoint_key, &encoded)?;
-                if output.address_script_hash != address_script_hash
+                if output.lock_hash() != lock_hash
                     || output.created_at.block_height != index_key.creation_height()
                 {
                     return Err(RocksDbWalletError::AdmissionChanged {
@@ -1047,12 +1046,12 @@ impl RocksDbWalletStore {
     /// page size bounds both work and returned memory to at most 65,535 rows.
     pub fn address_transaction_history_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         after: Option<WalletAddressTransactionKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressTransactionHistoryPage, RocksDbWalletError> {
         self.address_transaction_history_range_page(
-            address_script_hash,
+            lock_hash,
             BlockHeightRange::inclusive(BlockHeight::new(0), BlockHeight::new(u32::MAX)),
             after,
             page_size,
@@ -1067,12 +1066,12 @@ impl RocksDbWalletStore {
     )]
     pub fn address_transaction_history_range_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
         after: Option<WalletAddressTransactionKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressTransactionHistoryPage, RocksDbWalletError> {
-        if after.is_some_and(|key| key.address_script_hash() != address_script_hash) {
+        if after.is_some_and(|key| key.lock_hash() != lock_hash) {
             return Err(RocksDbWalletError::ContinuationAddressMismatch {
                 index: TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
             });
@@ -1081,11 +1080,10 @@ impl RocksDbWalletStore {
             &self.bounded_open,
             TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
         )?;
-        let address_prefix = address_script_hash.as_bytes();
+        let address_prefix = lock_hash.as_bytes();
         let lower_bound =
-            WalletAddressTransactionKey::first_at_or_after(address_script_hash, height_range.start);
-        let upper_bound =
-            WalletAddressTransactionKey::new(address_script_hash, height_range.end, u32::MAX);
+            WalletAddressTransactionKey::first_at_or_after(lock_hash, height_range.start);
+        let upper_bound = WalletAddressTransactionKey::new(lock_hash, height_range.end, u32::MAX);
         let start = after
             .as_ref()
             .map_or(lower_bound.as_bytes().as_slice(), |key| {
@@ -1160,9 +1158,9 @@ impl RocksDbWalletStore {
     /// Returns one address's current balance, with an absent row represented as zero.
     pub fn address_balance(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
     ) -> Result<u64, RocksDbWalletError> {
-        let key = address_script_hash.as_bytes();
+        let key = lock_hash.as_bytes();
         Ok(self
             .read_optional(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &key, |encoded| {
                 WalletAddressBalance::decode(&key, encoded)
@@ -3048,7 +3046,7 @@ struct AddressDerivationSorters {
 ///
 /// A missing bound leaves that end of the key space open. Both outpoint keys
 /// (leading 32-byte transaction id) and address-transaction keys (leading
-/// 32-byte address script hash) distribute uniformly across this prefix space.
+/// 32-byte lock hash) distribute uniformly across this prefix space.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HashPrefixKeyRange {
     lower: Option<[u8; 2]>,
@@ -3079,7 +3077,7 @@ impl HashPrefixKeyRange {
 /// Splits a hash-prefixed key space into `count` contiguous ranges of equal
 /// width by the keys' first two bytes, at most one range per prefix.
 ///
-/// Keys start with a cryptographic hash (`txid` or `address_script_hash`), so
+/// Keys start with a cryptographic hash (`txid` or `lock_hash`), so
 /// the ranges hold about the same number of rows.
 fn hash_prefix_key_ranges(count: NonZeroU32) -> Vec<HashPrefixKeyRange> {
     const PREFIXES: u64 = 1 << 16;
@@ -3456,7 +3454,7 @@ fn validate_address_index_and_balance_rows(
                     reason: "cold validation address-index value is not an exact u64",
                 }
             })?);
-        let address = address_key.address_script_hash();
+        let address = address_key.lock_hash();
         if current_address.is_some_and(|current| current != address) {
             validate_expected_balance(
                 &mut balance_rows,
@@ -3512,7 +3510,7 @@ fn validate_address_index_and_balance_rows(
 fn validate_expected_balance<I, Key, Value>(
     balance_rows: &mut I,
     digest: &mut WalletProjectionDigestBuilder,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     balance_zat: u64,
     balance_count: &mut u64,
 ) -> Result<(), RocksDbWalletError>
@@ -3525,7 +3523,7 @@ where
         return Ok(());
     }
     let expected = WalletAddressBalance {
-        address_script_hash,
+        lock_hash,
         balance_zat,
     };
     let (key_bytes, value_bytes) =
@@ -3707,7 +3705,7 @@ mod tests {
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
         CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, TransactionId,
-        TransparentUtxoSetCommitment,
+        TransparentInputKind, TransparentLock, TransparentUtxoSetCommitment,
     };
     use zinder_wallet_projection::{
         WalletProjectionDigest, WalletProjectionFamilyRowCounts, WalletProjectionSourcePosition,
@@ -3915,7 +3913,12 @@ mod tests {
         }
 
         fn encode_value(&self) -> Vec<u8> {
-            WalletSpentOutput::new(self.spent_at, self.input_index).encode_value()
+            WalletSpentOutput::new(
+                self.spent_at,
+                TransparentInputKind::Script,
+                self.input_index,
+            )
+            .encode_value()
         }
     }
 
@@ -4067,9 +4070,11 @@ mod tests {
         let transaction_id = TransactionId::from_bytes([transaction_byte; 32]);
         WalletUnspentOutput::new(
             TransparentOutPoint::new(transaction_id, 0),
-            TransparentAddressScriptHash::from_bytes([transaction_byte; 32]),
+            TransparentLock::Script {
+                script_pub_key: vec![0x51],
+                lock_hash: TransparentLockHash::from_bytes([transaction_byte; 32]),
+            },
             value_zat,
-            [0x51],
             WalletTransactionPosition::new(transaction_id, 0, source_position().tip),
         )
     }
@@ -4078,16 +4083,16 @@ mod tests {
         unspent: &WalletUnspentOutput,
         spent: Option<&FixtureSpentOutput>,
     ) -> Vec<WalletAddressTransaction> {
-        let mut positions = vec![(unspent.address_script_hash, unspent.created_at)];
+        let mut positions = vec![(unspent.lock_hash(), unspent.created_at)];
         if let Some(spent) = spent {
-            positions.push((spent.output.address_script_hash, spent.output.created_at));
-            positions.push((spent.output.address_script_hash, spent.spent_at));
+            positions.push((spent.output.lock_hash(), spent.output.created_at));
+            positions.push((spent.output.lock_hash(), spent.spent_at));
         }
         let mut transactions = positions
             .into_iter()
-            .map(|(address_script_hash, position)| {
+            .map(|(lock_hash, position)| {
                 let key = WalletAddressTransactionKey::new(
-                    address_script_hash,
+                    lock_hash,
                     position.block.height,
                     position.tx_index_in_block,
                 );
@@ -4165,7 +4170,7 @@ mod tests {
             network_id: network.id(),
             outpoint: unspent.outpoint,
             value_zat: unspent.value_zat,
-            script_pub_key: &unspent.script_pub_key,
+            lock: (&unspent.lock).into(),
             block_height: unspent.created_at.block.height,
         });
         let (projection_accumulator, projection_digest) =
@@ -4260,7 +4265,7 @@ mod tests {
             network_id: network.id(),
             outpoint: unspent.outpoint,
             value_zat: 0,
-            script_pub_key: &unspent.script_pub_key,
+            lock: (&unspent.lock).into(),
             block_height: unspent.created_at.block.height,
         });
         let (projection_accumulator, projection_digest) = digest.finish_with_accumulator();
@@ -4633,7 +4638,7 @@ mod tests {
                 0,
             );
             let balance = WalletAddressBalance {
-                address_script_hash: unspent.address_script_hash,
+                lock_hash: unspent.lock_hash(),
                 balance_zat: unspent.value_zat,
             };
             let mut prepared = semantic_validation_fixture(network, &unspent, &spent, balance)?;
@@ -4716,15 +4721,17 @@ mod tests {
         for (index, transaction_id) in transaction_ids.iter().copied().enumerate() {
             let index = u32::try_from(index)?;
             let address_byte = u8::try_from(index % 5 + 1)?;
-            let address = TransparentAddressScriptHash::from_bytes([address_byte; 32]);
+            let address = TransparentLockHash::from_bytes([address_byte; 32]);
             let created_at = WalletTransactionPosition::new(transaction_id, index, tip);
             let output_count = if index % 4 == 0 { 2 } else { 1 };
             for output_index in 0..output_count {
                 let output = WalletUnspentOutput::new(
                     TransparentOutPoint::new(transaction_id, output_index),
-                    address,
+                    TransparentLock::Script {
+                        script_pub_key: vec![0x51],
+                        lock_hash: address,
+                    },
                     1_000 + u64::from(index) + u64::from(output_index),
-                    [0x51],
                     created_at,
                 )?;
                 let outpoint_key = WalletOutpointKey::new(output.outpoint);
@@ -4747,7 +4754,7 @@ mod tests {
                         network_id: Network::ZcashRegtest.id(),
                         outpoint: output.outpoint,
                         value_zat: output.value_zat,
-                        script_pub_key: &output.script_pub_key,
+                        lock: (&output.lock).into(),
                         block_height: output.created_at.block.height,
                     });
                     total_value_zat += output.value_zat;
@@ -4768,7 +4775,7 @@ mod tests {
         let address_balances = balance_by_address
             .into_iter()
             .map(|(address, balance_zat)| WalletAddressBalance {
-                address_script_hash: TransparentAddressScriptHash::from_bytes(address),
+                lock_hash: TransparentLockHash::from_bytes(address),
                 balance_zat,
             })
             .collect::<Vec<_>>();
@@ -4861,7 +4868,7 @@ mod tests {
             0,
         );
         let balance = WalletAddressBalance {
-            address_script_hash: unspent.address_script_hash,
+            lock_hash: unspent.lock_hash(),
             balance_zat: unspent.value_zat,
         };
         let small = (
@@ -5454,7 +5461,7 @@ mod tests {
             let tx_index = u32::try_from(index).unwrap_or(u32::MAX);
             WalletAddressTransaction {
                 key: WalletAddressTransactionKey::new(
-                    TransparentAddressScriptHash::from_bytes(hash),
+                    TransparentLockHash::from_bytes(hash),
                     tip.height,
                     tx_index,
                 ),
@@ -5717,7 +5724,7 @@ mod tests {
             0,
         );
         let balance = WalletAddressBalance {
-            address_script_hash: unspent.address_script_hash,
+            lock_hash: unspent.lock_hash(),
             balance_zat: unspent.value_zat,
         };
         let mut prepared = semantic_validation_fixture(network, &unspent, &spent, balance)?;
@@ -5764,7 +5771,7 @@ mod tests {
             0,
         );
         let balance = WalletAddressBalance {
-            address_script_hash: unspent.address_script_hash,
+            lock_hash: unspent.lock_hash(),
             balance_zat: unspent.value_zat,
         };
         let builder = fresh_builder(
@@ -5797,10 +5804,14 @@ mod tests {
         );
         assert_eq!(
             store.find_spent_output(spent.output.outpoint)?,
-            Some(WalletSpentOutput::new(spent.spent_at, spent.input_index))
+            Some(WalletSpentOutput::new(
+                spent.spent_at,
+                TransparentInputKind::Script,
+                spent.input_index
+            ))
         );
         assert_eq!(
-            store.address_balance(unspent.address_script_hash)?,
+            store.address_balance(unspent.lock_hash())?,
             unspent.value_zat
         );
         assert_eq!(store.utxo_summary(), &evidence.utxo_summary);
@@ -5834,7 +5845,7 @@ mod tests {
             0,
         );
         let balance = WalletAddressBalance {
-            address_script_hash: unspent.address_script_hash,
+            lock_hash: unspent.lock_hash(),
             balance_zat: unspent.value_zat,
         };
         let source_path = temporary.path().join("wallet-source");
@@ -5936,7 +5947,7 @@ mod tests {
             0,
         );
         let balance = WalletAddressBalance {
-            address_script_hash: unspent.address_script_hash,
+            lock_hash: unspent.lock_hash(),
             balance_zat: unspent.value_zat,
         };
         let builder = fresh_builder(
@@ -6019,7 +6030,7 @@ mod tests {
 
         assert_eq!(store.find_unspent_output(unspent.outpoint)?, Some(unspent));
         assert_eq!(
-            store.address_balance(prepared.unspent_outputs[0].1.address_script_hash)?,
+            store.address_balance(prepared.unspent_outputs[0].1.lock_hash())?,
             0
         );
         assert_eq!(evidence.row_counts.transparent_address_balance_count, 0);
@@ -6153,7 +6164,7 @@ mod tests {
             0,
         );
         let balance = WalletAddressBalance {
-            address_script_hash: unspent.address_script_hash,
+            lock_hash: unspent.lock_hash(),
             balance_zat: unspent.value_zat,
         };
         let builder = fresh_builder(
@@ -6304,7 +6315,7 @@ mod tests {
     #[test]
     fn ready_entry_points_refuse_unsupported_schema_versions()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_version in [3_u16, 5_u16] {
+        for unsupported_version in [4_u16, 6_u16] {
             let temporary = TempDir::new()?;
             let wallet_path = temporary
                 .path()
@@ -6338,7 +6349,7 @@ mod tests {
     #[test]
     fn ready_entry_points_refuse_unsupported_value_encoding_versions()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_version in [2_u16, 4_u16] {
+        for unsupported_version in [3_u16, 5_u16] {
             let temporary = TempDir::new()?;
             let wallet_path = temporary
                 .path()
@@ -6454,7 +6465,7 @@ mod tests {
                 .db
                 .delete_cf(&family, BlockHeight::new(1).value().to_be_bytes())?;
         }
-        let address = sample_output(0x22, 12_345)?.address_script_hash;
+        let address = sample_output(0x22, 12_345)?.lock_hash();
         assert!(matches!(
             store.require_block_hash(BlockHeight::new(1)),
             Err(RocksDbWalletError::AdmissionChanged {

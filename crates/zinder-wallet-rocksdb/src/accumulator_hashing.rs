@@ -28,7 +28,7 @@ use std::{
 
 use zinder_core::{
     BlockHeight, Network, TransparentOutPoint, TransparentUtxoSetCommitment,
-    wire::UtxoSetCommitmentElement,
+    wire::{UtxoSetCommitmentElement, UtxoSetCommitmentLock},
 };
 #[cfg(test)]
 use zinder_wallet_projection::WalletUnspentOutput;
@@ -116,7 +116,7 @@ impl ConstructionAccumulators {
             network_id: self.network.id(),
             outpoint: output.outpoint,
             value_zat: output.value_zat,
-            script_pub_key: &output.script_pub_key,
+            lock: (&output.lock).into(),
             block_height: output.created_at.block.height,
         })
     }
@@ -133,17 +133,21 @@ impl ConstructionAccumulators {
         &mut self,
         element: UtxoSetCommitmentElement<'_>,
     ) -> Result<(), RocksDbWalletError> {
-        let fits_a_batch = match self.workers.as_mut() {
-            Some(workers) => workers.make_room(
-                element.script_pub_key.len(),
+        let lock_len = batched_lock_bytes(element.lock).len();
+        let batched_lock_len = u32::try_from(lock_len).ok();
+        let fits_a_batch = match (self.workers.as_mut(), batched_lock_len) {
+            (Some(workers), Some(_)) => workers.make_room(
+                lock_len,
                 BatchEntry::UnspentOutput,
                 &mut self.digest,
                 &mut self.commitment,
             )?,
-            None => false,
+            _ => false,
         };
-        if fits_a_batch && let Some(workers) = self.workers.as_mut() {
-            workers.filling.push_commitment_element(element);
+        if fits_a_batch
+            && let (Some(workers), Some(lock_len)) = (self.workers.as_mut(), batched_lock_len)
+        {
+            workers.filling.push_commitment_element(element, lock_len);
         } else {
             self.commitment.insert(&element);
         }
@@ -340,16 +344,12 @@ pub(crate) struct FinishedBranchAccumulators {
 }
 
 #[cfg(test)]
-fn utxo_element<'script>(
-    network: Network,
-    output: &WalletUnspentOutput,
-    script_pub_key: &'script [u8],
-) -> UtxoSetCommitmentElement<'script> {
+fn utxo_element(network: Network, output: &WalletUnspentOutput) -> UtxoSetCommitmentElement<'_> {
     UtxoSetCommitmentElement {
         network_id: network.id(),
         outpoint: output.outpoint,
         value_zat: output.value_zat,
-        script_pub_key,
+        lock: (&output.lock).into(),
         block_height: output.created_at.block.height,
     }
 }
@@ -594,8 +594,21 @@ struct BatchedUnspentOutput {
     outpoint: TransparentOutPoint,
     value_zat: u64,
     block_height: BlockHeight,
-    script_start: usize,
-    script_len: usize,
+    /// Format and scheme of a post-quantum lock, or `None` for a script.
+    post_quantum: Option<(u8, u8)>,
+    /// Batch bytes holding the script or the post-quantum commitment. The
+    /// 32-bit length keeps the descriptor at 64 bytes on 64-bit targets.
+    lock_start: usize,
+    lock_len: u32,
+}
+
+/// Variable-length lock bytes a batch keeps: the script of a script lock, or
+/// the commitment of a post-quantum lock.
+const fn batched_lock_bytes(lock: UtxoSetCommitmentLock<'_>) -> &[u8] {
+    match lock {
+        UtxoSetCommitmentLock::Script(script_pub_key) => script_pub_key,
+        UtxoSetCommitmentLock::PostQuantum { commitment, .. } => commitment,
+    }
 }
 
 impl RowBatch {
@@ -629,15 +642,21 @@ impl RowBatch {
         });
     }
 
-    fn push_commitment_element(&mut self, element: UtxoSetCommitmentElement<'_>) {
-        let script_start = self.bytes.len();
-        self.bytes.extend_from_slice(element.script_pub_key);
+    fn push_commitment_element(&mut self, element: UtxoSetCommitmentElement<'_>, lock_len: u32) {
+        let lock_start = self.bytes.len();
+        self.bytes
+            .extend_from_slice(batched_lock_bytes(element.lock));
+        let post_quantum = match element.lock {
+            UtxoSetCommitmentLock::Script(_) => None,
+            UtxoSetCommitmentLock::PostQuantum { format, scheme, .. } => Some((format, scheme)),
+        };
         self.unspent_outputs.push(BatchedUnspentOutput {
             outpoint: element.outpoint,
             value_zat: element.value_zat,
             block_height: element.block_height,
-            script_start,
-            script_len: element.script_pub_key.len(),
+            post_quantum,
+            lock_start,
+            lock_len,
         });
     }
 
@@ -660,12 +679,25 @@ impl RowBatch {
         }
         let mut commitment = TransparentUtxoSetCommitment::empty();
         for output in &self.unspent_outputs {
+            let lock_bytes =
+                &self.bytes[output.lock_start..output.lock_start + output.lock_len as usize];
+            let lock = match output.post_quantum {
+                None => UtxoSetCommitmentLock::Script(lock_bytes),
+                Some((format, scheme)) => UtxoSetCommitmentLock::PostQuantum {
+                    format,
+                    scheme,
+                    commitment: lock_bytes.try_into().map_err(|_| {
+                        RocksDbWalletError::AdmissionChanged {
+                            reason: "a batched post-quantum commitment is not 32 bytes",
+                        }
+                    })?,
+                },
+            };
             commitment.insert(&UtxoSetCommitmentElement {
                 network_id: network.id(),
                 outpoint: output.outpoint,
                 value_zat: output.value_zat,
-                script_pub_key: &self.bytes
-                    [output.script_start..output.script_start + output.script_len],
+                lock,
                 block_height: output.block_height,
             });
         }
@@ -680,7 +712,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use zinder_core::{BlockHash, BlockId, TransactionId, TransparentAddressScriptHash};
+    use zinder_core::{BlockHash, BlockId, TransactionId, TransparentLock, TransparentLockHash};
     use zinder_wallet_projection::WalletTransactionPosition;
 
     use super::*;
@@ -728,11 +760,24 @@ mod tests {
                     index % 7,
                     BlockId::new(height, BlockHash::from_bytes([0x22; 32])),
                 );
+                // Every fifth output is post-quantum, so batches mix both
+                // lock kinds.
+                let lock = if index % 5 == 4 {
+                    TransparentLock::PostQuantum {
+                        format: 0,
+                        scheme: u8::try_from(index % 4).unwrap_or(0),
+                        commitment: [u8::try_from(index).unwrap_or(0); 32],
+                    }
+                } else {
+                    TransparentLock::Script {
+                        script_pub_key: vec![0x76; usize::try_from(index % 40).unwrap_or(0)],
+                        lock_hash: TransparentLockHash::from_bytes([0x33; 32]),
+                    }
+                };
                 WalletUnspentOutput::new(
                     TransparentOutPoint::new(TransactionId::from_bytes(txid), index % 3),
-                    TransparentAddressScriptHash::from_bytes([0x33; 32]),
+                    lock,
                     u64::from(index) * 1_000,
-                    vec![0x76; usize::try_from(index % 40).unwrap_or(0)],
                     position,
                 )
                 .ok()
@@ -752,7 +797,7 @@ mod tests {
         }
         let mut commitment = TransparentUtxoSetCommitment::empty();
         for output in outputs {
-            commitment.insert(&utxo_element(NETWORK, output, &output.script_pub_key));
+            commitment.insert(&utxo_element(NETWORK, output));
         }
         Ok((digest, commitment))
     }

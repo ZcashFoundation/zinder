@@ -497,9 +497,9 @@ impl StrideAccumulator {
             );
         let envelope = encode_canonical_block_replay(
             facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
             zinder_core::CanonicalBlockFactsDigestVersion::V1,
-        );
+        )?;
         builder
             .try_append(envelope.reference_digest())
             .map_err(|_| {

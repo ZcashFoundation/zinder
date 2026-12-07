@@ -738,7 +738,7 @@ fn validate_row_evidence(
     if row_counts.transparent_unspent_output_count != utxo_summary.utxo_count {
         return Err(WalletProjectionContractError::ReadyUtxoCountMismatch);
     }
-    if utxo_summary.commitment.scheme() != UtxoSetCommitmentScheme::LtHash16ChaCha12 {
+    if utxo_summary.commitment.scheme() != UtxoSetCommitmentScheme::LtHash16ChaCha12Locks {
         return Err(WalletProjectionContractError::ReadyUtxoCommitmentSchemeMismatch);
     }
     Ok(())
@@ -832,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn building_control_has_exact_version_four_bytes() {
+    fn building_control_has_exact_current_version_bytes() {
         let control = sample_control(WalletProjectionBuildState::Building(
             WalletProjectionBuildPlan::new(sample_source_position(0x0a0b_0c0d).tip),
         ));
@@ -843,11 +843,11 @@ mod tests {
             hex::encode(&encoded),
             concat!(
                 "77616c6c6574",
+                "0005",
                 "0004",
-                "0003",
                 "00000003",
-                "0002",
-                "00000001",
+                "0003",
+                "00000002",
                 "0001",
                 "0001",
                 "00000064",
@@ -968,7 +968,10 @@ mod tests {
             .unwrap_or_else(|error| unreachable!("valid building control: {error}"));
 
         let schema_offset = WALLET_PROJECTION_STORE_IDENTITY.len();
-        for unsupported_schema in [3_u16, 5_u16] {
+        for unsupported_schema in [
+            WALLET_PROJECTION_SCHEMA_VERSION - 1,
+            WALLET_PROJECTION_SCHEMA_VERSION + 1,
+        ] {
             let mut wrong_schema = encoded.clone();
             wrong_schema[schema_offset..schema_offset + 2]
                 .copy_from_slice(&unsupported_schema.to_be_bytes());
@@ -984,7 +987,7 @@ mod tests {
         }
 
         let encoding_offset = schema_offset + 2;
-        for unsupported_encoding in [2_u16, 4_u16] {
+        for unsupported_encoding in [3_u16, 5_u16] {
             let mut wrong_encoding = encoded.clone();
             wrong_encoding[encoding_offset..encoding_offset + 2]
                 .copy_from_slice(&unsupported_encoding.to_be_bytes());

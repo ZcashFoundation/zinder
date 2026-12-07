@@ -9,7 +9,8 @@ use zinder_core::{
     BlockId, MempoolEntry, MempoolEvictionReason, Network, TransactionId, UnixTimestampMillis,
 };
 use zinder_store::{
-    MempoolEvent, MempoolEventEnvelope, encode_mempool_entry, encode_mempool_event_envelope,
+    MempoolEvent, MempoolEventEnvelope, decode_mempool_entry, encode_mempool_entry,
+    encode_mempool_event_envelope,
 };
 
 use crate::PostgresStoreError;
@@ -20,7 +21,8 @@ use zinder_store::ArtifactFamily;
 /// One mempool write batch against `mempool_writer_state`, `mempool_tx`, and `mempool_event`.
 #[derive(Clone, Debug)]
 pub struct PostgresMempoolDelta {
-    /// Additions of transactions that are not yet live.
+    /// Additions of transactions that are not yet live. A decoded addition also
+    /// replaces a live opaque entry for the same transaction.
     pub added: Vec<(MempoolEntry, UnixTimestampMillis)>,
     /// Evictions/expirations removing active entries.
     pub invalidated: Vec<(
@@ -93,6 +95,10 @@ pub struct PostgresMempoolWriter {
     snapshot_epoch: u64,
     latest_sequence: u64,
     oldest_retained_sequence: u64,
+    /// Live transactions whose `mempool_tx` row holds an opaque entry. The fenced lease makes
+    /// this writer the only one that changes the table, so the set changes only after a
+    /// committed write.
+    opaque_live: BTreeSet<TransactionId>,
 }
 
 impl PostgresMempoolWriter {
@@ -109,7 +115,7 @@ impl PostgresMempoolWriter {
         let network_name = zinder_core::wire::encode_zinder_native_chain_name(network).to_owned();
         let owner_for_txn = writer_identity.clone();
 
-        let (writer_term, snapshot_epoch, latest_sequence, oldest_retained_sequence) = pool
+        let ((writer_term, snapshot_epoch, latest_sequence, oldest_retained_sequence), opaque_live) = pool
             .with_write_transaction("acquiring mempool_writer_state lease", move |txn| Box::pin(async move {
                 crate::writer::verify_and_renew_fence_txn(
                     &txn, &schema, &owner_for_txn, canonical_term, lease_ttl,
@@ -157,7 +163,8 @@ impl PostgresMempoolWriter {
                 let epoch = i64_to_u64(row.get(1), ArtifactFamily::MempoolEvent, "snapshot_epoch")?;
                 let latest = i64_to_u64(row.get(2), ArtifactFamily::MempoolEvent, "latest_sequence")?;
                 let oldest = i64_to_u64(row.get(3), ArtifactFamily::MempoolEvent, "oldest_retained_sequence")?;
-                Ok((txn, (term, epoch, latest, oldest)))
+                let opaque_live = read_opaque_transaction_ids_txn(&txn, &schema).await?;
+                Ok((txn, ((term, epoch, latest, oldest), opaque_live)))
             }))
             .await?;
 
@@ -171,6 +178,7 @@ impl PostgresMempoolWriter {
             snapshot_epoch,
             latest_sequence,
             oldest_retained_sequence,
+            opaque_live,
         })
     }
 
@@ -181,8 +189,10 @@ impl PostgresMempoolWriter {
     /// the removals the source reported while the snapshot loaded, or an `Invalidated` event
     /// with an unknown reason when the source reported none. Each listed transaction that is
     /// not live gets an `Added` event. Transactions that stay live keep their rows and get no
-    /// event, and a transaction the snapshot lists twice is added once. Retained events stay
-    /// readable, so a client following the log from an earlier snapshot stays in sync.
+    /// event, unless the snapshot decodes a transaction whose live entry is opaque: its row is
+    /// replaced with the decoded entry and gets one `Added` event. A transaction the snapshot
+    /// lists twice is added once. Retained events stay readable, so a client following the log
+    /// from an earlier snapshot stays in sync.
     pub async fn replace_snapshot(
         &mut self,
         entries: &[MempoolEntry],
@@ -196,7 +206,7 @@ impl PostgresMempoolWriter {
         let snapshot = entries.to_vec();
         let reported_removals = reported_removals.to_vec();
         let encoder = self.event_encoder();
-        let latest_sequence = self.latest_sequence;
+        let log = MempoolRowChanges::after(self.latest_sequence, self.opaque_live.clone());
         let schema = self.pool.schema_name().to_owned();
         let ttl_secs = self.lease_ttl.as_secs_f64().max(1.0);
         let term_i64 = u64_to_i64(self.writer_term, "writer_term")?;
@@ -204,7 +214,7 @@ impl PostgresMempoolWriter {
         let next_epoch_i64 = u64_to_i64(next_epoch, "snapshot_epoch")?;
         let expected_term = self.writer_term;
 
-        let new_latest = self
+        let changes = self
             .pool
             .with_write_transaction("replacing postgres mempool snapshot", move |txn| {
                 Box::pin(async move {
@@ -218,7 +228,7 @@ impl PostgresMempoolWriter {
                     let live = read_live_transaction_ids_txn(&txn, &schema, None).await?;
                     let changes = snapshot_changes(
                         encoder,
-                        latest_sequence,
+                        log,
                         &live,
                         (&snapshot, &reported_removals),
                         observed_at,
@@ -248,13 +258,14 @@ impl PostgresMempoolWriter {
                     .map_err(|err| {
                         PostgresStoreError::sql("advancing mempool_writer_state snapshot", &err)
                     })?;
-                    Ok((txn, changes.latest_sequence))
+                    Ok((txn, changes))
                 })
             })
             .await?;
 
         self.snapshot_epoch = next_epoch;
-        self.latest_sequence = new_latest;
+        self.latest_sequence = changes.latest_sequence;
+        self.opaque_live = changes.opaque_live;
         Ok(())
     }
 
@@ -289,7 +300,8 @@ impl PostgresMempoolWriter {
     ///
     /// Removals apply first, then additions. As in the `rocksdb` live index, a removal of a
     /// transaction that is not live and an addition of one that is already live change
-    /// nothing and append no event.
+    /// nothing and append no event, except that a decoded addition replaces a live opaque
+    /// entry and appends one `Added` event.
     pub async fn apply_delta(
         &mut self,
         delta: &PostgresMempoolDelta,
@@ -301,7 +313,7 @@ impl PostgresMempoolWriter {
 
         let delta = delta.clone();
         let encoder = self.event_encoder();
-        let latest_sequence = self.latest_sequence;
+        let log = MempoolRowChanges::after(self.latest_sequence, self.opaque_live.clone());
         let oldest_retained_sequence = self.oldest_retained_sequence;
         let snapshot_epoch = self.snapshot_epoch;
         let schema = self.pool.schema_name().to_owned();
@@ -324,7 +336,7 @@ impl PostgresMempoolWriter {
                     let mentioned = delta.transaction_ids();
                     let live =
                         read_live_transaction_ids_txn(&txn, &schema, Some(&mentioned)).await?;
-                    let changes = delta_changes(encoder, latest_sequence, live, &delta)?;
+                    let changes = delta_changes(encoder, log, live, &delta)?;
                     if changes.envelopes.is_empty() {
                         return Ok((txn, None));
                     }
@@ -356,15 +368,16 @@ impl PostgresMempoolWriter {
                         },
                     )
                     .await?;
-                    Ok((txn, Some(advanced)))
+                    Ok((txn, Some((advanced, changes.opaque_live))))
                 })
             })
             .await?;
 
-        if let Some(advanced) = applied {
+        if let Some((advanced, opaque_live)) = applied {
             self.latest_sequence = advanced.latest_sequence;
             self.oldest_retained_sequence = advanced.oldest_retained_sequence;
             self.snapshot_epoch = advanced.snapshot_epoch;
+            self.opaque_live = opaque_live;
         }
         Ok(())
     }
@@ -469,21 +482,24 @@ impl MempoolEventEncoder {
     }
 }
 
-/// Events one mempool write appends, with the `mempool_tx` rows they remove and insert.
+/// Events one mempool write appends, with the `mempool_tx` rows they remove and insert and
+/// the live transactions whose rows hold an opaque entry afterwards.
 struct MempoolRowChanges {
     latest_sequence: u64,
     removals: Vec<[u8; 32]>,
     additions: Vec<([u8; 32], i64, Vec<u8>)>,
     envelopes: Vec<(i64, Vec<u8>)>,
+    opaque_live: BTreeSet<TransactionId>,
 }
 
 impl MempoolRowChanges {
-    const fn after(latest_sequence: u64) -> Self {
+    const fn after(latest_sequence: u64, opaque_live: BTreeSet<TransactionId>) -> Self {
         Self {
             latest_sequence,
             removals: Vec::new(),
             additions: Vec::new(),
             envelopes: Vec::new(),
+            opaque_live,
         }
     }
 
@@ -496,7 +512,29 @@ impl MempoolRowChanges {
         let transaction_id = event.transaction_id();
         self.append(encoder, transaction_id, observed_at, event)?;
         self.removals.push(transaction_id.as_bytes());
+        self.opaque_live.remove(&transaction_id);
         Ok(())
+    }
+
+    /// Returns whether `entry` decodes a transaction whose live row holds an opaque entry.
+    fn upgrades_opaque(&self, entry: &MempoolEntry) -> bool {
+        !entry.is_opaque() && self.opaque_live.contains(&entry.transaction_id())
+    }
+
+    /// Replaces a live opaque row with the decoded `entry`, appending only its `Added` event.
+    fn upgrade_opaque(
+        &mut self,
+        encoder: MempoolEventEncoder,
+        entry: &MempoolEntry,
+        observed_at: UnixTimestampMillis,
+    ) -> Result<(), PostgresStoreError> {
+        let transaction_id = entry.transaction_id().as_bytes();
+        // The opaque row may be one this write inserts, and `mempool_tx` holds one row per
+        // transaction.
+        self.additions
+            .retain(|(added_transaction_id, _, _)| *added_transaction_id != transaction_id);
+        self.removals.push(transaction_id);
+        self.add(encoder, entry, observed_at)
     }
 
     fn add(
@@ -519,6 +557,11 @@ impl MempoolRowChanges {
             sequence,
             encode_mempool_entry(entry),
         ));
+        if entry.is_opaque() {
+            self.opaque_live.insert(transaction_id);
+        } else {
+            self.opaque_live.remove(&transaction_id);
+        }
         Ok(())
     }
 
@@ -541,7 +584,7 @@ impl MempoolRowChanges {
 /// Membership changes from the live rows to a complete node snapshot.
 fn snapshot_changes(
     encoder: MempoolEventEncoder,
-    latest_sequence: u64,
+    mut changes: MempoolRowChanges,
     live: &BTreeSet<TransactionId>,
     (snapshot, reported_removals): (
         &[MempoolEntry],
@@ -556,7 +599,6 @@ fn snapshot_changes(
             .iter()
             .map(|removal| (removal.0.transaction_id(), removal))
             .collect();
-    let mut changes = MempoolRowChanges::after(latest_sequence);
     for transaction_id in live.difference(&listed) {
         let (event, removed_at) = reported.get(transaction_id).map_or_else(
             || {
@@ -572,11 +614,16 @@ fn snapshot_changes(
         );
         changes.remove(encoder, event, removed_at)?;
     }
-    let mut added = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for entry in snapshot {
         let transaction_id = entry.transaction_id();
-        if !live.contains(&transaction_id) && added.insert(transaction_id) {
+        if !seen.insert(transaction_id) {
+            continue;
+        }
+        if !live.contains(&transaction_id) {
             changes.add(encoder, entry, observed_at)?;
+        } else if changes.upgrades_opaque(entry) {
+            changes.upgrade_opaque(encoder, entry, observed_at)?;
         }
     }
     Ok(changes)
@@ -585,11 +632,10 @@ fn snapshot_changes(
 /// Membership changes a delta makes to the live rows it names.
 fn delta_changes(
     encoder: MempoolEventEncoder,
-    latest_sequence: u64,
+    mut changes: MempoolRowChanges,
     mut live: BTreeSet<TransactionId>,
     delta: &PostgresMempoolDelta,
 ) -> Result<MempoolRowChanges, PostgresStoreError> {
-    let mut changes = MempoolRowChanges::after(latest_sequence);
     for (transaction_id, reason, observed_at) in &delta.invalidated {
         if live.remove(transaction_id) {
             changes.remove(
@@ -618,6 +664,8 @@ fn delta_changes(
     for (entry, observed_at) in &delta.added {
         if live.insert(entry.transaction_id()) {
             changes.add(encoder, entry, *observed_at)?;
+        } else if changes.upgrades_opaque(entry) {
+            changes.upgrade_opaque(encoder, entry, *observed_at)?;
         }
     }
     Ok(changes)
@@ -675,6 +723,27 @@ async fn read_live_transaction_ids_txn(
             .map(TransactionId::from_bytes)
         })
         .collect()
+}
+
+/// Reads the live transactions whose `mempool_tx` row holds an opaque entry.
+async fn read_opaque_transaction_ids_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<BTreeSet<TransactionId>, PostgresStoreError> {
+    let rows = txn
+        .query_typed(&format!("SELECT entry_bytes FROM {schema}.mempool_tx"), &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading live mempool_tx entries", &err))?;
+    let mut opaque = BTreeSet::new();
+    for row in &rows {
+        let entry = decode_mempool_entry(row.get::<_, &[u8]>(0)).map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
+        })?;
+        if entry.is_opaque() {
+            opaque.insert(entry.transaction_id());
+        }
+    }
+    Ok(opaque)
 }
 
 #[derive(Clone, Copy)]

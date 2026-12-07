@@ -19,14 +19,12 @@ use zinder_core::{
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
     CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput,
-    CompactTransparentOutput, ConsensusBranchId, LockTime, Network, PrivacyShape,
+    CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, Network, PrivacyShape,
     SerializedBytesDigest, TransactionComponentCounts, TransactionId,
     TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-    UnsupportedSection, Wtxid,
-    wire::{
-        encode_address_script_hash, encode_internal_block_hash, encode_internal_transaction_id,
-    },
+    TransparentInputFact, TransparentLock, TransparentLockHash, TransparentOutPoint,
+    TransparentOutputFact, UnsupportedSection, Wtxid,
+    wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock};
 
@@ -47,7 +45,7 @@ use super::{
     section::{
         BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
         CanonicalTransactionSupplement, CompactTransparentSupplementTx, SupplementShieldedAnchors,
-        SupplementTxFeeAndBurn, decode_block_record, encode_block_record,
+        SupplementTxFeeAndBurn, Version7TransactionFacts, decode_block_record, encode_block_record,
         transparent_supplement_from_compact,
     },
     splice_compact_block_wire, validate_indices,
@@ -434,11 +432,10 @@ fn derive_test_outputs(tx: &CompactTransaction) -> Vec<TransparentOutputFact> {
         .iter()
         .enumerate()
         .map(|(idx, tx_out)| {
-            TransparentOutputFact::new(
+            TransparentOutputFact::script(
                 u32::try_from(idx).unwrap_or(0),
                 tx_out.value_zat,
                 tx_out.script_pub_key.clone(),
-                TransparentAddressScriptHash::of_script_pub_key(&tx_out.script_pub_key),
             )
         })
         .collect()
@@ -472,11 +469,14 @@ fn make_tx_facts(
             privacy_shape,
             is_coinbase: pos == 0,
             unsupported_sections: vec![UnsupportedSection::FutureShieldedProtocol],
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0x33; 16]),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, -10, 50_000, 0),
         transparent_inputs,
         transparent_outputs,
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     }
 }
 
@@ -1422,6 +1422,33 @@ fn append_block_tlv(base_row: &[u8], ext_tag: u16, ext_payload: &[u8]) -> TestOu
     out.extend_from_slice(&ext_tag.to_be_bytes());
     out.extend_from_slice(&u32::try_from(ext_payload.len())?.to_be_bytes());
     out.extend_from_slice(ext_payload);
+    let new_tag2_len = u32::try_from(usize::try_from(tag2_len)? + 6 + ext_payload.len())?;
+    out[tag2_hdr_off + 5..tag2_hdr_off + 9].copy_from_slice(&new_tag2_len.to_be_bytes());
+    Ok(out)
+}
+
+/// Gives the last Tag 2 transaction of `base_row` the extension TLV
+/// `ext_tag`, when neither that transaction nor the block has one yet.
+fn append_last_transaction_tlv(
+    base_row: &[u8],
+    ext_tag: u16,
+    ext_payload: &[u8],
+) -> TestOutcome<Vec<u8>> {
+    let env_hdr_len = 74;
+    let tag1_len = u32::from_be_bytes(base_row[env_hdr_len + 5..env_hdr_len + 9].try_into()?);
+    let tag2_hdr_off = env_hdr_len + 9 + usize::try_from(tag1_len)?;
+    let tag2_len = u32::from_be_bytes(base_row[tag2_hdr_off + 5..tag2_hdr_off + 9].try_into()?);
+    // The row ends with the last transaction's TLV count, then the block's.
+    let counts_at = base_row.len().checked_sub(4).ok_or("row is too short")?;
+    if base_row[counts_at..] != [0, 0, 0, 0] {
+        return Err("the last transaction or the block already has an extension TLV".into());
+    }
+    let mut out = base_row[..counts_at].to_vec();
+    out.extend_from_slice(&1_u16.to_be_bytes());
+    out.extend_from_slice(&ext_tag.to_be_bytes());
+    out.extend_from_slice(&u32::try_from(ext_payload.len())?.to_be_bytes());
+    out.extend_from_slice(ext_payload);
+    out.extend_from_slice(&0_u16.to_be_bytes());
     let new_tag2_len = u32::try_from(usize::try_from(tag2_len)? + 6 + ext_payload.len())?;
     out[tag2_hdr_off + 5..tag2_hdr_off + 9].copy_from_slice(&new_tag2_len.to_be_bytes());
     Ok(out)
@@ -3325,7 +3352,7 @@ fn synthetic_tx_facts_with_scripts(
         .enumerate()
         .map(|(idx, &len)| {
             let script = vec![0x51_u8.wrapping_add(pos); len];
-            let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+            let script_hash = TransparentLockHash::of_script_pub_key(&script);
             TransparentOutputFact::new(u32::try_from(idx).unwrap_or(0), 10_000, script, script_hash)
         })
         .collect();
@@ -3346,11 +3373,14 @@ fn synthetic_tx_facts_with_scripts(
             privacy_shape: PrivacyShape::Mixed,
             is_coinbase: false,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[pos; 8]),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
         transparent_inputs,
         transparent_outputs,
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     }
 }
 
@@ -3920,6 +3950,7 @@ fn expected_public_facts_len(facts: &TransactionPublicFacts) -> usize {
         | TransactionVersion::V4
         | TransactionVersion::V5
         | TransactionVersion::V6 => 1,
+        TransactionVersion::V7 => 2 + usize::from(facts.explicit_fee_zat.is_some()) * 8,
         TransactionVersion::Unsupported {
             version_group_id, ..
         } => 5 + usize::from(version_group_id.is_some()) * 4,
@@ -4143,11 +4174,10 @@ fn build_divergent_sentinel_and_hash_block(
         TransparentOutPoint::COINBASE_SENTINEL,
     )];
     facts.transactions[1].transparent_inputs[0].input_index = 4;
-    facts.transactions[1].transparent_outputs = vec![TransparentOutputFact::new(
+    facts.transactions[1].transparent_outputs = vec![TransparentOutputFact::script(
         9,
         75_000,
         vec![0x76, 0xa9, 0x14, 0x82, 0x88, 0xac],
-        TransparentAddressScriptHash::from_bytes([0x72; 32]),
     )];
     Ok((block, facts))
 }
@@ -4176,12 +4206,8 @@ fn build_divergent_omitted_and_cleared_block(
         0,
         TransparentOutPoint::new(det_txid(86), 2),
     )];
-    facts.transactions[0].transparent_outputs = vec![TransparentOutputFact::new(
-        0,
-        90_000,
-        vec![0x51],
-        TransparentAddressScriptHash::of_script_pub_key(&[0x51]),
-    )];
+    facts.transactions[0].transparent_outputs =
+        vec![TransparentOutputFact::script(0, 90_000, vec![0x51])];
     facts.transactions[1].transparent_inputs.clear();
     facts.transactions[1].transparent_outputs.clear();
     Ok((block, facts))
@@ -4262,7 +4288,285 @@ fn divergent_blocks_roundtrip_canonical_facts_via_explicit_tlv() -> TestOutcome 
     Ok(())
 }
 
-fn build_valid_explicit_tlv_payload(script_hash: TransparentAddressScriptHash) -> Vec<u8> {
+fn build_version_7_block(height: u32) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+    let coinbase = CompactTransaction {
+        index: 0,
+        transaction_id: det_txid(90),
+        data: CompactTransactionData {
+            fee_zat: None,
+            transparent_outputs: vec![t_out(312_500_000, 0x91)],
+            ..CompactTransactionData::default()
+        },
+    };
+    let post_quantum_spend = CompactTransaction {
+        index: 1,
+        transaction_id: det_txid(91),
+        data: CompactTransactionData {
+            fee_zat: Some(21_200),
+            transparent_outputs: vec![t_out(40_000, 0x92)],
+            ..CompactTransactionData::default()
+        },
+    };
+    let block = CompactBlockArtifact::new(
+        BlockId::new(BlockHeight::new(height), det_block_hash(height)),
+        det_block_hash(height - 1),
+        1_735_000_000 + height,
+        vec![coinbase, post_quantum_spend],
+        make_meta(height),
+    )?;
+    let mut facts = make_canonical_facts(&block);
+    for tx in &mut facts.transactions {
+        tx.public_facts.version = TransactionVersion::V7;
+        tx.public_facts.consensus_branch_id = Some(ConsensusBranchId::new(0x42E1_3092));
+    }
+    facts.transactions[0].lockbox_deposits = vec![LockboxDeposit::new(0, 12_500_000)];
+    let spend = &mut facts.transactions[1];
+    spend.public_facts.explicit_fee_zat = Some(21_200);
+    spend.post_quantum_inputs = vec![TransparentInputFact::new(
+        0,
+        TransparentOutPoint::new(det_txid(89), 1),
+    )];
+    spend
+        .transparent_outputs
+        .push(TransparentOutputFact::post_quantum(
+            1, 9_000, 1, 1, [0x93; 32],
+        ));
+    Ok((block, facts))
+}
+
+#[test]
+fn version_7_blocks_roundtrip_post_quantum_facts_and_explicit_fees() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let (block, facts) = build_version_7_block(1_400)?;
+    let seg_path = dir.path().join("version7.zstsup01");
+    let mut writer = SettledSupplementSegmentWriter::create(
+        &seg_path,
+        SupplementSegmentIdentity::span(
+            Network::ZcashRegtest,
+            1,
+            block.height(),
+            BlockId::new(block.height(), block.block_hash()),
+        ),
+        SettledSupplementSegmentWriteOptions {
+            codec: SupplementCompressionCodec::Zstd,
+            chunk_blocks: 1,
+        },
+    )?;
+    writer.push(&block, Some(&facts))?;
+    let seg_id = writer.finish()?;
+    let reader = SettledSupplementSegmentReader::open(
+        &seg_path,
+        &seg_id,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?;
+
+    let record = reader.read_block(block.height())?;
+    let meta = record
+        .canonical_metadata
+        .as_ref()
+        .ok_or("missing version 7 tag2")?;
+    assert!(meta.transactions[0].explicit_transparent_facts.is_none());
+    assert_eq!(
+        meta.transactions[0]
+            .version_7_facts
+            .as_ref()
+            .map(|facts| facts.lockbox_deposits.clone()),
+        Some(vec![LockboxDeposit::new(0, 12_500_000)])
+    );
+    assert!(meta.transactions[1].explicit_transparent_facts.is_some());
+    assert_eq!(
+        meta.transactions[1].public_facts.explicit_fee_zat,
+        Some(21_200)
+    );
+    let reconstructed = reconstruct_canonical_block_facts(facts.block_header.clone(), &record)?;
+    assert_eq!(reconstructed, facts);
+    Ok(())
+}
+
+fn version_7_test_record(
+    block: &CompactBlockArtifact,
+    facts: &CanonicalBlockFacts,
+) -> TestOutcome<(BlockEnvelopeIdentity, BlockSupplementRecord)> {
+    let env = BlockEnvelopeIdentity {
+        height: block.height(),
+        block_hash_wire: encode_internal_block_hash(block.block_hash()),
+        prev_hash_wire: encode_internal_block_hash(block.previous_block_hash()),
+        block_time: block.time(),
+    };
+    let record = BlockSupplementRecord {
+        transparent_transactions: transparent_supplement_from_compact(block),
+        canonical_metadata: Some(CanonicalBlockSupplement::from_canonical_facts(
+            facts,
+            Some(block),
+        )?),
+    };
+    Ok((env, record))
+}
+
+fn encode_refusal(
+    env: BlockEnvelopeIdentity,
+    record: &BlockSupplementRecord,
+) -> TestOutcome<String> {
+    let Err(error) = encode_block_record(env, record) else {
+        return Err("an inconsistent version 7 shape encoded".into());
+    };
+    Ok(error.to_string())
+}
+
+#[test]
+fn version_7_facts_on_an_earlier_transaction_version_are_refused() -> TestOutcome {
+    let (block, mut facts) = build_version_7_block(1_401)?;
+
+    // Lockbox deposits on a version 5 coinbase.
+    facts.transactions[0].public_facts.version = TransactionVersion::V5;
+    let (env, record) = version_7_test_record(&block, &facts)?;
+    let error = encode_refusal(env, &record)?;
+    assert!(
+        error.contains("version 7 facts belong to an earlier transaction version"),
+        "{error}"
+    );
+
+    // A post-quantum output, then a post-quantum input, then an explicit
+    // fee, on a version 6 spend.
+    facts.transactions[0].public_facts.version = TransactionVersion::V7;
+    facts.transactions[1].public_facts.version = TransactionVersion::V6;
+    let (env, record) = version_7_test_record(&block, &facts)?;
+    let error = encode_refusal(env, &record)?;
+    assert!(
+        error.contains("post-quantum output belongs to an earlier transaction version"),
+        "{error}"
+    );
+    facts.transactions[1]
+        .transparent_outputs
+        .retain(|output| matches!(output.lock, TransparentLock::Script { .. }));
+    let (env, record) = version_7_test_record(&block, &facts)?;
+    let error = encode_refusal(env, &record)?;
+    assert!(
+        error.contains("version 7 facts belong to an earlier transaction version"),
+        "{error}"
+    );
+    facts.transactions[1].post_quantum_inputs = Vec::new();
+    let (env, record) = version_7_test_record(&block, &facts)?;
+    let error = encode_refusal(env, &record)?;
+    assert!(
+        error.contains("explicit fee requires a version 7 transaction"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_version_7_facts_are_never_encoded() -> TestOutcome {
+    let (block, facts) = build_version_7_block(1_402)?;
+    let (env, mut record) = version_7_test_record(&block, &facts)?;
+    let transaction = record
+        .canonical_metadata
+        .as_mut()
+        .and_then(|meta| meta.transactions.first_mut())
+        .ok_or("version 7 record has no canonical transaction")?;
+    transaction.version_7_facts = Some(Version7TransactionFacts {
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
+    });
+    let error = encode_refusal(env, &record)?;
+    assert!(
+        error.contains("hold no post-quantum input or lockbox deposit"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// Reads height `height` of a one-row segment whose last transaction gains
+/// the extension TLV `ext_tag` with `ext_payload`.
+fn read_block_with_appended_tlv(
+    dir: &TempDir,
+    block: &CompactBlockArtifact,
+    row_bytes: &[u8],
+    ext_tag: u16,
+    ext_payload: &[u8],
+) -> TestOutcome<Result<BlockSupplementRecord, SettledSupplementSegmentError>> {
+    let row = append_last_transaction_tlv(row_bytes, ext_tag, ext_payload)?;
+    let (segment, identity) = rebuild_single_row_segment(block, &row)?;
+    let path = dir.path().join(format!("tlv_{ext_tag:04x}.zstsup01"));
+    fs::write(&path, &segment)?;
+    let reader = SettledSupplementSegmentReader::open(
+        &path,
+        &identity,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?;
+    Ok(reader.read_block(block.height()))
+}
+
+#[test]
+fn version_7_only_tlvs_on_an_earlier_transaction_fail_decoding() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let block = shielded_only_block(83)?;
+    let facts = make_canonical_facts(&block);
+    assert!(
+        facts
+            .transactions
+            .iter()
+            .all(|transaction| transaction.public_facts.version != TransactionVersion::V7)
+    );
+    let record = BlockSupplementRecord {
+        transparent_transactions: Vec::new(),
+        canonical_metadata: Some(CanonicalBlockSupplement::from_canonical_facts(
+            &facts,
+            Some(&block),
+        )?),
+    };
+    let (bytes, _id) = build_synthetic_segment_bytes(
+        83,
+        &[(block.clone(), record)],
+        SupplementCompressionCodec::None,
+        16,
+    )?;
+    let header = SegmentHeader::decode_unchecked(bytes[..HEADER_LEN].try_into()?)?;
+    let row_bytes = bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?].to_vec();
+
+    // Explicit transparent facts version 2: no inputs and one post-quantum
+    // output.
+    let mut post_quantum_output = vec![2];
+    post_quantum_output.extend_from_slice(&0_u32.to_be_bytes());
+    post_quantum_output.extend_from_slice(&1_u32.to_be_bytes());
+    post_quantum_output.extend_from_slice(&0_u32.to_be_bytes());
+    post_quantum_output.extend_from_slice(&9_000_u64.to_be_bytes());
+    post_quantum_output.extend_from_slice(&[1, 1, 1]);
+    post_quantum_output.extend_from_slice(&[0x5a; 32]);
+    // Version 7 facts version 1: no post-quantum inputs and one deposit.
+    let mut lockbox_deposit = vec![1];
+    lockbox_deposit.extend_from_slice(&0_u32.to_be_bytes());
+    lockbox_deposit.extend_from_slice(&1_u32.to_be_bytes());
+    lockbox_deposit.extend_from_slice(&0_u32.to_be_bytes());
+    lockbox_deposit.extend_from_slice(&12_500_000_u64.to_be_bytes());
+
+    for (ext_tag, ext_payload, expected) in [
+        (
+            0x0001,
+            post_quantum_output,
+            "post-quantum output belongs to an earlier transaction version",
+        ),
+        (
+            0x0002,
+            lockbox_deposit,
+            "version 7 facts belong to an earlier transaction version",
+        ),
+    ] {
+        let decoded =
+            read_block_with_appended_tlv(&dir, &block, &row_bytes, ext_tag, &ext_payload)?;
+        assert!(
+            matches!(
+                &decoded,
+                Err(SettledSupplementSegmentError::PayloadIntegrity(reason))
+                    if reason.contains(expected)
+            ),
+            "{decoded:?}"
+        );
+    }
+    Ok(())
+}
+
+fn build_valid_explicit_tlv_payload(stored_script_digest: [u8; 32]) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.push(1);
     payload.extend_from_slice(&1_u32.to_be_bytes());
@@ -4280,7 +4584,7 @@ fn build_valid_explicit_tlv_payload(script_hash: TransparentAddressScriptHash) -
     payload.extend_from_slice(&50_000_u64.to_be_bytes());
     payload.extend_from_slice(&3_u32.to_be_bytes());
     payload.extend_from_slice(&[0x76, 0xa9, 0x14]);
-    payload.extend_from_slice(&encode_address_script_hash(script_hash));
+    payload.extend_from_slice(&stored_script_digest);
     payload
 }
 
@@ -4357,8 +4661,9 @@ fn tag2_explicit_transparent_tlv_rejects_malformed_truncated_trailing_and_duplic
     let header = SegmentHeader::decode_unchecked(seg_bytes[..HEADER_LEN].try_into()?)?;
     let base_row = seg_bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?].to_vec();
 
-    let custom_hash = TransparentAddressScriptHash::from_bytes([0xAB; 32]);
-    let valid_tlv = build_valid_explicit_tlv_payload(custom_hash);
+    // The stored script digest is a format field: the decoded lock hash is
+    // derived from the script whatever the field holds.
+    let valid_tlv = build_valid_explicit_tlv_payload([0xAB; 32]);
     let with_opt_row =
         replace_single_tx_ext_tlvs(&base_row, &[(0x0001, &valid_tlv), (0x8002, &[0xCA, 0xFE])])?;
     let valid_rec = read_single_row_block(dir.path(), "valid_opt", &block, &with_opt_row)??;
@@ -4370,11 +4675,10 @@ fn tag2_explicit_transparent_tlv_rejects_malformed_truncated_trailing_and_duplic
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            transparent_outputs: vec![TransparentOutputFact::new(
+            transparent_outputs: vec![TransparentOutputFact::script(
                 2,
                 50_000,
                 vec![0x76, 0xa9, 0x14],
-                custom_hash,
             )],
         })
     );

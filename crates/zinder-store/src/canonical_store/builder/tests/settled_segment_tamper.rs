@@ -110,7 +110,7 @@ fn sealed_chain()
             hash,
             parent,
             height.to_be_bytes().to_vec(),
-        );
+        )?;
         if height == TIP_HEIGHT || height.is_multiple_of(crate::TREE_STATE_CHECKPOINT_STRIDE) {
             add_tree_state_checkpoint(&mut block)?;
         }

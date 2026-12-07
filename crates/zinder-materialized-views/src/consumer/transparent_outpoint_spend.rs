@@ -11,7 +11,10 @@
 //! "no spender recorded", never "unspent".
 //!
 //! The consumer derives spender identity from the child transaction's intrinsic
-//! input and mined location, not from the parent output.
+//! input and mined location, not from the parent output. A post-quantum input
+//! of a version 7 transaction is recorded like a script input; its input index
+//! counts within the transaction's post-quantum inputs, the only kind that can
+//! spend a post-quantum outpoint.
 
 use std::collections::HashMap;
 
@@ -58,7 +61,7 @@ pub const TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME: MaterializedViewConsumerName
 pub const TRANSPARENT_OUTPOINT_SPEND_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
-        1,
+        2,
         TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILIES,
     )
     .with_height_undo_index(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY);
@@ -198,7 +201,11 @@ impl BlockKeyedConsumer for TransparentOutpointSpendConsumer {
 fn collect_spend_rows(block: &BlockCommitContext) -> Vec<TransparentSpendEntry> {
     let mut rows = Vec::new();
     for transaction in &block.transactions {
-        for input in &transaction.transparent_inputs {
+        let inputs = transaction
+            .transparent_inputs
+            .iter()
+            .chain(&transaction.post_quantum_inputs);
+        for input in inputs {
             if input.spent_outpoint != TransparentOutPoint::COINBASE_SENTINEL {
                 rows.push(TransparentSpendEntry {
                     spent_outpoint: input.spent_outpoint,
@@ -295,8 +302,8 @@ mod tests {
         ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
         ChainEpochId, ChainTipMetadata, LockTime, Network, PrivacyShape,
         TransactionComponentCounts, TransactionFactsArtifact, TransactionId, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
-        TransparentInputFact, TransparentOutPoint, TransparentSpendFact, UnixTimestampMillis,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLockHash,
+        TransparentOutPoint, TransparentSpendFact, UnixTimestampMillis,
     };
     use zinder_store::{
         ChainEpochCommitted, ChainEvent, ChainRangeReverted, RocksDbResourceBudget,
@@ -319,8 +326,7 @@ mod tests {
         MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     };
 
-    const SPENT_ADDRESS: TransparentAddressScriptHash =
-        TransparentAddressScriptHash::from_bytes([7; 32]);
+    const SPENT_ADDRESS: TransparentLockHash = TransparentLockHash::from_bytes([7; 32]);
     const RECEIVE_HEIGHT: BlockHeight = BlockHeight::new(100);
     const SPEND_HEIGHT: BlockHeight = BlockHeight::new(105);
 
@@ -363,6 +369,7 @@ mod tests {
             privacy_shape: PrivacyShape::Unclassified,
             is_coinbase: false,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         }
     }
 
@@ -400,6 +407,7 @@ mod tests {
             );
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: SPEND_HEIGHT,
                 block_hash: block_hash(5),
                 previous_block_hash: block_hash(4),
@@ -425,6 +433,7 @@ mod tests {
             );
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: BlockHeight::new(106),
                 block_hash: block_hash(6),
                 previous_block_hash: block_hash(5),
@@ -747,6 +756,7 @@ mod tests {
             );
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: SPEND_HEIGHT,
                 block_hash: block_hash(REPLACEMENT_HASH_SEED),
                 previous_block_hash: block_hash(4),

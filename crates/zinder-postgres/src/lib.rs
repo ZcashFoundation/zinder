@@ -1,4 +1,4 @@
-//! PostgreSQL + object-storage canonical data plane backend (`postgres-canonical-v2`).
+//! PostgreSQL + object-storage canonical data plane backend (`postgres-canonical-v3`).
 //!
 //! Implements canonical and mempool storage (`zinder-ingest` writer and stateless
 //! `--readers-only` serving) backed by PostgreSQL for metadata, headers, live tail,

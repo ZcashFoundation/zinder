@@ -1710,7 +1710,7 @@ fn writer_detects_an_unannounced_replay_row_change_before_it_settles()
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
     // Rewrite the unsettled row at height 3 outside any transition, keeping
     // its block identity so that only its facts differ.
-    let mut forged = canonical_block(BlockHeight::new(3), [3; 32], [2; 32], 99);
+    let mut forged = canonical_block(BlockHeight::new(3), [3; 32], [2; 32], 99)?;
     forged.facts.block_header = BlockHeaderArtifact::new(
         BlockHeight::new(3),
         BlockHash::from_bytes([3; 32]),
@@ -2353,8 +2353,8 @@ fn published_blocks(
             fork_block_hash(height.value(), chain.fork_tag)?,
             parent_hash,
             transaction_tag,
-        );
-        apply_raw_blob_retention(&mut block, chain.raw_blob_retention, transaction_tag);
+        )?;
+        apply_raw_blob_retention(&mut block, chain.raw_blob_retention, transaction_tag)?;
         if let Some(trees) = trees.as_mut() {
             trees.append_block(&mut block)?;
         }
@@ -2450,8 +2450,8 @@ pub(super) fn replacement_block_with_retention(
     transaction_tag: u8,
     raw_blob_retention: RawBlobRetention,
 ) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
-    let mut block = canonical_block(height, block_hash, parent_hash, transaction_tag);
-    apply_raw_blob_retention(&mut block, raw_blob_retention, transaction_tag);
+    let mut block = canonical_block(height, block_hash, parent_hash, transaction_tag)?;
+    apply_raw_blob_retention(&mut block, raw_blob_retention, transaction_tag)?;
     add_checkpoint(&mut block)?;
     Ok(block)
 }
@@ -2486,7 +2486,7 @@ pub(super) fn canonical_block(
     block_hash: [u8; 32],
     parent_hash: [u8; 32],
     transaction_tag: u8,
-) -> CanonicalBuildBlock {
+) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
     let raw_transaction_bytes = vec![transaction_tag];
     let transaction_id = TransactionId::from_bytes([transaction_tag; 32]);
     let transaction = CanonicalTransactionFacts {
@@ -2509,6 +2509,7 @@ pub(super) fn canonical_block(
             privacy_shape: PrivacyShape::Unclassified,
             is_coinbase: true,
             unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
             &raw_transaction_bytes,
@@ -2516,6 +2517,8 @@ pub(super) fn canonical_block(
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
         transparent_inputs: Vec::new(),
         transparent_outputs: Vec::new(),
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     };
     let facts = CanonicalBlockFacts {
         block_header: BlockHeaderArtifact::new(
@@ -2535,10 +2538,10 @@ pub(super) fn canonical_block(
     };
     let replay_envelope = encode_canonical_block_replay(
         &facts,
-        CanonicalBlockReplayFormatVersion::V1,
+        CanonicalBlockReplayFormatVersion::CURRENT,
         CanonicalBlockFactsDigestVersion::V1,
-    );
-    CanonicalBuildBlock {
+    )?;
+    Ok(CanonicalBuildBlock {
         compact_block: CompactBlockArtifact::empty(
             BlockId::new(height, facts.block_header.block_hash),
             facts.block_header.parent_hash,
@@ -2558,14 +2561,14 @@ pub(super) fn canonical_block(
         )],
         block_blob: None,
         facts,
-    }
+    })
 }
 
 fn apply_raw_blob_retention(
     block: &mut CanonicalBuildBlock,
     raw_blob_retention: RawBlobRetention,
     block_tag: u8,
-) {
+) -> Result<(), zinder_core::CanonicalBlockReplayEncodeError> {
     match raw_blob_retention {
         RawBlobRetention::None => block.transaction_blobs.clear(),
         RawBlobRetention::All => {
@@ -2580,11 +2583,12 @@ fn apply_raw_blob_retention(
             ));
             block.replay_envelope = encode_canonical_block_replay(
                 &block.facts,
-                CanonicalBlockReplayFormatVersion::V1,
+                CanonicalBlockReplayFormatVersion::CURRENT,
                 CanonicalBlockFactsDigestVersion::V1,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 fn transaction_location(

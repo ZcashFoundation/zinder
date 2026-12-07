@@ -1824,15 +1824,15 @@ fn build_empty_live_block(
 ) -> Result<crate::CanonicalBuildBlock, Box<dyn std::error::Error>> {
     let block_hash = multi_epoch_block_hash(height.value())?;
     let parent_hash = multi_epoch_block_hash(height.value() - 1)?;
-    let mut block = canonical_block(height, block_hash, parent_hash, 1);
+    let mut block = canonical_block(height, block_hash, parent_hash, 1)?;
     block.facts.transactions.clear();
     block.facts.serialized_bytes_digest =
         zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]);
     block.replay_envelope = zinder_core::encode_canonical_block_replay(
         &block.facts,
-        zinder_core::CanonicalBlockReplayFormatVersion::V1,
+        zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
         zinder_core::CanonicalBlockFactsDigestVersion::V1,
-    );
+    )?;
     block.transaction_blobs.clear();
     block.block_blob = None;
     if include_checkpoint {
@@ -2672,6 +2672,10 @@ fn assert_displaced_summaries_match(
         assert_eq!(summary.transaction_ids, full.transaction_ids);
         assert_eq!(summary.coinbase_outputs, full.coinbase_outputs);
         assert_eq!(
+            summary.post_quantum_coinbase_outputs,
+            full.post_quantum_coinbase_outputs
+        );
+        assert_eq!(
             summary.displacement_event_sequence,
             full.displacement_event_sequence
         );
@@ -3194,6 +3198,7 @@ fn boundary_public_facts(
         privacy_shape,
         is_coinbase: true,
         unsupported_sections: Vec::new(),
+        explicit_fee_zat: None,
     }
 }
 
@@ -3207,7 +3212,7 @@ fn boundary_tx_variant(
 ) {
     use zinder_core::{
         CompactSaplingSpend, CompactTransactionData, CompactTransparentOutput, PrivacyShape,
-        TransactionComponentCounts, TransparentAddressScriptHash, TransparentOutputFact,
+        TransactionComponentCounts, TransparentOutputFact,
     };
 
     match height_num % 3 {
@@ -3239,11 +3244,10 @@ fn boundary_tx_variant(
                 ..TransactionComponentCounts::EMPTY
             },
             PrivacyShape::TransparentOnly,
-            vec![TransparentOutputFact::new(
+            vec![TransparentOutputFact::script(
                 0,
                 10_000,
                 vec![0x76, 0xa9, 0x14, 0x88, 0xac],
-                TransparentAddressScriptHash::from_bytes([0x11; 32]),
             )],
         ),
         _ => (
@@ -3264,11 +3268,10 @@ fn boundary_tx_variant(
                 ..TransactionComponentCounts::EMPTY
             },
             PrivacyShape::Mixed,
-            vec![TransparentOutputFact::new(
+            vec![TransparentOutputFact::script(
                 0,
                 20_000,
                 vec![0x00, 0x14, 0x22],
-                TransparentAddressScriptHash::from_bytes([0x22; 32]),
             )],
         ),
     }
@@ -3301,6 +3304,8 @@ fn boundary_tx_and_facts(
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: Vec::new(),
             transparent_outputs: outputs,
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         },
     )
 }
@@ -3340,9 +3345,9 @@ fn boundary_build_block(
     };
     let replay_envelope = encode_canonical_block_replay(
         &facts,
-        CanonicalBlockReplayFormatVersion::V1,
+        CanonicalBlockReplayFormatVersion::CURRENT,
         CanonicalBlockFactsDigestVersion::V1,
-    );
+    )?;
     let checkpoint = with_checkpoint
         .then(|| {
             super::test_checkpoint_frontiers(activations, height).map(|frontiers| {

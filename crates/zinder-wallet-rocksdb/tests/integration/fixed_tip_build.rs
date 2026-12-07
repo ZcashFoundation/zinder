@@ -17,7 +17,7 @@ use zinder_core::{
     ConsensusBranchId, LockTime, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact, TransactionComponentCounts,
     TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-    TransactionVersion, TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint,
+    TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
     TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
 };
 use zinder_store::{
@@ -52,7 +52,6 @@ fn checkpointed_canonical_history_builds_wallet_from_its_authenticated_first_ret
         1,
         CommitmentTreeFrontiers::default(),
     );
-    let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
     let transaction_two = TransactionId::from_bytes([0x22; 32]);
     let transaction_three = TransactionId::from_bytes([0x33; 32]);
     let block_two_output = TransparentOutPoint::new(transaction_two, 0);
@@ -68,7 +67,7 @@ fn checkpointed_canonical_history_builds_wallet_from_its_authenticated_first_ret
                     0,
                     TransparentOutPoint::COINBASE_SENTINEL,
                 )],
-                vec![TransparentOutputFact::new(0, 7, [0x51], address)],
+                vec![TransparentOutputFact::script(0, 7, SCRIPT_A)],
             )],
         ),
         block_facts(
@@ -79,7 +78,7 @@ fn checkpointed_canonical_history_builds_wallet_from_its_authenticated_first_ret
                 transaction_three,
                 false,
                 vec![TransparentInputFact::new(0, block_two_output)],
-                vec![TransparentOutputFact::new(0, 5, [0x52], address)],
+                vec![TransparentOutputFact::script(0, 5, SCRIPT_A)],
             )],
         ),
     ];
@@ -269,13 +268,13 @@ fn owner_checkpoints_are_cold_admitted_and_remain_exact_after_sources_advance()
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            vec![TransparentOutputFact::new(0, 1, [0x60], fixture.address_a)],
+            vec![TransparentOutputFact::script(0, 1, SCRIPT_A)],
         )],
     );
     let (canonical_store, append_fence) = canonical_store.commit_live_append(
         CanonicalLiveAppend::new(
             initial_fence,
-            canonical_build_block(appended, true),
+            canonical_build_block(appended, true)?,
             Vec::new(),
             initial_fence.visible_tip(),
             UnixTimestampMillis::new(1_750_000_000_100),
@@ -561,13 +560,13 @@ fn bulk_built_hash_keyed_families_carry_partitioned_filters_and_the_rest_do_not(
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            vec![TransparentOutputFact::new(0, 4, [0x70], fixture.address_a)],
+            vec![TransparentOutputFact::script(0, 4, SCRIPT_A)],
         )],
     );
     let (_canonical_store, _) = canonical_store.commit_live_append(
         CanonicalLiveAppend::new(
             initial_fence,
-            canonical_build_block(unsettled_block, true),
+            canonical_build_block(unsettled_block, true)?,
             Vec::new(),
             initial_fence.visible_tip(),
             UnixTimestampMillis::new(1_750_000_000_010),
@@ -758,7 +757,7 @@ fn cold_build_applies_blocks_committed_after_the_settled_scan_starts()
     let mut secondary =
         open_incremental_secondary(&temporary, "canonical-secondary-during-build", &activations)?;
     let initial_fence = canonical.event_fence();
-    let appended = canonical_build_block(block_facts(4, [0xc3; 32], [0xc4; 32], Vec::new()), true);
+    let appended = canonical_build_block(block_facts(4, [0xc3; 32], [0xc4; 32], Vec::new()), true)?;
     let pending = parking_lot::Mutex::new(Some((canonical, appended)));
     let committed = parking_lot::Mutex::new(None);
     let wallet = temporary.path().join("wallet");
@@ -838,6 +837,13 @@ fn cancelled_cold_build_can_be_restarted() -> Result<(), Box<dyn std::error::Err
 }
 
 #[cfg(unix)]
+/// Script of every output the first fixture address receives. A lock hash is
+/// a function of the script, so each address has exactly one script.
+const SCRIPT_A: [u8; 1] = [0xa1];
+
+/// Script of every output the second fixture address receives.
+const SCRIPT_B: [u8; 1] = [0xb2];
+
 const COLD_BUILD_CRASH_POINT: &str = "wallet_cold_build.before_live_tail";
 
 #[cfg(unix)]
@@ -1031,7 +1037,7 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
                     0,
                     TransparentOutPoint::COINBASE_SENTINEL,
                 )],
-                vec![TransparentOutputFact::new(0, 1, [0x60], fixture.address_a)],
+                vec![TransparentOutputFact::script(0, 1, SCRIPT_A)],
             ),
             transaction_facts(
                 TransactionId::from_bytes([0x41; 32]),
@@ -1040,14 +1046,14 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
                     0,
                     fixture.final_secondary_unspent,
                 )],
-                vec![TransparentOutputFact::new(0, 4, [0x61], fixture.address_b)],
+                vec![TransparentOutputFact::script(0, 4, SCRIPT_B)],
             ),
         ],
     );
     let (canonical_store, append_fence) = canonical_store.commit_live_append(
         CanonicalLiveAppend::new(
             initial_fence,
-            canonical_build_block(appended, true),
+            canonical_build_block(appended, true)?,
             Vec::new(),
             initial_fence.visible_tip(),
             UnixTimestampMillis::new(1_750_000_000_001),
@@ -1109,13 +1115,13 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
                     0,
                     TransparentOutPoint::COINBASE_SENTINEL,
                 )],
-                vec![TransparentOutputFact::new(0, 2, [0x63], fixture.address_b)],
+                vec![TransparentOutputFact::script(0, 2, SCRIPT_B)],
             ),
             transaction_facts(
                 TransactionId::from_bytes([0x42; 32]),
                 false,
                 vec![TransparentInputFact::new(0, fixture.final_primary_unspent)],
-                vec![TransparentOutputFact::new(0, 9, [0x62], fixture.address_a)],
+                vec![TransparentOutputFact::script(0, 9, SCRIPT_A)],
             ),
         ],
     );
@@ -1123,7 +1129,7 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
         CanonicalLiveReplacement::new(
             append_fence,
             vec![CanonicalReplacementBlock::new(
-                canonical_build_block(replacement, true),
+                canonical_build_block(replacement, true)?,
                 Vec::new(),
             )],
             UnixTimestampMillis::new(1_750_000_000_002),
@@ -1170,14 +1176,14 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            vec![TransparentOutputFact::new(0, 6, [0x64], fixture.address_a)],
+            vec![TransparentOutputFact::script(0, 6, SCRIPT_A)],
         )],
     );
     let (canonical_store, second_reorg_fence) = canonical_store.commit_live_replacement(
         CanonicalLiveReplacement::new(
             reorg_fence,
             vec![CanonicalReplacementBlock::new(
-                canonical_build_block(second_replacement, true),
+                canonical_build_block(second_replacement, true)?,
                 Vec::new(),
             )],
             UnixTimestampMillis::new(1_750_000_000_003),
@@ -1232,7 +1238,10 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
         .find_unspent_output(fixture.final_primary_unspent)?
         .ok_or("second reorg must restore the prior unspent output")?;
     assert_eq!(restored_primary.value_zat, 1);
-    assert_eq!(restored_primary.script_pub_key, [0x55]);
+    assert_eq!(
+        restored_primary.lock.script_pub_key(),
+        Some(SCRIPT_A.as_slice())
+    );
     assert_eq!(
         restored_primary.created_at.block.height,
         BlockHeight::new(3)
@@ -1243,12 +1252,8 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
             .is_none()
     );
     assert!(
-        collect_address_unspent_outputs(
-            &wallet,
-            restored_primary.address_script_hash,
-            NonZeroU16::MIN,
-        )?
-        .contains(&restored_primary)
+        collect_address_unspent_outputs(&wallet, restored_primary.lock_hash(), NonZeroU16::MIN,)?
+            .contains(&restored_primary)
     );
     assert_eq!(wallet.address_balance(fixture.address_a)?, 18);
     assert_eq!(wallet.address_balance(fixture.address_b)?, 8);
@@ -1293,13 +1298,13 @@ fn shortened_maximum_depth_replacements_keep_a_usable_suffix_and_match_a_cold_re
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            vec![TransparentOutputFact::new(0, 4, [0x70], fixture.address_a)],
+            vec![TransparentOutputFact::script(0, 4, SCRIPT_A)],
         )],
     );
     let (canonical_store, appended_four_fence) = canonical_store.commit_live_append(
         CanonicalLiveAppend::new(
             initial_fence,
-            canonical_build_block(appended_four, true),
+            canonical_build_block(appended_four, true)?,
             Vec::new(),
             initial_fence.visible_tip(),
             UnixTimestampMillis::new(1_750_000_000_010),
@@ -1332,13 +1337,13 @@ fn shortened_maximum_depth_replacements_keep_a_usable_suffix_and_match_a_cold_re
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            vec![TransparentOutputFact::new(0, 5, [0x71], fixture.address_b)],
+            vec![TransparentOutputFact::script(0, 5, SCRIPT_B)],
         )],
     );
     let (canonical_store, appended_five_fence) = canonical_store.commit_live_append(
         CanonicalLiveAppend::new(
             appended_four_fence,
-            canonical_build_block(appended_five, true),
+            canonical_build_block(appended_five, true)?,
             Vec::new(),
             initial_fence.visible_tip(),
             UnixTimestampMillis::new(1_750_000_000_011),
@@ -1379,14 +1384,14 @@ fn shortened_maximum_depth_replacements_keep_a_usable_suffix_and_match_a_cold_re
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            vec![TransparentOutputFact::new(0, 6, [0x72], fixture.address_a)],
+            vec![TransparentOutputFact::script(0, 6, SCRIPT_A)],
         )],
     );
     let (canonical_store, first_shortened_fence) = canonical_store.commit_live_replacement(
         CanonicalLiveReplacement::new(
             appended_five_fence,
             vec![CanonicalReplacementBlock::new(
-                canonical_build_block(first_shortened, true),
+                canonical_build_block(first_shortened, true)?,
                 Vec::new(),
             )],
             UnixTimestampMillis::new(1_750_000_000_012),
@@ -1427,14 +1432,14 @@ fn shortened_maximum_depth_replacements_keep_a_usable_suffix_and_match_a_cold_re
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            vec![TransparentOutputFact::new(0, 7, [0x73], fixture.address_b)],
+            vec![TransparentOutputFact::script(0, 7, SCRIPT_B)],
         )],
     );
     let (canonical_store, repeated_shortened_fence) = canonical_store.commit_live_replacement(
         CanonicalLiveReplacement::new(
             first_shortened_fence,
             vec![CanonicalReplacementBlock::new(
-                canonical_build_block(repeated_shortened, true),
+                canonical_build_block(repeated_shortened, true)?,
                 Vec::new(),
             )],
             UnixTimestampMillis::new(1_750_000_000_013),
@@ -1544,6 +1549,8 @@ fn build_ready_canonical_store(
         .iter()
         .enumerate()
         .map(|(index, facts)| canonical_build_block(facts.clone(), index == 2))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .map(Ok::<_, std::io::Error>);
     builder.bulk_load_blocks(&inactive_upgrade_activations()?, build_blocks)?;
     builder.load_subtree_roots(std::iter::empty())?;
@@ -1585,6 +1592,8 @@ fn build_ready_checkpointed_canonical_store(
         .map(|(index, facts)| {
             canonical_build_block_without_blobs(facts.clone(), index == last_index)
         })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .map(Ok::<_, std::io::Error>);
     builder.bulk_load_blocks(&inactive_upgrade_activations()?, build_blocks)?;
     builder.load_subtree_roots(std::iter::empty())?;
@@ -1687,9 +1696,9 @@ fn assert_report(outcome: &RocksDbWalletBuildOutcome) {
     assert_eq!(
         outcome.report.projection_digest.as_bytes(),
         [
-            0xb7, 0x97, 0x8f, 0xf2, 0xbe, 0x67, 0xcf, 0x16, 0x58, 0x47, 0x25, 0xa1, 0x2a, 0x1b,
-            0x1c, 0x9c, 0xb2, 0x94, 0xaa, 0xa1, 0x64, 0xd2, 0x50, 0x91, 0x2a, 0x9e, 0x13, 0xf2,
-            0xe1, 0xa3, 0x1d, 0xef,
+            0xa8, 0x86, 0xbb, 0x5a, 0xba, 0xee, 0x7c, 0x0a, 0xf4, 0x05, 0x07, 0x1b, 0xac, 0x19,
+            0x77, 0x09, 0x88, 0x11, 0x20, 0x11, 0x6f, 0xb4, 0x66, 0x6b, 0x84, 0xa2, 0x3f, 0x81,
+            0xb3, 0x0b, 0x2e, 0x7b,
         ]
     );
     assert_eq!(outcome.report.scanned_block_count, 3);
@@ -1834,12 +1843,8 @@ fn assert_store(
         .find_unspent_output(fixture.left_unspent)?
         .ok_or("left unspent output must exist")?;
     assert!(
-        collect_address_unspent_outputs(
-            &outcome.store,
-            left_unspent.address_script_hash,
-            NonZeroU16::MIN,
-        )?
-        .contains(&left_unspent)
+        collect_address_unspent_outputs(&outcome.store, left_unspent.lock_hash(), NonZeroU16::MIN,)?
+            .contains(&left_unspent)
     );
     let address_transaction_key =
         WalletAddressTransactionKey::new(fixture.address_a, BlockHeight::new(3), 1);
@@ -1914,13 +1919,13 @@ fn assert_address_pages(
 
 fn collect_address_unspent_outputs(
     store: &zinder_wallet_rocksdb::RocksDbWalletStore,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     page_size: NonZeroU16,
 ) -> Result<Vec<zinder_wallet_projection::WalletUnspentOutput>, Box<dyn std::error::Error>> {
     let mut outputs = Vec::new();
     let mut after = None;
     loop {
-        let page = store.address_unspent_outputs_page(address_script_hash, after, page_size)?;
+        let page = store.address_unspent_outputs_page(lock_hash, after, page_size)?;
         outputs.extend(page.outputs);
         let Some(next_page_after) = page.next_page_after else {
             return Ok(outputs);
@@ -1931,13 +1936,13 @@ fn collect_address_unspent_outputs(
 
 fn collect_address_transaction_history(
     store: &zinder_wallet_rocksdb::RocksDbWalletStore,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     page_size: NonZeroU16,
 ) -> Result<Vec<zinder_wallet_projection::WalletAddressTransaction>, Box<dyn std::error::Error>> {
     let mut transactions = Vec::new();
     let mut after = None;
     loop {
-        let page = store.address_transaction_history_page(address_script_hash, after, page_size)?;
+        let page = store.address_transaction_history_page(lock_hash, after, page_size)?;
         transactions.extend(page.transactions);
         let Some(next_page_after) = page.next_page_after else {
             return Ok(transactions);
@@ -1948,8 +1953,8 @@ fn collect_address_transaction_history(
 
 struct WalletBaselineFixture {
     blocks: [CanonicalBlockFacts; 3],
-    address_a: TransparentAddressScriptHash,
-    address_b: TransparentAddressScriptHash,
+    address_a: TransparentLockHash,
+    address_b: TransparentLockHash,
     left_unspent: TransparentOutPoint,
     later_spent: TransparentOutPoint,
     same_block_spent: TransparentOutPoint,
@@ -1960,8 +1965,8 @@ struct WalletBaselineFixture {
 
 fn wallet_baseline_fixture() -> WalletBaselineFixture {
     let network = Network::ZcashRegtest;
-    let address_a = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
-    let address_b = TransparentAddressScriptHash::from_bytes([0xb2; 32]);
+    let address_a = TransparentLockHash::of_script_pub_key(&SCRIPT_A);
+    let address_b = TransparentLockHash::of_script_pub_key(&SCRIPT_B);
     let transaction_one = TransactionId::from_bytes([0x11; 32]);
     let transaction_two = TransactionId::from_bytes([0x22; 32]);
     let transaction_three = TransactionId::from_bytes([0x31; 32]);
@@ -1985,8 +1990,8 @@ fn wallet_baseline_fixture() -> WalletBaselineFixture {
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
             vec![
-                TransparentOutputFact::new(0, 11, [0x51], address_a),
-                TransparentOutputFact::new(1, 7, [0x52], address_a),
+                TransparentOutputFact::script(0, 11, SCRIPT_A),
+                TransparentOutputFact::script(1, 7, SCRIPT_A),
             ],
         )],
     );
@@ -1998,7 +2003,7 @@ fn wallet_baseline_fixture() -> WalletBaselineFixture {
             transaction_two,
             false,
             vec![TransparentInputFact::new(0, later_spent)],
-            vec![TransparentOutputFact::new(0, 5, [0x53], address_b)],
+            vec![TransparentOutputFact::script(0, 5, SCRIPT_B)],
         )],
     );
     let block_three = block_facts(
@@ -2010,15 +2015,15 @@ fn wallet_baseline_fixture() -> WalletBaselineFixture {
                 transaction_three,
                 false,
                 Vec::new(),
-                vec![TransparentOutputFact::new(0, 2, [0x54], address_a)],
+                vec![TransparentOutputFact::script(0, 2, SCRIPT_A)],
             ),
             transaction_facts(
                 transaction_four,
                 false,
                 vec![TransparentInputFact::new(0, same_block_spent)],
                 vec![
-                    TransparentOutputFact::new(0, 1, [0x55], address_a),
-                    TransparentOutputFact::new(1, 3, [0x56], address_b),
+                    TransparentOutputFact::script(0, 1, SCRIPT_A),
+                    TransparentOutputFact::script(1, 3, SCRIPT_B),
                 ],
             ),
         ],
@@ -2065,7 +2070,7 @@ fn canonical_build_block_inner(
     facts: CanonicalBlockFacts,
     is_tip: bool,
     retain_blobs: bool,
-) -> CanonicalBuildBlock {
+) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
     let height = facts.block_header.height;
     let block_hash = facts.block_header.block_hash;
     let parent_hash = facts.block_header.parent_hash;
@@ -2115,10 +2120,10 @@ fn canonical_build_block_inner(
     });
     let replay_envelope = encode_canonical_block_replay(
         &facts,
-        CanonicalBlockReplayFormatVersion::V1,
+        CanonicalBlockReplayFormatVersion::CURRENT,
         CanonicalBlockFactsDigestVersion::V1,
-    );
-    CanonicalBuildBlock {
+    )?;
+    Ok(CanonicalBuildBlock {
         facts,
         replay_envelope,
         compact_block,
@@ -2126,20 +2131,20 @@ fn canonical_build_block_inner(
         tree_state_checkpoint,
         transaction_blobs,
         block_blob,
-    }
+    })
 }
 
 pub(super) fn canonical_build_block(
     facts: CanonicalBlockFacts,
     is_tip: bool,
-) -> CanonicalBuildBlock {
+) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
     canonical_build_block_inner(facts, is_tip, true)
 }
 
 fn canonical_build_block_without_blobs(
     facts: CanonicalBlockFacts,
     is_tip: bool,
-) -> CanonicalBuildBlock {
+) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
     canonical_build_block_inner(facts, is_tip, false)
 }
 
@@ -2203,6 +2208,7 @@ pub(super) fn transaction_facts(
             privacy_shape: PrivacyShape::Unclassified,
             is_coinbase,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
             &transaction_id.as_bytes(),
@@ -2210,6 +2216,8 @@ pub(super) fn transaction_facts(
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
         transparent_inputs,
         transparent_outputs,
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     }
 }
 
@@ -2335,13 +2343,13 @@ fn publish_refuses_when_settled_prefix_or_target_fence_diverges()
                 0,
                 TransparentOutPoint::COINBASE_SENTINEL,
             )],
-            vec![TransparentOutputFact::new(0, 4, [0x70], fixture.address_a)],
+            vec![TransparentOutputFact::script(0, 4, SCRIPT_A)],
         )],
     );
     let (canonical, _) = canonical.commit_live_append(
         CanonicalLiveAppend::new(
             initial_fence,
-            canonical_build_block(unsettled_block, true),
+            canonical_build_block(unsettled_block, true)?,
             Vec::new(),
             initial_fence.visible_tip(),
             UnixTimestampMillis::new(1_750_000_000_010),

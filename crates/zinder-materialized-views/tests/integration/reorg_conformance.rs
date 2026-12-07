@@ -31,7 +31,7 @@ use zinder_core::{
     ChainEpoch, ChainEpochId, ChainTipMetadata, FinalNoteCommitmentRoot, LockTime, Network,
     PrivacyShape, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
     TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-    TransactionVersion, TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint,
+    TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
     TransparentOutputFact, TransparentSpendFact, UnixTimestampMillis, ValuePoolBalance,
 };
 use zinder_materialized_views::{
@@ -565,7 +565,7 @@ struct Chain {
 #[derive(Clone, Copy)]
 struct SpentOutput {
     value_zat: u64,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     block_height: BlockHeight,
     block_hash: BlockHash,
 }
@@ -657,6 +657,7 @@ impl BlockFixture {
         }
         for transaction in &transactions {
             for output in &transaction.transparent_outputs {
+                let lock_hash = output.lock_hash();
                 chain.outputs.insert(
                     TransparentOutPoint::new(
                         transaction.location.transaction_id,
@@ -664,7 +665,7 @@ impl BlockFixture {
                     ),
                     SpentOutput {
                         value_zat: output.value_zat,
-                        address_script_hash: output.address_script_hash,
+                        lock_hash,
                         block_height: self.height,
                         block_hash: self.block_hash,
                     },
@@ -682,6 +683,7 @@ impl BlockFixture {
     ) -> BlockCommitContext {
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: self.height,
                 block_hash: self.block_hash,
                 previous_block_hash: self.previous_block_hash,
@@ -806,7 +808,7 @@ impl BlockFixture {
             self.height,
             self.block_hash,
             spent.value_zat,
-            spent.address_script_hash,
+            spent.lock_hash,
             spent.block_height,
             spent.block_hash,
         )
@@ -832,6 +834,7 @@ impl BlockFixture {
                 orchard_anchor: None,
                 ironwood_value_balance_zat: None,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
         )
     }
@@ -875,8 +878,8 @@ fn address_script(address: u32) -> Vec<u8> {
 }
 
 fn output(index: u32, value_zat: u64, script: Vec<u8>) -> TransparentOutputFact {
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
-    TransparentOutputFact::new(index, value_zat, script, address_script_hash)
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script);
+    TransparentOutputFact::new(index, value_zat, script, lock_hash)
 }
 
 /// Whether a [`ReplayStore`] prunes its height undo indexes to its window.
@@ -1180,12 +1183,12 @@ fn ranking_snapshot_rows(block: &BlockCommitContext) -> Vec<TransparentAddressRa
     let mut summaries = BTreeMap::<[u8; 32], TransparentAddressRankingSnapshotRow>::new();
     for transaction in &block.transactions {
         for output in &transaction.transparent_outputs {
-            let row = summaries
-                .entry(output.address_script_hash.as_bytes())
-                .or_insert_with(|| TransparentAddressRankingSnapshotRow {
-                    address_script_hash: output.address_script_hash,
+            let lock_hash = output.lock_hash();
+            let row = summaries.entry(lock_hash.as_bytes()).or_insert_with(|| {
+                TransparentAddressRankingSnapshotRow {
+                    lock_hash,
                     summary: TransparentAddressSummary {
-                        script_pub_key: Some(output.script_pub_key.clone()),
+                        lock: Some(output.lock.clone()),
                         balance_zat: 0,
                         total_received_zat: 0,
                         total_sent_zat: 0,
@@ -1195,7 +1198,8 @@ fn ranking_snapshot_rows(block: &BlockCommitContext) -> Vec<TransparentAddressRa
                         snapshot_first_seen_unix_seconds: None,
                         snapshot_last_seen_unix_seconds: None,
                     },
-                });
+                }
+            });
             row.summary.balance_zat += output.value_zat;
             row.summary.total_received_zat += output.value_zat;
         }

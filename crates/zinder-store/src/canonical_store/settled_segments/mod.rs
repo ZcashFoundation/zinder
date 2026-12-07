@@ -88,6 +88,12 @@ impl From<zinder_segments::SettledRawBlockSegmentError> for SettledSegmentsError
     }
 }
 
+impl From<zinder_core::CanonicalBlockReplayEncodeError> for SettledSegmentsError {
+    fn from(error: zinder_core::CanonicalBlockReplayEncodeError) -> Self {
+        Self::InvalidFormat(error.to_string())
+    }
+}
+
 impl From<SettledSegmentsError> for super::CanonicalStoreError {
     fn from(error: SettledSegmentsError) -> Self {
         Self::SettledSegment {

@@ -1,7 +1,7 @@
 //! `TransparentAddressActivity` materialized-view consumer.
 //!
 //! Materializes per-address activity rows keyed by
-//! `(address_script_hash, reverse_height, in_block_position)`. The
+//! `(lock_hash, reverse_height, in_block_position)`. The
 //! storage layout sorts the newest rows first under each address prefix
 //! so the read path serves a single-address timeline as a forward range
 //! scan with no post-fetch reversal.
@@ -17,7 +17,7 @@
 //!
 //! ## Rewind correctness
 //!
-//! The primary key starts with the 32-byte address script hash, not the
+//! The primary key starts with the 32-byte address lock hash, not the
 //! height, so a height-prefixed range-delete on the primary CF would
 //! either sweep too many heights (across address ranges) or none at all.
 //! The consumer therefore maintains a per-height index in
@@ -32,12 +32,11 @@ use std::collections::HashMap;
 
 use prost::Message as _;
 use zinder_core::wire::{
-    WireDecodeError, encode_address_script_hash, encode_height_key_descending,
-    encode_in_block_position,
+    WireDecodeError, encode_height_key_descending, encode_in_block_position,
+    encode_transparent_lock_hash,
 };
 use zinder_core::{
-    BlockHeight, TransactionId, TransparentAddressScriptHash, TransparentOutPoint,
-    TransparentSpendFact,
+    BlockHeight, TransactionId, TransparentLockHash, TransparentOutPoint, TransparentSpendFact,
 };
 use zinder_proto::v1::explorer::{PrevoutResolutionStatus, TransparentAddressActivityRecord};
 
@@ -54,7 +53,7 @@ use crate::consumer::{
 pub const TRANSPARENT_ADDRESS_ACTIVITY_COLUMN_FAMILY: &str = "transparent_address_activity";
 
 /// Per-height index column family. Key: 4-byte ascending block height.
-/// Value: concatenated `(address_script_hash_32 | in_block_position_4)`
+/// Value: concatenated `(lock_hash_32 | in_block_position_4)`
 /// for every row the consumer wrote at that height.
 pub const TRANSPARENT_ADDRESS_ACTIVITY_INDEX_COLUMN_FAMILY: &str =
     "transparent_address_activity_index";
@@ -73,7 +72,7 @@ pub const TRANSPARENT_ADDRESS_ACTIVITY_CONSUMER_NAME: MaterializedViewConsumerNa
 pub const TRANSPARENT_ADDRESS_ACTIVITY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_ADDRESS_ACTIVITY_CONSUMER_NAME,
-        1,
+        2,
         TRANSPARENT_ADDRESS_ACTIVITY_COLUMN_FAMILIES,
     )
     .with_height_undo_index(TRANSPARENT_ADDRESS_ACTIVITY_INDEX_COLUMN_FAMILY);
@@ -102,9 +101,7 @@ const UNDO_INDEX: HeightUndoIndex<
     primary_key: |height, entry| {
         let (address, position) = entry.split_at(ADDRESS_HASH_LEN);
         TransparentAddressActivityConsumer::key_for_row(
-            TransparentAddressScriptHash::from_bytes(
-                address.try_into().unwrap_or([0; ADDRESS_HASH_LEN]),
-            ),
+            TransparentLockHash::from_bytes(address.try_into().unwrap_or([0; ADDRESS_HASH_LEN])),
             height,
             u32::from_be_bytes(position.try_into().unwrap_or([0; POSITION_LEN])),
         )
@@ -125,12 +122,12 @@ impl TransparentAddressActivityConsumer {
     /// Returns the primary storage key for `(address, height, position)`.
     #[must_use]
     pub fn key_for_row(
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         height: BlockHeight,
         in_block_position: u32,
     ) -> [u8; TRANSPARENT_ADDRESS_ACTIVITY_KEY_LEN] {
         let mut key = [0u8; TRANSPARENT_ADDRESS_ACTIVITY_KEY_LEN];
-        key[0..32].copy_from_slice(&encode_address_script_hash(address));
+        key[0..32].copy_from_slice(&encode_transparent_lock_hash(address));
         key[32..36].copy_from_slice(&encode_height_key_descending(height));
         key[36..40].copy_from_slice(&encode_in_block_position(in_block_position));
         key
@@ -138,10 +135,8 @@ impl TransparentAddressActivityConsumer {
 
     /// Returns the descending key prefix for one address (32 bytes).
     #[must_use]
-    pub const fn key_prefix_for_address(
-        address: TransparentAddressScriptHash,
-    ) -> [u8; ADDRESS_HASH_LEN] {
-        encode_address_script_hash(address)
+    pub const fn key_prefix_for_address(address: TransparentLockHash) -> [u8; ADDRESS_HASH_LEN] {
+        encode_transparent_lock_hash(address)
     }
 
     /// Returns the transaction id one stored activity row names.
@@ -182,7 +177,7 @@ impl BlockKeyedConsumer for TransparentAddressActivityConsumer {
                 TransparentAddressActivityConsumerError::Encode(error.to_string())
             })?;
             ctx.batch.put_cf(&primary_cf, key, payload);
-            index_payload.extend_from_slice(&encode_address_script_hash(address));
+            index_payload.extend_from_slice(&encode_transparent_lock_hash(address));
             index_payload.extend_from_slice(&encode_in_block_position(position));
         }
 
@@ -253,15 +248,14 @@ impl RowAccumulator {
 fn aggregate_address_rows(
     block: &BlockCommitContext,
     transparent_spends: Option<&HashMap<TransparentOutPoint, TransparentSpendFact>>,
-) -> HashMap<(TransparentAddressScriptHash, u32), TransparentAddressActivityRecord> {
-    let mut accumulators: HashMap<(TransparentAddressScriptHash, u32), RowAccumulator> =
-        HashMap::new();
+) -> HashMap<(TransparentLockHash, u32), TransparentAddressActivityRecord> {
+    let mut accumulators: HashMap<(TransparentLockHash, u32), RowAccumulator> = HashMap::new();
     let block_time_unix_seconds = block.block_time_unix_seconds;
     let transaction_ids = internal_transaction_ids_by_position(block);
 
     let value_events = address_value_events(block, transparent_spends);
     for event in &value_events {
-        let key = (event.address_script_hash, event.in_block_position);
+        let key = (event.lock_hash, event.in_block_position);
         let entry = accumulators.entry(key).or_insert_with(|| {
             RowAccumulator::new(
                 transaction_ids
@@ -323,7 +317,7 @@ fn determine_resolution_status(
 /// marked partial too (the consumer can't tell that A's output was the
 /// "real" change without seeing the full picture).
 fn flag_partial_rows(
-    accumulators: &mut HashMap<(TransparentAddressScriptHash, u32), RowAccumulator>,
+    accumulators: &mut HashMap<(TransparentLockHash, u32), RowAccumulator>,
     block: &BlockCommitContext,
     transparent_spends: Option<&HashMap<TransparentOutPoint, TransparentSpendFact>>,
 ) {
@@ -338,13 +332,11 @@ fn flag_partial_rows(
             continue;
         }
         let in_block_position = transaction.location.tx_index_in_block;
-        let mut transaction_complete = true;
-        for input in &transaction.transparent_inputs {
-            if !spends_by_outpoint.contains_key(&input.spent_outpoint) {
-                transaction_complete = false;
-                break;
-            }
-        }
+        let transaction_complete = transaction
+            .transparent_inputs
+            .iter()
+            .chain(&transaction.post_quantum_inputs)
+            .all(|input| spends_by_outpoint.contains_key(&input.spent_outpoint));
         if transaction_complete {
             continue;
         }
@@ -445,11 +437,12 @@ mod tests {
         let mut transaction_bytes = [0x5c; 32];
         transaction_bytes[0] = 0x01;
         let transaction_id = TransactionId::from_bytes(transaction_bytes);
-        let address = TransparentAddressScriptHash::from_bytes([0x03; 32]);
+        let address = TransparentLockHash::from_bytes([0x03; 32]);
         let height = BlockHeight::new(7);
         let block_hash = BlockHash::from_bytes([0x07; 32]);
         let block = BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes([0x06; 32]),

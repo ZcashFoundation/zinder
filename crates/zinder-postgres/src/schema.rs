@@ -1,4 +1,4 @@
-//! PostgreSQL canonical schema definition (`postgres-canonical-v2`) and least-privilege setup.
+//! PostgreSQL canonical schema definition (`postgres-canonical-v3`) and least-privilege setup.
 
 use tokio_postgres::types::Type;
 
@@ -6,10 +6,10 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 2;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 3;
 
 /// Logical schema format label persisted in `store_metadata`.
-pub const CANONICAL_SCHEMA_LABEL: &str = "postgres-canonical-v2";
+pub const CANONICAL_SCHEMA_LABEL: &str = "postgres-canonical-v3";
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -47,7 +47,7 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all `postgres-canonical-v2` tables exist or creates them when absent.
+/// Verifies all `postgres-canonical-v3` tables exist or creates them when absent.
 ///
 /// Pre-provisioned least-privilege schemas owned by a separate role (where the
 /// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
@@ -130,8 +130,8 @@ async fn initialize_standard_fee_table(pool: &PostgresClientPool, schema: &str) 
     }
 }
 
-/// Adds the mempool certification timestamp columns to a version 2 store
-/// created before they existed, when this role owns both tables.
+/// Adds the mempool certification timestamp columns to a store created
+/// before they existed, when this role owns both tables.
 async fn add_mempool_certification_timestamps(
     pool: &PostgresClientPool,
     schema: &str,

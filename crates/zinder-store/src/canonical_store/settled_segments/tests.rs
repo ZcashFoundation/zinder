@@ -20,8 +20,7 @@ use zinder_core::{
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
     LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
     TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-    UnsupportedSection, Wtxid,
+    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
 };
 
 use crate::{
@@ -1623,6 +1622,7 @@ fn build_tx_facts(
             } else {
                 Vec::new()
             },
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(raw_tx),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, 0, -10, 0),
@@ -1634,12 +1634,13 @@ fn build_tx_facts(
         } else {
             Vec::new()
         },
-        transparent_outputs: vec![TransparentOutputFact::new(
+        transparent_outputs: vec![TransparentOutputFact::script(
             0,
             if shielded { 50_000 } else { 25_000 },
             vec![0x76, 0xa9],
-            TransparentAddressScriptHash::from_bytes([0x72; 32]),
         )],
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     }
 }
 
@@ -2499,8 +2500,12 @@ fn build_padded_block_input(
         )?);
     }
     let tx_facts = &mut input.canonical_facts.transactions[0];
-    if let Some(first_out) = tx_facts.transparent_outputs.first_mut() {
-        first_out.script_pub_key = pattern.clone();
+    if let Some(zinder_core::TransparentLock::Script { script_pub_key, .. }) = tx_facts
+        .transparent_outputs
+        .first_mut()
+        .map(|first_out| &mut first_out.lock)
+    {
+        *script_pub_key = pattern.clone();
     }
     let parts = input.compact_block.into_parts();
     let mut txs = parts.transactions;

@@ -35,8 +35,8 @@ pub(crate) use zinder_segments::supplement::{
     SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES, SupplementChunkReadStep,
     SupplementCompressionCodec, SupplementRangePlan, SupplementRowIndexSlice,
     SupplementShieldedAnchors, SupplementSpliceChunkStep, SupplementSplicePlan,
-    SupplementTxFeeAndBurn, VerifiedSupplementRowIndexSlice, encode_block_record,
-    exact_zip317_logical_actions_from_outputs,
+    SupplementTxFeeAndBurn, VerifiedSupplementRowIndexSlice, Version7FactsViolation,
+    Version7TransactionFacts, encode_block_record, exact_zip317_logical_actions_from_outputs,
     format::{
         CHUNK_INDEX_ENTRY_LEN as SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN,
         HEADER_LEN as SUPPLEMENT_HEADER_LEN, ROW_INDEX_ENTRY_LEN as SUPPLEMENT_ROW_INDEX_ENTRY_LEN,

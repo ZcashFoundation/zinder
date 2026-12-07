@@ -59,7 +59,7 @@ pub use supplement::{
     SupplementCompressionCodec, SupplementRangePlan, SupplementRowIndexSlice,
     SupplementSegmentHeader, SupplementSegmentIdentity, SupplementShieldedAnchors,
     SupplementSpliceChunkStep, SupplementSplicePlan, SupplementTxFeeAndBurn,
-    VerifiedSupplementRowIndexSlice, reconstruct_canonical_block_facts,
+    VerifiedSupplementRowIndexSlice, Version7TransactionFacts, reconstruct_canonical_block_facts,
     reconstruct_compact_block_artifact, splice_compact_block_wire,
 };
 

@@ -5,10 +5,12 @@ use std::time::{Duration, Instant};
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, ChainEpoch,
-    ChainEpochId, ChainTipMetadata, Network, NetworkUpgradeActivations, ShieldedProtocol,
-    StandardFee, UnixTimestampMillis, decode_canonical_block_replay,
+    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFacts,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata,
+    DisplacedBlockCoinbaseOutput, DisplacedBlockPostQuantumCoinbaseOutput, Network,
+    NetworkUpgradeActivations, ShieldedProtocol, StandardFee, TransparentOutputFact,
+    UnixTimestampMillis, decode_canonical_block_replay,
 };
 use zinder_segment_store::SegmentBlobStore;
 use zinder_store::{
@@ -22,9 +24,10 @@ use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
     EVENT_KIND_COMMITTED, EVENT_KIND_REVERTED, PersistedActivationJournal,
     PersistedChainEventRecord, PersistedDisplacedDetail, PersistedDisplacedSummary,
-    decode_frontiers_bytes, decode_raw_blob_retention, encode_block_header_bytes,
-    encode_chain_tip_metadata_bytes, encode_frontiers_bytes, encode_raw_blob_retention, i64_to_u32,
-    i64_to_u64, protocol_to_i16, slice_to_array32, u32_to_i32, u64_to_i64,
+    PersistedPostQuantumCoinbaseOutput, decode_frontiers_bytes, decode_raw_blob_retention,
+    encode_block_header_bytes, encode_chain_tip_metadata_bytes, encode_frontiers_bytes,
+    encode_raw_blob_retention, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32,
+    u32_to_i32, u64_to_i64,
 };
 use crate::schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, validate_schema_name,
@@ -2125,6 +2128,43 @@ type DisplacedPayloads = (
     Option<zinder_core::BlockFinalNoteCommitmentRoots>,
 );
 
+fn coinbase_transparent_outputs(facts: &CanonicalBlockFacts) -> &[TransparentOutputFact] {
+    facts
+        .transactions
+        .first()
+        .map_or(&[], |coinbase| coinbase.transparent_outputs.as_slice())
+}
+
+/// The script coinbase payouts a displaced-block summary keeps, in output
+/// order.
+fn displaced_coinbase_outputs(facts: &CanonicalBlockFacts) -> Vec<(u32, u64, Vec<u8>)> {
+    coinbase_transparent_outputs(facts)
+        .iter()
+        .filter_map(DisplacedBlockCoinbaseOutput::from_output)
+        .map(|output| (output.output_index, output.value_zat, output.script_pub_key))
+        .collect()
+}
+
+/// The post-quantum coinbase payouts a displaced-block summary keeps, in
+/// output order.
+fn displaced_post_quantum_coinbase_outputs(
+    facts: &CanonicalBlockFacts,
+) -> Vec<PersistedPostQuantumCoinbaseOutput> {
+    coinbase_transparent_outputs(facts)
+        .iter()
+        .filter_map(DisplacedBlockPostQuantumCoinbaseOutput::from_output)
+        .map(|output| {
+            (
+                output.output_index,
+                output.value_zat,
+                output.format,
+                output.scheme,
+                output.commitment,
+            )
+        })
+        .collect()
+}
+
 fn encode_displaced_row_payloads(
     row: &tokio_postgres::Row,
     height: BlockHeight,
@@ -2147,12 +2187,8 @@ fn encode_displaced_row_payloads(
             f.final_note_commitment_roots(BlockId::new(height, BlockHash::from_bytes(block_hash)))
         });
 
-    let coinbase_outputs = facts.transactions.first().map_or_else(Vec::new, |cb| {
-        cb.transparent_outputs
-            .iter()
-            .map(|out| (out.output_index, out.value_zat, out.script_pub_key.clone()))
-            .collect()
-    });
+    let coinbase_outputs = displaced_coinbase_outputs(&facts);
+    let post_quantum_coinbase_outputs = displaced_post_quantum_coinbase_outputs(&facts);
     let tx_ids = facts
         .transactions
         .iter()
@@ -2164,6 +2200,7 @@ fn encode_displaced_row_payloads(
         header_bytes: encode_block_header_bytes(&facts.block_header),
         transaction_ids: tx_ids,
         coinbase_outputs,
+        post_quantum_coinbase_outputs,
         displacement_epoch_id,
         displaced_at_ms: displaced_at_u64,
     })
@@ -3519,6 +3556,52 @@ impl PostgresStandardFeePublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displaced_summaries_keep_script_and_post_quantum_coinbase_outputs_apart() {
+        let script_pub_key = vec![0x51];
+        let mut coinbase = zinder_core::CanonicalTransactionFacts {
+            public_facts: zinder_testkit::synthetic_transaction_public_facts(
+                zinder_core::TransactionId::from_bytes([0x81; 32]),
+                0,
+            ),
+            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]),
+            intrinsic_value_balances: zinder_core::TransactionIntrinsicValueBalances::default(),
+            transparent_inputs: Vec::new(),
+            transparent_outputs: vec![
+                zinder_core::TransparentOutputFact::post_quantum(0, 9_000, 1, 1, [0x5a; 32]),
+                zinder_core::TransparentOutputFact::script(1, 1_000, script_pub_key.clone()),
+            ],
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
+        };
+        coinbase.public_facts.is_coinbase = true;
+        let facts = CanonicalBlockFacts {
+            block_header: zinder_core::BlockHeaderArtifact::new(
+                BlockHeight::new(110),
+                BlockHash::from_bytes([0x11; 32]),
+                BlockHash::from_bytes([0x10; 32]),
+                [0; 32],
+                [0; 32],
+                0,
+                0,
+                [0; 32],
+                4,
+                0,
+            ),
+            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]),
+            transactions: vec![coinbase],
+        };
+
+        assert_eq!(
+            displaced_coinbase_outputs(&facts),
+            [(1, 1_000, script_pub_key)]
+        );
+        assert_eq!(
+            displaced_post_quantum_coinbase_outputs(&facts),
+            [(0, 9_000, 1, 1, [0x5a; 32])]
+        );
+    }
 
     struct PruneTestEnv {
         schema: String,

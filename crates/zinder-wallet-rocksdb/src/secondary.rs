@@ -8,7 +8,7 @@ use std::{
 
 use rust_rocksdb::ErrorKind;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, Network, TransparentAddressScriptHash, TransparentOutPoint,
+    BlockHeight, BlockHeightRange, Network, TransparentLockHash, TransparentOutPoint,
 };
 use zinder_store::{
     RocksDbInstanceMemory, RocksDbIoMode, RocksDbOpenResources, RocksDbOpenRole,
@@ -227,25 +227,25 @@ impl RocksDbWalletSecondary {
     /// Returns one bounded page of current outputs for an address.
     pub fn address_unspent_outputs_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressUnspentOutputsPage, RocksDbWalletError> {
         self.store
-            .address_unspent_outputs_page(address_script_hash, after, page_size)
+            .address_unspent_outputs_page(lock_hash, after, page_size)
     }
 
     /// Returns one bounded page of current outputs for an address at or above
     /// `start_height`.
     pub fn address_unspent_outputs_page_from_height(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressUnspentOutputsPage, RocksDbWalletError> {
         self.store.address_unspent_outputs_page_from_height(
-            address_script_hash,
+            lock_hash,
             start_height,
             after,
             page_size,
@@ -255,37 +255,33 @@ impl RocksDbWalletSecondary {
     /// Returns one bounded page of transaction history for an address.
     pub fn address_transaction_history_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         after: Option<WalletAddressTransactionKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressTransactionHistoryPage, RocksDbWalletError> {
         self.store
-            .address_transaction_history_page(address_script_hash, after, page_size)
+            .address_transaction_history_page(lock_hash, after, page_size)
     }
 
     /// Returns one bounded page of address-touching transactions within an
     /// inclusive height range.
     pub fn address_transaction_history_range_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
         after: Option<WalletAddressTransactionKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressTransactionHistoryPage, RocksDbWalletError> {
-        self.store.address_transaction_history_range_page(
-            address_script_hash,
-            height_range,
-            after,
-            page_size,
-        )
+        self.store
+            .address_transaction_history_range_page(lock_hash, height_range, after, page_size)
     }
 
     /// Returns one address's current balance, with an absent row represented as zero.
     pub fn address_balance(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
     ) -> Result<u64, RocksDbWalletError> {
-        self.store.address_balance(address_script_hash)
+        self.store.address_balance(lock_hash)
     }
 
     /// Returns the filesystem I/O mode selected for this secondary.

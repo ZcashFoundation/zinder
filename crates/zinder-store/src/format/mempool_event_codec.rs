@@ -241,11 +241,12 @@ fn mempool_entry_record(entry: &MempoolEntry) -> MempoolEntryRecord {
             .auth_digest()
             .map_or_else(Vec::new, |digest| digest.as_bytes().to_vec()),
         raw_transaction_bytes: entry.raw_transaction_bytes().as_slice().to_vec(),
-        compact_transaction_data: Some(compact_transaction_data_record(
-            entry.compact_transaction_data(),
-        )),
+        compact_transaction_data: entry
+            .decoded()
+            .map(|decoded| compact_transaction_data_record(decoded.compact_transaction_data())),
         first_seen_unix_millis: entry.first_seen_unix_millis().value(),
         first_seen_chain_epoch: Some(chain_epoch_record(&entry.first_seen_chain_epoch())),
+        opaque: entry.is_opaque(),
     }
 }
 
@@ -280,36 +281,68 @@ fn decode_mempool_entry_record(
         key,
         &record.transaction_id,
     )?;
-    let compact_transaction_data = decode_compact_transaction_data_record(
-        ArtifactFamily::MempoolEvent,
+    let observation = zinder_core::MempoolObservation {
+        first_seen_unix_millis: UnixTimestampMillis::new(record.first_seen_unix_millis),
+        first_seen_chain_epoch: decode_chain_epoch_record(
+            ArtifactFamily::MempoolEvent,
+            key,
+            &chain_epoch_record,
+        )?,
+    };
+    let raw_transaction_bytes = RawTransactionBytes::new(record.raw_transaction_bytes);
+    let Some(compact_transaction_data_record) = decoded_compact_transaction_data_record(
         key,
-        record
-            .compact_transaction_data
-            .ok_or_else(|| StoreError::ArtifactCorrupt {
-                family: ArtifactFamily::MempoolEvent,
-                key: key.clone().into(),
-                reason: "mempool entry record is missing compact transaction data",
-            })?,
-    )?;
+        record.opaque,
+        record.compact_transaction_data,
+    )?
+    else {
+        return Ok(MempoolEntry::opaque(
+            transaction_id,
+            auth_digest,
+            raw_transaction_bytes,
+            observation,
+        ));
+    };
     MempoolEntry::new(
         transaction_id,
         auth_digest,
-        RawTransactionBytes::new(record.raw_transaction_bytes),
-        compact_transaction_data,
-        zinder_core::MempoolObservation {
-            first_seen_unix_millis: UnixTimestampMillis::new(record.first_seen_unix_millis),
-            first_seen_chain_epoch: decode_chain_epoch_record(
-                ArtifactFamily::MempoolEvent,
-                key,
-                &chain_epoch_record,
-            )?,
-        },
+        raw_transaction_bytes,
+        decode_compact_transaction_data_record(
+            ArtifactFamily::MempoolEvent,
+            key,
+            compact_transaction_data_record,
+        )?,
+        observation,
     )
     .map_err(|_| StoreError::ArtifactCorrupt {
         family: ArtifactFamily::MempoolEvent,
         key: key.clone().into(),
         reason: "mempool entry transparent output count exceeds u32::MAX",
     })
+}
+
+/// Returns a decoded entry's compact data record, or `None` for an opaque
+/// entry, and rejects records whose opaque flag contradicts their data.
+fn decoded_compact_transaction_data_record(
+    key: &StoreKey,
+    opaque: bool,
+    compact_transaction_data: Option<CompactTransactionDataRecord>,
+) -> Result<Option<CompactTransactionDataRecord>, StoreError> {
+    let corrupt = |reason| StoreError::ArtifactCorrupt {
+        family: ArtifactFamily::MempoolEvent,
+        key: key.clone().into(),
+        reason,
+    };
+    match (opaque, compact_transaction_data) {
+        (true, None) => Ok(None),
+        (false, Some(compact_transaction_data)) => Ok(Some(compact_transaction_data)),
+        (false, None) => Err(corrupt(
+            "mempool entry record is missing compact transaction data",
+        )),
+        (true, Some(_)) => Err(corrupt(
+            "opaque mempool entry record carries compact transaction data",
+        )),
+    }
 }
 
 #[allow(
@@ -730,6 +763,11 @@ struct MempoolEntryRecord {
     first_seen_unix_millis: u64,
     #[prost(message, optional, tag = "6")]
     first_seen_chain_epoch: Option<ChainEpochRecord>,
+    /// Set when ingest could not decode the raw bytes; such a record carries
+    /// no compact transaction data. A decoded entry leaves it unset, so its
+    /// bytes match records written before the field existed.
+    #[prost(bool, tag = "7")]
+    opaque: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -791,6 +829,14 @@ mod tests {
         080510a0d695ffbc311a4a080322460a208181818181818181818181818181818181818181818181\
         81818181818181818110791a20828282828282828282828282828282828282828282828282828282\
         8282828282";
+    // An opaque added event: tag 7 is set and the compact data (tag 4) is
+    // absent.
+    const GOLDEN_OPAQUE_ADDED_ENVELOPE_HEX: &str = "\
+        080610b6d795ffbc311ab601080112b1010a20919191919191919191919191919191919191919191\
+        91919191919191919191911220929292929292929292929292929292929292929292929292929292\
+        92929292921a0508000080ff2884d795ffbc31325b08071003187822201111111111111111111111\
+        11111111111111111111111111111111111111111128143220121212121212121212121212121212\
+        121212121212121212121212121212121238014080d095ffbc314801500258033801";
 
     #[test]
     fn mempool_event_envelope_bytes_match_persisted_contract()
@@ -862,10 +908,67 @@ mod tests {
         Ok(())
     }
 
-    fn golden_added_entry(
-        artifact_schema_version: ArtifactSchemaVersion,
-    ) -> Result<MempoolEntry, Box<dyn std::error::Error>> {
-        let first_seen_chain_epoch = ChainEpoch {
+    #[test]
+    fn opaque_mempool_entry_round_trips_through_event_and_row_codecs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let opaque_entry = MempoolEntry::opaque(
+            TransactionId::from_bytes([0x91; 32]),
+            Some(AuthDigest::from_bytes([0x92; 32])),
+            RawTransactionBytes::new(vec![0x08, 0x00, 0x00, 0x80, 0xff]),
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_900),
+                first_seen_chain_epoch: golden_chain_epoch(CURRENT_ARTIFACT_SCHEMA_VERSION),
+            },
+        );
+        let envelope = golden_envelope(
+            6,
+            1_700_000_000_950,
+            MempoolEvent::Added {
+                entry: opaque_entry.clone(),
+            },
+        )?;
+
+        let encoded = encode_mempool_event_envelope(&envelope)?;
+        assert_eq!(lower_hex(&encoded)?, GOLDEN_OPAQUE_ADDED_ENVELOPE_HEX);
+        let decoded = decode_mempool_event_envelope(
+            &StoreKey::mempool_event(envelope.event_sequence),
+            &encoded,
+            GOLDEN_NETWORK,
+            GOLDEN_CURSOR_AUTH_KEY,
+        )?;
+        assert_eq!(decoded, envelope);
+
+        let row_bytes = encode_mempool_entry(&opaque_entry);
+        let decoded_row = decode_mempool_entry(&row_bytes)?;
+        assert!(decoded_row.is_opaque());
+        assert_eq!(decoded_row, opaque_entry);
+
+        let decoded_entry = golden_added_entry(CURRENT_ARTIFACT_SCHEMA_VERSION)?;
+        assert_eq!(
+            decode_mempool_entry(&encode_mempool_entry(&decoded_entry))?,
+            decoded_entry
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mempool_entry_records_with_a_contradictory_opaque_flag_are_corrupt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let decoded_entry = golden_added_entry(CURRENT_ARTIFACT_SCHEMA_VERSION)?;
+        let mut flagged_with_data = mempool_entry_record(&decoded_entry);
+        flagged_with_data.opaque = true;
+        let mut unflagged_without_data = flagged_with_data.clone();
+        unflagged_without_data.opaque = false;
+        unflagged_without_data.compact_transaction_data = None;
+
+        for record in [flagged_with_data, unflagged_without_data] {
+            assert!(decode_mempool_entry(&record.encode_to_vec()).is_err());
+        }
+        Ok(())
+    }
+
+    fn golden_chain_epoch(artifact_schema_version: ArtifactSchemaVersion) -> ChainEpoch {
+        ChainEpoch {
             id: ChainEpochId::new(7),
             network: GOLDEN_NETWORK,
             visible_tip_height: BlockHeight::new(120),
@@ -875,7 +978,13 @@ mod tests {
             artifact_schema_version,
             tip_metadata: ChainTipMetadata::new(1, 2, 3),
             created_at: UnixTimestampMillis::new(1_700_000_000_000),
-        };
+        }
+    }
+
+    fn golden_added_entry(
+        artifact_schema_version: ArtifactSchemaVersion,
+    ) -> Result<MempoolEntry, Box<dyn std::error::Error>> {
+        let first_seen_chain_epoch = golden_chain_epoch(artifact_schema_version);
         let shielded_action = |seed: u8| CompactShieldedAction {
             nullifier: [seed; 32],
             commitment: [seed.wrapping_add(1); 32],
