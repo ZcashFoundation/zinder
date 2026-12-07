@@ -737,6 +737,92 @@ The fixture uses transparent inputs and outputs, so its
 transaction bytes and node validation cost differ from an Orchard-to-Ironwood
 migration.
 
+### NU8 Regtest verification
+
+[`scripts/verify-nu8-regtest.sh`](../../scripts/verify-nu8-regtest.sh) and the
+`live::nu8_chain` tests in `zinder-ingest` check Zinder against a Zakura
+Regtest node that schedules NU8. Neither runs in a certified lane. The tests
+return early on a node whose upgrade table has no NU8.
+
+**1. Start the node.** Use a Zakura build with NU8 enabled. The `provenance`
+of `services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json` names
+the commit and features. Give the node the fixture's `activation_heights`;
+post-quantum coins activate with NU8, and the node refuses a configuration
+that still sets the removed `pq_activation_height`. Turn off cookie auth,
+bind JSON-RPC and the indexer to loopback, and start it with empty state.
+
+**2. Load the fixture chain.** Submit the fixture's blocks in height order.
+Each request goes to `curl` on standard input, because the block with the
+20-of-20 post-quantum multisig spend is too long for one command-line
+argument:
+
+```bash
+rpc=http://127.0.0.1:48232
+jq -c '.blocks[] | select(.height > 0)
+    | {jsonrpc: "2.0", id: 1, method: "submitblock", params: [.raw_block_hex]}' \
+  services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json |
+  while read -r request; do
+    curl -sS -H 'content-type: application/json' --data-binary @- "$rpc" <<<"$request" |
+      jq -e '.result == null' >/dev/null || { echo >&2 "submitblock failed"; break; }
+  done
+```
+
+**3. Run the script.** It needs `curl`, `jq`, `xxd`, `python3`, and `grpcurl`
+(`scripts/install-ci-tool.sh grpcurl` installs the pinned version). It starts
+`zinder serve --preset explorer --full-blocks` from an empty data directory
+while the node is rewound below NU8, then returns the node's blocks one
+post-quantum block at a time. Ingest follows the node across the activation,
+and at each step the script compares every post-quantum and script address
+the chain uses with the node's `getaddressbalance`, `getaddressutxos`, and
+`getaddresstxids`. With Docker, it also runs the PostgreSQL light-wallet
+composition against a throwaway `postgres:17.6-alpine` container, compares
+its forwarded address reads, and removes the container when it exits. Set
+`VERIFY_NU8_POSTGRES=0` to skip that composition. At the final tip it checks
+the capability names and contract revision each native service advertises,
+`ExplorerQuery.Search` for every compared address, the Cipherscan rich list
+and transparent supply breakdown against the node's balances and transparent
+pool, and the displaced-block archive against the blocks the node served. The
+breakdown needs a wallet endpoint that serves chain value pools, which
+`zinder serve` does not run, so the script reports it as a documented gap:
+
+```bash
+cargo build -p zinder
+ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232 \
+  ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:48230 \
+  ZINDER_NODE__AUTH__METHOD=basic \
+  ZINDER_NODE__AUTH__USERNAME=zakura \
+  ZINDER_NODE__AUTH__PASSWORD=zakura \
+  scripts/verify-nu8-regtest.sh
+```
+
+The script prints one line per outcome from E1 to E15, each `pass`, `fail`,
+or `not run`, and exits 1 when any outcome fails. A `documented gap` line
+follows an outcome when the chain exercises a documented limit, such as
+post-quantum parts that compact blocks leave out; it never fails the run.
+Each mismatch prints as it happens and is also written to
+`.tmp/verify-nu8-regtest/mismatches.log`, next to `zinder.log`. The node's
+and Zinder's answers at each address step are kept under `checkpoints/`.
+`scripts/verify-nu8-regtest.sh --help` lists the settings for the binary,
+scratch directory, ports, PostgreSQL composition, and timeout.
+
+**4. Run the live tests.** They accept the chain the script leaves behind:
+
+```bash
+ZINDER_TEST_LIVE=1 \
+  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232 \
+  ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:48230 \
+  ZINDER_NODE__AUTH__METHOD=basic \
+  ZINDER_NODE__AUTH__USERNAME=zakura \
+  ZINDER_NODE__AUTH__PASSWORD=zakura \
+  cargo nextest run -p zinder-ingest --profile=ci-live --run-ignored=all \
+    -E 'test(/^live::nu8_chain::/)'
+```
+
+**5. Reload before running the script again.** The script invalidates,
+replaces, and mines blocks, and its reorg checks expect a chain without side
+branches. Stop the node, delete its state, and repeat steps 1 and 2.
+
 ### Mempool send-to-visibility measurement
 
 Use a disposable Regtest node on the [NU7 schedule](#regtest-through-nu7).

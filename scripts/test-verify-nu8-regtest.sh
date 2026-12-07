@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+verify_script="$repository_root/scripts/verify-nu8-regtest.sh"
+fixture_root="$(mktemp -d "${TMPDIR:-/tmp}/zinder-verify-nu8.XXXXXX")"
+trap 'rm -rf -- "$fixture_root"' EXIT
+
+fail() {
+  echo >&2 "verify-nu8-regtest test failed: $*"
+  exit 1
+}
+
+linux_ephemeral_port_start=32768
+port_count=14
+
+documented_base=$(
+  "$verify_script" --help | grep -A1 'VERIFY_NU8_PORT_BASE' | grep -o 'default: [0-9]*' | grep -o '[0-9]*$'
+) || fail "--help does not document the VERIFY_NU8_PORT_BASE default"
+script_base=$(sed -n 's/^port_base="${VERIFY_NU8_PORT_BASE:-\([0-9]*\)}"$/\1/p' "$verify_script")
+[[ -n "$script_base" ]] || fail "the script no longer sets a numeric port_base default"
+[[ "$documented_base" == "$script_base" ]] \
+  || fail "--help documents port base $documented_base, the script uses $script_base"
+((script_base >= 1024 && script_base + port_count <= linux_ephemeral_port_start)) \
+  || fail "default ports $script_base to $((script_base + port_count - 1)) overlap Linux's ephemeral range"
+
+extract_function() {
+  local body
+  body=$(sed -n "/^$1() {\$/,/^}\$/p" "$verify_script")
+  [[ -n "$body" ]] || fail "verify-nu8-regtest.sh no longer defines $1"
+  printf '%s\n' "$body"
+}
+functions="$(extract_function stop_process)
+$(extract_function cleanup)
+$(extract_function start_postgres_composition)"
+
+# Runs start_postgres_composition against a Docker stub that keeps its
+# containers in a file, then exits through the script's cleanup trap. MODE
+# `run-fails` makes `docker run` leave a created container and fail.
+start_and_exit() {
+  local mode=$1
+  (
+    containers="$fixture_root/containers-$mode"
+    : >"$containers"
+    work="$fixture_root/work-$mode"
+    mkdir -p "$work"
+    postgres_wanted=1
+    postgres_image=postgres:17.6-alpine
+    postgres_port=31410
+    pg_writer_ops_port=31411
+    pg_compat_port=31412
+    pg_reader_ops_port=31413
+    zinder_bin=true
+    zinder_pid="" pg_writer_pid="" pg_reader_pid="" pg_container="" postgres_active="" postgres_problem=""
+    invalidated=()
+    docker() {
+      case "$1" in
+        run)
+          echo "$4" >>"$containers"
+          [[ "$mode" != run-fails ]] || { echo >&2 "pull access denied for $postgres_image"; return 125; }
+          ;;
+        container) grep -qx "$3" "$containers" ;;
+        rm) sed -i "/^$3\$/d" "$containers" ;;
+        exec) return 0 ;;
+        *) return 1 ;;
+      esac
+    }
+    rpc() { return 1; }
+    eval "$functions"
+    trap cleanup EXIT
+    start_postgres_composition
+    printf '%s' "$postgres_problem" >"$fixture_root/problem-$mode"
+  )
+}
+
+for mode in run-fails runs; do
+  start_and_exit "$mode" >/dev/null 2>&1 || fail "$mode: the composition start exited with status $?"
+  [[ ! -s "$fixture_root/containers-$mode" ]] \
+    || fail "$mode: container left behind: $(cat "$fixture_root/containers-$mode")"
+done
+grep -q 'docker run postgres:17.6-alpine failed: pull access denied' "$fixture_root/problem-run-fails" \
+  || fail "a failed docker run did not report its error: $(cat "$fixture_root/problem-run-fails")"
+[[ ! -s "$fixture_root/problem-runs" ]] \
+  || fail "a successful start reported a problem: $(cat "$fixture_root/problem-runs")"
+
+echo "verify-nu8-regtest port and container cleanup checks passed"
