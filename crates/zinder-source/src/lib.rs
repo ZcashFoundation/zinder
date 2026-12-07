@@ -22,6 +22,7 @@ pub mod tls_pem;
 mod transparent_address;
 mod transport;
 mod upstream_health;
+mod validator_accepted_encodings;
 mod zebra_indexer_block;
 mod zebra_indexer_chain_tip;
 mod zebra_indexer_mempool;
@@ -89,6 +90,7 @@ pub use upstream_health::{
     UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK,
     UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT, UpstreamHealthSnapshot,
 };
+pub use validator_accepted_encodings::with_validator_accepted_encodings;
 pub use zebra_indexer_block::{ZebraIndexerBlockSource, ZebraIndexerBlockSourceOptions};
 pub use zebra_indexer_chain_tip::{
     ChainTipNotification, ChainTipNotificationStream, ZebraIndexerChainTipSource,
