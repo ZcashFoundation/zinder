@@ -20,8 +20,8 @@ use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
     CommitmentTreeFrontiers, ConsensusBranchId, Network, NetworkUpgradeActivation,
-    NetworkUpgradeActivations, ShieldedProtocol, TransactionId, TransparentOutPoint,
-    UnixTimestampMillis,
+    NetworkUpgradeActivations, ShieldedProtocol, TransactionId, TransparentLockHash,
+    TransparentOutPoint, TransparentSpendFact, UnixTimestampMillis,
 };
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalFollower,
@@ -52,8 +52,8 @@ use zinder_store::{
     RocksDbResourceBudget,
 };
 use zinder_testkit::{
-    LogCapture, MockNodeSource, P2pkhSpendArgs, TransparentTestKey, ZIP317_FEE_ONE_IN_ONE_OUT_ZATS,
-    sample_regtest_upgrade_activations,
+    LogCapture, MockNodeSource, Nu8RegtestChain, P2pkhSpendArgs, TransparentTestKey,
+    ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, sample_regtest_upgrade_activations,
 };
 
 use super::fixture_block::following_tip_gate;
@@ -82,6 +82,11 @@ const ROOT_AND_RANKING_CONSUMERS: &[MaterializedViewConsumerSchema] = &[
 ];
 const BACKFILL_TIMEOUT: Duration = Duration::from_secs(10);
 const RANKING_ACTIVATED_EVENT: &str = "transparent_address_ranking_activated";
+/// First NU8 fixture block whose transactions spend post-quantum outputs.
+const NU8_POST_QUANTUM_SPEND_HEIGHT: u32 = 124;
+/// Holds every output the NU8 fixture creates below its first post-quantum
+/// spend, so the cache evicts none of them.
+const NU8_PREVOUT_CACHE_CAPACITY: usize = 16_384;
 
 #[tokio::test]
 async fn canonical_block_contexts_carry_header_transaction_and_intrinsic_facts()
@@ -539,6 +544,80 @@ async fn a_prevout_cache_rereads_outputs_whose_producing_block_a_reorg_replaced(
 }
 
 #[tokio::test]
+async fn post_quantum_spends_resolve_in_range_and_from_canonical_storage()
+-> Result<(), Box<dyn Error>> {
+    let PostQuantumSpendChain {
+        chain,
+        harness,
+        expected,
+    } = PostQuantumSpendChain::publish().await?;
+    let spending_height = BlockHeight::new(NU8_POST_QUANTUM_SPEND_HEIGHT);
+    let whole_chain = BlockHeightRange::inclusive(BlockHeight::new(1), spending_height);
+
+    let (in_range, range_reads) = with_prevout_metrics(|| {
+        CanonicalBlockContextReader::new(harness.secondary(), chain.activations())
+            .read_block_commit_contexts(whole_chain)
+    })?;
+    assert_post_quantum_spends(&chain, &in_range, &expected)?;
+    assert_eq!(range_reads.from_cache, 0);
+    assert_eq!(range_reads.from_canonical, 0);
+    assert_eq!(range_reads.producing_block_reads, 0);
+
+    let (from_storage, storage_reads) = with_prevout_metrics(|| {
+        CanonicalBlockContextReader::new(harness.secondary(), chain.activations())
+            .read_block_commit_contexts(BlockHeightRange::inclusive(
+                spending_height,
+                spending_height,
+            ))
+    })?;
+    assert_post_quantum_spends(&chain, &from_storage, &expected)?;
+    assert_eq!(storage_reads.in_range, 0);
+    assert_eq!(storage_reads.from_cache, 0);
+    assert_eq!(storage_reads.from_canonical, u64::try_from(expected.len())?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_prevout_cache_resolves_post_quantum_spends_from_earlier_ranges()
+-> Result<(), Box<dyn Error>> {
+    let PostQuantumSpendChain {
+        chain,
+        harness,
+        expected,
+    } = PostQuantumSpendChain::publish().await?;
+    let spending_height = BlockHeight::new(NU8_POST_QUANTUM_SPEND_HEIGHT);
+    let mut prevouts = PrevoutCache::new(NU8_PREVOUT_CACHE_CAPACITY);
+    CanonicalBlockContextReader::with_prevout_cache(
+        harness.secondary(),
+        chain.activations(),
+        &mut prevouts,
+    )
+    .read_block_commit_contexts(BlockHeightRange::inclusive(
+        BlockHeight::new(1),
+        BlockHeight::new(NU8_POST_QUANTUM_SPEND_HEIGHT - 1),
+    ))?;
+
+    let (contexts, reads) = with_prevout_metrics(|| {
+        CanonicalBlockContextReader::with_prevout_cache(
+            harness.secondary(),
+            chain.activations(),
+            &mut prevouts,
+        )
+        .read_block_commit_contexts(BlockHeightRange::inclusive(
+            spending_height,
+            spending_height,
+        ))
+    })?;
+
+    assert_post_quantum_spends(&chain, &contexts, &expected)?;
+    assert_eq!(reads.in_range, 0);
+    assert_eq!(reads.from_cache, u64::try_from(expected.len())?);
+    assert_eq!(reads.from_canonical, 0);
+    assert_eq!(reads.producing_block_reads, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unresolvable_transparent_prevouts_fail_hydration() -> Result<(), Box<dyn Error>> {
     let fabricated = TransactionId::from_bytes([0x5c; 32]);
     let harness = CanonicalHarness::spending(TransparentOutPoint::new(fabricated, 0)).await?;
@@ -841,6 +920,7 @@ fn forked_spend_chains() -> Result<ForkedSpendChains, Box<dyn Error>> {
 
 /// Prevout resolution counters recorded while one closure hydrated.
 struct PrevoutReads {
+    in_range: u64,
     from_cache: u64,
     from_canonical: u64,
     producing_block_reads: u64,
@@ -856,6 +936,11 @@ fn with_prevout_metrics<T>(
     Ok((
         hydrated,
         PrevoutReads {
+            in_range: counter_value(
+                &rendered,
+                "zinder_materialized_view_prevout_resolutions_total",
+                "source=\"range\"",
+            ),
             from_cache: counter_value(
                 &rendered,
                 "zinder_materialized_view_prevout_resolutions_total",
@@ -916,6 +1001,147 @@ fn assert_same_spends(
                 .ok_or("every non-coinbase input must resolve")?;
             assert_eq!(Some(spend), expected_spends.get(&input.spent_outpoint));
         }
+    }
+    Ok(())
+}
+
+/// The NU8 fixture cut at its first post-quantum spend and published as a
+/// settled canonical store, with the spend facts the node's answers imply for
+/// every input of the spending block.
+struct PostQuantumSpendChain {
+    chain: Nu8RegtestChain,
+    harness: CanonicalHarness,
+    expected: HashMap<TransparentOutPoint, TransparentSpendFact>,
+}
+
+impl PostQuantumSpendChain {
+    async fn publish() -> Result<Self, Box<dyn Error>> {
+        let spending_height = BlockHeight::new(NU8_POST_QUANTUM_SPEND_HEIGHT);
+        let chain = Nu8RegtestChain::load()?.truncated_at(spending_height)?;
+        let harness =
+            CanonicalHarness::publish_chain(chain.source_blocks().clone(), chain.activations())
+                .await?;
+        let expected = node_spend_facts(&chain, spending_height)?;
+        let post_quantum_inputs = chain
+            .oracles(spending_height)
+            .iter()
+            .map(|oracle| oracle.post_quantum_inputs.len())
+            .sum::<usize>();
+        assert!(
+            post_quantum_inputs > 0,
+            "block {NU8_POST_QUANTUM_SPEND_HEIGHT} must spend post-quantum outputs"
+        );
+        Ok(Self {
+            chain,
+            harness,
+            expected,
+        })
+    }
+}
+
+/// Spend facts the node's answers imply for every script and post-quantum
+/// input of the block at `height`, keyed by the outpoint each spends.
+fn node_spend_facts(
+    chain: &Nu8RegtestChain,
+    height: BlockHeight,
+) -> Result<HashMap<TransparentOutPoint, TransparentSpendFact>, Box<dyn Error>> {
+    let post_quantum_lock_hashes = chain.post_quantum_output_lock_hashes();
+    let mut produced = HashMap::new();
+    for (producing_height, block) in chain.source_blocks() {
+        for oracle in chain.oracles(*producing_height) {
+            for ((output_index, value_zat), script_pub_key) in
+                oracle.script_outputs.iter().zip(&oracle.script_pub_keys)
+            {
+                produced.insert(
+                    TransparentOutPoint::new(oracle.transaction_id, *output_index),
+                    (
+                        *value_zat,
+                        TransparentLockHash::of_script_pub_key(script_pub_key),
+                        block,
+                    ),
+                );
+            }
+            for output in &oracle.post_quantum_outputs {
+                let outpoint = TransparentOutPoint::new(oracle.transaction_id, output.output_index);
+                let lock_hash = post_quantum_lock_hashes
+                    .get(&outpoint)
+                    .copied()
+                    .ok_or("every post-quantum output must have a lock hash")?;
+                produced.insert(outpoint, (output.value_zat, lock_hash, block));
+            }
+        }
+    }
+    let spending_block = chain
+        .source_blocks()
+        .get(&height)
+        .ok_or_else(|| format!("the fixture must contain height {}", height.value()))?;
+    let mut spends = HashMap::new();
+    for (tx_index_in_block, oracle) in chain.oracles(height).iter().enumerate() {
+        let inputs = oracle
+            .script_inputs
+            .iter()
+            .enumerate()
+            .chain(oracle.post_quantum_inputs.iter().enumerate());
+        for (input_index, outpoint) in inputs {
+            let (value_zat, lock_hash, producing_block) = produced
+                .get(outpoint)
+                .ok_or("every input must spend an output the fixture produces")?;
+            spends.insert(
+                *outpoint,
+                TransparentSpendFact::new(
+                    *outpoint,
+                    u32::try_from(input_index)?,
+                    oracle.transaction_id,
+                    u32::try_from(tx_index_in_block)?,
+                    height,
+                    spending_block.hash,
+                    *value_zat,
+                    *lock_hash,
+                    producing_block.height,
+                    producing_block.hash,
+                ),
+            );
+        }
+    }
+    Ok(spends)
+}
+
+/// Asserts that the spending block's context carries the node's post-quantum
+/// inputs and resolves every spend in `expected`.
+///
+/// Every context of one read shares the range's spend map, so the map may
+/// hold other blocks' spends.
+fn assert_post_quantum_spends(
+    chain: &Nu8RegtestChain,
+    contexts: &HashMap<BlockHeight, Arc<BlockCommitContext>>,
+    expected: &HashMap<TransparentOutPoint, TransparentSpendFact>,
+) -> Result<(), Box<dyn Error>> {
+    let spending_height = BlockHeight::new(NU8_POST_QUANTUM_SPEND_HEIGHT);
+    let context = contexts
+        .get(&spending_height)
+        .ok_or("hydration must cover the spending block")?;
+    let post_quantum_inputs = context
+        .transactions
+        .iter()
+        .map(|transaction| {
+            transaction
+                .post_quantum_inputs
+                .iter()
+                .map(|input| input.spent_outpoint)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let node_post_quantum_inputs = chain
+        .oracles(spending_height)
+        .iter()
+        .map(|oracle| oracle.post_quantum_inputs.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(post_quantum_inputs, node_post_quantum_inputs);
+    let spends = context
+        .transparent_spends()
+        .ok_or("transparent spends must be hydrated")?;
+    for (outpoint, spend) in expected {
+        assert_eq!(spends.get(outpoint), Some(spend));
     }
     Ok(())
 }
