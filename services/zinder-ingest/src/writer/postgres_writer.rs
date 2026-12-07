@@ -56,8 +56,8 @@ use crate::{
         follow::{
             ReplacementMemory, confirm_live_subtree_roots, follow_readiness, next_settled_height,
             prepare_live_block, prepared_replacement_bytes, publish_follow_readiness,
-            reorg_window_exceeded, require_nonempty_replacement, source_block_bytes,
-            source_request,
+            reorg_window_exceeded, require_nonempty_replacement, source_behind_settled_tip,
+            source_block_bytes, source_request,
         },
         require_archive_construction_source, resolve_construction_range,
         validate_first_available_height,
@@ -1156,6 +1156,11 @@ async fn discover_postgres_fork(
     let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
     let local_tip = writer.event_fence().visible_tip();
     let configured_window = writer.reorg_policy().reorg_window_blocks();
+    if observed_tip.height <= settled_tip.height
+        && writer.block_hash_at_height(observed_tip.height).await? == Some(observed_tip.hash)
+    {
+        return Err(source_behind_settled_tip(observed_tip));
+    }
     let mut source_blocks = BTreeMap::new();
     if let Some(block) = prefetched {
         memory.retain_source(&block);

@@ -1464,12 +1464,7 @@ where
     let settled_tip = anchor.settled_tip();
     let configured_window_blocks = store.reorg_policy().reorg_window_blocks();
     if observed_tip.height <= settled_tip.height && is_local_canonical_block(store, observed_tip)? {
-        return Err(CanonicalFollowError::Source(
-            SourceError::BlockReorgDuringFetch {
-                height: observed_tip.height,
-                reason: "source tip is a canonical block at or below the settled tip",
-            },
-        ));
+        return Err(source_behind_settled_tip(observed_tip));
     }
     let search_start = local_tip.height.min(observed_tip.height);
     let mut memory = ReplacementMemory::new(config.max_replacement_bytes);
@@ -1710,6 +1705,18 @@ pub(crate) fn require_nonempty_replacement(
         ));
     }
     Ok(())
+}
+
+/// Refuses a source tip that is the store's own block at or below the settled tip.
+///
+/// That node is behind, not forked below settlement, so the refusal is a
+/// retryable source error and the follower reads the node again instead of
+/// parking with `reorg_window_exceeded`.
+pub(crate) fn source_behind_settled_tip(observed_tip: BlockId) -> CanonicalFollowError {
+    CanonicalFollowError::Source(SourceError::BlockReorgDuringFetch {
+        height: observed_tip.height,
+        reason: "source tip is a canonical block at or below the settled tip",
+    })
 }
 
 /// Refuses a fork whose common parent lies at or below the settled tip.
