@@ -280,7 +280,8 @@ pub struct UpgradeNotDecodableDetail {
     #[prost(uint32, tag = "2")]
     pub consensus_branch_id: u32,
     /// Transaction version the refused transaction uses, when the decoder
-    /// refused its format rather than its consensus branch.
+    /// refused its format or one of its bundles rather than its consensus
+    /// branch.
     #[prost(uint32, optional, tag = "3")]
     pub transaction_version: ::core::option::Option<u32>,
 }

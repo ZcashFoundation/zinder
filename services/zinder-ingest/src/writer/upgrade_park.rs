@@ -17,12 +17,13 @@
 //! branch must be that same branch. Every other refusal, a corrupt block or a
 //! node bug included, keeps failing the writer.
 //!
-//! A refused transaction format under a branch this build decodes holds the
-//! writer too, when that branch admits the format's version. ZIP 248 has not
-//! fixed the version 7 version group ID, so a node can mine version 7 under
-//! NU8 in a draft this build does not decode. No upgrade table names such a
-//! hold, so the writer reads the refused block again on each recheck, and
-//! only a commit at or above it ends the hold.
+//! A refused transaction format or version 7 bundle under a branch this build
+//! decodes holds the writer too, when that branch admits the version. ZIP 248
+//! has fixed neither the version 7 version group ID nor its bundle registry,
+//! so a node can mine version 7 under NU8 in a draft this build does not
+//! decode. No upgrade table names such a hold, so the writer reads the
+//! refused block again on each recheck, and only a commit at or above it ends
+//! the hold.
 
 use std::{sync::Arc, time::Duration};
 
@@ -50,6 +51,10 @@ use crate::{
 /// its own when the node reorganizes below the hold or stops activating the
 /// upgrade, without loading the node while the hold lasts.
 pub const DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The transaction version that carries bundles, the only one whose bundles
+/// a decoder refusal can name (ZIP 248).
+const BUNDLED_TRANSACTION_VERSION: u32 = 7;
 
 /// The lowest height at which an upgrade table activates a consensus branch
 /// this build does not decode.
@@ -201,7 +206,7 @@ pub(crate) struct UndecodableUpgrade {
     /// Consensus branch the upgrade schedule activates at `height`.
     pub(crate) consensus_branch_id: ConsensusBranchId,
     /// Transaction version the decoder refused, when it refused a
-    /// transaction format rather than a consensus branch.
+    /// transaction format or bundle rather than a consensus branch.
     pub(crate) transaction_version: Option<u32>,
     /// Why the writer cannot decode the block.
     pub(crate) reason: String,
@@ -234,7 +239,8 @@ impl UndecodableUpgrade {
 
     /// Whether an upgrade table names this hold: whether the branch active at
     /// its height is one this build does not decode. A hold under a branch
-    /// this build decodes stands on a refused transaction format instead.
+    /// this build decodes stands on a refused transaction format or bundle
+    /// instead.
     pub(crate) fn named_by_schedule(&self) -> bool {
         !decodes_consensus_branch(self.consensus_branch_id.value())
     }
@@ -297,10 +303,11 @@ where
 /// Returns the undecodable upgrade at `height` that `activations` explains.
 ///
 /// When `activations` activates a consensus branch this build does not
-/// decode at `height`, the refusal must name that branch or a transaction
-/// format this build does not decode. Under a branch this build decodes, the
-/// refusal must name a transaction format whose version that branch admits,
-/// such as version 7 under NU8 in a draft this build does not decode.
+/// decode at `height`, the refusal must name that branch, a transaction
+/// format, or a bundle this build does not decode. Under a branch this build
+/// decodes, the refusal must name a transaction format or bundle whose
+/// version that branch admits, such as version 7 under NU8 in a draft this
+/// build does not decode.
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "NewerProtocol is non_exhaustive in zinder-source; a kind this crate does not know is never corroborated"
@@ -312,22 +319,20 @@ fn corroborate(
     error: &CanonicalFollowError,
 ) -> Option<UndecodableUpgrade> {
     let active = activations.active_at(height)?.branch_id;
-    let transaction_version = if decodes_consensus_branch(active.value()) {
-        match newer_protocol {
-            NewerProtocol::TransactionVersion { version, .. }
-                if admits_transaction_version(active.value(), version) =>
-            {
-                Some(version)
-            }
-            _ => return None,
+    let transaction_version = match newer_protocol {
+        NewerProtocol::ConsensusBranch { branch_id } if branch_id == active.value() => None,
+        NewerProtocol::TransactionVersion { version, .. } => Some(version),
+        NewerProtocol::BundleType { .. } | NewerProtocol::BundleVariant { .. } => {
+            Some(BUNDLED_TRANSACTION_VERSION)
         }
-    } else {
-        match newer_protocol {
-            NewerProtocol::ConsensusBranch { branch_id } if branch_id == active.value() => None,
-            NewerProtocol::TransactionVersion { version, .. } => Some(version),
-            _ => return None,
-        }
+        _ => return None,
     };
+    if decodes_consensus_branch(active.value())
+        && !transaction_version
+            .is_some_and(|version| admits_transaction_version(active.value(), version))
+    {
+        return None;
+    }
     Some(UndecodableUpgrade {
         height,
         consensus_branch_id: active,
@@ -405,8 +410,9 @@ impl UpgradePark {
     /// still keeps the writer below it. At the same height `boundary` names
     /// the branch, because the tables are the newer observation.
     ///
-    /// A hold on a refused transaction format never bounds the writer here,
-    /// so the writer reads the refused block again on each recheck.
+    /// A hold on a refused transaction format or bundle never bounds the
+    /// writer here, so the writer reads the refused block again on each
+    /// recheck.
     pub(crate) fn bound(
         &self,
         boundary: Option<UndecodableActivation>,
@@ -420,9 +426,9 @@ impl UpgradePark {
     }
 
     /// The boundary below which a replacement stops: `boundary`, or the
-    /// block a hold on a refused transaction format stands on when it is
-    /// lower, so the writer follows a node branch that carries that block
-    /// only up to the block below it.
+    /// block a hold on a refused transaction format or bundle stands on when
+    /// it is lower, so the writer follows a node branch that carries that
+    /// block only up to the block below it.
     pub(crate) fn replacement_bound(
         &self,
         boundary: Option<UndecodableActivation>,
@@ -441,7 +447,8 @@ impl UpgradePark {
     ///
     /// Without a node table read in this run, nothing establishes that the
     /// held height became decodable, so the hold stays. No table names a
-    /// hold on a refused transaction format, so this never ends one.
+    /// hold on a refused transaction format or bundle, so this never ends
+    /// one.
     pub(crate) fn release_unless_scheduled(
         &mut self,
         schedules: &UpgradeSchedules,
@@ -537,8 +544,8 @@ fn lower_boundary(
 }
 
 fn log_hold(upgrade: &UndecodableUpgrade, visible_tip: BlockId) {
-    // A refused format can sit below the visible tip only on a node branch
-    // the store does not hold, so the store is not past it.
+    // A refused format or bundle can sit below the visible tip only on a
+    // node branch the store does not hold, so the store is not past it.
     if visible_tip.height >= upgrade.height && upgrade.named_by_schedule() {
         tracing::error!(
             target: "zinder::ingest",
@@ -559,7 +566,7 @@ fn log_hold(upgrade: &UndecodableUpgrade, visible_tip: BlockId) {
         transaction_version = ?upgrade.transaction_version,
         visible_tip_height = visible_tip.height.value(),
         reason = %upgrade.reason,
-        "canonical writer holds below a block that uses a network upgrade this Zinder release cannot decode: a consensus branch it does not know, or a transaction format it does not decode. Upgrade Zinder to a release that supports it"
+        "canonical writer holds below a block that uses a network upgrade this Zinder release cannot decode: a consensus branch it does not know, or a transaction format or bundle it does not decode. Upgrade Zinder to a release that supports it"
     );
 }
 
@@ -757,6 +764,35 @@ mod tests {
             .ok_or("a version 7 draft under an unknown active branch must park")?;
         assert_eq!(upgrade.transaction_version, Some(7));
         assert!(upgrade.named_by_schedule());
+        Ok(())
+    }
+
+    /// A version 7 bundle this build does not decode parks where NU8, which
+    /// admits version 7, is active, and names the bundle in its reason.
+    #[test]
+    fn an_undecoded_bundle_under_nu8_parks() -> Result<(), String> {
+        let nu8_active = activations(&[(NU7_BRANCH, 1), (NU8_BRANCH, 10)])?;
+        let nu7_active = activations(&[(SAPLING_BRANCH, 1), (NU7_BRANCH, 10)])?;
+        for (refused, named) in [
+            (bundle_type(6), "(bundle type 6)"),
+            (bundle_type(7), "(bundle type 7)"),
+            (bundle_variant(5, 1), "(bundle type 5, variant 1)"),
+        ] {
+            let upgrade =
+                classify(&refused, &nu8_active).ok_or("an undecoded bundle under NU8 must park")?;
+            assert_eq!(
+                upgrade.detail(),
+                UpgradeNotDecodableDetail {
+                    height: 10,
+                    consensus_branch_id: NU8_BRANCH,
+                    transaction_version: Some(7),
+                }
+            );
+            assert!(!upgrade.named_by_schedule());
+            assert!(upgrade.reason.contains(named), "{}", upgrade.reason);
+            // A branch that does not admit version 7 carries no bundle.
+            assert_eq!(classify(&refused, &nu7_active), None, "{named}");
+        }
         Ok(())
     }
 
@@ -1009,6 +1045,25 @@ mod tests {
             header: 0x8000_0007,
             version_group_id: Some(version_group_id),
             reason: "Unknown transaction format".to_owned(),
+        })
+    }
+
+    /// A version 7 transaction that carries `bundle_type`, which this build
+    /// does not decode.
+    fn bundle_type(bundle_type: u32) -> CanonicalFollowError {
+        refusal(DecodeError::UnsupportedBundleType {
+            bundle_type,
+            reason: "the v7 bundle is not registered".to_owned(),
+        })
+    }
+
+    /// A version 7 transaction that carries `bundle_type` under `variant`,
+    /// which this build does not decode.
+    fn bundle_variant(bundle_type: u32, variant: u32) -> CanonicalFollowError {
+        refusal(DecodeError::UnsupportedBundleVariant {
+            bundle_type,
+            variant,
+            reason: "the v7 bundle is not registered".to_owned(),
         })
     }
 

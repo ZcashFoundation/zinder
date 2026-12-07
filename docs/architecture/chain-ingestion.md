@@ -217,16 +217,19 @@ such as a corrupt block or a node bug, stops the writer. A refused append or
 replacement leaves the store as it was, whether it holds or stops the writer.
 
 A version 7 transaction in a draft of the format this release does not decode
-holds the writer too, under a branch the release decodes. ZIP 248 has not
-fixed the version 7 version group ID, and this release decodes only
-`0xFFFFFFF7`, the draft Zakura `7.0.0-alpha.5` implements
+holds the writer too, under a branch the release decodes. ZIP 248 has fixed
+neither the version 7 version group ID nor its bundle registry. This release
+decodes only `0xFFFFFFF7`, the draft Zakura `7.0.0-alpha.5` implements, and
+only the bundles that draft activates, which leave out the ZIP 233 bundle
 ([decoding](node-source-boundary.md#decoding-blocks-and-transactions)). A
-refusal of version 7 under another ID holds the writer when a table
-activates, at the block's height, a branch that admits version 7, which is
-NU8. No table names such a hold, so ingest reads the held block again every
-30 seconds and follows a replacement only up to the block below it.
+refusal of version 7 under another ID, or of a bundle type or bundle variant
+this release does not decode, holds the writer when a table activates, at
+the block's height, a branch that admits version 7, which is NU8. No table
+names such a hold, so ingest reads the held block again every 30 seconds and
+follows a replacement only up to the block below it.
 `upgrade_not_decodable` names the NU8 branch and transaction version 7, and
-the `canonical_upgrade_not_decodable` reason names the version group ID.
+the `canonical_upgrade_not_decodable` reason names the version group ID or
+the bundle.
 
 At or above a height where a table activates a branch this release cannot
 decode, ingest reads no blocks, so it cannot tell a corrupt block in the newer

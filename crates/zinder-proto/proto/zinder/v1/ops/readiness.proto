@@ -280,7 +280,8 @@ message UpgradeNotDecodableDetail {
   // version 7 draft this build does not decode, under a branch it knows.
   uint32 consensus_branch_id = 2;
   // Transaction version the refused transaction uses, when the decoder
-  // refused its format rather than its consensus branch.
+  // refused its format or one of its bundles rather than its consensus
+  // branch.
   optional uint32 transaction_version = 3;
 }
 

@@ -40,6 +40,8 @@ pub(super) const UNKNOWN_BRANCH: u32 = 0xFFFF_FFF0;
 const NU8_BRANCH: u32 = 0x42E1_3092;
 /// The header field of an overwintered version 7 transaction.
 const VERSION_7_HEADER: u32 = 0x8000_0007;
+/// The version 7 version group ID this build decodes.
+const DECODED_VERSION_7_GROUP: u32 = 0xFFFF_FFF7;
 /// The height of the first block the node builds under [`UNKNOWN_BRANCH`].
 const UPGRADE_HEIGHT: BlockHeight = BlockHeight::new(3);
 const RECHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -542,6 +544,72 @@ async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
     Ok(())
 }
 
+/// A version 7 transaction under NU8 that carries a bundle this build does
+/// not decode holds the writer below its block instead of stopping it.
+///
+/// The bundles are the ZIP 233 bundle, which the decoding library does not
+/// activate, a bundle type the ZIP 248 registry does not list, and the fee
+/// bundle under a variant other than 0. The writer commits the block once
+/// the node serves one there that it decodes.
+#[tokio::test]
+async fn an_undecoded_bundle_under_nu8_holds_the_writer_below_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    for bundle in [[6, 0], [7, 0], [5, 1]] {
+        let activations = Arc::new(sample_regtest_upgrade_activations());
+        let honest = parseable_multi_block_chain()?;
+        let checkpoints = checkpoints_for_parseable_chain(&honest, &activations)?;
+        let temporary = tempdir()?;
+        let (source, store) =
+            source_and_store_at_height_two(&honest, &activations, temporary.path()).await?;
+        source.serve_upgrade_schedule(schedule_activating(
+            &activations,
+            NU8_BRANCH,
+            UPGRADE_HEIGHT,
+        )?);
+        source.replace_chain(
+            with_coinbase(&honest, UPGRADE_HEIGHT, |_| {
+                Ok(version_7_with_delta(bundle))
+            })?,
+            checkpoints.clone(),
+            UPGRADE_HEIGHT,
+        );
+
+        let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+        let cancel = CancellationToken::new();
+        let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel))
+            .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
+        let drive = async {
+            let held = report_once(&readiness, |cause| {
+                matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
+            })
+            .await?;
+            source.replace_chain(honest.clone(), checkpoints.clone(), UPGRADE_HEIGHT);
+            let resumed = report_once(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
+            Ok::<_, Box<dyn std::error::Error>>((held, resumed))
+        };
+        let (driven, writer_exit) = tokio::join!(drive, follow_canonical_tip(store, follower));
+        let store = writer_exit?;
+        let (held, resumed) = driven?;
+
+        assert_eq!(
+            held.cause.upgrade_not_decodable_detail(),
+            Some(UpgradeNotDecodableDetail {
+                height: UPGRADE_HEIGHT.value(),
+                consensus_branch_id: NU8_BRANCH,
+                transaction_version: Some(7),
+            }),
+            "{bundle:?}"
+        );
+        assert_eq!(held.current_height, Some(2));
+        assert_eq!(resumed.cause, ReadinessCause::Ready);
+        assert_eq!(
+            store.event_fence().visible_tip(),
+            block_id(&honest, UPGRADE_HEIGHT.value())?
+        );
+    }
+    Ok(())
+}
+
 /// A node that reorganizes onto a branch whose block carries a version 7
 /// draft this build does not decode replaces the writer's branch up to the
 /// block below it and holds there.
@@ -777,12 +845,49 @@ fn with_upgrade_block(
 /// Returns `chain` with the coinbase at `height` starting with `fields`.
 ///
 /// The fields replace the coinbase's header, version group ID, and
-/// consensus branch ID, under the original block header, so the block keeps
-/// its hash and parent.
+/// consensus branch ID.
 fn with_coinbase_header(
     chain: &BTreeMap<BlockHeight, SourceBlock>,
     height: BlockHeight,
     fields: [u32; 3],
+) -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn std::error::Error>> {
+    with_coinbase(chain, height, |coinbase| {
+        let header = le_fields(&fields);
+        let mut rewritten = coinbase.to_vec();
+        rewritten
+            .get_mut(..header.len())
+            .ok_or("the coinbase is shorter than a version 5 header")?
+            .copy_from_slice(&header);
+        Ok(rewritten)
+    })
+}
+
+/// A version 7 transaction under NU8 in the draft this build decodes, whose
+/// only entry is a value pool delta of `bundle` (a bundle type and variant),
+/// with empty effecting and authorizing maps.
+fn version_7_with_delta(bundle: [u8; 2]) -> Vec<u8> {
+    let mut transaction = le_fields(&[VERSION_7_HEADER, DECODED_VERSION_7_GROUP, NU8_BRANCH, 0]);
+    transaction.push(1);
+    transaction.extend(bundle);
+    transaction.extend((-1_i64).to_le_bytes());
+    transaction.extend([0, 0]);
+    transaction
+}
+
+fn le_fields(fields: &[u32]) -> Vec<u8> {
+    fields
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect()
+}
+
+/// Returns `chain` with the coinbase at `height` replaced by `rewrite` of
+/// it, under the original block header, so the block keeps its hash and
+/// parent.
+fn with_coinbase(
+    chain: &BTreeMap<BlockHeight, SourceBlock>,
+    height: BlockHeight,
+    rewrite: impl FnOnce(&[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>>,
 ) -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn std::error::Error>> {
     let block = chain
         .get(&height)
@@ -807,14 +912,7 @@ fn with_coinbase_header(
     if raw_block_bytes.get(coinbase_offset..coinbase_end) != Some(coinbase.as_slice()) {
         return Err("the coinbase must follow the header and transaction count".into());
     }
-    let upgrade_header: Vec<u8> = fields
-        .iter()
-        .flat_map(|field| field.to_le_bytes())
-        .collect();
-    raw_block_bytes
-        .get_mut(coinbase_offset..coinbase_offset.saturating_add(upgrade_header.len()))
-        .ok_or("the coinbase is shorter than a version 5 header")?
-        .copy_from_slice(&upgrade_header);
+    raw_block_bytes.splice(coinbase_offset..coinbase_end, rewrite(&coinbase)?);
     let upgrade_block =
         SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, raw_block_bytes)?;
     assert_eq!(

@@ -67,7 +67,7 @@ To resume:
 
 Ingest reads the node's upgrade table again every 30 seconds. If the node drops the upgrade, ingest resumes on its own, logs `canonical_upgrade_park_released`, and the cause clears.
 
-If the detail names NU8 (`0x42e13092`) and transaction version 7, the node mines version 7 transactions under a version group ID this release does not decode, a later draft of ZIP 248. The `canonical_upgrade_not_decodable` reason names that ID. Upgrade Zinder to a release that decodes it, or run a node on the draft this release decodes; ingest follows on once it commits the held block.
+If the detail names NU8 (`0x42e13092`) and transaction version 7, the node mines version 7 transactions in a draft of ZIP 248 this release does not decode: under another version group ID, or with a bundle this release does not decode, such as the ZIP 233 bundle. The `canonical_upgrade_not_decodable` reason names that ID or bundle type. Upgrade Zinder to a release that decodes it, or run a node on the draft this release decodes; ingest follows on once it commits the held block.
 
 If ingest instead logs `canonical_store_past_undecodable_upgrade`, an earlier release committed blocks at or above the upgrade before ingest learned of it. Upgrade Zinder, then rebuild the canonical store and every store derived from it ([Initial sync](initial-sync.md)).
 
