@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::{ChainEpoch, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
-    PostgresStoreError, PostgresWriterFenceStatus,
+    PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
 use zinder_query::{
     ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader, build_postgres_pool_config,
@@ -178,6 +178,7 @@ fn build_server_and_tasks(
     .with_stale_tip_limit(config.stale_tip_limit)
     .with_tip_wait(configured_tip_wait(config, &cancel))
     .with_node_tip_witness(node_tip_witness.clone())
+    .with_serving_readiness(serving_readiness.runtime())
     .with_donation_address(config.donation_address.as_deref())
     .with_ping(configured_ping(config, &cancel))
     .with_response_compression(config.response_compression)
@@ -470,11 +471,25 @@ fn publish_pg_readiness(
     } else {
         ReadinessCause::IngestControlUnavailable
     };
-    serving_readiness
-        .dependencies()
-        .canonical_admission()
-        .publish_input(ReadinessInput::IngestControl, dependency);
-    let admission = if !fence.lease_active && within_ceiling {
+    let canonical_admission = serving_readiness.dependencies();
+    let canonical_admission = canonical_admission.canonical_admission();
+    canonical_admission.publish_input(ReadinessInput::IngestControl, dependency);
+    canonical_admission.publish_writer_upgrade_park(
+        fence
+            .upgrade_not_decodable
+            .map(PostgresWriterUpgradePark::readiness_detail),
+    );
+    let admission = if fence
+        .upgrade_not_decodable
+        .is_some_and(|park| park.tip_unconfirmed)
+    {
+        // The node left the visible tip for a branch that forks at or above
+        // the upgrade the writer cannot decode, so nothing confirms that tip.
+        ReadinessState {
+            current_height: visible_height,
+            ..ReadinessState::not_ready(ReadinessCause::CanonicalTipUnconfirmed)
+        }
+    } else if !fence.lease_active && within_ceiling {
         ReadinessState {
             cause: ReadinessCause::ServingPairStale {
                 lag_chain_epochs: 0,
@@ -1238,6 +1253,7 @@ mod tests {
             lease_expires_in_ms: -299_999,
             metadata_updated_age_ms: 301_000,
             activation_schedule: None,
+            upgrade_not_decodable: None,
         };
         let ceiling = Duration::from_secs(300);
 
@@ -1280,5 +1296,73 @@ mod tests {
         fence.lease_expires_in_ms = 1_000;
         publish_pg_readiness(&readiness, &fence, ceiling, true);
         assert_eq!(readiness.runtime().report().degraded, []);
+    }
+
+    /// A park the writer recorded in the store becomes the reader's cause,
+    /// which still admits traffic, and leaves with the row.
+    ///
+    /// A park recorded with an unconfirmed tip refuses traffic instead.
+    #[test]
+    fn a_recorded_upgrade_park_becomes_the_reader_cause_until_the_writer_clears_it() {
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        readiness
+            .dependencies()
+            .canonical_admission()
+            .publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        let epoch = epoch(20, 100);
+        let mut fence = PostgresWriterFenceStatus {
+            epoch,
+            fence: CanonicalEventFence::new(
+                epoch.id,
+                20,
+                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                    100,
+                    [0; 32],
+                ),
+            ),
+            owner_id: Some("writer".to_owned()),
+            lease_term: Some(1),
+            lease_active: true,
+            lease_expires_in_ms: 10_000,
+            metadata_updated_age_ms: 0,
+            activation_schedule: None,
+            upgrade_not_decodable: Some(zinder_postgres::PostgresWriterUpgradePark {
+                height: zinder_core::BlockHeight::new(101),
+                consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
+                transaction_version: None,
+                tip_unconfirmed: false,
+            }),
+        };
+        let ceiling = Duration::from_secs(300);
+
+        publish_pg_readiness(&readiness, &fence, ceiling, true);
+        let parked = readiness.runtime().report();
+        assert!(parked.is_ready);
+        assert_eq!(parked.current_height, Some(100));
+        assert_eq!(
+            parked.cause,
+            ReadinessCause::UpgradeNotDecodable {
+                height: 101,
+                consensus_branch_id: 0xFFFF_FFF0,
+                transaction_version: None,
+            }
+        );
+
+        // A writer whose node abandoned the visible tip at or above the
+        // upgrade refuses every call, as a RocksDB reader would.
+        if let Some(park) = fence.upgrade_not_decodable.as_mut() {
+            park.tip_unconfirmed = true;
+        }
+        publish_pg_readiness(&readiness, &fence, ceiling, true);
+        let unconfirmed = readiness.runtime().report();
+        assert!(!unconfirmed.is_ready);
+        assert_eq!(unconfirmed.cause, ReadinessCause::CanonicalTipUnconfirmed);
+        assert_eq!(unconfirmed.current_height, Some(100));
+
+        fence.upgrade_not_decodable = None;
+        publish_pg_readiness(&readiness, &fence, ceiling, true);
+        assert_eq!(readiness.runtime().report().cause, ReadinessCause::Ready);
     }
 }

@@ -536,6 +536,18 @@ fn record_readiness_metrics(state: &MetricsState) {
     .set(readiness_sync_lag_blocks(&report.cause));
 
     metrics::gauge!(
+        "zinder_readiness_upgrade_not_decodable_height",
+        "service" => state.service_name,
+        "network" => state.network_name
+    )
+    .set(
+        report
+            .cause
+            .upgrade_not_decodable_detail()
+            .map_or(0.0, |park| f64::from(park.height)),
+    );
+
+    metrics::gauge!(
         "zinder_readiness_replica_lag_chain_epochs",
         "service" => state.service_name,
         "network" => state.network_name
@@ -568,6 +580,7 @@ fn readiness_sync_lag_blocks(cause: &crate::ReadinessCause) -> f64 {
         | crate::ReadinessCause::CursorAtRisk { .. }
         | crate::ReadinessCause::CanonicalStoreDamaged { .. }
         | crate::ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+        | crate::ReadinessCause::UpgradeNotDecodable { .. }
         | crate::ReadinessCause::ShuttingDown
         | crate::ReadinessCause::UpstreamNotReady(_) => 0.0,
     }
@@ -594,6 +607,7 @@ fn readiness_replica_lag_chain_epochs(cause: &crate::ReadinessCause) -> f64 {
         | crate::ReadinessCause::CursorAtRisk { .. }
         | crate::ReadinessCause::CanonicalStoreDamaged { .. }
         | crate::ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+        | crate::ReadinessCause::UpgradeNotDecodable { .. }
         | crate::ReadinessCause::ShuttingDown
         | crate::ReadinessCause::UpstreamNotReady(_) => 0.0,
     }

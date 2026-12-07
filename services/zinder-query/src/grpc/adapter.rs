@@ -28,7 +28,9 @@ use zinder_proto::{
         standard_fee_message,
     },
 };
-use zinder_runtime::{AuthenticatedChannel, Readiness, RepeatedFieldGuard, ResponseCompression};
+use zinder_runtime::{
+    AuthenticatedChannel, Readiness, RepeatedFieldGuard, ResponseCompression, WalletRpcMetricsLayer,
+};
 
 use crate::record_proxy_outcome;
 use zinder_store::{
@@ -257,6 +259,14 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         Response::new(end_on_shutdown(stream, self.shutdown.as_ref()))
     }
 
+    /// Refuses a `method` request whose answer depends on the chain tip
+    /// while the canonical writer holds below a block it cannot decode.
+    fn admit_chain_tip_answer(&self, method: &'static str) -> Result<(), Status> {
+        self.traffic_readiness.as_ref().map_or(Ok(()), |readiness| {
+            readiness.admit_chain_tip_answer(WalletRpcMetricsLayer::WalletQuery, method)
+        })
+    }
+
     /// Wraps this adapter in the generated tonic server type, behind the
     /// pre-decode bounds of [`WALLET_QUERY_FIELD_LIMITS`](super::WALLET_QUERY_FIELD_LIMITS).
     #[must_use]
@@ -462,6 +472,9 @@ where
     ) -> Result<Response<wallet::VisibleTipBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1)?;
         let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        if at_epoch_id.is_none() {
+            self.admit_chain_tip_answer("VisibleTipBlock")?;
+        }
         unary_response(
             self.query_api
                 .visible_tip_block(at_epoch_id)
@@ -573,6 +586,7 @@ where
             Err(error @ QueryError::CanonicalHistoryUnavailable { .. })
                 if at_epoch_id.is_none() =>
             {
+                self.admit_chain_tip_answer("Transaction")?;
                 let client = self.ingest_control_client()?;
                 return mempool_transaction_below_history_floor(
                     client,
@@ -591,6 +605,9 @@ where
                 .into_status(TRANSACTION_NOT_FOUND_IN_CHAIN));
         }
 
+        // A transaction the store does not hold may be in the mempool or in
+        // a block above the held one, so no answer is current.
+        self.admit_chain_tip_answer("Transaction")?;
         let client = self.ingest_control_client()?;
         mempool_transaction_after_canonical_miss(client, transaction_id, chain_epoch)
             .await
@@ -722,6 +739,9 @@ where
             capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
         )?;
         let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        if at_epoch_id.is_none() {
+            self.admit_chain_tip_answer("LatestTreeStateCheckpoint")?;
+        }
         unary_response(
             self.query_api
                 .latest_tree_state_checkpoint(at_epoch_id)

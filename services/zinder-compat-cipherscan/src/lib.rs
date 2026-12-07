@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use time::{Date, Duration, Month, OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::task::JoinHandle;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tonic::Code;
 use zebra_chain::{
@@ -109,8 +110,11 @@ use zinder_proto::v1::{
         mempool_event_envelope, transaction_location, wallet_query_client::WalletQueryClient,
     },
 };
-use zinder_proto::wire::TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH;
-use zinder_runtime::AuthenticatedChannel;
+use zinder_proto::wire::{TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, upgrade_not_decodable_refusal};
+use zinder_runtime::{
+    AuthenticatedChannel, ComposedReadiness, WALLET_UPGRADE_HOLD_POLL_INTERVAL,
+    follow_wallet_upgrade_hold,
+};
 use zinder_source::TransactionPublicFactSet;
 use zinder_source::decode::decode_transaction_prefix;
 
@@ -902,6 +906,34 @@ impl CipherscanRestAdapter {
 
     fn wallet_client(&self) -> WalletQueryClient<AuthenticatedChannel> {
         WalletQueryClient::new(self.wallet_channel.clone())
+    }
+
+    /// Spawns the task that records on `readiness` whether the canonical
+    /// writer behind the adapter's `WalletQuery` holds below a block it
+    /// cannot decode, until `cancel` is cancelled.
+    ///
+    /// See [`zinder_runtime::follow_wallet_upgrade_hold`].
+    #[must_use]
+    pub fn spawn_wallet_upgrade_hold_follower(
+        &self,
+        readiness: ComposedReadiness,
+        cancel: CancellationToken,
+    ) -> JoinHandle<()> {
+        let adapter = self.clone();
+        tokio::spawn(follow_wallet_upgrade_hold(
+            readiness,
+            WALLET_UPGRADE_HOLD_POLL_INTERVAL,
+            cancel,
+            move || {
+                let mut wallet_client = adapter.wallet_client();
+                async move {
+                    wallet_client
+                        .visible_tip_block(VisibleTipBlockRequest { at_epoch_id: None })
+                        .await
+                        .map(drop)
+                }
+            },
+        ))
     }
 
     fn subscribe_realtime_events(&self) -> broadcast::Receiver<CipherscanRealtimeDispatch> {
@@ -2480,6 +2512,11 @@ pub enum CipherscanRestError {
 impl IntoResponse for CipherscanRestError {
     fn into_response(self) -> Response {
         let (status, code) = match &self {
+            // The canonical writer holds below a block this release cannot
+            // decode, so the route cannot answer until an operator upgrades.
+            Self::Upstream(upstream) if upgrade_not_decodable_refusal(upstream).is_some() => {
+                (StatusCode::SERVICE_UNAVAILABLE, "upgrade_not_decodable")
+            }
             Self::Upstream(upstream) => match upstream.code() {
                 Code::InvalidArgument => (StatusCode::BAD_REQUEST, "invalid_argument"),
                 Code::NotFound => (StatusCode::NOT_FOUND, "not_found"),
@@ -17877,6 +17914,33 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["success"], json!(false));
         assert_eq!(body["code"], json!("upstream_unavailable"));
+        Ok(())
+    }
+
+    /// A Zinder refusal because the canonical writer holds below a block it
+    /// cannot decode keeps its cause on the REST surface.
+    #[tokio::test]
+    async fn an_upgrade_hold_refusal_names_its_cause() -> Result<(), Box<dyn std::error::Error>> {
+        let park = zinder_proto::v1::ops::UpgradeNotDecodableDetail {
+            height: 3_146_400,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: None,
+        };
+        let (status, body) = read_json_response(
+            CipherscanRestError::Upstream(zinder_runtime::not_ready_status(
+                &zinder_runtime::ReadinessCause::upgrade_not_decodable(park),
+            ))
+            .into_response(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], json!("upgrade_not_decodable"));
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("3146400")),
+            "{body}"
+        );
         Ok(())
     }
 

@@ -204,6 +204,56 @@ async fn overlapping_fee_requests_share_only_the_in_flight_fee_read() -> Result<
     Ok(())
 }
 
+/// A light-wallet adapter whose writer holds at an undecodable upgrade
+/// refuses the reads its node would answer at its own tip, without asking
+/// the node, because that tip lies above the held chain view.
+#[tokio::test]
+async fn node_answered_reads_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> Result<()>
+{
+    use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
+
+    let fixture = Fixture::new([])?;
+    let held_below = super::transparent_wallet_serving::HELD_BELOW;
+    let park = UpgradeNotDecodableDetail {
+        height: held_below,
+        consensus_branch_id: zinder_testkit::UNDECODABLE_TEST_BRANCH_ID,
+        transaction_version: None,
+    };
+    let adapter = fixture
+        .adapter
+        .clone()
+        .with_serving_readiness(Readiness::new(ReadinessState::upgrade_not_decodable(
+            park,
+            Some(1),
+        )));
+    let refusals = [
+        adapter.get_taddress_balance(balance_request()).await.err(),
+        adapter.get_address_utxos(utxo_request(0)).await.err(),
+        adapter
+            .get_address_utxos_stream(utxo_request(0))
+            .await
+            .err(),
+        adapter
+            .get_transaction(Request::new(lightwalletd::TxFilter {
+                hash: vec![0x22; 32],
+                ..lightwalletd::TxFilter::default()
+            }))
+            .await
+            .err(),
+    ];
+    for refused in refusals {
+        let refused = refused.ok_or_else(|| eyre!("a held writer's node answered a tip read"))?;
+        zinder_testkit::check_upgrade_park_refusal(&refused, held_below)?;
+    }
+    for node_method in ["getaddressbalance", "getaddressutxos", "getrawmempool"] {
+        assert!(
+            fixture.node.requests_for(node_method)?.is_empty(),
+            "{node_method}"
+        );
+    }
+    Ok(())
+}
+
 /// Default node-call budget with two address-history streams and two
 /// unspent-output response bodies, and no place to wait for either, so a
 /// third stream or response is refused at once.

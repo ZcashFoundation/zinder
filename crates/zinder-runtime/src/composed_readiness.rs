@@ -12,10 +12,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
 };
 
 use parking_lot::Mutex;
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+use tonic::Status;
+use zinder_proto::{v1::ops::UpgradeNotDecodableDetail, wire::upgrade_not_decodable_refusal};
 
 use crate::readiness::{Readiness, ReadinessCause, ReadinessDependency, ReadinessState};
 
@@ -70,7 +74,10 @@ impl ReadinessInput {
 /// dependency, reporting a canonical writer's `reorg_window_exceeded` halt,
 /// then a refusing admission state, then refusing required inputs in
 /// [`ReadinessInput`] declaration order. Otherwise the admission state,
-/// including a warning that still admits traffic, is the projection.
+/// including a warning that still admits traffic, is the projection, unless
+/// a reader recorded a writer held at an undecodable upgrade with
+/// [`Self::publish_writer_upgrade_park`], whose `upgrade_not_decodable`
+/// replaces it.
 #[derive(Clone, Debug)]
 pub struct ComposedReadiness {
     runtime: Readiness,
@@ -84,6 +91,7 @@ struct Composition {
     admission: ReadinessState,
     inputs: BTreeMap<ReadinessInput, ReadinessCause>,
     dependency_inputs: BTreeSet<ReadinessInput>,
+    writer_upgrade_park: Option<UpgradeNotDecodableDetail>,
 }
 
 impl ComposedReadiness {
@@ -153,6 +161,7 @@ impl ComposedReadiness {
                     .map(|input| (*input, ReadinessCause::Starting))
                     .collect(),
                 dependency_inputs,
+                writer_upgrade_park: None,
             })),
         };
         composed.publish_with(|_| {});
@@ -265,6 +274,27 @@ impl ComposedReadiness {
         self.publish_with(|composition| composition.is_shutting_down = true);
     }
 
+    /// Records the block the canonical writer holds below because it cannot
+    /// decode it, or `None` once the writer no longer holds.
+    ///
+    /// The canonical writer records its own hold here, and a reader records
+    /// every writer report it accepts. The record is independent of the
+    /// admission state, so a node outage or a sync wait during the hold does
+    /// not clear it. While an admission state that admits traffic projects,
+    /// the recorded block replaces its cause with `upgrade_not_decodable`, so
+    /// the runtime keeps serving its chain view but its tip-dependent calls
+    /// refuse. A refusing admission or input still supplies the projection.
+    pub fn publish_writer_upgrade_park(&self, park: Option<UpgradeNotDecodableDetail>) {
+        self.publish_with(|composition| composition.writer_upgrade_park = park);
+    }
+
+    /// Returns the block last recorded with
+    /// [`Self::publish_writer_upgrade_park`], whatever the admission state.
+    #[must_use]
+    pub fn writer_upgrade_park(&self) -> Option<UpgradeNotDecodableDetail> {
+        self.composition.lock().writer_upgrade_park
+    }
+
     #[allow(
         clippy::significant_drop_tightening,
         reason = "the composition lock must cover runtime publication so a stale projection cannot overtake a concurrent failure"
@@ -315,6 +345,10 @@ fn project(composition: &Composition) -> ReadinessState {
     if let Some(cause) = overriding_cause {
         projected.cause = cause;
         projected.target_height = None;
+    } else if let Some(park) = composition.writer_upgrade_park
+        && projected.cause.permits_traffic()
+    {
+        projected.cause = ReadinessCause::upgrade_not_decodable(park);
     }
     projected
 }
@@ -330,6 +364,51 @@ fn dependencies(composition: &Composition) -> Vec<ReadinessDependency> {
             cause: cause.clone(),
         })
         .collect()
+}
+
+/// How often [`follow_wallet_upgrade_hold`] asks the composed `WalletQuery`
+/// for its visible tip.
+pub const WALLET_UPGRADE_HOLD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Records on `readiness`, until `stopping` is cancelled, whether the
+/// canonical writer behind a `WalletQuery` this runtime composes holds below
+/// a block it cannot decode.
+///
+/// A runtime that reads its chain through another runtime's `WalletQuery`,
+/// such as the Explorer or the Cipherscan adapter, learns the hold from the
+/// service it calls. Every `poll_interval`, `visible_tip` asks for the
+/// unpinned visible tip. A refusal with readiness cause
+/// `upgrade_not_decodable` records the held block, and an answer clears it.
+/// Any other failure, or no answer within `poll_interval`, leaves the record
+/// unchanged, because it says nothing about the writer.
+pub async fn follow_wallet_upgrade_hold<Probe, Answer>(
+    readiness: ComposedReadiness,
+    poll_interval: Duration,
+    stopping: CancellationToken,
+    mut visible_tip: Probe,
+) where
+    Probe: FnMut() -> Answer,
+    Answer: Future<Output = Result<(), Status>>,
+{
+    loop {
+        let answer = tokio::select! {
+            () = stopping.cancelled() => return,
+            answer = tokio::time::timeout(poll_interval, visible_tip()) => answer,
+        };
+        match answer {
+            Ok(Ok(())) => readiness.publish_writer_upgrade_park(None),
+            Ok(Err(status)) => {
+                if let Some(park) = upgrade_not_decodable_refusal(&status) {
+                    readiness.publish_writer_upgrade_park(Some(park));
+                }
+            }
+            Err(_elapsed) => {}
+        }
+        tokio::select! {
+            () = stopping.cancelled() => return,
+            () = tokio::time::sleep(poll_interval) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -485,6 +564,7 @@ mod tests {
                 admission,
                 inputs: inputs.into_iter().collect(),
                 dependency_inputs: BTreeSet::new(),
+                writer_upgrade_park: None,
             };
             assert_eq!(project(&composition).cause, expected, "case: {name}");
         }
@@ -597,6 +677,7 @@ mod tests {
                     ReadinessInput::NodeSource,
                     ReadinessInput::IngestControl,
                 ]),
+                writer_upgrade_park: None,
             };
             assert_eq!(project(&composition).cause, expected, "case: {name}");
             let degraded = dependencies(&composition)
@@ -685,6 +766,7 @@ mod tests {
             admission: ready_admission.clone(),
             inputs: BTreeMap::from([(ReadinessInput::NodeSource, ReadinessCause::Ready)]),
             dependency_inputs: BTreeSet::new(),
+            writer_upgrade_park: None,
         };
         assert_eq!(project(&composition), ready_admission);
 
@@ -730,6 +812,90 @@ mod tests {
         composed.publish_admission(ReadinessState::ready(Some(6)));
         composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
         assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
+    }
+
+    #[test]
+    fn a_writer_upgrade_park_replaces_only_a_cause_that_admits_traffic() {
+        let park = UpgradeNotDecodableDetail {
+            height: 12,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: None,
+        };
+        let held = ReadinessCause::upgrade_not_decodable(park);
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::new(runtime.clone(), &[ReadinessInput::NodeSource]);
+        composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        composed.publish_admission(ReadinessState::ready(Some(11)));
+        composed.publish_writer_upgrade_park(Some(park));
+        let report = runtime.report();
+        assert_eq!(report.cause, held);
+        assert!(report.is_ready);
+        assert_eq!(report.current_height, Some(11));
+
+        composed.update_admission(|admission| admission.cause = stale_pair());
+        assert_eq!(runtime.report().cause, held);
+
+        composed.publish_admission(ReadinessState::not_ready(
+            ReadinessCause::CanonicalTipUnconfirmed,
+        ));
+        assert_eq!(
+            runtime.report().cause,
+            ReadinessCause::CanonicalTipUnconfirmed
+        );
+        composed.publish_admission(ReadinessState::ready(Some(11)));
+        composed.publish_input(ReadinessInput::NodeSource, node_unavailable());
+        assert_eq!(runtime.report().cause, node_unavailable());
+        // The record outlives a refusing cause that hides it.
+        assert_eq!(composed.writer_upgrade_park(), Some(park));
+
+        composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        assert_eq!(runtime.report().cause, held);
+        composed.publish_writer_upgrade_park(None);
+        assert_eq!(runtime.report().cause, ReadinessCause::Ready);
+        assert_eq!(composed.writer_upgrade_park(), None);
+    }
+
+    /// A composing runtime records the hold its `WalletQuery` refuses with,
+    /// keeps it through an unrelated failure, and clears it on an answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_composing_runtime_follows_the_hold_of_the_wallet_query_it_calls() {
+        let park = UpgradeNotDecodableDetail {
+            height: 12,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: None,
+        };
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::new(runtime.clone(), &[]);
+        composed.publish_admission(ReadinessState::ready(None));
+        let answers = Arc::new(Mutex::new(vec![
+            Ok(()),
+            Err(Status::unavailable("the wallet query is restarting")),
+            Err(crate::not_ready_status(
+                &ReadinessCause::upgrade_not_decodable(park),
+            )),
+        ]));
+        let stopping = CancellationToken::new();
+        let follower = tokio::spawn(follow_wallet_upgrade_hold(
+            composed.clone(),
+            WALLET_UPGRADE_HOLD_POLL_INTERVAL,
+            stopping.clone(),
+            move || {
+                let answer = answers.lock().pop().unwrap_or(Ok(()));
+                async move { answer }
+            },
+        ));
+        tokio::task::yield_now().await;
+        assert_eq!(composed.writer_upgrade_park(), Some(park));
+        assert!(runtime.report().is_ready);
+        tokio::time::sleep(WALLET_UPGRADE_HOLD_POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(composed.writer_upgrade_park(), Some(park));
+        tokio::time::sleep(WALLET_UPGRADE_HOLD_POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(composed.writer_upgrade_park(), None);
+        assert_eq!(runtime.report().cause, ReadinessCause::Ready);
+        stopping.cancel();
+        assert!(follower.await.is_ok());
     }
 
     #[test]

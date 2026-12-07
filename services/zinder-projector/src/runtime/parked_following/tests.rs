@@ -1125,6 +1125,7 @@ impl CanonicalControl for RecordingCanonicalControl {
                 reorg_window_exceeded: None,
                 tip_unconfirmed: false,
                 canonical_store_damaged: None,
+                upgrade_not_decodable: None,
             })
         })
         .map(Response::new)

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHash, ChainEpochId, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
-    PostgresStoreError, PostgresWriterFenceStatus,
+    PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
 use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
 use zinder_query::{
@@ -347,6 +347,7 @@ async fn refresh_slot_once(
                 Instant::now(),
             ) {
                 publish_snapshot_into_slot(slot, &mut state, composed_readiness, snapshot);
+                let cause = publish_writer_upgrade_hold(composed_readiness, &fence, cause);
                 composed_readiness.publish_input(ReadinessInput::CanonicalCatchup, cause);
             }
             Ok(())
@@ -384,6 +385,32 @@ async fn refresh_slot_once(
     };
     drop(state);
     outcome
+}
+
+/// Records the writer's upgrade hold from `fence` and returns the catch-up
+/// cause for an admitted writer lease whose cause is `lease_cause`.
+///
+/// A hold whose writer's node abandoned the visible tip at or above the
+/// undecodable upgrade leaves nothing that confirms that tip, so the cause
+/// becomes `canonical_tip_unconfirmed`, which refuses every call.
+fn publish_writer_upgrade_hold(
+    composed_readiness: &ComposedReadiness,
+    fence: &PostgresWriterFenceStatus,
+    lease_cause: ReadinessCause,
+) -> ReadinessCause {
+    composed_readiness.publish_writer_upgrade_park(
+        fence
+            .upgrade_not_decodable
+            .map(PostgresWriterUpgradePark::readiness_detail),
+    );
+    if fence
+        .upgrade_not_decodable
+        .is_some_and(|park| park.tip_unconfirmed)
+    {
+        ReadinessCause::CanonicalTipUnconfirmed
+    } else {
+        lease_cause
+    }
 }
 
 async fn read_or_open_snapshot(
@@ -508,5 +535,85 @@ mod tests {
             Some(ReadinessCause::Ready)
         );
         Ok(())
+    }
+
+    fn fence_holding_at(park: Option<PostgresWriterUpgradePark>) -> PostgresWriterFenceStatus {
+        use zinder_core::{
+            BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
+            CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainTipMetadata, Network,
+            UnixTimestampMillis,
+        };
+        let epoch = ChainEpoch {
+            id: ChainEpochId::new(20),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(100),
+            visible_tip_hash: BlockHash::from_bytes([1; 32]),
+            settled_tip_height: BlockHeight::new(0),
+            settled_tip_hash: BlockHash::from_bytes([0; 32]),
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
+            tip_metadata: ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(0),
+        };
+        PostgresWriterFenceStatus {
+            epoch,
+            fence: zinder_store::CanonicalEventFence::new(
+                epoch.id,
+                20,
+                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                    100,
+                    [0; 32],
+                ),
+            ),
+            owner_id: Some("writer".to_owned()),
+            lease_term: Some(1),
+            lease_active: true,
+            lease_expires_in_ms: 10_000,
+            metadata_updated_age_ms: 0,
+            activation_schedule: None,
+            upgrade_not_decodable: park,
+        }
+    }
+
+    /// The recorded hold reaches the Explorer's readiness and admits
+    /// traffic, an unconfirmed tip refuses every call, and the hold leaves
+    /// with the row.
+    #[test]
+    fn a_recorded_writer_hold_becomes_the_explorer_cause_until_the_writer_clears_it() {
+        let readiness = Readiness::default();
+        let composed =
+            ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
+        composed.publish_admission(ReadinessState::ready(None));
+        let mut park = PostgresWriterUpgradePark {
+            height: zinder_core::BlockHeight::new(101),
+            consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
+            transaction_version: None,
+            tip_unconfirmed: false,
+        };
+        let held = ReadinessCause::upgrade_not_decodable(park.readiness_detail());
+
+        for (recorded, expected, is_ready) in [
+            (Some(park), held, true),
+            (
+                Some({
+                    park.tip_unconfirmed = true;
+                    park
+                }),
+                ReadinessCause::CanonicalTipUnconfirmed,
+                false,
+            ),
+            (None, ReadinessCause::Ready, true),
+        ] {
+            let cause = publish_writer_upgrade_hold(
+                &composed,
+                &fence_holding_at(recorded),
+                ReadinessCause::Ready,
+            );
+            composed.publish_input(ReadinessInput::CanonicalCatchup, cause);
+            let report = readiness.report();
+            assert_eq!(report.cause, expected);
+            assert_eq!(report.is_ready, is_ready);
+        }
     }
 }

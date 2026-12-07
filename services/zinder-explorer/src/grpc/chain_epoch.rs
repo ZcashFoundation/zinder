@@ -7,9 +7,10 @@ use tonic::{Request, Status};
 use zinder_core::wire::decode_rpc_block_hash_hex;
 use zinder_core::{BlockHeight, BlockId};
 use zinder_proto::v1::wallet::{
-    self, BlockSelector, BlockSelectorRequest, VisibleTipBlockRequest, block_selector,
-    wallet_query_client::WalletQueryClient,
+    self, BlockSelector, BlockSelectorRequest, SettledTipBlockRequest, VisibleTipBlockRequest,
+    block_selector, wallet_query_client::WalletQueryClient,
 };
+use zinder_proto::wire::upgrade_not_decodable_refusal;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::error::ExplorerError;
@@ -22,15 +23,48 @@ use super::error::ExplorerError;
 /// other pin fails with `FAILED_PRECONDITION` and
 /// `CHAIN_EPOCH_PIN_UNAVAILABLE`, which callers return unchanged so a pinned
 /// read never falls back to an unpinned one (ADR-0003).
+///
+/// While the canonical writer holds below a block it cannot decode, the
+/// wallet plane refuses an unpinned `VisibleTipBlock`, because its answer is
+/// the chain tip. A read that only needs an epoch to answer at then takes the
+/// current epoch from `WalletQuery.SettledTipBlock`, so it serves from the
+/// held chain view.
 pub(crate) async fn resolve_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     at_epoch_id: Option<u64>,
 ) -> Result<wallet::ChainEpoch, Status> {
-    response_chain_epoch(visible_tip_response(wallet_client, at_epoch_id).await?)
+    match visible_tip_response(wallet_client, at_epoch_id).await {
+        Ok(response) => response_chain_epoch(response),
+        Err(refusal)
+            if at_epoch_id.is_none() && upgrade_not_decodable_refusal(&refusal).is_some() =>
+        {
+            held_chain_epoch(wallet_client).await
+        }
+        Err(status) => Err(status),
+    }
+}
+
+async fn held_chain_epoch(
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<wallet::ChainEpoch, Status> {
+    within_wallet_query_deadline(
+        "SettledTipBlock",
+        wallet_client.settled_tip_block(Request::new(SettledTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner()
+    .chain_view
+    .and_then(|chain_view| chain_view.chain_epoch)
+    .ok_or_else(|| {
+        ExplorerError::internal("SettledTipBlockResponse.chain_view.chain_epoch missing").into()
+    })
 }
 
 /// Resolves the current chain epoch together with the height of the visible
 /// tip block the same `WalletQuery.VisibleTipBlock` response names.
+///
+/// The answer is the chain tip, so it keeps the wallet plane's
+/// `upgrade_not_decodable` refusal while the canonical writer holds.
 pub(crate) async fn resolve_visible_tip(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<(wallet::ChainEpoch, u32), Status> {

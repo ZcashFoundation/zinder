@@ -96,7 +96,10 @@ pub use canonical_fence_attestation::{
     refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
 pub use canonical_writer_status::CanonicalWriterStatusClient;
-pub use composed_readiness::{ComposedReadiness, ReadinessInput};
+pub use composed_readiness::{
+    ComposedReadiness, ReadinessInput, WALLET_UPGRADE_HOLD_POLL_INTERVAL,
+    follow_wallet_upgrade_hold,
+};
 pub use config::{
     ConfigError, ConfigLoader, ConfigValue, DISABLED_SENTINEL, MergedConfig, NetworkSection,
     REDACTED_PLACEHOLDER, RedactedCidrs, RedactedUrl, SecretInput, Toggle, ZinderConfig,

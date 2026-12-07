@@ -220,15 +220,38 @@ async fn read_retries_wait_for_positive_pushback_but_broadcast_has_one_attempt()
 
 #[tokio::test]
 async fn read_retries_are_opt_in_and_stop_at_the_limit_or_pushback_refusal() -> eyre::Result<()> {
-    for (options, pushback, expected_attempts) in [
-        (RemoteClientOptions::default(), "0", 1),
-        (RemoteClientOptions::default().with_read_retries(), "0", 4),
-        (RemoteClientOptions::default().with_read_retries(), "-1", 1),
-        (RemoteClientOptions::default().with_read_retries(), "bad", 1),
+    // A `-1` pushback marks a refusal that fails until the deployment
+    // changes, so it also reports that an operator must act.
+    for (options, pushback, expected_attempts, expected_policy) in [
+        (
+            RemoteClientOptions::default(),
+            "0",
+            1,
+            RetryPolicy::RetryWithBackoff,
+        ),
+        (
+            RemoteClientOptions::default().with_read_retries(),
+            "0",
+            4,
+            RetryPolicy::RetryWithBackoff,
+        ),
+        (
+            RemoteClientOptions::default().with_read_retries(),
+            "-1",
+            1,
+            RetryPolicy::OperatorActionRequired,
+        ),
+        (
+            RemoteClientOptions::default().with_read_retries(),
+            "bad",
+            1,
+            RetryPolicy::RetryWithBackoff,
+        ),
         (
             RemoteClientOptions::default().with_read_retries(),
             "2001",
             1,
+            RetryPolicy::RetryWithBackoff,
         ),
     ] {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -240,9 +263,7 @@ async fn read_retries_are_opt_in_and_stop_at_the_limit_or_pushback_refusal() -> 
         )
         .await?;
         let reply = index.server_info().await;
-        assert!(
-            matches!(reply, Err(error) if error.retry_policy() == RetryPolicy::RetryWithBackoff)
-        );
+        assert!(matches!(reply, Err(error) if error.retry_policy() == expected_policy));
         assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
         server.abort();
     }

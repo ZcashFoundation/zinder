@@ -1073,6 +1073,16 @@ async fn spawn_wallet_server(
 async fn serve_wallet_slot(
     slot: WalletServingPairSlot,
 ) -> Result<(ServerHandle, IngestControlFixture)> {
+    serve_wallet_slot_with_traffic_readiness(slot, None).await
+}
+
+/// Serves `slot`, whose handlers refuse the requests that depend on the
+/// chain tip only by their shape while `traffic_readiness` reports an upgrade
+/// hold.
+async fn serve_wallet_slot_with_traffic_readiness(
+    slot: WalletServingPairSlot,
+    traffic_readiness: Option<zinder_runtime::Readiness>,
+) -> Result<(ServerHandle, IngestControlFixture)> {
     let ingest_control_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let ingest_control = AdmittedIngestControl::connect(
         ingest_control_fixture.endpoint(),
@@ -1081,7 +1091,10 @@ async fn serve_wallet_slot(
     )
     .await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let mut adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    if let Some(readiness) = traffic_readiness {
+        adapter = adapter.with_traffic_readiness(readiness);
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let cancel = CancellationToken::new();

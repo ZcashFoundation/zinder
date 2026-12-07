@@ -369,6 +369,7 @@ pub struct WriterAttestation {
     staleness_ceiling: Duration,
     clock: Arc<AttestationClock>,
     remembered_halt: Option<ReadinessState>,
+    upgrade_park_admission: Option<ComposedReadiness>,
 }
 
 /// When the writer last attested a reader, shared with every
@@ -430,7 +431,19 @@ impl WriterAttestation {
             staleness_ceiling,
             clock: Arc::new(AttestationClock::default()),
             remembered_halt: None,
+            upgrade_park_admission: None,
         }
+    }
+
+    /// Records, on `admission`, the undecodable block every status of this
+    /// reader's network reports, so a writer held at an upgrade this build
+    /// cannot decode turns the reader's admitting state into
+    /// `upgrade_not_decodable`. See
+    /// [`ComposedReadiness::publish_writer_upgrade_park`].
+    #[must_use]
+    pub fn publishing_upgrade_park_to(mut self, admission: ComposedReadiness) -> Self {
+        self.upgrade_park_admission = Some(admission);
+        self
     }
 
     fn attested_at(&self) -> Option<Instant> {
@@ -471,6 +484,9 @@ impl WriterAttestation {
         if status.network_name != encode_zinder_native_chain_name(self.network) {
             self.remembered_halt = None;
             return None;
+        }
+        if let Some(admission) = &self.upgrade_park_admission {
+            admission.publish_writer_upgrade_park(status.upgrade_not_decodable);
         }
         if let Some(halt) = status.reorg_window_exceeded {
             let halt = refusing(ReadinessCause::from(halt), visible_height);
@@ -660,7 +676,7 @@ mod tests {
                 CanonicalNetworkUpgradeSchedule, CanonicalWriterFence,
                 CanonicalWriterStatusResponse,
             },
-            ops::ReorgWindowExceededDetail,
+            ops::{ReorgWindowExceededDetail, UpgradeNotDecodableDetail},
         },
         wire::{canonical_store_damaged_detail, canonical_writer_fence_message},
     };
@@ -1547,6 +1563,46 @@ mod tests {
             None
         );
         assert_eq!(attestation.remembered_halt(), None);
+    }
+
+    /// A writer held at an undecodable upgrade still attests its fence.
+    ///
+    /// Every accepted status records its held block, or its absence, on the
+    /// reader's admission; a status for another network records nothing.
+    #[test]
+    fn writer_status_records_an_upgrade_park_on_the_reader_admission() {
+        let runtime = crate::Readiness::default();
+        let admission = ComposedReadiness::new(runtime.clone(), &[]);
+        admission.publish_admission(ReadinessState::ready(Some(7)));
+        let mut attestation = WriterAttestation::new(NETWORK, Duration::from_mins(1))
+            .publishing_upgrade_park_to(admission);
+        let park = UpgradeNotDecodableDetail {
+            height: 8,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: Some(7),
+        };
+        let held = CanonicalWriterStatusResponse {
+            upgrade_not_decodable: Some(park),
+            ..following_writer_status()
+        };
+
+        assert_eq!(attestation.observe(&held, Some(7)), None);
+        assert_eq!(runtime.upgrade_not_decodable(), Some(park));
+        assert!(runtime.report().is_ready);
+
+        let other_network = CanonicalWriterStatusResponse {
+            network_name: encode_zinder_native_chain_name(Network::ZcashTestnet).to_owned(),
+            ..following_writer_status()
+        };
+        assert_eq!(attestation.observe(&other_network, Some(7)), None);
+        assert_eq!(runtime.upgrade_not_decodable(), Some(park));
+
+        assert_eq!(
+            attestation.observe(&following_writer_status(), Some(7)),
+            None
+        );
+        assert_eq!(runtime.upgrade_not_decodable(), None);
+        assert_eq!(runtime.report().cause, ReadinessCause::Ready);
     }
 
     /// A parked writer can also report store damage; its reorg halt keeps the
