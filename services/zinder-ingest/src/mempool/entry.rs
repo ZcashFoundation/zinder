@@ -4,8 +4,10 @@
 //! public [`MempoolEntry`] consumed by the live `MempoolIndex` and by the
 //! mempool surface RPCs. The translation:
 //!
-//! 1. Decodes the raw transaction bytes through `zinder_source::decode`, the
-//!    decoder chain ingestion uses. A refusal that names a newer protocol,
+//! 1. Refuses bytes longer than [`MAX_RAW_TRANSACTION_BYTES`], the largest
+//!    transaction a block can hold, then decodes the raw transaction bytes
+//!    through `zinder_source::decode`, the decoder chain ingestion uses. A
+//!    refusal that names a newer protocol,
 //!    [`DecodeError::newer_protocol`], becomes an opaque entry that keeps the
 //!    node-reported identity and raw bytes and carries no decoded facts. Every
 //!    other refusal, including bytes left after the transaction, fails
@@ -22,8 +24,8 @@ use std::time::Duration;
 
 use thiserror::Error;
 use zinder_core::{
-    AuthDigest, ChainEpoch, MempoolEntry, MempoolObservation, MempoolTransactionData,
-    TransactionId, wire::encode_rpc_transaction_id_hex,
+    AuthDigest, ChainEpoch, MAX_RAW_TRANSACTION_BYTES, MempoolEntry, MempoolObservation,
+    MempoolTransactionData, TransactionId, wire::encode_rpc_transaction_id_hex,
 };
 use zinder_source::{
     MempoolHydrationFailureReason, MempoolSourceEntry, SourceFailureClass,
@@ -40,6 +42,16 @@ use crate::source_recovery::default_recovery_backoff;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum MempoolEntryBuildError {
+    /// The source transaction is longer than [`MAX_RAW_TRANSACTION_BYTES`],
+    /// the largest transaction a block can hold.
+    #[error(
+        "mempool transaction is {byte_count} bytes, above the {MAX_RAW_TRANSACTION_BYTES}-byte limit"
+    )]
+    TransactionTooLarge {
+        /// Length of the source transaction's raw bytes.
+        byte_count: usize,
+    },
+
     /// The decoder refused the bytes for a reason other than a newer protocol,
     /// such as a malformed, truncated, or empty payload, or bytes after the
     /// transaction.
@@ -89,12 +101,19 @@ pub enum MempoolEntryBuildError {
 /// A refusal that names a newer protocol yields an opaque entry and increments
 /// `zinder_mempool_opaque_entries_total`. The node admitted the transaction to
 /// its mempool, which corroborates that the bytes use a protocol this build
-/// does not decode. Any other refusal, and decodable bytes that contradict the
-/// source-reported identity, are an error.
+/// does not decode. Bytes longer than [`MAX_RAW_TRANSACTION_BYTES`], any other
+/// refusal, and decodable bytes that contradict the source-reported identity
+/// are an error.
 pub fn build_mempool_entry(
     source_entry: MempoolSourceEntry,
     visible_chain_epoch: ChainEpoch,
 ) -> Result<MempoolEntry, MempoolEntryBuildError> {
+    // No block holds a longer transaction, and the bound keeps an opaque
+    // entry, whose length nothing else limits, within one snapshot response.
+    let byte_count = source_entry.raw_transaction_bytes.as_slice().len();
+    if byte_count > MAX_RAW_TRANSACTION_BYTES {
+        return Err(MempoolEntryBuildError::TransactionTooLarge { byte_count });
+    }
     let observation = MempoolObservation {
         first_seen_unix_millis: source_entry.observed_at_unix_millis,
         first_seen_chain_epoch: visible_chain_epoch,
@@ -166,6 +185,7 @@ impl MempoolEntryBuildError {
     #[must_use]
     pub const fn hydration_failure_reason(&self) -> MempoolHydrationFailureReason {
         match self {
+            Self::TransactionTooLarge { .. } => MempoolHydrationFailureReason::TransactionTooLarge,
             Self::TransactionDecodeFailed { .. } => {
                 MempoolHydrationFailureReason::TransactionParseFailed
             }
@@ -245,12 +265,12 @@ mod tests {
     use metrics_exporter_prometheus::PrometheusBuilder;
     use serde_json::Value;
     use zinder_source::decode::{DecodedTransaction, decode_block, decode_transaction};
-    use zinder_testkit::Nu8RegtestChain;
 
     use super::{MempoolEntryBuildError, build_mempool_entry};
     use zinder_core::{
-        AuthDigest, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata, Network,
-        RawTransactionBytes, TransactionId, UnixTimestampMillis,
+        AuthDigest, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
+        MAX_RAW_TRANSACTION_BYTES, Network, RawTransactionBytes, TransactionId,
+        UnixTimestampMillis,
     };
     use zinder_source::MempoolSourceEntry;
     use zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION;
@@ -440,6 +460,46 @@ mod tests {
             metrics_handle
                 .render()
                 .contains("zinder_mempool_opaque_entries_total 4")
+        );
+        Ok(())
+    }
+
+    /// Bytes longer than the largest transaction a block can hold are refused
+    /// before decoding, even when their header names a newer protocol.
+    #[test]
+    fn build_mempool_entry_refuses_a_transaction_larger_than_a_block()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_, transaction_bytes) = version_six_transaction()?;
+        let version_eight = with_header_field(transaction_bytes, 0, 0x8000_0008);
+        let padded_to = |byte_count: usize| {
+            let mut raw_transaction_bytes = version_eight.clone();
+            raw_transaction_bytes.resize(byte_count, 0);
+            observed(
+                TransactionId::from_bytes([0xEE; 32]),
+                None,
+                raw_transaction_bytes,
+            )
+        };
+
+        let at_limit = build_mempool_entry(
+            padded_to(MAX_RAW_TRANSACTION_BYTES),
+            synthetic_chain_epoch(),
+        )?;
+        assert!(at_limit.is_opaque());
+        let error = build_mempool_entry(
+            padded_to(MAX_RAW_TRANSACTION_BYTES + 1),
+            synthetic_chain_epoch(),
+        )
+        .err()
+        .ok_or("a transaction larger than a block was kept")?;
+        assert!(matches!(
+            error,
+            MempoolEntryBuildError::TransactionTooLarge { byte_count }
+                if byte_count == MAX_RAW_TRANSACTION_BYTES + 1
+        ));
+        assert_eq!(
+            error.hydration_failure_reason().as_label(),
+            "transaction_too_large"
         );
         Ok(())
     }

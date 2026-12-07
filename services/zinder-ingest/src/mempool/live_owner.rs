@@ -4429,6 +4429,36 @@ mod tests {
         Ok(())
     }
 
+    /// A newer-protocol transaction longer than a block can hold ends the
+    /// generation for a retry rather than becoming an opaque entry that no
+    /// snapshot response could hold.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oversized_newer_protocol_transaction_ends_the_generation_for_a_retry()
+    -> Result<(), Box<dyn Error>> {
+        let mut harness = ServingOwnerHarness::start(fixture_tip(2)).await?;
+        let transaction_id = TransactionId::from_bytes([0xEE; 32]);
+        let mut raw_transaction_bytes = newer_protocol_bytes();
+        raw_transaction_bytes.resize(zinder_core::MAX_RAW_TRANSACTION_BYTES + 1, 0);
+        harness.source_control.push_added(MempoolSourceEntry {
+            transaction_id,
+            auth_digest: None,
+            raw_transaction_bytes: RawTransactionBytes::new(raw_transaction_bytes),
+            observed_at_unix_millis: UnixTimestampMillis::new(1_750_000_000_000),
+        })?;
+
+        assert_eq!(
+            harness.finish().await?,
+            MempoolOwnerLoopOutcome::Rebuild {
+                reconnect_backoff: default_recovery_backoff()
+                    .for_class(zinder_source::SourceFailureClass::Malformed),
+            }
+        );
+        assert!(!harness.owner.index.is_in_mempool(transaction_id));
+        assert_eq!(durable_event_count(&harness.canonical).await?, 0);
+        harness.shutdown().await;
+        Ok(())
+    }
+
     /// The node's `Mined` event removes an opaque entry by its reported ID.
     #[tokio::test(flavor = "multi_thread")]
     async fn mined_transition_removes_an_opaque_entry() -> Result<(), Box<dyn Error>> {
