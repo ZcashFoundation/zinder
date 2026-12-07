@@ -5,33 +5,44 @@
 //! mempool surface RPCs. The translation:
 //!
 //! 1. Decodes the raw transaction bytes through `zinder_source::decode`, the
-//!    decoder chain ingestion uses. Every refusal, including bytes left after
-//!    the transaction, fails hydration.
+//!    decoder chain ingestion uses. A refusal that names a newer protocol,
+//!    [`DecodeError::newer_protocol`], becomes an opaque entry that keeps the
+//!    node-reported identity and raw bytes and carries no decoded facts. Every
+//!    other refusal, including bytes left after the transaction, fails
+//!    hydration.
 //! 2. Builds native structured wallet scan data on the ingest write side.
 //! 3. Extracts the transparent outputs and outpoint spends carried by every
-//!    snapshot entry and checked by the index's live-outpoint invariants.
+//!    decoded entry and checked by the index's live-outpoint invariants.
 //! 4. Stamps the visible [`ChainEpoch`] supplied by ingest at observation
 //!    time. The chain epoch is the one stored alongside the source entry's
 //!    wall-clock observation time, not the chain epoch at the moment a
 //!    consumer reads the entry.
 
+use std::time::Duration;
+
 use thiserror::Error;
 use zinder_core::{
-    AuthDigest, ChainEpoch, MempoolEntry, MempoolObservation, MempoolTransactionData, TransactionId,
+    AuthDigest, ChainEpoch, MempoolEntry, MempoolObservation, MempoolTransactionData,
+    TransactionId, wire::encode_rpc_transaction_id_hex,
 };
 use zinder_source::{
-    MempoolSourceEntry,
-    decode::{DecodeError, decode_transaction},
+    MempoolHydrationFailureReason, MempoolSourceEntry, SourceFailureClass,
+    decode::{DecodeError, DecodedTransaction, decode_transaction},
 };
 
 use crate::artifact_builder::compact_transaction_data;
+use crate::source_recovery::default_recovery_backoff;
 
 /// Error returned while finalizing a [`MempoolEntry`] from a source entry.
+///
+/// A refusal that names a newer protocol is not an error: it becomes an opaque
+/// entry.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum MempoolEntryBuildError {
-    /// The decoder refused the bytes, such as a malformed, truncated, or
-    /// empty payload, or bytes after the transaction.
+    /// The decoder refused the bytes for a reason other than a newer protocol,
+    /// such as a malformed, truncated, or empty payload, or bytes after the
+    /// transaction.
     #[error("mempool transaction bytes do not decode: {source}")]
     TransactionDecodeFailed {
         /// The decoder's refusal.
@@ -74,14 +85,34 @@ pub enum MempoolEntryBuildError {
 
 /// Finalizes a source-observed mempool entry into the canonical public
 /// [`MempoolEntry`].
+///
+/// A refusal that names a newer protocol yields an opaque entry and increments
+/// `zinder_mempool_opaque_entries_total`. The node admitted the transaction to
+/// its mempool, which corroborates that the bytes use a protocol this build
+/// does not decode. Any other refusal, and decodable bytes that contradict the
+/// source-reported identity, are an error.
 pub fn build_mempool_entry(
     source_entry: MempoolSourceEntry,
     visible_chain_epoch: ChainEpoch,
 ) -> Result<MempoolEntry, MempoolEntryBuildError> {
+    let observation = MempoolObservation {
+        first_seen_unix_millis: source_entry.observed_at_unix_millis,
+        first_seen_chain_epoch: visible_chain_epoch,
+    };
     // Readers parse an entry's bytes as exactly one transaction, so bytes
     // after it are refused rather than kept unchecked.
-    let parsed_transaction = decode_transaction(source_entry.raw_transaction_bytes.as_slice())
-        .map_err(|source| MempoolEntryBuildError::TransactionDecodeFailed { source })?;
+    let parsed_transaction = match decode_transaction(source_entry.raw_transaction_bytes.as_slice())
+    {
+        Ok(parsed_transaction) => parsed_transaction,
+        Err(decode_error) if decode_error.newer_protocol().is_some() => {
+            return Ok(opaque_mempool_entry(
+                source_entry,
+                observation,
+                &decode_error,
+            ));
+        }
+        Err(source) => return Err(MempoolEntryBuildError::TransactionDecodeFailed { source }),
+    };
     let parsed_transaction_id = parsed_transaction.transaction_id();
     if parsed_transaction_id != source_entry.transaction_id {
         return Err(MempoolEntryBuildError::TransactionIdMismatch {
@@ -100,8 +131,9 @@ pub fn build_mempool_entry(
     }
     let auth_digest = source_entry.auth_digest.or(parsed_auth_digest);
 
-    let compact_transaction_data = compact_transaction_data(&parsed_transaction)
+    let mut compact_transaction_data = compact_transaction_data(&parsed_transaction)
         .map_err(|source| MempoolEntryBuildError::CompactTransactionBuildFailed { source })?;
+    compact_transaction_data.fee_zat = stated_compact_fee(&parsed_transaction);
     MempoolEntry::new(
         source_entry.transaction_id,
         auth_digest,
@@ -110,12 +142,97 @@ pub fn build_mempool_entry(
             compact_transaction_data,
             post_quantum: parsed_transaction.post_quantum_transparent_facts(),
         },
-        MempoolObservation {
-            first_seen_unix_millis: source_entry.observed_at_unix_millis,
-            first_seen_chain_epoch: visible_chain_epoch,
-        },
+        observation,
     )
     .map_err(|_| MempoolEntryBuildError::TransparentOutputIndexOverflow)
+}
+
+/// Returns the fee a pending transaction states, as its mined compact data
+/// will carry it.
+///
+/// Only a version 7 transaction states a fee, and only a fee that fits the
+/// `uint32` lightwalletd `CompactTx.fee` is kept.
+///
+/// The node admitted the transaction, so a fee bundle that adds value is left
+/// unknown rather than refusing the entry.
+fn stated_compact_fee(transaction: &DecodedTransaction) -> Option<u64> {
+    let fee_zat = transaction.stated_fee_zat().ok().flatten()?;
+    u32::try_from(fee_zat).ok().map(u64::from)
+}
+
+impl MempoolEntryBuildError {
+    /// Returns the `reason` label `zinder_mempool_hydration_failures_total`
+    /// records for this failure.
+    #[must_use]
+    pub const fn hydration_failure_reason(&self) -> MempoolHydrationFailureReason {
+        match self {
+            Self::TransactionDecodeFailed { .. } => {
+                MempoolHydrationFailureReason::TransactionParseFailed
+            }
+            Self::TransactionIdMismatch { .. } => {
+                MempoolHydrationFailureReason::TransactionIdMismatch
+            }
+            Self::AuthDigestMismatch { .. } => MempoolHydrationFailureReason::AuthDigestMismatch,
+            Self::CompactTransactionBuildFailed { .. } => {
+                MempoolHydrationFailureReason::CompactTransactionBuildFailed
+            }
+            Self::TransparentOutputIndexOverflow => {
+                MempoolHydrationFailureReason::TransparentOutputIndexOverflow
+            }
+        }
+    }
+}
+
+/// Records a node mempool transaction that failed hydration and returns how
+/// long the mempool owner waits before it reopens the node's mempool.
+///
+/// The node admitted the transaction, so bytes that fail hydration mean a node
+/// or transport fault, or a decoder disagreement, that only an operator can
+/// resolve. Both storage backends withdraw the mempool rather than serve it
+/// without the transaction, and retry at the operator-action recovery backoff,
+/// so a persistent fault costs one node snapshot per backoff interval.
+pub(crate) fn record_mempool_hydration_failure(
+    transaction_id: TransactionId,
+    error: &MempoolEntryBuildError,
+) -> Duration {
+    metrics::counter!(
+        "zinder_mempool_hydration_failures_total",
+        "reason" => error.hydration_failure_reason().as_label()
+    )
+    .increment(1);
+    let retry_after = default_recovery_backoff().for_class(SourceFailureClass::Malformed);
+    tracing::warn!(
+        target: "zinder::ingest",
+        event = "mempool_transaction_hydration_failed",
+        transaction_id = %encode_rpc_transaction_id_hex(transaction_id),
+        reason = error.hydration_failure_reason().as_label(),
+        error = %error,
+        retry_after_ms = u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
+        "node mempool transaction failed hydration; withdrawing the mempool until the node snapshot hydrates"
+    );
+    retry_after
+}
+
+fn opaque_mempool_entry(
+    source_entry: MempoolSourceEntry,
+    observation: MempoolObservation,
+    decode_error: &DecodeError,
+) -> MempoolEntry {
+    metrics::counter!("zinder_mempool_opaque_entries_total").increment(1);
+    tracing::warn!(
+        target: "zinder::ingest",
+        event = "mempool_transaction_kept_opaque",
+        transaction_id = %encode_rpc_transaction_id_hex(source_entry.transaction_id),
+        raw_transaction_byte_count = source_entry.raw_transaction_bytes.as_slice().len(),
+        error = %decode_error,
+        "mempool transaction uses a protocol this build does not decode; keeping it as an opaque entry"
+    );
+    MempoolEntry::opaque(
+        source_entry.transaction_id,
+        source_entry.auth_digest,
+        source_entry.raw_transaction_bytes,
+        observation,
+    )
 }
 
 #[cfg(test)]
@@ -125,11 +242,10 @@ mod tests {
         reason = "Unit test names describe the behavior under test."
     )]
 
+    use metrics_exporter_prometheus::PrometheusBuilder;
     use serde_json::Value;
-    use zebra_chain::{
-        block::Block as ZebraBlock,
-        serialization::{ZcashDeserializeInto as _, ZcashSerialize as _},
-    };
+    use zinder_source::decode::{DecodedTransaction, decode_block, decode_transaction};
+    use zinder_testkit::Nu8RegtestChain;
 
     use super::{MempoolEntryBuildError, build_mempool_entry};
     use zinder_core::{
@@ -183,57 +299,242 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn build_mempool_entry_rejects_unparseable_bytes() {
-        let source_entry = MempoolSourceEntry {
-            transaction_id: TransactionId::from_bytes([0xFF; 32]),
-            auth_digest: Some(AuthDigest::from_bytes([0xAB; 32])),
-            raw_transaction_bytes: RawTransactionBytes::new(vec![0u8; 4]),
-            observed_at_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
-        };
+    /// A decoded transaction with its serialized bytes.
+    type FixtureTransaction = (DecodedTransaction, Vec<u8>);
 
-        let outcome = build_mempool_entry(source_entry, synthetic_chain_epoch());
-
-        assert!(matches!(
-            outcome,
-            Err(MempoolEntryBuildError::TransactionDecodeFailed { .. })
-        ));
+    /// Each transaction of a fixture block with its serialized bytes.
+    fn fixture_transactions(
+        fixture_json: &str,
+    ) -> Result<Vec<FixtureTransaction>, Box<dyn std::error::Error>> {
+        let fixture: Value = serde_json::from_str(fixture_json)?;
+        let raw_block_bytes = hex::decode(
+            fixture
+                .get("raw_block_hex")
+                .and_then(Value::as_str)
+                .ok_or("fixture raw_block_hex is missing")?,
+        )?;
+        decode_block(&raw_block_bytes)?
+            .transactions()
+            .iter()
+            .map(|transaction| {
+                let transaction_bytes = raw_block_bytes
+                    .get(transaction.byte_range())
+                    .ok_or("transaction range leaves the block")?
+                    .to_vec();
+                Ok((transaction.clone(), transaction_bytes))
+            })
+            .collect()
     }
 
-    #[test]
-    fn build_mempool_entry_rejects_short_payload() {
-        let source_entry = MempoolSourceEntry {
-            transaction_id: TransactionId::from_bytes([0xCD; 32]),
-            auth_digest: None,
-            raw_transaction_bytes: RawTransactionBytes::new(vec![0u8; 1]),
+    fn first_witnessed_transaction(
+        fixture_json: &str,
+    ) -> Result<FixtureTransaction, Box<dyn std::error::Error>> {
+        fixture_transactions(fixture_json)?
+            .into_iter()
+            .find(|(transaction, _)| transaction.auth_digest().is_some())
+            .ok_or_else(|| "fixture block has no witnessed transaction".into())
+    }
+
+    fn first_transaction(
+        fixture_json: &str,
+    ) -> Result<FixtureTransaction, Box<dyn std::error::Error>> {
+        fixture_transactions(fixture_json)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "fixture block has no transaction".into())
+    }
+
+    /// The first version 6 transaction of the Ironwood fixture, whose header
+    /// the tests rewrite into newer-protocol forms.
+    fn version_six_transaction() -> Result<FixtureTransaction, Box<dyn std::error::Error>> {
+        fixture_transactions(include_str!(
+            "../../tests/fixtures/z3-regtest-ironwood-block-603.json"
+        ))?
+        .into_iter()
+        .find(|(transaction, transaction_bytes)| {
+            transaction.auth_digest().is_some()
+                && transaction_bytes.get(..4) == Some(&0x8000_0006_u32.to_le_bytes()[..])
+        })
+        .ok_or_else(|| "fixture block has no version 6 transaction".into())
+    }
+
+    fn with_header_field(mut bytes: Vec<u8>, offset: usize, field: u32) -> Vec<u8> {
+        if let Some(slot) = bytes.get_mut(offset..offset + 4) {
+            slot.copy_from_slice(&field.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn observed(
+        transaction_id: TransactionId,
+        auth_digest: Option<AuthDigest>,
+        raw_transaction_bytes: Vec<u8>,
+    ) -> MempoolSourceEntry {
+        MempoolSourceEntry {
+            transaction_id,
+            auth_digest,
+            raw_transaction_bytes: RawTransactionBytes::new(raw_transaction_bytes),
             observed_at_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
-        };
+        }
+    }
 
-        let outcome = build_mempool_entry(source_entry, synthetic_chain_epoch());
+    /// A transaction in a newer protocol becomes an opaque entry under the
+    /// node's identity.
+    ///
+    /// The transactions name an unknown consensus branch, an overwintered
+    /// version above 7, version 7 under a version group ID this build does
+    /// not decode, and a version 7 bundle this build does not decode.
+    #[test]
+    fn build_mempool_entry_keeps_a_newer_protocol_transaction_opaque()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let metrics_handle = recorder.handle();
+        let (_, transaction_bytes) = version_six_transaction()?;
+        let unknown_branch = with_header_field(transaction_bytes.clone(), 8, 0x7719_0AD8);
+        let version_eight = with_header_field(transaction_bytes.clone(), 0, 0x8000_0008);
+        let other_version_7_draft = with_header_field(
+            with_header_field(transaction_bytes, 0, 0x8000_0007),
+            4,
+            0x8787_A320,
+        );
+        let zip_233_bundle = version_7_with_zip_233_delta();
+        let node_identity = (
+            TransactionId::from_bytes([0xEE; 32]),
+            Some(AuthDigest::from_bytes([0xAB; 32])),
+        );
 
-        assert!(matches!(
-            outcome,
-            Err(MempoolEntryBuildError::TransactionDecodeFailed { .. })
-        ));
+        for raw_transaction_bytes in [
+            unknown_branch,
+            version_eight,
+            other_version_7_draft,
+            zip_233_bundle,
+        ] {
+            assert!(
+                zinder_source::decode::decode_transaction(&raw_transaction_bytes)
+                    .err()
+                    .and_then(|refusal| refusal.newer_protocol())
+                    .is_some()
+            );
+            let entry = metrics::with_local_recorder(&recorder, || {
+                build_mempool_entry(
+                    observed(
+                        node_identity.0,
+                        node_identity.1,
+                        raw_transaction_bytes.clone(),
+                    ),
+                    synthetic_chain_epoch(),
+                )
+            })?;
+
+            assert!(entry.is_opaque());
+            assert!(entry.decoded().is_none());
+            assert_eq!(entry.transaction_id(), node_identity.0);
+            assert_eq!(entry.auth_digest(), node_identity.1);
+            assert_eq!(
+                entry.raw_transaction_bytes().as_slice(),
+                raw_transaction_bytes.as_slice()
+            );
+            assert_eq!(entry.first_seen_chain_epoch(), synthetic_chain_epoch());
+        }
+        assert!(
+            metrics_handle
+                .render()
+                .contains("zinder_mempool_opaque_entries_total 4")
+        );
+        Ok(())
+    }
+
+    /// A version 7 transaction under NU8 whose only entry is a ZIP 233 value
+    /// pool delta, a bundle the decoding library does not activate.
+    fn version_7_with_zip_233_delta() -> Vec<u8> {
+        let mut transaction: Vec<u8> = [0x8000_0007_u32, 0xFFFF_FFF7, 0x42E1_3092, 0]
+            .iter()
+            .flat_map(|field| field.to_le_bytes())
+            .collect();
+        // One value pool delta of bundle type 6, variant 0, then empty
+        // effecting and authorizing maps.
+        transaction.extend([1, 6, 0]);
+        transaction.extend((-1_i64).to_le_bytes());
+        transaction.extend([0, 0]);
+        transaction
+    }
+
+    /// A version 7 transaction, which this build decodes, is a decoded entry,
+    /// not an opaque one.
+    #[test]
+    fn build_mempool_entry_decodes_a_version_7_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The post-quantum spend: one script output and one post-quantum
+        // input.
+        let (transaction, raw_transaction_bytes) = nu8_fixture_transaction(112, 1)?;
+        assert_eq!(transaction.version(), zinder_core::TransactionVersion::V7);
+        let entry = build_mempool_entry(
+            observed(
+                transaction.transaction_id(),
+                transaction.auth_digest(),
+                raw_transaction_bytes,
+            ),
+            synthetic_chain_epoch(),
+        )?;
+
+        assert!(!entry.is_opaque());
+        assert_eq!(entry.transaction_id(), transaction.transaction_id());
+        // The node's `getblock` answer gives this transaction a 21,200
+        // zatoshi fee.
+        assert_eq!(
+            entry
+                .decoded()
+                .map(|decoded| decoded.compact_transaction_data().fee_zat),
+            Some(Some(21_200))
+        );
+        Ok(())
+    }
+
+    /// The transaction at `index` of the NU8 fixture block at `height`.
+    fn nu8_fixture_transaction(
+        height: u32,
+        index: usize,
+    ) -> Result<FixtureTransaction, Box<dyn std::error::Error>> {
+        let transaction_bytes =
+            Nu8RegtestChain::load()?.transaction_bytes(BlockHeight::new(height), index)?;
+        Ok((decode_transaction(&transaction_bytes)?, transaction_bytes))
+    }
+
+    /// Malformed, truncated, and empty payloads are refused, not served.
+    #[test]
+    fn build_mempool_entry_refuses_bytes_that_name_no_newer_protocol()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (transaction, transaction_bytes) = version_six_transaction()?;
+        let truncated = transaction_bytes
+            .get(..transaction_bytes.len() / 2)
+            .ok_or("fixture transaction is empty")?
+            .to_vec();
+        for raw_transaction_bytes in [Vec::new(), vec![0; 4], vec![0x05, 0x00], truncated] {
+            let outcome = build_mempool_entry(
+                observed(
+                    transaction.transaction_id(),
+                    transaction.auth_digest(),
+                    raw_transaction_bytes,
+                ),
+                synthetic_chain_epoch(),
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    Err(MempoolEntryBuildError::TransactionDecodeFailed { .. })
+                ),
+                "{outcome:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
     fn build_mempool_entry_rejects_source_transaction_id_mismatch()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/z3-regtest-block-1.json"))?;
-        let raw_block_hex = fixture
-            .get("raw_block_hex")
-            .and_then(Value::as_str)
-            .ok_or("fixture raw_block_hex is missing")?;
-        let raw_block_bytes = hex::decode(raw_block_hex)?;
-        let parsed_block: ZebraBlock = raw_block_bytes.zcash_deserialize_into()?;
-        let transaction = parsed_block
-            .transactions
-            .first()
-            .ok_or("fixture block has no transaction")?;
-        let raw_transaction_bytes = transaction.zcash_serialize_to_vec()?;
-        let parsed_transaction_id = TransactionId::from_bytes(transaction.hash().0);
+        let (transaction, raw_transaction_bytes) =
+            first_transaction(include_str!("../../tests/fixtures/z3-regtest-block-1.json"))?;
+        let parsed_transaction_id = transaction.transaction_id();
         let source_entry = MempoolSourceEntry {
             transaction_id: TransactionId::from_bytes([0xFF; 32]),
             auth_digest: None,
@@ -257,22 +558,12 @@ mod tests {
     #[test]
     fn build_mempool_entry_rejects_source_auth_digest_mismatch()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/z3-regtest-block-1.json"))?;
-        let raw_block_hex = fixture
-            .get("raw_block_hex")
-            .and_then(Value::as_str)
-            .ok_or("fixture raw_block_hex is missing")?;
-        let raw_block_bytes = hex::decode(raw_block_hex)?;
-        let parsed_block: ZebraBlock = raw_block_bytes.zcash_deserialize_into()?;
-        let transaction = parsed_block
-            .transactions
-            .first()
-            .ok_or("fixture block has no transaction")?;
+        let (transaction, raw_transaction_bytes) =
+            first_transaction(include_str!("../../tests/fixtures/z3-regtest-block-1.json"))?;
         let source_entry = MempoolSourceEntry {
-            transaction_id: TransactionId::from_bytes(transaction.hash().0),
+            transaction_id: transaction.transaction_id(),
             auth_digest: Some(AuthDigest::from_bytes([0xAB; 32])),
-            raw_transaction_bytes: RawTransactionBytes::new(transaction.zcash_serialize_to_vec()?),
+            raw_transaction_bytes: RawTransactionBytes::new(raw_transaction_bytes),
             observed_at_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
         };
 
@@ -291,57 +582,32 @@ mod tests {
     #[test]
     fn build_mempool_entry_derives_auth_digest_when_source_omits_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fixture: Value = serde_json::from_str(include_str!(
+        let (transaction, raw_transaction_bytes) = first_witnessed_transaction(include_str!(
             "../../tests/fixtures/z3-regtest-ironwood-block-603.json"
         ))?;
-        let raw_block_hex = fixture
-            .get("raw_block_hex")
-            .and_then(Value::as_str)
-            .ok_or("fixture raw_block_hex is missing")?;
-        let raw_block_bytes = hex::decode(raw_block_hex)?;
-        let parsed_block: ZebraBlock = raw_block_bytes.zcash_deserialize_into()?;
-        let transaction = parsed_block
-            .transactions
-            .iter()
-            .find(|transaction| transaction.auth_digest().is_some())
-            .ok_or("fixture block has no witnessed transaction")?;
-        let parsed_auth_digest = transaction
-            .auth_digest()
-            .map(|digest| AuthDigest::from_bytes(digest.0));
         let source_entry = MempoolSourceEntry {
-            transaction_id: TransactionId::from_bytes(transaction.hash().0),
+            transaction_id: transaction.transaction_id(),
             auth_digest: None,
-            raw_transaction_bytes: RawTransactionBytes::new(transaction.zcash_serialize_to_vec()?),
+            raw_transaction_bytes: RawTransactionBytes::new(raw_transaction_bytes),
             observed_at_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
         };
 
         let entry = build_mempool_entry(source_entry, synthetic_chain_epoch())?;
 
-        assert_eq!(entry.auth_digest(), parsed_auth_digest);
+        assert_eq!(entry.auth_digest(), transaction.auth_digest());
         Ok(())
     }
 
     #[test]
     fn build_mempool_entry_strictly_rejects_supplied_witness_digest_mismatch()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fixture: Value = serde_json::from_str(include_str!(
+        let (transaction, raw_transaction_bytes) = first_witnessed_transaction(include_str!(
             "../../tests/fixtures/z3-regtest-ironwood-block-603.json"
         ))?;
-        let raw_block_hex = fixture
-            .get("raw_block_hex")
-            .and_then(Value::as_str)
-            .ok_or("fixture raw_block_hex is missing")?;
-        let raw_block_bytes = hex::decode(raw_block_hex)?;
-        let parsed_block: ZebraBlock = raw_block_bytes.zcash_deserialize_into()?;
-        let transaction = parsed_block
-            .transactions
-            .iter()
-            .find(|transaction| transaction.auth_digest().is_some())
-            .ok_or("fixture block has no witnessed transaction")?;
         let source_entry = MempoolSourceEntry {
-            transaction_id: TransactionId::from_bytes(transaction.hash().0),
+            transaction_id: transaction.transaction_id(),
             auth_digest: Some(AuthDigest::from_bytes([0xAB; 32])),
-            raw_transaction_bytes: RawTransactionBytes::new(transaction.zcash_serialize_to_vec()?),
+            raw_transaction_bytes: RawTransactionBytes::new(raw_transaction_bytes),
             observed_at_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
         };
 
@@ -356,39 +622,30 @@ mod tests {
         ));
         Ok(())
     }
-    /// Stored mempool bytes must be exactly one transaction, because Explorer
-    /// and Cipherscan reads parse them with a check that every byte is used.
+
+    /// A decoded entry's bytes must be exactly one transaction.
+    ///
+    /// Explorer and Cipherscan reads parse them with a check that every byte
+    /// is used, so bytes after the transaction are refused whatever identity
+    /// the node reports.
     #[test]
-    fn build_mempool_entry_rejects_bytes_after_the_transaction()
+    fn build_mempool_entry_refuses_bytes_after_the_transaction()
     -> Result<(), Box<dyn std::error::Error>> {
         let activations = zinder_core::NetworkUpgradeActivations::empty(Network::ZcashRegtest);
         for fixture_json in [
             include_str!("../../tests/fixtures/z3-regtest-block-1.json"),
             include_str!("../../tests/fixtures/z3-regtest-ironwood-block-603.json"),
         ] {
-            let fixture: Value = serde_json::from_str(fixture_json)?;
-            let raw_block_bytes = hex::decode(
-                fixture
-                    .get("raw_block_hex")
-                    .and_then(Value::as_str)
-                    .ok_or("fixture raw_block_hex is missing")?,
-            )?;
-            let parsed_block: ZebraBlock = raw_block_bytes.zcash_deserialize_into()?;
-            for transaction in &parsed_block.transactions {
-                let transaction_bytes = transaction.zcash_serialize_to_vec()?;
-                let source_entry = |raw_transaction_bytes: Vec<u8>| MempoolSourceEntry {
-                    transaction_id: TransactionId::from_bytes(transaction.hash().0),
-                    auth_digest: transaction
-                        .auth_digest()
-                        .map(|digest| AuthDigest::from_bytes(digest.0)),
-                    raw_transaction_bytes: RawTransactionBytes::new(raw_transaction_bytes),
-                    observed_at_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
-                };
-
+            for (transaction, transaction_bytes) in fixture_transactions(fixture_json)? {
                 let entry = build_mempool_entry(
-                    source_entry(transaction_bytes.clone()),
+                    observed(
+                        transaction.transaction_id(),
+                        transaction.auth_digest(),
+                        transaction_bytes.clone(),
+                    ),
                     synthetic_chain_epoch(),
                 )?;
+                assert!(!entry.is_opaque());
                 zinder_source::parse_transaction_public_facts(
                     entry.raw_transaction_bytes().as_slice(),
                     None,
@@ -397,10 +654,29 @@ mod tests {
 
                 let mut with_trailing_byte = transaction_bytes;
                 with_trailing_byte.push(0);
-                assert!(matches!(
-                    build_mempool_entry(source_entry(with_trailing_byte), synthetic_chain_epoch()),
-                    Err(MempoolEntryBuildError::TransactionDecodeFailed { .. })
-                ));
+                let identities = [
+                    (transaction.transaction_id(), transaction.auth_digest()),
+                    (
+                        TransactionId::from_bytes([0xFF; 32]),
+                        transaction.auth_digest(),
+                    ),
+                    (
+                        transaction.transaction_id(),
+                        Some(AuthDigest::from_bytes([0xAB; 32])),
+                    ),
+                ];
+                for (transaction_id, auth_digest) in identities {
+                    let outcome = build_mempool_entry(
+                        observed(transaction_id, auth_digest, with_trailing_byte.clone()),
+                        synthetic_chain_epoch(),
+                    );
+                    assert!(matches!(
+                        outcome,
+                        Err(MempoolEntryBuildError::TransactionDecodeFailed {
+                            source: zinder_source::decode::DecodeError::TrailingBytes { .. },
+                        })
+                    ));
+                }
             }
         }
         Ok(())

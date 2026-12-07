@@ -17,10 +17,9 @@ async fn postgres_ingest_releases_leases_on_target_completion_and_shutdown() -> 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_ingest_reopens_a_store_published_after_its_startup_probe() -> eyre::Result<()> {
-    use zebra_chain::serialization::ZcashSerialize as _;
     use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
-    let genesis = zebra_chain::block::genesis::regtest_genesis_block().zcash_serialize_to_vec()?;
+    let genesis = zinder_testkit::regtest_genesis_block_bytes()?;
     let probe_completed = Arc::new(tokio::sync::Notify::new());
     let archive_query = Arc::clone(&probe_completed);
     let (published_tx, published_rx) = std::sync::mpsc::sync_channel(1);
@@ -776,6 +775,17 @@ impl PostgresIngestFixture {
         activations: Arc<zinder_core::NetworkUpgradeActivations>,
         readiness: &ComposedReadiness,
     ) -> eyre::Result<()> {
+        self.run_with(&self.nodes, activations, (readiness, &self.cancel))
+            .await
+    }
+
+    /// Runs the writer against `nodes` rather than the fixture's own node.
+    async fn run_with(
+        &self,
+        nodes: &zinder_source::NodeSet<super::IngestNodeEndpoint>,
+        activations: Arc<zinder_core::NetworkUpgradeActivations>,
+        (readiness, cancel): (&ComposedReadiness, &CancellationToken),
+    ) -> eyre::Result<()> {
         use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
 
         let mut writer_config =
@@ -786,11 +796,11 @@ impl PostgresIngestFixture {
             .clone_from(&self.node_failover);
         let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
             command_config: &self.command_config,
-            nodes: &self.nodes,
+            nodes,
             activations,
             writer_config,
             readiness,
-            cancel: &self.cancel,
+            cancel,
             endpoint_monitor: None,
         }))
         .await;
@@ -852,15 +862,21 @@ fn postgres_ingest_fixture(
         },
         env,
     )?;
-    let (nodes, _) = zinder_source::NodeSet::new(json_rpc_endpoint(&server)?, []);
     Ok(PostgresIngestFixture {
         command_config: config,
-        nodes,
+        nodes: json_rpc_nodes(&server)?,
         node_failover: None,
         cancel,
         _temporary: temporary,
         server,
     })
+}
+
+fn json_rpc_nodes(
+    server: &zinder_testkit::JsonRpcTestServer,
+) -> eyre::Result<zinder_source::NodeSet<super::IngestNodeEndpoint>> {
+    let (nodes, _) = zinder_source::NodeSet::new(json_rpc_endpoint(server)?, []);
+    Ok(nodes)
 }
 
 fn json_rpc_endpoint(
@@ -905,9 +921,25 @@ async fn publish_postgres_ingest_test_baseline(
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: &zinder_core::NetworkUpgradeActivations,
 ) -> eyre::Result<()> {
-    use zinder_core::{BlockHash, BlockHeight, BlockId};
+    publish_postgres_ingest_test_baseline_at(
+        config,
+        reorg,
+        activations,
+        zinder_core::BlockHash::from_bytes([1; 32]),
+    )
+    .await
+}
 
-    let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
+/// Publishes a one-block baseline whose tip at height 1 has `tip_hash`.
+async fn publish_postgres_ingest_test_baseline_at(
+    config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    tip_hash: zinder_core::BlockHash,
+) -> eyre::Result<()> {
+    use zinder_core::{BlockHeight, BlockId};
+
+    let tip = BlockId::new(BlockHeight::new(1), tip_hash);
     publish_postgres_ingest_test_chain(config, reorg, activations, &[tip], tip).await
 }
 

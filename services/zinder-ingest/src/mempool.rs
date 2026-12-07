@@ -9,6 +9,7 @@ mod live_owner;
 mod ready_gate;
 mod staged_removals;
 
+pub(crate) use entry::record_mempool_hydration_failure;
 pub use entry::{MempoolEntryBuildError, build_mempool_entry};
 pub(crate) use index::MempoolIndexPreflight;
 pub use index::{MempoolApplyOutcome, MempoolIndex, MempoolSnapshotPage};

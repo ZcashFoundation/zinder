@@ -2271,10 +2271,6 @@ mod tests {
         transaction_nonce: u32,
         observed_at_millis: u64,
     ) -> Result<zinder_source::MempoolSourceEntry, Box<dyn std::error::Error>> {
-        use zebra_chain::{
-            serialization::ZcashDeserializeInto as _, transaction::Transaction as ZebraTransaction,
-        };
-
         let mut raw_bytes = Vec::with_capacity(27);
         raw_bytes.extend_from_slice(&0x8000_0004_u32.to_le_bytes());
         raw_bytes.extend_from_slice(&0x892F_2085_u32.to_le_bytes());
@@ -2283,12 +2279,10 @@ mod tests {
         raw_bytes.extend_from_slice(&0_u32.to_le_bytes());
         raw_bytes.extend_from_slice(&0_i64.to_le_bytes());
         raw_bytes.extend_from_slice(&[0, 0, 0]);
-        let parsed: ZebraTransaction = raw_bytes.as_slice().zcash_deserialize_into()?;
+        let parsed = zinder_source::decode::decode_transaction(&raw_bytes)?;
         Ok(zinder_source::MempoolSourceEntry {
-            transaction_id: TransactionId::from_bytes(parsed.hash().0),
-            auth_digest: parsed
-                .auth_digest()
-                .map(|digest| zinder_core::AuthDigest::from_bytes(digest.0)),
+            transaction_id: parsed.transaction_id(),
+            auth_digest: parsed.auth_digest(),
             raw_transaction_bytes: RawTransactionBytes::new(raw_bytes),
             observed_at_unix_millis: UnixTimestampMillis::new(observed_at_millis),
         })

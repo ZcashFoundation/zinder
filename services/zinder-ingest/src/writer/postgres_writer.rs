@@ -43,7 +43,7 @@ use crate::{
     CanonicalFollowError, CanonicalWriterConfig, CanonicalWriterError, HistoricalWorkGate,
     IngestError, MempoolReadySignal, NodeEndpointMonitor, build_mempool_entry,
     configured_first_available_height,
-    mempool::StagedMempoolRemovals,
+    mempool::{StagedMempoolRemovals, record_mempool_hydration_failure},
     mempool_ready_channel,
     runtime::{IngestCommandConfig, IngestConfigError, IngestNodeEndpoint},
     source_recovery::{
@@ -1405,6 +1405,7 @@ pub(crate) async fn run_postgres_mempool_worker(
                 restart_at.saturating_duration_since(now)
             }
             MempoolGenerationEnd::Reconnect => MEMPOOL_RECONNECT_BACKOFF,
+            MempoolGenerationEnd::HydrationFailed { retry_after } => retry_after,
         };
         if !delay.is_zero()
             && renew_mempool_lease_while(
@@ -1455,6 +1456,11 @@ async fn renew_mempool_lease_while<T>(
 enum MempoolGenerationEnd {
     TipChanged(TokioInstant),
     Reconnect,
+    /// A node transaction failed hydration, so the generation is abandoned
+    /// and the node's mempool reopens after `retry_after`.
+    HydrationFailed {
+        retry_after: Duration,
+    },
 }
 
 /// A source generation's snapshot, staged until its completion marker.
@@ -1567,16 +1573,16 @@ async fn drive_postgres_mempool_generation(
                     Some(Ok(MempoolSourceEvent::InitialSnapshotComplete { .. }))
                 );
                 let current_epoch = *epoch_rx.borrow();
-                let keep_going = handle_postgres_mempool_event(
+                if let Some(end) = handle_postgres_mempool_event(
                     next_ev,
                     mempool_writer,
                     ready_signal,
                     &observed_endpoint,
                     (current_epoch, &mut hydrated, &mut staged),
                 )
-                .await?;
-                if !keep_going {
-                    return Ok(MempoolGenerationEnd::Reconnect);
+                .await?
+                {
+                    return Ok(end);
                 }
                 if completes_snapshot && let Some(started) = tip_transition.take() {
                     tracing::info!(
@@ -1591,6 +1597,7 @@ async fn drive_postgres_mempool_generation(
     }
 }
 
+/// Applies one source event, or returns how the generation ends.
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "MempoolSourceEvent is #[non_exhaustive]"
@@ -1601,16 +1608,16 @@ async fn handle_postgres_mempool_event(
     ready_signal: &MempoolReadySignal,
     observed_endpoint: &crate::ObservedNodeEndpoint,
     (visible_epoch, hydrated, staged): (ChainEpoch, &mut bool, &mut StagedPostgresMempool),
-) -> Result<bool, PostgresStoreError> {
+) -> Result<Option<MempoolGenerationEnd>, PostgresStoreError> {
     match next_ev {
         None => {
             ready_signal.withdraw_certification();
-            Ok(false)
+            Ok(Some(MempoolGenerationEnd::Reconnect))
         }
         Some(Err(error)) => {
             tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_stream_failed", %error, "mempool stream failed");
             ready_signal.withdraw_certification();
-            Ok(false)
+            Ok(Some(MempoolGenerationEnd::Reconnect))
         }
         Some(Ok(MempoolSourceEvent::InitialSnapshotComplete { source_tip })) => {
             complete_postgres_mempool_snapshot(
@@ -1668,9 +1675,9 @@ async fn handle_postgres_mempool_event(
         }
         Some(Ok(source_event)) if !*hydrated => {
             staged.stage_removal(&source_event);
-            Ok(true)
+            Ok(None)
         }
-        Some(Ok(_)) => Ok(true),
+        Some(Ok(_)) => Ok(None),
     }
 }
 
@@ -1679,9 +1686,9 @@ async fn complete_postgres_mempool_snapshot(
     ready_signal: &MempoolReadySignal,
     observed_endpoint: &crate::ObservedNodeEndpoint,
     (source_tip, hydrated, staged): (BlockId, &mut bool, &mut StagedPostgresMempool),
-) -> Result<bool, PostgresStoreError> {
+) -> Result<Option<MempoolGenerationEnd>, PostgresStoreError> {
     if !observed_endpoint.is_active() {
-        return Ok(false);
+        return Ok(Some(MempoolGenerationEnd::Reconnect));
     }
     let (entries, reported_removals) = std::mem::take(staged).into_snapshot();
     if let Err(error) = mempool_writer
@@ -1698,11 +1705,11 @@ async fn complete_postgres_mempool_snapshot(
         if error.is_fatal_for_writer() {
             return Err(error);
         }
-        return Ok(false);
+        return Ok(Some(MempoolGenerationEnd::Reconnect));
     }
     *hydrated = true;
     ready_signal.certify_source_tip(source_tip, observed_endpoint.clone());
-    Ok(true)
+    Ok(None)
 }
 
 async fn add_postgres_mempool_entry(
@@ -1711,11 +1718,12 @@ async fn add_postgres_mempool_entry(
     (hydrated, staged): (bool, &mut StagedPostgresMempool),
     mempool_writer: &mut PostgresMempoolWriter,
     ready_signal: &MempoolReadySignal,
-) -> Result<bool, PostgresStoreError> {
+) -> Result<Option<MempoolGenerationEnd>, PostgresStoreError> {
+    let transaction_id = src_entry.transaction_id;
     match build_mempool_entry(src_entry, visible_epoch) {
         Ok(entry) if !hydrated => {
             staged.add(entry);
-            Ok(true)
+            Ok(None)
         }
         Ok(entry) => {
             apply_pg_mempool_delta(
@@ -1729,10 +1737,9 @@ async fn add_postgres_mempool_entry(
             )
             .await
         }
-        Err(error) => {
-            tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_entry_rejected", %error, "skipping invalid mempool transaction");
-            Ok(true)
-        }
+        Err(error) => Ok(Some(MempoolGenerationEnd::HydrationFailed {
+            retry_after: record_mempool_hydration_failure(transaction_id, &error),
+        })),
     }
 }
 
@@ -1740,7 +1747,7 @@ async fn apply_pg_mempool_delta(
     mempool_writer: &mut PostgresMempoolWriter,
     ready_signal: &MempoolReadySignal,
     delta: PostgresMempoolDelta,
-) -> Result<bool, PostgresStoreError> {
+) -> Result<Option<MempoolGenerationEnd>, PostgresStoreError> {
     if let Err(error) = mempool_writer
         .apply_delta(&delta, MAX_POSTGRES_MEMPOOL_RETAINED_EVENTS)
         .await
@@ -1750,9 +1757,9 @@ async fn apply_pg_mempool_delta(
         if error.is_fatal_for_writer() {
             return Err(error);
         }
-        return Ok(false);
+        return Ok(Some(MempoolGenerationEnd::Reconnect));
     }
-    Ok(true)
+    Ok(None)
 }
 
 #[cfg(test)]

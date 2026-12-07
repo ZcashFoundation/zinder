@@ -51,9 +51,10 @@ use crate::writer::{
 };
 
 use super::{
-    MempoolApplyOutcome, MempoolEntryBuildError, MempoolIndex, MempoolIndexPreflight,
-    MempoolReadySignal, ObservedNodeEndpoint, StagedMempoolRemovals, build_mempool_entry,
+    MempoolApplyOutcome, MempoolIndex, MempoolIndexPreflight, MempoolReadySignal,
+    ObservedNodeEndpoint, StagedMempoolRemovals, build_mempool_entry,
     index::snapshot_page_from_pinned_entries, ready_gate::MEMPOOL_TIP_TRANSITION_GRACE,
+    record_mempool_hydration_failure,
 };
 
 const MEMPOOL_EVENT_PAGE_SIZE: u32 = 64;
@@ -1149,10 +1150,12 @@ impl LiveMempoolOwner {
                 return Ok(());
             };
             after_transaction_id = Some(last_entry.transaction_id());
+            // A decoded staged entry also replaces a live opaque one, so a
+            // build that decodes what an earlier build kept opaque serves it.
             let additions = page
                 .entries
                 .into_iter()
-                .filter(|entry| !self.index.is_in_mempool(entry.transaction_id()))
+                .filter(|entry| self.index.changes_on_added(entry))
                 .map(|entry| {
                     (
                         MempoolEvent::Added {
@@ -1547,7 +1550,14 @@ async fn handle_source_event(
         {
             Ok(None) => None,
             Ok(Some(outran)) => Some(rehydrate_after_outran(outran)),
-            Err(status) => Some(rejected_source_event_outcome(&status)),
+            Err(SourceEventRejection::Refused(status)) => {
+                Some(rejected_source_event_outcome(&status))
+            }
+            Err(SourceEventRejection::HydrationFailed { retry_after }) => {
+                Some(MempoolOwnerLoopOutcome::Rebuild {
+                    reconnect_backoff: retry_after,
+                })
+            }
         },
         Err(error) => Some(source_item_error_outcome(&error)),
     }
@@ -1840,12 +1850,31 @@ pub async fn run_mempool_retention(
     }
 }
 
+/// Why the owner did not publish a source event.
+#[derive(Debug)]
+enum SourceEventRejection {
+    /// A node transaction failed hydration. The generation ends, and the
+    /// owner reopens the node's mempool after `retry_after`.
+    HydrationFailed {
+        /// Wait before the owner reopens the node's mempool.
+        retry_after: Duration,
+    },
+    /// The owner refused the transition.
+    Refused(Status),
+}
+
+impl From<Status> for SourceEventRejection {
+    fn from(status: Status) -> Self {
+        Self::Refused(status)
+    }
+}
+
 async fn apply_source_event(
     owner: &LiveMempoolOwner,
     canonical: &CanonicalControlHandle,
     cancel: &CancellationToken,
     source_event: MempoolSourceEvent,
-) -> Result<Option<GenerationOutran>, Status> {
+) -> Result<Option<GenerationOutran>, SourceEventRejection> {
     let observed_at = match &source_event {
         MempoolSourceEvent::Added(entry) => entry.observed_at_unix_millis,
         MempoolSourceEvent::Invalidated { .. } | MempoolSourceEvent::Mined { .. } => {
@@ -1858,11 +1887,11 @@ async fn apply_source_event(
             let chain_epoch = wait_for_canonical_epoch(canonical, cancel)
                 .await
                 .ok_or_else(|| Status::cancelled("mempool owner cancelled"))?;
+            let transaction_id = source_entry.transaction_id;
             build_mempool_entry(source_entry, chain_epoch)
                 .map(|entry| MempoolEvent::Added { entry })
-                .map_err(|error| {
-                    record_hydration_failure(hydration_failure_reason(&error));
-                    Status::failed_precondition("mempool transaction hydration failed")
+                .map_err(|error| SourceEventRejection::HydrationFailed {
+                    retry_after: record_mempool_hydration_failure(transaction_id, &error),
                 })?
         }
         MempoolSourceEvent::Invalidated {
@@ -1883,12 +1912,12 @@ async fn apply_source_event(
         },
         MempoolSourceEvent::InitialSnapshotComplete { .. } | _ => {
             record_hydration_failure(MempoolHydrationFailureReason::UnknownSourceEventVariant);
-            return Err(Status::failed_precondition(
-                "mempool source event variant is unsupported",
-            ));
+            return Err(
+                Status::failed_precondition("mempool source event variant is unsupported").into(),
+            );
         }
     };
-    owner.apply_event(canonical, event, observed_at).await
+    Ok(owner.apply_event(canonical, event, observed_at).await?)
 }
 
 async fn wait_for_canonical_epoch(
@@ -1944,26 +1973,6 @@ fn apply_to_index(
         _ => Err(Status::failed_precondition(
             "mempool event variant is unsupported",
         )),
-    }
-}
-
-fn hydration_failure_reason(error: &MempoolEntryBuildError) -> MempoolHydrationFailureReason {
-    match error {
-        MempoolEntryBuildError::TransactionDecodeFailed { .. } => {
-            MempoolHydrationFailureReason::TransactionParseFailed
-        }
-        MempoolEntryBuildError::TransactionIdMismatch { .. } => {
-            MempoolHydrationFailureReason::TransactionIdMismatch
-        }
-        MempoolEntryBuildError::AuthDigestMismatch { .. } => {
-            MempoolHydrationFailureReason::AuthDigestMismatch
-        }
-        MempoolEntryBuildError::CompactTransactionBuildFailed { .. } => {
-            MempoolHydrationFailureReason::CompactTransactionBuildFailed
-        }
-        MempoolEntryBuildError::TransparentOutputIndexOverflow => {
-            MempoolHydrationFailureReason::TransparentOutputIndexOverflow
-        }
     }
 }
 
@@ -2089,15 +2098,12 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use tonic::Code;
     use tonic_types::StatusExt as _;
-    use zebra_chain::{
-        serialization::ZcashDeserializeInto as _, transaction::Transaction as ZebraTransaction,
-    };
     use zinder_core::{
-        AuthDigest, ChainEpoch, CompactTransactionData, MempoolEntry, MempoolEvictionReason,
+        ChainEpoch, CompactTransactionData, MempoolEntry, MempoolEvictionReason,
         MempoolObservation, RawTransactionBytes, TransactionId, UnixTimestampMillis,
     };
     use zinder_proto::v1::ops::ErrorReason;
-    use zinder_source::{MempoolSource as _, MempoolSourceEntry};
+    use zinder_source::{MempoolSource as _, MempoolSourceEntry, decode::decode_transaction};
     use zinder_store::{
         MempoolEvent, MempoolEventRetentionConfig, MempoolEventRetentionStepBudget,
         RocksDbCanonicalStore,
@@ -2108,6 +2114,7 @@ mod tests {
         MempoolReadyGate, MempoolReadySignal,
         mempool::MAX_STAGED_MEMPOOL_REMOVALS,
         mempool_ready_channel,
+        source_recovery::default_recovery_backoff,
         writer::control::{
             CanonicalControlCommand, CanonicalControlHandle, CanonicalWriterSnapshot,
             ParkedWriterHalt, apply_canonical_control_command, canonical_control_channel,
@@ -4298,6 +4305,312 @@ mod tests {
         )
     }
 
+    /// A transaction in a protocol this build does not decode becomes one
+    /// opaque entry.
+    ///
+    /// The owner keeps serving the generation instead of rebuilding it,
+    /// answers a lookup with the raw bytes, counts the entry, persists it
+    /// durably, and removes it when the node later reports it gone. The
+    /// runtime is single-threaded so the owner task records into this test's
+    /// thread-local metrics recorder.
+    #[tokio::test(flavor = "current_thread")]
+    async fn newer_protocol_added_transaction_is_kept_opaque_without_a_rebuild()
+    -> Result<(), Box<dyn Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let metrics_handle = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let temporary = tempfile::TempDir::new()?;
+        let store = published_fixture_store(&temporary.path().join("canonical"))?;
+        let MutableEpochCanonicalControl {
+            canonical,
+            canonical_epoch: _,
+            command_task,
+        } = mutable_epoch_canonical_control(store)?;
+        let (source, source_control) = MockMempoolSource::streaming();
+        let owner = LiveMempoolOwner::default();
+        let (ready_signal, ready_gate) = mempool_ready_channel();
+        let cancel = CancellationToken::new();
+        let owner_task = tokio::spawn(run_live_mempool_owner(
+            Arc::new(source),
+            canonical.clone(),
+            owner.clone(),
+            ready_signal,
+            cancel.clone(),
+        ));
+        wait_for_source_open(&source_control, 1).await?;
+
+        let opaque_source_entry =
+            newer_protocol_source_entry(TransactionId::from_bytes([0xEE; 32]));
+        let opaque_transaction_id = opaque_source_entry.transaction_id;
+        source_control.push_added(opaque_source_entry)?;
+        source_control.push_added(source_entry(0xB1)?)?;
+        source_control.complete_initial_snapshot(fixture_source_tip())?;
+        wait_for_hydration(&ready_gate, true).await?;
+
+        assert_eq!(source_control.open_count(), 1, "no generation rebuild");
+        assert_serving_at(&owner, fixture_source_tip());
+        assert_eq!(owner.index.entry_count(), 2);
+        assert_eq!(
+            owner
+                .index
+                .snapshot_page(u32::MAX, None)
+                .entries
+                .iter()
+                .filter(|entry| entry.is_opaque())
+                .count(),
+            1
+        );
+        assert_opaque_lookup(&owner, &canonical, opaque_transaction_id).await?;
+        assert_durable_opaque_added(&canonical, opaque_transaction_id).await?;
+        assert!(
+            metrics_handle
+                .render()
+                .contains("zinder_mempool_opaque_entries_total 1"),
+            "the opaque entry must be counted once"
+        );
+
+        source_control.push_invalidated(opaque_transaction_id, MempoolEvictionReason::Expired)?;
+        wait_until(|| owner.index.entry_count() == 1).await?;
+        let (_, removed) = owner
+            .entry_at_canonical_tip(&canonical, opaque_transaction_id)
+            .await?;
+        assert!(removed.is_none());
+        assert_eq!(durable_event_count(&canonical).await?, 3);
+        assert_eq!(source_control.open_count(), 1, "no generation rebuild");
+
+        cancel.cancel();
+        owner_task.await?;
+        command_task.abort();
+        let _join_result = command_task.await;
+        Ok(())
+    }
+
+    /// A version 5 header naming a consensus branch this build does not know.
+    fn newer_protocol_bytes() -> Vec<u8> {
+        [0x8000_0005_u32, 0x26A7_270A, 0x7719_0AD8]
+            .iter()
+            .flat_map(|field| field.to_le_bytes())
+            .collect()
+    }
+
+    fn newer_protocol_source_entry(transaction_id: TransactionId) -> MempoolSourceEntry {
+        MempoolSourceEntry {
+            transaction_id,
+            auth_digest: None,
+            raw_transaction_bytes: RawTransactionBytes::new(newer_protocol_bytes()),
+            observed_at_unix_millis: UnixTimestampMillis::new(1_750_000_000_000),
+        }
+    }
+
+    /// Bytes that name no newer protocol end the generation for a retry at
+    /// the operator-action backoff, and never reach the index or the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn malformed_added_transaction_ends_the_generation_for_a_retry()
+    -> Result<(), Box<dyn Error>> {
+        let mut harness = ServingOwnerHarness::start(fixture_tip(2)).await?;
+        let transaction_id = TransactionId::from_bytes([0xEF; 32]);
+        harness.source_control.push_added(MempoolSourceEntry {
+            transaction_id,
+            auth_digest: None,
+            raw_transaction_bytes: RawTransactionBytes::new(vec![0; 4]),
+            observed_at_unix_millis: UnixTimestampMillis::new(1_750_000_000_000),
+        })?;
+
+        assert_eq!(
+            harness.finish().await?,
+            MempoolOwnerLoopOutcome::Rebuild {
+                reconnect_backoff: default_recovery_backoff()
+                    .for_class(zinder_source::SourceFailureClass::Malformed),
+            }
+        );
+        assert!(!harness.owner.index.is_in_mempool(transaction_id));
+        assert_eq!(durable_event_count(&harness.canonical).await?, 0);
+        harness.shutdown().await;
+        Ok(())
+    }
+
+    /// The node's `Mined` event removes an opaque entry by its reported ID.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mined_transition_removes_an_opaque_entry() -> Result<(), Box<dyn Error>> {
+        let source_tip = fixture_tip(2);
+        let harness = ServingOwnerHarness::start(source_tip).await?;
+        let transaction_id = TransactionId::from_bytes([0xED; 32]);
+        harness
+            .source_control
+            .push_added(newer_protocol_source_entry(transaction_id))?;
+        let owner = harness.owner.clone();
+        wait_until(|| owner.index.is_in_mempool(transaction_id)).await?;
+        assert!(
+            owner
+                .index
+                .entry_for(transaction_id)
+                .is_some_and(|entry| entry.is_opaque())
+        );
+
+        harness
+            .source_control
+            .push_mined(transaction_id, source_tip.height, source_tip.hash)?;
+        wait_until(|| !owner.index.is_in_mempool(transaction_id)).await?;
+        assert!(harness.owner.is_serving());
+        let page_size = NonZeroU32::new(8).ok_or("mempool page size must be nonzero")?;
+        let events = harness
+            .canonical
+            .mempool_event_page(None, page_size)
+            .await?;
+        assert!(matches!(
+            events.last().map(|envelope| &envelope.event),
+            Some(MempoolEvent::Mined { transaction_id: mined, .. }) if *mined == transaction_id
+        ));
+        harness.shutdown().await;
+        Ok(())
+    }
+
+    /// One owner process over a shared canonical control channel.
+    struct RestartableOwner {
+        owner: LiveMempoolOwner,
+        source_control: MockMempoolSourceControl,
+        ready_gate: MempoolReadyGate,
+        cancel: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl RestartableOwner {
+        async fn start(canonical: &CanonicalControlHandle) -> Result<Self, Box<dyn Error>> {
+            let (source, source_control) = MockMempoolSource::streaming();
+            let owner = LiveMempoolOwner::default();
+            let (ready_signal, ready_gate) = mempool_ready_channel();
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(run_live_mempool_owner(
+                Arc::new(source),
+                canonical.clone(),
+                owner.clone(),
+                ready_signal,
+                cancel.clone(),
+            ));
+            wait_for_source_open(&source_control, 1).await?;
+            Ok(Self {
+                owner,
+                source_control,
+                ready_gate,
+                cancel,
+                task,
+            })
+        }
+
+        /// Serves one snapshot generation holding exactly `entry`.
+        async fn serve_snapshot(&self, entry: MempoolSourceEntry) -> Result<(), Box<dyn Error>> {
+            self.source_control.push_added(entry)?;
+            wait_for_staged_entries(&self.owner, 1).await?;
+            self.source_control
+                .complete_initial_snapshot(fixture_source_tip())?;
+            wait_for_serving(&self.owner, true).await?;
+            wait_for_hydration(&self.ready_gate, true).await
+        }
+
+        async fn stop(self) -> Result<(), Box<dyn Error>> {
+            self.cancel.cancel();
+            Ok(self.task.await?)
+        }
+    }
+
+    /// An opaque entry survives a restart and a snapshot that relists it.
+    ///
+    /// The relisting snapshot emits no event. A later build that decodes the
+    /// transaction replaces it with one `Added` event, as the snapshot after
+    /// an upgrade does, and a durable replay then restores the decoded entry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_keeps_an_opaque_entry_until_a_snapshot_decodes_it()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::TempDir::new()?;
+        let mut store = published_fixture_store(&temporary.path().join("canonical"))?;
+        let (canonical, mut commands) = canonical_control_channel();
+        let command_task = tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                apply_canonical_control_command(&mut store, command);
+            }
+        });
+        let decodable = source_entry(0xD1)?;
+        let transaction_id = decodable.transaction_id;
+        let is_opaque = |owner: &LiveMempoolOwner| {
+            owner
+                .index
+                .entry_for(transaction_id)
+                .map(|entry| entry.is_opaque())
+        };
+
+        let first = RestartableOwner::start(&canonical).await?;
+        first
+            .serve_snapshot(newer_protocol_source_entry(transaction_id))
+            .await?;
+        first.stop().await?;
+
+        let second = RestartableOwner::start(&canonical).await?;
+        assert_eq!(is_opaque(&second.owner), Some(true), "durable replay");
+        second
+            .serve_snapshot(newer_protocol_source_entry(transaction_id))
+            .await?;
+        assert_eq!(is_opaque(&second.owner), Some(true));
+        assert_eq!(durable_event_count(&canonical).await?, 1);
+        second.stop().await?;
+
+        let third = RestartableOwner::start(&canonical).await?;
+        third.serve_snapshot(decodable).await?;
+        assert_eq!(is_opaque(&third.owner), Some(false));
+        assert_eq!(durable_event_count(&canonical).await?, 2);
+        third.stop().await?;
+
+        let fourth = RestartableOwner::start(&canonical).await?;
+        assert_eq!(is_opaque(&fourth.owner), Some(false), "durable replay");
+        fourth.stop().await?;
+        command_task.abort();
+        let _join_result = command_task.await;
+        Ok(())
+    }
+
+    async fn assert_opaque_lookup(
+        owner: &LiveMempoolOwner,
+        canonical: &CanonicalControlHandle,
+        transaction_id: TransactionId,
+    ) -> Result<(), Box<dyn Error>> {
+        let (_, entry) = owner
+            .entry_at_canonical_tip(canonical, transaction_id)
+            .await?;
+        let entry = entry.ok_or("an opaque entry must not read as not found")?;
+        assert!(entry.is_opaque());
+        assert_eq!(
+            entry.raw_transaction_bytes().as_slice(),
+            newer_protocol_bytes().as_slice()
+        );
+        Ok(())
+    }
+
+    async fn assert_durable_opaque_added(
+        canonical: &CanonicalControlHandle,
+        transaction_id: TransactionId,
+    ) -> Result<(), Box<dyn Error>> {
+        let page_size = NonZeroU32::new(64).ok_or("mempool page size must be nonzero")?;
+        let events = canonical.mempool_event_page(None, page_size).await?;
+        assert_eq!(events.len(), 2);
+        let durable_opaque = events
+            .iter()
+            .find_map(|envelope| {
+                if let MempoolEvent::Added { entry } = &envelope.event
+                    && entry.transaction_id() == transaction_id
+                {
+                    Some(entry)
+                } else {
+                    None
+                }
+            })
+            .ok_or("the opaque entry must be durable")?;
+        assert!(durable_opaque.is_opaque());
+        assert_eq!(
+            durable_opaque.raw_transaction_bytes().as_slice(),
+            newer_protocol_bytes().as_slice()
+        );
+        Ok(())
+    }
+
     fn source_entry(transaction_tag: u8) -> Result<MempoolSourceEntry, Box<dyn Error>> {
         source_entry_with_nonce(u32::from(transaction_tag))
     }
@@ -4306,13 +4619,10 @@ mod tests {
         transaction_nonce: u32,
     ) -> Result<MempoolSourceEntry, Box<dyn Error>> {
         let raw_transaction_bytes = synthetic_v4_tx_bytes(transaction_nonce);
-        let transaction: ZebraTransaction =
-            raw_transaction_bytes.as_slice().zcash_deserialize_into()?;
+        let transaction = decode_transaction(&raw_transaction_bytes)?;
         Ok(MempoolSourceEntry {
-            transaction_id: TransactionId::from_bytes(transaction.hash().0),
-            auth_digest: transaction
-                .auth_digest()
-                .map(|digest| AuthDigest::from_bytes(digest.0)),
+            transaction_id: transaction.transaction_id(),
+            auth_digest: transaction.auth_digest(),
             raw_transaction_bytes: RawTransactionBytes::new(raw_transaction_bytes),
             observed_at_unix_millis: UnixTimestampMillis::new(1_750_000_000_000),
         })

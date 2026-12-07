@@ -122,10 +122,11 @@ impl MempoolIndex {
         let state = self.state.read();
         match event {
             MempoolEvent::Added { entry } => {
-                if state.entries.contains_key(&entry.transaction_id()) {
+                if !state.changes_on_added(entry) {
                     return Ok(MempoolIndexPreflight::NoChange);
                 }
-                // An opaque entry has no decoded outpoints to collide.
+                // An opaque entry has no decoded outpoints to collide, and an
+                // opaque entry it replaces has none indexed.
                 let Some(decoded) = entry.decoded() else {
                     return Ok(MempoolIndexPreflight::Apply);
                 };
@@ -178,8 +179,11 @@ impl MempoolIndex {
     /// Inserts a hydrated entry, recording `applied_event` as the index's
     /// last-applied log position under the same write lock. Returns
     /// [`MempoolApplyOutcome::NoChange`] when the entry's txid is already
-    /// present; existing entries are immutable until the source emits an
-    /// `Invalidated` or `Mined` event for them.
+    /// present, unless the present entry is opaque and `entry` is decoded:
+    /// then `entry` replaces it, so a build that decodes a transaction an
+    /// earlier build kept opaque serves its decoded facts. Otherwise existing
+    /// entries are immutable until the source emits an `Invalidated` or
+    /// `Mined` event for them.
     ///
     /// The entry is wrapped in an [`Arc`] so subsequent reads return shared
     /// references without re-cloning the entry payload.
@@ -191,10 +195,15 @@ impl MempoolIndex {
     ) -> MempoolApplyOutcome {
         let mut state = self.state.write();
         state.last_applied_event = Some(applied_event);
+        if !state.changes_on_added(&entry) {
+            drop(state);
+            return MempoolApplyOutcome::NoChange;
+        }
         let inserted_entry = match state.entries.entry(entry.transaction_id()) {
-            Entry::Occupied(_) => {
-                drop(state);
-                return MempoolApplyOutcome::NoChange;
+            // The replaced entry is opaque, so it has no overlays to remove.
+            Entry::Occupied(mut slot) => {
+                slot.insert(Arc::new(entry));
+                Arc::clone(slot.get())
             }
             Entry::Vacant(slot) => Arc::clone(slot.insert(Arc::new(entry))),
         };
@@ -246,6 +255,14 @@ impl MempoolIndex {
     #[must_use]
     pub fn last_applied_event(&self) -> Option<MempoolEventPosition> {
         self.state.read().last_applied_event
+    }
+
+    /// Returns whether an `Added` event for `entry` changes the index: its
+    /// transaction is not live, or its live entry is opaque and `entry` is
+    /// decoded.
+    #[must_use]
+    pub(crate) fn changes_on_added(&self, entry: &MempoolEntry) -> bool {
+        self.state.read().changes_on_added(entry)
     }
 
     /// Returns whether `transaction_id` is currently in the live index.
@@ -376,6 +393,14 @@ pub(crate) fn snapshot_page_from_pinned_entries(
 )]
 const fn u32_to_usize(count: u32) -> usize {
     count as usize
+}
+
+impl MempoolIndexState {
+    fn changes_on_added(&self, entry: &MempoolEntry) -> bool {
+        self.entries
+            .get(&entry.transaction_id())
+            .is_none_or(|live| live.is_opaque() && !entry.is_opaque())
+    }
 }
 
 fn index_secondary_overlays(state: &mut MempoolIndexState, entry: &MempoolEntry) {
@@ -596,6 +621,68 @@ mod tests {
         }
 
         assert_eq!(observed_transaction_ids, expected_transaction_ids);
+        Ok(())
+    }
+
+    fn opaque_entry(transaction_id_byte: u8) -> MempoolEntry {
+        MempoolEntry::opaque(
+            TransactionId::from_bytes([transaction_id_byte; 32]),
+            None,
+            RawTransactionBytes::new(vec![transaction_id_byte; 4]),
+            MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
+                first_seen_chain_epoch: synthetic_chain_epoch(),
+            },
+        )
+    }
+
+    /// A decoded entry replaces an opaque one for the same transaction, and
+    /// indexes its outpoints. No other repeat `Added` changes the index.
+    #[test]
+    fn decoded_added_replaces_only_an_opaque_entry() -> Result<(), Box<dyn std::error::Error>> {
+        let index = MempoolIndex::new();
+        let opaque = opaque_entry(0x10);
+        let decoded = entry_with_outputs_and_spend(0x10, 0xAA, 0x20)?;
+        let transaction_id = decoded.transaction_id();
+        assert_eq!(
+            index.apply_added(opaque.clone(), applied_at(1, transaction_id)),
+            MempoolApplyOutcome::Applied
+        );
+        assert_eq!(
+            index.preflight_event(&MempoolEvent::Added {
+                entry: opaque.clone()
+            })?,
+            MempoolIndexPreflight::NoChange
+        );
+        assert_eq!(
+            index.preflight_event(&MempoolEvent::Added {
+                entry: decoded.clone()
+            })?,
+            MempoolIndexPreflight::Apply
+        );
+
+        assert_eq!(
+            index.apply_added(decoded.clone(), applied_at(2, transaction_id)),
+            MempoolApplyOutcome::Applied
+        );
+        let live = index
+            .entry_for(transaction_id)
+            .ok_or("entry must stay live")?;
+        assert_eq!(*live, decoded);
+        assert_eq!(index.entry_count(), 1);
+        let colliding_spend = entry_with_outputs_and_spend(0x30, 0xBB, 0x20)?;
+        assert!(matches!(
+            index.preflight_event(&MempoolEvent::Added {
+                entry: colliding_spend
+            }),
+            Err(MempoolIndexInvariantError::SpendCollision { .. })
+        ));
+        for repeat in [opaque, decoded] {
+            assert_eq!(
+                index.apply_added(repeat, applied_at(3, transaction_id)),
+                MempoolApplyOutcome::NoChange
+            );
+        }
         Ok(())
     }
 
