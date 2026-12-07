@@ -153,6 +153,23 @@ A version 7 transaction adds facts that earlier versions lack:
 - A coinbase states its height and its lockbox deposits in its coinbase
   bundle.
 
+The `decoder_containment` integration test in `zinder-source` reads each
+workspace member's production code: its `src/` tree and `build.rs`, less the
+items compiled only for tests. It fails in four cases:
+
+- Production code outside `zinder_source::decode` names a decode type or
+  decode function from a parsing library: `zebra-chain`, `zcash_primitives`,
+  `zcash_transparent`, `orchard`, `sapling-crypto`, or Zakura's fork.
+- Production code names another item from a parsing library that the test's
+  allowlist does not list for that file with its reason, such as deriving a
+  transparent address from a script or encoding a commitment tree. An
+  allowlist entry that no file still needs also fails.
+- A crate lists `zinder-testkit` or `zinder-bench` as a normal dependency.
+  They build test blocks and benchmark forks, so they are the only crates that
+  decode outside the decode module.
+- Code outside the decode module, production or test, lists or names
+  `zakura-primitives` or `zakura-protocol`.
+
 ## Transparent address lookups
 
 The source exposes the transparent address methods below. Light-wallet
