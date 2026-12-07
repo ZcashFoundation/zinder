@@ -594,9 +594,14 @@ through the private control API. See
 
 When a new snapshot replaces the served one, ingest appends events only for
 the transactions that left or joined: a removal for each transaction the node
-no longer lists, and an `Added` event for each new one. A removal of a
-transaction that is not live, or a second addition of one that is, appends
-nothing. A client that follows events from an earlier snapshot therefore
+no longer lists, and an `Added` event for each new one. A removal the node
+reports while the snapshot loads takes the transaction out of that snapshot,
+and the appended removal keeps the reported block or eviction reason. A
+transaction that left without a reported removal gets an `Invalidated` event
+with reason `Unknown`. On PostgreSQL, a loading snapshot keeps at most 16,384
+reported removals, and a transaction removed past that limit also gets reason
+`Unknown`. A removal of a transaction that is not live, or a
+second addition of one that is, appends nothing. A client that follows events from an earlier snapshot therefore
 stays in sync, on either storage engine.
 
 After a tip change, the certified mempool can serve at its own tip for up to

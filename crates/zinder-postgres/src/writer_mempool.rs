@@ -1,6 +1,6 @@
 //! PostgreSQL live mempool writer (`mempool_writer_state`, `mempool_tx`, `mempool_event`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use tokio_postgres::Transaction;
@@ -30,6 +30,55 @@ pub struct PostgresMempoolDelta {
     )>,
     /// Confirmed mempool removals at canonical block commit.
     pub mined: Vec<(TransactionId, zinder_core::BlockId, UnixTimestampMillis)>,
+}
+
+/// A removal the source reported while a mempool snapshot loaded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostgresMempoolRemoval {
+    /// The source evicted the transaction without mining it.
+    Invalidated {
+        /// Identifier of the evicted transaction.
+        transaction_id: TransactionId,
+        /// Source-classified eviction reason.
+        reason: MempoolEvictionReason,
+    },
+    /// The source observed the transaction mined into a block.
+    Mined {
+        /// Identifier of the mined transaction.
+        transaction_id: TransactionId,
+        /// Block the source reported as mining the transaction.
+        block: BlockId,
+    },
+}
+
+impl PostgresMempoolRemoval {
+    const fn transaction_id(&self) -> TransactionId {
+        match *self {
+            Self::Invalidated { transaction_id, .. } | Self::Mined { transaction_id, .. } => {
+                transaction_id
+            }
+        }
+    }
+
+    const fn event(self) -> MempoolEvent {
+        match self {
+            Self::Invalidated {
+                transaction_id,
+                reason,
+            } => MempoolEvent::Invalidated {
+                transaction_id,
+                reason,
+            },
+            Self::Mined {
+                transaction_id,
+                block,
+            } => MempoolEvent::Mined {
+                transaction_id,
+                mined_height: block.height,
+                block_hash: block.hash,
+            },
+        }
+    }
 }
 
 /// Fenced writer handle updating `mempool_writer_state`, `mempool_tx`, and `mempool_event`.
@@ -128,14 +177,16 @@ impl PostgresMempoolWriter {
     /// Replaces the snapshot and certifies its source tip in the same transaction.
     ///
     /// The event log records only membership changes, as the `rocksdb` live index does. Each
-    /// live transaction the snapshot no longer lists gets an `Invalidated` event with an
-    /// unknown reason, and each listed transaction that is not live gets an `Added` event.
-    /// Transactions that stay live keep their rows and get no event, and a transaction the
-    /// snapshot lists twice is added once. Retained events stay readable, so a client
-    /// following the log from an earlier snapshot stays in sync.
+    /// live transaction the snapshot no longer lists gets its event from `reported_removals`,
+    /// the removals the source reported while the snapshot loaded, or an `Invalidated` event
+    /// with an unknown reason when the source reported none. Each listed transaction that is
+    /// not live gets an `Added` event. Transactions that stay live keep their rows and get no
+    /// event, and a transaction the snapshot lists twice is added once. Retained events stay
+    /// readable, so a client following the log from an earlier snapshot stays in sync.
     pub async fn replace_snapshot(
         &mut self,
         entries: &[MempoolEntry],
+        reported_removals: &[(PostgresMempoolRemoval, UnixTimestampMillis)],
         observed_at: UnixTimestampMillis,
         source_tip: BlockId,
     ) -> Result<(), PostgresStoreError> {
@@ -143,6 +194,7 @@ impl PostgresMempoolWriter {
         let tip_height = i64::from(source_tip.height.value());
         let tip_hash = source_tip.hash.as_bytes();
         let snapshot = entries.to_vec();
+        let reported_removals = reported_removals.to_vec();
         let encoder = self.event_encoder();
         let latest_sequence = self.latest_sequence;
         let schema = self.pool.schema_name().to_owned();
@@ -164,8 +216,13 @@ impl PostgresMempoolWriter {
                     };
                     verify_mempool_lease_txn(&txn, &schema, &lease).await?;
                     let live = read_live_transaction_ids_txn(&txn, &schema, None).await?;
-                    let changes =
-                        snapshot_changes(encoder, latest_sequence, &live, &snapshot, observed_at)?;
+                    let changes = snapshot_changes(
+                        encoder,
+                        latest_sequence,
+                        &live,
+                        (&snapshot, &reported_removals),
+                        observed_at,
+                    )?;
                     apply_mempool_rows_txn(&txn, &schema, &changes).await?;
                     let new_latest_i64 = u64_to_i64(changes.latest_sequence, "latest_sequence")?;
                     let upd = format!(
@@ -480,21 +537,34 @@ fn snapshot_changes(
     encoder: MempoolEventEncoder,
     latest_sequence: u64,
     live: &BTreeSet<TransactionId>,
-    snapshot: &[MempoolEntry],
+    (snapshot, reported_removals): (
+        &[MempoolEntry],
+        &[(PostgresMempoolRemoval, UnixTimestampMillis)],
+    ),
     observed_at: UnixTimestampMillis,
 ) -> Result<MempoolRowChanges, PostgresStoreError> {
     let listed: BTreeSet<TransactionId> =
         snapshot.iter().map(MempoolEntry::transaction_id).collect();
+    let reported: BTreeMap<TransactionId, &(PostgresMempoolRemoval, UnixTimestampMillis)> =
+        reported_removals
+            .iter()
+            .map(|removal| (removal.0.transaction_id(), removal))
+            .collect();
     let mut changes = MempoolRowChanges::after(latest_sequence);
     for transaction_id in live.difference(&listed) {
-        changes.remove(
-            encoder,
-            MempoolEvent::Invalidated {
-                transaction_id: *transaction_id,
-                reason: MempoolEvictionReason::Unknown,
+        let (event, removed_at) = reported.get(transaction_id).map_or_else(
+            || {
+                (
+                    MempoolEvent::Invalidated {
+                        transaction_id: *transaction_id,
+                        reason: MempoolEvictionReason::Unknown,
+                    },
+                    observed_at,
+                )
             },
-            observed_at,
-        )?;
+            |(removal, removed_at)| (removal.event(), *removed_at),
+        );
+        changes.remove(encoder, event, removed_at)?;
     }
     let mut added = BTreeSet::new();
     for entry in snapshot {

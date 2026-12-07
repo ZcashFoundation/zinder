@@ -893,6 +893,7 @@ mod tests {
         mempool_writer
             .replace_snapshot(
                 std::slice::from_ref(&entry),
+                &[],
                 UnixTimestampMillis::now(),
                 tip,
             )
@@ -928,6 +929,7 @@ mod tests {
         mempool_writer
             .replace_snapshot(
                 &[entry, next_entry],
+                &[],
                 UnixTimestampMillis::now(),
                 fence.visible_tip(),
             )
@@ -1030,7 +1032,7 @@ mod tests {
             .map(|number| fixture_mempool_entry(epoch, number))
             .collect::<eyre::Result<Vec<_>>>()?;
         mempool
-            .replace_snapshot(&entries, UnixTimestampMillis::now(), tip)
+            .replace_snapshot(&entries, &[], UnixTimestampMillis::now(), tip)
             .await?;
         let cancel = CancellationToken::new();
         let (surface, poller) =

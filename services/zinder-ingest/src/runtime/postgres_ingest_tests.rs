@@ -355,16 +355,264 @@ async fn assert_successor_can_acquire(
     );
     let _mempool = writer.open_mempool_writer().await?;
     writer.release_lease().await?;
-    let (client, connection) = tokio_postgres::connect(
-        successor.pool.database_url.expose_secret(),
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    drop_fixture_schema(&successor.pool).await
+}
+
+async fn drop_fixture_schema(pool: &zinder_postgres::PostgresPoolConfig) -> eyre::Result<()> {
+    let (client, connection) =
+        tokio_postgres::connect(pool.database_url.expose_secret(), tokio_postgres::NoTls).await?;
     let driver = tokio::spawn(connection);
-    let dropped =
-        zinder_testkit::postgres::drop_test_schema(&client, &successor.pool.schema_name).await;
+    let dropped = zinder_testkit::postgres::drop_test_schema(&client, &pool.schema_name).await;
     driver.abort();
     dropped.map_err(Into::into)
+}
+
+/// A removal the node reports while a mempool snapshot loads takes the
+/// transaction out of that snapshot and keeps its reason, as the `rocksdb` live
+/// index stages it.
+///
+/// A transaction added again after its removal stays, and a removal of a
+/// transaction the store never listed appends nothing.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_snapshot_applies_removals_reported_while_it_loads() -> eyre::Result<()> {
+    use zinder_core::MempoolEvictionReason;
+    use zinder_store::MempoolEvent;
+
+    let mut harness = PostgresMempoolHarness::start("mempool_removals").await?;
+    let [expired, mined, added, transient, returned, unknown] =
+        [1, 2, 3, 4, 5, 6].map(synthetic_mempool_source_entry);
+    let (expired, mined, added, transient) = (expired?, mined?, added?, transient?);
+    let (returned, unknown) = (returned?, unknown?);
+    let tip = harness.tip;
+    harness.source.push_added(expired.clone())?;
+    harness.source.push_added(mined.clone())?;
+    harness.certify_generation().await?;
+    let anchor = harness.latest_sequence().await?;
+
+    harness.source.close_stream();
+    harness.wait_for_generation(2).await?;
+    for entry in [&mined, &added, &transient, &returned] {
+        harness.source.push_added(entry.clone())?;
+    }
+    let source = &harness.source;
+    source.push_invalidated(expired.transaction_id, MempoolEvictionReason::Expired)?;
+    source.push_mined(mined.transaction_id, tip.height, tip.hash)?;
+    source.push_invalidated(transient.transaction_id, MempoolEvictionReason::LowFee)?;
+    source.push_invalidated(returned.transaction_id, MempoolEvictionReason::LowFee)?;
+    source.push_added(returned.clone())?;
+    source.push_invalidated(unknown.transaction_id, MempoolEvictionReason::Expired)?;
+    harness.certify_generation().await?;
+
+    let expected = std::collections::BTreeMap::from([
+        (
+            expired.transaction_id,
+            MempoolEvent::Invalidated {
+                transaction_id: expired.transaction_id,
+                reason: MempoolEvictionReason::Expired,
+            },
+        ),
+        (
+            mined.transaction_id,
+            MempoolEvent::Mined {
+                transaction_id: mined.transaction_id,
+                mined_height: tip.height,
+                block_hash: tip.hash,
+            },
+        ),
+        (
+            added.transaction_id,
+            MempoolEvent::Added {
+                entry: crate::build_mempool_entry(added.clone(), harness.epoch)?,
+            },
+        ),
+        (
+            returned.transaction_id,
+            MempoolEvent::Added {
+                entry: crate::build_mempool_entry(returned.clone(), harness.epoch)?,
+            },
+        ),
+    ]);
+    let live = std::collections::BTreeSet::from([added.transaction_id, returned.transaction_id]);
+    assert_eq!(
+        harness.events_after(anchor).await?,
+        expected.into_iter().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        harness
+            .live_transactions()
+            .await?
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        live
+    );
+    harness.finish().await
+}
+
+/// A PostgreSQL mempool worker following a scripted source at the baseline tip.
+struct PostgresMempoolHarness {
+    _fixture: PostgresIngestFixture,
+    pool: zinder_postgres::PostgresPoolConfig,
+    writer: zinder_postgres::PostgresCanonicalWriter,
+    reader: zinder_postgres::PostgresMempoolReader,
+    source: zinder_testkit::MockMempoolSourceControl,
+    ready_gate: crate::MempoolReadyGate,
+    epoch: zinder_core::ChainEpoch,
+    tip: zinder_core::BlockId,
+    cancel: CancellationToken,
+    worker: tokio::task::JoinHandle<Result<(), zinder_postgres::PostgresStoreError>>,
+}
+
+impl PostgresMempoolHarness {
+    async fn start(label: &str) -> eyre::Result<Self> {
+        let server = zinder_testkit::JsonRpcTestServer::start([])?;
+        let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let config = fixture_writer_config(&fixture)?;
+        let reorg = zinder_store::CanonicalReorgPolicy::new(
+            fixture.command_config.runtime_config.reorg_window_blocks,
+        )?;
+        publish_postgres_ingest_test_baseline(config.clone(), reorg, &activations).await?;
+        let writer = zinder_postgres::PostgresCanonicalWriter::open_ready(
+            config.clone(),
+            activations.network(),
+            zinder_store::RawBlobRetention::None,
+            reorg,
+            &activations,
+        )
+        .await?;
+        let (reader, _, _) = zinder_postgres::PostgresCanonicalReader::open(
+            zinder_postgres::PostgresReaderConfig::new(
+                config.pool.clone(),
+                Arc::clone(&config.blob_store),
+                activations.network(),
+            ),
+        )
+        .await?;
+        let epoch = writer.visible_epoch();
+        let (source, control) = zinder_testkit::MockMempoolSource::streaming();
+        let (ready_signal, ready_gate) = crate::mempool_ready_channel();
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(crate::writer::postgres_writer::run_postgres_mempool_worker(
+            Arc::new(source),
+            writer.open_mempool_writer().await?,
+            ready_signal,
+            tokio::sync::watch::channel(epoch).1,
+            cancel.clone(),
+        ));
+        let harness = Self {
+            _fixture: fixture,
+            pool: config.pool,
+            writer,
+            reader: reader.mempool_reader(),
+            source: control,
+            ready_gate,
+            epoch,
+            tip: zinder_core::BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+            cancel,
+            worker,
+        };
+        harness.wait_for_generation(1).await?;
+        Ok(harness)
+    }
+
+    /// Waits until the worker has opened source generation `generation`.
+    async fn wait_for_generation(&self, generation: u32) -> eyre::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.source.open_count() < generation {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| eyre::eyre!("the worker did not open source generation {generation}"))
+    }
+
+    /// Completes the open generation's snapshot and waits for its certification.
+    async fn certify_generation(&mut self) -> eyre::Result<()> {
+        self.source.complete_initial_snapshot(self.tip)?;
+        let tip = self.tip;
+        let ready_gate = &mut self.ready_gate;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ready_gate.certified_source_tip() != Some(tip) {
+                ready_gate.changed().await?;
+            }
+            Ok::<_, eyre::Report>(())
+        })
+        .await?
+    }
+
+    async fn latest_sequence(&self) -> eyre::Result<u64> {
+        Ok(self
+            .reader
+            .snapshot_page(
+                None,
+                std::num::NonZeroU32::MIN,
+                zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+            )
+            .await?
+            .latest_sequence)
+    }
+
+    /// Events after `sequence`, ordered by transaction.
+    async fn events_after(
+        &self,
+        sequence: u64,
+    ) -> eyre::Result<Vec<(zinder_core::TransactionId, zinder_store::MempoolEvent)>> {
+        let mut events: Vec<_> = self
+            .reader
+            .events_after(Some(sequence), std::num::NonZeroU32::MAX)
+            .await?
+            .into_iter()
+            .map(|envelope| (envelope.event.transaction_id(), envelope.event))
+            .collect();
+        events.sort_by_key(|(transaction_id, _)| *transaction_id);
+        Ok(events)
+    }
+
+    async fn live_transactions(&self) -> eyre::Result<Vec<zinder_core::TransactionId>> {
+        let page = self
+            .reader
+            .snapshot_page(
+                None,
+                std::num::NonZeroU32::MAX,
+                zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+            )
+            .await?;
+        Ok(page
+            .entries
+            .iter()
+            .map(zinder_core::MempoolEntry::transaction_id)
+            .collect())
+    }
+
+    async fn finish(self) -> eyre::Result<()> {
+        self.cancel.cancel();
+        self.worker.await??;
+        self.writer.release_lease().await?;
+        drop(self.reader);
+        drop_fixture_schema(&self.pool).await
+    }
+}
+
+/// Builds a parseable version 4 transaction whose identifier `nonce` selects.
+fn synthetic_mempool_source_entry(nonce: u32) -> eyre::Result<zinder_source::MempoolSourceEntry> {
+    use zebra_chain::{serialization::ZcashDeserializeInto as _, transaction::Transaction};
+
+    let mut raw_bytes = Vec::with_capacity(27);
+    raw_bytes.extend_from_slice(&0x8000_0004_u32.to_le_bytes());
+    raw_bytes.extend_from_slice(&0x892F_2085_u32.to_le_bytes());
+    raw_bytes.extend_from_slice(&[0, 0]);
+    raw_bytes.extend_from_slice(&nonce.to_le_bytes());
+    raw_bytes.extend_from_slice(&0_u32.to_le_bytes());
+    raw_bytes.extend_from_slice(&0_i64.to_le_bytes());
+    raw_bytes.extend_from_slice(&[0, 0, 0]);
+    let transaction: Transaction = raw_bytes.as_slice().zcash_deserialize_into()?;
+    Ok(zinder_source::MempoolSourceEntry {
+        transaction_id: zinder_core::TransactionId::from_bytes(transaction.hash().0),
+        auth_digest: None,
+        raw_transaction_bytes: zinder_core::RawTransactionBytes::new(raw_bytes),
+        observed_at_unix_millis: zinder_core::UnixTimestampMillis::new(1_750_000_000_000),
+    })
 }
 
 struct PostgresIngestFixture {
