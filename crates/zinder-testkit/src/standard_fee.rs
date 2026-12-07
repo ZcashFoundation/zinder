@@ -26,7 +26,7 @@ pub enum RegtestStandardFee {
     /// Revision 2 below NU7.
     ///
     /// ZIP 2009 schedules the Testnet switch at the Testnet NU7 height and
-    /// does not name Regtest, where zingolib switches at NU7. Zebra 7.1.0
+    /// does not name Regtest, where zingolib switches at NU7. Zebra 7.2.0
     /// reports Revision 2 on every test network at every height, and Zakura
     /// 1.9.0 reports it on every network at every height, so both certified
     /// runtimes land here below NU7.

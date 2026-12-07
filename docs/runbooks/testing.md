@@ -509,7 +509,7 @@ docker run -d --name zebra-regtest \
   -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
   -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  docker.io/zfnd/zebra:7.1.0@sha256:4f9536c8061e407f9f2ec81b7e0dd2f1762f81deec316abb1530dca8796a33ba
+  docker.io/zfnd/zebra:7.2.0@sha256:1584e661f3aecfc29e7e2f815ea83629dac7b7dec09bb30ef58cfb97d3d43492
 scripts/mine-live-regtest.sh http://127.0.0.1:39232 120
 ```
 
@@ -615,7 +615,7 @@ without checking anything.
 
 #### Wallet handshake gate at NU7
 
-Run this gate immediately after the activation test on Zebra 7.1.0 or
+Run this gate immediately after the activation test on Zebra 7.2.0 or
 Zakura 1.9.0, with the same environment:
 
 ```bash
@@ -782,7 +782,7 @@ height. A tip change between successful reads returns `UNAVAILABLE`.
 In the synthetic cutoff fixture, one height supplies 100,000 outputs and a
 later height supplies one more. The node has no ending-height filter, so
 light-wallet serving returns `RESOURCE_EXHAUSTED` when it cannot establish wallet
-order. On Zebra 7.1.0 and Zakura 1.9.0, each indexed output takes at least
+order. On Zebra 7.2.0 and Zakura 1.9.0, each indexed output takes at least
 32 bytes. Those 100,000 outputs alone exceed the 2,000,000-byte block limit.
 
 Each light-wallet instance admits one nonempty UTXO request and one
