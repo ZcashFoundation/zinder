@@ -993,6 +993,122 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
     env.cleanup().await
 }
 
+/// A displaced block's archive keeps every coinbase output in order.
+///
+/// The summary page and the by-hash detail both read script outputs then
+/// post-quantum outputs, each with its lock.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_displaced_mixed_coinbase_reads_back_every_output_in_order() -> Result<()> {
+    let env = PostgresTestEnv::setup("mixedcoinbase").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let initial = build_synthetic_chain(network, 3, 1, true)?;
+    let build_tip = BlockId::new(
+        BlockHeight::new(3),
+        initial[2].facts.block_header.block_hash,
+    );
+    let settled_tip = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-mixedcoinbase", 1, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (mut writer, _fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            &activations,
+        )
+        .await?;
+
+    let block4 = with_mixed_coinbase(build_synthetic_block(4, 1, build_tip.hash, true)?)?;
+    let block4_hash = block4.facts.block_header.block_hash;
+    let expected = block4
+        .facts
+        .transactions
+        .first()
+        .ok_or_else(|| eyre!("block 4 has no coinbase"))?
+        .transparent_outputs
+        .clone();
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: block4,
+                subtree_roots: Vec::new(),
+                settled_tip,
+                created_at: UnixTimestampMillis::new(1_700_000_000_001),
+            },
+            &activations,
+        )
+        .await?;
+    let fork_4 = build_synthetic_block(4, 9, build_tip.hash, true)?;
+    let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, true)?;
+    writer
+        .commit_live_replacement(
+            BlockHeight::new(4),
+            vec![(fork_4, Vec::new()), (fork_5, Vec::new())],
+            &activations,
+            UnixTimestampMillis::new(1_700_000_002_000),
+        )
+        .await?;
+
+    let (_reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+    let page = snapshot
+        .displaced_block_summary_page(None, NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN))
+        .await?;
+    let summary = page
+        .blocks
+        .iter()
+        .find(|summary| summary.block_hash == block4_hash)
+        .ok_or_else(|| eyre!("block 4 has no displaced summary"))?;
+    assert_eq!(summary.coinbase_outputs, expected);
+    let detail = snapshot
+        .displaced_block_by_hash(block4_hash)
+        .await?
+        .ok_or_else(|| eyre!("block 4 has no displaced detail"))?;
+    assert_eq!(detail.coinbase_outputs, expected);
+    env.cleanup().await
+}
+
+/// Gives the first transaction of `block` a version 7 coinbase's outputs:
+/// two script outputs followed by two post-quantum outputs with different
+/// formats, schemes, and commitments.
+fn with_mixed_coinbase(mut block: CanonicalBuildBlock) -> Result<CanonicalBuildBlock> {
+    let coinbase = block
+        .facts
+        .transactions
+        .first_mut()
+        .ok_or_else(|| eyre!("the block has no transaction"))?;
+    coinbase.public_facts.version = TransactionVersion::V7;
+    coinbase.public_facts.unsupported_sections = Vec::new();
+    coinbase.transparent_outputs = vec![
+        zinder_core::TransparentOutputFact::script(0, 1_000, vec![0x76, 0xa9, 0x14, 0x01]),
+        zinder_core::TransparentOutputFact::script(1, 2_000, vec![0xa9, 0x14, 0x02, 0x87]),
+        zinder_core::TransparentOutputFact::post_quantum(2, 3_000, 1, 1, [0x5a; 32]),
+        zinder_core::TransparentOutputFact::post_quantum(3, 4_000, 2, 3, [0x6b; 32]),
+    ];
+    block.replay_envelope = encode_canonical_block_replay(
+        &block.facts,
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::V1,
+    )?;
+    Ok(block)
+}
+
 async fn verify_withdrawal_timestamp(
     env: &PostgresTestEnv,
     writer: &zinder_postgres::PostgresMempoolWriter,
