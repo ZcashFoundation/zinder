@@ -2,6 +2,7 @@
 //! real canonical + materialized-view + wallet + explorer stores and WebSocket.
 
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     path::Path,
     sync::Arc,
@@ -90,12 +91,15 @@ const VALUE_POOL_IDS: [&str; 6] = [
 
 type InnerWalletAdapter = WalletQueryGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>;
 type MempoolSender = mpsc::Sender<std::result::Result<wallet::MempoolEventEnvelope, Status>>;
+/// Pending transactions `WalletQuery.Transaction` reports, by transaction ID.
+type PendingTransactions = Arc<RwLock<BTreeMap<String, wallet::MempoolEntry>>>;
 
 #[derive(Clone)]
 struct TestWalletQuery {
     inner: Arc<InnerWalletAdapter>,
     chain_events_tx: broadcast::Sender<wallet::ChainEventEnvelope>,
     mempool_senders: Arc<RwLock<Vec<MempoolSender>>>,
+    pending_transactions: PendingTransactions,
 }
 
 impl TestWalletQuery {
@@ -105,6 +109,7 @@ impl TestWalletQuery {
             inner: Arc::new(inner),
             chain_events_tx: chain_events_tx.clone(),
             mempool_senders: Arc::new(RwLock::new(Vec::new())),
+            pending_transactions: Arc::new(RwLock::new(BTreeMap::new())),
         };
         (service, chain_events_tx)
     }
@@ -218,7 +223,27 @@ impl WalletQuery for TestWalletQuery {
         &self,
         request: Request<wallet::TransactionRequest>,
     ) -> std::result::Result<Response<wallet::TransactionStatusResponse>, Status> {
-        self.inner.transaction(request).await
+        let pending = self
+            .pending_transactions
+            .read()
+            .get(&request.get_ref().transaction_id)
+            .cloned();
+        let Some(entry) = pending else {
+            return self.inner.transaction(request).await;
+        };
+        let tip = self
+            .inner
+            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest {
+                at_epoch_id: None,
+            }))
+            .await?
+            .into_inner();
+        Ok(Response::new(wallet::TransactionStatusResponse {
+            chain_view: tip.chain_view,
+            location: Some(wallet::TransactionLocation {
+                location: Some(wallet::transaction_location::Location::InMempool(entry)),
+            }),
+        }))
     }
 
     async fn tree_state_at_height(
@@ -1174,14 +1199,18 @@ fn apply_reorg_and_append(
     })
 }
 
+/// A running `WalletQuery` server and the handles tests drive it through.
+struct WalletGrpc {
+    addr: SocketAddr,
+    events_tx: broadcast::Sender<wallet::ChainEventEnvelope>,
+    pending_transactions: PendingTransactions,
+    task: JoinHandle<()>,
+}
+
 async fn spawn_wallet_grpc(
     mut wallet_fixture: WalletServingStoreFixture,
     cancel: &CancellationToken,
-) -> Result<(
-    SocketAddr,
-    broadcast::Sender<wallet::ChainEventEnvelope>,
-    JoinHandle<()>,
-)> {
+) -> Result<WalletGrpc> {
     let (wallet_canon, wallet_store) = wallet_fixture.take_readers()?;
     let ingest_control_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let ingest_control = AdmittedIngestControl::connect(
@@ -1202,6 +1231,7 @@ async fn spawn_wallet_grpc(
         wallet_query,
         WalletEndpointMetadata::default(),
     ));
+    let pending_transactions = Arc::clone(&wallet_service.pending_transactions);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let shutdown = cancel.clone();
@@ -1215,7 +1245,12 @@ async fn spawn_wallet_grpc(
             )
             .await;
     });
-    Ok((addr, wallet_events_tx, task))
+    Ok(WalletGrpc {
+        addr,
+        events_tx: wallet_events_tx,
+        pending_transactions,
+        task,
+    })
 }
 
 async fn spawn_explorer_grpc(
@@ -1294,6 +1329,7 @@ struct E2eEnv {
     http_addr: SocketAddr,
     router: axum::Router,
     wallet_events_tx: broadcast::Sender<wallet::ChainEventEnvelope>,
+    pending_transactions: PendingTransactions,
     tip_epoch: ChainEpoch,
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -1413,8 +1449,13 @@ async fn setup_cipherscan_e2e_env_with(history: TransactionHistoryCoverage) -> R
         open_e2e_secondaries(&canonical_path, secondary_dir.path())?;
 
     let cancel = CancellationToken::new();
-    let (wallet_server_addr, wallet_events_tx, wallet_task) =
-        spawn_wallet_grpc(wallet_fixture, &cancel).await?;
+    let WalletGrpc {
+        addr: wallet_server_addr,
+        events_tx: wallet_events_tx,
+        pending_transactions,
+        task: wallet_task,
+        ..
+    } = spawn_wallet_grpc(wallet_fixture, &cancel).await?;
     let (explorer_server_addr, explorer_task) = spawn_explorer_grpc(
         explorer_canonical,
         mv_secondary,
@@ -1438,6 +1479,7 @@ async fn setup_cipherscan_e2e_env_with(history: TransactionHistoryCoverage) -> R
         http_addr,
         router,
         wallet_events_tx,
+        pending_transactions,
         tip_epoch,
         cancel,
         tasks: vec![wallet_task, explorer_task, http_task],
@@ -1921,7 +1963,11 @@ async fn pool_distribution_succeeds_across_more_than_256_distinct_parent_blocks(
         open_e2e_secondaries(&canonical_path, secondary_dir.path())?;
 
     let cancel = CancellationToken::new();
-    let (wallet_addr, _, wallet_task) = spawn_wallet_grpc(wallet_fixture, &cancel).await?;
+    let WalletGrpc {
+        addr: wallet_addr,
+        task: wallet_task,
+        ..
+    } = spawn_wallet_grpc(wallet_fixture, &cancel).await?;
     let (explorer_addr, explorer_task) =
         spawn_explorer_grpc(explorer_canonical, mv_secondary, wallet_addr, &cancel).await?;
     let (http_addr, _, http_task) =
@@ -2146,5 +2192,78 @@ async fn transaction_history_routes_report_unavailable_while_coverage_is_incompl
 
         shut_down(env).await;
     }
+    Ok(())
+}
+
+async fn get_status_json(client: &reqwest::Client, url: &str) -> Result<(u16, Value)> {
+    let response = client.get(url).send().await?;
+    let status = response.status().as_u16();
+    let body_text = response.text().await?;
+    let body = serde_json::from_str(&body_text)
+        .map_err(|error| eyre!("{url} returned a non-JSON body ({error}): {body_text}"))?;
+    Ok((status, body))
+}
+
+#[tokio::test]
+async fn transaction_routes_answer_pending_transactions_consistently() -> Result<()> {
+    let env = setup_cipherscan_e2e_env().await?;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", env.http_addr);
+
+    // A version 1 transaction with no inputs and no outputs pays a fee of zero.
+    let decoded_bytes = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let decoded_id = ZebraTransaction::zcash_deserialize(decoded_bytes.as_slice())?
+        .hash()
+        .to_string();
+    let opaque_id = "6f".repeat(32);
+    {
+        let mut pending = env.pending_transactions.write();
+        pending.insert(
+            decoded_id.clone(),
+            wallet::MempoolEntry {
+                transaction_id: decoded_id.clone(),
+                raw_transaction_bytes: decoded_bytes,
+                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                first_seen_unix_millis: 1_700_000_000_000,
+                ..Default::default()
+            },
+        );
+        pending.insert(
+            opaque_id.clone(),
+            wallet::MempoolEntry {
+                transaction_id: opaque_id.clone(),
+                raw_transaction_bytes: vec![0xff; 12],
+                compact_transaction_data: None,
+                first_seen_unix_millis: 1_700_000_000_000,
+                ..Default::default()
+            },
+        );
+    }
+
+    let (status, detail) = get_status_json(&client, &format!("{base}/api/tx/{decoded_id}")).await?;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["status"], json!("mempool"));
+    assert_eq!(detail["mempoolTime"], json!(1_700_000_000));
+    assert_eq!(detail["blockHeight"], Value::Null);
+    assert_eq!(detail["fee"], json!(0.0));
+    assert_eq!(detail["feeSource"], json!("paid-fee"));
+
+    let (status, mempool) =
+        get_status_json(&client, &format!("{base}/api/mempool/tx/{decoded_id}")).await?;
+    assert_eq!(status, 200, "{mempool}");
+    assert_eq!(mempool["inMempool"], json!(true));
+
+    for route in ["api/tx", "api/mempool/tx"] {
+        let (status, opaque) =
+            get_status_json(&client, &format!("{base}/{route}/{opaque_id}")).await?;
+        assert_eq!(status, 501, "{route}: {opaque}");
+        assert_eq!(opaque["code"], json!("transaction_format_unsupported"));
+        assert_eq!(opaque["txid"], json!(opaque_id));
+        assert_eq!(opaque["inMempool"], json!(true));
+        assert_eq!(opaque["status"], json!("mempool"));
+        assert_eq!(opaque["size"], json!(12));
+    }
+
+    shut_down(env).await;
     Ok(())
 }

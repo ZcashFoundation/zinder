@@ -57,25 +57,25 @@ use zebra_chain::{
         },
         testnet::RegtestParameters,
     },
-    serialization::ZcashDeserializeInto,
-    transaction::Transaction as ZebraTransaction,
     transparent,
     work::difficulty::CompactDifficulty,
 };
 use zinder_core::{
-    Network, NetworkUpgradeActivations,
-    TransactionComponentCounts as CoreTransactionComponentCounts,
-    TransactionPublicFacts as CoreTransactionPublicFacts, ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT,
+    BlockHeight, Network, NetworkUpgradeActivations,
+    TransactionComponentCounts as CoreTransactionComponentCounts, ZIP317_GRACE_ACTIONS,
     wire::{
-        encode_bip70_chain_name, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
+        POST_QUANTUM_LOOKUP_FORMAT, encode_bip70_chain_name, encode_post_quantum_lookup,
+        encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
     },
+    zip317_fee_for_logical_actions_zat, zip317_marginal_fee_zat,
 };
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,
     EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1, EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1,
     EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
-    EXPLORER_TRANSACTION_HISTORY_V2, EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
-    EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
+    EXPLORER_TRANSACTION_DETAIL_V5, EXPLORER_TRANSACTION_HISTORY_V2,
+    EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1, EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
+    EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
     EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1, EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
     EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1, EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
 };
@@ -110,6 +110,8 @@ use zinder_proto::v1::{
 };
 use zinder_proto::wire::TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH;
 use zinder_runtime::AuthenticatedChannel;
+use zinder_source::TransactionPublicFactSet;
+use zinder_source::decode::decode_transaction_prefix;
 
 use crate::blend_check::{
     NearbyCandidateCount, SplitCandidateCount, blend_label, build_split_plans, compute_blend_score,
@@ -143,15 +145,10 @@ const REORG_HISTORY_PAGE_SIZE: u32 = 1_024;
 const MAX_REORG_HISTORY_PAGES: usize = 16;
 const CIPHERSCAN_ADAPTER_SOURCE: &str = "zinder-compat-cipherscan";
 const FEE_SUMMARY_WINDOW_BLOCKS: u32 = 256;
-const ZIP317_MARGINAL_FEE_ZAT: i64 = 5_000;
-const ZIP317_GRACE_ACTIONS: u32 = 2;
-/// ZIP 317 `p2pkh_standard_input_size`, in bytes.
-const ZIP317_P2PKH_STANDARD_INPUT_SIZE: u32 = 150;
-/// ZIP 317 `p2pkh_standard_output_size`, in bytes.
-const ZIP317_P2PKH_STANDARD_OUTPUT_SIZE: u32 = 34;
-const ZIP317_SIMPLE_TX_FEE_ZAT: i64 = 10_000;
-const ZIP317_TYPICAL_SHIELDED_TX_FEE_ZAT: i64 = 15_000;
-const ZIP317_COMPLEX_TX_FEE_ZAT: i64 = 25_000;
+/// Logical actions in Cipherscan's low, standard, and high fee tiers: a
+/// simple transparent transfer, a typical shielded transfer, and a complex
+/// transaction.
+const CIPHERSCAN_FEE_TIER_LOGICAL_ACTIONS: [u32; 3] = [2, 3, 5];
 const MAX_SUPPLY_ZEC: f64 = 21_000_000.0;
 const ZATOSHIS_PER_ZEC: f64 = 100_000_000.0;
 const SECONDS_PER_DAY: f64 = 86_400.0;
@@ -1812,6 +1809,39 @@ impl CipherscanRestAdapter {
         Err(CipherscanRestError::MissingUpstreamField(capability))
     }
 
+    /// Answers a transaction request the Explorer's `TransactionDetail`
+    /// refused.
+    ///
+    /// The Explorer cannot describe a pending transaction whose format this
+    /// Zinder build does not decode. The wallet plane still names it, so the
+    /// response says that instead of reporting an upstream failure. Every
+    /// other refusal keeps its upstream status.
+    async fn refused_transaction_detail_response(
+        &self,
+        transaction_id: &str,
+        refusal: tonic::Status,
+    ) -> Result<Response, CipherscanRestError> {
+        if refusal.code() != Code::FailedPrecondition {
+            return Err(refusal.into());
+        }
+        let Ok(wallet_response) = self
+            .wallet_client()
+            .transaction(TransactionRequest {
+                transaction_id: transaction_id.to_owned(),
+                at_epoch_id: None,
+            })
+            .await
+        else {
+            return Err(refusal.into());
+        };
+        match mempool_location(wallet_response.get_ref().location.as_ref()) {
+            Some(mempool) if mempool.compact_transaction_data.is_none() => {
+                Ok(opaque_mempool_transaction_response(transaction_id, mempool))
+            }
+            Some(_) | None => Err(refusal.into()),
+        }
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "Legacy forward and reverse cursor translation is one pagination state machine."
@@ -2867,15 +2897,17 @@ fn displaced_block_page_json(
         .ok_or(CipherscanRestError::MissingUpstreamField(
             "displaced_block_detail.block",
         ))?;
-    let miner_address = block
-        .coinbase_outputs
-        .iter()
-        .find_map(|output| cipherscan_transparent_address(network, &output.script_pub_key));
+    let miner_address = displaced_miner_address(
+        network,
+        &block.coinbase_outputs,
+        &block.post_quantum_coinbase_outputs,
+    );
     let canonical_block = detail.current_canonical_block.as_ref().map(|canonical| {
-        let canonical_miner_address = canonical
-            .coinbase_outputs
-            .iter()
-            .find_map(|output| cipherscan_transparent_address(network, &output.script_pub_key));
+        let canonical_miner_address = displaced_miner_address(
+            network,
+            &canonical.coinbase_outputs,
+            &canonical.post_quantum_coinbase_outputs,
+        );
         json!({
             "height": canonical.block_height,
             "hash": canonical.block_hash,
@@ -3019,18 +3051,15 @@ impl CipherscanRestAdapter {
 fn decode_cipherscan_coinbase_miner_fields(
     raw_transaction_bytes: &[u8],
 ) -> Result<CipherscanCoinbaseMinerFields, CipherscanRestError> {
-    let transaction = raw_transaction_bytes
-        .zcash_deserialize_into::<ZebraTransaction>()
-        .map_err(|_| {
-            CipherscanRestError::InvalidUpstreamField("location.mined.raw_transaction_bytes")
-        })?;
-    let inputs = transaction.inputs();
-    let miner_data = inputs
-        .iter()
-        .find_map(transparent::Input::miner_data)
-        .ok_or(CipherscanRestError::InvalidUpstreamField(
-            "coinbase_transaction.transparent_input",
-        ))?;
+    let transaction = decode_transaction_prefix(raw_transaction_bytes).map_err(|_| {
+        CipherscanRestError::InvalidUpstreamField("location.mined.raw_transaction_bytes")
+    })?;
+    let miner_data =
+        transaction
+            .coinbase_miner_data()
+            .ok_or(CipherscanRestError::InvalidUpstreamField(
+                "coinbase_transaction.transparent_input",
+            ))?;
     let miner_data_text = miner_data
         .iter()
         .map(|byte| {
@@ -3121,9 +3150,10 @@ fn cipherscan_block_transaction_rows(
         Some(rows) => {
             let mut unavailable = vec!["Block solution is unavailable."];
             if !input_values_are_fee_safe
-                && transactions
-                    .iter()
-                    .any(|transaction| !transaction.transparent_inputs.is_empty())
+                && transactions.iter().any(|transaction| {
+                    !transaction.transparent_inputs.is_empty()
+                        || !transaction.post_quantum_inputs.is_empty()
+                })
             {
                 unavailable.push(
                     "Transparent input values are withheld when any block transaction has shielded components because unchanged Cipherscan would otherwise calculate a false partial block fee.",
@@ -3282,41 +3312,51 @@ async fn transaction_detail(
     State(adapter): State<CipherscanRestAdapter>,
     Path(transaction_id): Path<String>,
 ) -> Result<Response, CipherscanRestError> {
-    let response = adapter
+    let response = match adapter
         .explorer_client()
         .transaction_detail(TransactionDetailRequest {
-            transaction_id,
+            transaction_id: transaction_id.clone(),
             at_epoch_id: None,
         })
-        .await?
-        .into_inner();
-    let Some(mined_transaction) = mined_location(response.location.as_ref()) else {
+        .await
+    {
+        Ok(response) => response.into_inner(),
+        Err(status) => {
+            return adapter
+                .refused_transaction_detail_response(&transaction_id, status)
+                .await;
+        }
+    };
+    if response
+        .location
+        .as_ref()
+        .and_then(|location| location.location.as_ref())
+        .is_none()
+    {
         return Ok(json_response(
             StatusCode::NOT_FOUND,
             json!({ "error": "Transaction not found" }),
         ));
-    };
+    }
     let facts = response
         .facts
         .as_ref()
         .ok_or(CipherscanRestError::MissingUpstreamField("facts"))?;
     validate_transaction_detail_outputs(facts, &response)?;
-    let coinbase_total_output_zat = if facts.is_coinbase {
-        let mined_block_height = mined_transaction
-            .location
-            .as_ref()
-            .map(|location| location.block_height);
-        match mined_block_height {
-            Some(block_height) => Some(
-                adapter
-                    .fetch_coinbase_total_output_zat(block_height)
-                    .await?,
-            ),
-            None => None,
-        }
-    } else {
-        None
+    let mined_block_height = mined_location(response.location.as_ref())
+        .and_then(|mined_transaction| mined_transaction.location.as_ref())
+        .map(|location| location.block_height);
+    let coinbase_total_output_zat = match mined_block_height.filter(|_| facts.is_coinbase) {
+        Some(block_height) => Some(
+            adapter
+                .fetch_coinbase_total_output_zat(block_height)
+                .await?,
+        ),
+        None => None,
     };
+    let server_info = adapter.fetch_explorer_server_info().await?;
+    let conventional_fee_advertised =
+        explorer_supports_capability(&server_info, EXPLORER_TRANSACTION_DETAIL_V5);
     let coinbase_miner_fields = if facts.is_coinbase {
         raw_transaction_bytes(response.location.as_ref())
             .map(decode_cipherscan_coinbase_miner_fields)
@@ -3331,6 +3371,7 @@ async fn transaction_detail(
             facts,
             location: response.location.as_ref(),
             response: &response,
+            conventional_fee_advertised,
             coinbase_total_output_zat,
             coinbase_miner_fields: coinbase_miner_fields.as_ref(),
         }),
@@ -3345,59 +3386,104 @@ fn validate_transaction_detail_outputs(
         .counts
         .as_ref()
         .map_or(0, |counts| counts.transparent_output_count);
-    if usize::try_from(expected_output_count).unwrap_or(usize::MAX)
-        != response.transparent_outputs.len()
-    {
+    let counted = usize::try_from(expected_output_count).unwrap_or(usize::MAX);
+    // The count includes a version 7 transaction's post-quantum outputs, which
+    // follow its script outputs in one index space.
+    let listed = response.transparent_outputs.len() + response.post_quantum_outputs.len();
+    if listed != counted {
         return Err(CipherscanRestError::InvalidUpstreamField(
             "transparent_outputs",
         ));
     }
-    for (expected_output_index, transparent_output) in
-        response.transparent_outputs.iter().enumerate()
-    {
-        if transparent_output.output_index
-            != u32::try_from(expected_output_index).unwrap_or(u32::MAX)
-        {
+    for (expected_output_index, output) in (0_u32..).zip(&response.transparent_outputs) {
+        if output.output_index != expected_output_index {
             return Err(CipherscanRestError::InvalidUpstreamField(
                 "transparent_outputs.output_index",
             ));
         }
-        transparent_output
-            .output
-            .as_ref()
-            .ok_or(CipherscanRestError::MissingUpstreamField(
+        if output.output.is_none() {
+            return Err(CipherscanRestError::MissingUpstreamField(
                 "transparent_outputs.output",
-            ))?;
-        let Some(spend) = transparent_output.spent_by.as_ref() else {
-            continue;
-        };
-        let spent_outpoint =
-            spend
-                .spent_outpoint
-                .as_ref()
-                .ok_or(CipherscanRestError::MissingUpstreamField(
-                    "transparent_outputs.spent_by.spent_outpoint",
-                ))?;
-        if spent_outpoint.transaction_id != facts.transaction_id
-            || spent_outpoint.output_index != transparent_output.output_index
-            || !is_rpc_transaction_id(&spend.spending_transaction_id)
-        {
-            return Err(CipherscanRestError::InvalidUpstreamField(
-                "transparent_outputs.spent_by",
             ));
         }
-        let spending_block =
-            spend
-                .spending_block
-                .as_ref()
-                .ok_or(CipherscanRestError::MissingUpstreamField(
-                    "transparent_outputs.spent_by.spending_block",
-                ))?;
-        if !is_rpc_hash(&spending_block.hash) {
+        validate_output_spend(
+            facts,
+            output.output_index,
+            output.spent_by.as_ref(),
+            &SCRIPT_OUTPUT_SPEND_FIELDS,
+        )?;
+    }
+    let first_post_quantum_index = u32::try_from(response.transparent_outputs.len())
+        .map_err(|_| CipherscanRestError::InvalidUpstreamField("transparent_outputs"))?;
+    for (expected_output_index, output) in
+        (first_post_quantum_index..).zip(&response.post_quantum_outputs)
+    {
+        if output.output_index != expected_output_index {
             return Err(CipherscanRestError::InvalidUpstreamField(
-                "transparent_outputs.spent_by.spending_block.hash",
+                "post_quantum_outputs.output_index",
             ));
         }
+        if output.lock.is_none() {
+            return Err(CipherscanRestError::MissingUpstreamField(
+                "post_quantum_outputs.lock",
+            ));
+        }
+        validate_output_spend(
+            facts,
+            output.output_index,
+            output.spent_by.as_ref(),
+            &POST_QUANTUM_OUTPUT_SPEND_FIELDS,
+        )?;
+    }
+    Ok(())
+}
+
+/// Field paths named when an output's `spent_by`, its spent outpoint, its
+/// spending block, or that block's hash is missing or invalid.
+type OutputSpendFields = [&'static str; 4];
+
+const SCRIPT_OUTPUT_SPEND_FIELDS: OutputSpendFields = [
+    "transparent_outputs.spent_by",
+    "transparent_outputs.spent_by.spent_outpoint",
+    "transparent_outputs.spent_by.spending_block",
+    "transparent_outputs.spent_by.spending_block.hash",
+];
+
+const POST_QUANTUM_OUTPUT_SPEND_FIELDS: OutputSpendFields = [
+    "post_quantum_outputs.spent_by",
+    "post_quantum_outputs.spent_by.spent_outpoint",
+    "post_quantum_outputs.spent_by.spending_block",
+    "post_quantum_outputs.spent_by.spending_block.hash",
+];
+
+/// Checks that `spend` names output `output_index` of the detailed
+/// transaction and a well-formed spender.
+fn validate_output_spend(
+    facts: &explorer::TransactionPublicFacts,
+    output_index: u32,
+    spend: Option<&wallet::TransparentSpend>,
+    fields: &OutputSpendFields,
+) -> Result<(), CipherscanRestError> {
+    let [spend_field, outpoint_field, block_field, hash_field] = *fields;
+    let Some(spend) = spend else {
+        return Ok(());
+    };
+    let spent_outpoint = spend
+        .spent_outpoint
+        .as_ref()
+        .ok_or(CipherscanRestError::MissingUpstreamField(outpoint_field))?;
+    if spent_outpoint.transaction_id != facts.transaction_id
+        || spent_outpoint.output_index != output_index
+        || !is_rpc_transaction_id(&spend.spending_transaction_id)
+    {
+        return Err(CipherscanRestError::InvalidUpstreamField(spend_field));
+    }
+    let spending_block = spend
+        .spending_block
+        .as_ref()
+        .ok_or(CipherscanRestError::MissingUpstreamField(block_field))?;
+    if !is_rpc_hash(&spending_block.hash) {
+        return Err(CipherscanRestError::InvalidUpstreamField(hash_field));
     }
     Ok(())
 }
@@ -3848,19 +3934,17 @@ fn rich_list_json(
         .coverage
         .as_ref()
         .is_some_and(|coverage| coverage.lifetime_statistics_complete);
-    let mapped_entries = ranking
+    let rows = ranking
         .entries
         .iter()
         .map(|entry| rich_list_entry_json(network, lifetime_statistics_complete, entry))
         .collect::<Result<Vec<_>, CipherscanRestError>>()?;
-    let has_missing_lifetime_fields = mapped_entries
-        .iter()
-        .any(|(_entry, has_missing_fields)| *has_missing_fields);
-    let addresses = mapped_entries
-        .into_iter()
-        .map(|(entry, _has_missing_fields)| entry)
-        .collect::<Vec<_>>();
-    let unavailable = rich_list_unavailable(ranking, has_missing_lifetime_fields)?;
+    let omissions = RichListOmissions {
+        lifetime_fields: rows.iter().any(|row| row.has_missing_lifetime_fields),
+        post_quantum_address: rows.iter().any(|row| row.has_unnamed_address),
+    };
+    let addresses = rows.into_iter().map(|row| row.entry).collect::<Vec<_>>();
+    let unavailable = rich_list_unavailable(ranking, omissions)?;
     let total_pages = ranking.positive_address_count.div_ceil(u64::from(limit));
     let page = offset.saturating_div(u64::from(limit)).saturating_add(1);
 
@@ -3895,22 +3979,43 @@ fn rich_list_json(
     }))
 }
 
+/// One `/api/rich-list` row and the fields it leaves out.
+struct RichListRow {
+    entry: Value,
+    /// A lifetime field is missing although the ranking reports complete
+    /// lifetime statistics.
+    has_missing_lifetime_fields: bool,
+    /// The row ranks a post-quantum key whose lock format has no lookup
+    /// string, so its `address` is `null`.
+    has_unnamed_address: bool,
+}
+
+/// What any row of one `/api/rich-list` page leaves out.
+#[derive(Clone, Copy)]
+struct RichListOmissions {
+    lifetime_fields: bool,
+    post_quantum_address: bool,
+}
+
+/// Reason for a ranked post-quantum key whose lock format has no lookup
+/// string.
+const UNNAMED_RANKED_POST_QUANTUM_KEY: &str = "A ranked post-quantum key uses a lock format without a lookup string, so no address is shown for it.";
+
 fn rich_list_entry_json(
     network: Network,
     lifetime_statistics_complete: bool,
     entry: &explorer::TransparentAddressRankingEntry,
-) -> Result<(Value, bool), CipherscanRestError> {
-    let script_pub_key = match entry.lock.as_ref() {
-        Some(explorer::transparent_address_ranking_entry::Lock::ScriptPubKey(script_pub_key)) => {
-            Some(script_pub_key)
+) -> Result<RichListRow, CipherscanRestError> {
+    let address = match entry.lock.as_ref() {
+        Some(explorer::transparent_address_ranking_entry::Lock::PostQuantum(lock))
+            if !has_lookup_string_format(lock) =>
+        {
+            None
         }
-        Some(explorer::transparent_address_ranking_entry::Lock::PostQuantum(_)) | None => None,
+        _ => Some(cipherscan_ranked_address(network, entry).ok_or(
+            CipherscanRestError::InvalidUpstreamField("transparent_address_ranking.entries.lock"),
+        )?),
     };
-    let address = script_pub_key
-        .and_then(|script_pub_key| cipherscan_transparent_address(network, script_pub_key))
-        .ok_or(CipherscanRestError::InvalidUpstreamField(
-            "transparent_address_ranking.entries.script_pub_key",
-        ))?;
     let has_missing_lifetime_fields = lifetime_statistics_complete
         && (entry.total_received_zat.is_none()
             || entry.total_sent_zat.is_none()
@@ -3918,8 +4023,9 @@ fn rich_list_entry_json(
             || entry.first_seen_unix_seconds.is_none()
             || entry.last_seen_unix_seconds.is_none());
 
-    Ok((
-        json!({
+    Ok(RichListRow {
+        has_unnamed_address: address.is_none(),
+        entry: json!({
             "rank": entry.rank,
             "address": address,
             "balance": zec_from_unsigned_zatoshis(entry.balance_zat),
@@ -3943,12 +4049,12 @@ fn rich_list_entry_json(
             "logoUrl": Value::Null,
         }),
         has_missing_lifetime_fields,
-    ))
+    })
 }
 
 fn rich_list_unavailable(
     ranking: &TransparentAddressRankingResponse,
-    has_missing_lifetime_fields: bool,
+    omissions: RichListOmissions,
 ) -> Result<Vec<&'static str>, CipherscanRestError> {
     let mut unavailable = Vec::new();
     let visible_tip_height = ranking
@@ -3991,10 +4097,13 @@ fn rich_list_unavailable(
         unavailable.push(
             "Address lifetime totals, transaction counts, and first/last seen timestamps are unavailable because native history coverage is incomplete.",
         );
-    } else if has_missing_lifetime_fields {
+    } else if omissions.lifetime_fields {
         unavailable.push(
             "One or more address lifetime totals, transaction counts, or first/last seen timestamps are unavailable.",
         );
+    }
+    if omissions.post_quantum_address {
+        unavailable.push(UNNAMED_RANKED_POST_QUANTUM_KEY);
     }
     if ranking
         .freshness
@@ -4157,7 +4266,7 @@ async fn mempool_transaction(
     let response = match adapter
         .explorer_client()
         .transaction_detail(TransactionDetailRequest {
-            transaction_id: normalized_transaction_id,
+            transaction_id: normalized_transaction_id.clone(),
             at_epoch_id: None,
         })
         .await
@@ -4166,7 +4275,11 @@ async fn mempool_transaction(
         Err(status) if status.code() == Code::NotFound => {
             return Ok(mempool_transaction_not_found_response());
         }
-        Err(status) => return Err(status.into()),
+        Err(status) => {
+            return adapter
+                .refused_transaction_detail_response(&normalized_transaction_id, status)
+                .await;
+        }
     };
 
     let Some(mempool) = mempool_location(response.location.as_ref()) else {
@@ -5951,28 +6064,7 @@ fn transparent_supply_breakdown_json(
     ranking: &TransparentAddressRankingResponse,
     value_pools: &explorer::ValuePoolSummaryResponse,
 ) -> Result<Value, CipherscanRestError> {
-    let p2pkh = transparent_script_type_summary(ranking, explorer::TransparentScriptType::P2pkh)?;
-    let p2sh = transparent_script_type_summary(ranking, explorer::TransparentScriptType::P2sh)?;
-    let classified_address_count = p2pkh
-        .positive_address_count
-        .checked_add(p2sh.positive_address_count)
-        .ok_or(CipherscanRestError::InvalidUpstreamField(
-            "transparent_address_ranking.script_type_summaries",
-        ))?;
-    let classified_balance_zat = p2pkh
-        .total_positive_balance_zat
-        .checked_add(p2sh.total_positive_balance_zat)
-        .ok_or(CipherscanRestError::InvalidUpstreamField(
-            "transparent_address_ranking.script_type_summaries",
-        ))?;
-    if classified_address_count != ranking.positive_address_count
-        || classified_balance_zat != ranking.total_positive_balance_zat
-    {
-        return Err(CipherscanRestError::InvalidUpstreamField(
-            "transparent_address_ranking.script_type_summaries",
-        ));
-    }
-
+    let (summaries, classified_balance_zat) = classified_transparent_summaries(ranking)?;
     let value_pool_source_tip = value_pool_source_tip(value_pools)?;
     let transparent_total_zat = transparent_value_pool_zat(value_pools)?;
     let unattributed_transparent_zat = transparent_total_zat
@@ -6004,20 +6096,13 @@ fn transparent_supply_breakdown_json(
         "unattributedTransparent": zec_from_unsigned_zatoshis(unattributed_transparent_zat),
         "labeledTotal": 0.0,
         "labeledPercentage": 0.0,
-        "addressTypes": [
-            transparent_address_type_json(
-                network,
-                explorer::TransparentScriptType::P2pkh,
-                p2pkh,
-                transparent_total_zat,
-            ),
-            transparent_address_type_json(
-                network,
-                explorer::TransparentScriptType::P2sh,
-                p2sh,
-                transparent_total_zat,
-            ),
-        ],
+        "addressTypes": TRANSPARENT_BREAKDOWN_TYPES
+            .into_iter()
+            .zip(summaries)
+            .map(|(script_type, summary)| {
+                transparent_address_type_json(network, script_type, summary, transparent_total_zat)
+            })
+            .collect::<Vec<_>>(),
         "categories": [{
             "category": "unlabeled",
             "addressCount": ranking.positive_address_count,
@@ -6051,6 +6136,10 @@ fn transparent_address_type_json(
         (_, explorer::TransparentScriptType::P2sh) => {
             ("P2SH", "Pay-to-Script-Hash (t2..., multi-sig/custody)")
         }
+        (_, explorer::TransparentScriptType::PostQuantum) => (
+            "PostQuantum",
+            "Post-quantum transparent key, named by its lookup string",
+        ),
         _ => ("other", "Other"),
     };
     json!({
@@ -6063,6 +6152,48 @@ fn transparent_address_type_json(
             transparent_total_zat,
         ),
     })
+}
+
+/// Address kinds `/api/supply/transparent-breakdown` lists, in order.
+///
+/// Post-quantum coins count toward the transparent value pool, so the
+/// breakdown attributes them like script addresses.
+const TRANSPARENT_BREAKDOWN_TYPES: [explorer::TransparentScriptType; 3] = [
+    explorer::TransparentScriptType::P2pkh,
+    explorer::TransparentScriptType::P2sh,
+    explorer::TransparentScriptType::PostQuantum,
+];
+
+/// The ranking's summary of each kind in [`TRANSPARENT_BREAKDOWN_TYPES`] and
+/// their total positive balance, after checking that the kinds account for
+/// every ranked address and its balance.
+fn classified_transparent_summaries(
+    ranking: &TransparentAddressRankingResponse,
+) -> Result<(Vec<&explorer::TransparentAddressScriptTypeSummary>, u64), CipherscanRestError> {
+    let summaries = TRANSPARENT_BREAKDOWN_TYPES
+        .into_iter()
+        .map(|script_type| transparent_script_type_summary(ranking, script_type))
+        .collect::<Result<Vec<_>, _>>()?;
+    let totals =
+        summaries
+            .iter()
+            .try_fold((0_u64, 0_u64), |(address_count, balance_zat), summary| {
+                Some((
+                    address_count.checked_add(summary.positive_address_count)?,
+                    balance_zat.checked_add(summary.total_positive_balance_zat)?,
+                ))
+            });
+    if totals
+        != Some((
+            ranking.positive_address_count,
+            ranking.total_positive_balance_zat,
+        ))
+    {
+        return Err(CipherscanRestError::InvalidUpstreamField(
+            "transparent_address_ranking.script_type_summaries",
+        ));
+    }
+    Ok((summaries, ranking.total_positive_balance_zat))
 }
 
 fn transparent_script_type_summary(
@@ -6331,7 +6462,7 @@ async fn network_fees(
 
     Ok(json_response(
         StatusCode::OK,
-        network_fees_json(&summary, start_height, current_height),
+        network_fees_json(adapter.network, &summary, start_height, current_height),
     ))
 }
 
@@ -6640,7 +6771,9 @@ async fn relay_mempool_events(adapter: CipherscanRestAdapter) {
                 }
             };
 
-            if let Err(error) = publish_mempool_event(&adapter, &realtime_sender, &mempool_event) {
+            if let Err(error) =
+                publish_mempool_event(adapter.network, &realtime_sender, &mempool_event)
+            {
                 broadcast_realtime_source_unavailable(
                     &realtime_sender,
                     "mempool event decoding",
@@ -6906,7 +7039,7 @@ async fn publish_realtime_privacy_stats(
 }
 
 fn publish_mempool_event(
-    adapter: &CipherscanRestAdapter,
+    network: Network,
     realtime_sender: &broadcast::Sender<CipherscanRealtimeDispatch>,
     mempool_event: &wallet::MempoolEventEnvelope,
 ) -> Result<(), CipherscanRestError> {
@@ -6918,8 +7051,12 @@ fn publish_mempool_event(
                 .ok_or(CipherscanRestError::MissingUpstreamField(
                     "mempool_event.added.entry",
                 ))?;
-            let facts = parse_realtime_mempool_facts(adapter.network, entry)?;
-            let transaction_data = mempool_added_json(&facts, entry);
+            // An opaque entry has no decoded facts to announce.
+            if entry.compact_transaction_data.is_none() {
+                return Ok(());
+            }
+            let fact_set = parse_realtime_mempool_facts(network, entry)?;
+            let transaction_data = mempool_added_json(&fact_set, entry);
             broadcast_realtime_payload(realtime_sender, "mempool_tx", &transaction_data);
         }
         Some(mempool_event_envelope::Event::Invalidated(invalidated)) => {
@@ -6951,9 +7088,9 @@ fn publish_mempool_event(
 fn parse_realtime_mempool_facts(
     network: Network,
     entry: &wallet::MempoolEntry,
-) -> Result<CoreTransactionPublicFacts, CipherscanRestError> {
+) -> Result<TransactionPublicFactSet, CipherscanRestError> {
     let activations = NetworkUpgradeActivations::empty(network);
-    let facts = zinder_source::parse_transaction_public_facts(
+    let fact_set = zinder_source::parse_transaction_public_fact_set(
         &entry.raw_transaction_bytes,
         None,
         &activations,
@@ -6963,7 +7100,7 @@ fn parse_realtime_mempool_facts(
             "mempool event contains invalid transaction bytes: {error}"
         ))
     })?;
-    let parsed_transaction_id = encode_rpc_transaction_id_hex(facts.transaction_id);
+    let parsed_transaction_id = encode_rpc_transaction_id_hex(fact_set.public_facts.transaction_id);
     if parsed_transaction_id != entry.transaction_id {
         return Err(tonic::Status::data_loss(format!(
             "mempool event transaction id {} does not match parsed transaction id {parsed_transaction_id}",
@@ -6972,7 +7109,7 @@ fn parse_realtime_mempool_facts(
         .into());
     }
 
-    Ok(facts)
+    Ok(fact_set)
 }
 
 fn broadcast_realtime_payload(
@@ -7117,6 +7254,9 @@ struct CipherscanTransactionDetailJsonInput<'a> {
     facts: &'a explorer::TransactionPublicFacts,
     location: Option<&'a wallet::TransactionLocation>,
     response: &'a explorer::TransactionDetailResponse,
+    /// Whether the Explorer advertises `explorer.transaction.detail_v5`,
+    /// without which `zip317_conventional_fee_zat` is not read.
+    conventional_fee_advertised: bool,
     coinbase_total_output_zat: Option<u64>,
     coinbase_miner_fields: Option<&'a CipherscanCoinbaseMinerFields>,
 }
@@ -7127,6 +7267,8 @@ struct CipherscanTransactionDetailZatoshiTotals {
     value_balance: Option<i64>,
 }
 
+/// Totals of the detail's transparent values, post-quantum inputs and outputs
+/// included.
 fn cipherscan_transaction_detail_totals(
     response: &explorer::TransactionDetailResponse,
     coinbase_total_output_zat: Option<u64>,
@@ -7134,13 +7276,25 @@ fn cipherscan_transaction_detail_totals(
     let input_zat = response
         .transparent_inputs
         .iter()
-        .try_fold(0_u64, |total, input| total.checked_add(input.value_zat?));
+        .map(|input| input.value_zat)
+        .chain(
+            response
+                .post_quantum_inputs
+                .iter()
+                .map(|input| input.value_zat),
+        )
+        .try_fold(0_u64, |total, value_zat| total.checked_add(value_zat?));
     let transparent_output_zat = response
         .transparent_outputs
         .iter()
-        .try_fold(0_u64, |total, output| {
-            total.checked_add(output.output.as_ref()?.value_zat)
-        });
+        .map(|output| output.output.as_ref().map(|output| output.value_zat))
+        .chain(
+            response
+                .post_quantum_outputs
+                .iter()
+                .map(|output| Some(output.value_zat)),
+        )
+        .try_fold(0_u64, |total, value_zat| total.checked_add(value_zat?));
     let value_balance_zat = response
         .intrinsic_value_balances
         .as_ref()
@@ -7163,11 +7317,12 @@ fn transaction_detail_json(input: CipherscanTransactionDetailJsonInput<'_>) -> V
         facts,
         location,
         response,
+        conventional_fee_advertised,
         coinbase_total_output_zat,
         coinbase_miner_fields,
     } = input;
     let counts = facts.counts.as_ref();
-    let fee = cipherscan_transaction_detail_fee(facts, response.paid_fee_zat);
+    let fee = transaction_detail_fee(facts.is_coinbase, response, conventional_fee_advertised);
     let mined = mined_location(location);
     let mempool = mempool_location(location);
     let block_location = mined.and_then(|mined_transaction| mined_transaction.location.as_ref());
@@ -7176,10 +7331,10 @@ fn transaction_detail_json(input: CipherscanTransactionDetailJsonInput<'_>) -> V
     let transaction_rows = cipherscan_transaction_detail_rows(network, facts, response);
     let intrinsic_value_balances = response.intrinsic_value_balances.as_ref();
     let totals = cipherscan_transaction_detail_totals(response, coinbase_total_output_zat);
-    let cipherscan_fee = fee.amount_zec.filter(|amount| *amount > 0.0);
     let input_count = transaction_rows.inputs.len();
     let output_count = transaction_rows.outputs.len();
-    let unavailable = transaction_rows.unavailable;
+    let mut unavailable = transaction_rows.unavailable;
+    unavailable.extend(cipherscan_fee_unavailable(fee, conventional_fee_advertised));
 
     let mut transaction = json!({
         "txid": facts.transaction_id,
@@ -7194,7 +7349,7 @@ fn transaction_detail_json(input: CipherscanTransactionDetailJsonInput<'_>) -> V
         "versionKind": facts.version.as_ref().map(|version| version.kind),
         "locktime": cipherscan_lock_time_string(facts.lock_time.as_ref()),
         "expiryHeight": facts.expiry_height,
-        "fee": cipherscan_fee,
+        "fee": fee.fee_zat.map(zec_from_unsigned_zatoshis),
         "feeSource": fee.source,
         "paid_fee_zat": fee.paid_fee_zat,
         "isCoinbase": facts.is_coinbase,
@@ -7250,23 +7405,38 @@ fn cipherscan_transaction_detail_rows(
     facts: &explorer::TransactionPublicFacts,
     response: &explorer::TransactionDetailResponse,
 ) -> CipherscanTransactionDetailRows {
-    let inputs = response
-        .transparent_inputs
+    let script_inputs = response.transparent_inputs.iter().map(|input| {
+        let outpoint = input.spent_outpoint.as_ref();
+        json!({
+            "vout_index": input.input_index,
+            "value": input.value_zat.map(|value_zat| value_zat.to_string()),
+            "address": input.script_pub_key.as_ref().and_then(|script_pub_key| {
+                cipherscan_transparent_address(network, script_pub_key)
+            }),
+            "script_pubkey": input.script_pub_key.as_ref().map(hex::encode),
+            "prev_txid": outpoint.map(|outpoint| outpoint.transaction_id.as_str()),
+            "prev_vout": outpoint.map(|outpoint| outpoint.output_index),
+        })
+    });
+    // Post-quantum inputs follow the script inputs, so each keeps a distinct
+    // `vout_index`. A post-quantum input has no script.
+    let post_quantum_inputs = response
+        .post_quantum_inputs
         .iter()
-        .map(|input| {
+        .zip(response.transparent_inputs.len()..)
+        .map(|(input, position)| {
             let outpoint = input.spent_outpoint.as_ref();
             json!({
-                "vout_index": input.input_index,
+                "vout_index": position,
                 "value": input.value_zat.map(|value_zat| value_zat.to_string()),
-                "address": input.script_pub_key.as_ref().and_then(|script_pub_key| {
-                    cipherscan_transparent_address(network, script_pub_key)
-                }),
-                "script_pubkey": input.script_pub_key.as_ref().map(hex::encode),
+                "address": Value::Null,
+                "script_pubkey": Value::Null,
                 "prev_txid": outpoint.map(|outpoint| outpoint.transaction_id.as_str()),
                 "prev_vout": outpoint.map(|outpoint| outpoint.output_index),
+                "post_quantum": true,
             })
-        })
-        .collect();
+        });
+    let inputs = script_inputs.chain(post_quantum_inputs).collect();
     let outputs = cipherscan_transaction_detail_outputs(network, response);
     let unavailable = cipherscan_transaction_detail_unavailable(network, facts, response);
     CipherscanTransactionDetailRows {
@@ -7281,22 +7451,29 @@ fn cipherscan_transaction_detail_outputs(
     response: &explorer::TransactionDetailResponse,
 ) -> Vec<Value> {
     let spends_known = !transparent_output_spends_unknown(response);
-    response
-        .transparent_outputs
-        .iter()
-        .map(|output| {
-            let intrinsic = output.output.as_ref();
-            json!({
-                "vout_index": output.output_index,
-                "value": intrinsic.map(|output| output.value_zat.to_string()),
-                "script_pubkey": intrinsic.map(|output| hex::encode(&output.script_pub_key)),
-                "address": intrinsic.and_then(|output| {
-                    cipherscan_transparent_address(network, &output.script_pub_key)
-                }),
-                "spent": spends_known.then_some(output.spent_by.is_some()),
-            })
+    let script_outputs = response.transparent_outputs.iter().map(|output| {
+        let intrinsic = output.output.as_ref();
+        json!({
+            "vout_index": output.output_index,
+            "value": intrinsic.map(|output| output.value_zat.to_string()),
+            "script_pubkey": intrinsic.map(|output| hex::encode(&output.script_pub_key)),
+            "address": intrinsic.and_then(|output| {
+                cipherscan_transparent_address(network, &output.script_pub_key)
+            }),
+            "spent": spends_known.then_some(output.spent_by.is_some()),
         })
-        .collect()
+    });
+    let post_quantum_outputs = response.post_quantum_outputs.iter().map(|output| {
+        json!({
+            "vout_index": output.output_index,
+            "value": output.value_zat.to_string(),
+            "script_pubkey": Value::Null,
+            "address": post_quantum_output_address(network, output),
+            "spent": spends_known.then_some(output.spent_by.is_some()),
+            "post_quantum": true,
+        })
+    });
+    script_outputs.chain(post_quantum_outputs).collect()
 }
 
 /// Returns whether the detail marks every output's spend relation unknown, so
@@ -7320,6 +7497,7 @@ fn cipherscan_transaction_detail_unavailable(
     if !facts.is_coinbase
         && counts.is_some_and(|counts| counts.transparent_input_count > 0)
         && response.transparent_inputs.is_empty()
+        && response.post_quantum_inputs.is_empty()
     {
         unavailable.push(
             "Transparent inputs are unavailable because this transaction has no canonical facts artifact.",
@@ -7328,9 +7506,14 @@ fn cipherscan_transaction_detail_unavailable(
         .transparent_inputs
         .iter()
         .any(|input| input.spent_outpoint.is_none())
+        || response
+            .post_quantum_inputs
+            .iter()
+            .any(|input| input.spent_outpoint.is_none())
     {
         unavailable.push("A transparent input is missing its canonical spent outpoint.");
     }
+    unavailable.extend(post_quantum_detail_unavailable(network, response));
     if response
         .transparent_inputs
         .iter()
@@ -7367,6 +7550,7 @@ fn cipherscan_transaction_detail_unavailable(
     }
     if counts.is_some_and(|counts| counts.transparent_output_count > 0)
         && response.transparent_outputs.is_empty()
+        && response.post_quantum_outputs.is_empty()
     {
         unavailable.push(
             "Transparent outputs are unavailable because this transaction has no canonical facts artifact.",
@@ -7377,15 +7561,50 @@ fn cipherscan_transaction_detail_unavailable(
             "Transparent output spent state is unavailable because the spend index does not cover this chain epoch.",
         );
     }
-    if cipherscan_transaction_detail_fee(facts, response.paid_fee_zat).source
-        == "zip317-conventional"
+    unavailable
+}
+
+/// Reasons the detail's post-quantum rows leave a field empty.
+fn post_quantum_detail_unavailable(
+    network: Network,
+    response: &explorer::TransactionDetailResponse,
+) -> Vec<&'static str> {
+    let mut unavailable = Vec::new();
+    if response
+        .post_quantum_inputs
+        .iter()
+        .any(|input| input.value_zat.is_none())
     {
+        unavailable.push("A post-quantum input's spent value is unavailable.");
+    }
+    if !response.post_quantum_inputs.is_empty() {
         unavailable.push(
-            "Actual paid fees are unavailable for shielded transaction detail. fee is the ZIP-317 conventional fee.",
+            "A post-quantum input's spent lock is not resolved, so no address is shown for it.",
         );
+    }
+    if response
+        .post_quantum_outputs
+        .iter()
+        .any(|output| post_quantum_output_address(network, output).is_none())
+    {
+        unavailable.push(UNNAMED_POST_QUANTUM_LOCK);
     }
     unavailable
 }
+
+/// Lookup string of a post-quantum output's lock.
+fn post_quantum_output_address(
+    network: Network,
+    output: &explorer::PostQuantumOutput,
+) -> Option<String> {
+    output
+        .lock
+        .as_ref()
+        .and_then(|lock| cipherscan_post_quantum_address(network, lock))
+}
+
+/// Reason for a post-quantum output whose lock format has no lookup string.
+const UNNAMED_POST_QUANTUM_LOCK: &str = "A post-quantum output uses a lock format without a lookup string, so no address is shown for it.";
 
 /// Projects a complete native block row into Cipherscan's existing REST shape.
 ///
@@ -7400,26 +7619,79 @@ fn cipherscan_block_transaction_json(
 ) -> Option<Value> {
     let facts = transaction.public_facts.as_ref()?;
     let counts = facts.counts.as_ref()?;
-    let inputs: Vec<Value> = transaction
+    let script_inputs = transaction
         .transparent_inputs
         .iter()
-        .map(|input| cipherscan_block_transparent_input_json(network, input, expose_input_values))
-        .collect();
-    let outputs: Vec<Value> = transaction
-        .transparent_outputs
+        .map(|input| cipherscan_block_transparent_input_json(network, input, expose_input_values));
+    let post_quantum_inputs = transaction
+        .post_quantum_inputs
         .iter()
-        .enumerate()
-        .map(|(output_index, output)| {
-            json!({
-                "vout_index": output_index,
-                "value": output.value_zat.to_string(),
-                "script_pubkey": hex::encode(&output.script_pub_key),
-                "address": cipherscan_transparent_address(network, &output.script_pub_key),
-            })
+        .zip(transaction.transparent_inputs.len()..)
+        .map(|(input, position)| {
+            cipherscan_block_post_quantum_input_json(input, position, expose_input_values)
+        });
+    let inputs: Vec<Value> = script_inputs.chain(post_quantum_inputs).collect();
+    let script_outputs =
+        transaction
+            .transparent_outputs
+            .iter()
+            .enumerate()
+            .map(|(output_index, output)| {
+                json!({
+                    "vout_index": output_index,
+                    "value": output.value_zat.to_string(),
+                    "script_pubkey": hex::encode(&output.script_pub_key),
+                    "address": cipherscan_transparent_address(network, &output.script_pub_key),
+                })
+            });
+    let post_quantum_outputs = transaction.post_quantum_outputs.iter().map(|output| {
+        json!({
+            "vout_index": output.output_index,
+            "value": output.value_zat.to_string(),
+            "script_pubkey": Value::Null,
+            "address": post_quantum_output_address(network, output),
+            "post_quantum": true,
         })
-        .collect();
+    });
+    let outputs: Vec<Value> = script_outputs.chain(post_quantum_outputs).collect();
+    let unavailable =
+        cipherscan_block_transaction_unavailable(network, transaction, counts, expose_input_values);
+
+    Some(json!({
+        "txid": transaction.transaction_id,
+        "tx_index": transaction.transaction_index,
+        "block_height": block_height,
+        "block_time": block_time_unix_seconds,
+        "size": facts.size_bytes,
+        "version": facts.version.as_ref().map(|version| version.effective_version),
+        "is_coinbase": facts.is_coinbase,
+        "has_sapling": has_sapling_counts(counts),
+        "has_orchard": counts.orchard_action_count > 0,
+        "has_ironwood": counts.ironwood_action_count > 0,
+        "has_sprout": counts.sprout_joinsplit_count > 0,
+        "shielded_spends": counts.sapling_spend_count,
+        "shielded_outputs": counts.sapling_output_count,
+        "orchard_actions": counts.orchard_action_count,
+        "ironwood_actions": counts.ironwood_action_count,
+        "transparent_input_count": counts.transparent_input_count,
+        "transparent_output_count": counts.transparent_output_count,
+        "inputs": inputs,
+        "outputs": outputs,
+        "zinderUnavailable": unavailable,
+    }))
+}
+
+fn cipherscan_block_transaction_unavailable(
+    network: Network,
+    transaction: &explorer::BlockTransaction,
+    counts: &explorer::TransactionComponentCounts,
+    expose_input_values: bool,
+) -> Vec<&'static str> {
     let mut unavailable = Vec::new();
-    if !expose_input_values && !transaction.transparent_inputs.is_empty() {
+    if !expose_input_values
+        && (!transaction.transparent_inputs.is_empty()
+            || !transaction.post_quantum_inputs.is_empty())
+    {
         unavailable.push(
             "Transparent input values are withheld because this block contains shielded components and unchanged Cipherscan would calculate a false partial block fee.",
         );
@@ -7456,29 +7728,23 @@ fn cipherscan_block_transaction_json(
             "Shielded receiver addresses and shielded output values are encrypted and unavailable.",
         );
     }
-
-    Some(json!({
-        "txid": transaction.transaction_id,
-        "tx_index": transaction.transaction_index,
-        "block_height": block_height,
-        "block_time": block_time_unix_seconds,
-        "size": facts.size_bytes,
-        "version": facts.version.as_ref().map(|version| version.effective_version),
-        "is_coinbase": facts.is_coinbase,
-        "has_sapling": has_sapling_counts(counts),
-        "has_orchard": counts.orchard_action_count > 0,
-        "has_ironwood": counts.ironwood_action_count > 0,
-        "has_sprout": counts.sprout_joinsplit_count > 0,
-        "shielded_spends": counts.sapling_spend_count,
-        "shielded_outputs": counts.sapling_output_count,
-        "orchard_actions": counts.orchard_action_count,
-        "ironwood_actions": counts.ironwood_action_count,
-        "transparent_input_count": counts.transparent_input_count,
-        "transparent_output_count": counts.transparent_output_count,
-        "inputs": inputs,
-        "outputs": outputs,
-        "zinderUnavailable": unavailable,
-    }))
+    if transaction
+        .post_quantum_outputs
+        .iter()
+        .any(|output| post_quantum_output_address(network, output).is_none())
+    {
+        unavailable.push(UNNAMED_POST_QUANTUM_LOCK);
+    }
+    if transaction
+        .post_quantum_inputs
+        .iter()
+        .any(|input| input.value_zat.is_none() || input.spent_outpoint.is_none())
+    {
+        unavailable.push(
+            "A post-quantum input is partially unavailable because its retained outpoint or value is missing.",
+        );
+    }
+    unavailable
 }
 
 fn cipherscan_block_transparent_input_json(
@@ -7519,6 +7785,76 @@ fn cipherscan_block_transparent_input_json(
     })
 }
 
+/// Row of one post-quantum input in a block transaction's `inputs`.
+///
+/// `position` follows the script inputs, so each input keeps a distinct
+/// `vout_index`. A post-quantum input carries no script, and the spent coin's
+/// lock is not resolved, so its address is absent.
+fn cipherscan_block_post_quantum_input_json(
+    input: &explorer::PostQuantumInput,
+    position: usize,
+    expose_value: bool,
+) -> Value {
+    let outpoint = input.spent_outpoint.as_ref();
+    let mut unavailable =
+        vec!["The post-quantum input's spent lock is not resolved, so no address is shown."];
+    if outpoint.is_none() {
+        unavailable.push("The post-quantum input is missing its canonical spent outpoint.");
+    }
+    if input.value_zat.is_none() {
+        unavailable.push("The post-quantum input parent value is unavailable.");
+    } else if !expose_value {
+        unavailable
+            .push("The post-quantum input value is withheld to prevent a false partial block fee.");
+    }
+    json!({
+        "txid": outpoint.map(|outpoint| outpoint.transaction_id.as_str()),
+        "prev_txid": outpoint.map(|outpoint| outpoint.transaction_id.as_str()),
+        "prev_vout": outpoint.map(|outpoint| outpoint.output_index),
+        "vout_index": position,
+        "value": expose_value.then_some(input.value_zat).flatten(),
+        "script_pubkey": Value::Null,
+        "address": Value::Null,
+        "post_quantum": true,
+        "zinderUnavailable": unavailable,
+    })
+}
+
+/// Address text of one ranked entry: the `Base58Check` address of a P2PKH or
+/// P2SH script, or the lookup string of a post-quantum key.
+fn cipherscan_ranked_address(
+    network: Network,
+    entry: &explorer::TransparentAddressRankingEntry,
+) -> Option<String> {
+    match entry.lock.as_ref()? {
+        explorer::transparent_address_ranking_entry::Lock::ScriptPubKey(script_pub_key) => {
+            cipherscan_transparent_address(network, script_pub_key)
+        }
+        explorer::transparent_address_ranking_entry::Lock::PostQuantum(lock) => {
+            cipherscan_post_quantum_address(network, lock)
+        }
+    }
+}
+
+/// Whether a post-quantum lock has the one format a lookup string can name.
+fn has_lookup_string_format(lock: &wallet::PostQuantumLock) -> bool {
+    lock.format == u32::from(POST_QUANTUM_LOOKUP_FORMAT)
+}
+
+/// Lookup string of a post-quantum lock, or `None` for a lock format the
+/// lookup string cannot name.
+fn cipherscan_post_quantum_address(
+    network: Network,
+    lock: &wallet::PostQuantumLock,
+) -> Option<String> {
+    if !has_lookup_string_format(lock) {
+        return None;
+    }
+    let scheme = u8::try_from(lock.scheme).ok()?;
+    let commitment = <[u8; 32]>::try_from(lock.commitment.as_slice()).ok()?;
+    Some(encode_post_quantum_lookup(network, scheme, &commitment))
+}
+
 fn cipherscan_transparent_address(network: Network, script_pub_key: &[u8]) -> Option<String> {
     let network_kind = zebra_network_for(network).ok()?.t_addr_kind();
     if script_pub_key.len() == 25
@@ -7541,68 +7877,83 @@ fn cipherscan_transparent_address(network: Network, script_pub_key: &[u8]) -> Op
 }
 
 #[derive(Clone, Copy)]
-struct CipherscanTransactionDetailFee {
-    amount_zec: Option<f64>,
+struct CipherscanFee {
+    /// The fee shown, `None` for a coinbase and when no fee is known.
+    fee_zat: Option<u64>,
     paid_fee_zat: Option<u64>,
     source: &'static str,
 }
 
-fn cipherscan_transaction_detail_fee(
-    facts: &explorer::TransactionPublicFacts,
+/// The fee `/api/tx/:txid` shows. The detail response carries a conventional
+/// fee only from a server that advertises it.
+fn transaction_detail_fee(
+    is_coinbase: bool,
+    response: &explorer::TransactionDetailResponse,
+    conventional_fee_advertised: bool,
+) -> CipherscanFee {
+    cipherscan_fee(
+        is_coinbase,
+        response.paid_fee_zat,
+        response
+            .zip317_conventional_fee_zat
+            .filter(|_| conventional_fee_advertised),
+    )
+}
+
+/// Chooses the fee a Cipherscan transaction shows: the paid fee when the
+/// Explorer knows it, otherwise its ZIP-317 conventional fee.
+///
+/// A known paid fee of zero is shown as zero, not as a missing fee.
+const fn cipherscan_fee(
+    is_coinbase: bool,
     paid_fee_zat: Option<u64>,
-) -> CipherscanTransactionDetailFee {
-    if facts.is_coinbase {
-        return CipherscanTransactionDetailFee {
-            amount_zec: Some(0.0),
+    conventional_fee_zat: Option<u64>,
+) -> CipherscanFee {
+    if is_coinbase {
+        return CipherscanFee {
+            fee_zat: None,
             paid_fee_zat: None,
             source: "coinbase",
         };
     }
-
-    let is_transparent_only = facts.privacy_shape == explorer::PrivacyShape::TransparentOnly as i32;
-    if is_transparent_only && let Some(paid_fee_zat) = paid_fee_zat {
-        return CipherscanTransactionDetailFee {
-            amount_zec: Some(zec_from_unsigned_zatoshis(paid_fee_zat)),
+    if let Some(paid_fee_zat) = paid_fee_zat {
+        return CipherscanFee {
+            fee_zat: Some(paid_fee_zat),
             paid_fee_zat: Some(paid_fee_zat),
             source: "paid-fee",
         };
     }
-
-    // ExplorerQuery counts carry no serialized sizes, so each transparent
-    // input and output is sized at the ZIP 317 standard, which counts it as
-    // one logical action.
-    let conventional_fee_zat = facts.counts.as_ref().map(|counts| {
-        let logical_actions = CoreTransactionComponentCounts {
-            transparent_input_count: counts.transparent_input_count,
-            transparent_output_count: counts.transparent_output_count,
-            sapling_spend_count: counts.sapling_spend_count,
-            sapling_output_count: counts.sapling_output_count,
-            orchard_action_count: counts.orchard_action_count,
-            sprout_joinsplit_count: counts.sprout_joinsplit_count,
-            ironwood_action_count: counts.ironwood_action_count,
-            transparent_input_size_bytes: counts
-                .transparent_input_count
-                .saturating_mul(ZIP317_P2PKH_STANDARD_INPUT_SIZE),
-            transparent_output_size_bytes: counts
-                .transparent_output_count
-                .saturating_mul(ZIP317_P2PKH_STANDARD_OUTPUT_SIZE),
-        }
-        .logical_actions();
-        ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT
-            * u64::from(logical_actions.max(ZIP317_GRACE_ACTIONS))
-    });
-    conventional_fee_zat.map_or(
-        CipherscanTransactionDetailFee {
-            amount_zec: None,
-            paid_fee_zat: None,
-            source: "unavailable",
-        },
-        |conventional_fee_zat| CipherscanTransactionDetailFee {
-            amount_zec: Some(zec_from_unsigned_zatoshis(conventional_fee_zat)),
+    if let Some(conventional_fee_zat) = conventional_fee_zat {
+        return CipherscanFee {
+            fee_zat: Some(conventional_fee_zat),
             paid_fee_zat: None,
             source: "zip317-conventional",
-        },
-    )
+        };
+    }
+    CipherscanFee {
+        fee_zat: None,
+        paid_fee_zat: None,
+        source: "unavailable",
+    }
+}
+
+/// Explains a shown fee that is not the transaction's paid fee.
+fn cipherscan_fee_unavailable(
+    fee: CipherscanFee,
+    conventional_fee_advertised: bool,
+) -> Option<&'static str> {
+    match fee.source {
+        "zip317-conventional" => Some(
+            "The actual paid fee is unavailable for this transaction. fee is the ZIP-317 conventional fee.",
+        ),
+        "unavailable" if conventional_fee_advertised => Some(
+            "The actual paid fee and the ZIP-317 conventional fee are both unavailable for this transaction.",
+        ),
+        "unavailable" => Some(
+            "The actual paid fee is unavailable for this transaction, and the Explorer does not advertise explorer.transaction.detail_v5, so no fee is shown.",
+        ),
+        _ => None,
+    }
 }
 
 struct CipherscanBlockListEntry {
@@ -7692,11 +8043,19 @@ impl CipherscanBlockListEntry {
                 "block_production_point.coinbase.transaction_id",
             ));
         }
-        let miner_address = point
-            .coinbase
-            .as_ref()
-            .and_then(|coinbase| coinbase.transparent_outputs.first())
-            .and_then(|output| cipherscan_transparent_address(network, &output.script_pub_key));
+        // The first payout names the miner: a script output, or a
+        // post-quantum output when the coinbase pays no script.
+        let miner_address = point.coinbase.as_ref().and_then(|coinbase| {
+            coinbase.transparent_outputs.first().map_or_else(
+                || {
+                    coinbase
+                        .post_quantum_outputs
+                        .first()
+                        .and_then(|output| post_quantum_output_address(network, output))
+                },
+                |output| cipherscan_transparent_address(network, &output.script_pub_key),
+            )
+        });
         let summary = point
             .summary
             .ok_or(CipherscanRestError::MissingUpstreamField(
@@ -7893,6 +8252,11 @@ fn commitment_root_match_json(
 
 fn recent_transaction_row(entry: &explorer::TransactionHistoryEntry) -> Value {
     let counts = entry.component_counts.as_ref();
+    let fee = cipherscan_fee(
+        entry.is_coinbase,
+        entry.paid_fee_zat,
+        entry.zip317_conventional_fee_zat,
+    );
     json!({
         "txid": entry.transaction_id,
         "block_height": entry.block_height,
@@ -7911,15 +8275,14 @@ fn recent_transaction_row(entry: &explorer::TransactionHistoryEntry) -> Value {
         "value_balance_sapling": Value::Null,
         "value_balance_orchard": Value::Null,
         "value_balance_ironwood": Value::Null,
-        "fee": entry.zip317_conventional_fee_zat.map(|fee_zat| fee_zat.to_string()),
-        "feeSource": entry.zip317_conventional_fee_zat.map(|_| "zip317-conventional"),
+        "fee": fee.fee_zat.map(|fee_zat| fee_zat.to_string()),
+        "feeSource": fee.source,
+        "paid_fee_zat": fee.paid_fee_zat,
         "zip317_conventional_fee_zat": entry.zip317_conventional_fee_zat,
         "logical_actions": entry.logical_actions,
         "privacy_shape": entry.privacy_shape,
         "flow_type": shielded_flow_type_or_none(entry),
-        "zinderUnavailable": [
-            "Actual paid fees are unavailable for recent transaction rows. fee is the ZIP-317 conventional fee."
-        ],
+        "zinderUnavailable": cipherscan_fee_unavailable(fee, true).into_iter().collect::<Vec<_>>(),
     })
 }
 
@@ -8181,9 +8544,15 @@ fn mempool_row(entry: &explorer::MempoolActivityEntry) -> Value {
     })
 }
 
-fn mempool_added_json(facts: &CoreTransactionPublicFacts, entry: &wallet::MempoolEntry) -> Value {
+/// Realtime `mempool_tx` payload of one added entry.
+///
+/// The output total sums the parsed transaction's outputs, post-quantum ones
+/// included, because the entry's own output list has no field for a
+/// post-quantum output.
+fn mempool_added_json(fact_set: &TransactionPublicFactSet, entry: &wallet::MempoolEntry) -> Value {
+    let facts = &fact_set.public_facts;
     let counts = facts.counts;
-    let transparent_output_total_zat = entry
+    let transparent_output_total_zat = fact_set
         .transparent_outputs
         .iter()
         .map(|output| output.value_zat)
@@ -8257,6 +8626,33 @@ fn cipherscan_mempool_transaction_type(privacy_shape: i32) -> &'static str {
     }
 }
 
+/// Explains a pending transaction whose format this Zinder build cannot
+/// decode.
+const OPAQUE_MEMPOOL_TRANSACTION_UNAVAILABLE: &str = "This Zinder build cannot decode the pending transaction's format, so its details are unavailable until Zinder is upgraded. /api/tx/:txid/raw serves its raw bytes.";
+
+/// The response `/api/tx/:txid` and `/api/mempool/tx/:txid` give for a
+/// pending transaction whose format this Zinder build cannot decode.
+fn opaque_mempool_transaction_response(
+    transaction_id: &str,
+    mempool: &wallet::MempoolEntry,
+) -> Response {
+    json_response(
+        StatusCode::NOT_IMPLEMENTED,
+        json!({
+            "success": false,
+            "source": CIPHERSCAN_ADAPTER_SOURCE,
+            "code": "transaction_format_unsupported",
+            "error": "The pending transaction's format is not supported by this Zinder build",
+            "txid": transaction_id,
+            "inMempool": true,
+            "status": "mempool",
+            "mempoolTime": mempool_first_seen_unix_seconds(mempool),
+            "size": mempool.raw_transaction_bytes.len(),
+            "zinderUnavailable": [OPAQUE_MEMPOOL_TRANSACTION_UNAVAILABLE],
+        }),
+    )
+}
+
 fn mempool_transaction_not_found_response() -> Response {
     json_response(
         StatusCode::OK,
@@ -8274,7 +8670,7 @@ fn mempool_transaction_json(
     response: &explorer::TransactionDetailResponse,
 ) -> Value {
     let counts = facts.counts.as_ref();
-    let outputs: Vec<Value> = response
+    let script_outputs = response
         .transparent_outputs
         .iter()
         .filter_map(|transparent_output| {
@@ -8285,30 +8681,29 @@ fn mempool_transaction_json(
                     "address": cipherscan_transparent_address(network, &output.script_pub_key),
                 })
             })
+        });
+    let post_quantum_outputs = response.post_quantum_outputs.iter().map(|output| {
+        json!({
+            "value": zec_from_unsigned_zatoshis(output.value_zat),
+            "n": output.output_index,
+            "address": post_quantum_output_address(network, output),
+            "post_quantum": true,
         })
-        .collect();
+    });
+    let outputs: Vec<Value> = script_outputs.chain(post_quantum_outputs).collect();
     let transparent_output_total_zat = response
         .transparent_outputs
         .iter()
         .filter_map(|transparent_output| transparent_output.output.as_ref())
         .map(|output| output.value_zat)
+        .chain(
+            response
+                .post_quantum_outputs
+                .iter()
+                .map(|output| output.value_zat),
+        )
         .fold(0_u64, u64::saturating_add);
-    let has_nonstandard_output = response
-        .transparent_outputs
-        .iter()
-        .any(|transparent_output| {
-            transparent_output.output.as_ref().is_some_and(|output| {
-                cipherscan_transparent_address(network, &output.script_pub_key).is_none()
-            })
-        });
-    let mut unavailable = vec![
-        "Sapling, Orchard, and Ironwood value balances are unavailable from the native transaction detail surface.",
-    ];
-    if has_nonstandard_output {
-        unavailable.push(
-            "A transparent output uses a nonstandard script, so no address is inferred from its scriptPubKey.",
-        );
-    }
+    let unavailable = mempool_transaction_unavailable(network, response);
     json!({
         "txid": facts.transaction_id,
         "size": facts.size_bytes,
@@ -8330,6 +8725,34 @@ fn mempool_transaction_json(
         "outputs": outputs,
         "zinderUnavailable": unavailable,
     })
+}
+
+/// Reasons `/api/mempool/tx/:txid` leaves a field empty.
+fn mempool_transaction_unavailable(
+    network: Network,
+    response: &explorer::TransactionDetailResponse,
+) -> Vec<&'static str> {
+    let mut unavailable = vec![
+        "Sapling, Orchard, and Ironwood value balances are unavailable from the native transaction detail surface.",
+    ];
+    if response
+        .transparent_outputs
+        .iter()
+        .filter_map(|transparent_output| transparent_output.output.as_ref())
+        .any(|output| cipherscan_transparent_address(network, &output.script_pub_key).is_none())
+    {
+        unavailable.push(
+            "A transparent output uses a nonstandard script, so no address is inferred from its scriptPubKey.",
+        );
+    }
+    if response
+        .post_quantum_outputs
+        .iter()
+        .any(|output| post_quantum_output_address(network, output).is_none())
+    {
+        unavailable.push(UNNAMED_POST_QUANTUM_LOCK);
+    }
+    unavailable
 }
 
 fn shielded_stats_missing_since_response() -> Response {
@@ -8520,7 +8943,14 @@ struct CipherscanLinkabilityFlow {
     block_time_unix_seconds: i64,
     pool: ValuePoolFlowPool,
     transparent_addresses: Vec<String>,
+    /// `transparent_addresses` leaves out the post-quantum inputs of a
+    /// shielding transaction; see [`LINKABILITY_POST_QUANTUM_INPUTS_UNLISTED`].
+    omits_post_quantum_inputs: bool,
 }
+
+/// Why a shielding transaction's `transparentAddresses` leave out its
+/// post-quantum inputs.
+const LINKABILITY_POST_QUANTUM_INPUTS_UNLISTED: &str = "A shielding transaction's post-quantum inputs are not listed in transparentAddresses, because the Explorer does not resolve the lock of the coin a post-quantum input spends.";
 
 enum CipherscanLinkabilitySource {
     Flow(CipherscanLinkabilityFlow),
@@ -8693,6 +9123,8 @@ impl CipherscanRestAdapter {
             }
             candidate.flow.transparent_addresses =
                 cipherscan_linkability_addresses(self.network, candidate.flow.direction, &detail);
+            candidate.flow.omits_post_quantum_inputs =
+                linkability_omits_post_quantum_inputs(candidate.flow.direction, &detail);
             hydrated.push(candidate);
         }
         Ok(hydrated)
@@ -8733,6 +9165,9 @@ fn transaction_linkability_unavailable_json(
         response["blockTime"] = json!(source.block_time_unix_seconds);
         response["pool"] = json!(cipherscan_flow_pool(source.pool as i32).unwrap_or("unknown"));
         response["transparentAddresses"] = json!(source.transparent_addresses);
+        if source.omits_post_quantum_inputs {
+            response["unavailable"] = json!([reason, LINKABILITY_POST_QUANTUM_INPUTS_UNLISTED]);
+        }
     }
     response
 }
@@ -8831,6 +9266,7 @@ fn cipherscan_linkability_source(
             block_time_unix_seconds: mined_chain_context.block_time,
             pool,
             transparent_addresses: cipherscan_linkability_addresses(network, direction, detail),
+            omits_post_quantum_inputs: linkability_omits_post_quantum_inputs(direction, detail),
         },
     ))
 }
@@ -8860,30 +9296,45 @@ fn cipherscan_linkability_addresses(
     direction: ValuePoolFlowDirection,
     detail: &explorer::TransactionDetailResponse,
 ) -> Vec<String> {
-    let scripts: Vec<&[u8]> = match direction {
+    let addresses: Vec<String> = match direction {
         ValuePoolFlowDirection::Shield => detail
             .transparent_inputs
             .iter()
             .filter_map(|input| input.script_pub_key.as_deref())
+            .filter_map(|script| cipherscan_transparent_address(network, script))
             .collect(),
+        // A deshielding transaction can pay post-quantum outputs as well as
+        // script outputs.
         ValuePoolFlowDirection::Deshield => detail
             .transparent_outputs
             .iter()
-            .filter_map(|output| {
-                output
-                    .output
-                    .as_ref()
-                    .map(|output| output.script_pub_key.as_slice())
-            })
+            .filter_map(|output| output.output.as_ref())
+            .filter_map(|output| cipherscan_transparent_address(network, &output.script_pub_key))
+            .chain(
+                detail
+                    .post_quantum_outputs
+                    .iter()
+                    .filter_map(|output| output.lock.as_ref())
+                    .filter_map(|lock| cipherscan_post_quantum_address(network, lock)),
+            )
             .collect(),
         ValuePoolFlowDirection::Unspecified => Vec::new(),
     };
     let mut seen = HashSet::new();
-    scripts
+    addresses
         .into_iter()
-        .filter_map(|script| cipherscan_transparent_address(network, script))
         .filter(|address| seen.insert(address.clone()))
         .collect()
+}
+
+/// Whether [`cipherscan_linkability_addresses`] leaves out post-quantum
+/// inputs: a shielding transaction's addresses come from the coins its inputs
+/// spend, and a post-quantum input carries no lock.
+fn linkability_omits_post_quantum_inputs(
+    direction: ValuePoolFlowDirection,
+    detail: &explorer::TransactionDetailResponse,
+) -> bool {
+    direction == ValuePoolFlowDirection::Shield && !detail.post_quantum_inputs.is_empty()
 }
 
 fn cipherscan_linkability_event_matches_source(
@@ -9051,6 +9502,7 @@ fn cipherscan_linkability_flow_from_event(
             CipherscanRestError::InvalidUpstreamField("value_pool_flow_events_in_range.events.pool")
         })?,
         transparent_addresses: Vec::new(),
+        omits_post_quantum_inputs: false,
     })
 }
 
@@ -9139,7 +9591,7 @@ fn transaction_linkability_json(
     let highest_score = candidates
         .first()
         .map_or(0, |candidate| candidate.linkability_score);
-    json!({
+    let mut response = json!({
         "success": true,
         "txid": source.transaction_id,
         "flowType": cipherscan_flow_direction(source.direction as i32).unwrap_or("unknown"),
@@ -9158,7 +9610,16 @@ fn transaction_linkability_json(
             "version": "2.0",
             "note": "Scores combine amount similarity, timing, amount rarity, weird-amount detection, and ambiguity penalties.",
         },
-    })
+    });
+    if source.omits_post_quantum_inputs
+        || candidates
+            .iter()
+            .any(|candidate| candidate.flow.omits_post_quantum_inputs)
+    {
+        response["degraded"] = json!(true);
+        response["unavailable"] = json!([LINKABILITY_POST_QUANTUM_INPUTS_UNLISTED]);
+    }
+    response
 }
 
 fn cipherscan_linkability_candidate_json(candidate: &CipherscanLinkabilityCandidate) -> Value {
@@ -10015,10 +10476,11 @@ fn displaced_block_json(
     block: &explorer::DisplacedBlockSummary,
     canonical: Option<&explorer::DisplacedBlockCanonicalCounterpart>,
 ) -> Result<Value, CipherscanRestError> {
-    let miner_address = block
-        .coinbase_outputs
-        .iter()
-        .find_map(|output| cipherscan_transparent_address(network, &output.script_pub_key));
+    let miner_address = displaced_miner_address(
+        network,
+        &block.coinbase_outputs,
+        &block.post_quantum_coinbase_outputs,
+    );
     let canonical_block = canonical
         .map(|canonical| canonical_counterpart_json(network, canonical))
         .transpose()?;
@@ -10048,10 +10510,11 @@ fn canonical_counterpart_json(
     network: Network,
     block: &explorer::DisplacedBlockCanonicalCounterpart,
 ) -> Result<Value, CipherscanRestError> {
-    let miner_address = block
-        .coinbase_outputs
-        .iter()
-        .find_map(|output| cipherscan_transparent_address(network, &output.script_pub_key));
+    let miner_address = displaced_miner_address(
+        network,
+        &block.coinbase_outputs,
+        &block.post_quantum_coinbase_outputs,
+    );
     Ok(json!({
         "hash": block.block_hash,
         "height": block.block_height,
@@ -10064,6 +10527,25 @@ fn canonical_counterpart_json(
         "minerPoolUrl": Value::Null,
         "minerPoolRegion": Value::Null,
     }))
+}
+
+/// Miner address of a displaced block or its canonical counterpart: the first
+/// script payout with an address, or else the first post-quantum payout with
+/// a lookup string.
+fn displaced_miner_address(
+    network: Network,
+    coinbase_outputs: &[explorer::DisplacedBlockCoinbaseOutput],
+    post_quantum_coinbase_outputs: &[explorer::DisplacedBlockPostQuantumCoinbaseOutput],
+) -> Option<String> {
+    coinbase_outputs
+        .iter()
+        .find_map(|output| cipherscan_transparent_address(network, &output.script_pub_key))
+        .or_else(|| {
+            post_quantum_coinbase_outputs
+                .iter()
+                .filter_map(|output| output.lock.as_ref())
+                .find_map(|lock| cipherscan_post_quantum_address(network, lock))
+        })
 }
 
 fn displaced_block_compat_id(block: &explorer::DisplacedBlockSummary) -> u64 {
@@ -10310,23 +10792,31 @@ fn reorg_fork_unavailable_reasons(
     reasons
 }
 
+/// Builds Cipherscan's network fee response.
+///
+/// The recommended tiers and the ZIP-317 parameters are those for a
+/// transaction mined in the block after `end_height`, the current tip.
 fn network_fees_json(
+    network: Network,
     summary: &explorer::FeeSummaryResponse,
     start_height: u32,
     end_height: u32,
 ) -> Value {
+    let next_block_height = BlockHeight::new(end_height.saturating_add(1));
+    let [low_zat, standard_zat, high_zat] = CIPHERSCAN_FEE_TIER_LOGICAL_ACTIONS
+        .map(|actions| zip317_fee_for_logical_actions_zat(actions, network, next_block_height));
     json!({
         "success": true,
         "fees": {
-            "low": zec_from_zatoshis(ZIP317_SIMPLE_TX_FEE_ZAT),
-            "standard": zec_from_zatoshis(ZIP317_TYPICAL_SHIELDED_TX_FEE_ZAT),
-            "high": zec_from_zatoshis(ZIP317_COMPLEX_TX_FEE_ZAT),
+            "low": zec_from_unsigned_zatoshis(low_zat),
+            "standard": zec_from_unsigned_zatoshis(standard_zat),
+            "high": zec_from_unsigned_zatoshis(high_zat),
         },
         "unit": "ZEC",
         "zip317": {
-            "marginalFee": ZIP317_MARGINAL_FEE_ZAT,
+            "marginalFee": zip317_marginal_fee_zat(network, next_block_height),
             "graceActions": ZIP317_GRACE_ACTIONS,
-            "p2pkhStandardFee": ZIP317_SIMPLE_TX_FEE_ZAT,
+            "p2pkhStandardFee": low_zat,
             "formula": "max(marginal_fee * max(grace_actions, logical_actions), p2pkh_standard_fee)",
         },
         "note": "Fees follow ZIP-317 proportional fee mechanism. Actual fee depends on the number of logical actions in the transaction.",
@@ -11811,7 +12301,7 @@ fn conventional_fee_distribution_json(
         .is_some_and(|coverage| coverage.requested_range_complete);
     let degraded = true;
     let mut unavailable = vec![
-        "Public Cipherscan aggregates actual paid fees. This fallback contains ZIP-317 conventional fees until Zinder retains the intrinsic value-balance facts required to prove shielded fees.",
+        "Public Cipherscan aggregates actual paid fees. This fallback contains ZIP-317 conventional fees because the Explorer does not serve the paid-fee distribution.",
     ];
     if !coverage_complete {
         unavailable.push(
@@ -14110,7 +14600,10 @@ fn shielded_flow_type(entry: &explorer::TransactionHistoryEntry) -> &'static str
     let Some(counts) = entry.component_counts.as_ref() else {
         return "mixed";
     };
-    let has_transparent_inputs = counts.transparent_input_count > 0;
+    // A version 7 coinbase states its height in a coinbase bundle instead of
+    // a coinbase input, so its count has no input; it still creates value
+    // from the transparent side like an earlier coinbase.
+    let has_transparent_inputs = counts.transparent_input_count > 0 || entry.is_coinbase;
     let has_transparent_outputs = counts.transparent_output_count > 0;
 
     match (has_transparent_inputs, has_transparent_outputs) {
@@ -15351,6 +15844,47 @@ mod tests {
     }
 
     #[test]
+    fn realtime_mempool_fanout_skips_opaque_additions_and_announces_their_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (realtime_sender, mut realtime_events) = broadcast::channel(4);
+        let opaque_transaction_id = "ee".repeat(32);
+        let added = wallet::MempoolEventEnvelope {
+            event: Some(mempool_event_envelope::Event::Added(
+                wallet::MempoolAddedEvent {
+                    entry: Some(wallet::MempoolEntry {
+                        transaction_id: opaque_transaction_id.clone(),
+                        raw_transaction_bytes: vec![0xFF; 4],
+                        compact_transaction_data: None,
+                        ..Default::default()
+                    }),
+                },
+            )),
+            ..Default::default()
+        };
+        let invalidated = wallet::MempoolEventEnvelope {
+            event: Some(mempool_event_envelope::Event::Invalidated(
+                wallet::MempoolInvalidatedEvent {
+                    transaction_id: opaque_transaction_id.clone(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+
+        publish_mempool_event(Network::ZcashRegtest, &realtime_sender, &added)?;
+        publish_mempool_event(Network::ZcashRegtest, &realtime_sender, &invalidated)?;
+
+        let CipherscanRealtimeDispatch::Payload(payload) = realtime_events.try_recv()? else {
+            return Err(std::io::Error::other("expected one realtime payload").into());
+        };
+        let message = serde_json::from_str::<Value>(&payload)?;
+        assert_eq!(message["type"], json!("mempool_removed"));
+        assert_eq!(message["data"]["txid"], json!(opaque_transaction_id));
+        assert!(realtime_events.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn mempool_added_json_uses_immutable_event_facts_and_output_total()
     -> Result<(), Box<dyn std::error::Error>> {
         let raw_transaction_bytes = transparent_transaction_bytes();
@@ -15365,19 +15899,20 @@ mod tests {
             transaction_id: transaction_id.clone(),
             raw_transaction_bytes,
             first_seen_unix_millis: 1_783_677_045_999,
-            transparent_outputs: vec![
-                wallet::TransparentMempoolOutput {
-                    value_zat: 25_000,
-                    ..Default::default()
-                },
-                wallet::TransparentMempoolOutput {
-                    value_zat: 75_000,
-                    ..Default::default()
-                },
-            ],
+            transparent_outputs: vec![wallet::TransparentMempoolOutput {
+                value_zat: 25_000,
+                ..Default::default()
+            }],
             ..Default::default()
         };
-        let mut facts = parse_realtime_mempool_facts(Network::ZcashRegtest, &entry)?;
+        let mut fact_set = parse_realtime_mempool_facts(Network::ZcashRegtest, &entry)?;
+        // The entry lists only the script output; the total also counts the
+        // post-quantum output the parsed transaction creates.
+        fact_set.transparent_outputs = vec![
+            zinder_core::TransparentOutputFact::script(0, 25_000, [0x51]),
+            zinder_core::TransparentOutputFact::post_quantum(1, 75_000, 0, 1, [0x5a; 32]),
+        ];
+        let facts = &mut fact_set.public_facts;
         facts.size_bytes = 2_878;
         facts.counts = CoreTransactionComponentCounts {
             transparent_input_count: 6,
@@ -15391,7 +15926,7 @@ mod tests {
             transparent_output_size_bytes: 2 * 34,
         };
 
-        let transaction = mempool_added_json(&facts, &entry);
+        let transaction = mempool_added_json(&fact_set, &entry);
 
         assert_eq!(transaction["txid"], json!(transaction_id));
         assert_eq!(transaction["size"], json!(2_878));
@@ -15572,6 +16107,7 @@ mod tests {
             facts: &facts,
             location: None,
             response: &response,
+            conventional_fee_advertised: true,
             coinbase_total_output_zat: Some(137_500_000),
             coinbase_miner_fields: Some(&coinbase_miner_fields),
         });
@@ -15613,6 +16149,7 @@ mod tests {
             facts: &facts,
             location: None,
             response: &response,
+            conventional_fee_advertised: true,
             coinbase_total_output_zat: None,
             coinbase_miner_fields: None,
         });
@@ -15662,6 +16199,7 @@ mod tests {
         script_pub_key: &[u8],
     ) -> explorer::TransactionDetailResponse {
         explorer::TransactionDetailResponse {
+            zip317_conventional_fee_zat: Some(10_000),
             transparent_inputs: vec![explorer::TransparentInput {
                 input_index: 0,
                 spent_outpoint: Some(wallet::OutPoint {
@@ -15760,6 +16298,7 @@ mod tests {
             facts: &facts,
             location: None,
             response: &response,
+            conventional_fee_advertised: true,
             coinbase_total_output_zat: None,
             coinbase_miner_fields: None,
         });
@@ -15794,6 +16333,7 @@ mod tests {
             facts: &facts,
             location: None,
             response: &response,
+            conventional_fee_advertised: true,
             coinbase_total_output_zat: None,
             coinbase_miner_fields: None,
         });
@@ -15836,6 +16376,7 @@ mod tests {
             facts: &facts,
             location: None,
             response: &response,
+            conventional_fee_advertised: true,
             coinbase_total_output_zat: None,
             coinbase_miner_fields: None,
         });
@@ -15859,19 +16400,11 @@ mod tests {
     }
 
     #[test]
-    fn transaction_detail_json_uses_conventional_fee_for_shielding() {
-        let facts = explorer::TransactionPublicFacts {
-            transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
-            counts: Some(explorer::TransactionComponentCounts {
-                transparent_input_count: 5,
-                sapling_output_count: 2,
-                ..Default::default()
-            }),
-            privacy_shape: explorer::PrivacyShape::Shielding as i32,
-            ..Default::default()
-        };
+    fn transaction_detail_json_shows_a_shielding_paid_fee() {
+        let facts = shielding_transaction_facts();
         let response = explorer::TransactionDetailResponse {
-            paid_fee_zat: Some(625_010_000),
+            paid_fee_zat: Some(10_000),
+            zip317_conventional_fee_zat: Some(35_000),
             ..Default::default()
         };
 
@@ -15880,6 +16413,30 @@ mod tests {
             facts: &facts,
             location: None,
             response: &response,
+            conventional_fee_advertised: true,
+            coinbase_total_output_zat: None,
+            coinbase_miner_fields: None,
+        });
+
+        assert_eq!(transaction["fee"], json!(0.0001));
+        assert_eq!(transaction["feeSource"], json!("paid-fee"));
+        assert_eq!(transaction["paid_fee_zat"], json!(10_000));
+    }
+
+    #[test]
+    fn transaction_detail_json_falls_back_to_the_conventional_fee() {
+        let facts = shielding_transaction_facts();
+        let response = explorer::TransactionDetailResponse {
+            zip317_conventional_fee_zat: Some(35_000),
+            ..Default::default()
+        };
+
+        let transaction = transaction_detail_json(CipherscanTransactionDetailJsonInput {
+            network: Network::ZcashTestnet,
+            facts: &facts,
+            location: None,
+            response: &response,
+            conventional_fee_advertised: true,
             coinbase_total_output_zat: None,
             coinbase_miner_fields: None,
         });
@@ -15892,6 +16449,98 @@ mod tests {
                 .as_array()
                 .is_some_and(|fields| fields.len() == 2)
         );
+    }
+
+    #[test]
+    fn transaction_detail_json_shows_a_proven_zero_paid_fee() {
+        let facts = shielding_transaction_facts();
+        let response = explorer::TransactionDetailResponse {
+            paid_fee_zat: Some(0),
+            zip317_conventional_fee_zat: Some(35_000),
+            ..Default::default()
+        };
+
+        let transaction = transaction_detail_json(CipherscanTransactionDetailJsonInput {
+            network: Network::ZcashTestnet,
+            facts: &facts,
+            location: None,
+            response: &response,
+            conventional_fee_advertised: true,
+            coinbase_total_output_zat: None,
+            coinbase_miner_fields: None,
+        });
+
+        assert_eq!(transaction["fee"], json!(0.0));
+        assert_eq!(transaction["feeSource"], json!("paid-fee"));
+        assert_eq!(transaction["paid_fee_zat"], json!(0));
+    }
+
+    #[test]
+    fn transaction_detail_json_reads_the_conventional_fee_only_when_advertised() {
+        let facts = shielding_transaction_facts();
+        let response = explorer::TransactionDetailResponse {
+            zip317_conventional_fee_zat: Some(35_000),
+            ..Default::default()
+        };
+
+        let transaction = transaction_detail_json(CipherscanTransactionDetailJsonInput {
+            network: Network::ZcashTestnet,
+            facts: &facts,
+            location: None,
+            response: &response,
+            conventional_fee_advertised: false,
+            coinbase_total_output_zat: None,
+            coinbase_miner_fields: None,
+        });
+
+        assert_eq!(transaction["fee"], Value::Null);
+        assert_eq!(transaction["feeSource"], json!("unavailable"));
+        assert!(
+            transaction["zinderUnavailable"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field
+                    .as_str()
+                    .is_some_and(|note| note.contains(EXPLORER_TRANSACTION_DETAIL_V5))))
+        );
+    }
+
+    #[test]
+    fn transaction_detail_json_explains_an_unavailable_fee() {
+        let facts = shielding_transaction_facts();
+        let response = explorer::TransactionDetailResponse::default();
+
+        let transaction = transaction_detail_json(CipherscanTransactionDetailJsonInput {
+            network: Network::ZcashTestnet,
+            facts: &facts,
+            location: None,
+            response: &response,
+            conventional_fee_advertised: true,
+            coinbase_total_output_zat: None,
+            coinbase_miner_fields: None,
+        });
+
+        assert_eq!(transaction["fee"], Value::Null);
+        assert_eq!(transaction["feeSource"], json!("unavailable"));
+        assert!(
+            transaction["zinderUnavailable"]
+                .as_array()
+                .is_some_and(|fields| fields.contains(&json!(
+                    "The actual paid fee and the ZIP-317 conventional fee are both unavailable for this transaction."
+                )))
+        );
+    }
+
+    fn shielding_transaction_facts() -> explorer::TransactionPublicFacts {
+        explorer::TransactionPublicFacts {
+            transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
+            counts: Some(explorer::TransactionComponentCounts {
+                transparent_input_count: 5,
+                sapling_output_count: 2,
+                ..Default::default()
+            }),
+            privacy_shape: explorer::PrivacyShape::Shielding as i32,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -15923,6 +16572,7 @@ mod tests {
             facts: &facts,
             location: None,
             response: &response,
+            conventional_fee_advertised: true,
             coinbase_total_output_zat: None,
             coinbase_miner_fields: None,
         });
@@ -16252,16 +16902,26 @@ mod tests {
         let transaction = recent_transaction_row(&entry);
         let shielded = shielded_transaction_row(&entry);
 
-        assert_eq!(transaction["fee"], json!("35000"));
-        assert_eq!(transaction["feeSource"], json!("zip317-conventional"));
-        assert!(
-            transaction["zinderUnavailable"]
-                .as_array()
-                .is_some_and(|fields| !fields.is_empty())
-        );
+        assert_eq!(transaction["fee"], json!("625010000"));
+        assert_eq!(transaction["feeSource"], json!("paid-fee"));
+        assert_eq!(transaction["paid_fee_zat"], json!(625_010_000));
+        assert_eq!(transaction["zinderUnavailable"], json!([]));
         assert_eq!(shielded["fee"], json!(6.2501));
         assert_eq!(shielded["feeSource"], json!("paid"));
         assert_eq!(shielded["zip317ConventionalFee"], json!(0.00035));
+
+        let without_paid_fee = recent_transaction_row(&explorer::TransactionHistoryEntry {
+            paid_fee_zat: None,
+            ..entry
+        });
+        assert_eq!(without_paid_fee["fee"], json!("35000"));
+        assert_eq!(without_paid_fee["feeSource"], json!("zip317-conventional"));
+        assert_eq!(without_paid_fee["paid_fee_zat"], Value::Null);
+        assert!(
+            without_paid_fee["zinderUnavailable"]
+                .as_array()
+                .is_some_and(|fields| fields.len() == 1)
+        );
     }
 
     #[test]
@@ -17475,10 +18135,10 @@ mod tests {
                 value_zat: 625_000_000,
                 script_pub_key: p2pkh_script(0x42),
             }],
-            post_quantum_coinbase_outputs: Vec::new(),
             displacement_event_sequence: 42,
             displacement_epoch_id: 43,
             displaced_at_millis: 1_700_000_001_000,
+            post_quantum_coinbase_outputs: Vec::new(),
         };
         let canonical = explorer::DisplacedBlockCanonicalCounterpart {
             block_height: 100,
@@ -17523,6 +18183,71 @@ mod tests {
         assert_eq!(page["isOrphaned"], json!(true));
         assert_eq!(page["transactions"], json!([]));
         assert_eq!(page["canonicalBlock"]["height"], json!(100));
+        Ok(())
+    }
+
+    /// A displaced coinbase that pays no script names its miner by its first
+    /// post-quantum payout with a lookup string.
+    #[test]
+    fn displaced_blocks_name_a_post_quantum_miner() -> Result<(), CipherscanRestError> {
+        let payout = |format, commitment| explorer::DisplacedBlockPostQuantumCoinbaseOutput {
+            output_index: 0,
+            value_zat: 625_000_000,
+            lock: Some(wallet::PostQuantumLock {
+                format,
+                scheme: 1,
+                commitment,
+            }),
+        };
+        let block = explorer::DisplacedBlockSummary {
+            block_height: 125,
+            block_hash: SAMPLE_BLOCK_HASH.to_owned(),
+            previous_block_hash: "11".repeat(32),
+            difficulty_bits: 0x200f_0f0f,
+            transaction_ids: vec![SAMPLE_TRANSACTION_ID.to_owned()],
+            post_quantum_coinbase_outputs: vec![
+                payout(1, vec![0x11; 32]),
+                payout(0, vec![0x5a; 32]),
+            ],
+            ..Default::default()
+        };
+        let canonical = explorer::DisplacedBlockCanonicalCounterpart {
+            block_height: 125,
+            block_hash: "22".repeat(32),
+            difficulty_bits: 0x200f_0f0f,
+            transaction_count: 1,
+            coinbase_outputs: vec![explorer::DisplacedBlockCoinbaseOutput {
+                output_index: 0,
+                value_zat: 625_000_000,
+                script_pub_key: p2pkh_script(0x24),
+            }],
+            post_quantum_coinbase_outputs: vec![payout(0, vec![0x6b; 32])],
+            ..Default::default()
+        };
+        let expected = json!(encode_post_quantum_lookup(
+            Network::ZcashRegtest,
+            1,
+            &[0x5a; 32]
+        ));
+
+        let row = displaced_block_json(Network::ZcashRegtest, &block, Some(&canonical))?;
+        assert_eq!(row["minerAddress"], expected);
+        assert_eq!(
+            row["canonicalBlock"]["minerAddress"],
+            json!(cipherscan_transparent_address(
+                Network::ZcashRegtest,
+                &p2pkh_script(0x24)
+            ))
+        );
+        let page = displaced_block_page_json(
+            Network::ZcashRegtest,
+            &explorer::DisplacedBlockDetailResponse {
+                block: Some(block),
+                current_canonical_block: Some(canonical),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(page["miner_address"], expected);
         Ok(())
     }
 
@@ -17645,8 +18370,8 @@ mod tests {
                         value_zat: 137_500_000,
                         script_pub_key,
                     }],
-                    post_quantum_outputs: Vec::new(),
                     has_shielded_outputs: Some(false),
+                    post_quantum_outputs: Vec::new(),
                 }),
             },
         )?;
@@ -17821,7 +18546,7 @@ mod tests {
             max_zip317_conventional_fee_zat: 25_000,
         };
 
-        let fees = network_fees_json(&summary, 100, 355);
+        let fees = network_fees_json(Network::ZcashMainnet, &summary, 100, 355);
 
         assert_eq!(fees["success"], json!(true));
         assert_eq!(fees["fees"]["low"], json!(0.000_1));
@@ -17856,6 +18581,15 @@ mod tests {
             fees["observedZip317"]["source"],
             json!(CIPHERSCAN_ADAPTER_SOURCE)
         );
+
+        // From the Mainnet fee reduction height the marginal fee is 1,000
+        // zatoshis per logical action.
+        let reduced = network_fees_json(Network::ZcashMainnet, &summary, 3_589_744, 3_589_999);
+        assert_eq!(reduced["zip317"]["marginalFee"], json!(1_000));
+        assert_eq!(reduced["zip317"]["p2pkhStandardFee"], json!(2_000));
+        assert_eq!(reduced["fees"]["low"], json!(0.000_02));
+        assert_eq!(reduced["fees"]["standard"], json!(0.000_03));
+        assert_eq!(reduced["fees"]["high"], json!(0.000_05));
     }
 
     #[test]
@@ -18461,6 +19195,15 @@ mod tests {
             response["addresses"][1]["address"],
             json!("t29qubbGSKwqZBeexC4uKjncdKSn8Pv3s6v")
         );
+        assert_eq!(
+            response["addresses"][2]["address"],
+            json!(encode_post_quantum_lookup(
+                Network::ZcashTestnet,
+                1,
+                &[0x5a; 32]
+            ))
+        );
+        assert_eq!(response["addresses"][2]["balance"], json!(0.4));
         for field in ["label", "category", "description", "logoUrl"] {
             assert_eq!(response["addresses"][0][field], Value::Null);
         }
@@ -18568,9 +19311,36 @@ mod tests {
         assert!(matches!(
             rich_list_json(Network::ZcashTestnet, 100, 0, &ranking),
             Err(CipherscanRestError::InvalidUpstreamField(
-                "transparent_address_ranking.entries.script_pub_key"
+                "transparent_address_ranking.entries.lock"
             ))
         ));
+    }
+
+    /// A ranked post-quantum key whose lock format has no lookup string keeps
+    /// its row with a null address, and the page says why.
+    #[test]
+    fn rich_list_shows_an_unnamed_post_quantum_key_without_an_address()
+    -> Result<(), CipherscanRestError> {
+        let mut ranking = complete_rich_list_ranking();
+        let unnamed = wallet::PostQuantumLock {
+            format: 1,
+            ..post_quantum_lock()
+        };
+        ranking.entries[2].lock =
+            Some(explorer::transparent_address_ranking_entry::Lock::PostQuantum(unnamed));
+
+        let response = rich_list_json(Network::ZcashTestnet, 100, 100, &ranking)?;
+
+        assert_eq!(response["addresses"][2]["rank"], json!(103));
+        assert_eq!(response["addresses"][2]["address"], Value::Null);
+        assert_eq!(response["addresses"][2]["balance"], json!(0.4));
+        assert!(response["addresses"][0]["address"].is_string());
+        assert_eq!(response["degraded"], json!(true));
+        assert_eq!(
+            response["unavailable"],
+            json!([UNNAMED_RANKED_POST_QUANTUM_KEY])
+        );
+        Ok(())
     }
 
     fn rich_list_freshness(visible_tip_height: u32) -> explorer::ExplorerFreshness {
@@ -18624,6 +19394,20 @@ mod tests {
                     first_seen_unix_seconds: Some(1_700_000_150),
                     last_seen_unix_seconds: Some(1_700_000_225),
                 },
+                explorer::TransparentAddressRankingEntry {
+                    rank: 103,
+                    lock: Some(
+                        explorer::transparent_address_ranking_entry::Lock::PostQuantum(
+                            post_quantum_lock(),
+                        ),
+                    ),
+                    balance_zat: 40_000_000,
+                    total_received_zat: Some(40_000_000),
+                    total_sent_zat: Some(0),
+                    distinct_transaction_count: Some(1),
+                    first_seen_unix_seconds: Some(1_700_000_300),
+                    last_seen_unix_seconds: Some(1_700_000_300),
+                },
             ],
             positive_address_count: 250,
             total_positive_balance_zat: 8_000_000_000_000_000,
@@ -18639,12 +19423,17 @@ mod tests {
                 explorer::TransparentAddressScriptTypeSummary {
                     script_type: explorer::TransparentScriptType::P2pkh as i32,
                     positive_address_count: 200,
-                    total_positive_balance_zat: 6_000_000_000_000_000,
+                    total_positive_balance_zat: 5_500_000_000_000_000,
                 },
                 explorer::TransparentAddressScriptTypeSummary {
                     script_type: explorer::TransparentScriptType::P2sh as i32,
-                    positive_address_count: 50,
+                    positive_address_count: 40,
                     total_positive_balance_zat: 2_000_000_000_000_000,
+                },
+                explorer::TransparentAddressScriptTypeSummary {
+                    script_type: explorer::TransparentScriptType::PostQuantum as i32,
+                    positive_address_count: 10,
+                    total_positive_balance_zat: 500_000_000_000_000,
                 },
             ],
         }
@@ -18675,14 +19464,21 @@ mod tests {
         assert_eq!(response["addressTypes"][0]["addressCount"], json!(200));
         assert_eq!(
             response["addressTypes"][0]["totalBalance"],
-            json!(60_000_000.0)
+            json!(55_000_000.0)
         );
         assert_eq!(response["addressTypes"][1]["type"], json!("P2SH"));
-        assert_eq!(response["addressTypes"][1]["addressCount"], json!(50));
+        assert_eq!(response["addressTypes"][1]["addressCount"], json!(40));
         assert_eq!(
             response["addressTypes"][1]["totalBalance"],
             json!(20_000_000.0)
         );
+        assert_eq!(response["addressTypes"][2]["type"], json!("PostQuantum"));
+        assert_eq!(response["addressTypes"][2]["addressCount"], json!(10));
+        assert_eq!(
+            response["addressTypes"][2]["totalBalance"],
+            json!(5_000_000.0)
+        );
+        assert_eq!(response["addressTypes"].as_array().map(Vec::len), Some(3));
         assert_eq!(response["categories"][0]["category"], json!("unlabeled"));
         assert_eq!(response["categories"][0]["addressCount"], json!(250));
         assert_eq!(response["coverage"]["balanceComplete"], json!(true));
@@ -18703,6 +19499,24 @@ mod tests {
     fn transparent_supply_breakdown_rejects_inconsistent_script_totals() {
         let mut ranking = complete_rich_list_ranking();
         ranking.script_type_summaries[0].positive_address_count = 199;
+        let value_pools = explorer::ValuePoolSummaryResponse::default();
+
+        assert!(matches!(
+            transparent_supply_breakdown_json(Network::ZcashTestnet, &ranking, &value_pools),
+            Err(CipherscanRestError::InvalidUpstreamField(
+                "transparent_address_ranking.script_type_summaries"
+            ))
+        ));
+    }
+
+    /// The ranking counts post-quantum keys in its totals, so a breakdown
+    /// without their summary cannot account for every ranked balance.
+    #[test]
+    fn transparent_supply_breakdown_requires_the_post_quantum_summary() {
+        let mut ranking = complete_rich_list_ranking();
+        ranking.script_type_summaries.retain(|summary| {
+            summary.script_type != explorer::TransparentScriptType::PostQuantum as i32
+        });
         let value_pools = explorer::ValuePoolSummaryResponse::default();
 
         assert!(matches!(
@@ -20377,6 +21191,7 @@ mod tests {
             block_time_unix_seconds: 1_783_697_187,
             pool: ValuePoolFlowPool::Sapling,
             transparent_addresses: vec!["tmFU5Ak942B7SciQpZCh3xH76QV3UmJgnDd".to_owned()],
+            omits_post_quantum_inputs: false,
         };
         let response = transaction_linkability_unavailable_json(
             SAMPLE_TRANSACTION_ID,
@@ -20441,6 +21256,7 @@ mod tests {
             block_time_unix_seconds: 1_783_697_187,
             pool: ValuePoolFlowPool::Sapling,
             transparent_addresses: vec!["tmFU5Ak942B7SciQpZCh3xH76QV3UmJgnDd".to_owned()],
+            omits_post_quantum_inputs: false,
         };
         let response = transaction_linkability_json(&source, &[]);
 
@@ -20467,6 +21283,7 @@ mod tests {
             block_time_unix_seconds: 1_000,
             pool: ValuePoolFlowPool::Sapling,
             transparent_addresses: Vec::new(),
+            omits_post_quantum_inputs: false,
         };
         let events = vec![
             explorer::ValuePoolFlowEvent {
@@ -21476,5 +22293,393 @@ mod tests {
         assert_eq!(row["chainValue"], Value::Null);
         assert_eq!(row["chainValueZat"], Value::Null);
         assert_eq!(row["monitored"], json!(false));
+    }
+
+    fn version_7_facts(
+        transparent_input_count: u32,
+        transparent_output_count: u32,
+    ) -> explorer::TransactionPublicFacts {
+        explorer::TransactionPublicFacts {
+            transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
+            version: Some(explorer::TransactionVersion {
+                kind: explorer::TransactionVersionKind::V7 as i32,
+                effective_version: 7,
+                version_group_id: None,
+            }),
+            privacy_shape: explorer::PrivacyShape::TransparentOnly as i32,
+            counts: Some(explorer::TransactionComponentCounts {
+                transparent_input_count,
+                transparent_output_count,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn version_7_detail_json(
+        facts: &explorer::TransactionPublicFacts,
+        response: &explorer::TransactionDetailResponse,
+    ) -> Value {
+        transaction_detail_json(CipherscanTransactionDetailJsonInput {
+            network: Network::ZcashTestnet,
+            facts,
+            location: None,
+            response,
+            conventional_fee_advertised: true,
+            coinbase_total_output_zat: None,
+            coinbase_miner_fields: None,
+        })
+    }
+
+    fn unavailable_reasons(transaction: &Value) -> Vec<String> {
+        transaction["zinderUnavailable"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn post_quantum_lock() -> wallet::PostQuantumLock {
+        wallet::PostQuantumLock {
+            format: 0,
+            scheme: 1,
+            commitment: vec![0x5a; 32],
+        }
+    }
+
+    #[test]
+    fn a_version_7_detail_lists_and_totals_its_post_quantum_output() {
+        let script_pub_key = [0x51];
+        let mut response = canonical_spent_transaction_detail_response(&script_pub_key);
+        let facts = version_7_facts(1, 2);
+        // The count names a post-quantum output the detail does not list.
+        assert!(matches!(
+            validate_transaction_detail_outputs(&facts, &response),
+            Err(CipherscanRestError::InvalidUpstreamField(
+                "transparent_outputs"
+            ))
+        ));
+        response.post_quantum_outputs = vec![explorer::PostQuantumOutput {
+            output_index: 1,
+            value_zat: 50_000_000,
+            lock: Some(post_quantum_lock()),
+            spent_by: None,
+        }];
+
+        assert!(validate_transaction_detail_outputs(&facts, &response).is_ok());
+        let transaction = version_7_detail_json(&facts, &response);
+
+        assert_eq!(transaction["totalOutput"], json!(1.75));
+        assert_eq!(transaction["totalInput"], json!(2.0));
+        assert_eq!(transaction["outputCount"], json!(2));
+        let output = &transaction["outputs"][1];
+        assert_eq!(output["vout_index"], json!(1));
+        assert_eq!(output["value"], json!("50000000"));
+        assert_eq!(output["script_pubkey"], Value::Null);
+        assert_eq!(
+            output["address"],
+            json!(encode_post_quantum_lookup(
+                Network::ZcashTestnet,
+                1,
+                &[0x5a; 32]
+            ))
+        );
+        assert_eq!(output["post_quantum"], json!(true));
+        assert!(
+            unavailable_reasons(&transaction)
+                .iter()
+                .all(|reason| !reason.contains("post-quantum"))
+        );
+    }
+
+    #[test]
+    fn a_detail_refuses_a_post_quantum_output_out_of_place_or_without_its_lock() {
+        let script_pub_key = [0x51];
+        let mut response = canonical_spent_transaction_detail_response(&script_pub_key);
+        let facts = version_7_facts(1, 2);
+        let output = explorer::PostQuantumOutput {
+            output_index: 0,
+            value_zat: 50_000_000,
+            lock: Some(post_quantum_lock()),
+            spent_by: None,
+        };
+        response.post_quantum_outputs = vec![output.clone()];
+        assert!(matches!(
+            validate_transaction_detail_outputs(&facts, &response),
+            Err(CipherscanRestError::InvalidUpstreamField(
+                "post_quantum_outputs.output_index"
+            ))
+        ));
+        response.post_quantum_outputs = vec![explorer::PostQuantumOutput {
+            output_index: 1,
+            lock: None,
+            ..output
+        }];
+        assert!(matches!(
+            validate_transaction_detail_outputs(&facts, &response),
+            Err(CipherscanRestError::MissingUpstreamField(
+                "post_quantum_outputs.lock"
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_post_quantum_spend_counts_toward_the_input_total() {
+        let script_pub_key = [0x51];
+        let mut response = canonical_spent_transaction_detail_response(&script_pub_key);
+        response.transparent_inputs.clear();
+        response.post_quantum_inputs = vec![explorer::PostQuantumInput {
+            input_index: 0,
+            spent_outpoint: Some(wallet::OutPoint {
+                transaction_id: "ab".repeat(32),
+                output_index: 7,
+            }),
+            value_zat: Some(130_000_000),
+        }];
+        let facts = version_7_facts(1, 1);
+
+        assert!(validate_transaction_detail_outputs(&facts, &response).is_ok());
+        let transaction = version_7_detail_json(&facts, &response);
+
+        assert_eq!(transaction["totalInput"], json!(1.3));
+        assert_eq!(transaction["totalOutput"], json!(1.25));
+        let input = &transaction["inputs"][0];
+        assert_eq!(input["vout_index"], json!(0));
+        assert_eq!(input["value"], json!("130000000"));
+        assert_eq!(input["prev_vout"], json!(7));
+        assert_eq!(input["post_quantum"], json!(true));
+        let reasons = unavailable_reasons(&transaction);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("spent lock is not resolved"))
+        );
+        assert!(
+            reasons
+                .iter()
+                .all(|reason| !reason.contains("no canonical facts artifact"))
+        );
+    }
+
+    #[test]
+    fn block_rows_list_post_quantum_parts_with_their_values() {
+        let script_pub_key = vec![0x51];
+        let transaction = explorer::BlockTransaction {
+            transaction_index: 1,
+            transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
+            public_facts: Some(version_7_facts(2, 2)),
+            transparent_outputs: vec![wallet::TransparentOutput {
+                value_zat: 1_000,
+                script_pub_key: script_pub_key.clone(),
+            }],
+            transparent_inputs: vec![explorer::TransparentInput {
+                input_index: 0,
+                spent_outpoint: Some(wallet::OutPoint {
+                    transaction_id: "ab".repeat(32),
+                    output_index: 0,
+                }),
+                value_zat: Some(2_000),
+                script_pub_key: Some(script_pub_key),
+            }],
+            post_quantum_outputs: vec![explorer::PostQuantumOutput {
+                output_index: 1,
+                value_zat: 500,
+                lock: Some(post_quantum_lock()),
+                spent_by: None,
+            }],
+            post_quantum_inputs: vec![explorer::PostQuantumInput {
+                input_index: 0,
+                spent_outpoint: Some(wallet::OutPoint {
+                    transaction_id: "ab".repeat(32),
+                    output_index: 1,
+                }),
+                value_zat: Some(300),
+            }],
+        };
+
+        let rows = cipherscan_block_transaction_rows(Network::ZcashRegtest, &[transaction], 125, 0);
+
+        let row = &rows.rows[0];
+        assert_eq!(row["inputs"][0]["value"], json!(2_000));
+        assert_eq!(row["inputs"][1]["value"], json!(300));
+        assert_eq!(row["inputs"][1]["vout_index"], json!(1));
+        assert_eq!(row["inputs"][1]["post_quantum"], json!(true));
+        assert_eq!(row["outputs"][1]["vout_index"], json!(1));
+        assert_eq!(row["outputs"][1]["value"], json!("500"));
+        assert_eq!(
+            row["outputs"][1]["address"],
+            json!(encode_post_quantum_lookup(
+                Network::ZcashRegtest,
+                1,
+                &[0x5a; 32]
+            ))
+        );
+        assert!(
+            rows.unavailable
+                .iter()
+                .all(|reason| !reason.contains("withheld"))
+        );
+    }
+
+    /// A post-quantum output whose lock format has no lookup string.
+    fn unnamed_post_quantum_output(output_index: u32) -> explorer::PostQuantumOutput {
+        explorer::PostQuantumOutput {
+            output_index,
+            value_zat: 700,
+            lock: Some(wallet::PostQuantumLock {
+                format: 1,
+                ..post_quantum_lock()
+            }),
+            spent_by: None,
+        }
+    }
+
+    fn has_unavailable_reason(transaction: &Value, expected: &str) -> bool {
+        unavailable_reasons(transaction)
+            .iter()
+            .any(|reason| reason == expected)
+    }
+
+    #[test]
+    fn every_transaction_surface_shows_an_unnamed_post_quantum_output_without_an_address() {
+        let script_pub_key = [0x51];
+        let mut response = canonical_spent_transaction_detail_response(&script_pub_key);
+        response.post_quantum_outputs = vec![unnamed_post_quantum_output(1)];
+        let facts = version_7_facts(1, 2);
+        let mempool = wallet::MempoolEntry {
+            raw_transaction_bytes: vec![0, 1],
+            first_seen_unix_millis: 1_700_000_000_000,
+            ..Default::default()
+        };
+        let block_transaction = explorer::BlockTransaction {
+            transaction_index: 1,
+            transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
+            public_facts: Some(version_7_facts(0, 2)),
+            transparent_outputs: vec![wallet::TransparentOutput {
+                value_zat: 1_000,
+                script_pub_key: script_pub_key.to_vec(),
+            }],
+            post_quantum_outputs: vec![unnamed_post_quantum_output(1)],
+            ..Default::default()
+        };
+
+        let detail = version_7_detail_json(&facts, &response);
+        let pending = mempool_transaction_json(Network::ZcashTestnet, &facts, &mempool, &response);
+        let block_rows =
+            cipherscan_block_transaction_rows(Network::ZcashTestnet, &[block_transaction], 125, 0);
+
+        for transaction in [&detail, &pending, &block_rows.rows[0]] {
+            assert_eq!(transaction["outputs"][1]["address"], Value::Null);
+            assert_eq!(transaction["outputs"][1]["post_quantum"], json!(true));
+            assert!(
+                has_unavailable_reason(transaction, UNNAMED_POST_QUANTUM_LOCK),
+                "{transaction}"
+            );
+        }
+
+        response.post_quantum_outputs[0].lock = Some(post_quantum_lock());
+        let pending = mempool_transaction_json(Network::ZcashTestnet, &facts, &mempool, &response);
+        assert!(pending["outputs"][1]["address"].is_string());
+        assert!(!has_unavailable_reason(&pending, UNNAMED_POST_QUANTUM_LOCK));
+    }
+
+    fn shielding_flow(omits_post_quantum_inputs: bool) -> CipherscanLinkabilityFlow {
+        CipherscanLinkabilityFlow {
+            transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
+            direction: ValuePoolFlowDirection::Shield,
+            amount_zat: 1_124_945_000,
+            block_height: 125,
+            block_time_unix_seconds: 1_783_697_187,
+            pool: ValuePoolFlowPool::Orchard,
+            transparent_addresses: Vec::new(),
+            omits_post_quantum_inputs,
+        }
+    }
+
+    #[test]
+    fn linkability_states_that_it_leaves_out_post_quantum_inputs() {
+        let mut detail = canonical_spent_transaction_detail_response(&[0x51]);
+        detail.post_quantum_inputs = vec![explorer::PostQuantumInput {
+            input_index: 0,
+            spent_outpoint: Some(wallet::OutPoint {
+                transaction_id: "ab".repeat(32),
+                output_index: 1,
+            }),
+            value_zat: Some(300),
+        }];
+        assert!(linkability_omits_post_quantum_inputs(
+            ValuePoolFlowDirection::Shield,
+            &detail
+        ));
+        assert!(!linkability_omits_post_quantum_inputs(
+            ValuePoolFlowDirection::Deshield,
+            &detail
+        ));
+        detail.post_quantum_inputs.clear();
+        assert!(!linkability_omits_post_quantum_inputs(
+            ValuePoolFlowDirection::Shield,
+            &detail
+        ));
+
+        let available = transaction_linkability_json(&shielding_flow(true), &[]);
+        assert_eq!(available["success"], json!(true));
+        assert_eq!(available["degraded"], json!(true));
+        assert_eq!(
+            available["unavailable"],
+            json!([LINKABILITY_POST_QUANTUM_INPUTS_UNLISTED])
+        );
+        let complete = transaction_linkability_json(&shielding_flow(false), &[]);
+        assert!(complete.get("degraded").is_none());
+
+        let truncated = transaction_linkability_unavailable_json(
+            SAMPLE_TRANSACTION_ID,
+            Some(&shielding_flow(true)),
+            true,
+            "The bounded value-pool flow range is incomplete or truncated.",
+        );
+        assert_eq!(
+            truncated["unavailable"][1],
+            json!(LINKABILITY_POST_QUANTUM_INPUTS_UNLISTED)
+        );
+    }
+
+    #[test]
+    fn version_7_coinbase_miner_data_decodes_from_its_coinbase_bundle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain = zinder_testkit::Nu8RegtestChain::load()?;
+        for height in 116..=120 {
+            let height = BlockHeight::new(height);
+            assert!(
+                chain
+                    .oracles(height)
+                    .iter()
+                    .all(|oracle| oracle.is_coinbase)
+            );
+            let coinbase = chain.transaction_bytes(height, 0)?;
+            let miner_fields = decode_cipherscan_coinbase_miner_fields(&coinbase)?;
+            assert_eq!(
+                miner_fields.miner_data_hex.len(),
+                2 * miner_fields.miner_data_text.chars().count()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_7_coinbase_without_a_coinbase_input_still_shields_from_the_transparent_side() {
+        let coinbase = |transparent_input_count| explorer::TransactionHistoryEntry {
+            is_coinbase: true,
+            component_counts: Some(explorer::TransactionComponentCounts {
+                transparent_input_count,
+                orchard_action_count: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(shielded_flow_type(&coinbase(1)), "shield");
+        assert_eq!(shielded_flow_type(&coinbase(0)), "shield");
     }
 }
