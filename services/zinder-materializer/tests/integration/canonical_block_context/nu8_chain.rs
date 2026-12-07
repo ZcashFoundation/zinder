@@ -83,11 +83,18 @@ async fn every_nu8_block_hydrates_alone_and_within_the_whole_chain() -> Result<(
             BlockHeightRange::inclusive(height, height),
         )?;
         let context = alone.get(&height).ok_or("the block must hydrate")?;
-        for (outpoint, spend) in context
+        let block_spends = context
             .transparent_spends()
-            .ok_or("the block must carry hydrated spends")?
-            .iter()
-        {
+            .ok_or("the block must carry hydrated spends")?;
+        for outpoint in chain.oracles(height).iter().flat_map(|oracle| {
+            oracle
+                .script_inputs
+                .iter()
+                .chain(&oracle.post_quantum_inputs)
+        }) {
+            let spend = block_spends
+                .get(outpoint)
+                .ok_or("a block hydrated alone must resolve every input it spends")?;
             assert_eq!(whole_spends.get(outpoint), Some(spend));
         }
         assert_eq!(context.transactions.len(), chain.oracles(height).len());
