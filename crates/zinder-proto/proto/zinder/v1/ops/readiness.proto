@@ -275,11 +275,12 @@ message UpgradeNotDecodableDetail {
   // Height of the first block the writer cannot decode. The writer's store
   // ends at the block below it.
   uint32 height = 1;
-  // Consensus branch ID the node's upgrade schedule activates at `height`,
-  // which this build does not know.
+  // Consensus branch ID the node's upgrade schedule activates at `height`.
+  // This build does not know it, unless `transaction_version` is 7: a
+  // version 7 draft this build does not decode, under a branch it knows.
   uint32 consensus_branch_id = 2;
   // Transaction version the refused transaction uses, when the decoder
-  // refused its version rather than its consensus branch.
+  // refused its format rather than its consensus branch.
   optional uint32 transaction_version = 3;
 }
 

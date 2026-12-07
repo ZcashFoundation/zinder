@@ -16,6 +16,13 @@
 //! consensus branch this build does not decode, and a refused consensus
 //! branch must be that same branch. Every other refusal, a corrupt block or a
 //! node bug included, keeps failing the writer.
+//!
+//! A refused transaction format under a branch this build decodes holds the
+//! writer too, when that branch admits the format's version. ZIP 248 has not
+//! fixed the version 7 version group ID, so a node can mine version 7 under
+//! NU8 in a draft this build does not decode. No upgrade table names such a
+//! hold, so the writer reads the refused block again on each recheck, and
+//! only a commit at or above it ends the hold.
 
 use std::{sync::Arc, time::Duration};
 
@@ -28,7 +35,7 @@ use zinder_runtime::{
 };
 use zinder_source::{
     NodeSource, SourceError,
-    decode::{NewerProtocol, decodes_consensus_branch},
+    decode::{NewerProtocol, admits_transaction_version, decodes_consensus_branch},
 };
 
 use crate::{
@@ -193,8 +200,8 @@ pub(crate) struct UndecodableUpgrade {
     pub(crate) height: BlockHeight,
     /// Consensus branch the upgrade schedule activates at `height`.
     pub(crate) consensus_branch_id: ConsensusBranchId,
-    /// Transaction version the decoder refused, when it refused a version
-    /// rather than a consensus branch.
+    /// Transaction version the decoder refused, when it refused a
+    /// transaction format rather than a consensus branch.
     pub(crate) transaction_version: Option<u32>,
     /// Why the writer cannot decode the block.
     pub(crate) reason: String,
@@ -223,6 +230,13 @@ impl UndecodableUpgrade {
             consensus_branch_id: self.consensus_branch_id.value(),
             transaction_version: self.transaction_version,
         }
+    }
+
+    /// Whether an upgrade table names this hold: whether the branch active at
+    /// its height is one this build does not decode. A hold under a branch
+    /// this build decodes stands on a refused transaction format instead.
+    pub(crate) fn named_by_schedule(&self) -> bool {
+        !decodes_consensus_branch(self.consensus_branch_id.value())
     }
 
     fn names_same_block(&self, other: &Self) -> bool {
@@ -282,9 +296,11 @@ where
 
 /// Returns the undecodable upgrade at `height` that `activations` explains.
 ///
-/// `activations` must activate a consensus branch this build does not
-/// decode at `height`, and the refusal must name that branch or a
-/// transaction version newer than this build decodes.
+/// When `activations` activates a consensus branch this build does not
+/// decode at `height`, the refusal must name that branch or a transaction
+/// format this build does not decode. Under a branch this build decodes, the
+/// refusal must name a transaction format whose version that branch admits,
+/// such as version 7 under NU8 in a draft this build does not decode.
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "NewerProtocol is non_exhaustive in zinder-source; a kind this crate does not know is never corroborated"
@@ -296,13 +312,21 @@ fn corroborate(
     error: &CanonicalFollowError,
 ) -> Option<UndecodableUpgrade> {
     let active = activations.active_at(height)?.branch_id;
-    if decodes_consensus_branch(active.value()) {
-        return None;
-    }
-    let transaction_version = match newer_protocol {
-        NewerProtocol::ConsensusBranch { branch_id } if branch_id == active.value() => None,
-        NewerProtocol::TransactionVersion { version, .. } => Some(version),
-        _ => return None,
+    let transaction_version = if decodes_consensus_branch(active.value()) {
+        match newer_protocol {
+            NewerProtocol::TransactionVersion { version, .. }
+                if admits_transaction_version(active.value(), version) =>
+            {
+                Some(version)
+            }
+            _ => return None,
+        }
+    } else {
+        match newer_protocol {
+            NewerProtocol::ConsensusBranch { branch_id } if branch_id == active.value() => None,
+            NewerProtocol::TransactionVersion { version, .. } => Some(version),
+            _ => return None,
+        }
     };
     Some(UndecodableUpgrade {
         height,
@@ -380,18 +404,35 @@ impl UpgradePark {
     /// read in this run names yet, such as one an earlier writer recorded,
     /// still keeps the writer below it. At the same height `boundary` names
     /// the branch, because the tables are the newer observation.
+    ///
+    /// A hold on a refused transaction format never bounds the writer here,
+    /// so the writer reads the refused block again on each recheck.
     pub(crate) fn bound(
         &self,
         boundary: Option<UndecodableActivation>,
     ) -> Option<UndecodableActivation> {
-        let held = self.holding.as_ref().map(|held| UndecodableActivation {
-            height: held.height,
-            consensus_branch_id: held.consensus_branch_id,
-        });
-        match (boundary, held) {
-            (Some(boundary), Some(held)) if held.height < boundary.height => Some(held),
-            (boundary, held) => boundary.or(held),
-        }
+        lower_boundary(
+            boundary,
+            self.holding
+                .as_ref()
+                .filter(|held| held.named_by_schedule()),
+        )
+    }
+
+    /// The boundary below which a replacement stops: `boundary`, or the
+    /// block a hold on a refused transaction format stands on when it is
+    /// lower, so the writer follows a node branch that carries that block
+    /// only up to the block below it.
+    pub(crate) fn replacement_bound(
+        &self,
+        boundary: Option<UndecodableActivation>,
+    ) -> Option<UndecodableActivation> {
+        lower_boundary(
+            boundary,
+            self.holding
+                .as_ref()
+                .filter(|held| !held.named_by_schedule()),
+        )
     }
 
     /// Ends the hold once the writer has read the node's table in this run
@@ -399,14 +440,20 @@ impl UpgradePark {
     /// branch at or below the held height. Returns whether it ended.
     ///
     /// Without a node table read in this run, nothing establishes that the
-    /// held height became decodable, so the hold stays.
+    /// held height became decodable, so the hold stays. No table names a
+    /// hold on a refused transaction format, so this never ends one.
     pub(crate) fn release_unless_scheduled(
         &mut self,
         schedules: &UpgradeSchedules,
         readiness: &ComposedReadiness,
         visible_tip: BlockId,
     ) -> bool {
-        if self.holding.is_none() || !schedules.knows_node_table() {
+        if !self
+            .holding
+            .as_ref()
+            .is_some_and(UndecodableUpgrade::named_by_schedule)
+            || !schedules.knows_node_table()
+        {
             return false;
         }
         let boundary = schedules.boundary();
@@ -473,8 +520,26 @@ impl UpgradePark {
     }
 }
 
+/// The lower of `boundary` and the height `held` stands on. At the same
+/// height `boundary` names the branch.
+fn lower_boundary(
+    boundary: Option<UndecodableActivation>,
+    held: Option<&UndecodableUpgrade>,
+) -> Option<UndecodableActivation> {
+    let held = held.map(|held| UndecodableActivation {
+        height: held.height,
+        consensus_branch_id: held.consensus_branch_id,
+    });
+    match (boundary, held) {
+        (Some(boundary), Some(held)) if held.height < boundary.height => Some(held),
+        (boundary, held) => boundary.or(held),
+    }
+}
+
 fn log_hold(upgrade: &UndecodableUpgrade, visible_tip: BlockId) {
-    if visible_tip.height >= upgrade.height {
+    // A refused format can sit below the visible tip only on a node branch
+    // the store does not hold, so the store is not past it.
+    if visible_tip.height >= upgrade.height && upgrade.named_by_schedule() {
         tracing::error!(
             target: "zinder::ingest",
             event = "canonical_store_past_undecodable_upgrade",
@@ -494,7 +559,7 @@ fn log_hold(upgrade: &UndecodableUpgrade, visible_tip: BlockId) {
         transaction_version = ?upgrade.transaction_version,
         visible_tip_height = visible_tip.height.value(),
         reason = %upgrade.reason,
-        "canonical writer holds at the last block it decodes: a network upgrade activates a consensus branch this Zinder release cannot decode. Upgrade Zinder to a release that supports it"
+        "canonical writer holds below a block that uses a network upgrade this Zinder release cannot decode: a consensus branch it does not know, or a transaction format it does not decode. Upgrade Zinder to a release that supports it"
     );
 }
 
@@ -610,14 +675,21 @@ mod tests {
             classify(&refusal(unknown_branch(UNKNOWN_BRANCH)), &nu8_active),
             None
         );
-        // Version 7 is decodable, so a version 7 refusal names no newer
-        // protocol, even under an unknown active branch.
-        let version_seven = refusal(DecodeError::UnsupportedTransactionFormat {
-            header: 0x8000_0007,
-            version_group_id: Some(0x1234_5678),
-            reason: "version 7".to_owned(),
-        });
-        assert_eq!(classify(&version_seven, &unknown_active), None);
+        // Version 7 refused under the version group ID this build decodes is
+        // malformed, not newer, even under an unknown active branch.
+        assert_eq!(
+            classify(&version_seven(DECODED_VERSION_7_GROUP), &unknown_active),
+            None
+        );
+        // Another version 7 draft under a decodable branch that does not
+        // admit version 7.
+        let nu7_active = activations(&[(SAPLING_BRANCH, 1), (NU7_BRANCH, 10)])?;
+        for version_group_id in OTHER_VERSION_7_GROUPS {
+            assert_eq!(
+                classify(&version_seven(version_group_id), &nu7_active),
+                None
+            );
+        }
         // Malformed bytes never park, whatever the schedule says.
         let malformed = refusal(DecodeError::Malformed {
             reason: "truncated".to_owned(),
@@ -647,6 +719,108 @@ mod tests {
                 transaction_version: Some(8),
             }
         );
+        Ok(())
+    }
+
+    /// Version 7 under a version group ID this build does not decode parks
+    /// where NU8, which admits version 7, is active, naming the version and
+    /// the version group ID. No upgrade table names such a hold.
+    #[test]
+    fn another_version_7_draft_under_nu8_parks() -> Result<(), String> {
+        let schedule = activations(&[(NU7_BRANCH, 1), (NU8_BRANCH, 10)])?;
+        for (version_group_id, hex) in OTHER_VERSION_7_GROUPS
+            .into_iter()
+            .zip(["8787a320", "6e755f38"])
+        {
+            let upgrade = classify(&version_seven(version_group_id), &schedule)
+                .ok_or("another version 7 draft under NU8 must park")?;
+            assert_eq!(
+                upgrade.detail(),
+                UpgradeNotDecodableDetail {
+                    height: 10,
+                    consensus_branch_id: NU8_BRANCH,
+                    transaction_version: Some(7),
+                }
+            );
+            assert!(!upgrade.named_by_schedule());
+            assert!(
+                upgrade
+                    .reason
+                    .contains(&format!("transaction version 7, version group ID {hex}")),
+                "{}",
+                upgrade.reason
+            );
+        }
+        // Under a branch this build does not decode, the schedule names it.
+        let unknown_active = activations(&[(NU8_BRANCH, 1), (UNKNOWN_BRANCH, 10)])?;
+        let upgrade = classify(&version_seven(0x8787_A320), &unknown_active)
+            .ok_or("a version 7 draft under an unknown active branch must park")?;
+        assert_eq!(upgrade.transaction_version, Some(7));
+        assert!(upgrade.named_by_schedule());
+        Ok(())
+    }
+
+    /// A hold on a refused transaction format bounds only replacements, and
+    /// only a commit at or above it ends it.
+    #[test]
+    fn a_format_hold_bounds_only_replacements_and_ends_only_by_a_commit() -> Result<(), String> {
+        let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+        let mut park = UpgradePark::default();
+        let format_hold = UndecodableUpgrade {
+            transaction_version: Some(7),
+            ..UndecodableUpgrade::scheduled(activation(10, NU8_BRANCH))
+        };
+        park.hold(format_hold, &readiness, tip(9));
+        assert_eq!(park.bound(None), None);
+        assert_eq!(
+            park.bound(Some(activation(12, UNKNOWN_BRANCH))),
+            Some(activation(12, UNKNOWN_BRANCH))
+        );
+        assert_eq!(
+            park.replacement_bound(None),
+            Some(activation(10, NU8_BRANCH))
+        );
+        assert_eq!(
+            park.replacement_bound(Some(activation(12, UNKNOWN_BRANCH))),
+            Some(activation(10, NU8_BRANCH))
+        );
+        assert_eq!(
+            park.replacement_bound(Some(activation(8, UNKNOWN_BRANCH))),
+            Some(activation(8, UNKNOWN_BRANCH))
+        );
+        assert_eq!(
+            park.replacement_bound(Some(activation(10, UNKNOWN_BRANCH))),
+            Some(activation(10, UNKNOWN_BRANCH))
+        );
+
+        // No table names the hold, so a table read in this run never ends it.
+        let schedules = UpgradeSchedules::new(Arc::new(activations(&[(SAPLING_BRANCH, 1)])?));
+        schedules.node.lock().current = Some(Arc::new(activations(&[
+            (SAPLING_BRANCH, 1),
+            (NU8_BRANCH, 5),
+        ])?));
+        assert!(!park.release_unless_scheduled(&schedules, &readiness, tip(9)));
+        assert_eq!(
+            readiness.writer_upgrade_park(),
+            Some(UpgradeNotDecodableDetail {
+                height: 10,
+                consensus_branch_id: NU8_BRANCH,
+                transaction_version: Some(7),
+            })
+        );
+        assert!(!park.release_after_commit(&readiness, tip(9)));
+        assert!(park.release_after_commit(&readiness, tip(10)));
+        assert_eq!(readiness.writer_upgrade_park(), None);
+        assert_eq!(park.replacement_bound(None), None);
+
+        // A scheduled hold bounds the writer, and never a replacement alone.
+        park.hold(
+            UndecodableUpgrade::scheduled(activation(10, UNKNOWN_BRANCH)),
+            &readiness,
+            tip(9),
+        );
+        assert_eq!(park.bound(None), Some(activation(10, UNKNOWN_BRANCH)));
+        assert_eq!(park.replacement_bound(None), None);
         Ok(())
     }
 
@@ -820,6 +994,22 @@ mod tests {
             ReadinessCause::Syncing { .. }
         ));
         Ok(())
+    }
+
+    /// The version 7 version group ID this build decodes.
+    const DECODED_VERSION_7_GROUP: u32 = 0xFFFF_FFF7;
+    /// Version 7 version group IDs this build does not decode: the one
+    /// zcash/zips#1519 assigns, and the one zcash/librustzcash#2271 uses.
+    const OTHER_VERSION_7_GROUPS: [u32; 2] = [0x8787_A320, 0x6E75_5F38];
+
+    /// A version 7 transaction under `version_group_id`, refused for its
+    /// format.
+    fn version_seven(version_group_id: u32) -> CanonicalFollowError {
+        refusal(DecodeError::UnsupportedTransactionFormat {
+            header: 0x8000_0007,
+            version_group_id: Some(version_group_id),
+            reason: "Unknown transaction format".to_owned(),
+        })
     }
 
     /// A version 8 transaction, the first version above every version this

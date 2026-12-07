@@ -36,6 +36,10 @@ use super::canonical_follow::{
 
 /// A consensus branch no build knows.
 pub(super) const UNKNOWN_BRANCH: u32 = 0xFFFF_FFF0;
+/// The draft NU8 consensus branch, which this build decodes.
+const NU8_BRANCH: u32 = 0x42E1_3092;
+/// The header field of an overwintered version 7 transaction.
+const VERSION_7_HEADER: u32 = 0x8000_0007;
 /// The height of the first block the node builds under [`UNKNOWN_BRANCH`].
 const UPGRADE_HEIGHT: BlockHeight = BlockHeight::new(3);
 const RECHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -58,8 +62,9 @@ async fn a_scheduled_undecodable_upgrade_holds_the_writer_below_it_until_the_sch
     let (source, store) =
         source_and_store_at_height_two(&honest, &activations, temporary.path()).await?;
     let original_fence = store.event_fence();
-    source.serve_upgrade_schedule(schedule_activating_unknown_branch(
+    source.serve_upgrade_schedule(schedule_activating(
         &activations,
+        UNKNOWN_BRANCH,
         UPGRADE_HEIGHT,
     )?);
     // The first block under the upgrade holds only transactions this build
@@ -135,8 +140,9 @@ async fn a_held_writer_keeps_reporting_its_hold_through_a_node_outage()
     let temporary = tempdir()?;
     let (source, store) =
         source_and_store_at_height_two(&honest, &activations, temporary.path()).await?;
-    source.serve_upgrade_schedule(schedule_activating_unknown_branch(
+    source.serve_upgrade_schedule(schedule_activating(
         &activations,
+        UNKNOWN_BRANCH,
         UPGRADE_HEIGHT,
     )?);
     source.replace_chain(honest.clone(), checkpoints.clone(), UPGRADE_HEIGHT);
@@ -257,8 +263,9 @@ async fn a_reorganization_onto_an_undecodable_upgrade_replaces_up_to_the_upgrade
         source_and_store_at_upgrade_height(&original, &activations, temporary.path(), 2).await?;
     let upgrade_height = BlockHeight::new(4);
     let fork = forked_parseable_chain(&original, UPGRADE_HEIGHT.value(), 4, 37)?;
-    source.serve_upgrade_schedule(schedule_activating_unknown_branch(
+    source.serve_upgrade_schedule(schedule_activating(
         &activations,
+        UNKNOWN_BRANCH,
         upgrade_height,
     )?);
     source.replace_chain(
@@ -409,8 +416,9 @@ async fn a_reorganization_whose_first_replacement_block_is_undecodable_holds_wit
     .with_upgrade_park_recheck_interval(Duration::from_secs(3_600));
     let drive = async {
         report_once(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
-        source.serve_upgrade_schedule(schedule_activating_unknown_branch(
+        source.serve_upgrade_schedule(schedule_activating(
             &activations,
+            UNKNOWN_BRANCH,
             UPGRADE_HEIGHT,
         )?);
         source.replace_chain(
@@ -450,6 +458,173 @@ async fn a_reorganization_whose_first_replacement_block_is_undecodable_holds_wit
         (reported.height, reported.consensus_branch_id),
         (UPGRADE_HEIGHT.value(), UNKNOWN_BRANCH)
     );
+    Ok(())
+}
+
+/// A version 7 transaction in a draft this build does not decode holds the
+/// writer below its block instead of stopping it.
+///
+/// The node's NU8 chain carries the transaction under a version group ID
+/// other than the one this build decodes. The writer commits the block once
+/// the node serves one there that it decodes.
+///
+/// This build decodes only version group ID `0xFFFFFFF7`. The other two are
+/// the ID zcash/zips#1519 assigns and the one zcash/librustzcash#2271 uses.
+#[tokio::test]
+async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    for version_group_id in [0x8787_A320, 0x6E75_5F38] {
+        let activations = Arc::new(sample_regtest_upgrade_activations());
+        let honest = parseable_multi_block_chain()?;
+        let checkpoints = checkpoints_for_parseable_chain(&honest, &activations)?;
+        let temporary = tempdir()?;
+        let (source, store) =
+            source_and_store_at_height_two(&honest, &activations, temporary.path()).await?;
+        source.serve_upgrade_schedule(schedule_activating(
+            &activations,
+            NU8_BRANCH,
+            UPGRADE_HEIGHT,
+        )?);
+        source.replace_chain(
+            with_coinbase_header(
+                &honest,
+                UPGRADE_HEIGHT,
+                [VERSION_7_HEADER, version_group_id, NU8_BRANCH],
+            )?,
+            checkpoints.clone(),
+            UPGRADE_HEIGHT,
+        );
+        source.clear_calls();
+
+        let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+        let cancel = CancellationToken::new();
+        let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel))
+            .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
+        let drive = async {
+            let held = report_once(&readiness, |cause| {
+                matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
+            })
+            .await?;
+            tokio::time::sleep(RECHECK_INTERVAL * 5).await;
+            let reads_while_held = upgrade_block_reads(&source);
+            source.replace_chain(honest.clone(), checkpoints.clone(), UPGRADE_HEIGHT);
+            let resumed = report_once(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
+            Ok::<_, Box<dyn std::error::Error>>((held, reads_while_held, resumed))
+        };
+        let (driven, writer_exit) = tokio::join!(drive, follow_canonical_tip(store, follower));
+        let store = writer_exit?;
+        let (held, reads_while_held, resumed) = driven?;
+
+        assert_eq!(
+            held.cause.upgrade_not_decodable_detail(),
+            Some(UpgradeNotDecodableDetail {
+                height: UPGRADE_HEIGHT.value(),
+                consensus_branch_id: NU8_BRANCH,
+                transaction_version: Some(7),
+            }),
+            "version group ID {version_group_id:08x}"
+        );
+        assert!(held.is_ready, "readers keep serving below the held block");
+        assert_eq!(held.current_height, Some(2));
+        // The writer reads the refused block again once per recheck, never
+        // in a loop.
+        assert!(
+            (1..=8).contains(&reads_while_held),
+            "{reads_while_held} reads of the refused block"
+        );
+        assert_eq!(resumed.cause, ReadinessCause::Ready);
+        assert_eq!(readiness.writer_upgrade_park(), None);
+        assert_eq!(
+            store.event_fence().visible_tip(),
+            block_id(&honest, UPGRADE_HEIGHT.value())?
+        );
+    }
+    Ok(())
+}
+
+/// A node that reorganizes onto a branch whose block carries a version 7
+/// draft this build does not decode replaces the writer's branch up to the
+/// block below it and holds there.
+///
+/// No upgrade table names the refused block, so the hold it teaches bounds
+/// the replacement that the next recheck prepares.
+#[tokio::test]
+async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block()
+-> Result<(), Box<dyn std::error::Error>> {
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let original = parseable_multi_block_chain()?;
+    let draft_height = BlockHeight::new(4);
+    let temporary = tempdir()?;
+    let source = RecordingParseableSource::new(
+        original.clone(),
+        checkpoints_for_parseable_chain(&original, &activations)?,
+        draft_height,
+    );
+    let store = publish_parseable_store(
+        &source,
+        &original,
+        Arc::clone(&activations),
+        &temporary.path().join("canonical"),
+        2,
+        BlockHeight::new(2),
+    )
+    .await?;
+    let fork = forked_parseable_chain(&original, UPGRADE_HEIGHT.value(), 4, 43)?;
+    source.serve_upgrade_schedule(schedule_activating(&activations, NU8_BRANCH, draft_height)?);
+    source.replace_chain(
+        with_coinbase_header(
+            &fork,
+            draft_height,
+            [VERSION_7_HEADER, 0x8787_A320, NU8_BRANCH],
+        )?,
+        checkpoints_for_parseable_chain(&fork, &activations)?,
+        draft_height,
+    );
+
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let (canonical, commands) = canonical_control_channel();
+    let control = control_adapter(canonical, &readiness, temporary.path());
+    // The target lies above the node's tip, so the writer keeps following.
+    let follower = follower_to(
+        &source,
+        &activations,
+        BlockHeight::new(5),
+        (&readiness, &cancel),
+    )
+    .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
+    let drive = async {
+        let status = writer_status_once(&control, |status| {
+            status
+                .fence
+                .as_ref()
+                .is_some_and(|fence| fence.visible_tip_height == UPGRADE_HEIGHT.value())
+        })
+        .await?;
+        let held = report_once(&readiness, |cause| {
+            matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
+        })
+        .await?;
+        cancel.cancel();
+        Ok::<_, Box<dyn std::error::Error>>((held, status))
+    };
+    let (driven, writer_exit) = tokio::join!(
+        drive,
+        follow_canonical_tip_with_control(store, follower, commands),
+    );
+    let (held, status) = driven?;
+    let store = writer_exit?;
+
+    let draft_park = UpgradeNotDecodableDetail {
+        height: draft_height.value(),
+        consensus_branch_id: NU8_BRANCH,
+        transaction_version: Some(7),
+    };
+    assert_eq!(held.cause.upgrade_not_decodable_detail(), Some(draft_park));
+    assert_eq!(status.upgrade_not_decodable, Some(draft_park));
+    let replaced_tip = block_id(&fork, UPGRADE_HEIGHT.value())?;
+    assert_ne!(replaced_tip, block_id(&original, UPGRADE_HEIGHT.value())?);
+    assert_eq!(store.event_fence().visible_tip(), replaced_tip);
     Ok(())
 }
 
@@ -561,22 +736,23 @@ pub(super) fn follower_to<'a>(
     )
 }
 
-/// The node's upgrade table: `admitted`, then [`UNKNOWN_BRANCH`] activating
-/// at `height`.
-fn schedule_activating_unknown_branch(
+/// The node's upgrade table: `admitted`, then `branch_id` activating at
+/// `height`.
+fn schedule_activating(
     admitted: &NetworkUpgradeActivations,
+    branch_id: u32,
     height: BlockHeight,
 ) -> Result<NetworkUpgradeActivations, Box<dyn std::error::Error>> {
     let mut entries = admitted.activations().to_vec();
     entries.push(NetworkUpgradeActivation {
-        branch_id: ConsensusBranchId::new(UNKNOWN_BRANCH),
+        branch_id: ConsensusBranchId::new(branch_id),
         activation_height: height,
-        name: "Unknown".to_owned(),
+        name: format!("{branch_id:08x}"),
     });
     let schedule = NetworkUpgradeActivations::new(admitted.network(), entries)?;
     assert_eq!(
         schedule.consensus_branch_id_at(height),
-        ConsensusBranchId::new(UNKNOWN_BRANCH)
+        ConsensusBranchId::new(branch_id)
     );
     Ok(schedule)
 }
@@ -591,6 +767,23 @@ fn with_upgrade_block(
 ) -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn std::error::Error>> {
     const VERSION_5_HEADER: u32 = 0x8000_0005;
     const VERSION_5_GROUP_ID: u32 = 0x26A7_270A;
+    with_coinbase_header(
+        chain,
+        height,
+        [VERSION_5_HEADER, VERSION_5_GROUP_ID, branch_id],
+    )
+}
+
+/// Returns `chain` with the coinbase at `height` starting with `fields`.
+///
+/// The fields replace the coinbase's header, version group ID, and
+/// consensus branch ID, under the original block header, so the block keeps
+/// its hash and parent.
+fn with_coinbase_header(
+    chain: &BTreeMap<BlockHeight, SourceBlock>,
+    height: BlockHeight,
+    fields: [u32; 3],
+) -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn std::error::Error>> {
     let block = chain
         .get(&height)
         .ok_or("the chain must have a block at the upgrade height")?;
@@ -614,7 +807,7 @@ fn with_upgrade_block(
     if raw_block_bytes.get(coinbase_offset..coinbase_end) != Some(coinbase.as_slice()) {
         return Err("the coinbase must follow the header and transaction count".into());
     }
-    let upgrade_header: Vec<u8> = [VERSION_5_HEADER, VERSION_5_GROUP_ID, branch_id]
+    let upgrade_header: Vec<u8> = fields
         .iter()
         .flat_map(|field| field.to_le_bytes())
         .collect();

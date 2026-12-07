@@ -255,7 +255,7 @@ pub enum ReadinessCause {
         /// `height`.
         consensus_branch_id: u32,
         /// Transaction version the refused transaction uses, when the decoder
-        /// refused its version rather than its consensus branch.
+        /// refused its format rather than its consensus branch.
         #[serde(skip_serializing_if = "Option::is_none")]
         transaction_version: Option<u32>,
     },

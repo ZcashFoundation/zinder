@@ -216,6 +216,18 @@ failed read there counts as a node failure. A refusal neither table explains,
 such as a corrupt block or a node bug, stops the writer. A refused append or
 replacement leaves the store as it was, whether it holds or stops the writer.
 
+A version 7 transaction in a draft of the format this release does not decode
+holds the writer too, under a branch the release decodes. ZIP 248 has not
+fixed the version 7 version group ID, and this release decodes only
+`0xFFFFFFF7`, the draft Zakura `7.0.0-alpha.5` implements
+([decoding](node-source-boundary.md#decoding-blocks-and-transactions)). A
+refusal of version 7 under another ID holds the writer when a table
+activates, at the block's height, a branch that admits version 7, which is
+NU8. No table names such a hold, so ingest reads the held block again every
+30 seconds and follows a replacement only up to the block below it.
+`upgrade_not_decodable` names the NU8 branch and transaction version 7, and
+the `canonical_upgrade_not_decodable` reason names the version group ID.
+
 At or above a height where a table activates a branch this release cannot
 decode, ingest reads no blocks, so it cannot tell a corrupt block in the newer
 format from a valid one. Both hold the writer.
@@ -229,7 +241,8 @@ PostgreSQL writer keeps renewing its lease and records the held block in the
 `canonical_writer_park` table, in the same transaction as its lease check. The
 record outlives the writer: a writer that starts on a store with a recorded
 hold holds below it from its first iteration. Every 30 seconds ingest reads
-the node's tip and the block at its own tip again, but never the held block.
+the node's tip and the block at its own tip again, and never the held block
+unless the hold is on a version 7 draft.
 A reorganization onto a branch that leaves the visible tip replaces it with
 that branch's blocks below the held block. When that branch's first new block
 is at or above the held block, ingest holds with an unconfirmed tip, so
@@ -240,7 +253,9 @@ cause while they last, and the held block stays in writer status and in the
 PostgreSQL record. The hold ends, with `canonical_upgrade_park_released`, only
 when ingest commits a block at or above the held block, or when a node table
 it read in this run and the admitted table no longer activate an undecodable
-branch at or below it, for example after the node drops the upgrade.
+branch at or below it, for example after the node drops the upgrade. A hold
+on a version 7 draft ends only by such a commit, for example after the node
+reorganizes onto a block this release decodes.
 Restarting ingest on a release that decodes the upgrade resumes from the held
 block with no rebuild.
 

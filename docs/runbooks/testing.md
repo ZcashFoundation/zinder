@@ -145,7 +145,7 @@ kills a mutant in the crate that owns the mutated file.
 Append `--list` to the mutation command to inspect the selected functions and
 mutations. CI splits them across four shards with a 90-minute timeout per
 shard. A GitHub-hosted run took 56 minutes for 130 mutants with `--jobs 3`,
-and the selection lists 728 mutants, about 180 per shard. If a shard
+and the selection lists 739 mutants, about 185 per shard. If a shard
 approaches the timeout, increase the workflow matrix and the `--shard`
 denominator together. Use `--shard 0/4` to run one shard locally.
 
@@ -201,7 +201,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --re 'decode/zakura\.rs:.*\b(backend_for|check_transaction_rules|is_null_outpoint|admits_transaction_version|knows_consensus_branch|minimum_transaction_size|refusal|undecoded_bundle|undefined_post_quantum_pair|post_quantum_pair_offsets|transparent_sizes)\b' \
   --re 'transaction_public_facts\.rs:.*\b(logical_actions|transparent_sizes_fit_counts)\b|canonical_block_replay\.rs:.*\bcheck_format_facts\b' \
   --re 'transaction_fee\.rs:.*\b(derive_lightwalletd_compact_fee|transaction_fee_zat|TransactionFeeBasis::new|TransactionFeeBasis::fee_zat|PendingTransactionFee::fee_zat|reads_value_flow|settled_fee_zat|zip317_fee_reduction_height|zip317_marginal_fee_zat|zip317_fee_for_logical_actions_zat|zip317_conventional_fee_zat)\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
-  --re 'upgrade_park\.rs:.*\b(first_undecodable_activation|UpgradeSchedules::boundary|newer_protocol_refusal|classify_preparation_failure|corroborate|UndecodableUpgrade::detail|UpgradePark::bound|release_unless_scheduled|release_after_commit)\b' \
+  --re 'upgrade_park\.rs:.*\b(first_undecodable_activation|UpgradeSchedules::boundary|newer_protocol_refusal|classify_preparation_failure|corroborate|UndecodableUpgrade::detail|UndecodableUpgrade::named_by_schedule|UpgradePark::bound|UpgradePark::replacement_bound|lower_boundary|release_unless_scheduled|release_after_commit)\b' \
   --re 'lthash16\.rs:.*\bexpand_lthash16_element\b' \
   --re 'transparent_lock_hash\.rs:.*\b(of_script_pub_key|of_post_quantum|of_address|transparent_address_text_kind|from_lookup_error|classify_long_script_text)\b' \
   --re 'post_quantum_lookup\.rs:.*\b(has_post_quantum_lookup_prefix|parse_post_quantum_lookup|other_unified_hrps|decode_unified_hrp|post_quantum_receiver)\b' \

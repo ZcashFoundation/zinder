@@ -274,12 +274,13 @@ pub struct UpgradeNotDecodableDetail {
     /// ends at the block below it.
     #[prost(uint32, tag = "1")]
     pub height: u32,
-    /// Consensus branch ID the node's upgrade schedule activates at `height`,
-    /// which this build does not know.
+    /// Consensus branch ID the node's upgrade schedule activates at `height`.
+    /// This build does not know it, unless `transaction_version` is 7: a
+    /// version 7 draft this build does not decode, under a branch it knows.
     #[prost(uint32, tag = "2")]
     pub consensus_branch_id: u32,
     /// Transaction version the refused transaction uses, when the decoder
-    /// refused its version rather than its consensus branch.
+    /// refused its format rather than its consensus branch.
     #[prost(uint32, optional, tag = "3")]
     pub transaction_version: ::core::option::Option<u32>,
 }

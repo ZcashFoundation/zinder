@@ -921,21 +921,23 @@ async fn step_or_park_postgres_follow_iteration(
             tip_unconfirmed,
             recheck_now,
         }) => (upgrade, tip_unconfirmed, recheck_now),
-        // The refusal left the store untouched, and the corroborating table
-        // now names the upgrade, so the next iteration commits the decodable
-        // part of the node's branch below it. Any other failure, a failed
-        // node read included, goes to the caller's recovery.
-        Err(error) => (
-            classify_preparation_failure(
+        // The refusal left the store untouched. When the corroborating table
+        // now names the upgrade, the next iteration runs at once and commits
+        // the decodable part of the node's branch below it; a refused
+        // transaction format waits one recheck interval, because the next
+        // iteration reads the refused block again. Any other failure, a
+        // failed node read included, goes to the caller's recovery.
+        Err(error) => {
+            let upgrade = classify_preparation_failure(
                 error,
                 &state.upgrade_schedules,
                 nodes,
                 (config.request_timeout, cancel),
             )
-            .await?,
-            None,
-            true,
-        ),
+            .await?;
+            let recheck_now = upgrade.named_by_schedule();
+            (upgrade, None, recheck_now)
+        }
     };
     hold_postgres_upgrade_park(writer, (upgrade, tip_unconfirmed), state, readiness).await?;
     if recheck_now {
@@ -1016,6 +1018,7 @@ async fn step_postgres_follow_iteration(
     ),
 ) -> Result<PostgresStep, CanonicalFollowError> {
     let visible_tip = writer.event_fence().visible_tip();
+    let replacement_boundary = state.upgrade_park.replacement_bound(boundary);
     if let Some(boundary) = boundary.filter(|boundary| visible_tip.height >= boundary.height) {
         return hold_postgres_at_upgrade(
             writer,
@@ -1033,7 +1036,7 @@ async fn step_postgres_follow_iteration(
             writer,
             nodes,
             config,
-            (observed_tip, None, boundary),
+            (observed_tip, None, replacement_boundary),
             (state, activations, readiness, cancel, epoch_tx),
         )
         .await;
@@ -1066,7 +1069,7 @@ async fn step_postgres_follow_iteration(
             writer,
             nodes,
             config,
-            (observed_tip, Some(source_block), boundary),
+            (observed_tip, Some(source_block), replacement_boundary),
             (state, activations, readiness, cancel, epoch_tx),
         )
         .await;

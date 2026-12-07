@@ -798,7 +798,12 @@ where
                 &store,
                 tip_confirmation,
                 Box::pin(await_follow_preparation_or_mempool_change(
-                    prepare_follow_iteration(&store, &follower, retained_history_gate),
+                    prepare_follow_iteration(
+                        &store,
+                        &follower,
+                        retained_history_gate,
+                        &upgrade_park,
+                    ),
                     &mut mempool_hydration_changes,
                     follower.readiness,
                     store.event_fence().visible_tip(),
@@ -1345,6 +1350,7 @@ async fn prepare_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     gate: RetainedHistoryGate,
+    upgrade_park: &UpgradePark,
 ) -> Result<(FollowIteration, Option<tokio::time::Instant>), CanonicalFollowError>
 where
     Source: NodeSource,
@@ -1358,7 +1364,10 @@ where
         )
         .await;
     if gate == RetainedHistoryGate::NotDue {
-        return Ok((read_or_park_follow_iteration(store, follower).await?, None));
+        return Ok((
+            read_or_park_follow_iteration(store, follower, upgrade_park).await?,
+            None,
+        ));
     }
     let settled_tip = store.append_anchor()?.settled_tip();
     let sample = retained_history_sample(store, follower, settled_tip).await?;
@@ -1366,7 +1375,7 @@ where
         return Ok((FollowIteration::RetainedHistoryShortfall(shortfall), None));
     }
     Ok((
-        read_or_park_follow_iteration(store, follower).await?,
+        read_or_park_follow_iteration(store, follower, upgrade_park).await?,
         Some(sample.sampled_at),
     ))
 }
@@ -1375,17 +1384,20 @@ where
 /// upgrade this build cannot decode, which an upgrade table corroborates,
 /// into a hold.
 ///
-/// The refusal leaves the store untouched. The corroborating table now names
-/// the upgrade, so the next iteration, which runs at once, commits the
-/// decodable part of the node's branch below it and holds there.
+/// The refusal leaves the store untouched. When the corroborating table now
+/// names the upgrade, the next iteration runs at once, commits the decodable
+/// part of the node's branch below it, and holds there. A refused
+/// transaction format, which no table names, waits one recheck interval,
+/// because the next iteration reads the refused block again.
 async fn read_or_park_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
+    upgrade_park: &UpgradePark,
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
     Source: NodeSource,
 {
-    let error = match read_follow_iteration(store, follower).await {
+    let error = match read_follow_iteration(store, follower, upgrade_park).await {
         Ok(iteration) => return Ok(iteration),
         Err(error) => error,
     };
@@ -1396,12 +1408,13 @@ where
         (follower.config.request_timeout, follower.cancel),
     )
     .await?;
+    let recheck_now = upgrade.named_by_schedule();
     Ok(FollowIteration::UpgradeNotDecodable {
         upgrade,
-        // The next iteration, which runs at once, finds whether the node
-        // still holds the visible tip, as it would after any node reorg.
+        // The next iteration finds whether the node still holds the visible
+        // tip, as it would after any node reorg.
         tip_confirmation: None,
-        recheck_now: true,
+        recheck_now,
     })
 }
 
@@ -1441,6 +1454,7 @@ enum FollowIteration {
 async fn read_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
+    upgrade_park: &UpgradePark,
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
     Source: NodeSource,
@@ -1450,6 +1464,7 @@ where
     let cancel = follower.cancel;
     let network_upgrade_activations = &follower.network_upgrade_activations;
     let boundary = follower.upgrade_schedules.boundary();
+    let replacement_boundary = upgrade_park.replacement_bound(boundary);
     let anchor = store.append_anchor()?;
     let observed_tip = source_request(config.request_timeout, cancel, source.tip_id()).await?;
     let local_tip = anchor.event_fence().visible_tip();
@@ -1474,7 +1489,7 @@ where
             config.clone(),
             cancel,
             anchor,
-            (observed_tip, None, boundary),
+            (observed_tip, None, replacement_boundary),
         )
         .await;
     }
@@ -1510,7 +1525,7 @@ where
             config.clone(),
             cancel,
             anchor,
-            (observed_tip, Some(source_block), boundary),
+            (observed_tip, Some(source_block), replacement_boundary),
         )
         .await;
     }
