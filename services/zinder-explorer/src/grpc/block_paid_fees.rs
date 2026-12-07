@@ -108,6 +108,35 @@ impl FeeHydrationBudget {
     }
 }
 
+/// What a sub-batch keeps for one block's paid fees until previous outputs resolve.
+enum RetainedBlockFees {
+    /// Every fee in the block is known without a previous output, so only
+    /// their total is kept.
+    Total(Option<u64>),
+    /// Fee inputs the request budget admitted.
+    Inputs(BlockFeeInputs),
+}
+
+impl RetainedBlockFees {
+    /// Reads the paid fees of the block at `block_index` from `transactions`.
+    ///
+    /// Returns `None` when the block's total is unknowable or `budget` refuses
+    /// its inputs.
+    fn retain(
+        transactions: &[CanonicalTransactionFacts],
+        block_index: usize,
+        budget: &mut FeeHydrationBudget,
+    ) -> Option<Self> {
+        let fee_inputs = BlockFeeInputs::from_transactions(transactions)?;
+        if fee_inputs.needs_no_input_values() {
+            return Some(Self::Total(fee_inputs.compute_paid_fees(|_| None)));
+        }
+        budget
+            .reserve_block_inputs(block_index, &fee_inputs)
+            .then_some(Self::Inputs(fee_inputs))
+    }
+}
+
 /// Extracted per-block transparent inputs, intra-block outputs, and fee bases.
 pub(crate) struct BlockFeeInputs {
     intra_block_outputs: HashMap<TransparentOutPoint, u64>,
@@ -342,6 +371,7 @@ async fn hydrate_subbatch(
         .collect();
     let mut block_fee_inputs: Vec<Option<BlockFeeInputs>> = Vec::with_capacity(chunk_matched.len());
     block_fee_inputs.resize_with(chunk_matched.len(), || None);
+    let mut known_paid_fees: Vec<Option<u64>> = vec![None; chunk_matched.len()];
 
     let mut stream = reader.stream_block_replay_facts_at_heights(heights);
     let mut idx = 0usize;
@@ -361,11 +391,11 @@ async fn hydrate_subbatch(
             .into());
         }
         chunk_coinbases[idx] = encode_coinbase_summary(&facts)?;
-        block_fee_inputs[idx] =
-            BlockFeeInputs::from_transactions(&facts.transactions).filter(|fee_inputs| {
-                fee_inputs.needs_no_input_values()
-                    || budget.reserve_block_inputs(offset + idx, fee_inputs)
-            });
+        match RetainedBlockFees::retain(&facts.transactions, offset + idx, budget) {
+            Some(RetainedBlockFees::Total(paid_fees)) => known_paid_fees[idx] = paid_fees,
+            Some(RetainedBlockFees::Inputs(fee_inputs)) => block_fee_inputs[idx] = Some(fee_inputs),
+            None => {}
+        }
         idx += 1;
     }
 
@@ -378,9 +408,15 @@ async fn hydrate_subbatch(
     )
     .await?;
 
-    for ((_, _, _, summary), fee_inputs) in chunk_matched.iter_mut().zip(block_fee_inputs) {
-        summary.paid_fees_collected_zat = fee_inputs.as_ref().and_then(|inputs| {
-            inputs.compute_paid_fees(|outpoint| external_prevouts.get(outpoint).copied())
+    for (((_, _, _, summary), fee_inputs), known_paid_fees) in chunk_matched
+        .iter_mut()
+        .zip(block_fee_inputs)
+        .zip(known_paid_fees)
+    {
+        summary.paid_fees_collected_zat = known_paid_fees.or_else(|| {
+            fee_inputs.as_ref().and_then(|inputs| {
+                inputs.compute_paid_fees(|outpoint| external_prevouts.get(outpoint).copied())
+            })
         });
     }
     Ok(())
@@ -663,6 +699,40 @@ mod tests {
         assert_eq!(paid_fees, Some(1_200));
         assert_eq!(lookups.get(), 0);
         Ok(())
+    }
+
+    /// A block whose fees need no previous output keeps only its total, so its
+    /// output map is not retained and spends no hydration budget.
+    #[test]
+    fn known_fee_block_keeps_only_its_total() {
+        let deshielding = canonical_transaction(
+            TransactionId::from_bytes([0x55; 32]),
+            4_101_000,
+            &[],
+            &vec![1_000; 4_096],
+        );
+        let mut budget = FeeHydrationBudget {
+            remaining_bytes: 1,
+            ..FeeHydrationBudget::default()
+        };
+        assert!(matches!(
+            RetainedBlockFees::retain(&[deshielding], 0, &mut budget),
+            Some(RetainedBlockFees::Total(Some(5_000)))
+        ));
+        assert_eq!(budget.remaining_bytes, 1);
+        assert_eq!(budget.first_exhausted_index, None);
+
+        let spending = canonical_transaction(
+            TransactionId::from_bytes([0x56; 32]),
+            0,
+            &[TransparentOutPoint::new(
+                TransactionId::from_bytes([0x57; 32]),
+                0,
+            )],
+            &[9_000],
+        );
+        assert!(RetainedBlockFees::retain(&[spending], 1, &mut budget).is_none());
+        assert_eq!(budget.first_exhausted_index, Some(1));
     }
 
     #[test]
