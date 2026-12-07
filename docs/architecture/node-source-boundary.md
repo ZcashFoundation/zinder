@@ -6,10 +6,10 @@ reports node failures. It is for operators choosing and configuring a node and
 for contributors changing the `zinder-source` crate.
 
 `zinder-source` is the only code that talks to a node. It owns the transport,
-authentication, node response types, capability discovery, and the parsing of
-block and transaction bytes with Zebra's consensus primitives. It returns
-Zinder types and typed `SourceError` values. The caller decides whether to
-retry, switch nodes, or exit. Storage code reads local stores. Light-wallet
+authentication, node response types, capability discovery, and the decoding of
+block and transaction bytes. It returns Zinder types and typed `SourceError`
+values. The caller decides whether to retry, switch nodes, or exit. Storage
+code reads local stores. Light-wallet
 handlers use `zinder-source` for the node-backed methods described in
 [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#runtime-serving-selection). See
 [ADR-0006](../adrs/0006-node-source-boundary.md).
@@ -77,6 +77,81 @@ response exceeds `node.max_response_bytes`, or the node answers the batch with
 a single error, the source splits the height range in half and retries each
 half. It logs `source_chain_segment_split`.
 
+## Decoding blocks and transactions
+
+`zinder_source::decode` is the one decoder of record for consensus bytes.
+Ingest construction, following, and reorg replacement, the mempool, snapshot
+attestation, broadcast transaction ID recovery, Darkside fixtures, and the
+Cipherscan coinbase reader all decode through it.
+
+- `decode_block` returns a `DecodedBlock` only after the block's transaction
+  IDs hash to its header Merkle root with no ID repeated.
+- `decode_block_header` reads only the header, for a caller that needs a
+  block's identity.
+- `decode_transaction` refuses bytes after the transaction.
+  `decode_transaction_prefix` reads the transaction at the start of a longer
+  buffer, as a node's raw-transaction parser does.
+
+The decoded handles answer with `zinder-core` values, such as transaction IDs,
+block hashes, headers, compact transaction data, and public transaction facts.
+No decoding-library type appears in their signatures. A failure is a
+`DecodeError` that names one of these:
+
+- malformed bytes
+- an unsupported transaction format
+- an unknown consensus branch
+- a version 7 bundle type or bundle variant this build does not decode
+- trailing bytes
+- a missing coinbase
+- a Merkle root mismatch
+- a repeated transaction ID
+
+The decoder chooses a library for each transaction from its header
+([ADR-0006](../adrs/0006-node-source-boundary.md) decision 4):
+
+| Transaction | Library |
+|---|---|
+| Version 7 | `zakura-primitives` |
+| Version 5 or 6 under a branch only `zakura-protocol` knows, such as NU8 | `zakura-primitives` |
+| Every other transaction | `zebra-chain` |
+
+Both libraries read the same version 5 and 6 bytes to the same facts.
+Together they decode every consensus branch either library knows and every
+transaction version up to 7. For version 7, that is the ZIP 248 draft that
+Zakura `7.0.0-alpha.5` implements: version group ID `0xFFFFFFF7`, with
+post-quantum transparent input and output lists. ZIP 248 has not fixed the
+version group ID, so the decoder refuses version 7 under any other ID.
+`DecodeError::newer_protocol` names a refusal that only another build can
+lift: a version 5 or later transaction under a branch neither library knows,
+an overwintered version above 7, version 7 under a version group ID other
+than `0xFFFFFFF7`, or a version 7 bundle type or bundle variant this build
+does not decode. ZIP 248 has not fixed its bundle registry either, and
+Zakura's library does not activate the ZIP 233 bundle, so another NU8 draft
+can carry a bundle this build refuses.
+
+A version 7 transaction adds facts that earlier versions lack:
+
+- Post-quantum transparent outputs follow the script outputs in one output
+  index space. With `n` script outputs, the `j`-th post-quantum output has
+  index `n + j`. Its lock carries a format, a scheme, and a 32-byte
+  commitment instead of a script.
+- Post-quantum inputs spend outpoints. The decoder lists them apart from
+  script inputs.
+- The fee is explicit: the negated value of the fee bundle.
+- A coinbase states its height and its lockbox deposits in its coinbase
+  bundle.
+
+The `decoder_containment` integration test in `zinder-source` fails in two
+cases:
+
+- Another crate lists `zebra-chain` as a normal dependency or names it in its
+  sources. The exceptions are the test-support `zinder-testkit`, the private
+  `zinder-bench`, and the query, Explorer, and compatibility runtimes, which
+  read transparent addresses and network parameters through `zebra-chain` and
+  decode no blocks or transactions.
+- Code outside `zinder_source::decode`, production or test, lists or names
+  `zakura-primitives` or `zakura-protocol`.
+
 ## Transparent address lookups
 
 The source exposes the transparent address methods below. Light-wallet
@@ -92,10 +167,14 @@ calculates confirmed balances from the verified outputs.
 | `fetch_transparent_address_utxo_page` | `getaddressutxos` | A chain-ordered prefix, including extra rows the node supplied, whether it covers every match, and the tip the node answered at |
 
 Every method takes a `TransparentAddressLookup`: 1 to 10,000 distinct
-addresses of the source's network. TEX addresses are refused, because the
-index holds the P2PKH address a TEX address encodes; Zebra refuses one and
-Zakura matches nothing for it. Zebra 7.3.0 and Zakura 1.9.1 answer
-differently, and the source gives both the same result:
+receivers of the source's network. A receiver is a P2PKH or P2SH address, or
+a post-quantum key named by its [lookup string](wallet-data-plane.md#transparent-address-data).
+The source sends each receiver's canonical text: the `Base58Check` address,
+or the lowercase lookup string that holds the post-quantum receiver alone.
+TEX addresses are refused, because the index holds the P2PKH address a TEX
+address encodes; Zebra refuses one and Zakura matches nothing for it. Zebra
+7.3.0 and Zakura 1.9.1 answer differently, and the source gives both the
+same result:
 
 - **Row limit.** One answer holds at most 100,000 rows. Zebra refuses a
   larger `getaddresstxids` answer, and a larger `getaddressutxos` answer when
@@ -146,9 +225,14 @@ differently, and the source gives both the same result:
   way.
 
 The source checks every unspent-output row the node returns, including the
-rows it drops below the start height or past a prefix. A row must name an
-address of the lookup and carry a P2PKH or P2SH script that pays that
-address, the address both nodes' indexes derive from the script. Rows must
+rows it drops below the start height or past a prefix. A row must name a
+receiver of the lookup. A row for an address must carry a P2PKH or P2SH
+script that pays that address, the address both nodes' indexes derive from
+the script. A row for a post-quantum key names its lookup string and carries
+an empty script, because a post-quantum coin has no script; Zakura indexes
+post-quantum coins this way, and Zebra 7.2.0 has none to index. Each
+`SourceTransparentUnspentOutput` returns its receiver, and `lock()` gives the
+address's script or the post-quantum lock. Rows must
 be in chain order: by height, with each transaction's outputs together and
 in increasing index order, so no outpoint repeats. Any other row is reported
 as `SourceProtocolMismatch`, as is an answer of another shape, such as a
@@ -165,6 +249,14 @@ A Zakura node in pruned storage mode with checkpoint sync stops maintaining its
 transparent indexes and refuses `getaddressbalance`, `getaddresstxids`, and
 `getaddressutxos`. The source reports that refusal, and a node without the
 methods, as `TransparentAddressIndexesUnavailable`.
+
+Both nodes answer an address they cannot parse with code -5. The source
+validates every address before it forwards a lookup, so this refusal means the
+node does not support that kind of address, such as a post-quantum lookup
+string sent to Zebra 7.1.0. The source reports it as
+`TransparentAddressUnreadableByNode`. Like `TransparentAddressIndexesUnavailable`,
+it is classed `capability_missing`, because retrying the same node cannot
+succeed.
 
 For address history, `fetch_mined_transaction_bytes` reads the serialized bytes
 and mined block from one verbose `getrawtransaction` reply. It checks the

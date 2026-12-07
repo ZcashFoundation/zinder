@@ -138,7 +138,7 @@ This section indexes rules that agents repeatedly missed while working in this r
 
 ### Dependencies and upstream
 
-- **Before moving `zebra-chain` or the librustzcash cohort, record known answers for historical v1 to v6 transactions and captured blocks, and require the bump to reproduce them.** Keep tests that reject trailing and truncated bytes for every transaction version (#136). See [Consensus Dependency Pins](CLAUDE.md#consensus-dependency-pins).
+- **Before moving `zebra-chain`, the librustzcash cohort, or the Zakura crates, record known answers for historical v1 to v6 transactions and captured blocks, and require the bump to reproduce them.** Keep tests that reject trailing and truncated bytes for every transaction version (#136). See [Consensus Dependency Pins](CLAUDE.md#consensus-dependency-pins).
 - **When you certify a node release, find what it newly refuses and give each refusal a typed `SourceError` class instead of leaving it to retry.** A node release that refuses incomplete block bodies would otherwise be retried every 250 ms as a changed view (#239). See `HistoricalBlockBodyUnavailable` in `crates/zinder-source/src/source_error.rs`.
 - **Enable CPU-specific code only with a startup check that names every required feature, and keep an opt-out build argument and a signed portable artifact.** The x86-64-v3 baseline does not imply ADX, which the Pasta assembly backend needs (#452, #659, #771). See [ADR-0022](docs/adrs/0022-release-artifacts.md#decision).
 
