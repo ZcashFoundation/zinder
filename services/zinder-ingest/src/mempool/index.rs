@@ -265,6 +265,29 @@ impl MempoolIndex {
         self.state.read().changes_on_added(entry)
     }
 
+    /// Returns `event` as the durable log records it: a decoded `Added` entry
+    /// that replaces a live opaque entry keeps that entry's first observation,
+    /// because the transaction never left the mempool.
+    #[must_use]
+    pub(crate) fn keeping_opaque_observation(&self, event: MempoolEvent) -> MempoolEvent {
+        let MempoolEvent::Added { entry } = event else {
+            return event;
+        };
+        let opaque_observation = self
+            .state
+            .read()
+            .entries
+            .get(&entry.transaction_id())
+            .filter(|live| live.is_opaque() && !entry.is_opaque())
+            .map(|live| live.observation());
+        MempoolEvent::Added {
+            entry: match opaque_observation {
+                Some(observation) => entry.with_observation(observation),
+                None => entry,
+            },
+        }
+    }
+
     /// Returns whether `transaction_id` is currently in the live index.
     #[must_use]
     pub fn is_in_mempool(&self, transaction_id: TransactionId) -> bool {

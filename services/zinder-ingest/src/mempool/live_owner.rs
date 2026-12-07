@@ -755,6 +755,7 @@ impl LiveMempoolOwner {
             return Ok(MempoolApplyOutcome::NoChange);
         }
 
+        let event = self.index.keeping_opaque_observation(event);
         let envelope = canonical
             .append_mempool_event(event.clone(), observed_at)
             .await
@@ -826,7 +827,8 @@ impl LiveMempoolOwner {
                 ))
             })?;
             if preflight == MempoolIndexPreflight::Apply {
-                applicable_transitions.push((event, observed_at));
+                applicable_transitions
+                    .push((self.index.keeping_opaque_observation(event), observed_at));
             }
         }
         if applicable_transitions.is_empty() {
@@ -4459,6 +4461,49 @@ mod tests {
         Ok(())
     }
 
+    /// A decoded `Added` event for a live opaque transaction replaces it and
+    /// keeps the opaque entry's first observation in the index and the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn decoded_addition_keeps_the_first_observation_of_an_opaque_entry()
+    -> Result<(), Box<dyn Error>> {
+        let harness = ServingOwnerHarness::start(fixture_tip(2)).await?;
+        let decodable = MempoolSourceEntry {
+            observed_at_unix_millis: UnixTimestampMillis::new(1_750_000_100_000),
+            ..source_entry(0xD2)?
+        };
+        let transaction_id = decodable.transaction_id;
+        let owner = harness.owner.clone();
+        let entry = move || owner.index.entry_for(transaction_id);
+        harness
+            .source_control
+            .push_added(newer_protocol_source_entry(transaction_id))?;
+        wait_until(|| entry().is_some_and(|live| live.is_opaque())).await?;
+        let first_observation = entry().map(|live| live.observation());
+
+        harness.source_control.push_added(decodable)?;
+        wait_until(|| entry().is_some_and(|live| !live.is_opaque())).await?;
+
+        assert_eq!(entry().map(|live| live.observation()), first_observation);
+        let events = harness
+            .canonical
+            .mempool_event_page(None, NonZeroU32::MAX)
+            .await?;
+        let durable_observations: Vec<_> = events
+            .iter()
+            .filter_map(|envelope| match &envelope.event {
+                MempoolEvent::Added { entry } => Some((entry.is_opaque(), entry.observation())),
+                MempoolEvent::Invalidated { .. } | MempoolEvent::Mined { .. } | _ => None,
+            })
+            .collect();
+        let first_observation = first_observation.ok_or("the opaque entry was not live")?;
+        assert_eq!(
+            durable_observations,
+            [(true, first_observation), (false, first_observation)]
+        );
+        harness.shutdown().await;
+        Ok(())
+    }
+
     /// The node's `Mined` event removes an opaque entry by its reported ID.
     #[tokio::test(flavor = "multi_thread")]
     async fn mined_transition_removes_an_opaque_entry() -> Result<(), Box<dyn Error>> {
@@ -4547,7 +4592,8 @@ mod tests {
     ///
     /// The relisting snapshot emits no event. A later build that decodes the
     /// transaction replaces it with one `Added` event, as the snapshot after
-    /// an upgrade does, and a durable replay then restores the decoded entry.
+    /// an upgrade does, that keeps the opaque entry's first observation, and a
+    /// durable replay then restores the decoded entry.
     #[tokio::test(flavor = "multi_thread")]
     async fn restart_keeps_an_opaque_entry_until_a_snapshot_decodes_it()
     -> Result<(), Box<dyn Error>> {
@@ -4559,13 +4605,22 @@ mod tests {
                 apply_canonical_control_command(&mut store, command);
             }
         });
-        let decodable = source_entry(0xD1)?;
+        let decodable = MempoolSourceEntry {
+            observed_at_unix_millis: UnixTimestampMillis::new(1_750_000_100_000),
+            ..source_entry(0xD1)?
+        };
         let transaction_id = decodable.transaction_id;
         let is_opaque = |owner: &LiveMempoolOwner| {
             owner
                 .index
                 .entry_for(transaction_id)
                 .map(|entry| entry.is_opaque())
+        };
+        let observation = |owner: &LiveMempoolOwner| {
+            owner
+                .index
+                .entry_for(transaction_id)
+                .map(|entry| entry.observation())
         };
 
         let first = RestartableOwner::start(&canonical).await?;
@@ -4576,6 +4631,11 @@ mod tests {
 
         let second = RestartableOwner::start(&canonical).await?;
         assert_eq!(is_opaque(&second.owner), Some(true), "durable replay");
+        let first_observation = observation(&second.owner);
+        assert_eq!(
+            first_observation.map(|observed| observed.first_seen_unix_millis),
+            Some(UnixTimestampMillis::new(1_750_000_000_000))
+        );
         second
             .serve_snapshot(newer_protocol_source_entry(transaction_id))
             .await?;
@@ -4586,11 +4646,13 @@ mod tests {
         let third = RestartableOwner::start(&canonical).await?;
         third.serve_snapshot(decodable).await?;
         assert_eq!(is_opaque(&third.owner), Some(false));
+        assert_eq!(observation(&third.owner), first_observation);
         assert_eq!(durable_event_count(&canonical).await?, 2);
         third.stop().await?;
 
         let fourth = RestartableOwner::start(&canonical).await?;
         assert_eq!(is_opaque(&fourth.owner), Some(false), "durable replay");
+        assert_eq!(observation(&fourth.owner), first_observation);
         fourth.stop().await?;
         command_task.abort();
         let _join_result = command_task.await;
