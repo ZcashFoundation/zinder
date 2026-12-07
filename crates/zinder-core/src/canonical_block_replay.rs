@@ -8,9 +8,7 @@
 use prost::Message;
 use thiserror::Error;
 
-use crate::wire::{
-    canonical_script_digest, encode_internal_block_hash, encode_internal_transaction_id,
-};
+use crate::wire::{encode_internal_block_hash, encode_internal_transaction_id};
 use crate::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
     CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
@@ -959,7 +957,6 @@ fn transparent_output_record(output: &TransparentOutputFact) -> TransparentOutpu
             output_index: output.output_index,
             value_zat: output.value_zat,
             script_pub_key: script_pub_key.clone(),
-            script_digest: canonical_script_digest(script_pub_key).to_vec(),
             post_quantum_lock: None,
         },
         TransparentLock::PostQuantum {
@@ -970,7 +967,6 @@ fn transparent_output_record(output: &TransparentOutputFact) -> TransparentOutpu
             output_index: output.output_index,
             value_zat: output.value_zat,
             script_pub_key: Vec::new(),
-            script_digest: Vec::new(),
             post_quantum_lock: Some(PostQuantumLockRecord {
                 format: u32::from(*format),
                 scheme: u32::from(*scheme),
@@ -984,22 +980,16 @@ fn transparent_output_from_record(
     record: TransparentOutputRecord,
 ) -> Result<TransparentOutputFact, CanonicalBlockReplayDecodeError> {
     let Some(lock) = record.post_quantum_lock else {
-        // The stored script digest is a format field, not an index key: the
-        // lock hash is derived from the script.
-        let _: [u8; 32] = fixed_bytes(
-            &record.script_digest,
-            "payload.transactions.transparent_outputs.script_digest",
-        )?;
         return Ok(TransparentOutputFact {
             output_index: record.output_index,
             value_zat: record.value_zat,
             lock: TransparentLock::script(record.script_pub_key),
         });
     };
-    if !record.script_pub_key.is_empty() || !record.script_digest.is_empty() {
+    if !record.script_pub_key.is_empty() {
         return Err(CanonicalBlockReplayDecodeError::InconsistentField {
             field: "payload.transactions.transparent_outputs.post_quantum_lock",
-            reason: "a post-quantum output carries no script fields",
+            reason: "a post-quantum output carries no script",
         });
     }
     Ok(TransparentOutputFact::post_quantum(
@@ -1238,8 +1228,7 @@ struct TransparentOutputRecord {
     value_zat: u64,
     #[prost(bytes = "vec", tag = "3")]
     script_pub_key: Vec<u8>,
-    #[prost(bytes = "vec", tag = "4")]
-    script_digest: Vec<u8>,
+    // Tag 4 is reserved: earlier builds stored a script digest there.
     #[prost(message, optional, tag = "5")]
     post_quantum_lock: Option<PostQuantumLockRecord>,
 }
@@ -1333,8 +1322,8 @@ mod tests {
         assert_eq!(
             actual_digest,
             [
-                98, 207, 2, 171, 237, 198, 168, 23, 60, 186, 10, 69, 218, 175, 101, 75, 75, 136,
-                222, 200, 88, 168, 77, 28, 241, 88, 125, 48, 125, 188, 240, 11,
+                157, 62, 42, 197, 174, 249, 174, 9, 231, 235, 153, 51, 242, 53, 148, 0, 254, 170,
+                208, 90, 201, 125, 229, 69, 131, 218, 85, 186, 123, 220, 31, 172,
             ]
         );
         Ok(())

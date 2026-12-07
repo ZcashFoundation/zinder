@@ -9,9 +9,9 @@ use zinder_core::{
     TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
     TransparentLockHash, TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
     wire::{
-        canonical_script_digest, decode_internal_auth_digest, decode_internal_block_hash,
-        decode_internal_transaction_id, decode_internal_wtxid, encode_internal_auth_digest,
-        encode_internal_transaction_id, encode_internal_wtxid,
+        decode_internal_auth_digest, decode_internal_block_hash, decode_internal_transaction_id,
+        decode_internal_wtxid, encode_internal_auth_digest, encode_internal_transaction_id,
+        encode_internal_wtxid,
     },
 };
 
@@ -34,18 +34,16 @@ const SECTION_VERSION_V1: u16 = 1;
 const EXT_TAG_OPTIONAL_MASK: u16 = 0x8000;
 const EXT_TAG_EXPLICIT_TRANSPARENT_FACTS: u16 = 0x0001;
 const EXT_TAG_VERSION_7_FACTS: u16 = 0x0002;
-const EXPLICIT_TRANSPARENT_FACTS_VERSION_V1: u8 = 1;
-/// Explicit transparent facts whose outputs each carry a lock kind, written
-/// only when an output is a post-quantum coin.
-const EXPLICIT_TRANSPARENT_FACTS_VERSION_V2: u8 = 2;
+/// Explicit transparent facts whose outputs each carry a lock kind. Versions 1
+/// and 2 stored a script digest and stay refused.
+const EXPLICIT_TRANSPARENT_FACTS_VERSION: u8 = 3;
 const VERSION_7_FACTS_VERSION_V1: u8 = 1;
 const OUTPUT_LOCK_SCRIPT: u8 = 0;
 const OUTPUT_LOCK_POST_QUANTUM: u8 = 1;
 const TX_VERSION_KIND_UNSUPPORTED: u8 = 7;
 const TX_VERSION_KIND_V7: u8 = 8;
 const EXPLICIT_INPUT_BYTES: usize = 4 + 32 + 4;
-const MIN_EXPLICIT_OUTPUT_BYTES: usize = 4 + 8 + 4 + 32;
-const MIN_LOCKED_OUTPUT_BYTES: usize = 4 + 8 + 1 + 1 + 1 + 32;
+const MIN_EXPLICIT_OUTPUT_BYTES: usize = 4 + 8 + 1 + 4;
 const LOCKBOX_DEPOSIT_BYTES: usize = 4 + 8;
 const MAX_EXPLICIT_TRANSPARENT_INPUTS: usize =
     SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES / EXPLICIT_INPUT_BYTES;
@@ -1172,13 +1170,8 @@ fn encode_explicit_transparent_facts(
     let capacity = 9_usize
         .saturating_add(input_bytes)
         .saturating_add(output_bytes);
-    let locked_outputs = has_post_quantum_output(&explicit.transparent_outputs);
     let mut out = Vec::with_capacity(capacity);
-    out.push(if locked_outputs {
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2
-    } else {
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V1
-    });
+    out.push(EXPLICIT_TRANSPARENT_FACTS_VERSION);
     encode_input_facts(&mut out, &explicit.transparent_inputs)?;
     out.extend_from_slice(&output_count.to_be_bytes());
     for tx_out in &explicit.transparent_outputs {
@@ -1186,9 +1179,7 @@ fn encode_explicit_transparent_facts(
         out.extend_from_slice(&tx_out.value_zat.to_be_bytes());
         match &tx_out.lock {
             TransparentLock::Script { script_pub_key, .. } => {
-                if locked_outputs {
-                    out.push(OUTPUT_LOCK_SCRIPT);
-                }
+                out.push(OUTPUT_LOCK_SCRIPT);
                 let script_len = u32::try_from(script_pub_key.len()).map_err(|_| {
                     SettledSupplementSegmentError::InvalidFormat(
                         "Tag 2 explicit scriptPubKey length overflow".to_owned(),
@@ -1196,7 +1187,6 @@ fn encode_explicit_transparent_facts(
                 })?;
                 out.extend_from_slice(&script_len.to_be_bytes());
                 out.extend_from_slice(script_pub_key);
-                out.extend_from_slice(&canonical_script_digest(script_pub_key));
             }
             TransparentLock::PostQuantum {
                 format,
@@ -1516,37 +1506,22 @@ fn decode_version_7_facts(
     })
 }
 
-/// Decodes explicit transparent facts. Version 2, whose outputs carry a lock
-/// kind, holds a post-quantum output, which only a version 7 transaction has.
+/// Decodes explicit transparent facts. Only a version 7 transaction has a
+/// post-quantum output.
 fn decode_explicit_transparent_facts(
     payload: &[u8],
     is_version_7: bool,
 ) -> Result<ExplicitTransparentFacts, SettledSupplementSegmentError> {
     let mut cursor = payload;
     let version = read_u8(&mut cursor, "Tag 2 explicit transparent facts version")?;
-    let locked_outputs = match version {
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V1 => false,
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2 if is_version_7 => true,
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2 => {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "Tag 2 {}",
-                Version7FactsViolation::PostQuantumOutputBeforeVersion7
-            )));
-        }
-        unknown => {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "unsupported Tag 2 explicit transparent facts version {unknown}"
-            )));
-        }
-    };
-    let transparent_inputs = decode_explicit_transparent_inputs(&mut cursor)?;
-    let transparent_outputs = decode_explicit_transparent_outputs(&mut cursor, locked_outputs)?;
-    reject_trailing_bytes(cursor, "Tag 2 explicit transparent facts")?;
-    if locked_outputs && !has_post_quantum_output(&transparent_outputs) {
-        return Err(SettledSupplementSegmentError::PayloadIntegrity(
-            "Tag 2 explicit transparent facts version 2 holds no post-quantum output".to_owned(),
-        ));
+    if version != EXPLICIT_TRANSPARENT_FACTS_VERSION {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+            "unsupported Tag 2 explicit transparent facts version {version}"
+        )));
     }
+    let transparent_inputs = decode_explicit_transparent_inputs(&mut cursor)?;
+    let transparent_outputs = decode_explicit_transparent_outputs(&mut cursor, is_version_7)?;
+    reject_trailing_bytes(cursor, "Tag 2 explicit transparent facts")?;
     Ok(ExplicitTransparentFacts {
         transparent_inputs,
         transparent_outputs,
@@ -1587,7 +1562,7 @@ fn decode_explicit_transparent_inputs(
 
 fn decode_explicit_transparent_outputs(
     cursor: &mut &[u8],
-    locked_outputs: bool,
+    is_version_7: bool,
 ) -> Result<Vec<TransparentOutputFact>, SettledSupplementSegmentError> {
     let raw_count = read_u32(cursor, "Tag 2 explicit transparent output count")?;
     let count = usize::try_from(raw_count).map_err(|_| {
@@ -1595,12 +1570,8 @@ fn decode_explicit_transparent_outputs(
             "Tag 2 explicit transparent output count overflow".to_owned(),
         )
     })?;
-    let min_output_bytes = if locked_outputs {
-        MIN_LOCKED_OUTPUT_BYTES
-    } else {
-        MIN_EXPLICIT_OUTPUT_BYTES
-    };
-    if count > MAX_EXPLICIT_TRANSPARENT_OUTPUTS || count > cursor.len() / min_output_bytes {
+    if count > MAX_EXPLICIT_TRANSPARENT_OUTPUTS || count > cursor.len() / MIN_EXPLICIT_OUTPUT_BYTES
+    {
         return Err(SettledSupplementSegmentError::PayloadIntegrity(
             "Tag 2 explicit transparent output count exceeds bounds".to_owned(),
         ));
@@ -1609,24 +1580,28 @@ fn decode_explicit_transparent_outputs(
     for _ in 0..count {
         let output_index = read_u32(cursor, "Tag 2 explicit output_index")?;
         let amount_zat = read_u64(cursor, "Tag 2 explicit value_zat")?;
-        if locked_outputs {
-            match read_u8(cursor, "Tag 2 explicit output lock kind")? {
-                OUTPUT_LOCK_SCRIPT => {}
-                OUTPUT_LOCK_POST_QUANTUM => {
-                    outputs.push(TransparentOutputFact::post_quantum(
-                        output_index,
-                        amount_zat,
-                        read_u8(cursor, "Tag 2 post-quantum output format")?,
-                        read_u8(cursor, "Tag 2 post-quantum output scheme")?,
-                        read_array::<32>(cursor, "Tag 2 post-quantum output commitment")?,
-                    ));
-                    continue;
-                }
-                kind => {
-                    return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                        "unknown Tag 2 explicit output lock kind {kind}"
-                    )));
-                }
+        match read_u8(cursor, "Tag 2 explicit output lock kind")? {
+            OUTPUT_LOCK_SCRIPT => {}
+            OUTPUT_LOCK_POST_QUANTUM if is_version_7 => {
+                outputs.push(TransparentOutputFact::post_quantum(
+                    output_index,
+                    amount_zat,
+                    read_u8(cursor, "Tag 2 post-quantum output format")?,
+                    read_u8(cursor, "Tag 2 post-quantum output scheme")?,
+                    read_array::<32>(cursor, "Tag 2 post-quantum output commitment")?,
+                ));
+                continue;
+            }
+            OUTPUT_LOCK_POST_QUANTUM => {
+                return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+                    "Tag 2 {}",
+                    Version7FactsViolation::PostQuantumOutputBeforeVersion7
+                )));
+            }
+            kind => {
+                return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+                    "unknown Tag 2 explicit output lock kind {kind}"
+                )));
             }
         }
         let raw_script_len = read_u32(cursor, "Tag 2 explicit script_pub_key length")?;
@@ -1641,9 +1616,6 @@ fn decode_explicit_transparent_outputs(
             ));
         }
         let script_slice = take_slice(cursor, script_len, "Tag 2 explicit script_pub_key")?;
-        // The stored script digest is a format field, not an index key: the
-        // lock hash is derived from the script.
-        let _ = read_array::<32>(cursor, "Tag 2 explicit script digest")?;
         outputs.push(TransparentOutputFact {
             output_index,
             value_zat: amount_zat,

@@ -250,14 +250,11 @@ impl From<TransparentAddressTextError> for TransparentAddressError {
     }
 }
 
-/// Returns the untagged SHA-256 of a `scriptPubKey`, the 32-byte field
-/// canonical formats store beside each script.
+/// Returns the untagged SHA-256 of a `scriptPubKey`, which the version 1
+/// block facts digest commits to beside each script.
 ///
-/// Canonical replay records, settled segments, live-tail rows, and the
-/// version 1 block facts digest each carry this value next to a script. It is
-/// not an index key: readers derive the [`TransparentLockHash`] from the
-/// script and do not read the stored field, so canonical stores written by any
-/// Zinder release keep their bytes and digests.
+/// It is not an index key: address indexes key a coin by its
+/// [`TransparentLockHash`].
 #[must_use]
 pub fn canonical_script_digest(script_pub_key: &[u8]) -> [u8; 32] {
     Sha256::digest(script_pub_key).into()

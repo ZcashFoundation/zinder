@@ -1418,39 +1418,43 @@ fn skip_public_facts(cursor: &mut ByteReader<'_>) -> Result<bool, SettledSegment
     Ok(is_version_7)
 }
 
-const EXPLICIT_TRANSPARENT_FACTS_VERSION_V1: u8 = 1;
-/// Explicit transparent facts whose outputs each carry a lock kind, written
-/// only when an output is a post-quantum coin.
-const EXPLICIT_TRANSPARENT_FACTS_VERSION_V2: u8 = 2;
+/// Explicit transparent facts whose outputs each carry a lock kind. Versions 1
+/// and 2 stored a script digest and stay refused.
+const EXPLICIT_TRANSPARENT_FACTS_VERSION: u8 = 3;
 const OUTPUT_LOCK_SCRIPT: u8 = 0;
 const OUTPUT_LOCK_POST_QUANTUM: u8 = 1;
 const TX_VERSION_KIND_UNSUPPORTED: u8 = 7;
 const TX_VERSION_KIND_V7: u8 = 8;
 
-/// Reads the explicit transparent facts version and returns whether each
-/// output carries a lock kind.
-///
-/// Only version 7 transactions have post-quantum outputs, so the decoder and
-/// the skip path refuse version 2 for an earlier transaction, as the encoder
-/// does.
 fn read_explicit_transparent_facts_version(
     cursor: &mut ByteReader<'_>,
-    is_version_7: bool,
-) -> Result<bool, SettledSegmentsError> {
+) -> Result<(), SettledSegmentsError> {
     match cursor.read_u8("explicit_transparent.version")? {
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V1 => Ok(false),
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2 if is_version_7 => Ok(true),
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2 => Err(post_quantum_output_before_version_7()),
+        EXPLICIT_TRANSPARENT_FACTS_VERSION => Ok(()),
         version => Err(SettledSegmentsError::InvalidFormat(format!(
             "unsupported explicit transparent facts version {version}"
         ))),
     }
 }
 
-fn post_quantum_output_before_version_7() -> SettledSegmentsError {
-    SettledSegmentsError::InvalidFormat(
-        Version7FactsViolation::PostQuantumOutputBeforeVersion7.to_string(),
-    )
+/// Reads an output's lock kind and returns whether the lock is post-quantum.
+///
+/// Only version 7 transactions have post-quantum outputs, so the decoder and
+/// the skip path refuse one on an earlier transaction, as the encoder does.
+fn read_output_lock_is_post_quantum(
+    cursor: &mut ByteReader<'_>,
+    is_version_7: bool,
+) -> Result<bool, SettledSegmentsError> {
+    match cursor.read_u8("explicit_transparent.lock_kind")? {
+        OUTPUT_LOCK_SCRIPT => Ok(false),
+        OUTPUT_LOCK_POST_QUANTUM if is_version_7 => Ok(true),
+        OUTPUT_LOCK_POST_QUANTUM => Err(SettledSegmentsError::InvalidFormat(
+            Version7FactsViolation::PostQuantumOutputBeforeVersion7.to_string(),
+        )),
+        kind => Err(SettledSegmentsError::InvalidFormat(format!(
+            "unknown explicit output lock kind {kind}"
+        ))),
+    }
 }
 
 fn skip_explicit_transparent_facts(
@@ -1460,7 +1464,7 @@ fn skip_explicit_transparent_facts(
     if !cursor.read_bool("canonical_tx_sup.has_explicit_transparent")? {
         return Ok(());
     }
-    let locked_outputs = read_explicit_transparent_facts_version(cursor, is_version_7)?;
+    read_explicit_transparent_facts_version(cursor)?;
     let vin_count = read_bounded_count(
         cursor,
         MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
@@ -1477,25 +1481,14 @@ fn skip_explicit_transparent_facts(
     )?;
     for _ in 0..vout_count {
         let _ = cursor.read_slice(4 + 8, "explicit_transparent.vout_head")?;
-        if locked_outputs {
-            match cursor.read_u8("explicit_transparent.lock_kind")? {
-                OUTPUT_LOCK_SCRIPT => {}
-                OUTPUT_LOCK_POST_QUANTUM => {
-                    let _ = cursor.read_slice(1 + 1 + 32, "explicit_transparent.post_quantum")?;
-                    continue;
-                }
-                kind => {
-                    return Err(SettledSegmentsError::InvalidFormat(format!(
-                        "unknown explicit output lock kind {kind}"
-                    )));
-                }
-            }
+        if read_output_lock_is_post_quantum(cursor, is_version_7)? {
+            let _ = cursor.read_slice(1 + 1 + 32, "explicit_transparent.post_quantum")?;
+        } else {
+            let _ = cursor.read_len_prefixed_slice(
+                MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES,
+                "explicit_transparent.script_pub_key",
+            )?;
         }
-        let _ = cursor.read_len_prefixed_slice(
-            MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES,
-            "explicit_transparent.script_pub_key",
-        )?;
-        let _ = cursor.read_slice(32, "explicit_transparent.script_digest")?;
     }
     Ok(())
 }
@@ -2112,13 +2105,8 @@ fn encode_explicit_transparent_facts(
             "explicit transparent facts IO count exceeds limit".to_owned(),
         ));
     }
-    let locked_outputs = has_post_quantum_output(explicit);
     out.push(1);
-    out.push(if locked_outputs {
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V2
-    } else {
-        EXPLICIT_TRANSPARENT_FACTS_VERSION_V1
-    });
+    out.push(EXPLICIT_TRANSPARENT_FACTS_VERSION);
     encode_explicit_inputs(
         out,
         &explicit.transparent_inputs,
@@ -2139,15 +2127,12 @@ fn encode_explicit_transparent_facts(
                         "explicit transparent script_pub_key exceeds size limit".to_owned(),
                     ));
                 }
-                if locked_outputs {
-                    out.push(OUTPUT_LOCK_SCRIPT);
-                }
+                out.push(OUTPUT_LOCK_SCRIPT);
                 push_len_prefixed_bytes(
                     out,
                     script_pub_key,
                     "explicit_transparent.script_pub_key",
                 )?;
-                out.extend_from_slice(&zinder_core::wire::canonical_script_digest(script_pub_key));
             }
             TransparentLock::PostQuantum {
                 format,
@@ -2164,15 +2149,6 @@ fn encode_explicit_transparent_facts(
     Ok(())
 }
 
-fn has_post_quantum_output(
-    explicit: &crate::settled_supplement_segment::ExplicitTransparentFacts,
-) -> bool {
-    explicit
-        .transparent_outputs
-        .iter()
-        .any(|output| matches!(output.lock, TransparentLock::PostQuantum { .. }))
-}
-
 fn decode_explicit_transparent_facts(
     cursor: &mut ByteReader<'_>,
     is_version_7: bool,
@@ -2181,7 +2157,7 @@ fn decode_explicit_transparent_facts(
     if !cursor.read_bool("canonical_tx_sup.has_explicit_transparent")? {
         return Ok(None);
     }
-    let locked_outputs = read_explicit_transparent_facts_version(cursor, is_version_7)?;
+    read_explicit_transparent_facts_version(cursor)?;
     let transparent_inputs = decode_explicit_inputs(cursor, "explicit_transparent.vin_count")?;
     let vout_count = read_bounded_count(
         cursor,
@@ -2192,49 +2168,31 @@ fn decode_explicit_transparent_facts(
     for _ in 0..vout_count {
         let output_index = cursor.read_u32_be("explicit_transparent.output_index")?;
         let amount_zat = cursor.read_u64_be("explicit_transparent.value_zat")?;
-        if locked_outputs {
-            match cursor.read_u8("explicit_transparent.lock_kind")? {
-                OUTPUT_LOCK_SCRIPT => {}
-                OUTPUT_LOCK_POST_QUANTUM => {
-                    transparent_outputs.push(zinder_core::TransparentOutputFact::post_quantum(
-                        output_index,
-                        amount_zat,
-                        cursor.read_u8("explicit_transparent.post_quantum_format")?,
-                        cursor.read_u8("explicit_transparent.post_quantum_scheme")?,
-                        cursor.read_array::<32>("explicit_transparent.post_quantum_commitment")?,
-                    ));
-                    continue;
-                }
-                kind => {
-                    return Err(SettledSegmentsError::InvalidFormat(format!(
-                        "unknown explicit output lock kind {kind}"
-                    )));
-                }
-            }
-        }
-        let script_pub_key = cursor.read_len_prefixed_vec(
-            MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES,
-            "explicit_transparent.script_pub_key",
-        )?;
-        // The stored script digest is a format field, not an index key: the
-        // lock hash is derived from the script.
-        let _ = cursor.read_array::<32>("explicit_transparent.script_digest")?;
-        transparent_outputs.push(zinder_core::TransparentOutputFact {
-            output_index,
-            value_zat: amount_zat,
-            lock: zinder_core::TransparentLock::script(script_pub_key),
+        transparent_outputs.push(if read_output_lock_is_post_quantum(cursor, is_version_7)? {
+            zinder_core::TransparentOutputFact::post_quantum(
+                output_index,
+                amount_zat,
+                cursor.read_u8("explicit_transparent.post_quantum_format")?,
+                cursor.read_u8("explicit_transparent.post_quantum_scheme")?,
+                cursor.read_array::<32>("explicit_transparent.post_quantum_commitment")?,
+            )
+        } else {
+            zinder_core::TransparentOutputFact::script(
+                output_index,
+                amount_zat,
+                cursor.read_len_prefixed_vec(
+                    MAX_LIVE_TAIL_SCRIPT_PUB_KEY_BYTES,
+                    "explicit_transparent.script_pub_key",
+                )?,
+            )
         });
     }
-    let explicit = crate::settled_supplement_segment::ExplicitTransparentFacts {
-        transparent_inputs,
-        transparent_outputs,
-    };
-    if locked_outputs && !has_post_quantum_output(&explicit) {
-        return Err(SettledSegmentsError::InvalidFormat(
-            "explicit transparent facts version 2 holds no post-quantum output".to_owned(),
-        ));
-    }
-    Ok(Some(explicit))
+    Ok(Some(
+        crate::settled_supplement_segment::ExplicitTransparentFacts {
+            transparent_inputs,
+            transparent_outputs,
+        },
+    ))
 }
 
 fn encode_public_facts(
@@ -2692,16 +2650,14 @@ fn encoded_explicit_transparent_facts_len(
     let mut total = 10_usize
         .checked_add(vin_bytes)
         .ok_or_else(live_tail_size_overflow)?;
-    let lock_kind_len = usize::from(has_post_quantum_output(explicit));
     for tx_out in &explicit.transparent_outputs {
         let lock_bytes = match &tx_out.lock {
             TransparentLock::Script { script_pub_key, .. } => 4_usize
                 .checked_add(script_pub_key.len())
-                .and_then(|acc| acc.checked_add(32))
                 .ok_or_else(live_tail_size_overflow)?,
             TransparentLock::PostQuantum { .. } => 1 + 1 + 32,
         };
-        let out_bytes = (12 + lock_kind_len)
+        let out_bytes = (4 + 8 + 1_usize)
             .checked_add(lock_bytes)
             .ok_or_else(live_tail_size_overflow)?;
         total = total
@@ -2897,9 +2853,9 @@ mod tests {
     };
 
     use super::{
-        LiveTailBlockRecord, LiveTailEncodeOptions, decode_component_counts,
-        decode_explicit_transparent_facts, decode_version_7_trailer, encode_component_counts,
-        encode_explicit_transparent_facts, encode_supplement_record,
+        EXPLICIT_TRANSPARENT_FACTS_VERSION, LiveTailBlockRecord, LiveTailEncodeOptions,
+        decode_component_counts, decode_explicit_transparent_facts, decode_version_7_trailer,
+        encode_component_counts, encode_explicit_transparent_facts, encode_supplement_record,
         skip_explicit_transparent_facts,
     };
     use crate::canonical_store::settled_segments::{ByteReader, SettledSegmentsError};
@@ -3046,6 +3002,7 @@ mod tests {
             sup_meta.transactions[0].explicit_transparent_facts.as_ref(),
         )?;
         assert_eq!(raw_explicit[0], 1);
+        assert_eq!(raw_explicit[1], EXPLICIT_TRANSPARENT_FACTS_VERSION);
         let mut cursor = ByteReader::new(&raw_explicit);
         let roundtrip: Option<ExplicitTransparentFacts> =
             decode_explicit_transparent_facts(&mut cursor, false)?;
@@ -3053,9 +3010,11 @@ mod tests {
             roundtrip,
             sup_meta.transactions[0].explicit_transparent_facts
         );
-        raw_explicit[1] = 3;
-        let mut bad_cursor = ByteReader::new(&raw_explicit);
-        assert!(decode_explicit_transparent_facts(&mut bad_cursor, false).is_err());
+        for earlier_version in [1, 2] {
+            raw_explicit[1] = earlier_version;
+            let mut bad_cursor = ByteReader::new(&raw_explicit);
+            assert!(decode_explicit_transparent_facts(&mut bad_cursor, false).is_err());
+        }
 
         let (encoded_min, _) = LiveTailBlockRecord::encode_from_compact_block_v1(
             &compact,
@@ -3130,7 +3089,10 @@ mod tests {
             &mut raw_explicit,
             transaction.explicit_transparent_facts.as_ref(),
         )?;
-        assert_eq!(raw_explicit.get(1), Some(&2));
+        assert_eq!(
+            raw_explicit.get(1),
+            Some(&EXPLICIT_TRANSPARENT_FACTS_VERSION)
+        );
         let mut cursor = ByteReader::new(&raw_explicit);
         assert_eq!(
             decode_explicit_transparent_facts(&mut cursor, true)?,

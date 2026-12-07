@@ -4581,9 +4581,9 @@ fn version_7_only_tlvs_on_an_earlier_transaction_fail_decoding() -> TestOutcome 
     let header = SegmentHeader::decode_unchecked(bytes[..HEADER_LEN].try_into()?)?;
     let row_bytes = bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?].to_vec();
 
-    // Explicit transparent facts version 2: no inputs and one post-quantum
+    // Explicit transparent facts version 3: no inputs and one post-quantum
     // output.
-    let mut post_quantum_output = vec![2];
+    let mut post_quantum_output = vec![3];
     post_quantum_output.extend_from_slice(&0_u32.to_be_bytes());
     post_quantum_output.extend_from_slice(&1_u32.to_be_bytes());
     post_quantum_output.extend_from_slice(&0_u32.to_be_bytes());
@@ -4623,9 +4623,9 @@ fn version_7_only_tlvs_on_an_earlier_transaction_fail_decoding() -> TestOutcome 
     Ok(())
 }
 
-fn build_valid_explicit_tlv_payload(stored_script_digest: [u8; 32]) -> Vec<u8> {
+fn build_valid_explicit_tlv_payload() -> Vec<u8> {
     let mut payload = Vec::new();
-    payload.push(1);
+    payload.push(3);
     payload.extend_from_slice(&1_u32.to_be_bytes());
     payload.extend_from_slice(&0_u32.to_be_bytes());
     payload.extend_from_slice(&encode_internal_transaction_id(
@@ -4639,9 +4639,9 @@ fn build_valid_explicit_tlv_payload(stored_script_digest: [u8; 32]) -> Vec<u8> {
     payload.extend_from_slice(&1_u32.to_be_bytes());
     payload.extend_from_slice(&2_u32.to_be_bytes());
     payload.extend_from_slice(&50_000_u64.to_be_bytes());
+    payload.push(0);
     payload.extend_from_slice(&3_u32.to_be_bytes());
     payload.extend_from_slice(&[0x76, 0xa9, 0x14]);
-    payload.extend_from_slice(&stored_script_digest);
     payload
 }
 
@@ -4718,9 +4718,7 @@ fn tag2_explicit_transparent_tlv_rejects_malformed_truncated_trailing_and_duplic
     let header = SegmentHeader::decode_unchecked(seg_bytes[..HEADER_LEN].try_into()?)?;
     let base_row = seg_bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?].to_vec();
 
-    // The stored script digest is a format field: the decoded lock hash is
-    // derived from the script whatever the field holds.
-    let valid_tlv = build_valid_explicit_tlv_payload([0xAB; 32]);
+    let valid_tlv = build_valid_explicit_tlv_payload();
     let with_opt_row =
         replace_single_tx_ext_tlvs(&base_row, &[(0x0001, &valid_tlv), (0x8002, &[0xCA, 0xFE])])?;
     let valid_rec = read_single_row_block(dir.path(), "valid_opt", &block, &with_opt_row)??;
@@ -4755,7 +4753,7 @@ fn assert_explicit_tlv_rejections(
         tlvs: &'a [(u16, &'a [u8])],
     }
 
-    for bad_ver in [0_u8, 2_u8] {
+    for bad_ver in [0_u8, 1, 2, 4] {
         let mut bad = valid_tlv.to_vec();
         bad[0] = bad_ver;
         let row = replace_single_tx_ext_tlvs(base_row, &[(0x0001, &bad)])?;
@@ -4783,8 +4781,8 @@ fn assert_explicit_tlv_rejections(
         Err(SettledSupplementSegmentError::PayloadIntegrity(_))
     ));
 
-    let bad_inputs_count = [1_u8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
-    let bad_outputs_count = [1_u8, 0, 0, 0, 0, 0x00, 0x01, 0x86, 0xA0, 0, 0];
+    let bad_inputs_count = [3_u8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+    let bad_outputs_count = [3_u8, 0, 0, 0, 0, 0x00, 0x01, 0x86, 0xA0, 0, 0];
     let bad_cases = [
         ExtTlvRejectionCase {
             label: "in_count",

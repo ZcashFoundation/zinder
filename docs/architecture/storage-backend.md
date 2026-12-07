@@ -186,10 +186,11 @@ presplit deterministically):
   `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
   stores a version 7 transaction's explicit fee, and its per-transaction
   extension `0x0002` holds that transaction's post-quantum inputs and lockbox
-  deposits. Explicit transparent facts use encoding version 2 when an output
-  has a post-quantum lock, which records the lock's format, scheme, and
-  32-byte commitment in place of a script. A reader rejects any of these facts
-  on an earlier transaction version. Together with
+  deposits. Each explicit transparent output starts with a lock-kind byte: a
+  script output then records its `scriptPubKey`, and a post-quantum output
+  records the lock's format, scheme, and 32-byte commitment. A reader rejects
+  a post-quantum output or these version 7 facts on an earlier transaction
+  version. Together with
   `ZSHRNG02` `Slab 0`, `splice_compact_block_wire` yields byte-identical
   transparent-inclusive `CompactBlock` frames. The supplement also provides
   the transaction facts for canonical replay.
