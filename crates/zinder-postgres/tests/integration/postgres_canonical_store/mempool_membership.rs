@@ -140,7 +140,12 @@ impl MembershipStore {
             .collect::<Result<Vec<_>>>()?;
         let tip = self.tip();
         self.mempool
-            .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_000), tip)
+            .replace_snapshot(
+                &entries,
+                &[],
+                UnixTimestampMillis::new(1_700_000_001_000),
+                tip,
+            )
             .await?;
         Ok(())
     }

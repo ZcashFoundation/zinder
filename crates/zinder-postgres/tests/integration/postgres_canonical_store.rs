@@ -853,7 +853,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
 
     let mut mp_writer = writer.open_mempool_writer().await?;
     mp_writer
-        .replace_snapshot(&[], UnixTimestampMillis::now(), build_tip)
+        .replace_snapshot(&[], &[], UnixTimestampMillis::now(), build_tip)
         .await?;
 
     verify_withdrawal_timestamp(&env, &mp_writer).await?;
@@ -980,7 +980,7 @@ async fn verify_mempool_waits_for_appended_tip(
         () = tokio::time::sleep(Duration::from_millis(150)) => {}
     }
     mp_writer
-        .replace_snapshot(&[], UnixTimestampMillis::now(), tip)
+        .replace_snapshot(&[], &[], UnixTimestampMillis::now(), tip)
         .await?;
     assert_eq!(opening.await?.chain_epoch_id, epoch.id);
     Ok(())
@@ -1561,7 +1561,12 @@ async fn verify_mempool_lifecycle(
         make_mempool_entry(3, 700, epoch)?,
     ];
     mp_writer
-        .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_000), tip)
+        .replace_snapshot(
+            &entries,
+            &[],
+            UnixTimestampMillis::new(1_700_000_001_000),
+            tip,
+        )
         .await?;
 
     let page1 = mp_reader
@@ -1582,7 +1587,12 @@ async fn verify_mempool_lifecycle(
     verify_snapshot_continuation(mp_reader, &page1, epoch.id).await?;
     verify_snapshot_walk_survives_inserts(mp_writer, mp_reader, &page1, epoch).await?;
     mp_writer
-        .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_500), tip)
+        .replace_snapshot(
+            &entries,
+            &[],
+            UnixTimestampMillis::new(1_700_000_001_500),
+            tip,
+        )
         .await?;
     assert_snapshot_expired(mp_reader, &page1).await?;
     let before_delta = mp_reader
@@ -1788,14 +1798,14 @@ async fn verify_mempool_recertification(
     ));
     let different_tip = BlockId::new(tip.height, BlockHash::from_bytes([0x42; 32]));
     writer
-        .replace_snapshot(&[], UnixTimestampMillis::now(), different_tip)
+        .replace_snapshot(&[], &[], UnixTimestampMillis::now(), different_tip)
         .await?;
     assert!(matches!(
         reader.events_after(None, NonZeroU32::MIN).await,
         Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
     writer
-        .replace_snapshot(&[], UnixTimestampMillis::now(), tip)
+        .replace_snapshot(&[], &[], UnixTimestampMillis::now(), tip)
         .await?;
     assert!(matches!(
         reader.transaction_lookup(missing).await?,
@@ -3104,6 +3114,7 @@ async fn verify_mempool_publication_gap(
     new_writer
         .replace_snapshot(
             &[make_mempool_entry(1, 100, rebuilt.visible_epoch())?],
+            &[],
             UnixTimestampMillis::now(),
             rebuilt.event_fence().visible_tip(),
         )
@@ -3121,6 +3132,7 @@ async fn publish_fixture_mempool(writer: &PostgresCanonicalWriter) -> Result<()>
     mempool
         .replace_snapshot(
             &[entry],
+            &[],
             UnixTimestampMillis::now(),
             writer.event_fence().visible_tip(),
         )

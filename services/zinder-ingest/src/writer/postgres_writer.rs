@@ -1,7 +1,7 @@
 //! PostgreSQL + object-storage canonical writer and live mempool coordinator.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     sync::Arc,
     time::{Duration, Instant},
@@ -16,7 +16,8 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, ChainEpoch, CommitmentTreeCheckpoint, MempoolEntry,
-    NetworkUpgradeActivations, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
+    NetworkUpgradeActivations, TransactionId, UnixTimestampMillis,
+    wire::encode_zinder_native_chain_name,
 };
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
@@ -36,7 +37,7 @@ use zinder_source::{
     MempoolSource, MempoolSourceEvent, MempoolSourceEventStream, NodeSet, NodeSource, SourceBlock,
     SourceError, TransactionBroadcaster as _,
 };
-use zinder_store::{CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage};
+use zinder_store::{CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage, MempoolEvent};
 
 use crate::{
     CanonicalFollowError, CanonicalWriterConfig, CanonicalWriterError, HistoricalWorkGate,
@@ -1341,7 +1342,7 @@ where
     }
 }
 
-async fn run_postgres_mempool_worker(
+pub(crate) async fn run_postgres_mempool_worker(
     source: Arc<dyn MempoolSource>,
     mut mempool_writer: PostgresMempoolWriter,
     ready_signal: MempoolReadySignal,
@@ -1403,6 +1404,60 @@ enum MempoolGenerationEnd {
     Reconnect,
 }
 
+/// A source generation's snapshot, staged until its completion marker.
+///
+/// As in the `rocksdb` live index, a removal the source reports while the
+/// snapshot loads takes the transaction out of the snapshot, and the snapshot
+/// records that removal instead of an `Invalidated` event with an unknown reason.
+#[derive(Default)]
+struct StagedPostgresMempool {
+    entries: Vec<MempoolEntry>,
+    removals: HashMap<TransactionId, (MempoolEvent, UnixTimestampMillis)>,
+}
+
+impl StagedPostgresMempool {
+    fn add(&mut self, entry: MempoolEntry) {
+        self.removals.remove(&entry.transaction_id());
+        self.entries.push(entry);
+    }
+
+    /// Stages an `Invalidated` or `Mined` source event and ignores any other.
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "MempoolSourceEvent is #[non_exhaustive]"
+    )]
+    fn stage_removal(&mut self, source_event: &MempoolSourceEvent) {
+        let event = match *source_event {
+            MempoolSourceEvent::Invalidated {
+                transaction_id,
+                reason,
+            } => MempoolEvent::Invalidated {
+                transaction_id,
+                reason,
+            },
+            MempoolSourceEvent::Mined {
+                transaction_id,
+                mined_height,
+                block_hash,
+            } => MempoolEvent::Mined {
+                transaction_id,
+                mined_height,
+                block_hash,
+            },
+            _ => return,
+        };
+        let transaction_id = event.transaction_id();
+        self.entries
+            .retain(|entry| entry.transaction_id() != transaction_id);
+        self.removals
+            .insert(transaction_id, (event, UnixTimestampMillis::now()));
+    }
+
+    fn reported_removals(&self) -> Vec<(MempoolEvent, UnixTimestampMillis)> {
+        self.removals.values().cloned().collect()
+    }
+}
+
 async fn drive_postgres_mempool_generation(
     stream: &mut MempoolSourceEventStream,
     mempool_writer: &mut PostgresMempoolWriter,
@@ -1415,7 +1470,7 @@ async fn drive_postgres_mempool_generation(
     ),
 ) -> Result<MempoolGenerationEnd, PostgresStoreError> {
     let mut hydrated = false;
-    let mut staged: Vec<MempoolEntry> = Vec::new();
+    let mut staged = StagedPostgresMempool::default();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let deactivated = observed_endpoint.clone().deactivated();
@@ -1477,7 +1532,7 @@ async fn handle_postgres_mempool_event(
     mempool_writer: &mut PostgresMempoolWriter,
     ready_signal: &MempoolReadySignal,
     observed_endpoint: &crate::ObservedNodeEndpoint,
-    (visible_epoch, hydrated, staged): (ChainEpoch, &mut bool, &mut Vec<MempoolEntry>),
+    (visible_epoch, hydrated, staged): (ChainEpoch, &mut bool, &mut StagedPostgresMempool),
 ) -> Result<bool, PostgresStoreError> {
     match next_ev {
         None => {
@@ -1543,9 +1598,11 @@ async fn handle_postgres_mempool_event(
             )
             .await
         }
-        Some(Ok(MempoolSourceEvent::Invalidated { .. } | MempoolSourceEvent::Mined { .. } | _)) => {
+        Some(Ok(source_event)) if !*hydrated => {
+            staged.stage_removal(&source_event);
             Ok(true)
         }
+        Some(Ok(_)) => Ok(true),
     }
 }
 
@@ -1553,13 +1610,18 @@ async fn complete_postgres_mempool_snapshot(
     mempool_writer: &mut PostgresMempoolWriter,
     ready_signal: &MempoolReadySignal,
     observed_endpoint: &crate::ObservedNodeEndpoint,
-    (source_tip, hydrated, staged): (BlockId, &mut bool, &mut Vec<MempoolEntry>),
+    (source_tip, hydrated, staged): (BlockId, &mut bool, &mut StagedPostgresMempool),
 ) -> Result<bool, PostgresStoreError> {
     if !observed_endpoint.is_active() {
         return Ok(false);
     }
     if let Err(error) = mempool_writer
-        .replace_snapshot(staged, UnixTimestampMillis::now(), source_tip)
+        .replace_snapshot(
+            &staged.entries,
+            &staged.reported_removals(),
+            UnixTimestampMillis::now(),
+            source_tip,
+        )
         .await
     {
         tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_snapshot_failed", %error, "mempool snapshot persist failed");
@@ -1569,7 +1631,7 @@ async fn complete_postgres_mempool_snapshot(
         }
         return Ok(false);
     }
-    staged.clear();
+    *staged = StagedPostgresMempool::default();
     *hydrated = true;
     ready_signal.certify_source_tip(source_tip, observed_endpoint.clone());
     Ok(true)
@@ -1578,13 +1640,13 @@ async fn complete_postgres_mempool_snapshot(
 async fn add_postgres_mempool_entry(
     src_entry: zinder_source::MempoolSourceEntry,
     visible_epoch: ChainEpoch,
-    (hydrated, staged): (bool, &mut Vec<MempoolEntry>),
+    (hydrated, staged): (bool, &mut StagedPostgresMempool),
     mempool_writer: &mut PostgresMempoolWriter,
     ready_signal: &MempoolReadySignal,
 ) -> Result<bool, PostgresStoreError> {
     match build_mempool_entry(src_entry, visible_epoch) {
         Ok(entry) if !hydrated => {
-            staged.push(entry);
+            staged.add(entry);
             Ok(true)
         }
         Ok(entry) => {
