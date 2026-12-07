@@ -125,7 +125,7 @@ pub enum CanonicalWriterError {
     /// The private canonical-control server stopped while the writer was still running.
     #[error("canonical control server failed: {reason}")]
     ControlServer {
-        /// Redacted tonic transport failure.
+        /// Redacted tonic transport failure and its causes.
         reason: String,
     },
     /// The live mempool owner stopped while the canonical writer was still running.

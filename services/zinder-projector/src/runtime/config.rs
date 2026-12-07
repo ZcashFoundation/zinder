@@ -254,7 +254,7 @@ pub enum ProjectorError {
 
     /// Serving the `ProjectorControl` gRPC endpoint failed.
     #[error("projector owner control server failed: {0}")]
-    ProjectorControlServer(tonic::transport::Error),
+    ProjectorControlServer(#[source] tonic::transport::Error),
 
     /// The `ProjectorControl` gRPC server exited unexpectedly.
     #[error("projector owner control server stopped unexpectedly")]
@@ -816,6 +816,32 @@ mod tests {
                 .checked_mul(2)
                 .is_some_and(|headroom| DEFAULT_TEMPORARY_FILE_BYTES_PER_SORTER >= headroom)
         );
+    }
+
+    #[tokio::test]
+    async fn owner_control_server_failure_names_its_cause() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let held_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let listen_addr = held_listener.local_addr()?;
+        let bind_error = std::net::TcpListener::bind(listen_addr)
+            .err()
+            .ok_or("a second bind of a held port must fail")?;
+        let transport_error = tonic::transport::Server::builder()
+            .add_routes(tonic::service::Routes::default())
+            .serve(listen_addr)
+            .await
+            .err()
+            .ok_or("serving on a held port must fail")?;
+
+        let error = ProjectorError::ProjectorControlServer(transport_error);
+
+        assert!(
+            zinder_runtime::ErrorChain(&error)
+                .to_string()
+                .ends_with(&bind_error.to_string()),
+            "owner control server failure must name its cause: {error}"
+        );
+        Ok(())
     }
 
     #[test]

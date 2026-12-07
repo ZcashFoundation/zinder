@@ -701,7 +701,7 @@ async fn supervise_canonical_writer<WriterOutput>(
                 cancel.cancel();
                 let reason = match server_outcome {
                     Ok(Ok(())) => "canonical control server stopped unexpectedly".to_owned(),
-                    Ok(Err(error)) => error.to_string(),
+                    Ok(Err(error)) => zinder_runtime::ErrorChain(&error).to_string(),
                     Err(error) => error.to_string(),
                 };
                 Err(crate::CanonicalWriterError::ControlServer { reason })
@@ -2308,6 +2308,45 @@ source = "zebra-json-rpc"
                 capability: NodeCapability::HistoricalBlockBodies
             }
         ));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervisor_names_the_control_server_bind_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let held_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let listen_addr = held_listener.local_addr()?;
+        let bind_error = std::net::TcpListener::bind(listen_addr)
+            .err()
+            .ok_or("a second bind of a held port must fail")?;
+        let cancel = CancellationToken::new();
+        let mut control_tasks = test_control_tasks(tokio::spawn(std::future::pending()));
+        let server_cancel = cancel.clone();
+        control_tasks.server = Some(tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_shutdown(listen_addr, server_cancel.cancelled_owned())
+                .await
+        }));
+
+        let error = supervise_canonical_writer(
+            std::future::pending::<Result<(), CanonicalWriterError>>(),
+            &cancel,
+            &mut control_tasks,
+        )
+        .await
+        .err()
+        .ok_or("a control server bind failure must fail the canonical writer")?;
+
+        assert!(
+            error.to_string().ends_with(&bind_error.to_string()),
+            "control server failure must name its cause: {error}"
+        );
+        assert!(cancel.is_cancelled());
+        assert!(control_tasks.server_completed);
+        let _completed_server = control_tasks.server.take();
+        stop_test_control_tasks(&mut control_tasks).await;
 
         Ok(())
     }
