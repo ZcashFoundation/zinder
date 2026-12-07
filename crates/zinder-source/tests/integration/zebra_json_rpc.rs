@@ -1616,7 +1616,7 @@ async fn unreadable_stored_block_refusal_is_a_missing_capability() -> eyre::Resu
 #[tokio::test]
 async fn checkpoint_refusal_of_an_unreadable_stored_block_is_a_missing_capability()
 -> eyre::Result<()> {
-    // Zebra reads the block body to answer `z_gettreestate`.
+    // Zebra 7.2.0 and earlier read the block body to answer `z_gettreestate`.
     let server = JsonRpcTestServer::start([method("z_gettreestate").reply(
         RpcReply::error_with_code(-1, ZEBRA_INCOMPLETE_BLOCK_BODY_MESSAGE),
     )])?;
@@ -2101,6 +2101,34 @@ async fn fetch_chain_checkpoint_for_block_reports_a_block_that_left_the_best_cha
         .await
         .err()
         .ok_or_else(|| eyre!("a block outside the best chain has no tree state"))?;
+
+    assert!(matches!(
+        error,
+        SourceError::BlockUnavailable { height, .. } if height == BlockHeight::new(100)
+    ));
+    assert_eq!(
+        error.upstream_classification(),
+        SourceFailureClass::UpstreamViewChanged
+    );
+    Ok(())
+}
+
+/// Zebra 7.3.0 and Zakura refuse a height-keyed read whose block or active
+/// pool tree leaves the best chain between their lookups, where Zebra 7.2.0
+/// answered with an empty tree for an active pool.
+#[tokio::test]
+async fn fetch_chain_checkpoint_reports_a_height_whose_tree_state_left_the_best_chain()
+-> eyre::Result<()> {
+    let server = JsonRpcTestServer::start([method("z_gettreestate").reply(
+        RpcReply::error_with_code(-8, "the requested block is not in the main chain"),
+    )])?;
+    let source = regtest_source(&server)?;
+
+    let error = source
+        .fetch_chain_checkpoint(BlockHeight::new(100), &checkpoint_activations(1, 200)?)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a height outside the best chain has no tree state"))?;
 
     assert!(matches!(
         error,
