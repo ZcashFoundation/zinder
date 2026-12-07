@@ -4,8 +4,8 @@ use zakura_primitives::transaction::v7::{
     BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
 };
 use zinder_core::{
-    BlockHeight, Network, NetworkUpgradeActivations, TransactionVersion, TransparentInputFact,
-    TransparentLock, TransparentOutPoint, transaction_fee_zat,
+    BlockHeight, Network, NetworkUpgradeActivations, TransactionId, TransactionVersion,
+    TransparentInputFact, TransparentLock, TransparentOutPoint, transaction_fee_zat,
     wire::{
         decode_rpc_transaction_id_hex, encode_internal_transaction_id,
         encode_rpc_transaction_id_hex,
@@ -730,6 +730,17 @@ fn with_null_outpoint(
     raw_transaction: &[u8],
     spent: TransparentOutPoint,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    with_spent_outpoint(raw_transaction, spent, [0; 32], u32::MAX)
+}
+
+/// Replaces the outpoint `spent` in `raw_transaction` with the outpoint whose
+/// internal-order hash is `hash` and whose index is `output_index`.
+fn with_spent_outpoint(
+    raw_transaction: &[u8],
+    spent: TransparentOutPoint,
+    hash: [u8; 32],
+    output_index: u32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut encoded = encode_internal_transaction_id(spent.transaction_id).to_vec();
     encoded.extend(spent.output_index.to_le_bytes());
     let at = raw_transaction
@@ -737,8 +748,8 @@ fn with_null_outpoint(
         .position(|window| window == encoded.as_slice())
         .ok_or("transaction does not encode its spent outpoint")?;
     let mut edited = raw_transaction.to_vec();
-    edited[at..at + 32].fill(0);
-    edited[at + 32..at + 36].copy_from_slice(&u32::MAX.to_le_bytes());
+    edited[at..at + 32].copy_from_slice(&hash);
+    edited[at + 32..at + 36].copy_from_slice(&output_index.to_le_bytes());
     Ok(edited)
 }
 
@@ -814,6 +825,38 @@ fn null_outpoint_spends_are_refused_for_every_input_kind() -> Result<(), Box<dyn
         assert!(
             matches!(&refusal, DecodeError::Malformed { reason } if reason.contains("null")),
             "{refusal:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The null outpoint needs both the zero hash and the maximum index, so an
+/// input that has only one of them is an ordinary spend.
+#[test]
+fn an_input_with_half_the_null_outpoint_is_an_ordinary_spend() -> Result<(), Box<dyn Error>> {
+    let activations = regtest_activations();
+    let chain = decoded_fixture_chain()?;
+    let legacy_spend = fixture_transaction(&chain, 111, 1)?;
+    let spent = *legacy_spend
+        .oracle
+        .script_inputs
+        .first()
+        .ok_or("spend has no input")?;
+    for (hash, output_index) in [
+        (
+            encode_internal_transaction_id(spent.transaction_id),
+            u32::MAX,
+        ),
+        ([0; 32], spent.output_index),
+    ] {
+        let edited = with_spent_outpoint(&legacy_spend.raw_transaction, spent, hash, output_index)?;
+        let decoded = decode_transaction(&edited)?;
+        assert!(decoded.is_zakura_decoded());
+        let facts = decoded.public_fact_set(None, &activations)?;
+        let renamed = TransparentOutPoint::new(TransactionId::from_bytes(hash), output_index);
+        assert_eq!(
+            facts.transparent_inputs.first(),
+            Some(&TransparentInputFact::new(0, renamed))
         );
     }
     Ok(())
