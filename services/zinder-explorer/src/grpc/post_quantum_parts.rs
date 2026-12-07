@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use zinder_core::{
-    DisplacedBlockPostQuantumCoinbaseOutput, TransactionId, TransparentInputFact, TransparentLock,
-    TransparentOutPoint, TransparentOutputFact,
+    TransactionId, TransparentInputFact, TransparentLock, TransparentOutPoint,
+    TransparentOutputFact,
 };
 use zinder_proto::v1::explorer::{
     DisplacedBlockPostQuantumCoinbaseOutput as WireDisplacedPostQuantumOutput, PostQuantumInput,
@@ -67,21 +67,27 @@ pub(super) fn encode_post_quantum_inputs(
         .collect()
 }
 
-/// Encodes the post-quantum coinbase payouts of a displaced block or its
-/// canonical counterpart.
-pub(super) fn encode_displaced_post_quantum_coinbase_outputs<'a>(
-    outputs: impl IntoIterator<Item = &'a DisplacedBlockPostQuantumCoinbaseOutput>,
+/// Encodes the post-quantum outputs among a coinbase's `outputs` for a
+/// displaced block or its canonical counterpart.
+pub(super) fn encode_displaced_post_quantum_coinbase_outputs(
+    outputs: &[TransparentOutputFact],
 ) -> Vec<WireDisplacedPostQuantumOutput> {
     outputs
-        .into_iter()
-        .map(|output| WireDisplacedPostQuantumOutput {
-            output_index: output.output_index,
-            value_zat: output.value_zat,
-            lock: Some(post_quantum_lock_message(
-                output.format,
-                output.scheme,
-                &output.commitment,
-            )),
+        .iter()
+        .filter_map(|output| {
+            let TransparentLock::PostQuantum {
+                format,
+                scheme,
+                commitment,
+            } = &output.lock
+            else {
+                return None;
+            };
+            Some(WireDisplacedPostQuantumOutput {
+                output_index: output.output_index,
+                value_zat: output.value_zat,
+                lock: Some(post_quantum_lock_message(*format, *scheme, commitment)),
+            })
         })
         .collect()
 }

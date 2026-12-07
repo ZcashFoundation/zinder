@@ -2,79 +2,9 @@
 
 use crate::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockId, ChainEpochId,
-    FinalNoteCommitmentRoot, ShieldedProtocol, TransactionId, TransparentLock,
-    TransparentOutputFact, UnixTimestampMillis,
+    FinalNoteCommitmentRoot, ShieldedProtocol, TransactionId, TransparentOutputFact,
+    UnixTimestampMillis,
 };
-
-/// Transparent coinbase payout retained with a displaced block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DisplacedBlockCoinbaseOutput {
-    /// Output index within the coinbase transaction.
-    pub output_index: u32,
-    /// Output value in zatoshis.
-    pub value_zat: u64,
-    /// Raw transparent `scriptPubKey` bytes used to derive the payout address.
-    pub script_pub_key: Vec<u8>,
-}
-
-impl DisplacedBlockCoinbaseOutput {
-    /// Creates a retained transparent coinbase payout.
-    #[must_use]
-    pub fn new(output_index: u32, value_zat: u64, script_pub_key: impl Into<Vec<u8>>) -> Self {
-        Self {
-            output_index,
-            value_zat,
-            script_pub_key: script_pub_key.into(),
-        }
-    }
-
-    /// The payout a displaced block retains for a coinbase script output, or
-    /// `None` for a post-quantum output.
-    #[must_use]
-    pub fn from_output(output: &TransparentOutputFact) -> Option<Self> {
-        output
-            .script_pub_key()
-            .map(|script_pub_key| Self::new(output.output_index, output.value_zat, script_pub_key))
-    }
-}
-
-/// Post-quantum coinbase payout retained with a displaced block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DisplacedBlockPostQuantumCoinbaseOutput {
-    /// Output index within the coinbase transaction, after its script
-    /// outputs.
-    pub output_index: u32,
-    /// Output value in zatoshis.
-    pub value_zat: u64,
-    /// Post-quantum output format.
-    pub format: u8,
-    /// Signature scheme within `format`.
-    pub scheme: u8,
-    /// Commitment to the script that spends the output.
-    pub commitment: [u8; 32],
-}
-
-impl DisplacedBlockPostQuantumCoinbaseOutput {
-    /// The payout a displaced block retains for a coinbase post-quantum
-    /// output, or `None` for a script output.
-    #[must_use]
-    pub const fn from_output(output: &TransparentOutputFact) -> Option<Self> {
-        match output.lock {
-            TransparentLock::PostQuantum {
-                format,
-                scheme,
-                commitment,
-            } => Some(Self {
-                output_index: output.output_index,
-                value_zat: output.value_zat,
-                format,
-                scheme,
-                commitment,
-            }),
-            TransparentLock::Script { .. } => None,
-        }
-    }
-}
 
 /// Product-neutral facts retained when a canonical block is displaced.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,11 +15,9 @@ pub struct DisplacedBlock {
     pub header: BlockHeaderArtifact,
     /// Transaction identifiers in block order.
     pub transaction_ids: Vec<TransactionId>,
-    /// Transparent payout outputs from the coinbase transaction, in output order.
-    pub coinbase_outputs: Vec<DisplacedBlockCoinbaseOutput>,
-    /// Post-quantum payout outputs from the coinbase transaction, in output
-    /// order.
-    pub post_quantum_coinbase_outputs: Vec<DisplacedBlockPostQuantumCoinbaseOutput>,
+    /// Every output of the coinbase transaction, in output order: script
+    /// outputs first, then post-quantum outputs.
+    pub coinbase_outputs: Vec<TransparentOutputFact>,
     /// Serialized consensus block bytes when raw block retention was enabled.
     pub raw_block_bytes: Option<Vec<u8>>,
     /// Final post-block roots captured from the canonical artifact before displacement.

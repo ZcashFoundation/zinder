@@ -7,10 +7,9 @@ use tokio_postgres::types::Type;
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata,
-    DisplacedBlockCoinbaseOutput, DisplacedBlockPostQuantumCoinbaseOutput, Network,
-    NetworkUpgradeActivations, ShieldedProtocol, StandardFee, TransparentOutputFact,
-    UnixTimestampMillis, decode_canonical_block_replay,
+    CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata, Network,
+    NetworkUpgradeActivations, ShieldedProtocol, StandardFee, TransparentLock,
+    TransparentOutputFact, UnixTimestampMillis, decode_canonical_block_replay,
 };
 use zinder_segment_store::SegmentBlobStore;
 use zinder_store::{
@@ -24,10 +23,10 @@ use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
     EVENT_KIND_COMMITTED, EVENT_KIND_REVERTED, PersistedActivationJournal,
     PersistedChainEventRecord, PersistedDisplacedDetail, PersistedDisplacedSummary,
-    PersistedPostQuantumCoinbaseOutput, decode_frontiers_bytes, decode_raw_blob_retention,
-    encode_block_header_bytes, encode_chain_tip_metadata_bytes, encode_frontiers_bytes,
-    encode_raw_blob_retention, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32,
-    u32_to_i32, u64_to_i64,
+    PersistedPostQuantumCoinbaseOutput, PersistedScriptCoinbaseOutput, decode_frontiers_bytes,
+    decode_raw_blob_retention, encode_block_header_bytes, encode_chain_tip_metadata_bytes,
+    encode_frontiers_bytes, encode_raw_blob_retention, i64_to_u32, i64_to_u64, protocol_to_i16,
+    slice_to_array32, u32_to_i32, u64_to_i64,
 };
 use crate::reader::PostgresWriterUpgradePark;
 use crate::schema::{
@@ -2237,34 +2236,37 @@ fn coinbase_transparent_outputs(facts: &CanonicalBlockFacts) -> &[TransparentOut
         .map_or(&[], |coinbase| coinbase.transparent_outputs.as_slice())
 }
 
-/// The script coinbase payouts a displaced-block summary keeps, in output
-/// order.
-fn displaced_coinbase_outputs(facts: &CanonicalBlockFacts) -> Vec<(u32, u64, Vec<u8>)> {
-    coinbase_transparent_outputs(facts)
-        .iter()
-        .filter_map(DisplacedBlockCoinbaseOutput::from_output)
-        .map(|output| (output.output_index, output.value_zat, output.script_pub_key))
-        .collect()
-}
-
-/// The post-quantum coinbase payouts a displaced-block summary keeps, in
-/// output order.
-fn displaced_post_quantum_coinbase_outputs(
+/// Splits the coinbase outputs a displaced-block summary keeps into its
+/// persisted script and post-quantum lists, each in output order.
+fn persisted_coinbase_outputs(
     facts: &CanonicalBlockFacts,
-) -> Vec<PersistedPostQuantumCoinbaseOutput> {
-    coinbase_transparent_outputs(facts)
-        .iter()
-        .filter_map(DisplacedBlockPostQuantumCoinbaseOutput::from_output)
-        .map(|output| {
-            (
+) -> (
+    Vec<PersistedScriptCoinbaseOutput>,
+    Vec<PersistedPostQuantumCoinbaseOutput>,
+) {
+    let mut script_outputs = Vec::new();
+    let mut post_quantum_outputs = Vec::new();
+    for output in coinbase_transparent_outputs(facts) {
+        match &output.lock {
+            TransparentLock::Script { script_pub_key, .. } => script_outputs.push((
                 output.output_index,
                 output.value_zat,
-                output.format,
-                output.scheme,
-                output.commitment,
-            )
-        })
-        .collect()
+                script_pub_key.clone(),
+            )),
+            TransparentLock::PostQuantum {
+                format,
+                scheme,
+                commitment,
+            } => post_quantum_outputs.push((
+                output.output_index,
+                output.value_zat,
+                *format,
+                *scheme,
+                *commitment,
+            )),
+        }
+    }
+    (script_outputs, post_quantum_outputs)
 }
 
 fn encode_displaced_row_payloads(
@@ -2289,8 +2291,7 @@ fn encode_displaced_row_payloads(
             f.final_note_commitment_roots(BlockId::new(height, BlockHash::from_bytes(block_hash)))
         });
 
-    let coinbase_outputs = displaced_coinbase_outputs(&facts);
-    let post_quantum_coinbase_outputs = displaced_post_quantum_coinbase_outputs(&facts);
+    let (coinbase_outputs, post_quantum_coinbase_outputs) = persisted_coinbase_outputs(&facts);
     let tx_ids = facts
         .transactions
         .iter()
@@ -3695,14 +3696,10 @@ mod tests {
             transactions: vec![coinbase],
         };
 
-        assert_eq!(
-            displaced_coinbase_outputs(&facts),
-            [(1, 1_000, script_pub_key)]
-        );
-        assert_eq!(
-            displaced_post_quantum_coinbase_outputs(&facts),
-            [(0, 9_000, 1, 1, [0x5a; 32])]
-        );
+        let (script_outputs, post_quantum_outputs) = persisted_coinbase_outputs(&facts);
+
+        assert_eq!(script_outputs, [(1, 1_000, script_pub_key)]);
+        assert_eq!(post_quantum_outputs, [(0, 9_000, 1, 1, [0x5a; 32])]);
     }
 
     struct PruneTestEnv {

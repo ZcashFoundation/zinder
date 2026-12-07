@@ -1915,10 +1915,7 @@ mod tests {
             newest.transaction_ids,
             vec![TransactionId::from_bytes([9; 32])]
         );
-        assert_keeps_both_coinbase_payout_kinds(
-            newest,
-            &page.blocks[0].post_quantum_coinbase_outputs,
-        );
+        assert_keeps_both_coinbase_payout_kinds(newest, &page.blocks[0].coinbase_outputs);
         assert_eq!(newest.raw_block_bytes, Some(vec![6, 7, 8, 1, 2, 3, 4, 5]));
         assert_eq!(
             newest
@@ -1957,30 +1954,16 @@ mod tests {
 
     fn assert_keeps_both_coinbase_payout_kinds(
         block: &zinder_core::DisplacedBlock,
-        summary_post_quantum_outputs: &[zinder_core::DisplacedBlockPostQuantumCoinbaseOutput],
+        summary_coinbase_outputs: &[zinder_core::TransparentOutputFact],
     ) {
         assert_eq!(
             block.coinbase_outputs,
-            [zinder_core::DisplacedBlockCoinbaseOutput::new(
-                0,
-                42,
-                [0x51]
-            )]
+            [
+                zinder_core::TransparentOutputFact::script(0, 42, [0x51]),
+                zinder_core::TransparentOutputFact::post_quantum(1, 77, 1, 1, [0x5a; 32]),
+            ]
         );
-        assert_eq!(
-            block.post_quantum_coinbase_outputs,
-            [zinder_core::DisplacedBlockPostQuantumCoinbaseOutput {
-                output_index: 1,
-                value_zat: 77,
-                format: 1,
-                scheme: 1,
-                commitment: [0x5a; 32],
-            }]
-        );
-        assert_eq!(
-            summary_post_quantum_outputs,
-            block.post_quantum_coinbase_outputs
-        );
+        assert_eq!(summary_coinbase_outputs, block.coinbase_outputs);
     }
 
     #[test]

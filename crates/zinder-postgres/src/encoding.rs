@@ -691,13 +691,16 @@ pub(crate) struct PersistedDisplacedSummary {
     pub(crate) block_hash: [u8; 32],
     pub(crate) header_bytes: Vec<u8>,
     pub(crate) transaction_ids: Vec<[u8; 32]>,
-    pub(crate) coinbase_outputs: Vec<(u32, u64, Vec<u8>)>,
+    pub(crate) coinbase_outputs: Vec<PersistedScriptCoinbaseOutput>,
     /// `(output_index, value_zat, format, scheme, commitment)` of each
     /// post-quantum coinbase output.
     pub(crate) post_quantum_coinbase_outputs: Vec<PersistedPostQuantumCoinbaseOutput>,
     pub(crate) displacement_epoch_id: u64,
     pub(crate) displaced_at_ms: u64,
 }
+
+/// `(output_index, value_zat, script_pub_key)` of a script coinbase output.
+pub(crate) type PersistedScriptCoinbaseOutput = (u32, u64, Vec<u8>);
 
 pub(crate) type PersistedPostQuantumCoinbaseOutput = (u32, u64, u8, u8, [u8; 32]);
 

@@ -6,10 +6,10 @@ use rust_rocksdb::{DB, ReadOptions, WriteBatch};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
     BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
-    DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedBlockCoinbaseOutput,
-    DisplacedBlockPostQuantumCoinbaseOutput, DisplacedRootArchiveCoverage, DisplacedRootCandidate,
-    FinalNoteCommitmentRoot, SerializedBytesDigest, ShieldedProtocol, TransactionId,
-    UnixTimestampMillis, decode_canonical_block_replay, encode_canonical_block_replay,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
+    DisplacedRootCandidate, FinalNoteCommitmentRoot, SerializedBytesDigest, ShieldedProtocol,
+    TransactionId, TransparentOutputFact, UnixTimestampMillis, decode_canonical_block_replay,
+    encode_canonical_block_replay,
 };
 
 use super::{
@@ -412,11 +412,9 @@ pub struct ArchivedDisplacedBlockSummary {
     pub header: BlockHeaderArtifact,
     /// Transaction identifiers in block order.
     pub transaction_ids: Vec<TransactionId>,
-    /// Transparent payout outputs from the coinbase transaction, in output order.
-    pub coinbase_outputs: Vec<DisplacedBlockCoinbaseOutput>,
-    /// Post-quantum payout outputs from the coinbase transaction, in output
-    /// order.
-    pub post_quantum_coinbase_outputs: Vec<DisplacedBlockPostQuantumCoinbaseOutput>,
+    /// Every output of the coinbase transaction, in output order: script
+    /// outputs first, then post-quantum outputs.
+    pub coinbase_outputs: Vec<TransparentOutputFact>,
     /// Chain event that displaced this block.
     pub displacement_event_sequence: u64,
     /// Epoch made visible by the displacement event.
@@ -581,8 +579,7 @@ struct ValidatedArchiveRecord<'a> {
     position: ArchivePosition,
     header: BlockHeaderArtifact,
     transaction_ids: Vec<TransactionId>,
-    coinbase_outputs: Vec<DisplacedBlockCoinbaseOutput>,
-    post_quantum_coinbase_outputs: Vec<DisplacedBlockPostQuantumCoinbaseOutput>,
+    coinbase_outputs: Vec<TransparentOutputFact>,
     record: BorrowedArchiveRecord<'a>,
 }
 
@@ -1669,22 +1666,11 @@ fn extract_validated_archive_record<'a>(
             "archive canonical replay must have tx[0] as its unique coinbase",
         ));
     }
-    let coinbase_outputs = coinbase
-        .transparent_outputs
-        .iter()
-        .filter_map(DisplacedBlockCoinbaseOutput::from_output)
-        .collect();
-    let post_quantum_coinbase_outputs = coinbase
-        .transparent_outputs
-        .iter()
-        .filter_map(DisplacedBlockPostQuantumCoinbaseOutput::from_output)
-        .collect();
     Ok(ValidatedArchiveRecord {
         position,
         header: facts.block_header.clone(),
         transaction_ids,
-        coinbase_outputs,
-        post_quantum_coinbase_outputs,
+        coinbase_outputs: coinbase.transparent_outputs.clone(),
         record,
     })
 }
@@ -1697,7 +1683,6 @@ fn derive_displaced_summary(
         header: validated.header.clone(),
         transaction_ids: validated.transaction_ids.clone(),
         coinbase_outputs: validated.coinbase_outputs.clone(),
-        post_quantum_coinbase_outputs: validated.post_quantum_coinbase_outputs.clone(),
         displacement_event_sequence: validated.position.event_sequence,
         displacement_epoch: validated.record.displacement_epoch,
         displaced_at: validated.record.displaced_at,
@@ -1710,7 +1695,6 @@ fn derive_displaced_block(validated: ValidatedArchiveRecord<'_>) -> DisplacedBlo
         header: validated.header,
         transaction_ids: validated.transaction_ids,
         coinbase_outputs: validated.coinbase_outputs,
-        post_quantum_coinbase_outputs: validated.post_quantum_coinbase_outputs,
         raw_block_bytes: validated.record.raw_block_bytes.map(<[u8]>::to_vec),
         final_note_commitment_roots: validated.record.final_note_commitment_roots,
         displacement_event_sequence: validated.position.event_sequence,

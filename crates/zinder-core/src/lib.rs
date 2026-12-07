@@ -80,8 +80,8 @@ pub use commitment_tree_codec::{
 };
 pub use compact_scan::{CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers};
 pub use displaced_block::{
-    DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedBlockCoinbaseOutput,
-    DisplacedBlockPostQuantumCoinbaseOutput, DisplacedRootArchiveCoverage, DisplacedRootCandidate,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
+    DisplacedRootCandidate,
 };
 pub use mempool::{
     DecodedMempoolTransaction, MempoolEntry, MempoolEntryBuildError, MempoolEntryParts,

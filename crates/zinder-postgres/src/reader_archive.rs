@@ -6,9 +6,9 @@ use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
-    ChainEpochId, DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedBlockCoinbaseOutput,
-    DisplacedBlockPostQuantumCoinbaseOutput, DisplacedRootArchiveCoverage, DisplacedRootCandidate,
-    FinalNoteCommitmentRoot, Network, TransactionId, UnixTimestampMillis,
+    ChainEpochId, DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
+    DisplacedRootCandidate, FinalNoteCommitmentRoot, Network, TransactionId, TransparentOutputFact,
+    UnixTimestampMillis,
 };
 use zinder_store::{
     ArchivedDisplacedBlockSummary, ArtifactFamily, ChainEpochCommitted, ChainEvent,
@@ -21,7 +21,7 @@ use zinder_store::{
 use crate::PostgresStoreError;
 use crate::encoding::{
     PersistedChainEventRecord, PersistedDisplacedDetail, PersistedDisplacedSummary,
-    PersistedPostQuantumCoinbaseOutput, decode_block_header_bytes,
+    PersistedPostQuantumCoinbaseOutput, PersistedScriptCoinbaseOutput, decode_block_header_bytes,
     decode_canonical_replay_for_block, decode_displaced_roots_tuple, decode_frontiers_bytes,
     i16_to_protocol, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32, u64_to_i64,
 };
@@ -147,40 +147,39 @@ fn parse_displaced_summary_row(
         .into_iter()
         .map(TransactionId::from_bytes)
         .collect();
-    let coinbase_outputs = summary
-        .coinbase_outputs
-        .into_iter()
-        .map(|(idx, val_zat, spk)| DisplacedBlockCoinbaseOutput::new(idx, val_zat, spk))
-        .collect();
+    let coinbase_outputs = coinbase_outputs(
+        summary.coinbase_outputs,
+        summary.post_quantum_coinbase_outputs,
+    );
     Ok(ArchivedDisplacedBlockSummary {
         block_hash: hash,
         header,
         transaction_ids,
         coinbase_outputs,
-        post_quantum_coinbase_outputs: post_quantum_coinbase_outputs(
-            summary.post_quantum_coinbase_outputs,
-        ),
         displacement_event_sequence: seq,
         displacement_epoch: ChainEpochId::new(summary.displacement_epoch_id),
         displaced_at: UnixTimestampMillis::new(summary.displaced_at_ms),
     })
 }
 
-fn post_quantum_coinbase_outputs(
-    persisted: Vec<PersistedPostQuantumCoinbaseOutput>,
-) -> Vec<DisplacedBlockPostQuantumCoinbaseOutput> {
-    persisted
-        .into_iter()
-        .map(|(output_index, value_zat, format, scheme, commitment)| {
-            DisplacedBlockPostQuantumCoinbaseOutput {
-                output_index,
-                value_zat,
-                format,
-                scheme,
-                commitment,
-            }
-        })
-        .collect()
+/// Rebuilds a coinbase's outputs in output order from the persisted script
+/// and post-quantum lists. Post-quantum outputs always follow script outputs.
+fn coinbase_outputs(
+    script_outputs: Vec<PersistedScriptCoinbaseOutput>,
+    post_quantum_outputs: Vec<PersistedPostQuantumCoinbaseOutput>,
+) -> Vec<TransparentOutputFact> {
+    let script_outputs =
+        script_outputs
+            .into_iter()
+            .map(|(output_index, value_zat, script_pub_key)| {
+                TransparentOutputFact::script(output_index, value_zat, script_pub_key)
+            });
+    let post_quantum_outputs = post_quantum_outputs.into_iter().map(
+        |(output_index, value_zat, format, scheme, commitment)| {
+            TransparentOutputFact::post_quantum(output_index, value_zat, format, scheme, commitment)
+        },
+    );
+    script_outputs.chain(post_quantum_outputs).collect()
 }
 
 pub(crate) async fn read_displaced_block_count(
@@ -287,11 +286,10 @@ pub(crate) async fn read_displaced_block_by_hash(
         .into_iter()
         .map(TransactionId::from_bytes)
         .collect();
-    let coinbase_outputs = summary
-        .coinbase_outputs
-        .into_iter()
-        .map(|(idx, val_zat, spk)| DisplacedBlockCoinbaseOutput::new(idx, val_zat, spk))
-        .collect();
+    let coinbase_outputs = coinbase_outputs(
+        summary.coinbase_outputs,
+        summary.post_quantum_coinbase_outputs,
+    );
     let final_note_commitment_roots =
         decode_displaced_roots_tuple(header.height, detail.final_roots);
     Ok(Some(DisplacedBlock {
@@ -299,9 +297,6 @@ pub(crate) async fn read_displaced_block_by_hash(
         header,
         transaction_ids,
         coinbase_outputs,
-        post_quantum_coinbase_outputs: post_quantum_coinbase_outputs(
-            summary.post_quantum_coinbase_outputs,
-        ),
         raw_block_bytes: detail.raw_block_bytes,
         final_note_commitment_roots,
         displacement_event_sequence: seq,

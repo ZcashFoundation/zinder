@@ -2672,10 +2672,6 @@ fn assert_displaced_summaries_match(
         assert_eq!(summary.transaction_ids, full.transaction_ids);
         assert_eq!(summary.coinbase_outputs, full.coinbase_outputs);
         assert_eq!(
-            summary.post_quantum_coinbase_outputs,
-            full.post_quantum_coinbase_outputs
-        );
-        assert_eq!(
             summary.displacement_event_sequence,
             full.displacement_event_sequence
         );

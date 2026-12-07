@@ -8,7 +8,7 @@ use prost::Message as _;
 use tonic::Status;
 use zinder_core::{
     BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, TransactionIntrinsicValueBalances,
+    ChainEpochId, TransactionIntrinsicValueBalances, TransparentOutputFact,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{
@@ -428,22 +428,6 @@ pub(crate) fn encode_canonical_counterpart(
     }
     let transaction_count = u32::try_from(facts.transactions.len())
         .map_err(|_| ExplorerError::internal("canonical block transaction count exceeds u32"))?;
-    let coinbase_outputs = coinbase
-        .transparent_outputs
-        .iter()
-        .filter_map(|output| {
-            Some(DisplacedBlockCoinbaseOutput {
-                output_index: output.output_index,
-                value_zat: output.value_zat,
-                script_pub_key: output.script_pub_key()?.to_vec(),
-            })
-        })
-        .collect();
-    let post_quantum_coinbase_outputs = coinbase
-        .transparent_outputs
-        .iter()
-        .filter_map(zinder_core::DisplacedBlockPostQuantumCoinbaseOutput::from_output)
-        .collect::<Vec<_>>();
     Ok(DisplacedBlockCanonicalCounterpart {
         block_height: facts.block_header.height.value(),
         block_hash: encode_rpc_block_hash_hex(facts.block_header.block_hash),
@@ -452,11 +436,28 @@ pub(crate) fn encode_canonical_counterpart(
         total_size_bytes: facts.block_header.block_size_bytes,
         difficulty_bits: facts.block_header.bits,
         transaction_count,
-        coinbase_outputs,
+        coinbase_outputs: encode_displaced_script_coinbase_outputs(&coinbase.transparent_outputs),
         post_quantum_coinbase_outputs: encode_displaced_post_quantum_coinbase_outputs(
-            &post_quantum_coinbase_outputs,
+            &coinbase.transparent_outputs,
         ),
     })
+}
+
+/// Encodes the script outputs among a coinbase's `outputs` for a displaced
+/// block or its canonical counterpart.
+pub(super) fn encode_displaced_script_coinbase_outputs(
+    outputs: &[TransparentOutputFact],
+) -> Vec<DisplacedBlockCoinbaseOutput> {
+    outputs
+        .iter()
+        .filter_map(|output| {
+            Some(DisplacedBlockCoinbaseOutput {
+                output_index: output.output_index,
+                value_zat: output.value_zat,
+                script_pub_key: output.script_pub_key()?.to_vec(),
+            })
+        })
+        .collect()
 }
 
 /// Encodes domain `TransactionIntrinsicValueBalances` into its protobuf shape.
