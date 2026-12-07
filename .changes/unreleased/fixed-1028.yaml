@@ -1,0 +1,7 @@
+kind: fixed
+body: On PostgreSQL, a transaction that the node removes while ingest loads a mempool snapshot no longer stays pending in that snapshot, and its removal event keeps the reported mined block or eviction reason, as on RocksDB.
+time: 2026-12-07T12:10:04.871037518Z
+custom:
+    Bump: patch
+    PR: "1028"
+    Upgrade: compatible
