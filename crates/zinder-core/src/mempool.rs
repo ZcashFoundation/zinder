@@ -192,6 +192,27 @@ impl MempoolEntry {
         self.first_seen_chain_epoch
     }
 
+    /// Returns the first observation's time and chain epoch.
+    #[must_use]
+    pub const fn observation(&self) -> MempoolObservation {
+        MempoolObservation {
+            first_seen_unix_millis: self.first_seen_unix_millis,
+            first_seen_chain_epoch: self.first_seen_chain_epoch,
+        }
+    }
+
+    /// Returns this entry with `observation` as its first observation.
+    ///
+    /// A decoded entry that replaces a live opaque entry for the same
+    /// transaction keeps the opaque entry's observation, because the
+    /// transaction never left the mempool.
+    #[must_use]
+    pub const fn with_observation(mut self, observation: MempoolObservation) -> Self {
+        self.first_seen_unix_millis = observation.first_seen_unix_millis;
+        self.first_seen_chain_epoch = observation.first_seen_chain_epoch;
+        self
+    }
+
     /// Consumes the entry into source-observed fields; derived indexes are
     /// intentionally omitted because they are reconstructed by [`Self::new`].
     #[must_use]

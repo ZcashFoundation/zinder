@@ -1737,8 +1737,9 @@ async fn verify_opaque_mempool_entry(
     Ok(())
 }
 
-/// Repeating live entries appends no event; a decoded addition replaces the
-/// opaque entry for the same transaction with one `Added` event, after which
+/// A decoded addition replaces an opaque entry once and keeps its first observation.
+///
+/// Repeating live entries appends no event, and after the replacement
 /// repeating the opaque form changes nothing.
 async fn verify_opaque_entry_replacement(
     mp_writer: &mut zinder_postgres::PostgresMempoolWriter,
@@ -1754,6 +1755,11 @@ async fn verify_opaque_entry_replacement(
                 .len(),
         )
     };
+    let opaque_observation = live_entries
+        .iter()
+        .find(|entry| entry.transaction_id() == decoded.transaction_id())
+        .map(MempoolEntry::observation)
+        .ok_or_else(|| eyre!("the decoded entry must replace a live opaque entry"))?;
     let observed_at = UnixTimestampMillis::new(1_700_000_001_500);
     let repeat = PostgresMempoolDelta {
         added: live_entries
@@ -1780,7 +1786,10 @@ async fn verify_opaque_entry_replacement(
     else {
         return Err(eyre!("a replaced entry must read as pending"));
     };
-    assert_eq!(*pending, *decoded);
+    assert_eq!(
+        *pending,
+        decoded.clone().with_observation(opaque_observation)
+    );
 
     mp_writer.apply_delta(&repeat, 100).await?;
     assert_eq!(event_count().await?, before + 1);

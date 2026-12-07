@@ -141,6 +141,8 @@ async fn a_snapshot_adds_a_repeated_transaction_once() -> Result<()> {
     env.cleanup().await
 }
 
+/// A decoded entry replaces a live opaque entry for the same transaction and
+/// keeps its first observation, because the transaction never left the mempool.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_snapshot_replaces_an_opaque_entry_it_now_decodes() -> Result<()> {
@@ -159,7 +161,11 @@ async fn a_snapshot_replaces_an_opaque_entry_it_now_decodes() -> Result<()> {
 
     store.replace_snapshot(&[1, 2]).await?;
 
-    assert_eq!(store.events_after(Some(anchor)).await?, [store.added(1)?]);
+    assert_eq!(
+        store.events_after(Some(anchor)).await?,
+        [store.added_after_opaque(1)?]
+    );
+    store.assert_live_observation(1).await?;
     let upgraded = store.latest_sequence().await?;
     store
         .mempool
@@ -171,6 +177,39 @@ async fn a_snapshot_replaces_an_opaque_entry_it_now_decodes() -> Result<()> {
         "an opaque form of a decoded live transaction changes nothing"
     );
     assert_eq!(store.opaque_live_transactions().await?, Vec::<u8>::new());
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_delta_replaces_an_opaque_entry_it_now_decodes() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_delta_upgrade").await?;
+    let mut store = MembershipStore::open(&env).await?;
+    let at = UnixTimestampMillis::new(1_700_000_001_000);
+    let tip = store.tip();
+    store
+        .mempool
+        .replace_snapshot(&[store.opaque(1)], &[], at, tip)
+        .await?;
+    let anchor = store.latest_sequence().await?;
+
+    store
+        .mempool
+        .apply_delta(
+            &PostgresMempoolDelta {
+                added: vec![(store.entry(1)?, at)],
+                invalidated: Vec::new(),
+                mined: Vec::new(),
+            },
+            100,
+        )
+        .await?;
+
+    assert_eq!(
+        store.events_after(Some(anchor)).await?,
+        [store.added_after_opaque(1)?]
+    );
+    store.assert_live_observation(1).await?;
     env.cleanup().await
 }
 
@@ -207,17 +246,50 @@ impl MembershipStore {
             transaction(seed),
             None,
             RawTransactionBytes::new(vec![0xFF; 64]),
-            MempoolObservation {
-                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_900),
-                first_seen_chain_epoch: self.epoch,
-            },
+            self.opaque_observation(),
         )
+    }
+
+    /// An observation before, and under an earlier epoch than, every decoded entry's.
+    fn opaque_observation(&self) -> MempoolObservation {
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_900),
+            first_seen_chain_epoch: zinder_core::ChainEpoch {
+                created_at: UnixTimestampMillis::new(1_699_999_999_000),
+                ..self.epoch
+            },
+        }
     }
 
     fn added(&self, seed: u8) -> Result<MempoolEvent> {
         Ok(MempoolEvent::Added {
             entry: self.entry(seed)?,
         })
+    }
+
+    /// The `Added` event of the decoded entry for `seed` that replaces its opaque entry.
+    fn added_after_opaque(&self, seed: u8) -> Result<MempoolEvent> {
+        Ok(MempoolEvent::Added {
+            entry: self
+                .entry(seed)?
+                .with_observation(self.opaque_observation()),
+        })
+    }
+
+    /// Checks that the live row for `seed` is decoded and keeps the opaque entry's observation.
+    async fn assert_live_observation(&self, seed: u8) -> Result<()> {
+        let page = self
+            .reader
+            .snapshot_page(None, NonZeroU32::MAX, DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES)
+            .await?;
+        let entry = page
+            .entries
+            .iter()
+            .find(|entry| entry.transaction_id() == transaction(seed))
+            .ok_or_else(|| eyre!("transaction {seed} is not live"))?;
+        assert!(!entry.is_opaque());
+        assert_eq!(entry.observation(), self.opaque_observation());
+        Ok(())
     }
 
     async fn replace_snapshot(&mut self, seeds: &[u8]) -> Result<()> {
