@@ -815,8 +815,8 @@
             "uid": "zinder-prometheus"
           },
           "editorMode": "code",
-          "expr": "min_over_time((sum by (service) (zinder_readiness_state{service=~\"zinder-query|zinder-compat-lightwalletd\", cause=~\"^(ready|cursor_at_risk|serving_pair_stale|upgrade_not_decodable)$\"}))[5m:])",
-          "legendFormat": "{{service}} wallet-serving pair admits traffic",
+          "expr": "min_over_time((sum without (cause) (zinder_readiness_state{service=~\"zinder-query|zinder-compat-lightwalletd\", cause=~\"^(ready|cursor_at_risk|serving_pair_stale|upgrade_not_decodable)$\"}))[5m:])",
+          "legendFormat": "{{service}} {{instance}} wallet-serving pair admits traffic",
           "range": true,
           "refId": "C"
         }
