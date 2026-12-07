@@ -235,9 +235,10 @@ retries = { count = 0, backoff = "fixed", delay = "0s" }
 # serialize through `node-mutating`. The Zebra indexer gRPC port is a single
 # upstream resource: any test that opens an indexer stream races with the
 # destructive container-restart test, so all indexer consumers join here.
-# `source_blocks_reencode_to_node_bytes_across_the_chain` reads every block up
-# to the tip it observed, which a concurrent reorg test could invalidate.
-filter = "test(live::deep_chain) or test(live::cli) or test(/live::broadcast_fallback::/) or test(/live::zebra_indexer_mempool::/) or test(/live::mempool_broadcast_cycle::/) or test(/live::parity_against_lightwalletd::/) or test(/live::zingolib::/) or test(/live::reorg_sweep::/) or test(/live::nu7_(activation|burst)::/) or test(/live::wallet_handshake::/) or test(source_blocks_reencode_to_node_bytes_across_the_chain)"
+# `source_blocks_reencode_to_node_bytes_across_the_chain` and `live::nu8_chain`
+# read every block up to the tip they observed, which a concurrent reorg test
+# could invalidate.
+filter = "test(live::deep_chain) or test(live::cli) or test(/live::broadcast_fallback::/) or test(/live::zebra_indexer_mempool::/) or test(/live::mempool_broadcast_cycle::/) or test(/live::parity_against_lightwalletd::/) or test(/live::zingolib::/) or test(/live::reorg_sweep::/) or test(/live::nu7_(activation|burst)::/) or test(/live::nu8_chain::/) or test(/live::wallet_handshake::/) or test(source_blocks_reencode_to_node_bytes_across_the_chain)"
 test-group = "node-mutating"
 
 [[profile.ci-live.overrides]]
