@@ -1691,11 +1691,14 @@ mod tests {
             zinder_source::NodeSetSwitch<IngestNodeEndpoint>,
         >::new());
         let rpc_switch = Arc::clone(&switch);
+        let fee_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rpc_fee_calls = Arc::clone(&fee_calls);
         let server = JsonRpcTestServer::start([
             method("getbestblockheightandhash").reply_with(move |_| {
                 RpcReply::result(json!({"height": 1, "hash": tip.hash.as_bytes()}))
             }),
             method("getstandardfee").reply_with(move |_| {
+                rpc_fee_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Some(switch) = rpc_switch.get() {
                     let _out = switch.switch_to(1);
                     let _back = switch.switch_to(0);
@@ -1714,14 +1717,22 @@ mod tests {
             .set(switch_handle)
             .map_err(|_| eyre::eyre!("duplicate switch handle"))?;
         let mut switches = nodes.subscribe_switches();
+        let mut positions = nodes.subscribe_switches();
         assert!(
             observe_active_standard_fee(&nodes, &mut switches, tip)
                 .await?
                 .is_none()
         );
-        assert_eq!(nodes.active_position(), 0);
         assert!(switches.has_changed()?);
-        assert_eq!(server.requests_for("getstandardfee")?.len(), 1);
+        // The observation ends at the first switch, while the server thread
+        // can still be about to switch back.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            positions.wait_for(|position| *position == 0),
+        )
+        .await??;
+        assert_eq!(nodes.active_position(), 0);
+        assert_eq!(fee_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         Ok(())
     }
 

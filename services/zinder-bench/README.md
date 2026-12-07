@@ -184,7 +184,7 @@ claim query compatibility, service startup, live following, or reorg execution.
 ## 3. Run the PostgreSQL driver gate
 
 The concrete driver gate creates its own small fixture and requires only a
-fresh disposable database URL:
+disposable database URL:
 
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
