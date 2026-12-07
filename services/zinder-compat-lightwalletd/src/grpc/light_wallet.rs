@@ -36,8 +36,7 @@ use zinder_query::{
     ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
     ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
     MinedTransactionDigest, QueryError, ServedCanonicalReader, StorageReadError, SubtreeRoots,
-    VerifiedNodeTarget, parse_receivable_transparent_address, read_on_blocking_thread,
-    status_from_query_error,
+    VerifiedNodeTarget, read_on_blocking_thread, status_from_query_error,
 };
 use zinder_runtime::RetryPushback;
 use zinder_source::{
@@ -50,10 +49,10 @@ use zinder_store::{ArtifactFamily, BlockHashLookup};
 use super::{
     AddressUtxoResponseBudget, CanonicalTransactionMiss, CanonicalTransactionRead, CompatBackend,
     GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads, address_utxo_height_limit_exceeded,
-    lightwalletd_tree_state, lightwalletd_tree_state_from_hex, parse_compat_receivable_address,
-    reject_future_tree_state_height, reject_genesis_tree_state, require_sapling_tree_state,
-    standard_fee_response, transparent_address_tx_history_request, tree_state_block_lookup_status,
-    tree_state_status, u32_to_usize, wire_decode_error_to_status,
+    lightwalletd_tree_state, lightwalletd_tree_state_from_hex, parse_compat_balance_address,
+    parse_compat_receivable_address, reject_future_tree_state_height, reject_genesis_tree_state,
+    require_sapling_tree_state, standard_fee_response, transparent_address_tx_history_request,
+    tree_state_block_lookup_status, tree_state_status, u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
 use crate::block_methods::RequestedBlock;
@@ -352,8 +351,7 @@ impl NodeBackedLightWallet {
         let network = self.slot.capture().network();
         let mut distinct = HashSet::new();
         while let Some(address) = addresses.next().await {
-            let parsed = parse_receivable_transparent_address(&address?, network)
-                .map_err(|error| status_from_query_error(&error))?;
+            let parsed = parse_compat_balance_address(&address?, network)?;
             distinct.insert(parsed);
             if distinct.len() > u32_to_usize(MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES) {
                 return Err(status_from_query_error(

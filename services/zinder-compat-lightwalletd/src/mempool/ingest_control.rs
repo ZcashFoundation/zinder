@@ -54,7 +54,9 @@ use zinder_proto::{
     },
     wire::TransactionAbsence,
 };
-use zinder_query::{WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request};
+use zinder_query::{
+    AdmittedIngestControl, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request,
+};
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, LazyZinderGrpcChannel, connect_zinder_grpc,
 };
@@ -82,8 +84,26 @@ const TIP_PUBLISHER_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 pub struct IngestControlMempoolSurface {
     endpoint: String,
-    channel: LazyZinderGrpcChannel,
+    channel: IngestControlChannel,
     request_timeout: Duration,
+}
+
+/// The channel a mempool surface reads over.
+#[derive(Clone)]
+enum IngestControlChannel {
+    /// Dials the endpoint on first use, without admission.
+    Lazy(LazyZinderGrpcChannel),
+    /// The channel of an ingest control admitted at startup.
+    Admitted(AuthenticatedChannel),
+}
+
+impl std::fmt::Debug for IngestControlChannel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lazy(channel) => formatter.debug_tuple("Lazy").field(channel).finish(),
+            Self::Admitted(_) => formatter.write_str("Admitted"),
+        }
+    }
 }
 
 impl std::fmt::Debug for IngestControlMempoolSurface {
@@ -102,11 +122,27 @@ impl IngestControlMempoolSurface {
     /// Creates a mempool surface that dials the writer's `IngestControl`
     /// endpoint on first use and caches the channel for the surface's
     /// lifetime.
+    ///
+    /// The surface does not check the endpoint's contract revision or
+    /// capabilities; [`Self::admitted`] reads over an endpoint that has
+    /// passed both checks.
     #[must_use]
     pub fn new(endpoint: String) -> Self {
         Self {
-            channel: LazyZinderGrpcChannel::new(endpoint.clone(), None),
+            channel: IngestControlChannel::Lazy(LazyZinderGrpcChannel::new(endpoint.clone(), None)),
             endpoint,
+            request_timeout: WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
+        }
+    }
+
+    /// Creates a mempool surface that reads over the channel of an admitted
+    /// ingest control, whose contract revision and mempool capabilities match
+    /// this build.
+    #[must_use]
+    pub fn admitted(ingest_control: &AdmittedIngestControl) -> Self {
+        Self {
+            channel: IngestControlChannel::Admitted(ingest_control.channel()),
+            endpoint: String::new(),
             request_timeout: WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
         }
     }
@@ -114,9 +150,17 @@ impl IngestControlMempoolSurface {
     /// Wires a shared-secret bearer token onto every outbound request. The
     /// token is attached as an `authorization: Bearer <token>` metadata
     /// header by the underlying gRPC interceptor.
+    ///
+    /// An [admitted](Self::admitted) surface already carries the admitted
+    /// channel's token and ignores this one.
     #[must_use]
     pub fn with_bearer_token(mut self, bearer_token: BearerToken) -> Self {
-        self.channel = LazyZinderGrpcChannel::new(self.endpoint.clone(), Some(bearer_token));
+        if let IngestControlChannel::Lazy(_) = self.channel {
+            self.channel = IngestControlChannel::Lazy(LazyZinderGrpcChannel::new(
+                self.endpoint.clone(),
+                Some(bearer_token),
+            ));
+        }
         self
     }
 
@@ -129,13 +173,17 @@ impl IngestControlMempoolSurface {
     async fn ingest_control_client(
         &self,
     ) -> Result<AuthenticatedIngestControlClient, MempoolSurfaceError> {
-        let channel =
-            self.channel
-                .channel()
-                .await
-                .map_err(|error| MempoolSurfaceError::Unavailable {
-                    reason: error.to_string(),
-                })?;
+        let channel = match &self.channel {
+            IngestControlChannel::Lazy(channel) => {
+                channel
+                    .channel()
+                    .await
+                    .map_err(|error| MempoolSurfaceError::Unavailable {
+                        reason: error.to_string(),
+                    })?
+            }
+            IngestControlChannel::Admitted(channel) => channel.clone(),
+        };
         Ok(IngestControlClient::new(channel))
     }
 
@@ -561,6 +609,54 @@ mod tests {
     use zinder_runtime::DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT;
 
     use super::*;
+
+    /// An admitted surface reads over the admitted channel, and a lookup of
+    /// an opaque entry reports the transaction pending with its raw bytes.
+    #[tokio::test]
+    async fn admitted_surface_reports_an_opaque_entry_pending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let control =
+            zinder_testkit::IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
+        let opaque = zinder_core::MempoolEntry::opaque(
+            TransactionId::from_bytes([0xEE; 32]),
+            None,
+            zinder_core::RawTransactionBytes::new(vec![0xFF; 16]),
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: zinder_core::UnixTimestampMillis::new(1_700_000_000_000),
+                first_seen_chain_epoch: zinder_core::ChainEpoch {
+                    id: ChainEpochId::new(7),
+                    network: zinder_core::Network::ZcashRegtest,
+                    visible_tip_height: BlockHeight::new(1),
+                    visible_tip_hash: zinder_core::BlockHash::from_bytes([0x42; 32]),
+                    settled_tip_height: BlockHeight::new(1),
+                    settled_tip_hash: zinder_core::BlockHash::from_bytes([0x42; 32]),
+                    artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
+                    tip_metadata: zinder_core::ChainTipMetadata::empty(),
+                    created_at: zinder_core::UnixTimestampMillis::new(1_700_000_000_000),
+                },
+            },
+        );
+        control.set_mempool_entries(std::slice::from_ref(&opaque));
+        let ingest_control = AdmittedIngestControl::connect(
+            control.endpoint(),
+            None,
+            zinder_core::Network::ZcashRegtest,
+        )
+        .await?;
+        let surface = IngestControlMempoolSurface::admitted(&ingest_control);
+
+        let MempoolTransactionLookup::Pending(entry) =
+            surface.mempool_transaction(opaque.transaction_id()).await?
+        else {
+            return Err("an opaque entry must read as pending".into());
+        };
+        assert!(entry.is_opaque());
+        assert_eq!(
+            entry.raw_transaction_bytes(),
+            opaque.raw_transaction_bytes()
+        );
+        Ok(())
+    }
 
     #[test]
     fn debug_output_redacts_endpoint_credentials() -> Result<(), Box<dyn std::error::Error>> {

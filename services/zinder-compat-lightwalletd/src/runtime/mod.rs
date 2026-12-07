@@ -336,7 +336,7 @@ async fn execute_wallet(
     // Health and serving-pair refresh observe the same ingest control plane, so
     // they intentionally share one configured freshness cadence.
     let ingest_control_readiness_handle = spawn_wallet_ingest_control_readiness_probe(
-        ingest_control,
+        ingest_control.clone(),
         serving_readiness.clone(),
         lightwalletd_config.storage.secondary_catchup_interval,
         cancel.clone(),
@@ -344,8 +344,11 @@ async fn execute_wallet(
     let serving_pair_publisher_handle =
         serving_pair_publisher.spawn(cancel.clone(), runtime.serving_drained());
     metrics::gauge!("zinder_compat_serving_info", "serving" => "wallet").set(1.0);
-    let (grpc_adapter, tip_publisher_handle) =
-        with_ingest_mempool(grpc_adapter, &lightwalletd_config, &cancel);
+    let (grpc_adapter, tip_publisher_handle) = with_ingest_mempool(
+        grpc_adapter,
+        (&lightwalletd_config, &ingest_control),
+        &cancel,
+    );
 
     tracing::info!(
         target: "zinder::compat_lightwalletd",
@@ -404,17 +407,10 @@ async fn execute_wallet(
 
 fn with_ingest_mempool<Query>(
     grpc_adapter: LightwalletdGrpcAdapter<Query>,
-    lightwalletd_config: &LightwalletdConfig,
+    (lightwalletd_config, ingest_control): (&LightwalletdConfig, &AdmittedIngestControl),
     cancel: &CancellationToken,
 ) -> (LightwalletdGrpcAdapter<Query>, tokio::task::JoinHandle<()>) {
-    let mempool_surface = Arc::new({
-        let mut surface =
-            IngestControlMempoolSurface::new(lightwalletd_config.ingest_control_addr.clone());
-        if let Some(token) = lightwalletd_config.ingest_control_bearer_token.clone() {
-            surface = surface.with_bearer_token(token);
-        }
-        surface
-    });
+    let mempool_surface = Arc::new(IngestControlMempoolSurface::admitted(ingest_control));
     let (tip_change_watcher, tip_publisher_handle) = spawn_ingest_control_tip_change_publisher(
         lightwalletd_config.ingest_control_addr.clone(),
         lightwalletd_config.ingest_control_bearer_token.clone(),
@@ -517,7 +513,8 @@ async fn execute_light_wallet(
     .with_donation_address(lightwalletd_config.donation_address.as_deref())
     .with_ping(configured_ping(&lightwalletd_config, &cancel))
     .with_response_compression(lightwalletd_config.response_compression);
-    let (adapter, tip_publisher) = with_ingest_mempool(adapter, &lightwalletd_config, &cancel);
+    let (adapter, tip_publisher) =
+        with_ingest_mempool(adapter, (&lightwalletd_config, &ingest), &cancel);
     let node_probe = adapter.spawn_node_readiness_probe(
         serving_readiness.dependencies(),
         poll_interval,

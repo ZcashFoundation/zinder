@@ -5,7 +5,6 @@
 //! upstream nodes, which keeps the [`WalletQueryApi`](crate::WalletQueryApi)
 //! boundary free of `zinder_proto` types.
 
-use zebra_chain::transparent::Address as ZebraTransparentAddress;
 use zinder_core::{
     BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
@@ -13,7 +12,10 @@ use zinder_core::{
     NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
     TransactionLocation, TransparentAddressTxIndexArtifact, TransparentLockHash,
     TransparentOutPoint, TransparentUnspentOutput, TxStatus,
-    wire::{encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex},
+    wire::{
+        PostQuantumLookupError, encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex,
+        encode_rpc_transaction_id_hex,
+    },
 };
 use zinder_proto::v1::{ops, wallet};
 use zinder_proto::wire::{
@@ -21,7 +23,8 @@ use zinder_proto::wire::{
     transparent_unspent_output_message,
 };
 use zinder_source::{
-    TransparentAddressParseError, parse_transparent_address, transparent_address_matches_network,
+    TransparentAddressParseError, TransparentReceiver, TransparentReceiverParseError,
+    parse_transparent_receiver,
 };
 
 use crate::{
@@ -143,9 +146,8 @@ pub(super) fn build_transparent_outpoint_spend_status_response(
 }
 
 /// Resolves a `wallet::AddressLookup` oneof to the typed
-/// `TransparentLockHash`. String addresses are parsed against
-/// `network` and hashed into their lock hash; raw lock-hash bytes are taken
-/// verbatim.
+/// `TransparentLockHash`. Address text is parsed against `network` with
+/// [`parse_transparent_lookup`]; raw lock-hash bytes are taken verbatim.
 pub fn address_lookup_to_lock_hash(
     address: Option<wallet::AddressLookup>,
     network: Network,
@@ -168,42 +170,47 @@ pub fn address_lookup_to_lock_hash(
             Ok(TransparentLockHash::from_bytes(hash_bytes))
         }
         wallet::address_lookup::Selector::Address(address_text) => {
-            let address = parse_receivable_transparent_address(&address_text, network)?;
-            Ok(TransparentLockHash::of_script_pub_key(
-                address.script().as_raw_bytes(),
-            ))
+            Ok(parse_transparent_lookup(&address_text, network)?.lock_hash())
         }
     }
 }
 
-/// Parses a P2PKH or P2SH address that the wallet can look up on `network`.
+/// Parses the transparent receiver that request text names on `network`: a
+/// P2PKH or P2SH address, or a lookup string naming one post-quantum key.
 ///
 /// # Errors
 ///
-/// Returns [`QueryError::InvalidAddress`] for an oversized or malformed encoding,
-/// a different network, or a TEX address that has no receivable script.
-pub fn parse_receivable_transparent_address(
+/// Returns [`QueryError::InvalidAddress`] for an oversized or malformed
+/// encoding, a different network, a TEX address that has no receivable
+/// script, or a lookup string that names no single post-quantum key.
+pub fn parse_transparent_lookup(
     text: &str,
     network: Network,
-) -> Result<ZebraTransparentAddress, QueryError> {
-    let address = parse_transparent_address(text).map_err(|error| QueryError::InvalidAddress {
-        reason: if matches!(error, TransparentAddressParseError::TooLong { .. }) {
-            "transparent address is longer than any valid encoding"
-        } else {
-            "transparent address could not be parsed"
-        },
-    })?;
-    if !transparent_address_matches_network(address.network_kind(), network) {
-        return Err(QueryError::InvalidAddress {
-            reason: "transparent address network does not match server network",
-        });
-    }
-    match address {
-        ZebraTransparentAddress::PayToPublicKeyHash { .. }
-        | ZebraTransparentAddress::PayToScriptHash { .. } => Ok(address),
-        ZebraTransparentAddress::Tex { .. } => Err(QueryError::InvalidAddress {
-            reason: "transparent address does not produce a receivable script",
-        }),
+) -> Result<TransparentReceiver, QueryError> {
+    parse_transparent_receiver(text, network).map_err(|error| QueryError::InvalidAddress {
+        reason: invalid_receiver_reason(&error),
+    })
+}
+
+fn invalid_receiver_reason(error: &TransparentReceiverParseError) -> &'static str {
+    if matches!(error, TransparentReceiverParseError::WrongNetwork) {
+        "transparent address network does not match server network"
+    } else if matches!(error, TransparentReceiverParseError::NotReceivable) {
+        "transparent address does not produce a receivable script"
+    } else if matches!(
+        error,
+        TransparentReceiverParseError::Address(TransparentAddressParseError::TooLong { .. })
+    ) {
+        "transparent address is longer than any valid encoding"
+    } else if matches!(
+        error,
+        TransparentReceiverParseError::PostQuantum(PostQuantumLookupError::TooLong { .. })
+    ) {
+        "post-quantum lookup string is longer than any valid encoding"
+    } else if matches!(error, TransparentReceiverParseError::PostQuantum(_)) {
+        "post-quantum lookup string does not name one post-quantum key"
+    } else {
+        "transparent address could not be parsed"
     }
 }
 

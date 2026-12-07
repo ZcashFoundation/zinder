@@ -1761,12 +1761,12 @@ where
                 };
                 let statuses = pair
                     .wallet()
-                    .outpoint_spend_statuses(outpoints, end)
+                    .outpoint_spend_statuses(outpoints.clone(), end)
                     .await
                     .map_err(QueryError::wallet_read)?
                     .into_iter()
                     .map(|status| proven_spend_status(status, history_bounds))
-                    .collect::<Result<_, _>>()?;
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(TransparentOutpointSpendStatuses {
                     chain_epoch,
                     statuses,

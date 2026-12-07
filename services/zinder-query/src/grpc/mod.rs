@@ -22,7 +22,7 @@ pub use compact_block_stream_limit::DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS
 pub(crate) use compact_block_stream_limit::describe_metrics as describe_compact_block_stream_metrics;
 pub use encode::{
     WalletEndpointMetadata, address_lookup_to_lock_hash, compact_blocks_in_range_header,
-    compact_blocks_in_range_item, parse_receivable_transparent_address,
+    compact_blocks_in_range_item, parse_transparent_lookup,
 };
 pub use request_limits::WALLET_QUERY_FIELD_LIMITS;
 

@@ -4807,7 +4807,7 @@ async fn get_address_utxos_honors_start_height_floor() -> eyre::Result<()> {
         ZebraTransparentAddress::from_pub_key_hash(ZebraNetworkKind::Regtest, [0x12; 20]);
     let address = transparent_address.to_string();
     let script_pub_key = transparent_address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentLockHash::of_script_pub_key(&script_pub_key);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script_pub_key);
     let before_floor_transaction_id = TransactionId::from_bytes([0x12; 32]);
     let at_floor_transaction_id = TransactionId::from_bytes([0x13; 32]);
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
@@ -4821,7 +4821,7 @@ async fn get_address_utxos_honors_start_height_floor() -> eyre::Result<()> {
         .clone();
     let chain_fixture = chain_fixture
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
+            lock_hash,
             script_pub_key.clone(),
             TransparentOutPoint::new(before_floor_transaction_id, 0),
             12,
@@ -4829,7 +4829,7 @@ async fn get_address_utxos_honors_start_height_floor() -> eyre::Result<()> {
             before_floor_block.hash,
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
+            lock_hash,
             script_pub_key,
             TransparentOutPoint::new(at_floor_transaction_id, 0),
             13,

@@ -380,7 +380,7 @@ async fn production_pair_drains_both_transparent_history_rpcs_across_native_page
     let address = transparent_address(0x31);
     let address_text = address.to_string();
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentLockHash::of_script_pub_key(&script);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -402,7 +402,7 @@ async fn production_pair_drains_both_transparent_history_rpcs_across_native_page
             history_transaction_bytes(u32::MAX),
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
+            lock_hash,
             script.clone(),
             TransparentOutPoint::new(before_floor_id, 0),
             1,
@@ -420,7 +420,7 @@ async fn production_pair_drains_both_transparent_history_rpcs_across_native_page
                 history_transaction_bytes(index),
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
+                lock_hash,
                 script.clone(),
                 TransparentOutPoint::new(transaction_id, 0),
                 1,
@@ -475,7 +475,7 @@ async fn taddress_history_resolves_open_and_oversized_ends_at_the_tip_like_light
     let address = transparent_address(0x36);
     let address_text = address.to_string();
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentLockHash::of_script_pub_key(&script);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script);
     let mut chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -494,7 +494,7 @@ async fn taddress_history_resolves_open_and_oversized_ends_at_the_tip_like_light
                 history_transaction_bytes(height),
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
+                lock_hash,
                 script.clone(),
                 TransparentOutPoint::new(transaction_id, 0),
                 1,
@@ -1711,7 +1711,7 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
     let address = transparent_address(0x33);
     let address_text = address.to_string();
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentLockHash::of_script_pub_key(&script);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -1735,7 +1735,7 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
                 history_transaction_bytes(index),
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
+                lock_hash,
                 script.clone(),
                 TransparentOutPoint::new(transaction_id, 0),
                 1,
@@ -1753,7 +1753,7 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
             history_transaction_bytes(1_001),
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
+            lock_hash,
             script,
             TransparentOutPoint::new(at_floor_id, 0),
             1,
@@ -1766,7 +1766,7 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
     let page_size = NonZeroU16::new(1).ok_or_else(|| eyre::eyre!("page size must be non-zero"))?;
 
     let outputs = wallet_reader.address_unspent_outputs_page_from_height(
-        address_script_hash,
+        lock_hash,
         BlockHeight::new(2),
         None,
         page_size,
@@ -1779,7 +1779,7 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
     assert_eq!(outputs.next_page_after, None);
 
     let history = wallet_reader.address_transaction_history_range_page(
-        address_script_hash,
+        lock_hash,
         BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(2)),
         None,
         page_size,
@@ -1812,7 +1812,7 @@ async fn production_history_maps_a_missing_canonical_blob_to_not_found() -> eyre
     let address = transparent_address(0x32);
     let address_text = address.to_string();
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentLockHash::of_script_pub_key(&script);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script);
     let transaction_id = TransactionId::from_bytes([0x32; 32]);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
@@ -1830,7 +1830,7 @@ async fn production_history_maps_a_missing_canonical_blob_to_not_found() -> eyre
             b"present-before-fault-injection".to_vec(),
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
+            lock_hash,
             script,
             TransparentOutPoint::new(transaction_id, 0),
             1,
@@ -2033,7 +2033,7 @@ fn busy_addresses_fixture(
         let address =
             transparent_address(first_address_byte.wrapping_add(u8::try_from(address_offset)?));
         let script = address.script().as_raw_bytes().to_vec();
-        let address_script_hash = TransparentLockHash::of_script_pub_key(&script);
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script);
         for output in 0..utxo_count {
             let (height, tx_index) = if output < first_height_outputs {
                 (1, address_offset * first_height_outputs + output)
@@ -2059,7 +2059,7 @@ fn busy_addresses_fixture(
                     history_transaction_bytes(index),
                 ))
                 .with_address_output_index(TransparentUnspentOutput::new(
-                    address_script_hash,
+                    lock_hash,
                     script.clone(),
                     TransparentOutPoint::new(transaction_id, 0),
                     1,
@@ -2082,7 +2082,7 @@ pub(super) fn many_utxo_fixture(
 ) -> eyre::Result<(WalletServingStoreFixture, String)> {
     let address = transparent_address(address_byte);
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentLockHash::of_script_pub_key(&script);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -2102,7 +2102,7 @@ pub(super) fn many_utxo_fixture(
                 history_transaction_bytes(index),
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
+                lock_hash,
                 script.clone(),
                 TransparentOutPoint::new(transaction_id, 0),
                 1,
@@ -2306,19 +2306,14 @@ impl WalletProjectionReader for CountingWalletReader {
 
     async fn address_unspent_outputs_page_from_height(
         &self,
-        address_script_hash: TransparentLockHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<zinder_wallet_projection::WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<zinder_wallet_projection::WalletAddressUnspentOutputsPage, StorageReadError> {
         let page = self
             .wallet_reader
-            .address_unspent_outputs_page_from_height(
-                address_script_hash,
-                start_height,
-                after,
-                page_size,
-            )
+            .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
             .await?;
         self.unspent_output_reads.record(&page);
         Ok(page)
@@ -2326,7 +2321,7 @@ impl WalletProjectionReader for CountingWalletReader {
 
     async fn address_transaction_history_range_page(
         &self,
-        address_script_hash: TransparentLockHash,
+        lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
         after: Option<zinder_wallet_projection::WalletAddressTransactionKey>,
         page_size: NonZeroU16,
@@ -2336,12 +2331,7 @@ impl WalletProjectionReader for CountingWalletReader {
             gate.before_page().await;
         }
         self.wallet_reader
-            .address_transaction_history_range_page(
-                address_script_hash,
-                height_range,
-                after,
-                page_size,
-            )
+            .address_transaction_history_range_page(lock_hash, height_range, after, page_size)
             .await
     }
 
