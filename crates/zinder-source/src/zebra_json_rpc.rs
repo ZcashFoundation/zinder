@@ -1129,6 +1129,8 @@ impl ZebraJsonRpcSource {
     ///
     /// Returns [`SourceError::TransparentAddressIndexesUnavailable`] when the
     /// node does not maintain its transparent address indexes,
+    /// [`SourceError::TransparentAddressUnreadableByNode`] when the node
+    /// cannot parse one of `lookup`'s addresses,
     /// [`SourceError::TransparentAddressLookupNetworkMismatch`] when `lookup`
     /// targets another network, [`SourceError::NodeResponseTooLarge`] when
     /// the answer exceeds the node's own response limit,
@@ -2273,6 +2275,10 @@ fn transparent_address_call_error(operation: &'static str, error: JsonRpcCallErr
             operation,
             reason: error.into_reason(),
         }
+    } else if error.code == Some(i64::from(JSON_RPC_INVALID_ADDRESS_OR_KEY_CODE)) {
+        SourceError::TransparentAddressUnreadableByNode {
+            reason: error.into_reason(),
+        }
     } else if error.code == Some(JSON_RPC_MISC_ERROR_CODE)
         && error.message.contains(BLOCK_COMMITTED_DURING_READ_REFUSAL)
     {
@@ -2827,6 +2833,9 @@ fn source_error_class(error: Option<&SourceError>) -> &'static str {
         }
         Some(SourceError::TransparentAddressIndexesUnavailable { .. }) => {
             "transparent_address_indexes_unavailable"
+        }
+        Some(SourceError::TransparentAddressUnreadableByNode { .. }) => {
+            "transparent_address_unreadable_by_node"
         }
         Some(SourceError::TransparentAddressRowLimitExceeded { .. }) => {
             "transparent_address_row_limit_exceeded"

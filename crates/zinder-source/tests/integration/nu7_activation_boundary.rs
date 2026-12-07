@@ -77,7 +77,7 @@ fn unassigned_branch_ids_and_transaction_versions_fail_closed() -> Result<()> {
     let mut retired_branch_id = coinbase_bytes.clone();
     retired_branch_id[8..12].copy_from_slice(&0x7719_0ad8_u32.to_le_bytes());
     let mut future_version = coinbase_bytes;
-    future_version[0..4].copy_from_slice(&0x8000_0007_u32.to_le_bytes());
+    future_version[0..4].copy_from_slice(&0x8000_0008_u32.to_le_bytes());
 
     for malformed_bytes in [retired_branch_id, future_version] {
         assert!(matches!(

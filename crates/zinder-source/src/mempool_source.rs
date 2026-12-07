@@ -318,7 +318,8 @@ pub enum MempoolHydrationFailureReason {
     RpcError,
     /// No visible chain epoch was available to stamp the entry with.
     NoVisibleChainEpoch,
-    /// Parsing the raw transaction bytes into a typed transaction failed.
+    /// The decoder refused the raw transaction bytes for a reason other than a
+    /// newer protocol, such as a malformed or truncated payload.
     TransactionParseFailed,
     /// Source-reported transaction identity disagreed with the hydrated bytes.
     TransactionIdMismatch,

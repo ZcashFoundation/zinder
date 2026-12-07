@@ -9,8 +9,8 @@ use zebra_chain::serialization::ZcashDeserializeInto;
 use zebra_chain::transparent::Address as ZebraTransparentAddress;
 use zinder_core::{BlockHeight, Network, TransactionId, TransparentOutPoint};
 use zinder_source::{
-    NodeSource, TransparentAddressLookup, TransparentAddressRowLimit, ZebraJsonRpcSource,
-    ZebraJsonRpcSourceOptions,
+    NodeSource, TransparentAddressLookup, TransparentAddressRowLimit, TransparentReceiver,
+    ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
 };
 use zinder_testkit::live::{LiveTestEnv, init, require_live_for};
 
@@ -73,7 +73,7 @@ async fn transparent_address_lookups_agree_on_a_mined_coinbase_output() -> Resul
     assert_eq!(first.value_zat, mined.value_zat);
     assert!(utxos.tip.height >= mined.block_height);
     for output in &utxos.outputs {
-        assert_eq!(output.address, mined.address);
+        assert_eq!(output.receiver, TransparentReceiver::Script(mined.address));
         assert!(output.block_height >= mined.block_height);
     }
     assert_eq!(prefix.as_slice(), std::slice::from_ref(first));

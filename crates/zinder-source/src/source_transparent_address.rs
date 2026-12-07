@@ -4,9 +4,14 @@
 //! `getaddresstxids`, and `getaddressutxos`. The types here hold the
 //! validated request and the decoded rows, so the request bounds and the
 //! row order are the same whichever certified node answers.
+//!
+//! A lookup names P2PKH and P2SH addresses and post-quantum keys alike. The
+//! node indexes a post-quantum coin under the key's lookup string, so the
+//! lookup sends each key's canonical string, and the node answers a
+//! post-quantum coin with that string as `address` and an empty `script`.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 
 use serde::Deserialize;
@@ -15,10 +20,13 @@ use zebra_chain::amount::Amount;
 use zebra_chain::transparent::{
     Address as ZebraTransparentAddress, Output as ZebraTransparentOutput, Script as ZebraScript,
 };
-use zinder_core::{BlockHeight, BlockId, Network, TransactionId, TransparentOutPoint};
+use zinder_core::wire::{has_post_quantum_lookup_prefix, parse_post_quantum_lookup};
+use zinder_core::{
+    BlockHeight, BlockId, Network, TransactionId, TransparentLock, TransparentOutPoint,
+};
 
 use crate::source_block::wire_error_to_transaction_id_error;
-use crate::{SourceError, parse_transparent_address, transparent_address_matches_network};
+use crate::{SourceError, TransparentReceiver, parse_transparent_address};
 
 /// Most distinct addresses one lookup carries.
 ///
@@ -26,50 +34,60 @@ use crate::{SourceError, parse_transparent_address, transparent_address_matches_
 /// lookup enforces Zebra's for both nodes.
 pub const MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES: usize = 10_000;
 
-/// Validated set of transparent addresses for one node lookup.
+/// Validated set of transparent receivers for one node lookup.
 ///
-/// The addresses are distinct, belong to one [`Network`], and are not ZIP 320
-/// TEX addresses. A node indexes the P2PKH address a TEX address is derived
-/// from, so Zebra refuses a TEX address and Zakura matches nothing for it.
+/// The receivers are distinct P2PKH or P2SH addresses and post-quantum keys
+/// of one [`Network`]. A ZIP 320 TEX address is refused: a node indexes the
+/// P2PKH address a TEX address is derived from, so Zebra refuses a TEX
+/// address and Zakura matches nothing for it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressLookup {
     network: Network,
+    /// Receivers by canonical text, the text the node is sent.
+    receivers: BTreeMap<String, TransparentReceiver>,
     encoded_addresses: Vec<String>,
 }
 
 impl TransparentAddressLookup {
-    /// Validates `addresses` for a lookup on `network`.
+    /// Validates `receivers` for a lookup on `network`.
     ///
-    /// Duplicate addresses are merged.
+    /// A receiver is a P2PKH or P2SH address, which converts into a
+    /// [`TransparentReceiver`], or a post-quantum key that
+    /// [`crate::parse_transparent_receiver`] parsed. Duplicates are merged.
     ///
     /// # Errors
     ///
     /// Returns [`TransparentAddressLookupError`] when the set is empty, has
     /// more than [`MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES`] distinct
-    /// addresses, holds a TEX address, or holds an address of another network.
+    /// receivers, holds a TEX address, or holds a receiver of another network.
     pub fn new(
         network: Network,
-        addresses: impl IntoIterator<Item = ZebraTransparentAddress>,
+        receivers: impl IntoIterator<Item = impl Into<TransparentReceiver>>,
     ) -> Result<Self, TransparentAddressLookupError> {
-        let mut encoded_addresses = BTreeSet::new();
-        for address in addresses {
-            if matches!(address, ZebraTransparentAddress::Tex { .. }) {
+        let mut distinct = BTreeMap::new();
+        for receiver in receivers {
+            let receiver = receiver.into();
+            if matches!(
+                receiver,
+                TransparentReceiver::Script(ZebraTransparentAddress::Tex { .. })
+            ) {
                 return Err(TransparentAddressLookupError::TexAddress);
             }
-            if !transparent_address_matches_network(address.network_kind(), network) {
+            if !receiver.matches_network(network) {
                 return Err(TransparentAddressLookupError::WrongNetwork { network });
             }
-            encoded_addresses.insert(address.to_string());
-            if encoded_addresses.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
+            distinct.insert(receiver.canonical_text(), receiver);
+            if distinct.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
                 return Err(TransparentAddressLookupError::TooManyAddresses);
             }
         }
-        if encoded_addresses.is_empty() {
+        if distinct.is_empty() {
             return Err(TransparentAddressLookupError::NoAddresses);
         }
         Ok(Self {
             network,
-            encoded_addresses: encoded_addresses.into_iter().collect(),
+            encoded_addresses: distinct.keys().cloned().collect(),
+            receivers: distinct,
         })
     }
 
@@ -90,11 +108,9 @@ impl TransparentAddressLookup {
         &self.encoded_addresses
     }
 
-    /// Returns whether `address` is one of the lookup's addresses.
-    pub(crate) fn holds(&self, address: &ZebraTransparentAddress) -> bool {
-        self.encoded_addresses
-            .binary_search(&address.to_string())
-            .is_ok()
+    /// Returns the lookup's receiver whose canonical text is `canonical_text`.
+    fn receiver(&self, canonical_text: &str) -> Option<&TransparentReceiver> {
+        self.receivers.get(canonical_text)
     }
 }
 
@@ -175,17 +191,25 @@ pub struct SourceTransparentAddressBalance {
 /// Unspent transparent output the node's address index returned.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceTransparentUnspentOutput {
-    /// Address the output pays.
-    pub address: ZebraTransparentAddress,
-    /// Output identity.
+    /// Receiver the output pays: the P2PKH or P2SH address whose script locks
+    /// it, or the post-quantum key that can spend it.
+    pub receiver: TransparentReceiver,
+    /// Output identity. A post-quantum output's index follows the
+    /// transaction's script outputs.
     pub outpoint: TransparentOutPoint,
-    /// Raw `scriptPubKey` bytes, a P2PKH or P2SH script that pays
-    /// [`Self::address`].
-    pub script_pub_key: Vec<u8>,
     /// Output value in zatoshis.
     pub value_zat: u64,
     /// Height of the block that mined the output.
     pub block_height: BlockHeight,
+}
+
+impl SourceTransparentUnspentOutput {
+    /// What spending the output must satisfy: the receiver's P2PKH or P2SH
+    /// script, which the node's row carried, or its post-quantum lock.
+    #[must_use]
+    pub fn lock(&self) -> TransparentLock {
+        self.receiver.lock()
+    }
 }
 
 /// `getaddressbalance` answer.
@@ -278,34 +302,30 @@ pub(crate) struct DecodedUtxos {
 ///
 /// A complete lookup with more than [`TransparentAddressRowLimit::MAX`]
 /// matching rows returns [`SourceError::TransparentAddressRowLimitExceeded`].
-/// A row for an address outside `lookup`, a script that does not pay the
-/// row's address, rows out of chain order, or a repeated outpoint return
-/// [`SourceError::SourceProtocolMismatch`].
+/// A row for a receiver outside `lookup`, a script that does not pay the
+/// row's address, a script on a post-quantum coin, rows out of chain order,
+/// or a repeated outpoint return [`SourceError::SourceProtocolMismatch`].
 pub(crate) fn decode_address_utxos(
     rows: &[ZebraAddressUtxo],
     lookup: &TransparentAddressLookup,
     start_height: BlockHeight,
     bound: UtxoRowBound,
 ) -> Result<DecodedUtxos, SourceError> {
-    // The rows of one address repeat its text and script, so each distinct
+    // The rows of one receiver repeat its text and script, so each distinct
     // pair is checked once.
-    let mut checked_payees: HashMap<(&str, &str), ZebraTransparentAddress> = HashMap::new();
+    let mut checked_payees: HashMap<(&str, &str), &TransparentReceiver> = HashMap::new();
     let max_rows = TransparentAddressRowLimit::MAX;
     let mut outputs = Vec::with_capacity(rows.len().min(max_rows.row_count()));
     let mut matching = 0;
     let mut order = UtxoChainOrder::default();
     for row in rows {
-        let script_pub_key =
-            hex::decode(&row.script).map_err(|_| SourceError::SourceProtocolMismatch {
-                reason: "getaddressutxos returned a script that is not hex",
-            })?;
-        let address = match checked_payees.entry((row.address.as_str(), row.script.as_str())) {
+        let receiver = match checked_payees.entry((row.address.as_str(), row.script.as_str())) {
             Entry::Occupied(checked) => *checked.get(),
             Entry::Vacant(unchecked) => {
-                *unchecked.insert(checked_payee(&row.address, &script_pub_key, lookup)?)
+                *unchecked.insert(checked_payee(&row.address, &row.script, lookup)?)
             }
         };
-        let output = decode_address_utxo(row, address, script_pub_key)?;
+        let output = decode_address_utxo(row, receiver.clone())?;
         order.check(&output)?;
         if output.block_height >= start_height {
             matching += 1;
@@ -331,44 +351,66 @@ pub(crate) fn decode_address_utxos(
     Ok(DecodedUtxos { outputs, complete })
 }
 
-/// Returns the address a row names after checking that `lookup` holds it
-/// and that the row's script pays it.
-fn checked_payee(
+/// Returns the receiver a row names after checking that `lookup` holds it
+/// and that the row's script matches it: a script that pays a P2PKH or P2SH
+/// address, or no script for a post-quantum coin.
+fn checked_payee<'lookup>(
     address_text: &str,
-    script_pub_key: &[u8],
-    lookup: &TransparentAddressLookup,
-) -> Result<ZebraTransparentAddress, SourceError> {
-    let address = parse_transparent_address(address_text).map_err(|_| {
-        SourceError::SourceProtocolMismatch {
-            reason: "getaddressutxos returned an invalid transparent address",
-        }
-    })?;
-    if !lookup.holds(&address) {
-        return Err(SourceError::SourceProtocolMismatch {
+    script_hex: &str,
+    lookup: &'lookup TransparentAddressLookup,
+) -> Result<&'lookup TransparentReceiver, SourceError> {
+    let script_pub_key =
+        hex::decode(script_hex).map_err(|_| SourceError::SourceProtocolMismatch {
+            reason: "getaddressutxos returned a script that is not hex",
+        })?;
+    let canonical_text = if has_post_quantum_lookup_prefix(address_text) {
+        parse_post_quantum_lookup(address_text, lookup.network())
+            .map_err(|_| SourceError::SourceProtocolMismatch {
+                reason: "getaddressutxos returned an invalid post-quantum lookup string",
+            })?
+            .into_canonical()
+    } else {
+        parse_transparent_address(address_text)
+            .map_err(|_| SourceError::SourceProtocolMismatch {
+                reason: "getaddressutxos returned an invalid transparent address",
+            })?
+            .to_string()
+    };
+    let receiver = lookup
+        .receiver(&canonical_text)
+        .ok_or(SourceError::SourceProtocolMismatch {
             reason: "getaddressutxos returned an output of an address the lookup does not hold",
-        });
+        })?;
+    match receiver {
+        TransparentReceiver::Script(address) => {
+            let pays_address = script_recipient(&script_pub_key)
+                .is_some_and(|recipient| TransparentAddress::try_from(*address) == Ok(recipient));
+            if !pays_address {
+                return Err(SourceError::SourceProtocolMismatch {
+                    reason: "getaddressutxos returned a script that does not pay the row's address",
+                });
+            }
+        }
+        TransparentReceiver::PostQuantum(_) => {
+            if !script_pub_key.is_empty() {
+                return Err(SourceError::SourceProtocolMismatch {
+                    reason: "getaddressutxos returned a script for a post-quantum coin",
+                });
+            }
+        }
     }
-    let pays_address = script_recipient(script_pub_key)
-        .is_some_and(|recipient| TransparentAddress::try_from(address) == Ok(recipient));
-    if !pays_address {
-        return Err(SourceError::SourceProtocolMismatch {
-            reason: "getaddressutxos returned a script that does not pay the row's address",
-        });
-    }
-    Ok(address)
+    Ok(receiver)
 }
 
 fn decode_address_utxo(
     row: &ZebraAddressUtxo,
-    address: ZebraTransparentAddress,
-    script_pub_key: Vec<u8>,
+    receiver: TransparentReceiver,
 ) -> Result<SourceTransparentUnspentOutput, SourceError> {
     let transaction_id = zinder_core::wire::decode_rpc_transaction_id_hex(&row.txid)
         .map_err(wire_error_to_transaction_id_error)?;
     Ok(SourceTransparentUnspentOutput {
-        address,
+        receiver,
         outpoint: TransparentOutPoint::new(transaction_id, row.output_index),
-        script_pub_key,
         value_zat: row.satoshis,
         block_height: BlockHeight::new(row.height),
     })
@@ -485,7 +527,7 @@ mod tests {
     #[test]
     fn lookup_refuses_empty_tex_foreign_and_oversized_sets() {
         assert_eq!(
-            TransparentAddressLookup::new(Network::ZcashTestnet, []),
+            TransparentAddressLookup::new(Network::ZcashTestnet, Vec::<TransparentReceiver>::new()),
             Err(TransparentAddressLookupError::NoAddresses)
         );
         let tex = ZebraTransparentAddress::Tex {
@@ -730,9 +772,77 @@ mod tests {
         assert_eq!(
             outputs
                 .iter()
-                .map(|output| output.address)
+                .map(|output| output.receiver.clone())
                 .collect::<Vec<_>>(),
-            [script_hash_address]
+            [TransparentReceiver::Script(script_hash_address)]
+        );
+        Ok(())
+    }
+
+    fn post_quantum_receiver(
+        network: Network,
+    ) -> Result<TransparentReceiver, Box<dyn std::error::Error>> {
+        let text = zinder_core::wire::encode_post_quantum_lookup(network, 1, &[0x5a; 32]);
+        Ok(crate::parse_transparent_receiver(&text, network)?)
+    }
+
+    #[test]
+    fn utxos_accept_a_post_quantum_row_without_a_script() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let receiver = post_quantum_receiver(Network::ZcashTestnet)?;
+        let lookup = TransparentAddressLookup::new(
+            Network::ZcashTestnet,
+            [receiver.clone(), testnet_address(1).into()],
+        )?;
+        let mut post_quantum_row = utxo_row(5, 1);
+        post_quantum_row.address = receiver.canonical_text();
+        post_quantum_row.script = String::new();
+
+        let outputs = decode_complete(&[utxo_row(5, 0), post_quantum_row], &lookup)?;
+
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[1].receiver, receiver);
+        assert_eq!(outputs[1].lock(), receiver.lock());
+        assert_eq!(outputs[1].outpoint.output_index, 1);
+        assert_eq!(lookup.rpc_addresses().len(), 2);
+        assert!(lookup.rpc_addresses().contains(&receiver.canonical_text()));
+        Ok(())
+    }
+
+    #[test]
+    fn utxos_refuse_a_script_on_a_post_quantum_row_and_an_empty_script_on_a_script_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let receiver = post_quantum_receiver(Network::ZcashTestnet)?;
+        let lookup = TransparentAddressLookup::new(
+            Network::ZcashTestnet,
+            [receiver.clone(), testnet_address(1).into()],
+        )?;
+        let mut scripted_post_quantum_row = utxo_row(5, 0);
+        scripted_post_quantum_row.address = receiver.canonical_text();
+        let mut empty_script_row = utxo_row(5, 0);
+        empty_script_row.script = String::new();
+
+        assert_eq!(
+            mismatch_reason(&decode_complete(&[scripted_post_quantum_row], &lookup)),
+            Some("getaddressutxos returned a script for a post-quantum coin")
+        );
+        assert_eq!(
+            mismatch_reason(&decode_complete(&[empty_script_row], &lookup)),
+            SCRIPT_MISMATCH
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_refuses_a_post_quantum_key_of_another_network()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mainnet_key = post_quantum_receiver(Network::ZcashMainnet)?;
+
+        assert_eq!(
+            TransparentAddressLookup::new(Network::ZcashTestnet, [mainnet_key]),
+            Err(TransparentAddressLookupError::WrongNetwork {
+                network: Network::ZcashTestnet
+            })
         );
         Ok(())
     }

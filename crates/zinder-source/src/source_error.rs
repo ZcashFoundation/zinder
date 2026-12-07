@@ -435,6 +435,20 @@ pub enum SourceError {
         reason: String,
     },
 
+    /// The node cannot read an address in a transparent-address lookup.
+    ///
+    /// Zebra and Zakura answer an address they cannot parse with JSON-RPC
+    /// code -5 (`InvalidAddressOrKey`). Zinder validates every address before
+    /// it forwards a lookup, so this refusal means the node does not support
+    /// that kind of address, such as a post-quantum lookup string sent to a
+    /// node that predates post-quantum transparent receivers. Retrying the
+    /// same node cannot succeed.
+    #[error("the node cannot read an address in this transparent-address lookup: {reason}")]
+    TransparentAddressUnreadableByNode {
+        /// Node error message.
+        reason: String,
+    },
+
     /// A transparent-address lookup matched more rows than one answer holds.
     ///
     /// The caller narrows the lookup and retries: a shorter height range for
@@ -670,7 +684,8 @@ impl SourceError {
             | Self::HistoricalTreeStateUnavailable { .. }
             | Self::HistoricalBlockBodyUnavailable { .. }
             | Self::HistoricalSubtreeRootsUnavailable { .. }
-            | Self::TransparentAddressIndexesUnavailable { .. } => {
+            | Self::TransparentAddressIndexesUnavailable { .. }
+            | Self::TransparentAddressUnreadableByNode { .. } => {
                 SourceFailureClass::CapabilityMissing
             }
             Self::SourceProtocolMismatch { .. } => SourceFailureClass::ProtocolMismatch,
