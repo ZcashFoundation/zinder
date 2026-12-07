@@ -31,7 +31,7 @@ Start with [Integration surfaces](reference/integration-surfaces.md) for protoco
 - [Lightwalletd compatibility](reference/lightwalletd-compatibility.md): `CompactTxStreamer` serving modes, claim boundaries, and method behavior.
 - [Wallet data plane](architecture/wallet-data-plane.md): native `WalletQuery` methods, epoch pinning, and range limits.
 - [Chain events](architecture/chain-events.md): the resumable, reorg-aware event stream.
-- [Explorer plane](architecture/explorer-plane.md): `ExplorerQuery` setup, freshness, and privacy refusals.
+- [Explorer plane](architecture/explorer-plane.md): `ExplorerQuery` setup, freshness, privacy refusals, and how Zinder derives paid and conventional fees.
 - [Cipherscan adapter](architecture/cipherscan-adapter.md): REST and WebSocket compatibility for an unchanged Cipherscan UI.
 
 ## Reference

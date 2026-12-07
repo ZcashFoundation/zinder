@@ -16,6 +16,7 @@ The "Stored in" column names where the data lives. `zinder-ingest` writes the ca
 | Transaction location and status | Canonical | `WalletQuery.Transaction`; lightwalletd `GetTransaction`; `ExplorerQuery.TransactionDetail` | Absence is reported only when proven |
 | Raw transaction bytes | Canonical (`ZSBLKB01` / `live_tail_raw_block` slice) or node-verified | `WalletQuery.Transaction`; lightwalletd `GetTransaction`, `GetTaddressTransactions` | Stored locally only when `storage.raw_blob_policy = "all"` (`storage.full_blocks = true`); under `none`, fetched from a verified node and checked against `transaction_location`'s 32-byte SHA-256 digest |
 | Transaction facts: components, value balances, transparent inputs and outputs | Canonical and materialized views | `ExplorerQuery.TransactionDetail`, `BlockTransactions` | `BlockTransactions` requires materialized views alongside `RocksDbCanonicalSecondary` (and optional `WalletQuery` fallback for network-upgrade activations); missing optional facts mean unknown, not zero |
+| Version 7 facts: post-quantum inputs and outputs, lockbox deposits | Canonical, wallet, and materialized views | The wallet address methods; `ExplorerQuery.TransactionDetail`, `BlockTransactions`, and the address methods | Rule 4 lists the surfaces that serve post-quantum coins and those that leave them out |
 | Chain events (commits and reorgs) | Canonical | `WalletQuery.ChainEvents` | Cursor-resumable, retention-bounded |
 | Reorg incident history | Materialized views, derived from canonical chain events | `ExplorerQuery.ChainReorgHistory` | Requires the materialized-view store |
 | Displaced blocks | Canonical | `ExplorerQuery.DisplacedBlockHistory`, `DisplacedBlockDetail` | Archive of blocks a reorg replaced; served from `RocksDbCanonicalSecondary` without materialized views or `WalletQuery` |
@@ -40,3 +41,11 @@ The "Stored in" column names where the data lives. `zinder-ingest` writes the ca
 1. Check the method's capability in `ServerInfo` before you rely on it. [Capabilities](capabilities.md) lists the strings.
 2. An absent optional fact means unknown or unavailable. Zinder does not turn missing retention, unresolved prevouts, inactive pools, or incomplete backfill into zero.
 3. A materialized-view response is bounded by that view's own checkpoint and coverage, which its freshness envelope reports. The canonical tip does not prove that a view is complete. [Explorer plane](../architecture/explorer-plane.md) explains freshness.
+4. A post-quantum output has no script, so no Base58 transparent address derives from it. Every address index keys it by its lock hash instead, and a request names it by its post-quantum lookup string.
+   - The wallet projection tracks post-quantum coins like script coins: unspent outputs, spends, history, balances, and `WalletQuery.TransparentOutpointSpendStatus`.
+   - Explorer address activity, deltas, and ranking count post-quantum coins under their key. Transaction detail, block transactions, and coinbase summaries list them in their own `post_quantum_inputs` and `post_quantum_outputs`, and displaced-block archives keep post-quantum coinbase outputs in `post_quantum_coinbase_outputs`.
+   - Value totals include post-quantum values: `BlockSummary.coinbase_reward_zat`, the mempool `transparent_output_total_zat`, and Cipherscan's transaction totals.
+   - Native and lightwalletd compact transactions and `MempoolEntry` transparent lists leave post-quantum inputs and outputs out. The lightwalletd address methods refuse a post-quantum address with `UNIMPLEMENTED`.
+   - A post-quantum input that names a script output, or a script input that names a post-quantum coin, fails the wallet projection and the materializer.
+
+   A version 7 transaction's explicit fee is its paid fee on every fee surface.

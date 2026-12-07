@@ -28,7 +28,7 @@ When a page needs a reusable chain fact that the native APIs cannot supply, the 
 
 `zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v2` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` against `zinder-query`, because it does not serve chain value pools ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
 
-- If the adapter calls the method directly, a native `FAILED_PRECONDITION` becomes HTTP 502 with code `upstream_error`.
+- If the adapter calls the method directly, a native `FAILED_PRECONDITION` becomes HTTP 502 with code `upstream_error`. The one exception is a pending transaction whose format this Zinder build cannot decode, described under [Pending transactions](#pending-transactions).
 - If the adapter checks the capability first, it returns HTTP 503 with code `upstream_field_unavailable`.
 - If a weaker native source exists, the route answers HTTP 200 with `degraded: true` and an `unavailable` list.
 
@@ -46,12 +46,12 @@ Status is what each route family does against the current Explorer runtime when 
 | --- | --- | --- |
 | `/api/info`, `/api/blockchain-info`, `/api/network/health` | Works | `VisibleTipBlock`, `ServerInfo`, readiness |
 | `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/block/:heightOrHash` | Works (`BlockDetail` / `BlockTransactions` / `DisplacedBlockDetail` for orphaned hashes) | `BlockProductionSeries`, `BlockTransactions`, `DisplacedBlockDetail` |
-| `/api/tx/:txid`, `/api/tx/:txid/raw`, `/api/tx/raw/batch` (POST), `/api/tx/:txid/verbose` | Works for retained bytes. Verbose decoding is degraded. Output `spent` is `null` while the spend view does not cover the response epoch | `TransactionDetail`, `WalletQuery.Transaction` |
+| `/api/tx/:txid`, `/api/tx/:txid/raw`, `/api/tx/raw/batch` (POST), `/api/tx/:txid/verbose` | Works for retained bytes and for [pending transactions](#pending-transactions). Verbose decoding is degraded. Output `spent` is `null` while the spend view does not cover the response epoch. See [Transaction fees](#transaction-fees) for `fee` and `feeSource` | `TransactionDetail`, `WalletQuery.Transaction` |
 | `/api/tx/broadcast` (POST) | Works | `WalletQuery.BroadcastTransaction` |
 | `/api/transactions/list`, `/api/tx/shielded` | Works once transaction history covers the canonical tip (`explorer.transaction.history_v2`) | `TransactionHistory` |
 | `/api/scan/orchard` (POST) | Works under the same condition. Answers 503 with code `candidate_scan_unavailable` when transaction-history coverage does not include the requested range, such as a range above the indexed tip, when the range exceeds the bounded scan, or when a candidate lacks retained raw bytes | `TransactionHistory`, `WalletQuery.Transaction` |
 | `/api/search/anchor/:root` | Works, including retained displaced matches | `CommitmentRootSearch` |
-| `/api/mempool`, `/api/mempool/tx/:txid` | Works | `MempoolSnapshot`, `TransactionDetail` |
+| `/api/mempool`, `/api/mempool/tx/:txid` | Works. See [Pending transactions](#pending-transactions) | `MempoolSnapshot`, `TransactionDetail`, `WalletQuery.Transaction` |
 | Root WebSocket | Works (`mempool_tx`, `mempool_removed`, `new_block`, and `privacy_stats` frames). See [Realtime WebSocket](#realtime-websocket) | `WalletQuery.ChainEvents`, `WalletQuery.MempoolEvents`, `BlockProductionSeries` |
 | `/api/address/:address`, `/api/rich-list` | Works | `TransparentAddressActivity`, `TransparentAddressRanking` |
 | `/api/labels`, `/api/label/:address` | Unavailable: needs a label sidecar | None |
@@ -59,7 +59,7 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/circulating-supply`, `/api/network/halving` | Works | Visible tip height and local consensus rules |
 | `/api/network/emission`, `/api/pools/overview`, `/api/network/pool-history` | 503 while the Explorer omits `explorer.value_pool.balance_history_v1` | `ValuePoolSummary`, `ValuePoolBalanceHistory` |
 | `/api/network/stats` | Needs chain value pools: 502 `upstream_error` against `zinder-query` | `ValuePoolSummary`, `BlockProductionSeries` |
-| `/api/network/fees` | Works | `FeeSummary` |
+| `/api/network/fees` | Works. The fee tiers use the [marginal fee](explorer-plane.md#fees) for the block after the summarized range | `FeeSummary` |
 | `/api/network/fee-distribution` | Degraded to conventional fees, because `PaidFeeDistribution` is never advertised | `ConventionalFeeDistribution` |
 | `/api/shielded/list`, `/api/pools/flows` | Works | `ValuePoolFlowHistory`, `ValuePoolFlowSummary` |
 | `/api/mining/rewards`, `/api/network/mining-metrics` | Works | `BlockProductionSeries` |
@@ -85,13 +85,60 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/lightwalletd/scan` | 404: not implemented. Compact-block scans belong to `zinder-compat-lightwalletd` | None |
 | `/api/network/chain-size-history` | Degraded: needs operational telemetry | None |
 
+## Transaction fees
+
+`/api/tx/:txid` and the rows of `/api/transactions/list` show one fee and name its source in `feeSource`:
+
+- `paid-fee`: `fee` is the [paid fee](explorer-plane.md#fees), which `paid_fee_zat` also carries. A proven zero fee shows as `0`.
+- `zip317-conventional`: the paid fee is unknown, so `fee` is the [conventional fee](explorer-plane.md#fees). `/api/tx/:txid` reads the conventional fee only while the Explorer advertises `explorer.transaction.detail_v5`.
+- `unavailable`: neither fee is known, and `fee` is `null`.
+- `coinbase`: `fee` is `null`.
+
+For `zip317-conventional` and `unavailable`, `zinderUnavailable` says why `fee` is not the paid fee. `/api/tx/shielded` rows keep Cipherscan's own shape: `fee` is the paid fee with `feeSource` `paid`, or `null` for both, and `zip317ConventionalFee` carries the conventional fee.
+
+## Post-quantum transparent coins
+
+A version 7 transaction can create and spend post-quantum transparent coins. `/api/tx/:txid`, the block transaction rows, and `/api/mempool/tx/:txid` list them in the same `inputs` and `outputs` arrays as script inputs and outputs, after the script ones, and count their values in `totalInput` and `totalOutput`. The realtime `mempool_tx` event counts them in `totalOutput`. A post-quantum row has the extra field `post_quantum: true`, and some fields cannot describe a post-quantum coin:
+
+- A post-quantum output's `vout_index` (`n` in the mempool shape) is its outpoint index, which follows the script outputs. Its `script_pubkey` is `null`, because the coin has no script. Its `address` is the coin's [post-quantum lookup string](wallet-data-plane.md#transparent-address-data), the same text `/api/address/:address` accepts. A lookup string names only lock format 0, so an output of another format has a `null` address, and `zinderUnavailable` says so.
+- A post-quantum input's `vout_index` is its position after the script inputs. Its `script_pubkey` and `address` are `null`, because the explorer does not resolve the lock of the coin it spends, and `zinderUnavailable` says so.
+
+`/api/address/:address` accepts a post-quantum lookup string, and `/api/rich-list` ranks post-quantum keys by their lookup string with P2PKH and P2SH addresses. A ranked key whose lock format has no lookup string keeps its row with a `null` address, and the page's `unavailable` says so. A block production point and an uncle's `miner_address` name a coinbase's miner by its first payout, which is a post-quantum lookup string when the coinbase pays no script.
+
+Post-quantum coins count toward the transparent value pool, so `/api/supply/transparent-breakdown` lists a third address type, `PostQuantum`, after `P2PKH` and `P2SH`, and counts its balance in `indexedStandardTotal`. `/api/tx/:txid/linkability` builds a shielding transaction's `transparentAddresses` from the coins its inputs spend. It cannot name the coin a post-quantum input spends, so when a listed shielding transaction has post-quantum inputs, the response sets `degraded` and its `unavailable` says that those inputs are not listed.
+
+A version 7 coinbase states its height and miner data in a coinbase bundle instead of a coinbase input. Its `vinCount` is `0`, but `coinbaseHex` and `coinbaseText` still carry its miner data, and shielded history classifies it like an earlier coinbase.
+
+## Pending transactions
+
+`/api/tx/:txid` serves a pending transaction like a mined one, with `status` `mempool`, `mempoolTime`, and no block fields. `/api/mempool/tx/:txid` answers HTTP 200 with `inMempool: false` for a transaction that is not pending.
+
+A pending transaction whose format this Zinder build cannot decode is an [opaque mempool entry](wallet-data-plane.md#opaque-mempool-entries). The Explorer has no facts for it, so both routes answer HTTP 501 with this body:
+
+```json
+{
+  "success": false,
+  "source": "zinder-compat-cipherscan",
+  "code": "transaction_format_unsupported",
+  "error": "The pending transaction's format is not supported by this Zinder build",
+  "txid": "<txid>",
+  "inMempool": true,
+  "status": "mempool",
+  "mempoolTime": 1700000000,
+  "size": 412,
+  "zinderUnavailable": ["..."]
+}
+```
+
+`/api/tx/:txid/raw` still serves the transaction's raw bytes.
+
 ## Realtime WebSocket
 
 The root WebSocket is live only. A new connection receives frames from the moment it connects and gets no replay of earlier blocks or mempool events.
 
 - `new_block` follows each committed range. After a reorg, the adapter sends `new_block` for the replacement range only and sends no frame that removes the displaced blocks.
 - `privacy_stats` follows each committed range when the privacy statistics route can answer. Against `zinder-query` alone it is skipped.
-- `mempool_tx` and `mempool_removed` follow the wallet mempool event stream. A removal frame carries the reason, `mined` or `invalidated`.
+- `mempool_tx` and `mempool_removed` follow the wallet mempool event stream. A removal frame carries the reason, `mined` or `invalidated`. An [opaque mempool entry](wallet-data-plane.md#opaque-mempool-entries) sends no `mempool_tx` frame, but its removal still sends `mempool_removed`.
 
 The adapter closes a connection with code 1013 when the client takes more than 5 seconds to accept a frame or falls behind the event buffer, and when the adapter loses its event source. It closes with code 1001 when the adapter shuts down.
 

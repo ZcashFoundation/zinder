@@ -228,9 +228,21 @@ Like Go lightwalletd v0.6.3, `GetBlockNullifiers` retains every stored transacti
 
 ### `CompactTx.fee`
 
-For each compact transaction in a newly indexed block, Zinder stores the exact fee in zatoshis if the transaction has no transparent inputs and the result fits `uint32`. It adds the Sapling, Orchard, and Ironwood value balances and the net Sprout JoinSplit balance (`sum(vPubNew) - sum(vPubOld)`), then subtracts all transparent output values. The fee follows the transaction in both live and settled compact block responses, even when pool filtering removes its transparent outputs.
+For each compact transaction in a newly indexed block, Zinder stores the exact fee the transaction paid, in zatoshis. It derives the fee with the same [paid-fee rule](../architecture/explorer-plane.md#fees) as the Explorer: the Sapling, Orchard, and Ironwood value balances plus the net Sprout JoinSplit balance (`sum(vPubNew) - sum(vPubOld)`), minus all transparent output values. A version 7 transaction states its fee, and `CompactTx.fee` carries that stated value. The fee follows the transaction in both live and settled compact block responses, even when pool filtering removes its transparent outputs.
 
-The field is omitted for coinbase transactions, transactions with transparent inputs, and fees outside the `uint32` range. The proto3 scalar decodes as zero for both an omitted fee and an exact zero fee. A store also omits the field on blocks it indexed before it derived fees. Such a store keeps serving without a rebuild, and reindexing fills in the eligible fees.
+The field is omitted in these cases:
+
+- The transaction is a coinbase.
+- The transaction is earlier than version 7, and its fee needs the values of the previous outputs it spends, which means it has transparent inputs. Zinder derives the fee while indexing the block and resolves no previous output. A version 7 transaction states its fee, so it has one whatever its inputs.
+- The transaction's version or one of its sections is one Zinder does not model.
+- The transaction's outputs exceed its inputs. Valid chain data never produces this.
+- The fee is `2^32` zatoshis or more, which `uint32` cannot hold.
+
+The proto3 scalar decodes as zero for both an omitted fee and an exact zero fee. A store also omits the field on blocks it indexed before it derived fees. Such a store keeps serving without a rebuild, and reindexing fills in the eligible fees. Compact transactions from `GetMempoolTx` carry the fee only for a version 7 transaction, which states it. Other pending transactions carry none, because Zinder derives their fee when it indexes a block.
+
+Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A client that reads the field from it always sees zero, so a nonzero fee from Zinder is extra information, not a conflict.
+
+`CompactTx.vout` lists only a transaction's script outputs, and `CompactTx.vin` only its script inputs. [Post-quantum addresses](#post-quantum-addresses) explains why post-quantum coins are absent.
 
 ### `GetBlockRange` and `GetBlockRangeNullifiers`
 
@@ -469,6 +481,7 @@ Both methods return the confirmed balance, the sum of unspent outputs, of up to 
 - An empty list is `INVALID_ARGUMENT`.
 - The 257th distinct address is `INVALID_ARGUMENT` with `TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED`. The streaming method refuses as soon as that address arrives, without waiting for the client to finish. lightwalletd bounds the streaming method at 10,000 addresses.
 - An invalid address, an address for another network, or address text longer than 64 bytes is `INVALID_ARGUMENT`.
+- A post-quantum address is `UNIMPLEMENTED`, as [Post-quantum addresses](#post-quantum-addresses) describes.
 - A total above the protocol's `int64` field is `OUT_OF_RANGE`.
 
 ### `GetAddressUtxos` and `GetAddressUtxosStream`
@@ -558,6 +571,12 @@ to the transport. See
 
 How often forwarded UTXO reads refuse with `SERVED_TIP_MISMATCH` depends on the block interval and on reader publication lag. Use wallet serving for public Slipstream endpoints so each follow pass can refresh UTXOs at the locally indexed epoch.
 
+### Post-quantum addresses
+
+The vendored protocol has no field for a post-quantum coin: `GetAddressUtxosReply` and `TxOut` carry a `scriptPubKey`, which a post-quantum output does not have. Both serving modes therefore refuse a valid post-quantum address, a `tu1`, `tutest1`, or `turegtest1` unified address that [Transparent address data](../architecture/wallet-data-plane.md#transparent-address-data) accepts, on `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressTxids`, and `GetTaddressTransactions`. The refusal is `UNIMPLEMENTED`, sent before any read, with a message that names the native `WalletQuery` API, which serves these addresses. A malformed post-quantum address stays `INVALID_ARGUMENT`.
+
+Post-quantum inputs and outputs are likewise absent from `CompactTx.vin` and `CompactTx.vout`. `GetBlockRange` omits a transaction with nothing else left after the requested `poolTypes` apply, so a transaction that only moves post-quantum coins is absent from a transparent selection. Zinder never synthesizes a script for a post-quantum coin.
+
 ### Wallet mempool timing
 
 Set [`node.indexer_grpc_addr`](configuration.md#environment-variables) on ingest for deployments that support zingolib-based clients, including Zingo and Edge. Set the corresponding address on any failover node used for those deployments. Indexer gRPC pushes mempool changes. The five-second JSON-RPC polling interval can exceed the clients' 750 ms settle window and 1.5-second drain ceiling.
@@ -583,7 +602,9 @@ an expired snapshot continuation, or an uncertified reorg tip.
 
 When suffixes overlap, the shortest matching suffix takes precedence, as in Go lightwalletd v0.6.3. A list containing an empty suffix therefore excludes the only transaction in a singleton snapshot. An empty list excludes nothing. [Go mempool filter](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L1037-L1077)
 
-A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. Snapshot reads page through the live mempool within the 3.5 MiB unary response budget, and every admitted entry fits one page. A transaction kept as an [opaque entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) has no compact form, so the stream omits it.
+Zinder omits an [opaque mempool entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) because it carries no compact form. An opaque entry is a pending transaction whose bytes the running build cannot decode, or whose decoded entry would not fit one snapshot page. Its suffix still counts toward exclusion matching. `GetMempoolStream` and `GetTransaction` still return its raw bytes.
+
+A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. Snapshot reads page through the live mempool within the 3.5 MiB unary response budget, and every admitted entry fits one page.
 
 ### `GetMempoolStream`
 
