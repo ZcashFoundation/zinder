@@ -41,8 +41,9 @@ use zinder_core::{
 use zinder_testkit::sample_regtest_upgrade_activations;
 
 use super::{
-    DATABASE_URL_ENV, regtest_chain_blocks, regtest_seal_layout, regtest_tip_follow_parameters,
-    write_fixture_dir_with_subtree_roots, write_postgres_regtest_fixture,
+    DATABASE_URL_ENV, drop_leftover_schemas, regtest_chain_blocks, regtest_seal_layout,
+    regtest_tip_follow_parameters, write_fixture_dir_with_subtree_roots,
+    write_postgres_regtest_fixture,
 };
 
 const WALLET_TABLES: [&str; 5] = [
@@ -238,6 +239,7 @@ async fn a_seal_retried_after_a_crash_before_its_sql_commit_reuses_its_blobs() -
     let blob_store = LocalSegmentBlobStore::open_shared(&blob_dir)?;
     let local_store = LocalSegmentBlobStore::open(&blob_dir)?;
     let schema = "zinder_bench_seg_seal_retry";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
     let mut conn = connect_postgres(&database_url, "connect seal retry test").await?;
     let mut build = bulk_build(
         &mut conn.client,
@@ -587,6 +589,7 @@ async fn live_tail_reorgs_restore_displaced_outputs_and_replay_to_the_same_walle
     )?;
     let blob_store = LocalSegmentBlobStore::open_shared(&fixture_dir.path().join("segment-blobs"))?;
     let schema = "zinder_bench_seg_reorg";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
     let mut conn = connect_postgres(&database_url, "connect live-tail reorg test").await?;
     let (mut build, oracle_blocks) =
         reorg_build(&mut conn.client, fixture_dir.path(), schema, &blob_store).await?;
@@ -745,8 +748,9 @@ async fn finalize_staged_history(
 async fn address_chunks_cross_128_entries_identically_in_bulk_builds_and_seals() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
-    let mut conn = connect_postgres(&database_url, "connect address chunk test").await?;
     let (bulk, sealed) = ("zinder_bench_seg_chunk_bulk", "zinder_bench_seg_chunk_seal");
+    drop_leftover_schemas(&database_url, &[bulk, sealed]).await?;
+    let mut conn = connect_postgres(&database_url, "connect address chunk test").await?;
     let history = synthetic_history();
     // One build settles every entry; the other settles heights up to 100,
     // keeps the rest live, then two seals fold the live tail into its chunks.
