@@ -13,7 +13,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, and `zinder-ingest` | `ci-postgres` | A fresh, disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, and `zinder-ingest` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -96,9 +96,9 @@ network. The `proto breaking` job runs all three before comparing contracts.
 ### PostgreSQL gate
 
 The direct PostgreSQL gate covers the benchmark, canonical store,
-lightwalletd compatibility, and ingest lifecycle. Use a fresh database for
-each run because the benchmark leaves schemas in place to verify that reuse
-is rejected. Connect as a superuser so the tier can create and drop temporary
+lightwalletd compatibility, and ingest lifecycle. Use a disposable database.
+Each test removes what an earlier run left behind, so repeated runs can share
+one database. Connect as a superuser so the tier can create and drop temporary
 roles for the privilege checks.
 [Storage benchmark environment](../../deploy/storage-benchmark.md#run-the-postgresql-driver-integration-gate)
 shows how to start and remove that database.

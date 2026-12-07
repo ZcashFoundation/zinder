@@ -68,7 +68,7 @@ use zinder_store::{
 };
 use zinder_testkit::{
     P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey,
-    ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, recompute_block_merkle_root,
+    ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, postgres::drop_test_schema, recompute_block_merkle_root,
     sample_regtest_upgrade_activations,
 };
 
@@ -87,6 +87,17 @@ const POOLER_ADMIN_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_POOLER_ADMIN_D
 /// readers connect through `PgBouncer`.
 fn pooler_admin_url(reader_url: Option<&String>) -> Option<String> {
     reader_url.and_then(|_| std::env::var(POOLER_ADMIN_DATABASE_URL_ENV).ok())
+}
+
+/// Drops the schemas an earlier run against the same database left behind,
+/// because the benchmark refuses to build into an existing schema.
+pub(super) async fn drop_leftover_schemas(database_url: &str, schemas: &[&str]) -> Result<()> {
+    let admin = connect_postgres(database_url, "dropping leftover test schemas").await?;
+    for schema in schemas {
+        drop_test_schema(&admin.client, schema).await?;
+    }
+    close_postgres(admin).await?;
+    Ok(())
 }
 
 const REGTEST_BLOCK_1: &str =
@@ -466,6 +477,7 @@ async fn postgres_matches_rocksdb_digest_and_rejects_schema_reuse() -> Result<()
     assert_eq!(rocksdb_digest_hex, fixture_digest_hex);
 
     let schema_name = "zinder_bench_seg_compact".to_owned();
+    drop_leftover_schemas(&database_url, &[schema_name.as_str()]).await?;
     let config = PostgresConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url: database_url.clone(),
@@ -962,18 +974,14 @@ async fn postgres_streams_a_contiguous_range_matching_the_fixture_oracle() -> Re
         ReaderConnectionMode::Direct
     };
     let fixture_dir = write_postgres_regtest_fixture(12)?;
-    let streaming = RangeStreamingConfig {
-        start_height: BlockHeight::new(2),
-        reader_count: NonZeroU32::new(3).ok_or_else(|| eyre!("three readers"))?,
-        chunk_blocks: NonZeroU32::new(4).ok_or_else(|| eyre!("four-block chunks"))?,
-        pre_read: true,
-    };
+    let schema = "zinder_bench_seg_stream";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
     let run = run_postgres_benchmark(PostgresConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url,
         pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
         reader_database_url: reader_url,
-        schema_name: "zinder_bench_seg_stream".to_owned(),
+        schema_name: schema.to_owned(),
         segment_blob_directory: fixture_dir.path().join("segment-blobs"),
         reader_mode,
         full_blocks: false,
@@ -984,7 +992,12 @@ async fn postgres_streams_a_contiguous_range_matching_the_fixture_oracle() -> Re
         concurrent_readers: 0,
         mempool_churn_txs_per_block: 0,
         min_commit_samples_per_phase: 1,
-        range_streaming: Some(streaming),
+        range_streaming: Some(RangeStreamingConfig {
+            start_height: BlockHeight::new(2),
+            reader_count: NonZeroU32::new(3).ok_or_else(|| eyre!("three readers"))?,
+            chunk_blocks: NonZeroU32::new(4).ok_or_else(|| eyre!("four-block chunks"))?,
+            pre_read: true,
+        }),
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
         phase_log: None,
@@ -1084,13 +1097,15 @@ async fn postgres_full_blocks_verifies_raw_block_segments() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
     let fixture_dir = write_postgres_regtest_fixture(10)?;
+    let schema = "zinder_bench_seg_full";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
 
     let run_report = run_postgres_benchmark(PostgresConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url,
         reader_database_url: None,
         pooler_admin_database_url: None,
-        schema_name: "zinder_bench_seg_full".to_owned(),
+        schema_name: schema.to_owned(),
         segment_blob_directory: fixture_dir.path().join("segment-blobs"),
         reader_mode: ReaderConnectionMode::Direct,
         full_blocks: true,
@@ -1161,6 +1176,7 @@ async fn postgres_renews_lease_after_long_build_and_fences_settlement() -> Resul
     let manifest_sha256 = manifest.digest_sha256()?;
     let source = FixtureNodeSource::open(fixture_dir.path(), &manifest)?;
     let schema = "zinder_bench_seg_fence";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
     let blob_store = LocalSegmentBlobStore::open_shared(&fixture_dir.path().join("segment-blobs"))?;
 
     let mut conn = connect_postgres(&database_url, "connect fence regression test").await?;
@@ -1376,6 +1392,7 @@ async fn postgres_renews_the_writer_term_after_post_build_maintenance() -> Resul
     let manifest_sha256 = manifest.digest_sha256()?;
     let source = FixtureNodeSource::open(fixture_dir.path(), &manifest)?;
     let schema = "zinder_bench_seg_maintenance_lease";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
     let blob_store = LocalSegmentBlobStore::open_shared(&fixture_dir.path().join("segment-blobs"))?;
 
     let mut conn = connect_postgres(&database_url, "connect maintenance lease test").await?;
