@@ -165,6 +165,15 @@ The upgrade fields come from the network-upgrade schedule that ingest admitted, 
 
 `estimatedHeight` is the height Zebra would report as `estimatedheight` for the served tip: the tip, plus the blocks the target spacing would have produced since the tip's block time. Each era uses the spacing of its network upgrade in the admitted schedule: 150 seconds before Blossom, 75 seconds from Blossom, and 25 seconds from NU7. Go lightwalletd forwards Zebra's value, which Zebra computes the same way from its own tip. During a node outage the served tip stands still and `estimatedHeight` keeps rising.
 
+While ingest holds below a block of a network upgrade this release cannot decode, the reader reports `upgrade_not_decodable` and the calls whose answer depends on the chain tip behave differently. These fail at once with `UNAVAILABLE`, `SERVICE_NOT_READY`, and `grpc-retry-pushback-ms: -1`, whatever the tip's age, as [Readiness](readiness.md#upgrade-not-decodable) describes:
+
+- `GetLatestBlock` and `GetLatestTreeState`.
+- `GetMempoolTx` and `GetMempoolStream`, because the mempool builds on the node's tip above the held block.
+- `GetTransaction` for a transaction the served chain does not hold, which may be pending or mined above the held block.
+- On light-wallet readers, `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`, which the node answers at its own tip.
+
+`GetLightdInfo` keeps answering and skips the stale-tip check that follows: `blockHeight` is the held tip, and `estimatedHeight` is the estimate above or the undecodable block's height, whichever is higher, so a wallet that compares the two sees the server behind the chain. Block ranges, tree states by height, subtree roots, mined transactions, and address history keep serving below the held block.
+
 An old tip is not always a stale one: the network may simply not have produced a block. So `GetLatestBlock` and `GetLightdInfo` fail with `UNAVAILABLE` only when both hold:
 
 - The served tip is older than `compat.stale_tip_limit_ms` (`ZINDER_COMPAT__STALE_TIP_LIMIT_MS`). Its age counts from its block time, or from when this process first served it since it started if that is earlier, so a block time ahead of the local clock, which consensus accepts, delays a refusal only until the first tip call after the tip changes or the process restarts. The age is taken after any read of the tip's header the call makes, so it is the age the tip has when the call answers.

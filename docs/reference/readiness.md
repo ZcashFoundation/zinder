@@ -240,7 +240,9 @@ grpcurl -plaintext -d '{}' 127.0.0.1:9102 grpc.health.v1.Health/Check
 
 The same causes appear in `/readyz`, in the `zinder.v1.ops.ReadinessReport`
 protobuf message, and in the `cause` label of `zinder_readiness_state`. Only
-`ready`, `cursor_at_risk`, and `serving_pair_stale` admit traffic.
+`ready`, `cursor_at_risk`, `serving_pair_stale`, and `upgrade_not_decodable`
+admit traffic. `upgrade_not_decodable` still refuses the
+[calls that answer with the chain tip](#upgrade-not-decodable).
 
 | Cause | Traffic | Meaning | What you do |
 | --- | --- | --- | --- |
@@ -255,6 +257,7 @@ protobuf message, and in the `cause` label of `zinder_readiness_state`. Only
 | `canonical_store_damaged` | Refused | Ingest found a stored row of the canonical store that fails verification. Ingest and the store's wallet-serving readers report it. Detail: `height`, absent when ingest cannot read its verification record, and, when one pool's frontier failed, `pool`. | Rebuild the canonical store; see [Recovery](../architecture/service-operations.md#recovery). Restarting does not help: ingest reports the recorded damage again until it checks it. |
 | `schema_mismatch` | Refused | A store's identity or schema differs from what the binary expects. | Run a binary that matches the store, or rebuild the store. See [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
 | `reorg_window_exceeded` | Refused | Ingest refused a reorg deeper than its reorg window and stopped following. Detail: `depth`, `configured`, and `covered`. | Look for a replaced, resynced, or misbehaving node. Confirm the correct chain, then rebuild the stores; see [Recovery](../architecture/service-operations.md#recovery). Restarting ingest parks it again. |
+| `upgrade_not_decodable` | Admitted, except tip calls | The node activated a network upgrade this Zinder release cannot decode. Ingest holds its store at the last block below the first block it cannot decode, and readers keep serving the chain below that block. Detail: `height` of the first block ingest cannot decode, `consensus_branch_id` that the node's upgrade table activates there, and `transaction_version` when the decoder refused a transaction version. | Upgrade Zinder to a release that supports the upgrade; see [Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade). |
 | `wallet_transition_limit_exceeded` | Refused | The projector parked because its next wallet update needs more memory than `projector.follow.max_transition_logical_bytes` allows. Detail: `required_bytes`, `configured_bytes`. | Restart the projector with a larger limit, as in [Wallet transition exceeds its logical-byte limit](../runbooks/deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit). It resumes without a rebuild. |
 | `replica_lagging` | Refused | A reader's copy of a store is more chain epochs behind the writer than allowed. Detail: `lag_chain_epochs`. | Check the writer and projector, then disk and CPU pressure. |
 | `serving_pair_stale` | Admitted | A RocksDB reader keeps serving the last attested chain view after a failed refresh, or a PostgreSQL reader is within its writer-lease staleness ceiling. Reports `lag_chain_epochs` and `staleness_seconds`. | Check why refreshes fail or ingest stopped renewing its lease. |
@@ -280,7 +283,9 @@ A runtime with more than one readiness input picks one cause in this order:
    traffic.
 4. A required input that refuses traffic: node source, then ingest control,
    then canonical catch-up.
-5. Otherwise the runtime's own state, including a warning that admits traffic.
+5. Otherwise the runtime's own state, including a warning that admits
+   traffic. On a reader whose writer reports `upgrade_not_decodable`, that
+   cause replaces a state that admits traffic.
 
 A dependency input never supplies the cause, except for step 2.
 
@@ -306,6 +311,7 @@ snapshot for up to 30 seconds while it loads the next one.
 | `node_capability_missing` | At startup, the node lacks a required method, or it prunes and no READY store exists to follow. Ingest exits. |
 | `node_retained_history_insufficient` | At startup, the only configured node prunes past the store's recovery floor or reports no verifiable horizon, and ingest exits. While following, the active node's horizon passes the floor, becomes unverifiable, or stops being reported. Ingest checks it once `[node.health].poll_interval` (30 seconds by default) has passed and work in flight finishes, after every endpoint switch and failed read, and right before every commit. During the hold it commits no chain updates, keeps applying control-plane commands, mempool and maintenance writes included, and resumes when a sample finds the floor covered, as [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) decision 11 records. Its readers keep serving the frozen view; after a restart they refuse traffic with `canonical_tip_unconfirmed` until the follower confirms the fence on a qualifying node. |
 | `reorg_window_exceeded` | A reorg was deeper than the window. Only shutdown replaces it. |
+| `upgrade_not_decodable` | Ingest holds below the first block of a network upgrade this release cannot decode, as [Chain ingestion](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode) describes. `/readyz` stays 200. The hold outlives a node outage or a sync wait, which report their own cause meanwhile, and clears only when ingest commits a block at or above the held block or finds that no upgrade table activates an undecodable branch at or below it. Every `CanonicalControl.WriterStatus` answer carries the held block whatever the cause, and a PostgreSQL writer records it in the store across restarts and lease terms, so readers report the cause at their next refresh. |
 | `canonical_store_damaged` | The tree-state verification pass found a damaged checkpoint row, logged as `tree_state_verification_mismatch`. Ingest keeps following but stays not ready until it stops. Every `CanonicalControl.WriterStatus` answer reports the damage, so readers refuse traffic on their next refresh. After a restart, writer status reports the recorded damage from its first answer, and ingest reports this cause again once the verification pass confirms it, which it checks as soon as the store is published. A verification record ingest cannot read is damage without a height until a full verification cycle passes. Rebuild the canonical store. See [Chain ingestion](../architecture/chain-ingestion.md#tree-state-verification). |
 
 During fresh construction, `/readyz` stays `not_ready` (`503`) with
@@ -409,6 +415,7 @@ deployments. [Ingest metrics](metrics.md#following-the-chain)
 | `canonical_store_damaged` | Ingest reports damage in the canonical store. Traffic stops at the first writer status that reports it, including one read while a replacement pair converges, with no staleness allowance, and stays stopped through a writer-status outage until ingest reports no damage. New requests fail with `SERVICE_NOT_READY`. |
 | `canonical_tip_unconfirmed` | Ingest restarted and has not confirmed its tip. |
 | `reorg_window_exceeded` | Ingest is parked. New requests fail with `REORG_WINDOW_EXCEEDED` and open event streams end. |
+| `upgrade_not_decodable` | Ingest holds below a block it cannot decode. Traffic continues on the held chain view, except the [calls that answer with the chain tip](#upgrade-not-decodable). The reader keeps the hold through a writer-status outage. When the node reorganized away from ingest's tip onto a branch whose first replacement block ingest cannot decode, ingest still reports `upgrade_not_decodable`, but its writer status marks the tip unconfirmed, so readers report `canonical_tip_unconfirmed` and refuse traffic. |
 | `storage_unavailable`, `schema_mismatch` | Fail closed at once, as does a writer fence that disagrees with the pair. |
 
 `storage.secondary_replica_lag_threshold_chain_epochs` (4 by default) decides
@@ -460,8 +467,42 @@ mempool heartbeat. If a refresh observes a lower epoch than the one the
 process already published, it reports `replica_lagging` and refuses traffic
 until the canonical view catches up.
 
+A RocksDB light-wallet reader learns that ingest holds below an undecodable
+block from writer status, and a PostgreSQL light-wallet reader learns it from
+the store at its next refresh. Both report `upgrade_not_decodable` as
+wallet-serving readers do. A PostgreSQL reader whose writer recorded the hold
+with an unconfirmed tip reports `canonical_tip_unconfirmed` and refuses
+traffic, as a RocksDB reader does.
+
 See [During a node outage](#during-a-node-outage) for how the `node_source`
 dependency affects calls.
+
+### Upgrade not decodable
+
+While a reader reports `upgrade_not_decodable`, its chain view ends at the
+block below the first block ingest cannot decode, so that view's tip is not
+the chain's tip. The reader keeps serving that view, but it refuses a request
+whose answer depends on the chain tip, with `UNAVAILABLE`,
+`SERVICE_NOT_READY`, the `undecodable_height` and `consensus_branch_id`
+metadata, and `grpc-retry-pushback-ms: -1`, as
+[Error vocabulary](error-vocabulary.md#unavailable) lists. A request pinned to
+a chain epoch with `at_epoch_id` names its own view, so it keeps serving.
+
+| Surface | Refused while held | Served from the held chain view |
+| --- | --- | --- |
+| Native `WalletQuery` | `VisibleTipBlock` and `LatestTreeStateCheckpoint` without `at_epoch_id`, `ChainValuePoolsAtTip`, `MempoolSnapshot`, `MempoolEvents`, and a `Transaction` lookup without `at_epoch_id` for a transaction the view does not hold | Every other call, including `SettledTipBlock`, block, tree-state, and subtree-root reads, address reads, a mined `Transaction`, `ChainEvents`, and `ServerInfo` |
+| lightwalletd compatibility | `GetLatestBlock`, `GetLatestTreeState`, `GetMempoolTx`, `GetMempoolStream`, a `GetTransaction` for a transaction the view does not hold, and, on light-wallet readers, `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`, which the node answers at its own tip | Every other call, including block ranges, tree states and subtree roots by height, a mined `GetTransaction`, address history, and `GetLightdInfo` |
+| Explorer | The methods [Explorer plane](../architecture/explorer-plane.md#while-the-writer-holds-at-an-upgrade) lists | Every other method |
+| Cipherscan adapter | The routes [Cipherscan adapter](../architecture/cipherscan-adapter.md#while-the-writer-holds-at-an-upgrade) lists, with HTTP 503 and `upgrade_not_decodable` | Every other route |
+
+Native responses carry their chain epoch, whose age tells a native client how
+old the view is. lightwalletd `GetLightdInfo` answers with the held tip as
+`blockHeight` and an `estimatedHeight` of at least the undecodable block,
+which reports the server as behind the chain, as
+[Lightwalletd compatibility](lightwalletd-compatibility.md#stale-tip)
+describes. `zinder_readiness_upgrade_not_decodable_height` reports the
+undecodable block's height on ingest and on every reader, Explorer and the
+Cipherscan adapter included.
 
 ### Canonical store replacement
 
@@ -490,6 +531,8 @@ its canonical copy succeeded. It catches up once per second.
 | `starting` | Before the first successful canonical catch-up. |
 | `schema_mismatch` | The canonical store refuses this reader's admission. |
 | `storage_unavailable` | Any other canonical catch-up failure. |
+| `upgrade_not_decodable` | The canonical writer holds below a block this release cannot decode. A RocksDB Explorer learns it from the `WalletQuery` it calls, which it asks every five seconds; a PostgreSQL Explorer reads it from the store at each catch-up. Traffic stays admitted. |
+| `canonical_tip_unconfirmed` | A PostgreSQL writer recorded its hold with an unconfirmed tip. |
 
 With a canonical store, the canonical catch-up is the Explorer's one required
 readiness input, named `canonical_catchup`. On a canonical catch-up failure,
@@ -515,9 +558,13 @@ catch-up lists `materialized_view_catchup` under `degraded`.
 ### Cipherscan adapter
 
 `zinder-compat-cipherscan` stores nothing. It fails startup if it cannot
-connect to Explorer and wallet query, and then stays `ready` until shutdown.
-A request that reaches an unavailable upstream returns HTTP 503 with
-`upstream_unavailable`. Check the upstream runtimes' own `/readyz`.
+connect to Explorer and wallet query, and then stays `ready` until shutdown,
+except that it reports `upgrade_not_decodable` while the canonical writer
+holds below a block this release cannot decode. It learns the hold from the
+`WalletQuery` it calls, which it asks every five seconds, and keeps admitting
+traffic. A request that reaches an unavailable upstream returns HTTP 503 with
+`upstream_unavailable`, and one that the hold refuses returns HTTP 503 with
+`upgrade_not_decodable`. Check the upstream runtimes' own `/readyz`.
 
 ## During a node outage
 

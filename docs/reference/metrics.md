@@ -42,6 +42,7 @@ both the reference Compose Prometheus and the local
 | `ZinderServiceNotReady` | `zinder_readiness_state` reports a refusing cause for 1 minute. | The runtime refuses traffic. Read its `/readyz`. |
 | `ZinderReadinessWarning` | `cursor_at_risk` for 5 minutes. | A materialized-view cursor has stalled long enough that canonical event retention may expire it. Check the materializer. |
 | `ZinderServingPairStale` | `serving_pair_stale` for 1 minute. | A reader serves an older attested chain view and stops when the staleness ceiling passes. |
+| `ZinderUpgradeNotDecodable` | `upgrade_not_decodable` for 1 minute. | The node activated a network upgrade this Zinder release cannot decode. Ingest holds below it, and readers refuse the requests whose answer depends on the chain tip. Upgrade Zinder, as [Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade) describes. |
 | `ZinderDependencyDegraded` | `zinder_readiness_dependency_state` reports a refusing cause, other than a writer halt, for 2 minutes. | A reader stays ready, but its broadcasts or mempool calls fail. |
 | `ZinderServedChainStale` | `zinder_readiness_served_epoch_age_seconds` is above 1,800 for 5 minutes, outside Regtest. | The served chain stopped advancing. Wallets build transactions that expire. |
 | `ZinderReplicaLag` | `zinder_readiness_replica_lag_chain_epochs` is above 0 for 2 minutes. | A reader trails the writer. |
@@ -124,6 +125,7 @@ Other signals that need attention when they keep rising:
 | `zinder_readiness_sync_lag_blocks` | gauge | `service`, `network` | `lag_blocks` of a current `syncing` cause, otherwise 0. |
 | `zinder_readiness_replica_lag_chain_epochs` | gauge | `service`, `network` | Lag of a current `replica_lagging` or `serving_pair_stale` cause, otherwise 0. |
 | `zinder_readiness_served_epoch_age_seconds` | gauge | `service`, `network` | Wallet-serving readers: seconds since the writer committed the served chain state. |
+| `zinder_readiness_upgrade_not_decodable_height` | gauge | `service`, `network` | Height of the first block ingest cannot decode while the cause is `upgrade_not_decodable`, otherwise 0. Ingest, wallet-serving readers, Explorer, and the Cipherscan adapter export it. |
 | `zinder_materialized_view_identity_info` | gauge | `service`, `network`, `identity` | 1 for each Explorer view store identity the runtime admitted. |
 | `zinder_supervisor_ready` | gauge | `mode`, `preset`, `network` | 1 when the `zinder serve` or `zinder index` supervisor's required roles are all ready. |
 | `zinder_supervisor_role_ready` | gauge | `role`, `network` | 1 when the supervised role reports ready on its loopback `/readyz`, 0 otherwise. |
@@ -760,6 +762,8 @@ the full set.
 | `canonical_empty_construction_staging_removed`, `canonical_unpublished_construction_restarted` | ingest | A first sync restarted from scratch. |
 | `canonical_live_append_committed`, `canonical_live_replacement_committed` | ingest | A block or a reorg replacement was committed. A replacement includes the previous tip and the common parent. |
 | `canonical_source_recovery` | ingest | A node outage started or changed class. |
+| `canonical_upgrade_not_decodable`, `canonical_store_past_undecodable_upgrade`, `canonical_upgrade_park_released` | ingest | Ingest started holding below a block of a network upgrade this release cannot decode, at error level with `undecodable_height`, `consensus_branch_id`, `transaction_version`, `visible_tip_height`, and the reason. `canonical_store_past_undecodable_upgrade` means the store already holds blocks at or above that block, committed before ingest learned of the upgrade. `canonical_upgrade_park_released` means ingest committed a block at or above the held block, or no upgrade table activates an undecodable branch at or below it any longer. |
+| `node_upgrade_table_read_failed` | ingest | Ingest could not read its node's upgrade table again. It keeps the table it read before, so a hold stays. |
 | `upstream_health_probe_started`, `upstream_health_endpoint_unreachable` | ingest | The node health probe started, or cannot reach its endpoint. |
 | `node_endpoint_admitted`, `node_endpoint_excluded`, `node_endpoint_unreachable`, `node_endpoint_skipped`, `node_endpoint_deferred` | ingest | Startup checks of fallback nodes. |
 | `node_endpoint_state_changed`, `node_endpoint_switched`, `node_endpoint_switch_unavailable`, `node_endpoint_skipped` | ingest | Fallback node states, switch outcomes, and refusals. During construction, `build_tip_mismatch` means the standby does not hold the fixed build-tip block at its height. `protocol_mismatch` and `malformed` identify a standby whose response could not be used. |

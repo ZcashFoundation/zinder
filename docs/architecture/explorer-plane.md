@@ -202,6 +202,21 @@ Every other method that serves view rows as data of the chain it reports admits 
 
 The mempool methods (`MempoolSummary`, `MempoolSnapshot`, and `MempoolActivity`) take no pin. They always read the current mempool observation, and their freshness names the epoch that observation was taken at. They and the `OverviewSnapshot` mempool totals omit [opaque mempool entries](wallet-data-plane.md#opaque-mempool-entries), whose public facts the Explorer cannot parse.
 
+<a id="while-the-writer-holds-at-an-upgrade"></a>
+
+## While the writer holds at an upgrade
+
+When the canonical writer holds below the first block of a network upgrade this release cannot decode ([Chain ingestion](chain-ingestion.md#blocks-this-release-cannot-decode)), the Explorer reports `upgrade_not_decodable` and keeps serving the chain below that block ([Readiness](../reference/readiness.md#explorer)). The chain view it serves then ends below the chain's tip, so a method whose answer depends on the chain tip fails with the `WalletQuery` refusal: `UNAVAILABLE`, `SERVICE_NOT_READY`, the `undecodable_height` and `consensus_branch_id` metadata, and `grpc-retry-pushback-ms: -1`.
+
+| Refused while held | Why |
+| --- | --- |
+| `OverviewSnapshot`, `NetworkUpgradeStatus`, `BlockActivityDistribution`, and `MempoolEventCounts` | They answer with the visible tip. |
+| `MempoolSummary`, `MempoolSnapshot`, and `MempoolActivity` | The mempool builds on the node's tip above the held block. |
+| `ValuePoolSummary` | It reports the value pools at the tip. |
+| `TransactionDetail` without `at_epoch_id`, and `Search`, for a transaction the served chain does not hold | The transaction may be pending or mined above the held block. A pinned `TransactionDetail` answers at its epoch, and `Search` still returns a block that a hash or height names. |
+
+Every other method keeps serving. Without `at_epoch_id`, a wallet-resolved method answers at the epoch `WalletQuery.SettledTipBlock` reports, which is the held chain view, instead of resolving it through `VisibleTipBlock`. A pinned request answers at its epoch, and the canonical-secondary methods read the Explorer's own copy of the held store.
+
 ## Coverage and absence
 
 Methods over long history, such as `TransactionHistory`, the distributions and summaries, the value-pool flow methods, and `TransparentAddressRanking`, return a coverage envelope beside the data. A result is complete only when its coverage says so, so a client checks coverage before presenting a result as the whole history.

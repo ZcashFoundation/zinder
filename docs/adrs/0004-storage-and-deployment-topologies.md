@@ -102,7 +102,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 ## Revision history
 
-- 2026-12-06. RocksDB canonical schema version 3 and PostgreSQL canonical schema version 3 store [opaque mempool entries](../architecture/wallet-data-plane.md#opaque-mempool-entries), which version 2 binaries cannot decode. Under decision 9, both backends refuse version 2 stores, and a deployment rebuilds its canonical, wallet, and materialized-view stores.
+- 2026-12-06. RocksDB canonical schema version 3 and PostgreSQL canonical schema version 3 store [opaque mempool entries](../architecture/wallet-data-plane.md#opaque-mempool-entries), which version 2 binaries cannot decode. Under decision 9, both backends refuse version 2 stores, and a deployment rebuilds its canonical, wallet, and materialized-view stores. A PostgreSQL version 3 store has the writer park table from creation, and a writer refuses one that lacks it.
 
 - 2026-12-05. The status table and Decisions 4, 6, 7, 8, and 10 describe `postgres` as the production topology for `light-wallet` serving, pending its Decision 7 certification. Decision 7 applies the benchmark gate to each preset, and the evidence records the gate measurements and the production load test.
 

@@ -135,6 +135,9 @@ NU8 draft can carry a bundle this build refuses. Zakura defines only scheme 1
 scheme. The decoder names an undefined pair only when the transaction decodes
 once that pair is replaced by a defined one; bytes that stay refused are
 malformed.
+`decodes_consensus_branch` answers from both libraries too, so the
+[upgrade hold](chain-ingestion.md#blocks-this-release-cannot-decode) never
+holds ingest below an NU8 activation.
 
 The decoder reads no byte past `MAX_BLOCK_BYTES` (2,000,000), the most a
 block holds, and classifies a refusal from the bytes before it. A block or

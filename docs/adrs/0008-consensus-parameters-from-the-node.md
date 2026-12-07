@@ -23,19 +23,24 @@ The table also changes over time. A node release can announce a future upgrade, 
 5. **Only `[node]` can bring a new table.** Ingest admits a table only when it opens the store. Every fallback endpoint must advertise exactly the table the store follows, names included, to start ingest or to take over during a failover ([ADR-0007](0007-node-failure-recovery-and-transport-policy.md)).
 6. **Readers adopt the writer's revision.** Query, compatibility, and the projector read the table the writer admitted from the store and need no node for it. The Explorer reads it through the wallet query. A reader that broadcasts transactions checks its node's table against the admitted revision before the first transaction reaches that node.
 7. **A network has one genesis block.** Custom activation heights are supported. A test network with its own genesis block is not, and ingest refuses a node whose block 0 differs from the configured network's.
+8. **A running writer reads the node's current table only to hold below an upgrade it cannot decode.** Before it reads a block, ingest finds the lowest height at which its admitted table, or the node's current table, activates a consensus branch this release does not decode, and it reads, prepares, and commits nothing at or above that height. It reads the node's table when it starts following and again every 30 seconds; a failed read keeps the table read before. A decoder refusal of a consensus branch or a transaction version newer than this release supports also holds the writer, but only if a table activates, at the block's height, a consensus branch this release does not decode, and a refused branch is that same branch. Ingest checks the admitted table first and reads the node's current table again when the admitted one does not explain the refusal. A hold ends only when ingest commits a block at or above the held height, or when the admitted table and a node table read in this run no longer activate an undecodable branch at or below it. The current table never becomes a revision while ingest runs. Decisions 4 and 5 still govern admission.
 
 [Chain ingestion](../architecture/chain-ingestion.md) describes startup checks and admission, and [Upgrading the node](../runbooks/upgrading-the-node.md) describes the operator procedure.
 
 ## Evidence
 
 - Decision 2: judgment. One admitting writer gives every reader one schedule identity, as the alternatives explain. A reader uses a node's own table only to refuse an endpoint that disagrees with the admitted schedule. The revision corrects the order of ingest's startup checks to match the code.
+- Decision 8: the decoder's refusal alone cannot tell a new upgrade from a damaged block, because a damaged header or transaction can name an unknown branch or version too. The node has validated the block under the upgrade its table activates, so a table that activates an undecodable branch at that height explains the refusal. The node can announce an upgrade after ingest admitted its table, as a node release did for NU7, so the admitted table alone would miss it. Holding on the tables before any fetch keeps the writer from depending on how a decoder fails on a format it does not know.
 
 ## Consequences
 
 - A node release that announces a future upgrade needs an ingest restart, not a rebuild.
 - A table that changes an activation the store has crossed fails closed without modifying the store.
 - Regtest operators can move activations above the stored tip in their node configuration and restart ingest.
-- Ingest caches the table for its lifetime. A node reconfigured mid-run takes effect at the next ingest restart.
+- Ingest caches the admitted table for its lifetime. A node reconfigured mid-run takes effect at the next ingest restart, and until then the node's current table only holds the writer below an upgrade it cannot decode.
+- A node that activates an upgrade this release cannot decode holds ingest below the upgrade instead of stopping it. Serving the upgrade needs a restart on a release that decodes it, which admits the table under decision 4.
+- A refusal that no table explains still stops ingest, so a damaged block below every undecodable activation is never mistaken for an upgrade. At or above such an activation ingest reads no blocks, so it cannot tell a damaged block in the newer format from a valid one, and either holds the writer.
+- A node outage does not lift a hold, because only a commit at or above the held height or a table read that no longer reaches it ends one.
 - Writer status, owner checkpoints, and state bundles carry one schedule identity.
 - After an operator upgrades nodes to announce a new upgrade, every endpoint in the node list must run a release with the same table before fallbacks can take over again.
 ## Alternatives rejected
@@ -48,6 +53,7 @@ The table also changes over time. A node release can announce a future upgrade, 
 
 ## Revision history
 
+- 2026-12-06. Decision 8 lets a running writer read the node's current table, on a cadence and on a decoder refusal, to hold below an upgrade it cannot decode before it fetches a block of it, and ends a hold only on a commit past it or a table that no longer reaches it.
 - 2026-11-24. Decisions 4 and 6 bind schedule revision 1 to the READY publication.
 
 - 2026-11-23. Decision 2 says readers read a node's table only to verify an endpoint.

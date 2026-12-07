@@ -328,7 +328,10 @@ a direct connection, and one attempt per RPC.
   that fails with `RetryPolicy::RetryWithBackoff`. The client uses jittered
   exponential backoff or the server's `grpc-retry-pushback-ms` delay.
   Negative, malformed, duplicate, or greater-than-two-second pushback ends
-  the retry sequence. Dropping the read future cancels pending retry waits.
+  the retry sequence. A refusal with a pushback of `-1`, or with the
+  `upgrade_not_decodable` readiness cause, reports
+  `RetryPolicy::OperatorActionRequired`, because it fails until the
+  deployment changes. Dropping the read future cancels pending retry waits.
   Range and history streams can retry their opening request. The caller
   handles failures after the stream opens and resumes event subscriptions
   from a cursor. Broadcast makes one attempt.

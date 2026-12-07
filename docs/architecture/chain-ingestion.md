@@ -177,12 +177,82 @@ A node failure does not stop the writer. Ingest keeps its committed state,
 reports `node_unavailable` with the failure class, backs off, and resumes from
 its last commit. It logs `canonical_source_recovery` and counts retries in
 `zinder_ingest_canonical_source_recoveries_total`. Storage corruption, a schema
-mismatch, a reorg beyond the window, a block that fails to decode, and a
-broken internal invariant stop the writer instead.
+mismatch, a reorg beyond the window, a block that fails to decode for a reason
+no network upgrade explains, and a broken internal invariant stop the writer
+instead.
 
 While it waits on the node, the follower still answers read-only control
 commands such as `WriterStatus` at once. Writes, such as mempool appends, queue
 (up to 64) and apply when the wait ends.
+
+### Blocks this release cannot decode
+
+A node can activate a network upgrade whose blocks the running Zinder release
+does not decode. Ingest holds the writer below the first such block rather
+than stop, so readers keep serving the chain below it until an operator
+upgrades Zinder.
+
+The upgrade schedule holds the writer first. Before it reads any block, ingest
+finds the lowest height at which its admitted network-upgrade table, or the
+node's current table, activates a consensus branch this release does not
+decode, one that neither of its
+[decoding libraries](node-source-boundary.md#decoding-blocks-and-transactions)
+knows. It never reads, prepares, or commits a block at or above that height.
+Ingest reads the node's table when it starts following and again every 30
+seconds, because a node can learn an upgrade after ingest started. The
+node's table only holds the writer and is never admitted while following
+([ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md)). A failed
+read keeps the table read before, logs `node_upgrade_table_read_failed`, and
+never lifts a hold.
+
+A decoder refusal is the second trigger, for an upgrade the tables ingest has
+read do not name yet. When the decoder refuses a block because it names a
+consensus branch or a transaction version newer than this release supports,
+the refusal holds the writer only when a table explains it: the table
+activates, at the block's height, a consensus branch this release does not
+decode, and a refused consensus branch is that same branch. Ingest checks the
+admitted table first and otherwise reads the node's table again at once; a
+failed read there counts as a node failure. A refusal neither table explains,
+such as a corrupt block or a node bug, stops the writer. A refused append or
+replacement leaves the store as it was, whether it holds or stops the writer.
+
+At or above a height where a table activates a branch this release cannot
+decode, ingest reads no blocks, so it cannot tell a corrupt block in the newer
+format from a valid one. Both hold the writer.
+
+While it holds, ingest commits nothing at or above the held block, reports
+`upgrade_not_decodable` with the block's height and consensus branch, and
+logs `canonical_upgrade_not_decodable`. A RocksDB writer keeps its control API
+open and applies control commands, mempool and maintenance writes included,
+and every `CanonicalControl.WriterStatus` answer carries the held block. A
+PostgreSQL writer keeps renewing its lease and records the held block in the
+`canonical_writer_park` table, in the same transaction as its lease check. The
+record outlives the writer: a writer that starts on a store with a recorded
+hold holds below it from its first iteration. Every 30 seconds ingest reads
+the node's tip and the block at its own tip again, but never the held block.
+A reorganization onto a branch that leaves the visible tip replaces it with
+that branch's blocks below the held block. When that branch's first new block
+is at or above the held block, ingest holds with an unconfirmed tip, so
+readers refuse traffic rather than serve the abandoned branch.
+
+A node outage or a sync wait does not lift the hold. They report their own
+cause while they last, and the held block stays in writer status and in the
+PostgreSQL record. The hold ends, with `canonical_upgrade_park_released`, only
+when ingest commits a block at or above the held block, or when a node table
+it read in this run and the admitted table no longer activate an undecodable
+branch at or below it, for example after the node drops the upgrade.
+Restarting ingest on a release that decodes the upgrade resumes from the held
+block with no rebuild.
+
+A store can already hold blocks at or above the first undecodable block,
+committed by an earlier release before ingest learned of the upgrade. Ingest
+then commits nothing more, logs `canonical_store_past_undecodable_upgrade`,
+and reports `upgrade_not_decodable`. Upgrade Zinder, then rebuild the
+canonical store and every store derived from it.
+
+Readers keep serving below the held block and refuse only the requests whose
+answer depends on the chain tip; see
+[Readiness](../reference/readiness.md#upgrade-not-decodable).
 
 ### Tree-state densification
 
