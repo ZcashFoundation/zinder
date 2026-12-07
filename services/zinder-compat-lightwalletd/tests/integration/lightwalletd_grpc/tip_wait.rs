@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::common::admitted_mempool_surface;
 use eyre::eyre;
 use futures_util::future::join_all;
 use http_body_util::{BodyExt as _, Full};
@@ -25,7 +26,7 @@ use tonic::{Code, Request, Status, codegen::Bytes};
 use tonic_types::StatusExt as _;
 use zinder_compat_lightwalletd::{
     CanonicalReaderSlot, DEFAULT_TIP_WAIT_MAX_BLOCKS, DEFAULT_TIP_WAIT_MAX_WAITERS,
-    IngestControlMempoolSurface, LightwalletdGrpcAdapter, NodeBackedLightWallet, TipWait,
+    LightwalletdGrpcAdapter, NodeBackedLightWallet, TipWait,
 };
 use zinder_core::{
     BlockHeight, Network, TransactionId,
@@ -748,9 +749,7 @@ async fn recover_lean_transaction(mined: bool) -> eyre::Result<[Status; 2]> {
     control.set_mempool_transaction_error(Some(
         TransactionAbsence::at_epoch(writer_epoch, true).into_status("not in the mempool"),
     ));
-    let mempool = Arc::new(IngestControlMempoolSurface::new(
-        control.endpoint().to_owned(),
-    ));
+    let mempool = admitted_mempool_surface(control.endpoint()).await?;
     let (wallet_slot, wallet_updater) =
         WalletServingPairSlot::with_updater(lagged.read_pair()?, EpochPinRetention::default());
     let wallet_query = WalletServingQuery::from_serving_pair_slot(wallet_slot)

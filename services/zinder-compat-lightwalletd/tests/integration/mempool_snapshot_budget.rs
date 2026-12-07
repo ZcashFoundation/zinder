@@ -2,15 +2,14 @@
 
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
+use crate::common::admitted_mempool_surface;
 use eyre::eyre;
 use tokio::{net::TcpListener, sync::watch};
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, transport::Server};
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
-use zinder_compat_lightwalletd::{
-    IngestControlMempoolSurface, LightwalletdGrpcAdapter, WatchTipChangeWatcher,
-};
+use zinder_compat_lightwalletd::{LightwalletdGrpcAdapter, WatchTipChangeWatcher};
 use zinder_core::{
     AuthDigest, BlockHeight, Network, NetworkUpgradeActivations, RawTransactionBytes,
     TransactionId, UnixTimestampMillis, wire::encode_internal_transaction_id,
@@ -491,16 +490,14 @@ async fn spawn_compat_services(
     let compat_listener = TcpListener::bind("127.0.0.1:0").await?;
     let compat_endpoint = format!("http://{}", compat_listener.local_addr()?);
     let (tip_sender, tip_receiver) = watch::channel(0_u64);
-    let surface = Arc::new(IngestControlMempoolSurface::new(ingest_endpoint));
-    let compat_adapter = LightwalletdGrpcAdapter::new(query)
-        .with_mempool_surface(surface)
-        .with_tip_change_watcher(Arc::new(WatchTipChangeWatcher::new(tip_receiver)));
-
     let ingest_task = tokio::spawn(
         Server::builder()
             .add_service(ingest.into_server())
             .serve_with_incoming(TcpListenerStream::new(ingest_listener)),
     );
+    let compat_adapter = LightwalletdGrpcAdapter::new(query)
+        .with_mempool_surface(admitted_mempool_surface(&ingest_endpoint).await?)
+        .with_tip_change_watcher(Arc::new(WatchTipChangeWatcher::new(tip_receiver)));
     let compat_task = tokio::spawn(
         public_grpc_server(ClientAddressSource::Connection)
             .add_service(compat_adapter.into_server())

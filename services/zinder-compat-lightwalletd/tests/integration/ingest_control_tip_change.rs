@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use crate::common::admitted_mempool_surface;
 use eyre::WrapErr;
 use serde_json::Value;
 use tokio::{
@@ -32,7 +33,7 @@ use tracing_subscriber::{
     layer::{Context, SubscriberExt as _},
 };
 use zinder_compat_lightwalletd::{
-    IngestControlMempoolSurface, LightwalletdGrpcAdapter, spawn_ingest_control_tip_change_publisher,
+    LightwalletdGrpcAdapter, spawn_ingest_control_tip_change_publisher,
 };
 use zinder_core::{
     BlockHeight, BlockId, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
@@ -228,7 +229,7 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
 
     let (wallet_query, _store_fixture) = single_block_serving_query()?;
     let compat_adapter = LightwalletdGrpcAdapter::new(wallet_query)
-        .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(endpoint)))
+        .with_mempool_surface(admitted_mempool_surface(&endpoint).await?)
         .with_tip_change_watcher(watcher.clone());
     let compat_listener = TcpListener::bind("127.0.0.1:0").await?;
     let compat_endpoint = format!("http://{}", compat_listener.local_addr()?);

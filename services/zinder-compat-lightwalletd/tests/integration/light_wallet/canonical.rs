@@ -10,8 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Status};
 use tonic_types::StatusExt as _;
 use zinder_compat_lightwalletd::{
-    DEFAULT_TIP_WAIT_MAX_BLOCKS, DEFAULT_TIP_WAIT_MAX_WAITERS, IngestControlMempoolSurface,
-    LightwalletdGrpcAdapter, TipWait,
+    DEFAULT_TIP_WAIT_MAX_BLOCKS, DEFAULT_TIP_WAIT_MAX_WAITERS, LightwalletdGrpcAdapter, TipWait,
 };
 use zinder_core::{
     BlockHeight, CompactTransactionData, MempoolEntry, MempoolObservation, Network,
@@ -40,6 +39,7 @@ use zinder_testkit::{
 };
 
 use super::Fixture;
+use crate::common::admitted_mempool_surface;
 
 #[tokio::test]
 async fn light_wallet_uses_the_encoded_range_body() -> Result<()> {
@@ -624,13 +624,10 @@ async fn get_transaction_without_retention_reads_node_bytes_only_for_the_served_
     )?;
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     control.set_mempool_entries(std::slice::from_ref(&pending));
-    let adapter =
-        fixture
-            .adapter
-            .clone()
-            .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(
-                control.endpoint().to_owned(),
-            )));
+    let adapter = fixture
+        .adapter
+        .clone()
+        .with_mempool_surface(admitted_mempool_surface(control.endpoint()).await?);
     let refusal =
         |result: Result<_, Status>| result.err().ok_or_else(|| eyre!("expected an RPC refusal"));
     node_unavailable(&refusal(adapter.get_transaction(transaction(mined)).await)?);
@@ -734,9 +731,7 @@ async fn retained_mined_and_ingest_pending_transactions_survive_a_stopped_node()
     control.set_mempool_entries(std::slice::from_ref(&pending));
     let adapter = fixture
         .adapter
-        .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(
-            control.endpoint().to_owned(),
-        )));
+        .with_mempool_surface(admitted_mempool_surface(control.endpoint()).await?);
     drop(fixture.node);
     for (id, height, bytes) in [(mined, 1, 0x55), (pending.transaction_id(), 0, 0x22)] {
         let reply = adapter.get_transaction(transaction(id)).await?.into_inner();
@@ -797,7 +792,8 @@ async fn get_transaction_follows_a_broadcast_and_mining_on_a_lagging_reader() ->
         lagged_reader,
         &control,
         id,
-    )?;
+    )
+    .await?;
     readers
         .send_and_observe_pending(&control, &facts, pending_epoch, &raw)
         .await?;
@@ -872,7 +868,8 @@ async fn get_transaction_proves_absence_after_the_reader_publishes_the_writer_ep
         lagged_reader,
         &control,
         absent_id,
-    )?;
+    )
+    .await?;
     let absent = lookup_after_publication(
         &readers.receiver,
         &readers.reader_slot,
@@ -943,7 +940,7 @@ impl TransactionReaders {
     }
 }
 
-fn transaction_readers(
+async fn transaction_readers(
     schedule: &zinder_core::NetworkUpgradeActivations,
     current: Arc<RocksDbCanonicalReader>,
     lagged: Arc<RocksDbCanonicalReader>,
@@ -974,9 +971,7 @@ fn transaction_readers(
     };
     let sender = adapter(super::CanonicalReaderSlot::new(current));
     let receiver = adapter(reader_slot.clone())
-        .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(
-            control.endpoint().to_owned(),
-        )))
+        .with_mempool_surface(admitted_mempool_surface(control.endpoint()).await?)
         .with_tip_wait(TipWait::new(
             Duration::from_secs(3),
             DEFAULT_TIP_WAIT_MAX_BLOCKS,
@@ -2136,12 +2131,9 @@ where
     )?;
     control.set_mempool_entries(std::slice::from_ref(&pending));
     control.set_mempool_transaction_error(None);
-    let with_mempool =
-        adapter
-            .clone()
-            .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(
-                control.endpoint().to_owned(),
-            )));
+    let with_mempool = adapter
+        .clone()
+        .with_mempool_surface(admitted_mempool_surface(control.endpoint()).await?);
 
     let reply = with_mempool
         .get_transaction(transaction(pending_id))
