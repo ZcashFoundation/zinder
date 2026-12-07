@@ -71,6 +71,7 @@ cargo mutants \
   --file crates/zinder-store/src/canonical_store/tree_state_densification.rs \
   --file crates/zinder-core/src/network_upgrade_activations.rs \
   --file crates/zinder-core/src/wire/transaction_fee.rs \
+  --file crates/zinder-core/src/transaction_fee.rs \
   --file crates/zinder-source/src/source_block.rs \
   --file crates/zinder-source/src/source_transaction.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
@@ -83,6 +84,10 @@ cargo mutants \
   --file crates/zinder-core/src/utxo_set_commitment.rs \
   --file crates/zinder-wallet-projection/src/digest.rs \
   --file crates/zinder-core/src/lthash16.rs \
+  --file crates/zinder-core/src/wire/transparent_lock_hash.rs \
+  --file crates/zinder-core/src/wire/post_quantum_lookup.rs \
+  --file crates/zinder-wallet-projection/src/rows.rs \
+  --file crates/zinder-wallet-rocksdb/src/transition.rs \
   --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
   --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
   --re 'variable_value_sort\.rs:.*\b(next_record|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
@@ -92,8 +97,11 @@ cargo mutants \
   --re 'zinder-wallet-rocksdb/src/store\.rs:.*\b(hash_prefix_key_ranges|HashPrefixKeyRange|fold_hash_prefix_ranges|HashPrefixRangeTotals|scan_range_count|primary_output_scan_range_count|address_transaction_scan_range_count|read_back_primary_output_rows|scan_primary_output_range|read_back_address_transaction_rows|scan_address_transaction_range|AddressTransactionTotals|PrimaryOutputTotals|PrimaryScanRange|SharedExpectedReorgUndoSuffix|spawn_validation_scan)\b' \
   --re '(utxo_set_commitment|zinder-wallet-projection/src/digest)\.rs:.*\b(combine|fold_lanes)\b' \
   --re '(artifact_builder|source_transaction)\.rs:.*\b(parse_source_block|bytes_consumed|validate_transaction_byte_layout|validate_transaction_merkle_root|transaction_identifiers|witnessed_transaction_identifiers)\b' \
-  --re 'transaction_fee\.rs:.*\bderive_lightwalletd_compact_fee\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
+  --re 'transaction_fee\.rs:.*\b(derive_lightwalletd_compact_fee|transaction_fee_zat|TransactionFeeBasis::new|TransactionFeeBasis::fee_zat|PendingTransactionFee::fee_zat|reads_value_flow|settled_fee_zat|zip317_fee_reduction_height|zip317_marginal_fee_zat|zip317_fee_for_logical_actions_zat|zip317_conventional_fee_zat)\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
   --re 'lthash16\.rs:.*\bexpand_lthash16_element\b' \
+  --re 'transparent_lock_hash\.rs:.*\b(of_script_pub_key|of_post_quantum|of_address|transparent_address_text_kind|from_lookup_error|classify_long_script_text)\b' \
+  --re 'post_quantum_lookup\.rs:.*\b(has_post_quantum_lookup_prefix|parse_post_quantum_lookup|other_unified_hrps|decode_unified_hrp|post_quantum_receiver)\b' \
+  --re 'rows\.rs:.*\bcheck_spending_input_kind\b|transition\.rs:.*\b(apply_block_rows|spending_inputs)\b|projection_load\.rs:.*\binto_tracked_output\b' \
   --re 'canonical_event_history|validate_live_settled_tip|validate_live_block_extension|validate_replacement_blocks|verify_auth_tag|from_raw_block_bytes|compact_sapling_outputs|compact_orchard_actions|compact_note_ciphertext_prefix|matching_fingerprint_prefix_len|preserves_through|next_activation_schedule|validate_activation_expectation|read_bound|validate_open_store_control|raise_reorg_policy|decode_reorg_policy_trailer|read_stored_final_note_commitment_roots_in_range|decode_stored_tree_state_roots|decode_checked_stored_roots|resolve_stored_roots_headers|framed_tree_size|skip_framed_node|read_tree_state_checkpoint_at|lookup_tree_state|find_tree_state|replay_tree_state|refuse_unadmitted_activations|reconstruct|required_seed_height|replay_compact_blocks|append_compact_block_commitments|requires_checkpoint|after_seed|scan_tree_state_strides|stride_ending_at_satisfied|next_tree_state_stride|first_seed_at_or_above|stride_satisfies|stored_heights_through_end|stored_tree_sizes|densify_tree_state_stride|replay_stride|append_stored_block|commitment_count|recorded_tree_sizes|commit_tree_state_stride|StoredStrideRows::read|StoredStrideRows::at|ReplayedTrees::append_block|ReplayedTrees::canonical_block_time|ReplayedTrees::checkpoint'
 ```
 
