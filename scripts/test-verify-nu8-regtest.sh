@@ -90,4 +90,22 @@ if grep -n '${ZINDER_' "$verify_script" | grep -v '${ZINDER_NODE__'; then
   fail "the script reads a ZINDER_ variable of its own, which its Zinder children refuse"
 fi
 
+# A request longer than one command-line argument may hold reaches the node.
+stub_bin="$fixture_root/bin"
+mkdir -p "$stub_bin"
+cat >"$stub_bin/curl" <<'STUB'
+#!/usr/bin/env bash
+jq -c '{result: (.params[0] | length)}'
+STUB
+chmod +x "$stub_bin/curl"
+long_parameter=$(printf '%*s' 200000 '' | tr ' ' 'a')
+sent=$(
+  PATH="$stub_bin:$PATH"
+  rpc_addr=http://127.0.0.1:1/
+  curl_auth=()
+  eval "$(extract_function rpc)"
+  rpc sendrawtransaction "[\"$long_parameter\"]" 2>/dev/null
+) || true
+[[ "$sent" == 200000 ]] || fail "rpc did not send a 200,000-character parameter (sent: ${sent:-nothing})"
+
 echo "verify-nu8-regtest checks passed"

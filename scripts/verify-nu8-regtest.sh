@@ -230,11 +230,14 @@ reconsider() {
   invalidated=("${kept[@]}")
 }
 
-# Calls a node JSON-RPC method and prints its compact JSON result.
+# Calls a node JSON-RPC method and prints its compact JSON result. The request
+# goes on standard input, because a transaction can be longer than one
+# command-line argument may hold.
 rpc() {
   local reply
-  reply=$(curl -sS --max-time 120 "${curl_auth[@]}" -H 'content-type: application/json' \
-    --data-binary "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" "$rpc_addr")
+  reply=$(printf '{"jsonrpc":"2.0","id":1,"method":"%s","params":%s}' "$1" "${2:-[]}" \
+    | curl -sS --max-time 120 "${curl_auth[@]}" -H 'content-type: application/json' \
+      --data-binary @- "$rpc_addr")
   if jq -e '(.error // null) != null' <<<"$reply" >/dev/null; then
     echo >&2 "node $1 failed: $(jq -c .error <<<"$reply")"
     return 1

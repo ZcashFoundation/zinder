@@ -81,7 +81,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-observability-rules.py](test-observability-rules.py) | Lints Prometheus alert and recording rule definitions under `observability/` |
 | [test-observability-smoke-safety.sh](test-observability-smoke-safety.sh) | Tests `observability-smoke.sh` cleanup and safety guards |
 | [test-publication-delay.py](test-publication-delay.py) | Unit-tests `report-publication-delay.py` |
-| [test-verify-nu8-regtest.sh](test-verify-nu8-regtest.sh) | Tests that `verify-nu8-regtest.sh` defaults to ports outside Linux's ephemeral range, removes its PostgreSQL container even after a failed `docker run`, and reads no `ZINDER_` setting that its Zinder processes would refuse |
+| [test-verify-nu8-regtest.sh](test-verify-nu8-regtest.sh) | Tests that `verify-nu8-regtest.sh` defaults to ports outside Linux's ephemeral range, removes its PostgreSQL container even after a failed `docker run`, reads no `ZINDER_` setting that its Zinder processes would refuse, and sends a node request longer than one command-line argument |
 | [test-wallet-lifecycle.py](test-wallet-lifecycle.py) | Unit-tests `run-wallet-lifecycle.py` |
 | [trace-wallet-endpoint.py](trace-wallet-endpoint.py) | Captures diagnostic gRPC/HTTP traces against a live wallet endpoint |
 | [verify-nu8-regtest.sh](verify-nu8-regtest.sh) | Starts Zinder against a Zakura NU8 Regtest node and compares its answers with the node's, one line per NU8 outcome |
