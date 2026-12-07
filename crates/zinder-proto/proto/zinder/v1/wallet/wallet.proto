@@ -303,6 +303,10 @@ message CompactTransaction {
 }
 
 // Wallet scan fields shared by mined and mempool transactions.
+//
+// Compact data carries shielded and transparent script parts only. A wallet
+// that tracks post-quantum coins reads them through the transparent-address
+// methods, which serve script and post-quantum coins alike.
 message CompactTransactionData {
   // Transaction fee in zatoshis when known. Absence means unknown and MUST
   // NOT be interpreted as a zero fee.
@@ -321,10 +325,14 @@ message CompactTransactionData {
   // from Orchard even though both pools share the compact action shape.
   repeated CompactShieldedAction ironwood_actions = 5;
 
-  // Transparent inputs in consensus transaction order.
+  // Transparent script inputs in consensus transaction order. Post-quantum
+  // inputs of a version 7 transaction are absent; read them through the
+  // transparent-address methods.
   repeated CompactTransparentInput transparent_inputs = 6;
 
-  // Transparent outputs in consensus transaction order.
+  // Transparent script outputs in consensus transaction order. Post-quantum
+  // outputs of a version 7 transaction are absent; read them through the
+  // transparent-address methods.
   repeated CompactTransparentOutput transparent_outputs = 7;
 }
 
@@ -991,9 +999,12 @@ message ChainEventsRequest {
   // When non-empty, the server narrows envelopes to commits whose block
   // range touches at least one of these transparent addresses, plus every
   // reorg (which always passes through regardless of filter). Cursor
-  // semantics are unchanged; clients still re-derive per-address state
-  // from the committed compact block. Addresses are encoded as the same
-  // dotted-canonical strings accepted by transparent-address queries.
+  // semantics are unchanged. An envelope is a hint: re-derive per-address
+  // state by reading the address again through the transparent-address
+  // methods, not from the committed compact blocks, which omit post-quantum
+  // inputs and outputs. Addresses use the same text the transparent-address
+  // methods accept: a P2PKH or P2SH address, or a post-quantum lookup
+  // string.
   repeated string address_filter = 3;
 }
 
@@ -1131,8 +1142,9 @@ message OutPoint {
 
 // Transparent output visible in the live mempool index.
 message TransparentMempoolOutput {
-  // SHA-256 of the transparent address scriptPubKey.
-  bytes address_script_hash = 1;
+  // Transparent lock hash of the output: SHA-256 of 0x00 followed by the
+  // scriptPubKey. See `AddressLookup.lock_hash`.
+  bytes lock_hash = 1;
 
   // Raw scriptPubKey bytes.
   bytes script_pub_key = 2;
@@ -1155,7 +1167,13 @@ message TransparentMempoolSpend {
   string spending_transaction_id = 2;
 }
 
-// Hydrated record describing a mempool transaction observed by the indexer.
+// Record describing a mempool transaction observed by the indexer.
+//
+// An entry without `compact_transaction_data` is opaque: its bytes use a
+// newer protocol than this Zinder build decodes. It carries its identifiers,
+// raw bytes, and first-seen fields, and its transparent lists are empty
+// because its outputs and spends are unknown. An upgraded build that decodes
+// it replaces it with a decoded entry through an `Added` event.
 message MempoolEntry {
   // Canonical transaction id in RPC byte order (64 lowercase hex
   // characters). Reference: Zcash protocol spec term `\rpcByteOrder`.
@@ -1170,6 +1188,7 @@ message MempoolEntry {
   bytes raw_transaction_bytes = 3;
 
   // Zinder-native compact transaction data derived from the raw transaction.
+  // Absent for an opaque entry.
   CompactTransactionData compact_transaction_data = 4;
 
   // Wall-clock time when the indexer first observed this entry.
@@ -1178,10 +1197,12 @@ message MempoolEntry {
   // Chain epoch visible to ingest when this entry was first observed.
   ChainEpoch first_seen_chain_epoch = 6;
 
-  // Transparent outputs created by this mempool transaction.
+  // Transparent outputs created by this mempool transaction. Empty for an
+  // opaque entry.
   repeated TransparentMempoolOutput transparent_outputs = 7;
 
-  // Transparent inputs that spend previously-known outpoints.
+  // Transparent inputs that spend previously-known outpoints. Empty for an
+  // opaque entry.
   repeated TransparentMempoolSpend transparent_spends = 8;
 }
 
@@ -1211,7 +1232,7 @@ message MempoolSnapshotResponse {
   // including when that certified snapshot is empty.
   uint64 snapshot_age_millis = 3;
 
-  // Hydrated mempool entries.
+  // Mempool entries, opaque ones included.
   repeated MempoolEntry entries = 4;
 
   // Next-page cursor when the response was truncated.
@@ -1264,7 +1285,7 @@ message MempoolEventsRequest {
 
 // New mempool transaction observed.
 message MempoolAddedEvent {
-  // Hydrated entry observed by the indexer.
+  // Entry observed by the indexer, possibly opaque.
   MempoolEntry entry = 1;
 }
 
@@ -1317,17 +1338,23 @@ message MempoolEventEnvelope {
 
 // Address selector accepted by every transparent-address request.
 //
-// Typed clients use script_hash for the high-throughput path; CLI, tests,
-// and debug callers use the string form. The native adapter parses string
-// addresses through ZebraTransparentAddress and SHA-256-hashes them; the
-// in-process WalletQueryApi only sees the typed script hash.
+// Typed clients use lock_hash for the high-throughput path; CLI, tests,
+// and debug callers use the string form. The native adapter parses a string
+// address and hashes its lock; the in-process WalletQueryApi only sees the
+// typed lock hash.
 message AddressLookup {
   oneof selector {
-    // SHA-256 of the transparent address scriptPubKey, in canonical 32-byte
-    // form.
-    bytes script_hash = 1;
+    // Transparent lock hash, in canonical 32-byte form. A script lock hashes
+    // as SHA-256(0x00 || scriptPubKey); a post-quantum lock hashes as
+    // SHA-256(0x01 || format || scheme || commitment).
+    bytes lock_hash = 1;
 
-    // P2PKH or P2SH transparent address in its base58check string form.
+    // Transparent receiver text: a P2PKH or P2SH address in its base58check
+    // form (at most 64 bytes), or a ZIP 316 Revision 2 unified address
+    // (`tu1`, `tutest1`, or `turegtest1`, at most 256 bytes) holding one
+    // post-quantum receiver. The lookup reads the post-quantum key and ignores
+    // an Orchard receiver or an unrecognized receiver beside it; a P2PKH, P2SH,
+    // or Sapling receiver makes the text invalid.
     string address = 2;
   }
 }
@@ -1379,14 +1406,36 @@ message TransparentAddressesUnspentOutputsRequest {
   optional uint64 at_epoch_id = 3;
 }
 
+// What spending a post-quantum output of a version 7 transaction must
+// satisfy. A post-quantum output has no scriptPubKey.
+message PostQuantumLock {
+  // Post-quantum output format, one byte on chain.
+  uint32 format = 1;
+
+  // Signature scheme within `format`, one byte on chain. A consumer must not
+  // refuse a lock because it does not know its scheme.
+  uint32 scheme = 2;
+
+  // Exactly 32 bytes: the commitment to the post-quantum public key that can
+  // spend the output.
+  bytes commitment = 3;
+}
+
 // One unspent transparent output streamed by
 // [`TransparentAddressUnspentOutputs`].
 message TransparentUnspentOutput {
-  // SHA-256 of the transparent address scriptPubKey.
-  bytes address_script_hash = 1;
+  // Transparent lock hash of the output. See `AddressLookup.lock_hash`.
+  bytes lock_hash = 1;
 
-  // Raw scriptPubKey bytes.
-  bytes script_pub_key = 2;
+  // What spending the output must satisfy. Exactly one arm is set.
+  oneof lock {
+    // Raw scriptPubKey bytes of an output locked by a script. An empty
+    // script is a script lock, not a post-quantum one.
+    bytes script_pub_key = 2;
+
+    // Lock of a post-quantum output.
+    PostQuantumLock post_quantum = 7;
+  }
 
   // Outpoint of the unspent output, in the transaction that created it.
   OutPoint outpoint = 3;
@@ -1448,8 +1497,9 @@ message TransparentOutpointSpendStatusResponse {
 // Spend status of one requested outpoint.
 //
 // The status covers mined transactions from height 1 through the epoch's
-// visible tip. A spend that is only in the mempool leaves the output
-// `unspent`; `MempoolSnapshot` and `MempoolEvents` carry pending spends.
+// visible tip, and script and post-quantum outputs alike. A spend that is only
+// in the mempool leaves the output `unspent`; `MempoolSnapshot` and
+// `MempoolEvents` carry pending spends.
 message TransparentOutpointSpendStatusEntry {
   // Requested outpoint.
   OutPoint outpoint = 1;
@@ -1478,11 +1528,16 @@ message TransparentOutpointSpentBy {
   // Reference: Zcash protocol spec term `\rpcByteOrder`.
   string spending_transaction_id = 1;
 
-  // Transparent input index of the spend within the spending transaction.
+  // Index of the spending input within its input list: the script inputs, or
+  // the post-quantum inputs when `post_quantum_input` is true.
   uint32 input_index = 2;
 
   // Block that mined the spending transaction.
   BlockId block = 3;
+
+  // True when a post-quantum input of a version 7 transaction spends the
+  // output, which happens exactly when the output is a post-quantum output.
+  bool post_quantum_input = 4;
 }
 
 // Marker for an outpoint that no mined transaction created at the response
@@ -1701,7 +1756,7 @@ service WalletQuery {
   // one chain epoch. A store whose history starts after a checkpoint cannot
   // prove an outpoint absent, so a request that misses one fails with
   // `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`. Capability:
-  // `wallet.read.transparent_outpoint_spend_status_v1`.
+  // `wallet.read.transparent_outpoint_spend_status_v2`.
   rpc TransparentOutpointSpendStatus(TransparentOutpointSpendStatusRequest)
       returns (TransparentOutpointSpendStatusResponse);
 

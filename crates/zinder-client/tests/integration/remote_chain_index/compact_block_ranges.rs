@@ -206,7 +206,7 @@ impl RangeEndpoint {
     fn revision(&self) -> WalletRevision {
         if self.wide {
             WalletRevision::WithCapabilities(
-                17,
+                zinder_proto::CONTRACT_REVISION,
                 &[
                     WALLET_READ_COMPACT_BLOCK_RANGE_V2,
                     WALLET_READ_COMPACT_BLOCK_RANGE_V3,

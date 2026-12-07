@@ -3,10 +3,12 @@
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::wire::canonical_script_digest;
 use crate::{
-    BlockHeaderArtifact, ConsensusBranchId, LockTime, PrivacyShape, TransactionComponentCounts,
-    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
+    BlockHeaderArtifact, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
+    TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionPublicFacts,
+    TransactionVersion, TransparentInputFact, TransparentLock, TransparentOutPoint,
+    TransparentOutputFact, UnsupportedSection,
 };
 
 const BLOCK_DIGEST_DOMAIN: &[u8] = b"zinder:canonical-block-facts:fact-only:sha256\0";
@@ -18,6 +20,11 @@ const SEQUENCE_DIGEST_DOMAIN: &[u8] = b"zinder:canonical-block-facts:ordered-seq
 /// This version is independent of physical `RocksDB` or Postgres schemas. A new
 /// variant means at least one field, tag, byte order, or sequence rule changed;
 /// existing variants retain their exact encoding forever.
+///
+/// A fact that only a later transaction version has, such as an explicit fee
+/// or a post-quantum input, is encoded under its own tag only when present.
+/// Every value an earlier transaction version produces therefore keeps its
+/// digest.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum CanonicalBlockFactsDigestVersion {
@@ -362,6 +369,14 @@ pub struct CanonicalTransactionFacts {
     pub transparent_inputs: Vec<TransparentInputFact>,
     /// Ordered transparent outputs created by the transaction.
     pub transparent_outputs: Vec<TransparentOutputFact>,
+    /// Ordered post-quantum inputs of a version 7 transaction.
+    ///
+    /// Each `input_index` is the position among the post-quantum inputs.
+    /// Empty for earlier transaction versions.
+    pub post_quantum_inputs: Vec<TransparentInputFact>,
+    /// Lockbox deposits of a version 7 coinbase, in transaction order. Empty
+    /// for every other transaction.
+    pub lockbox_deposits: Vec<LockboxDeposit>,
 }
 
 /// Source-block-local canonical facts used by deterministic projections.
@@ -463,6 +478,8 @@ fn encode_canonical_transaction_facts(facts: &CanonicalTransactionFacts) -> Vec<
         intrinsic_value_balances,
         transparent_inputs,
         transparent_outputs,
+        post_quantum_inputs,
+        lockbox_deposits,
     } = facts;
     let mut fields = TaggedFactsEncoder::new();
     fields.field(1, &encode_transaction_public_facts(public_facts));
@@ -479,6 +496,29 @@ fn encode_canonical_transaction_facts(facts: &CanonicalTransactionFacts) -> Vec<
         &encode_sequence(transparent_outputs, encode_transparent_output_fact),
     );
     fields.field(5, &serialized_bytes_digest.as_bytes());
+    if !post_quantum_inputs.is_empty() {
+        fields.field(
+            6,
+            &encode_sequence(post_quantum_inputs, encode_transparent_input_fact),
+        );
+    }
+    if !lockbox_deposits.is_empty() {
+        fields.field(
+            7,
+            &encode_sequence(lockbox_deposits, encode_lockbox_deposit),
+        );
+    }
+    fields.into_bytes()
+}
+
+fn encode_lockbox_deposit(deposit: &LockboxDeposit) -> Vec<u8> {
+    let LockboxDeposit {
+        lockbox_id,
+        amount_zat,
+    } = deposit;
+    let mut fields = TaggedFactsEncoder::new();
+    fields.field(1, &lockbox_id.to_le_bytes());
+    fields.field(2, &amount_zat.to_le_bytes());
     fields.into_bytes()
 }
 
@@ -499,6 +539,7 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
         privacy_shape,
         is_coinbase,
         unsupported_sections,
+        explicit_fee_zat,
     } = facts;
     let mut fields = TaggedFactsEncoder::new();
     fields.field(1, &transaction_id.as_bytes());
@@ -533,6 +574,11 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
             encode_unsupported_section(*section)
         }),
     );
+    // Fields that only a version 7 transaction can carry are encoded only when
+    // present, so every earlier transaction keeps its digest.
+    if let Some(explicit_fee_zat) = explicit_fee_zat {
+        fields.field(16, &explicit_fee_zat.to_le_bytes());
+    }
     fields.into_bytes()
 }
 
@@ -545,6 +591,7 @@ fn encode_transaction_version(version: TransactionVersion) -> Vec<u8> {
         TransactionVersion::V4 => fields.field(1, &[4]),
         TransactionVersion::V5 => fields.field(1, &[5]),
         TransactionVersion::V6 => fields.field(1, &[6]),
+        TransactionVersion::V7 => fields.field(1, &[8]),
         TransactionVersion::Unsupported {
             effective_version,
             version_group_id,
@@ -630,14 +677,26 @@ fn encode_transparent_output_fact(output: &TransparentOutputFact) -> Vec<u8> {
     let TransparentOutputFact {
         output_index,
         value_zat,
-        script_pub_key,
-        address_script_hash,
+        lock,
     } = output;
     let mut fields = TaggedFactsEncoder::new();
     fields.field(1, &output_index.to_le_bytes());
     fields.field(2, &value_zat.to_le_bytes());
-    fields.field(3, script_pub_key);
-    fields.field(4, &address_script_hash.as_bytes());
+    match lock {
+        TransparentLock::Script { script_pub_key, .. } => {
+            fields.field(3, script_pub_key);
+            fields.field(4, &canonical_script_digest(script_pub_key));
+        }
+        TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        } => {
+            fields.field(5, &[*format]);
+            fields.field(6, &[*scheme]);
+            fields.field(7, commitment);
+        }
+    }
     fields.into_bytes()
 }
 

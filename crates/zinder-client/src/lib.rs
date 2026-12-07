@@ -52,15 +52,15 @@ pub use zinder_core::{
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
     BroadcastUnknown, ChainEpoch, ChainEpochId, ChainValuePool, ChainValuePools,
     ChainValuePoolsAtTip, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
-    CompactTransactionNullifiers, ConsensusBranchId, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST,
-    MAX_SUBTREE_ROOTS_PER_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, MempoolEntry,
-    MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
-    NetworkUpgradeActivation, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
-    StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
-    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentMempoolOutput,
-    TransparentMempoolSpend, TransparentOutPoint, TransparentOutpointSpendStatus,
-    TransparentUnspentOutput, TreeStateArtifact, TxStatus,
+    CompactTransactionNullifiers, ConsensusBranchId, DecodedMempoolTransaction,
+    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_SUBTREE_ROOTS_PER_REQUEST,
+    MAX_TRANSPARENT_ADDRESSES_PER_BATCH, MempoolEntry, MempoolEvictionReason, MinedTransaction,
+    MinedTransactionChainContext, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
+    RawTransactionBytes, ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex,
+    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
+    TransparentAddressTxIndexArtifact, TransparentInputKind, TransparentLock, TransparentLockHash,
+    TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TransparentUnspentOutput, TreeStateArtifact, TxStatus,
 };
 /// The server-side wallet recipe, compiled as a doctest so its worked skeleton
 /// cannot drift from the real `connect` and stream API.
@@ -72,4 +72,5 @@ pub use zinder_core::{
 #[doc = include_str!("../README.md")]
 mod server_side_wallet_recipe {}
 
+pub use zinder_core::wire::TransparentAddressError;
 pub use zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;

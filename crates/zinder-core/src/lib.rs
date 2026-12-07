@@ -27,6 +27,7 @@ mod mempool;
 mod network_upgrade_activations;
 mod subtree_root;
 mod transaction;
+mod transaction_fee;
 mod transaction_public_facts;
 mod transparent_address_balance;
 mod transparent_address_tx_index;
@@ -57,7 +58,7 @@ pub use canonical_block_facts::{
     UnsupportedCanonicalBlockFactsSequenceDigestVersion,
 };
 pub use canonical_block_replay::{
-    CanonicalBlockReplayDecodeError, CanonicalBlockReplayEnvelope,
+    CanonicalBlockReplayDecodeError, CanonicalBlockReplayEncodeError, CanonicalBlockReplayEnvelope,
     CanonicalBlockReplayFormatVersion, UnsupportedCanonicalBlockReplayFormatVersion,
     ValidatedCanonicalBlockReplay, decode_canonical_block_replay, encode_canonical_block_replay,
 };
@@ -80,11 +81,11 @@ pub use commitment_tree_codec::{
 pub use compact_scan::{CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers};
 pub use displaced_block::{
     DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedBlockCoinbaseOutput,
-    DisplacedRootArchiveCoverage, DisplacedRootCandidate,
+    DisplacedBlockPostQuantumCoinbaseOutput, DisplacedRootArchiveCoverage, DisplacedRootCandidate,
 };
 pub use mempool::{
-    MempoolEntry, MempoolEntryBuildError, MempoolEntryParts, MempoolEvictionReason,
-    MempoolObservation, TransparentMempoolOutput, TransparentMempoolSpend,
+    DecodedMempoolTransaction, MempoolEntry, MempoolEntryBuildError, MempoolEntryParts,
+    MempoolEvictionReason, MempoolObservation, TransparentMempoolOutput, TransparentMempoolSpend,
 };
 pub use network_upgrade_activations::{
     ConsensusBranchId, NetworkUpgradeActivation, NetworkUpgradeActivations,
@@ -98,11 +99,17 @@ pub use subtree_root::{
 };
 pub use transaction::{
     AuthDigest, BroadcastAccepted, BroadcastDuplicate, BroadcastInvalidEncoding, BroadcastQueued,
-    BroadcastRejected, BroadcastRejectionReason, BroadcastUnknown, MAX_RAW_TRANSACTION_BYTES,
-    MinedTransaction, MinedTransactionChainContext, RawTransactionBytes, StandardFee,
-    TransactionBlobArtifact, TransactionBroadcastOutcome, TransactionFactsArtifact, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionIntrinsicValueBalancesArtifact,
+    BroadcastRejected, BroadcastRejectionReason, BroadcastUnknown, LockboxDeposit,
+    MAX_RAW_TRANSACTION_BYTES, MinedTransaction, MinedTransactionChainContext, RawTransactionBytes,
+    StandardFee, TransactionBlobArtifact, TransactionBroadcastOutcome, TransactionFactsArtifact,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionIntrinsicValueBalancesArtifact,
     TransactionLocation, TxStatus,
+};
+pub use transaction_fee::{
+    PendingTransactionFee, TransactionFeeBasis, TransactionFeeError, ZIP317_GRACE_ACTIONS,
+    ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT, ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT,
+    transaction_fee_zat, zip317_conventional_fee_zat, zip317_fee_for_logical_actions_zat,
+    zip317_marginal_fee_zat,
 };
 pub use transaction_public_facts::{
     LockTime, PrivacyShape, TransactionComponentCounts, TransactionPublicFacts, TransactionVersion,
@@ -113,9 +120,10 @@ pub use transparent_address_balance::{
 };
 pub use transparent_address_tx_index::TransparentAddressTxIndexArtifact;
 pub use transparent_output::{
-    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, TransparentAddressScriptHash, TransparentInputFact,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TransparentOutputArtifact,
-    TransparentOutputFact, TransparentSpendEntry, TransparentSpendFact, TransparentUnspentOutput,
+    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, TransparentInputFact, TransparentInputKind,
+    TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    TransparentOutputArtifact, TransparentOutputFact, TransparentSpendEntry, TransparentSpendFact,
+    TransparentUnspentOutput,
 };
 pub use tree_state::{BlockFinalNoteCommitmentRoots, FinalNoteCommitmentRoot, TreeStateArtifact};
 pub use wallet_scan::{

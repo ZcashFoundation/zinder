@@ -55,9 +55,9 @@ impl Wtxid {
 /// for every variant plus the `version_group_id` from the v3/v4/v5 header so
 /// future variants stay distinguishable without inventing fresh enum values.
 /// `Unsupported` covers transactions whose effective version the parser
-/// does not yet model (hypothetical v7, etc.); the explorer surface degrades
-/// to `unsupported_sections` and `PrivacyShape::Unclassified` for those rows
-/// instead of failing outright.
+/// does not model; the explorer surface degrades to `unsupported_sections`
+/// and `PrivacyShape::Unclassified` for those rows instead of failing
+/// outright.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransactionVersion {
     /// Sprout v1 transaction (pre-Overwinter).
@@ -72,6 +72,9 @@ pub enum TransactionVersion {
     V5,
     /// NU6.3/Ironwood-activated v6 transaction.
     V6,
+    /// NU8-activated v7 transaction, the extensible format of
+    /// [ZIP-248](https://zips.z.cash/zip-0248).
+    V7,
     /// Transaction format the parser does not model end-to-end.
     Unsupported {
         /// Raw effective-version field from the transaction header.
@@ -92,6 +95,7 @@ impl TransactionVersion {
             Self::V4 => 4,
             Self::V5 => 5,
             Self::V6 => 6,
+            Self::V7 => 7,
             Self::Unsupported {
                 effective_version, ..
             } => effective_version,
@@ -156,9 +160,11 @@ pub enum UnsupportedSection {
 /// Component counts feeding [`classify_privacy_shape`] and the wire surface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransactionComponentCounts {
-    /// Transparent input count.
+    /// Transparent input count, counting a coinbase input and the
+    /// post-quantum inputs of a version 7 transaction.
     pub transparent_input_count: u32,
-    /// Transparent output count.
+    /// Transparent output count, counting the post-quantum outputs of a
+    /// version 7 transaction.
     pub transparent_output_count: u32,
     /// Sapling spend count.
     pub sapling_spend_count: u32,
@@ -212,21 +218,24 @@ impl TransactionComponentCounts {
     ///
     /// The count is the sum of each pool's contribution:
     /// `max(transparent_input_count, transparent_output_count) +
-    /// max(sapling_spend_count, sapling_output_count) + orchard_action_count +
-    /// ironwood_action_count`. The `max` folds inputs against outputs *within*
-    /// the transparent and Sapling pools; the pools themselves add.
+    /// 2 * sprout_joinsplit_count + max(sapling_spend_count,
+    /// sapling_output_count) + orchard_action_count + ironwood_action_count`.
+    /// The `max` folds inputs against outputs *within* the transparent and
+    /// Sapling pools; the pools themselves add.
     ///
-    /// The transparent term approximates ZIP-317's byte-size formula
-    /// (`max(ceil(tx_in_size / 150), ceil(tx_out_size / 34))`) with input and
-    /// output counts, which is exact for standard P2PKH scripts.
+    /// The transparent term counts inputs and outputs where ZIP-317 divides
+    /// their total serialized sizes by 150 and 34 bytes
+    /// (`max(ceil(tx_in_total_size / 150), ceil(tx_out_total_size / 34))`).
+    /// The two agree for P2PKH outputs and for up to 74 compressed-key
+    /// P2PKH inputs. The count runs high when inputs or outputs are smaller
+    /// than those sizes, such as 75 or more 148-byte P2PKH inputs or 17 or
+    /// more 32-byte P2SH outputs, and low when they are larger, such as
+    /// multisig inputs or long scripts.
     ///
-    /// The grace-actions floor (a fee-compute concept) is **not** applied
-    /// here; this is the raw shape-derived count consumers surface on
-    /// per-transaction views.
-    ///
-    /// Sprout `JoinSplit`s are intentionally excluded: ZIP-317 was specified
-    /// after the Sprout pool was effectively frozen, and the spec scopes
-    /// logical actions to the Sapling/Orchard/Ironwood side.
+    /// The grace-actions floor is **not** applied here; this is the raw
+    /// shape-derived count consumers surface on per-transaction views.
+    /// [`zip317_conventional_fee_zat`](crate::zip317_conventional_fee_zat)
+    /// applies it.
     #[must_use]
     pub const fn logical_actions(self) -> u32 {
         let transparent_logical = if self.transparent_input_count > self.transparent_output_count {
@@ -240,33 +249,10 @@ impl TransactionComponentCounts {
             self.sapling_output_count
         };
         transparent_logical
+            .saturating_add(self.sprout_joinsplit_count.saturating_mul(2))
             .saturating_add(sapling_logical)
             .saturating_add(self.orchard_action_count)
             .saturating_add(self.ironwood_action_count)
-    }
-
-    /// Returns the [ZIP-317](https://zips.z.cash/zip-0317) conventional
-    /// fee floor in zatoshi computed from the component counts alone.
-    ///
-    /// The conventional fee is `MARGINAL_FEE * max(logical_actions,
-    /// GRACE_ACTIONS)`, where `MARGINAL_FEE = 5_000` and `GRACE_ACTIONS = 2`.
-    /// The result is the minimum fee a wallet should attach to a
-    /// transaction with this shape; the actual fee a miner collected may
-    /// differ and requires prevout resolution to compute.
-    ///
-    /// Used by `ExplorerQuery.FeeSummary` to aggregate fee floors across
-    /// a block range without resolving every transparent input.
-    #[must_use]
-    pub const fn zip317_conventional_fee_zat(self) -> u64 {
-        const MARGINAL_FEE_ZAT: u64 = 5_000;
-        const GRACE_ACTIONS: u32 = 2;
-        let logical_actions = self.logical_actions();
-        let billable_actions = if logical_actions < GRACE_ACTIONS {
-            GRACE_ACTIONS
-        } else {
-            logical_actions
-        };
-        MARGINAL_FEE_ZAT * billable_actions as u64
     }
 
     /// Returns `true` when the transaction has any shielded outputs
@@ -345,6 +331,13 @@ pub struct TransactionPublicFacts {
     pub is_coinbase: bool,
     /// Forward-compatibility markers for sections the parser does not decode.
     pub unsupported_sections: Vec<UnsupportedSection>,
+    /// Fee a version 7 transaction states explicitly, in zatoshis: the
+    /// negated value delta of its fee bundle
+    /// ([ZIP 248](https://zips.z.cash/zip-0248)).
+    ///
+    /// `None` for earlier versions, whose fee is derived from their value
+    /// flow, and for a coinbase, whose fee bundle holds the fees it collects.
+    pub explicit_fee_zat: Option<u64>,
 }
 
 /// Classifies a transaction's privacy shape from its component counts.
@@ -496,23 +489,12 @@ mod tests {
     }
 
     #[test]
-    fn zip317_conventional_fee_matches_grace_floor() {
-        // Empty counts: logical_actions = 0, clamped up to GRACE_ACTIONS = 2;
-        // conventional fee = 5_000 * 2 = 10_000 zatoshi.
-        assert_eq!(
-            TransactionComponentCounts::EMPTY.zip317_conventional_fee_zat(),
-            10_000,
-        );
-    }
-
-    #[test]
-    fn zip317_conventional_fee_sums_pool_contributions() {
-        // 1 transparent_in, 2 transparent_out, 1 sapling_spend, 0 sapling_out,
-        // 3 orchard_action -> logical_actions = max(1, 2) + max(1, 0) + 3 = 6.
-        // Conventional fee = 5_000 * 6 = 30_000 zatoshi.
-        let payload = counts([1, 2, 1, 0, 3, 0, 0]);
-        assert_eq!(payload.logical_actions(), 6);
-        assert_eq!(payload.zip317_conventional_fee_zat(), 30_000);
+    fn logical_actions_sum_pool_contributions() {
+        // max(1, 2) transparent + max(1, 0) Sapling + 3 Orchard = 6.
+        assert_eq!(counts([1, 2, 1, 0, 3, 0, 0]).logical_actions(), 6);
+        // max(4, 7) Sapling = 7.
+        assert_eq!(counts([0, 0, 4, 7, 0, 0, 0]).logical_actions(), 7);
+        assert_eq!(TransactionComponentCounts::EMPTY.logical_actions(), 0);
     }
 
     #[test]
@@ -524,30 +506,16 @@ mod tests {
     }
 
     #[test]
-    fn zip317_conventional_fee_uses_max_of_sapling_spends_and_outputs() {
-        // 4 sapling_spend, 7 sapling_out -> sapling_logical = 7, dominates.
-        // Conventional fee = 5_000 * 7 = 35_000 zatoshi.
-        let payload = counts([0, 0, 4, 7, 0, 0, 0]);
-        assert_eq!(payload.zip317_conventional_fee_zat(), 35_000);
+    fn logical_actions_add_ironwood_actions_marginally() {
+        assert_eq!(counts([0, 0, 0, 0, 0, 5, 0]).logical_actions(), 5);
+        assert_eq!(counts([0, 0, 0, 0, 3, 2, 0]).logical_actions(), 5);
     }
 
     #[test]
-    fn zip317_conventional_fee_floored_to_grace_actions() {
-        // 1 transparent_in, 1 transparent_out -> logical_actions = 1, floored
-        // up to GRACE_ACTIONS = 2; conventional fee = 5_000 * 2 = 10_000.
-        let payload = counts([1, 1, 0, 0, 0, 0, 0]);
-        assert_eq!(payload.zip317_conventional_fee_zat(), 10_000);
-    }
-
-    #[test]
-    fn zip317_conventional_fee_adds_ironwood_actions_marginally() {
-        let ironwood_only = counts([0, 0, 0, 0, 0, 5, 0]);
-        assert_eq!(ironwood_only.logical_actions(), 5);
-        assert_eq!(ironwood_only.zip317_conventional_fee_zat(), 25_000);
-
-        let combined_with_orchard = counts([0, 0, 0, 0, 3, 2, 0]);
-        assert_eq!(combined_with_orchard.logical_actions(), 5);
-        assert_eq!(combined_with_orchard.zip317_conventional_fee_zat(), 25_000);
+    fn logical_actions_count_two_per_sprout_joinsplit() {
+        // ZIP 317 contribution_Sprout = 2 * nJoinSplit.
+        assert_eq!(counts([0, 0, 0, 0, 0, 0, 3]).logical_actions(), 6);
+        assert_eq!(counts([1, 1, 0, 0, 0, 0, 1]).logical_actions(), 3);
     }
 
     #[test]

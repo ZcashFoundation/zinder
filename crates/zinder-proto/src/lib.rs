@@ -26,11 +26,11 @@ pub use error_policy::{
 /// existing wire surface are revised in place. Consumers require the minimum
 /// revision they implement and may accept newer revisions when the server's
 /// advertised capabilities satisfy their requirements.
-pub const CONTRACT_REVISION: u32 = 17;
+pub const CONTRACT_REVISION: u32 = 18;
 
 /// Most heights one bounded `WalletQuery` range request may name.
 ///
-/// At [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and
+/// From [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and
 /// `FullBlocksInRange` are always bounded, and `CompactBlocksInRange` is
 /// bounded only on a server that does not advertise
 /// [`capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1`]. Earlier

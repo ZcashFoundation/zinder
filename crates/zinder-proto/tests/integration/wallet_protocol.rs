@@ -10,15 +10,17 @@ use zinder_core::wire::{
     encode_rpc_transaction_id_hex,
 };
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CompactSaplingOutput, CompactSaplingSpend,
+    AuthDigest, BlockHash, BlockHeight, BlockId, CompactSaplingOutput, CompactSaplingSpend,
     CompactShieldedAction, CompactTransactionData, CompactTransparentInput,
     CompactTransparentOutput, MempoolEntry, MempoolObservation, RawTransactionBytes, TransactionId,
-    TransparentOutPoint, TransparentOutpointSpendStatus, UnixTimestampMillis,
+    TransparentInputKind, TransparentLock, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
 use zinder_proto::v1::{ingest, ops, wallet};
 use zinder_proto::wire::{
     WalletWireDecodeError, outpoint_message, transparent_outpoint_spend_status_entry_from_message,
-    transparent_outpoint_spend_status_entry_message,
+    transparent_outpoint_spend_status_entry_message, transparent_unspent_output_from_message,
+    transparent_unspent_output_message,
 };
 
 #[test]
@@ -383,6 +385,39 @@ fn mempool_entry_round_trips_shared_all_pool_scan_data() -> eyre::Result<()> {
 
     let decoded = zinder_proto::wire::mempool_entry_from_message(round_trip(&message)?)?;
     assert_eq!(decoded, entry);
+    Ok(())
+}
+
+#[test]
+fn opaque_mempool_entry_round_trips_without_scan_data() -> eyre::Result<()> {
+    let entry = MempoolEntry::opaque(
+        TransactionId::from_bytes([0x45; 32]),
+        Some(AuthDigest::from_bytes([0x46; 32])),
+        RawTransactionBytes::new(vec![0x08, 0x00, 0x00, 0x80]),
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_774_670_000_000),
+            first_seen_chain_epoch: zinder_proto::wire::chain_epoch_from_message(
+                synthetic_chain_epoch(),
+            )?,
+        },
+    );
+
+    let message = zinder_proto::wire::mempool_entry_message(&entry);
+    assert_eq!(message.compact_transaction_data, None);
+    assert_eq!(message.raw_transaction_bytes, vec![0x08, 0x00, 0x00, 0x80]);
+    assert_eq!(message.transparent_outputs, []);
+    assert_eq!(message.transparent_spends, []);
+
+    let decoded = zinder_proto::wire::mempool_entry_from_message(round_trip(&message)?)?;
+    assert!(decoded.is_opaque());
+    assert_eq!(decoded, entry);
+
+    let mut with_outputs = message;
+    with_outputs.transparent_outputs = vec![wallet::TransparentMempoolOutput::default()];
+    assert!(matches!(
+        zinder_proto::wire::mempool_entry_from_message(with_outputs),
+        Err(WalletWireDecodeError::InconsistentMempoolIndexes)
+    ));
     Ok(())
 }
 
@@ -760,7 +795,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 17);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 18);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -807,8 +842,10 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
     let item = wallet::TransparentUnspentOutputsChunk {
         body: Some(wallet::transparent_unspent_outputs_chunk::Body::Item(
             wallet::TransparentUnspentOutput {
-                address_script_hash: vec![0xAB; 32],
-                script_pub_key: vec![0x76, 0xa9],
+                lock_hash: vec![0xAB; 32],
+                lock: Some(wallet::transparent_unspent_output::Lock::ScriptPubKey(
+                    vec![0x76, 0xa9],
+                )),
                 outpoint: Some(wallet::OutPoint {
                     transaction_id: "33".repeat(32),
                     output_index: 2,
@@ -828,11 +865,98 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
     Ok(())
 }
 
+fn unspent_output_with_lock(lock: TransparentLock) -> TransparentUnspentOutput {
+    TransparentUnspentOutput::with_lock(
+        lock,
+        TransparentOutPoint::new(TransactionId::from_bytes([0x33; 32]), 2),
+        5_000,
+        BlockHeight::new(41),
+        BlockHash::from_bytes([0x44; 32]),
+    )
+}
+
+#[test]
+fn transparent_unspent_output_locks_round_trip_through_prost() -> eyre::Result<()> {
+    for lock in [
+        TransparentLock::script(vec![0x76, 0xa9]),
+        TransparentLock::script(Vec::new()),
+        TransparentLock::PostQuantum {
+            format: 0,
+            scheme: 1,
+            commitment: [0x5c; 32],
+        },
+    ] {
+        let output = unspent_output_with_lock(lock);
+        let message = round_trip(&transparent_unspent_output_message(&output))?;
+        assert_eq!(message.lock_hash, output.lock_hash().as_bytes().to_vec());
+        assert_eq!(transparent_unspent_output_from_message(message)?, output);
+    }
+    Ok(())
+}
+
+#[test]
+fn post_quantum_unspent_output_carries_no_script() -> eyre::Result<()> {
+    let output = unspent_output_with_lock(TransparentLock::PostQuantum {
+        format: 0,
+        scheme: 7,
+        commitment: [0x5c; 32],
+    });
+    let message = round_trip(&transparent_unspent_output_message(&output))?;
+    assert_eq!(
+        message.lock,
+        Some(wallet::transparent_unspent_output::Lock::PostQuantum(
+            wallet::PostQuantumLock {
+                format: 0,
+                scheme: 7,
+                commitment: vec![0x5c; 32],
+            }
+        ))
+    );
+    assert_eq!(
+        TransparentLockHash::from_bytes(message.lock_hash.as_slice().try_into()?),
+        TransparentLockHash::of_post_quantum(0, 7, &[0x5c; 32])
+    );
+    Ok(())
+}
+
+#[test]
+fn unspent_output_decode_refuses_a_lock_hash_of_another_lock() {
+    let script_output = unspent_output_with_lock(TransparentLock::script(vec![0x51]));
+    let post_quantum_output = unspent_output_with_lock(TransparentLock::PostQuantum {
+        format: 0,
+        scheme: 1,
+        commitment: [0x51; 32],
+    });
+    let mut message = transparent_unspent_output_message(&script_output);
+    message.lock_hash = post_quantum_output.lock_hash().as_bytes().to_vec();
+    assert_eq!(
+        transparent_unspent_output_from_message(message),
+        Err(WalletWireDecodeError::LockHashMismatch {
+            field: "transparent_unspent_output.lock_hash"
+        })
+    );
+    let mut missing_lock = transparent_unspent_output_message(&script_output);
+    missing_lock.lock = None;
+    assert!(matches!(
+        transparent_unspent_output_from_message(missing_lock),
+        Err(WalletWireDecodeError::MissingField { .. })
+    ));
+    let mut wide_scheme = transparent_unspent_output_message(&post_quantum_output);
+    if let Some(wallet::transparent_unspent_output::Lock::PostQuantum(lock)) = &mut wide_scheme.lock
+    {
+        lock.scheme = 256;
+    }
+    assert!(matches!(
+        transparent_unspent_output_from_message(wide_scheme),
+        Err(WalletWireDecodeError::Overflow { .. })
+    ));
+}
+
 #[test]
 fn transparent_address_unspent_outputs_request_round_trips_at_epoch_id() -> eyre::Result<()> {
     let pinned = wallet::TransparentAddressUnspentOutputsRequest {
         address: Some(wallet::AddressLookup {
-            selector: Some(wallet::address_lookup::Selector::ScriptHash(vec![0xAB; 32])),
+            selector: Some(wallet::address_lookup::Selector::LockHash(vec![0xAB; 32])),
         }),
         start_height: 7,
         at_epoch_id: Some(42),
@@ -1344,8 +1468,15 @@ fn transparent_outpoint_spend_status_request_round_trips_outpoints_and_pin() -> 
 fn transparent_outpoint_spend_status_response_round_trips_every_status() -> eyre::Result<()> {
     let spent_by = TransparentOutpointSpendStatus::SpentBy {
         transaction_id: TransactionId::from_bytes([0xAB; 32]),
+        input_kind: TransparentInputKind::Script,
         input_index: 2,
         block: BlockId::new(BlockHeight::new(808), BlockHash::from_bytes([0xCD; 32])),
+    };
+    let spent_by_post_quantum_input = TransparentOutpointSpendStatus::SpentBy {
+        transaction_id: TransactionId::from_bytes([0xAC; 32]),
+        input_kind: TransparentInputKind::PostQuantum,
+        input_index: 0,
+        block: BlockId::new(BlockHeight::new(809), BlockHash::from_bytes([0xCE; 32])),
     };
     let entries = [
         (
@@ -1359,6 +1490,10 @@ fn transparent_outpoint_spend_status_response_round_trips_every_status() -> eyre
         (
             TransparentOutPoint::new(TransactionId::from_bytes([0x03; 32]), 2),
             TransparentOutpointSpendStatus::NotFound,
+        ),
+        (
+            TransparentOutPoint::new(TransactionId::from_bytes([0x04; 32]), 3),
+            spent_by_post_quantum_input,
         ),
     ];
     let response = wallet::TransparentOutpointSpendStatusResponse {
@@ -1391,6 +1526,7 @@ fn transparent_outpoint_spend_status_response_round_trips_every_status() -> eyre
         return Err(eyre!("second entry must decode as spent_by"));
     };
     assert_eq!(spent_message.spending_transaction_id, "ab".repeat(32));
+    assert!(!spent_message.post_quantum_input);
     assert_eq!(
         spent_message
             .block
@@ -1398,6 +1534,16 @@ fn transparent_outpoint_spend_status_response_round_trips_every_status() -> eyre
             .map(|block| block.block_hash.as_str()),
         Some("cd".repeat(32).as_str())
     );
+    let Some(wallet::transparent_outpoint_spend_status_entry::Status::SpentBy(post_quantum_spend)) =
+        decoded
+            .entries
+            .get(3)
+            .and_then(|entry| entry.status.as_ref())
+    else {
+        return Err(eyre!("fourth entry must decode as spent_by"));
+    };
+    assert!(post_quantum_spend.post_quantum_input);
+    assert_eq!(post_quantum_spend.input_index, 0);
     Ok(())
 }
 
@@ -1423,7 +1569,7 @@ fn transparent_outpoint_spend_status_entry_requires_a_status() {
 fn transparent_address_tx_ids_request_ignores_the_retired_descending_flag() -> eyre::Result<()> {
     let request = wallet::TransparentAddressTxIdsInRangeRequest {
         address: Some(wallet::AddressLookup {
-            selector: Some(wallet::address_lookup::Selector::ScriptHash(vec![0x5A; 32])),
+            selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x5A; 32])),
         }),
         start_height: 10,
         end_height: 20,
@@ -2113,7 +2259,7 @@ fn compact_scan_and_transparent_batches_round_trip_through_prost() -> eyre::Resu
 
     let addresses = [[6; 32], [7; 32]]
         .map(|script_hash| wallet::AddressLookup {
-            selector: Some(wallet::address_lookup::Selector::ScriptHash(
+            selector: Some(wallet::address_lookup::Selector::LockHash(
                 script_hash.to_vec(),
             )),
         })

@@ -13,8 +13,8 @@ use zebra_chain::{
     parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
 };
 use zinder_client::{
-    BlockHeight, Network, RemoteChainIndex, RemoteOpenOptions, TransactionId,
-    TransparentAddressScriptHash, TransparentOutPoint, TransparentUnspentOutput,
+    BlockHeight, Network, RemoteChainIndex, RemoteOpenOptions, TransactionId, TransparentLockHash,
+    TransparentOutPoint, TransparentUnspentOutput,
 };
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_proto::compat::lightwalletd;
@@ -62,7 +62,7 @@ fn build_transparent_address_serving_fixture() -> eyre::Result<TransparentAddres
     let address = ZebraTransparentAddress::from_pub_key_hash(ZebraNetworkKind::Regtest, [0x31; 20]);
     let address_text = address.to_string();
     let script_pub_key = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script_pub_key);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script_pub_key);
     let transaction_id = TransactionId::from_bytes([0x71; 32]);
     let raw_transaction_bytes = b"parity-transparent-transaction".to_vec();
     let value_zat = 42_000_i64;
@@ -83,7 +83,7 @@ fn build_transparent_address_serving_fixture() -> eyre::Result<TransparentAddres
             raw_transaction_bytes.clone(),
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
+            lock_hash,
             script_pub_key.clone(),
             TransparentOutPoint::new(transaction_id, 0),
             42_000,

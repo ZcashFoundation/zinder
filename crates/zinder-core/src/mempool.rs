@@ -7,7 +7,7 @@
 
 use crate::{
     AuthDigest, ChainEpoch, CompactTransactionData, RawTransactionBytes, TransactionId,
-    TransparentAddressScriptHash, TransparentOutPoint, UnixTimestampMillis,
+    TransparentLockHash, TransparentOutPoint, UnixTimestampMillis,
 };
 use thiserror::Error;
 
@@ -17,6 +17,13 @@ use thiserror::Error;
 /// describe wallet-local pending state. Wallet-local "pending" can include
 /// transactions the network never accepted; `MempoolEntry` only describes
 /// transactions that an upstream node observed in its mempool.
+///
+/// An entry is either decoded or opaque. A decoded entry carries the scan data
+/// and transparent indexes that [`Self::decoded`] returns. An opaque entry
+/// holds a transaction whose bytes this build cannot decode: it carries the
+/// node-reported transaction ID, authorization digest, and raw bytes, and no
+/// decoded facts. A reader that needs decoded facts skips an opaque entry
+/// rather than inventing them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MempoolEntry {
     /// Transaction identifier reported by the source.
@@ -28,13 +35,20 @@ pub struct MempoolEntry {
     auth_digest: Option<AuthDigest>,
     /// Raw serialized transaction bytes hydrated from the source.
     raw_transaction_bytes: RawTransactionBytes,
-    /// Structured wallet scan data derived from the raw transaction.
-    compact_transaction_data: CompactTransactionData,
+    /// Facts decoded from the raw transaction; `None` for an opaque entry.
+    decoded: Option<DecodedMempoolTransaction>,
     /// Wall-clock time when the indexer first observed this mempool entry.
     first_seen_unix_millis: UnixTimestampMillis,
     /// Chain epoch visible to ingest when this mempool entry was first
     /// observed.
     first_seen_chain_epoch: ChainEpoch,
+}
+
+/// Facts ingest decoded from a mempool transaction's raw bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodedMempoolTransaction {
+    /// Structured wallet scan data derived from the raw transaction.
+    compact_transaction_data: CompactTransactionData,
     /// Transparent outputs created by this mempool transaction, indexed for
     /// address lookups.
     transparent_outputs: Vec<TransparentMempoolOutput>,
@@ -42,9 +56,29 @@ pub struct MempoolEntry {
     transparent_spends: Vec<TransparentMempoolSpend>,
 }
 
+impl DecodedMempoolTransaction {
+    /// Returns structured wallet scan data.
+    #[must_use]
+    pub const fn compact_transaction_data(&self) -> &CompactTransactionData {
+        &self.compact_transaction_data
+    }
+
+    /// Returns derived transparent output indexes.
+    #[must_use]
+    pub fn transparent_outputs(&self) -> &[TransparentMempoolOutput] {
+        &self.transparent_outputs
+    }
+
+    /// Returns derived transparent spend indexes.
+    #[must_use]
+    pub fn transparent_spends(&self) -> &[TransparentMempoolSpend] {
+        &self.transparent_spends
+    }
+}
+
 impl MempoolEntry {
-    /// Creates an entry and derives its transparent lookup indexes from the
-    /// structured scan data and enclosing transaction identifier.
+    /// Creates a decoded entry and derives its transparent lookup indexes from
+    /// the structured scan data and enclosing transaction identifier.
     pub fn new(
         transaction_id: TransactionId,
         auth_digest: Option<AuthDigest>,
@@ -60,9 +94,7 @@ impl MempoolEntry {
                 let output_index = u32::try_from(output_index)
                     .map_err(|_| MempoolEntryBuildError::TransparentOutputIndexOverflow)?;
                 Ok(TransparentMempoolOutput {
-                    address_script_hash: TransparentAddressScriptHash::of_script_pub_key(
-                        &output.script_pub_key,
-                    ),
+                    lock_hash: TransparentLockHash::of_script_pub_key(&output.script_pub_key),
                     script_pub_key: output.script_pub_key.clone(),
                     outpoint: TransparentOutPoint::new(transaction_id, output_index),
                     value_zat: output.value_zat,
@@ -85,12 +117,36 @@ impl MempoolEntry {
             transaction_id,
             auth_digest,
             raw_transaction_bytes,
-            compact_transaction_data,
+            decoded: Some(DecodedMempoolTransaction {
+                compact_transaction_data,
+                transparent_outputs,
+                transparent_spends,
+            }),
             first_seen_unix_millis: observation.first_seen_unix_millis,
             first_seen_chain_epoch: observation.first_seen_chain_epoch,
-            transparent_outputs,
-            transparent_spends,
         })
+    }
+
+    /// Creates an opaque entry for a transaction whose raw bytes this build
+    /// cannot decode.
+    ///
+    /// The transaction ID and authorization digest are the node's, because
+    /// nothing in the bytes can be checked against them.
+    #[must_use]
+    pub const fn opaque(
+        transaction_id: TransactionId,
+        auth_digest: Option<AuthDigest>,
+        raw_transaction_bytes: RawTransactionBytes,
+        observation: MempoolObservation,
+    ) -> Self {
+        Self {
+            transaction_id,
+            auth_digest,
+            raw_transaction_bytes,
+            decoded: None,
+            first_seen_unix_millis: observation.first_seen_unix_millis,
+            first_seen_chain_epoch: observation.first_seen_chain_epoch,
+        }
     }
 
     /// Returns the transaction identifier.
@@ -111,10 +167,17 @@ impl MempoolEntry {
         &self.raw_transaction_bytes
     }
 
-    /// Returns structured wallet scan data.
+    /// Returns the facts decoded from the raw transaction, or `None` for an
+    /// opaque entry.
     #[must_use]
-    pub const fn compact_transaction_data(&self) -> &CompactTransactionData {
-        &self.compact_transaction_data
+    pub const fn decoded(&self) -> Option<&DecodedMempoolTransaction> {
+        self.decoded.as_ref()
+    }
+
+    /// Returns whether this build could not decode the raw transaction.
+    #[must_use]
+    pub const fn is_opaque(&self) -> bool {
+        self.decoded.is_none()
     }
 
     /// Returns the first-observed timestamp.
@@ -129,18 +192,6 @@ impl MempoolEntry {
         self.first_seen_chain_epoch
     }
 
-    /// Returns derived transparent output indexes.
-    #[must_use]
-    pub fn transparent_outputs(&self) -> &[TransparentMempoolOutput] {
-        &self.transparent_outputs
-    }
-
-    /// Returns derived transparent spend indexes.
-    #[must_use]
-    pub fn transparent_spends(&self) -> &[TransparentMempoolSpend] {
-        &self.transparent_spends
-    }
-
     /// Consumes the entry into source-observed fields; derived indexes are
     /// intentionally omitted because they are reconstructed by [`Self::new`].
     #[must_use]
@@ -149,7 +200,7 @@ impl MempoolEntry {
             transaction_id: self.transaction_id,
             auth_digest: self.auth_digest,
             raw_transaction_bytes: self.raw_transaction_bytes,
-            compact_transaction_data: self.compact_transaction_data,
+            compact_transaction_data: self.decoded.map(|decoded| decoded.compact_transaction_data),
             observation: MempoolObservation {
                 first_seen_unix_millis: self.first_seen_unix_millis,
                 first_seen_chain_epoch: self.first_seen_chain_epoch,
@@ -167,8 +218,8 @@ pub struct MempoolEntryParts {
     pub auth_digest: Option<AuthDigest>,
     /// Raw serialized transaction bytes.
     pub raw_transaction_bytes: RawTransactionBytes,
-    /// Structured wallet scan data.
-    pub compact_transaction_data: CompactTransactionData,
+    /// Structured wallet scan data, or `None` for an opaque entry.
+    pub compact_transaction_data: Option<CompactTransactionData>,
     /// First-observation chain context and time.
     pub observation: MempoolObservation,
 }
@@ -221,7 +272,7 @@ pub enum MempoolEvictionReason {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentMempoolOutput {
     /// Hash of the transparent output script.
-    pub address_script_hash: TransparentAddressScriptHash,
+    pub lock_hash: TransparentLockHash,
     /// Raw `scriptPubKey` bytes for the output.
     pub script_pub_key: Vec<u8>,
     /// Output identity within the mempool transaction.

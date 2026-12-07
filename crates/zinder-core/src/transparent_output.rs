@@ -1,32 +1,27 @@
 //! Transparent output facts and address indexes.
 
-use sha2::{Digest, Sha256};
-
 use crate::{BlockHash, BlockHeight, BlockId, TransactionId};
 
-/// Hash of a transparent address `scriptPubKey`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct TransparentAddressScriptHash([u8; 32]);
+/// Hash of what spending a transparent output must satisfy: the key every
+/// transparent address index uses.
+///
+/// A script lock and a post-quantum lock hash under different tags, so the two
+/// kinds never share a key. [`crate::wire`] owns the derivation; see
+/// [`Self::of_script_pub_key`] and [`Self::of_post_quantum`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TransparentLockHash([u8; 32]);
 
-impl TransparentAddressScriptHash {
-    /// Creates a script hash from fixed 32-byte material.
+impl TransparentLockHash {
+    /// Creates a lock hash from fixed 32-byte material.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    /// Returns the script hash bytes.
+    /// Returns the lock hash bytes.
     #[must_use]
     pub const fn as_bytes(self) -> [u8; 32] {
         self.0
-    }
-
-    /// Hashes a transparent `scriptPubKey` into its canonical script hash.
-    #[must_use]
-    pub fn of_script_pub_key(script_pub_key: &[u8]) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(script_pub_key);
-        Self::from_bytes(hasher.finalize().into())
     }
 }
 
@@ -59,6 +54,18 @@ impl TransparentOutPoint {
     }
 }
 
+/// Which input list of a transaction an input index counts.
+///
+/// A version 7 transaction lists its post-quantum inputs apart from its script
+/// inputs, and numbers each list from zero.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TransparentInputKind {
+    /// A script input, which satisfies a `scriptPubKey`.
+    Script,
+    /// A post-quantum input of a version 7 transaction.
+    PostQuantum,
+}
+
 /// Transparent input fact local to a mined transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransparentInputFact {
@@ -79,34 +86,163 @@ impl TransparentInputFact {
     }
 }
 
+/// What spending a transparent output must satisfy.
+///
+/// Legacy outputs are locked by a script. A version 7 transaction can also
+/// create post-quantum outputs, locked by a commitment to a post-quantum key;
+/// they share the transaction's output index space and its value pool, but
+/// have no script.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum TransparentLock {
+    /// A legacy output, spent by satisfying its script.
+    Script {
+        /// Raw `scriptPubKey` bytes.
+        script_pub_key: Vec<u8>,
+        /// Lock hash of `script_pub_key`, the key transparent address indexes
+        /// use.
+        lock_hash: TransparentLockHash,
+    },
+    /// A post-quantum output of a version 7 transaction.
+    PostQuantum {
+        /// Post-quantum output format.
+        format: u8,
+        /// Signature scheme within `format`.
+        scheme: u8,
+        /// Commitment to the script that spends the output.
+        commitment: [u8; 32],
+    },
+}
+
+impl TransparentLock {
+    /// Builds a script lock, hashing `script_pub_key` into its lock hash.
+    #[must_use]
+    pub fn script(script_pub_key: impl Into<Vec<u8>>) -> Self {
+        let script_pub_key = script_pub_key.into();
+        let lock_hash = TransparentLockHash::of_script_pub_key(&script_pub_key);
+        Self::Script {
+            script_pub_key,
+            lock_hash,
+        }
+    }
+
+    /// Returns the `scriptPubKey` of a script lock, or `None` for a
+    /// post-quantum lock, which has no script.
+    #[must_use]
+    pub fn script_pub_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::Script { script_pub_key, .. } => Some(script_pub_key),
+            Self::PostQuantum { .. } => None,
+        }
+    }
+
+    /// Returns the lock hash, the key transparent address indexes use.
+    ///
+    /// A script lock carries its hash; a post-quantum lock hashes its fields.
+    #[must_use]
+    pub fn lock_hash(&self) -> TransparentLockHash {
+        match self {
+            Self::Script { lock_hash, .. } => *lock_hash,
+            Self::PostQuantum {
+                format,
+                scheme,
+                commitment,
+            } => TransparentLockHash::of_post_quantum(*format, *scheme, commitment),
+        }
+    }
+
+    /// Returns true for a post-quantum lock.
+    #[must_use]
+    pub const fn is_post_quantum(&self) -> bool {
+        matches!(self, Self::PostQuantum { .. })
+    }
+
+    /// Kind of input that can spend an output with this lock: a script input
+    /// for a script lock, a post-quantum input for a post-quantum lock.
+    #[must_use]
+    pub const fn spending_input_kind(&self) -> TransparentInputKind {
+        match self {
+            Self::Script { .. } => TransparentInputKind::Script,
+            Self::PostQuantum { .. } => TransparentInputKind::PostQuantum,
+        }
+    }
+}
+
 /// Transparent output fact local to a mined transaction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentOutputFact {
     /// Transparent output index within the transaction.
+    ///
+    /// A version 7 transaction's post-quantum output `j` has index `n + j`
+    /// after its `n` legacy outputs.
     pub output_index: u32,
     /// Output value in zatoshis.
     pub value_zat: u64,
-    /// Raw scriptPubKey bytes.
-    pub script_pub_key: Vec<u8>,
-    /// Hash of the transparent output script.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// What spending the output must satisfy.
+    pub lock: TransparentLock,
 }
 
 impl TransparentOutputFact {
-    /// Creates an ordered transparent output fact.
+    /// Creates an ordered transparent output fact locked by a script.
     #[must_use]
     pub fn new(
         output_index: u32,
         value_zat: u64,
         script_pub_key: impl Into<Vec<u8>>,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
     ) -> Self {
         Self {
             output_index,
             value_zat,
-            script_pub_key: script_pub_key.into(),
-            address_script_hash,
+            lock: TransparentLock::Script {
+                script_pub_key: script_pub_key.into(),
+                lock_hash,
+            },
         }
+    }
+
+    /// Creates an ordered transparent output fact locked by a script, hashing
+    /// `script_pub_key` into its lock hash.
+    #[must_use]
+    pub fn script(output_index: u32, value_zat: u64, script_pub_key: impl Into<Vec<u8>>) -> Self {
+        Self {
+            output_index,
+            value_zat,
+            lock: TransparentLock::script(script_pub_key),
+        }
+    }
+
+    /// Creates an ordered post-quantum output fact.
+    #[must_use]
+    pub const fn post_quantum(
+        output_index: u32,
+        value_zat: u64,
+        format: u8,
+        scheme: u8,
+        commitment: [u8; 32],
+    ) -> Self {
+        Self {
+            output_index,
+            value_zat,
+            lock: TransparentLock::PostQuantum {
+                format,
+                scheme,
+                commitment,
+            },
+        }
+    }
+
+    /// Returns the output's `scriptPubKey`, or `None` for a post-quantum
+    /// output.
+    #[must_use]
+    pub fn script_pub_key(&self) -> Option<&[u8]> {
+        self.lock.script_pub_key()
+    }
+
+    /// Returns the output's lock hash, the key transparent address indexes
+    /// use.
+    #[must_use]
+    pub fn lock_hash(&self) -> TransparentLockHash {
+        self.lock.lock_hash()
     }
 }
 
@@ -120,7 +256,7 @@ pub struct TransparentOutputArtifact {
     /// Raw scriptPubKey bytes.
     pub script_pub_key: Vec<u8>,
     /// Hash of the transparent output script.
-    pub address_script_hash: TransparentAddressScriptHash,
+    pub lock_hash: TransparentLockHash,
     /// Height of the block that mined the output.
     pub block_height: BlockHeight,
     /// Hash of the block that mined the output.
@@ -138,7 +274,7 @@ impl TransparentOutputArtifact {
         outpoint: TransparentOutPoint,
         value_zat: u64,
         script_pub_key: impl Into<Vec<u8>>,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         block_height: BlockHeight,
         block_hash: BlockHash,
     ) -> Self {
@@ -146,7 +282,7 @@ impl TransparentOutputArtifact {
             outpoint,
             value_zat,
             script_pub_key: script_pub_key.into(),
-            address_script_hash,
+            lock_hash,
             block_height,
             block_hash,
         }
@@ -156,10 +292,9 @@ impl TransparentOutputArtifact {
 /// Unspent transparent output projected for one transparent address.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentUnspentOutput {
-    /// Hash of the transparent output script.
-    pub address_script_hash: TransparentAddressScriptHash,
-    /// Raw `scriptPubKey` bytes for the output.
-    pub script_pub_key: Vec<u8>,
+    /// What spending the output must satisfy: a script, or a post-quantum
+    /// lock.
+    pub lock: TransparentLock,
     /// Output identity.
     pub outpoint: TransparentOutPoint,
     /// Output value in zatoshis.
@@ -171,28 +306,55 @@ pub struct TransparentUnspentOutput {
 }
 
 impl TransparentUnspentOutput {
-    /// Creates an unspent transparent output row.
+    /// Creates an unspent transparent output row locked by a script.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
         reason = "unspent transparent output rows are immutable persisted facts"
     )]
     pub fn new(
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         script_pub_key: impl Into<Vec<u8>>,
         outpoint: TransparentOutPoint,
         value_zat: u64,
         block_height: BlockHeight,
         block_hash: BlockHash,
     ) -> Self {
+        Self::with_lock(
+            TransparentLock::Script {
+                script_pub_key: script_pub_key.into(),
+                lock_hash,
+            },
+            outpoint,
+            value_zat,
+            block_height,
+            block_hash,
+        )
+    }
+
+    /// Creates an unspent transparent output row with any lock.
+    #[must_use]
+    pub const fn with_lock(
+        lock: TransparentLock,
+        outpoint: TransparentOutPoint,
+        value_zat: u64,
+        block_height: BlockHeight,
+        block_hash: BlockHash,
+    ) -> Self {
         Self {
-            address_script_hash,
-            script_pub_key: script_pub_key.into(),
+            lock,
             outpoint,
             value_zat,
             block_height,
             block_hash,
         }
+    }
+
+    /// Returns the output's lock hash, the key transparent address indexes
+    /// use.
+    #[must_use]
+    pub fn lock_hash(&self) -> TransparentLockHash {
+        self.lock.lock_hash()
     }
 }
 
@@ -222,7 +384,10 @@ pub enum TransparentOutpointSpendStatus {
     SpentBy {
         /// Transaction that spends the output.
         transaction_id: TransactionId,
-        /// Transparent input index of the spend within that transaction.
+        /// Input list of the spending input: post-quantum for a post-quantum
+        /// output, script otherwise.
+        input_kind: TransparentInputKind,
+        /// Index of the spending input within its list.
         input_index: u32,
         /// Block that mined the spending transaction.
         block: BlockId,
@@ -257,7 +422,7 @@ pub struct TransparentSpendFact {
     /// Value of the spent output in zatoshis.
     pub spent_value_zat: u64,
     /// Hash of the spent output script.
-    pub spent_address_script_hash: TransparentAddressScriptHash,
+    pub spent_output_lock_hash: TransparentLockHash,
     /// Height of the block that mined the spent output.
     pub spent_block_height: BlockHeight,
     /// Hash of the block that mined the spent output.
@@ -279,7 +444,7 @@ impl TransparentSpendFact {
         block_height: BlockHeight,
         block_hash: BlockHash,
         spent_value_zat: u64,
-        spent_address_script_hash: TransparentAddressScriptHash,
+        spent_output_lock_hash: TransparentLockHash,
         spent_block_height: BlockHeight,
         spent_block_hash: BlockHash,
     ) -> Self {
@@ -291,7 +456,7 @@ impl TransparentSpendFact {
             block_height,
             block_hash,
             spent_value_zat,
-            spent_address_script_hash,
+            spent_output_lock_hash,
             spent_block_height,
             spent_block_hash,
         }
@@ -321,7 +486,7 @@ impl TransparentSpendFact {
             block_height,
             block_hash,
             output.value_zat,
-            output.address_script_hash,
+            output.lock_hash,
             output.block_height,
             output.block_hash,
         )

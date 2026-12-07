@@ -10,7 +10,7 @@ use futures_util::TryStreamExt as _;
 use zinder_client::{
     BlockHeight, BlockId, Capability, CapabilityDescriptor, ChainIndex, CompactBlockNullifiers,
     CompactPool, CompactRangeQuery, IndexerError, Network, NetworkUpgradeActivations,
-    RemoteChainIndex, RemoteOpenOptions, StandardFee, TransactionId, TransparentAddressScriptHash,
+    RemoteChainIndex, RemoteOpenOptions, StandardFee, TransactionId, TransparentLockHash,
     TransparentOutPoint, TransparentUnspentOutput,
 };
 use zinder_core::{CompactBlockArtifact, CompactTransparentOutput};
@@ -237,7 +237,7 @@ fn with_transparent_scan_output(chain: ChainFixture) -> Result<ChainFixture> {
             script_pub_key: script_pub_key.clone(),
         });
     let output = TransparentUnspentOutput::new(
-        TransparentAddressScriptHash::from_bytes([0x51; 32]),
+        TransparentLockHash::of_script_pub_key(&script_pub_key),
         script_pub_key,
         TransparentOutPoint::new(coinbase.transaction_id, 0),
         13,
@@ -259,14 +259,14 @@ fn with_transparent_scan_output(chain: ChainFixture) -> Result<ChainFixture> {
 async fn transparent_address_batch_answers_at_one_epoch_and_deduplicates() -> Result<()> {
     let mut chain = ChainFixture::new(NETWORK).extend_blocks(2);
     let blocks = chain.blocks().to_vec();
-    let addresses = [
-        TransparentAddressScriptHash::from_bytes([0x51; 32]),
-        TransparentAddressScriptHash::from_bytes([0x52; 32]),
-    ];
-    for ((block, address), amount) in blocks.iter().zip(addresses).zip([5, 13]) {
+    let scripts = [[0x51], [0x52]];
+    let addresses = scripts.map(|script| TransparentLockHash::of_script_pub_key(&script));
+    for (((block, address), script), amount) in
+        blocks.iter().zip(addresses).zip(scripts).zip([5, 13])
+    {
         chain = chain.with_address_output_index(TransparentUnspentOutput::new(
             address,
-            vec![0x51],
+            script.to_vec(),
             TransparentOutPoint::new(TransactionId::from_bytes(address.as_bytes()), 0),
             amount,
             block.height,
@@ -307,7 +307,7 @@ async fn transparent_address_batch_answers_at_one_epoch_and_deduplicates() -> Re
     assert_eq!(
         outputs
             .iter()
-            .map(|chunk| chunk.output.address_script_hash)
+            .map(|chunk| chunk.output.lock_hash())
             .collect::<Vec<_>>(),
         [addresses[1], addresses[0]]
     );

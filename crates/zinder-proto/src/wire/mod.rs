@@ -68,7 +68,8 @@ pub use wallet::{
     compact_pool_from_message, compact_pool_message, compact_transaction_data_from_message,
     compact_transaction_data_message, decode_compact_block, decode_projected_block_nullifiers,
     encode_compact_block, mempool_entry_from_message, mempool_entry_message, outpoint_from_message,
-    outpoint_message, standard_fee_from_message, standard_fee_message,
+    outpoint_message, post_quantum_lock_message, standard_fee_from_message, standard_fee_message,
     transparent_outpoint_spend_status_entry_from_message,
-    transparent_outpoint_spend_status_entry_message,
+    transparent_outpoint_spend_status_entry_message, transparent_unspent_output_from_message,
+    transparent_unspent_output_message,
 };

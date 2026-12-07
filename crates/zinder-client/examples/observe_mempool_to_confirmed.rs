@@ -17,6 +17,10 @@
 //! confirmation as the canonical state change and discards the unconfirmed
 //! record. This mirrors the contract a wallet would implement when handing
 //! the zero-conf to one-conf transition off to its persistent store.
+//!
+//! Mempool entries list script outputs only, so the example observes pending
+//! payments to a P2PKH or P2SH address. It accepts a post-quantum lookup
+//! string, but sees its payments only once they are mined.
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -35,12 +39,11 @@ use std::env;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
 use zinder_client::{
-    ChainIndex, EventStreamStart, IndexerError, MempoolEntry, MempoolEvent, MempoolEventCursor,
-    MempoolSnapshotRequest, Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions,
-    RetryPolicy, TransactionId, TransparentAddressScriptHash,
+    ChainIndex, DecodedMempoolTransaction, EventStreamStart, IndexerError, MempoolEntry,
+    MempoolEvent, MempoolEventCursor, MempoolSnapshotRequest, Network, RemoteChainIndex,
+    RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransactionId, TransparentLockHash,
 };
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -122,14 +125,18 @@ async fn observe_once(endpoint: &str, network: Network, address: &str) -> Result
         RemoteClientOptions::default().with_read_retries(),
     )?;
 
-    let script_hash = transparent_address_script_hash(address)?;
+    let script_hash = TransparentLockHash::of_address(address, network).map_err(|error| {
+        IndexerError::InvalidRequest {
+            reason: format!("{address:?}: {error}"),
+        }
+    })?;
     let (watched, resume_cursor) = snapshot_mempool(&chain_index, script_hash, address).await?;
     subscribe_mempool_events(chain_index, watched, resume_cursor, script_hash).await
 }
 
 async fn snapshot_mempool(
     chain_index: &RemoteChainIndex,
-    script_hash: TransparentAddressScriptHash,
+    script_hash: TransparentLockHash,
     address: &str,
 ) -> Result<(HashSet<TransactionId>, Option<MempoolEventCursor>), IndexerError> {
     let mut watched = HashSet::new();
@@ -141,9 +148,10 @@ async fn snapshot_mempool(
         let page = chain_index.mempool_snapshot(request).await?;
         for entry in &page.entries {
             for output in entry
-                .transparent_outputs()
+                .decoded()
+                .map_or(&[][..], DecodedMempoolTransaction::transparent_outputs)
                 .iter()
-                .filter(|output| output.address_script_hash == script_hash)
+                .filter(|output| output.lock_hash == script_hash)
             {
                 watched.insert(entry.transaction_id());
                 println!(
@@ -167,7 +175,7 @@ async fn subscribe_mempool_events(
     chain_index: RemoteChainIndex,
     initial_watched: HashSet<TransactionId>,
     resume_cursor: Option<MempoolEventCursor>,
-    script_hash: TransparentAddressScriptHash,
+    script_hash: TransparentLockHash,
 ) -> Result<(), IndexerError> {
     let start = resume_cursor.map_or(
         EventStreamStart::EarliestRetained,
@@ -225,31 +233,11 @@ async fn subscribe_mempool_events(
     Ok(())
 }
 
-fn entry_pays_address(entry: &MempoolEntry, script_hash: TransparentAddressScriptHash) -> bool {
-    entry
-        .transparent_outputs()
-        .iter()
-        .any(|output| output.address_script_hash == script_hash)
-}
-
-fn transparent_address_script_hash(
-    address: &str,
-) -> Result<TransparentAddressScriptHash, IndexerError> {
-    use zebra_chain::transparent::Address as ZebraTransparentAddress;
-    let zebra_address =
-        address
-            .parse::<ZebraTransparentAddress>()
-            .map_err(|_| IndexerError::InvalidRequest {
-                reason: format!("transparent address {address:?} could not be parsed"),
-            })?;
-    if matches!(zebra_address, ZebraTransparentAddress::Tex { .. }) {
-        return Err(IndexerError::InvalidRequest {
-            reason: format!("transparent address {address:?} has no receivable script"),
-        });
-    }
-    let script_pub_key = zebra_address.script().as_raw_bytes().to_vec();
-    let mut hasher = Sha256::new();
-    hasher.update(&script_pub_key);
-    let digest: [u8; 32] = hasher.finalize().into();
-    Ok(TransparentAddressScriptHash::from_bytes(digest))
+fn entry_pays_address(entry: &MempoolEntry, script_hash: TransparentLockHash) -> bool {
+    entry.decoded().is_some_and(|decoded| {
+        decoded
+            .transparent_outputs()
+            .iter()
+            .any(|output| output.lock_hash == script_hash)
+    })
 }

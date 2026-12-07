@@ -19,7 +19,7 @@ use tracing::warn;
 use zinder_core::wire::{
     decode_rpc_block_hash_hex, decode_rpc_merkle_root_hex, decode_rpc_transaction_id_hex,
     decode_zinder_native_chain_name, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
-    encode_zinder_native_chain_name,
+    encode_transparent_lock_hash, encode_zinder_native_chain_name,
 };
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
@@ -30,8 +30,8 @@ use zinder_core::{
     NetworkUpgradeActivation, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
     StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentAddressBalance,
-    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
-    TransparentOutpointSpendStatus, TransparentUnspentOutput, TreeStateArtifact, TxStatus,
+    TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TreeStateArtifact, TxStatus,
 };
 use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
 use zinder_proto::wire::{
@@ -39,7 +39,7 @@ use zinder_proto::wire::{
     compact_block_from_message as compact_block_from_wire_message,
     compact_block_nullifiers_from_message, compact_pool_message, mempool_entry_from_message,
     outpoint_message, standard_fee_from_message,
-    transparent_outpoint_spend_status_entry_from_message,
+    transparent_outpoint_spend_status_entry_from_message, transparent_unspent_output_from_message,
 };
 
 use crate::error::ZINDER_ERROR_DOMAIN;
@@ -224,7 +224,7 @@ enum SlotRpcFailure {
 }
 
 struct UnspentOutputStreamFilter {
-    addresses: HashSet<TransparentAddressScriptHash>,
+    addresses: HashSet<TransparentLockHash>,
     start_height: BlockHeight,
     at_epoch_id: Option<ChainEpochId>,
 }
@@ -303,7 +303,7 @@ const HTTP2_INITIAL_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
 /// Oldest native wallet contract revision this client can safely consume.
-pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 17;
+pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 18;
 
 /// Builds the tonic [`Endpoint`] for a native `WalletQuery` endpoint, with the
 /// WAN HTTP/2 flow-control and framing settings the remote index relies on.
@@ -743,7 +743,7 @@ impl RemoteChainIndex {
                     ) {
                         Ok(None) => {}
                         Ok(Some(output)) => {
-                            if !addresses.contains(&output.output.address_script_hash)
+                            if !addresses.contains(&output.output.lock_hash())
                                 || output.output.block_height < start_height
                                 || output.output.block_height
                                     > output.chain_epoch.visible_tip_height
@@ -1427,7 +1427,7 @@ impl ChainIndex for RemoteChainIndex {
         query: TransparentAddressUnspentOutputsQuery,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
         let request = wallet::TransparentAddressUnspentOutputsRequest {
-            address: Some(address_lookup_message(query.address_script_hash)),
+            address: Some(address_lookup_message(query.lock_hash)),
             start_height: query.start_height.value(),
             at_epoch_id: query.at_epoch_id.map(ChainEpochId::value),
         };
@@ -1441,7 +1441,7 @@ impl ChainIndex for RemoteChainIndex {
             slot,
             response.into_inner(),
             UnspentOutputStreamFilter {
-                addresses: HashSet::from([query.address_script_hash]),
+                addresses: HashSet::from([query.lock_hash]),
                 start_height: query.start_height,
                 at_epoch_id: query.at_epoch_id,
             },
@@ -1450,7 +1450,7 @@ impl ChainIndex for RemoteChainIndex {
 
     async fn transparent_address_balances(
         &self,
-        addresses: &[TransparentAddressScriptHash],
+        addresses: &[TransparentLockHash],
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressBalance, IndexerError> {
         const REQUIRED: &[Capability] = &[Capability::TransparentAddressBalances];
@@ -1491,7 +1491,7 @@ impl ChainIndex for RemoteChainIndex {
 
     async fn transparent_addresses_unspent_outputs(
         &self,
-        addresses: &[TransparentAddressScriptHash],
+        addresses: &[TransparentLockHash],
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
@@ -1532,12 +1532,12 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         query: TransparentAddressTxIdsQuery,
     ) -> Result<TransparentAddressTxIdsStream, IndexerError> {
-        let address_script_hash = query.address_script_hash;
+        let lock_hash = query.lock_hash;
         let expected_epoch_id = query.at_epoch_id;
         let request = wallet::TransparentAddressTxIdsInRangeRequest {
             address: Some(wallet::AddressLookup {
-                selector: Some(wallet::address_lookup::Selector::ScriptHash(
-                    address_script_hash.as_bytes().to_vec(),
+                selector: Some(wallet::address_lookup::Selector::LockHash(
+                    encode_transparent_lock_hash(lock_hash).to_vec(),
                 )),
             }),
             start_height: query.start_height.value(),
@@ -1561,7 +1561,7 @@ impl ChainIndex for RemoteChainIndex {
         let history_stream_state = TransparentHistoryStreamState {
             expected_network,
             expected_epoch_id,
-            address_script_hash,
+            lock_hash,
             pinned_chain_epoch: None,
             header_seen: std::sync::Arc::clone(&header_seen),
             stream_failed: std::sync::Arc::clone(&stream_failed),
@@ -1775,19 +1775,19 @@ fn encode_compact_pools(pools: &[CompactPool]) -> Vec<i32> {
         .collect()
 }
 
-fn validate_address_batch(addresses: &[TransparentAddressScriptHash]) -> Result<(), IndexerError> {
+fn validate_address_batch(addresses: &[TransparentLockHash]) -> Result<(), IndexerError> {
     if (1..=MAX_TRANSPARENT_ADDRESSES_PER_BATCH).contains(&addresses.len()) {
         return Ok(());
     }
     Err(IndexerError::invalid_request(format!(
-        "addresses must contain between 1 and {MAX_TRANSPARENT_ADDRESSES_PER_BATCH} script hashes",
+        "addresses must contain between 1 and {MAX_TRANSPARENT_ADDRESSES_PER_BATCH} lock hashes",
     )))
 }
 
-fn address_lookup_message(address: TransparentAddressScriptHash) -> wallet::AddressLookup {
+fn address_lookup_message(address: TransparentLockHash) -> wallet::AddressLookup {
     wallet::AddressLookup {
-        selector: Some(wallet::address_lookup::Selector::ScriptHash(
-            address.as_bytes().to_vec(),
+        selector: Some(wallet::address_lookup::Selector::LockHash(
+            encode_transparent_lock_hash(address).to_vec(),
         )),
     }
 }
@@ -2436,7 +2436,7 @@ fn subtree_root_from_message(
 struct TransparentHistoryStreamState {
     expected_network: Network,
     expected_epoch_id: Option<ChainEpochId>,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     pinned_chain_epoch: Option<ChainEpoch>,
     header_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stream_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2510,7 +2510,7 @@ fn transparent_address_tx_ids_stream_item(
                 transaction_id_from_rpc_hex("transaction_id", &entry.transaction_id)?;
             let block_hash = block_hash_from_rpc_hex("block_hash", &entry.block_hash)?;
             let artifact = TransparentAddressTxIndexArtifact::new(
-                state.address_script_hash,
+                state.lock_hash,
                 BlockHeight::new(entry.block_height),
                 entry.tx_index_in_block,
                 transaction_id,
@@ -2561,29 +2561,8 @@ fn transparent_unspent_output_stream_item(
         }
         wallet::transparent_unspent_outputs_chunk::Body::Item(output_message) => {
             let chain_epoch = stream_item_chain_epoch(pinned_chain_epoch.as_ref())?;
-            let address_script_hash_bytes = fixed_32_bytes(
-                "transparent_unspent_output.address_script_hash",
-                output_message.address_script_hash,
-            )?;
-            let outpoint_message = output_message.outpoint.ok_or_else(|| {
-                IndexerError::malformed("transparent_unspent_output.outpoint", "field is missing")
-            })?;
-            let transaction_id = transaction_id_from_rpc_hex(
-                "transparent_unspent_output.outpoint.transaction_id",
-                &outpoint_message.transaction_id,
-            )?;
-            let block_hash = block_hash_from_rpc_hex(
-                "transparent_unspent_output.block_hash",
-                &output_message.block_hash,
-            )?;
-            let output = TransparentUnspentOutput::new(
-                TransparentAddressScriptHash::from_bytes(address_script_hash_bytes),
-                output_message.script_pub_key,
-                TransparentOutPoint::new(transaction_id, outpoint_message.output_index),
-                output_message.value_zat,
-                BlockHeight::new(output_message.block_height),
-                block_hash,
-            );
+            let output = transparent_unspent_output_from_message(output_message)
+                .map_err(wallet_decode_error_to_indexer_error)?;
             Ok(Some(TransparentUnspentOutputChunk {
                 chain_epoch,
                 output,
@@ -4239,14 +4218,14 @@ mod tests {
     }
 
     #[test]
-    fn contract_revision_seventeen_is_the_minimum() {
-        for revision in 0..17 {
+    fn contract_revision_twenty_one_is_the_minimum() {
+        for revision in 0..18 {
             assert!(matches!(
                 ensure_supported_contract_revision(revision),
                 Err(IndexerError::FailedPrecondition { .. })
             ));
         }
-        for revision in [17, 18, zinder_proto::CONTRACT_REVISION] {
+        for revision in [18, zinder_proto::CONTRACT_REVISION] {
             assert!(ensure_supported_contract_revision(revision).is_ok());
         }
     }
@@ -4892,7 +4871,7 @@ mod tests {
         let mut state = TransparentHistoryStreamState {
             expected_network: EXPECTED_NETWORK,
             expected_epoch_id: Some(ChainEpochId::new(8)),
-            address_script_hash: TransparentAddressScriptHash::from_bytes([0x51; 32]),
+            lock_hash: TransparentLockHash::from_bytes([0x51; 32]),
             pinned_chain_epoch: None,
             header_seen: Arc::clone(&header_seen),
             stream_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4922,7 +4901,7 @@ mod tests {
         let state = TransparentHistoryStreamState {
             expected_network: EXPECTED_NETWORK,
             expected_epoch_id: Some(ChainEpochId::new(8)),
-            address_script_hash: TransparentAddressScriptHash::from_bytes([0x51; 32]),
+            lock_hash: TransparentLockHash::from_bytes([0x51; 32]),
             pinned_chain_epoch: None,
             header_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4967,7 +4946,7 @@ mod tests {
         let mut state = TransparentHistoryStreamState {
             expected_network: EXPECTED_NETWORK,
             expected_epoch_id: Some(ChainEpochId::new(7)),
-            address_script_hash: TransparentAddressScriptHash::from_bytes([0x51; 32]),
+            lock_hash: TransparentLockHash::from_bytes([0x51; 32]),
             pinned_chain_epoch: None,
             header_seen: Arc::clone(&header_seen),
             stream_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),

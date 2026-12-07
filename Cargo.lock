@@ -6570,9 +6570,11 @@ name = "zinder-core"
 version = "0.35.0"
 dependencies = [
  "base16ct",
+ "bech32",
  "blake2b_simd",
  "chacha20",
  "eyre",
+ "f4jumble",
  "hex",
  "incrementalmerkletree",
  "orchard",
@@ -6580,6 +6582,7 @@ dependencies = [
  "prost",
  "rayon",
  "sapling-crypto",
+ "serde_json",
  "sha2 0.11.2",
  "thiserror 2.0.21",
  "zcash_address",

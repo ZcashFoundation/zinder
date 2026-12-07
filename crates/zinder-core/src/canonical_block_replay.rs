@@ -8,14 +8,16 @@
 use prost::Message;
 use thiserror::Error;
 
-use crate::wire::{encode_internal_block_hash, encode_internal_transaction_id};
+use crate::wire::{
+    canonical_script_digest, encode_internal_block_hash, encode_internal_transaction_id,
+};
 use crate::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
     CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
-    ConsensusBranchId, LockTime, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-    UnsupportedSection, Wtxid,
+    ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
+    TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
 };
 
 /// Version of the durable semantic replay format for [`CanonicalBlockFacts`].
@@ -28,17 +30,23 @@ use crate::{
 pub enum CanonicalBlockReplayFormatVersion {
     /// Initial fact-only protobuf payload.
     V1,
+    /// The version 1 payload plus the facts of version 7 transactions: an
+    /// explicit fee, post-quantum outputs and inputs, and lockbox deposits.
+    ///
+    /// A version 1 payload never carries them.
+    V2,
 }
 
 impl CanonicalBlockReplayFormatVersion {
     /// Format emitted by new replay encodings.
-    pub const CURRENT: Self = Self::V1;
+    pub const CURRENT: Self = Self::V2;
 
     /// Returns the stable numeric version carried by the replay envelope.
     #[must_use]
     pub const fn value(self) -> u32 {
         match self {
             Self::V1 => 1,
+            Self::V2 => 2,
         }
     }
 }
@@ -56,6 +64,7 @@ impl TryFrom<u32> for CanonicalBlockReplayFormatVersion {
     fn try_from(encoded_version: u32) -> Result<Self, Self::Error> {
         match encoded_version {
             1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
             _ => Err(UnsupportedCanonicalBlockReplayFormatVersion { encoded_version }),
         }
     }
@@ -262,28 +271,52 @@ pub enum CanonicalBlockReplayDecodeError {
     NonCanonicalEnvelope,
 }
 
+/// Canonical block facts a replay envelope refuses to hold, because
+/// [`decode_canonical_block_replay`] would refuse the envelope.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
+pub enum CanonicalBlockReplayEncodeError {
+    /// Related fields describe an impossible combination.
+    #[error("canonical block replay field {field} is inconsistent: {reason}")]
+    InconsistentField {
+        /// Stable field path identifying the invalid value.
+        field: &'static str,
+        /// Stable explanation of the violated relationship.
+        reason: &'static str,
+    },
+}
+
 /// Encodes complete canonical block facts into a versioned semantic replay envelope.
 ///
 /// `format_version` controls only the protobuf representation. The independent
 /// `reference_digest_version` controls the backend-neutral semantic digest
 /// recorded beside the payload.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`CanonicalBlockReplayEncodeError::InconsistentField`] when a
+/// transaction earlier than version 7 carries a fact only version 7 has, or
+/// when format 1 would hold version 7 facts. The decoder refuses both shapes,
+/// so the encoder never writes them.
 pub fn encode_canonical_block_replay(
     facts: &CanonicalBlockFacts,
     format_version: CanonicalBlockReplayFormatVersion,
     reference_digest_version: CanonicalBlockFactsDigestVersion,
-) -> CanonicalBlockReplayEnvelope {
+) -> Result<CanonicalBlockReplayEnvelope, CanonicalBlockReplayEncodeError> {
+    check_version_7_facts(facts, format_version).map_err(|(field, reason)| {
+        CanonicalBlockReplayEncodeError::InconsistentField { field, reason }
+    })?;
     let payload = encode_payload(facts, format_version);
     let reference_digest = facts.digest(reference_digest_version);
     let bytes = replay_envelope_record(format_version, payload, reference_digest).encode_to_vec();
-    CanonicalBlockReplayEnvelope {
+    Ok(CanonicalBlockReplayEnvelope {
         format_version,
         block_height: facts.block_header.height,
         block_hash: facts.block_header.block_hash,
         parent_hash: facts.block_header.parent_hash,
         reference_digest,
         bytes,
-    }
+    })
 }
 
 /// Decodes a replay envelope into complete, validated canonical block facts.
@@ -364,7 +397,9 @@ fn encode_payload(
     format_version: CanonicalBlockReplayFormatVersion,
 ) -> Vec<u8> {
     match format_version {
-        CanonicalBlockReplayFormatVersion::V1 => replay_v1_record(facts).encode_to_vec(),
+        CanonicalBlockReplayFormatVersion::V1 | CanonicalBlockReplayFormatVersion::V2 => {
+            replay_record(facts).encode_to_vec()
+        }
     }
 }
 
@@ -372,17 +407,55 @@ fn decode_payload(
     payload: &[u8],
     format_version: CanonicalBlockReplayFormatVersion,
 ) -> Result<CanonicalBlockFacts, CanonicalBlockReplayDecodeError> {
-    match format_version {
-        CanonicalBlockReplayFormatVersion::V1 => {
-            let record = CanonicalBlockReplayV1Record::decode(payload)
-                .map_err(|source| CanonicalBlockReplayDecodeError::InvalidPayload { source })?;
-            canonical_block_facts_from_record(record)
-        }
-    }
+    let record = CanonicalBlockReplayRecord::decode(payload)
+        .map_err(|source| CanonicalBlockReplayDecodeError::InvalidPayload { source })?;
+    let facts = canonical_block_facts_from_record(record)?;
+    check_version_7_facts(&facts, format_version).map_err(|(field, reason)| {
+        CanonicalBlockReplayDecodeError::InconsistentField { field, reason }
+    })?;
+    Ok(facts)
 }
 
-fn replay_v1_record(facts: &CanonicalBlockFacts) -> CanonicalBlockReplayV1Record {
-    CanonicalBlockReplayV1Record {
+/// Checks the rule the encoder and the decoder share: only a version 7
+/// transaction carries version 7 facts, and only format 2 holds them.
+/// Returns the field and reason of a violation.
+fn check_version_7_facts(
+    facts: &CanonicalBlockFacts,
+    format_version: CanonicalBlockReplayFormatVersion,
+) -> Result<(), (&'static str, &'static str)> {
+    for transaction in &facts.transactions {
+        let is_version_7 = transaction.public_facts.version == TransactionVersion::V7;
+        if !is_version_7 && carries_version_7_only_facts(transaction) {
+            return Err((
+                "payload.transactions",
+                "a transaction earlier than version 7 carries version 7 facts",
+            ));
+        }
+        if is_version_7 && format_version == CanonicalBlockReplayFormatVersion::V1 {
+            return Err((
+                "payload.transactions",
+                "a format 1 payload carries version 7 transaction facts",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns whether the transaction carries a fact only a version 7
+/// transaction has: a stated fee, a post-quantum input or output, or a
+/// lockbox deposit.
+fn carries_version_7_only_facts(transaction: &CanonicalTransactionFacts) -> bool {
+    transaction.public_facts.explicit_fee_zat.is_some()
+        || !transaction.post_quantum_inputs.is_empty()
+        || !transaction.lockbox_deposits.is_empty()
+        || transaction
+            .transparent_outputs
+            .iter()
+            .any(|output| matches!(output.lock, TransparentLock::PostQuantum { .. }))
+}
+
+fn replay_record(facts: &CanonicalBlockFacts) -> CanonicalBlockReplayRecord {
+    CanonicalBlockReplayRecord {
         block_header: Some(block_header_record(&facts.block_header)),
         transactions: facts
             .transactions
@@ -394,7 +467,7 @@ fn replay_v1_record(facts: &CanonicalBlockFacts) -> CanonicalBlockReplayV1Record
 }
 
 fn canonical_block_facts_from_record(
-    record: CanonicalBlockReplayV1Record,
+    record: CanonicalBlockReplayRecord,
 ) -> Result<CanonicalBlockFacts, CanonicalBlockReplayDecodeError> {
     let block_header = required(record.block_header, "payload.block_header")?;
     Ok(CanonicalBlockFacts {
@@ -473,6 +546,20 @@ fn canonical_transaction_record(facts: &CanonicalTransactionFacts) -> CanonicalT
             .map(transparent_output_record)
             .collect(),
         serialized_bytes_digest: facts.serialized_bytes_digest.as_bytes().to_vec(),
+        post_quantum_inputs: facts
+            .post_quantum_inputs
+            .iter()
+            .copied()
+            .map(transparent_input_record)
+            .collect(),
+        lockbox_deposits: facts
+            .lockbox_deposits
+            .iter()
+            .map(|deposit| LockboxDepositRecord {
+                lockbox_id: deposit.lockbox_id,
+                amount_zat: deposit.amount_zat,
+            })
+            .collect(),
     }
 }
 
@@ -502,6 +589,16 @@ fn canonical_transaction_from_record(
             .into_iter()
             .map(transparent_output_from_record)
             .collect::<Result<Vec<_>, _>>()?,
+        post_quantum_inputs: record
+            .post_quantum_inputs
+            .into_iter()
+            .map(transparent_input_from_record)
+            .collect::<Result<Vec<_>, _>>()?,
+        lockbox_deposits: record
+            .lockbox_deposits
+            .into_iter()
+            .map(|deposit| LockboxDeposit::new(deposit.lockbox_id, deposit.amount_zat))
+            .collect(),
     })
 }
 
@@ -527,6 +624,7 @@ fn transaction_public_facts_record(facts: &TransactionPublicFacts) -> Transactio
             .copied()
             .map(unsupported_section_id)
             .collect(),
+        explicit_fee_zat: facts.explicit_fee_zat,
     }
 }
 
@@ -580,6 +678,7 @@ fn transaction_public_facts_from_record(
             .into_iter()
             .map(unsupported_section_from_id)
             .collect::<Result<Vec<_>, _>>()?,
+        explicit_fee_zat: record.explicit_fee_zat,
     })
 }
 
@@ -590,6 +689,7 @@ const TRANSACTION_VERSION_V4: u32 = 4;
 const TRANSACTION_VERSION_V5: u32 = 5;
 const TRANSACTION_VERSION_V6: u32 = 6;
 const TRANSACTION_VERSION_UNSUPPORTED: u32 = 7;
+const TRANSACTION_VERSION_V7: u32 = 8;
 
 const fn transaction_version_record(version: TransactionVersion) -> TransactionVersionRecord {
     match version {
@@ -623,6 +723,11 @@ const fn transaction_version_record(version: TransactionVersion) -> TransactionV
             effective_version: 6,
             version_group_id: None,
         },
+        TransactionVersion::V7 => TransactionVersionRecord {
+            kind: TRANSACTION_VERSION_V7,
+            effective_version: 7,
+            version_group_id: None,
+        },
         TransactionVersion::Unsupported {
             effective_version,
             version_group_id,
@@ -644,6 +749,7 @@ fn transaction_version_from_record(
         TRANSACTION_VERSION_V4 => supported_transaction_version(record, 4, TransactionVersion::V4),
         TRANSACTION_VERSION_V5 => supported_transaction_version(record, 5, TransactionVersion::V5),
         TRANSACTION_VERSION_V6 => supported_transaction_version(record, 6, TransactionVersion::V6),
+        TRANSACTION_VERSION_V7 => supported_transaction_version(record, 7, TransactionVersion::V7),
         TRANSACTION_VERSION_UNSUPPORTED => Ok(TransactionVersion::Unsupported {
             effective_version: record.effective_version,
             version_group_id: record.version_group_id,
@@ -854,26 +960,78 @@ fn transparent_input_from_record(
 }
 
 fn transparent_output_record(output: &TransparentOutputFact) -> TransparentOutputRecord {
-    TransparentOutputRecord {
-        output_index: output.output_index,
-        value_zat: output.value_zat,
-        script_pub_key: output.script_pub_key.clone(),
-        address_script_hash: output.address_script_hash.as_bytes().to_vec(),
+    match &output.lock {
+        TransparentLock::Script { script_pub_key, .. } => TransparentOutputRecord {
+            output_index: output.output_index,
+            value_zat: output.value_zat,
+            script_pub_key: script_pub_key.clone(),
+            script_digest: canonical_script_digest(script_pub_key).to_vec(),
+            post_quantum_lock: None,
+        },
+        TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        } => TransparentOutputRecord {
+            output_index: output.output_index,
+            value_zat: output.value_zat,
+            script_pub_key: Vec::new(),
+            script_digest: Vec::new(),
+            post_quantum_lock: Some(PostQuantumLockRecord {
+                format: u32::from(*format),
+                scheme: u32::from(*scheme),
+                commitment: commitment.to_vec(),
+            }),
+        },
     }
 }
 
 fn transparent_output_from_record(
     record: TransparentOutputRecord,
 ) -> Result<TransparentOutputFact, CanonicalBlockReplayDecodeError> {
-    Ok(TransparentOutputFact::new(
+    let Some(lock) = record.post_quantum_lock else {
+        // The stored script digest is a format field, not an index key: the
+        // lock hash is derived from the script.
+        let _: [u8; 32] = fixed_bytes(
+            &record.script_digest,
+            "payload.transactions.transparent_outputs.script_digest",
+        )?;
+        return Ok(TransparentOutputFact {
+            output_index: record.output_index,
+            value_zat: record.value_zat,
+            lock: TransparentLock::script(record.script_pub_key),
+        });
+    };
+    if !record.script_pub_key.is_empty() || !record.script_digest.is_empty() {
+        return Err(CanonicalBlockReplayDecodeError::InconsistentField {
+            field: "payload.transactions.transparent_outputs.post_quantum_lock",
+            reason: "a post-quantum output carries no script fields",
+        });
+    }
+    Ok(TransparentOutputFact::post_quantum(
         record.output_index,
         record.value_zat,
-        record.script_pub_key,
-        TransparentAddressScriptHash::from_bytes(fixed_bytes(
-            &record.address_script_hash,
-            "payload.transactions.transparent_outputs.address_script_hash",
-        )?),
+        narrow_u8(
+            lock.format,
+            "payload.transactions.transparent_outputs.post_quantum_lock.format",
+        )?,
+        narrow_u8(
+            lock.scheme,
+            "payload.transactions.transparent_outputs.post_quantum_lock.scheme",
+        )?,
+        fixed_bytes(
+            &lock.commitment,
+            "payload.transactions.transparent_outputs.post_quantum_lock.commitment",
+        )?,
     ))
+}
+
+fn narrow_u8(wide: u32, field: &'static str) -> Result<u8, CanonicalBlockReplayDecodeError> {
+    u8::try_from(wide).map_err(|_| CanonicalBlockReplayDecodeError::NumericOutOfRange {
+        field,
+        encoded_value: u64::from(wide),
+        target: "u8",
+    })
 }
 
 fn required<T>(
@@ -907,7 +1065,7 @@ struct CanonicalBlockReplayEnvelopeRecord {
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct CanonicalBlockReplayV1Record {
+struct CanonicalBlockReplayRecord {
     #[prost(message, optional, tag = "1")]
     block_header: Option<BlockHeaderRecord>,
     #[prost(message, repeated, tag = "2")]
@@ -952,6 +1110,18 @@ struct CanonicalTransactionRecord {
     transparent_outputs: Vec<TransparentOutputRecord>,
     #[prost(bytes = "vec", tag = "5")]
     serialized_bytes_digest: Vec<u8>,
+    #[prost(message, repeated, tag = "6")]
+    post_quantum_inputs: Vec<TransparentInputRecord>,
+    #[prost(message, repeated, tag = "7")]
+    lockbox_deposits: Vec<LockboxDepositRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct LockboxDepositRecord {
+    #[prost(uint32, tag = "1")]
+    lockbox_id: u32,
+    #[prost(uint64, tag = "2")]
+    amount_zat: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -986,6 +1156,8 @@ struct TransactionPublicFactsRecord {
     is_coinbase: bool,
     #[prost(uint32, repeated, tag = "15")]
     unsupported_sections: Vec<u32>,
+    #[prost(uint64, optional, tag = "16")]
+    explicit_fee_zat: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Message)]
@@ -1069,7 +1241,19 @@ struct TransparentOutputRecord {
     #[prost(bytes = "vec", tag = "3")]
     script_pub_key: Vec<u8>,
     #[prost(bytes = "vec", tag = "4")]
-    address_script_hash: Vec<u8>,
+    script_digest: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    post_quantum_lock: Option<PostQuantumLockRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PostQuantumLockRecord {
+    #[prost(uint32, tag = "1")]
+    format: u32,
+    #[prost(uint32, tag = "2")]
+    scheme: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    commitment: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -1079,18 +1263,18 @@ mod tests {
     use sha2::{Digest as _, Sha256};
 
     use super::{
-        CanonicalBlockReplayDecodeError, CanonicalBlockReplayEnvelopeRecord,
-        CanonicalBlockReplayFormatVersion, CanonicalBlockReplayV1Record,
-        ValidatedCanonicalBlockReplay, decode_canonical_block_replay,
+        CanonicalBlockReplayDecodeError, CanonicalBlockReplayEncodeError,
+        CanonicalBlockReplayEnvelopeRecord, CanonicalBlockReplayFormatVersion,
+        CanonicalBlockReplayRecord, ValidatedCanonicalBlockReplay, decode_canonical_block_replay,
         encode_canonical_block_replay,
     };
     use crate::{
         AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts, ConsensusBranchId, LockTime,
-        PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
-        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-        TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint,
-        TransparentOutputFact, UnsupportedSection, Wtxid,
+        LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+        TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
+        TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
+        UnsupportedSection, Wtxid,
     };
 
     #[test]
@@ -1100,12 +1284,12 @@ mod tests {
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::CURRENT,
-        );
+        )?;
         let replay = decode_canonical_block_replay(encoding.as_bytes())?;
 
         assert_eq!(
             encoding.format_version(),
-            CanonicalBlockReplayFormatVersion::V1
+            CanonicalBlockReplayFormatVersion::V2
         );
         assert_eq!(replay.format_version(), encoding.format_version());
         assert_eq!(replay.reference_digest(), encoding.reference_digest());
@@ -1115,7 +1299,7 @@ mod tests {
             replay.facts(),
             replay.format_version(),
             replay.reference_digest().version(),
-        );
+        )?;
         assert_eq!(reencoded, encoding);
         assert_eq!(replay.into_facts(), facts);
         Ok(())
@@ -1128,7 +1312,7 @@ mod tests {
             &facts,
             CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::V1,
-        );
+        )?;
 
         assert_eq!(encoding.block_height(), facts.block_header.height);
         assert_eq!(encoding.block_hash(), facts.block_header.block_hash);
@@ -1142,8 +1326,8 @@ mod tests {
     }
 
     #[test]
-    fn replay_v1_encoding_matches_its_golden_digest() {
-        let encoding = encoded_replay();
+    fn replay_v1_encoding_matches_its_golden_digest() -> Result<()> {
+        let encoding = encoded_replay()?;
         let actual_digest: [u8; 32] = Sha256::digest(encoding.as_bytes()).into();
 
         // This digest is the durable V1 byte contract. A semantic or wire
@@ -1151,20 +1335,21 @@ mod tests {
         assert_eq!(
             actual_digest,
             [
-                251, 106, 111, 219, 199, 45, 93, 29, 17, 92, 252, 135, 80, 43, 109, 39, 118, 117,
-                118, 158, 235, 74, 30, 229, 78, 251, 238, 132, 172, 7, 41, 163,
+                55, 49, 240, 201, 216, 130, 48, 9, 248, 65, 39, 226, 208, 214, 104, 109, 57, 242,
+                130, 77, 131, 102, 81, 211, 83, 188, 0, 195, 52, 61, 76, 31,
             ]
         );
+        Ok(())
     }
 
     #[test]
-    fn from_authenticated_facts_matches_decoded_replay() {
+    fn from_authenticated_facts_matches_decoded_replay() -> Result<()> {
         let facts = rich_block_facts();
         let encoding = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::V1,
-        );
+        )?;
         let direct = ValidatedCanonicalBlockReplay::from_authenticated_facts(
             facts.clone(),
             CanonicalBlockReplayFormatVersion::V1,
@@ -1176,6 +1361,7 @@ mod tests {
         );
         assert_eq!(direct.reference_digest(), encoding.reference_digest());
         assert_eq!(direct.facts(), &facts);
+        Ok(())
     }
 
     #[test]
@@ -1241,7 +1427,7 @@ mod tests {
             &facts,
             CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::V1,
-        );
+        )?;
         let replay = decode_canonical_block_replay(encoding.as_bytes())?;
 
         assert_eq!(replay.into_facts(), facts);
@@ -1254,9 +1440,189 @@ mod tests {
             CanonicalBlockReplayFormatVersion::try_from(1),
             Ok(CanonicalBlockReplayFormatVersion::V1)
         );
+        assert_eq!(
+            CanonicalBlockReplayFormatVersion::try_from(2),
+            Ok(CanonicalBlockReplayFormatVersion::V2)
+        );
         assert!(CanonicalBlockReplayFormatVersion::try_from(0).is_err());
-        assert!(CanonicalBlockReplayFormatVersion::try_from(2).is_err());
         assert!(CanonicalBlockReplayFormatVersion::try_from(3).is_err());
+    }
+
+    #[test]
+    fn format_2_payload_of_earlier_transactions_keeps_the_format_1_bytes() -> Result<()> {
+        let facts = rich_block_facts();
+        let payload = |format_version| -> Result<Vec<u8>> {
+            let encoding = encode_canonical_block_replay(
+                &facts,
+                format_version,
+                CanonicalBlockFactsDigestVersion::V1,
+            )?;
+            Ok(CanonicalBlockReplayEnvelopeRecord::decode(encoding.as_bytes())?.payload)
+        };
+
+        assert_eq!(
+            payload(CanonicalBlockReplayFormatVersion::V2)?,
+            payload(CanonicalBlockReplayFormatVersion::V1)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn format_2_round_trips_version_7_facts() -> Result<()> {
+        let facts = version_7_block_facts();
+        let encoding = encode_canonical_block_replay(
+            &facts,
+            CanonicalBlockReplayFormatVersion::V2,
+            CanonicalBlockFactsDigestVersion::V1,
+        )?;
+        let replay = decode_canonical_block_replay(encoding.as_bytes())?;
+
+        assert_eq!(replay.reference_digest(), encoding.reference_digest());
+        assert_eq!(replay.into_facts(), facts);
+        Ok(())
+    }
+
+    #[test]
+    fn format_1_payload_carrying_version_7_facts_is_refused() -> Result<()> {
+        let facts = version_7_block_facts();
+        assert!(matches!(
+            encode_canonical_block_replay(
+                &facts,
+                CanonicalBlockReplayFormatVersion::V1,
+                CanonicalBlockFactsDigestVersion::V1,
+            ),
+            Err(CanonicalBlockReplayEncodeError::InconsistentField {
+                field: "payload.transactions",
+                reason: "a format 1 payload carries version 7 transaction facts",
+            })
+        ));
+
+        // The format 2 bytes, labelled format 1.
+        let encoding = encode_canonical_block_replay(
+            &facts,
+            CanonicalBlockReplayFormatVersion::V2,
+            CanonicalBlockFactsDigestVersion::V1,
+        )?;
+        let mut envelope = CanonicalBlockReplayEnvelopeRecord::decode(encoding.as_bytes())?;
+        envelope.format_version = CanonicalBlockReplayFormatVersion::V1.value();
+        assert!(matches!(
+            decode_canonical_block_replay(&envelope.encode_to_vec()),
+            Err(CanonicalBlockReplayDecodeError::InconsistentField {
+                field: "payload.transactions",
+                reason: "a format 1 payload carries version 7 transaction facts",
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn version_7_facts_on_an_earlier_transaction_are_refused_both_ways() -> Result<()> {
+        let mut earlier = version_7_block_facts();
+        for transaction in &mut earlier.transactions {
+            transaction.public_facts.version = TransactionVersion::V5;
+            transaction.public_facts.consensus_branch_id =
+                Some(ConsensusBranchId::new(0xC2D6_D0B4));
+        }
+        assert!(matches!(
+            encode_canonical_block_replay(
+                &earlier,
+                CanonicalBlockReplayFormatVersion::V2,
+                CanonicalBlockFactsDigestVersion::V1,
+            ),
+            Err(CanonicalBlockReplayEncodeError::InconsistentField {
+                field: "payload.transactions",
+                reason: "a transaction earlier than version 7 carries version 7 facts",
+            })
+        ));
+
+        // Each version 7 fact, added alone to a version 5 payload record.
+        let edits: [fn(&mut super::CanonicalTransactionRecord); 4] = [
+            |record| {
+                if let Some(public_facts) = record.public_facts.as_mut() {
+                    public_facts.explicit_fee_zat = Some(1);
+                }
+            },
+            |record| {
+                record.post_quantum_inputs =
+                    vec![super::transparent_input_record(TransparentInputFact::new(
+                        0,
+                        TransparentOutPoint::new(TransactionId::from_bytes([0x99; 32]), 1),
+                    ))];
+            },
+            |record| {
+                record.lockbox_deposits = vec![super::LockboxDepositRecord {
+                    lockbox_id: 0,
+                    amount_zat: 1,
+                }];
+            },
+            |record| {
+                if let Some(output) = record.transparent_outputs.first_mut() {
+                    *output =
+                        super::transparent_output_record(&TransparentOutputFact::post_quantum(
+                            output.output_index,
+                            output.value_zat,
+                            1,
+                            1,
+                            [0x5a; 32],
+                        ));
+                }
+            },
+        ];
+        for edit in edits {
+            let mut envelope = encoded_envelope()?;
+            let mut payload = CanonicalBlockReplayRecord::decode(envelope.payload.as_slice())?;
+            let first_transaction = payload
+                .transactions
+                .first_mut()
+                .ok_or_else(|| eyre!("test replay payload unexpectedly omitted transactions"))?;
+            edit(first_transaction);
+            envelope.payload = payload.encode_to_vec();
+            assert!(matches!(
+                decode_canonical_block_replay(&envelope.encode_to_vec()),
+                Err(CanonicalBlockReplayDecodeError::InconsistentField {
+                    field: "payload.transactions",
+                    reason: "a transaction earlier than version 7 carries version 7 facts",
+                })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn version_7_facts_change_the_reference_digest() {
+        let legacy = rich_block_facts();
+        let mut lockbox_only = legacy.clone();
+        if let Some(transaction) = lockbox_only.transactions.first_mut() {
+            transaction.lockbox_deposits = vec![LockboxDeposit::new(0, 12_720)];
+        }
+
+        assert_ne!(
+            lockbox_only.digest(CanonicalBlockFactsDigestVersion::V1),
+            legacy.digest(CanonicalBlockFactsDigestVersion::V1)
+        );
+    }
+
+    fn version_7_block_facts() -> CanonicalBlockFacts {
+        let mut facts = rich_block_facts();
+        for transaction in &mut facts.transactions {
+            transaction.public_facts.version = TransactionVersion::V7;
+            transaction.public_facts.consensus_branch_id =
+                Some(ConsensusBranchId::new(0x42E1_3092));
+        }
+        if let Some(transaction) = facts.transactions.first_mut() {
+            transaction.public_facts.explicit_fee_zat = Some(21_200);
+            transaction
+                .transparent_outputs
+                .push(TransparentOutputFact::post_quantum(
+                    9, 9_000, 1, 1, [0x5a; 32],
+                ));
+            transaction.post_quantum_inputs = vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::new(TransactionId::from_bytes([0x99; 32]), 1),
+            )];
+            transaction.lockbox_deposits = vec![LockboxDeposit::new(0, 12_720)];
+        }
+        facts
     }
 
     #[test]
@@ -1324,8 +1690,8 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_noncanonical_envelope_with_unknown_fields() {
-        let encoding = encoded_replay();
+    fn decode_rejects_noncanonical_envelope_with_unknown_fields() -> Result<()> {
+        let encoding = encoded_replay()?;
         let mut bytes = encoding.into_bytes();
         // Unknown field 100, wire type varint, value 1.
         bytes.extend_from_slice(&[0xa0, 0x06, 0x01]);
@@ -1334,6 +1700,7 @@ mod tests {
             decode_canonical_block_replay(&bytes),
             Err(CanonicalBlockReplayDecodeError::NonCanonicalEnvelope)
         ));
+        Ok(())
     }
 
     #[test]
@@ -1355,7 +1722,7 @@ mod tests {
     #[test]
     fn decode_rejects_tampered_canonical_fact_payload() -> Result<()> {
         let mut envelope = encoded_envelope()?;
-        let mut payload = CanonicalBlockReplayV1Record::decode(envelope.payload.as_slice())?;
+        let mut payload = CanonicalBlockReplayRecord::decode(envelope.payload.as_slice())?;
         let header = payload
             .block_header
             .as_mut()
@@ -1373,7 +1740,7 @@ mod tests {
     #[test]
     fn decode_rejects_invalid_fixed_width_fact() -> Result<()> {
         let mut envelope = encoded_envelope()?;
-        let mut payload = CanonicalBlockReplayV1Record::decode(envelope.payload.as_slice())?;
+        let mut payload = CanonicalBlockReplayRecord::decode(envelope.payload.as_slice())?;
         let header = payload
             .block_header
             .as_mut()
@@ -1395,7 +1762,7 @@ mod tests {
     #[test]
     fn decode_rejects_unknown_nested_discriminant() -> Result<()> {
         let mut envelope = encoded_envelope()?;
-        let mut payload = CanonicalBlockReplayV1Record::decode(envelope.payload.as_slice())?;
+        let mut payload = CanonicalBlockReplayRecord::decode(envelope.payload.as_slice())?;
         let first_transaction = payload
             .transactions
             .first_mut()
@@ -1417,17 +1784,17 @@ mod tests {
         Ok(())
     }
 
-    fn encoded_replay() -> super::CanonicalBlockReplayEnvelope {
-        encode_canonical_block_replay(
+    fn encoded_replay() -> Result<super::CanonicalBlockReplayEnvelope> {
+        Ok(encode_canonical_block_replay(
             &rich_block_facts(),
             CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::V1,
-        )
+        )?)
     }
 
     fn encoded_envelope() -> Result<CanonicalBlockReplayEnvelopeRecord> {
         Ok(CanonicalBlockReplayEnvelopeRecord::decode(
-            encoded_replay().as_bytes(),
+            encoded_replay()?.as_bytes(),
         )?)
     }
 
@@ -1470,19 +1837,11 @@ mod tests {
                 TransparentInputFact::new(9, TransparentOutPoint::COINBASE_SENTINEL),
             ],
             transparent_outputs: vec![
-                TransparentOutputFact::new(
-                    0,
-                    0,
-                    Vec::new(),
-                    TransparentAddressScriptHash::from_bytes([0x72; 32]),
-                ),
-                TransparentOutputFact::new(
-                    u32::MAX,
-                    u64::MAX,
-                    [0x51, 0x21, 0x02],
-                    TransparentAddressScriptHash::from_bytes([0x73; 32]),
-                ),
+                TransparentOutputFact::script(0, 0, Vec::new()),
+                TransparentOutputFact::script(u32::MAX, u64::MAX, [0x51, 0x21, 0x02]),
             ],
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 
@@ -1514,6 +1873,7 @@ mod tests {
                 UnsupportedSection::FutureVersionHeader,
                 UnsupportedSection::FutureShieldedProtocol,
             ],
+            explicit_fee_zat: None,
         }
     }
 
@@ -1538,6 +1898,7 @@ mod tests {
                 privacy_shape: PrivacyShape::Unclassified,
                 is_coinbase: true,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 b"sparse transaction",
@@ -1545,6 +1906,8 @@ mod tests {
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 
@@ -1572,11 +1935,14 @@ mod tests {
                 privacy_shape,
                 is_coinbase: false,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[marker]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 }
