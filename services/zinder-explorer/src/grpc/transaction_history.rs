@@ -19,7 +19,7 @@ use zinder_core::wire::{
     decode_height_key_descending, decode_in_block_position, decode_rpc_block_hash_hex,
     decode_rpc_transaction_id_hex, encode_internal_transaction_id, encode_rpc_block_hash_hex,
 };
-use zinder_core::{BlockHash, BlockHeight, ChainEpochId, PrivacyShape, TransactionId};
+use zinder_core::{BlockHash, BlockHeight, ChainEpochId, TransactionId};
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V2;
 use zinder_proto::v1::explorer::{
     ShieldedProtocol, TransactionFeesRecord, TransactionHistoryCountScope,
@@ -29,7 +29,6 @@ use zinder_proto::v1::explorer::{
     transaction_history_request,
 };
 use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
-use zinder_proto::wire::decode_privacy_shape;
 use zinder_runtime::AuthenticatedChannel;
 use zinder_store::chain_epoch_from_message;
 
@@ -1101,19 +1100,14 @@ fn full_history_coverage(materialized_view_state: MaterializedViewState) -> bool
 ///
 /// Coinbase rows are skipped (no fee record exists). Missing fee records leave
 /// `paid_fee_zat` unset; that is the explicit "not available" signal.
-fn join_projected_paid_fees(
+pub(super) fn join_projected_paid_fees(
     snapshot: &MaterializedViewStoreReadSnapshot<'_>,
     entries: &mut [TransactionHistoryEntry],
 ) -> Result<(), Status> {
-    let lookup_targets: Vec<(TransactionId, PrivacyShape)> = entries
+    let lookup_targets: Vec<TransactionId> = entries
         .iter()
         .filter(|entry| !entry.is_coinbase)
-        .map(|entry| {
-            let privacy_shape =
-                decode_privacy_shape(entry.privacy_shape).unwrap_or(PrivacyShape::Unclassified);
-            decode_rpc_transaction_id_hex(&entry.transaction_id)
-                .map(|transaction_id| (transaction_id, privacy_shape))
-        })
+        .map(|entry| decode_rpc_transaction_id_hex(&entry.transaction_id))
         .collect::<Result<_, _>>()
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     if lookup_targets.is_empty() {
@@ -1121,20 +1115,16 @@ fn join_projected_paid_fees(
     }
     let keys: Vec<_> = lookup_targets
         .iter()
-        .map(|(transaction_id, _)| encode_internal_transaction_id(*transaction_id))
+        .map(|transaction_id| encode_internal_transaction_id(*transaction_id))
         .collect();
     let values = snapshot
         .multi_get_consumer(TRANSACTION_FEES_COLUMN_FAMILY, &keys)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let mut records = HashMap::with_capacity(values.len());
-    for ((transaction_id, privacy_shape), maybe_bytes) in lookup_targets.iter().copied().zip(values)
-    {
+    for (transaction_id, maybe_bytes) in lookup_targets.iter().copied().zip(values) {
         if let Some(bytes) = maybe_bytes
-            && let Ok(mut record) = TransactionFeesRecord::decode(bytes.as_slice())
+            && let Ok(record) = TransactionFeesRecord::decode(bytes.as_slice())
         {
-            if privacy_shape != PrivacyShape::TransparentOnly {
-                record.paid_fee_zat = None;
-            }
             records.insert(transaction_id, record);
         }
     }

@@ -26,7 +26,6 @@ tonic = { workspace = true, features = ["server", "transport"] }
 tonic-reflection.workspace = true
 tonic-types.workspace = true
 tracing.workspace = true
-zebra-chain.workspace = true
 zinder-core.workspace = true
 zinder-materialized-views.workspace = true
 zinder-postgres.workspace = true
@@ -52,6 +51,7 @@ tokio-stream.workspace = true
 tonic = { workspace = true, features = ["transport"] }
 tonic-health.workspace = true
 tracing.workspace = true
+zebra-chain.workspace = true
 zinder-ingest.workspace = true
 zinder-materializer.workspace = true
 zinder-testkit.workspace = true

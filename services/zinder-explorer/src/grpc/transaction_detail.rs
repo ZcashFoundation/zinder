@@ -19,6 +19,7 @@ use zinder_core::{
         decode_rpc_transaction_id_hex, encode_branch_id_hex, encode_rpc_auth_digest_hex,
         encode_rpc_transaction_id_hex, encode_rpc_wtxid_hex,
     },
+    zip317_conventional_fee_zat,
 };
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_DETAIL_V5;
 use zinder_proto::wire::{TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, encode_privacy_shape};
@@ -30,11 +31,12 @@ use zinder_materialized_views::{
 };
 use zinder_proto::v1::{
     explorer::{
-        LockTime as WireLockTime, LockTimeUnlocked, TransactionComponentCounts,
-        TransactionDetailRequest, TransactionDetailResponse, TransactionFeesRecord,
-        TransactionPublicFacts as WireFacts, TransactionVersion as WireVersion,
-        TransactionVersionKind, TransparentOutput as WireTransparentOutput, UnavailableField,
-        UnavailableReason, lock_time as wire_lock_time,
+        LockTime as WireLockTime, LockTimeUnlocked, PostQuantumInput, PostQuantumOutput,
+        TransactionComponentCounts, TransactionDetailRequest, TransactionDetailResponse,
+        TransactionFeesRecord, TransactionPublicFacts as WireFacts,
+        TransactionVersion as WireVersion, TransactionVersionKind,
+        TransparentOutput as WireTransparentOutput, UnavailableField, UnavailableReason,
+        lock_time as wire_lock_time,
     },
     wallet::{
         self, TransactionLocation as WireTransactionLocation,
@@ -51,6 +53,8 @@ use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
     withhold_view_freshness,
 };
+use super::mempool::{next_block_height, pending_paid_fee_zat};
+use super::post_quantum_parts::{encode_post_quantum_inputs, encode_post_quantum_outputs};
 use super::transparent_input::encode_unresolved_transparent_inputs;
 
 /// Read backends the `TransactionDetail` handler needs from the adapter.
@@ -140,8 +144,13 @@ fn transaction_detail_response(
     location: wire_location::Location,
 ) -> Result<TransactionDetailResponse, Status> {
     let is_mined = matches!(location, wire_location::Location::Mined(_));
-    let transaction =
-        resolve_facts_and_location(network_upgrade_activations, transaction_id, location)?;
+    let next_block_height = next_block_height(&chain_epoch);
+    let transaction = resolve_facts_and_location(
+        network_upgrade_activations,
+        transaction_id,
+        location,
+        next_block_height,
+    )?;
 
     let fees = resolve_fee_record(materialized_view_store, &transaction)?;
     let transparent_rows = resolve_transparent_rows(
@@ -161,8 +170,21 @@ fn transaction_detail_response(
             .unavailable
             .push(transparent_output_spend_status_unavailable());
     }
-    let (paid_fee_zat, prevout_resolution_status) = fees.as_ref().map_or((None, 0), |record| {
-        (record.paid_fee_zat, record.prevout_resolution_status)
+    let stated_fee_zat = stated_paid_fee_zat(&transaction.facts);
+    let (paid_fee_zat, prevout_resolution_status) = match fees.as_ref() {
+        Some(record) => (
+            stated_fee_zat.or(record.paid_fee_zat),
+            record.prevout_resolution_status,
+        ),
+        None if is_mined => (stated_fee_zat, 0),
+        None => (pending_paid_fee_zat(&transaction.fact_set), 0),
+    };
+    let zip317_conventional_fee_zat = transaction.fee_height.and_then(|fee_height| {
+        zip317_conventional_fee_zat(
+            &transaction.facts,
+            network_upgrade_activations.network(),
+            fee_height,
+        )
     });
     Ok(TransactionDetailResponse {
         freshness: Some(freshness),
@@ -175,9 +197,31 @@ fn transaction_detail_response(
         intrinsic_value_balances: is_mined.then(|| {
             encode_intrinsic_value_balances(transaction.fact_set.intrinsic_value_balances)
         }),
-        post_quantum_inputs: Vec::new(),
-        post_quantum_outputs: Vec::new(),
-        zip317_conventional_fee_zat: None,
+        zip317_conventional_fee_zat,
+        post_quantum_inputs: transparent_rows.post_quantum_inputs,
+        post_quantum_outputs: transparent_rows.post_quantum_outputs,
+    })
+}
+
+/// Returns the fee a version 7 transaction states.
+///
+/// The fee is part of the transaction's own bytes, so a mined transaction
+/// reports it whether or not the fee view has a record for it.
+fn stated_paid_fee_zat(facts: &CoreFacts) -> Option<u64> {
+    (facts.version == CoreTransactionVersion::V7 && !facts.is_coinbase)
+        .then_some(facts.explicit_fee_zat)
+        .flatten()
+}
+
+/// Returns whether `facts` describe a version 7 transaction that is not a
+/// coinbase, whose paid fee is the fee it states rather than a view part.
+fn wire_facts_state_the_fee(facts: Option<&WireFacts>) -> bool {
+    facts.is_some_and(|facts| {
+        !facts.is_coinbase
+            && facts
+                .version
+                .as_ref()
+                .is_some_and(|version| version.kind == TransactionVersionKind::V7 as i32)
     })
 }
 
@@ -185,11 +229,16 @@ struct ResolvedTransactionDetail {
     facts: CoreFacts,
     location: WireTransactionLocation,
     fact_set: TransactionPublicFactSet,
+    /// Height whose ZIP 317 marginal fee prices the transaction: its block
+    /// height when mined, the next block height when pending.
+    fee_height: Option<BlockHeight>,
 }
 
 struct ResolvedTransparentRows {
     inputs: Vec<zinder_proto::v1::explorer::TransparentInput>,
     outputs: Vec<WireTransparentOutput>,
+    post_quantum_inputs: Vec<PostQuantumInput>,
+    post_quantum_outputs: Vec<PostQuantumOutput>,
     /// `false` when the outputs' `spent_by` relations are unknown rather than
     /// absent because unspent.
     output_spends_known: bool,
@@ -210,14 +259,29 @@ fn resolve_transparent_rows(
     let output_spends =
         resolve_transparent_output_spends(chain_epoch, transaction, materialized_view_store)?;
     let output_spends_known = output_spends.is_some();
+    let output_spends = output_spends.unwrap_or_default();
+    let transaction_id = fact_set.public_facts.transaction_id;
     let outputs = encode_transparent_output_facts(
-        fact_set.public_facts.transaction_id,
+        transaction_id,
         &fact_set.transparent_outputs,
-        &output_spends.unwrap_or_default(),
+        &output_spends,
     );
+    let post_quantum_values: HashMap<u32, u64> = fees
+        .into_iter()
+        .flat_map(|record| &record.post_quantum_inputs)
+        .filter_map(|input| Some((input.input_index, input.value_zat?)))
+        .collect();
     Ok(ResolvedTransparentRows {
         inputs,
         outputs,
+        post_quantum_inputs: encode_post_quantum_inputs(&fact_set.post_quantum_inputs, |input| {
+            post_quantum_values.get(&input.input_index).copied()
+        }),
+        post_quantum_outputs: encode_post_quantum_outputs(
+            transaction_id,
+            &fact_set.transparent_outputs,
+            &output_spends,
+        ),
         output_spends_known,
     })
 }
@@ -225,16 +289,10 @@ fn resolve_transparent_rows(
 /// Removes from `response` what it read from the views.
 ///
 /// That is the fee record's paid fee, prevout resolution, and input values,
-/// and the outputs' spends, which it then names unavailable.
+/// and the outputs' spends, which it then names unavailable. A mempool
+/// transaction's paid fee and the fee a version 7 transaction states come
+/// from the transaction's own bytes, not a view, so they stay.
 pub(crate) fn withhold_transaction_detail_view_parts(response: &mut TransactionDetailResponse) {
-    response.paid_fee_zat = None;
-    response.prevout_resolution_status = 0;
-    for input in &mut response.transparent_inputs {
-        input.value_zat = None;
-    }
-    for output in &mut response.transparent_outputs {
-        output.spent_by = None;
-    }
     let mined = matches!(
         response
             .location
@@ -242,7 +300,24 @@ pub(crate) fn withhold_transaction_detail_view_parts(response: &mut TransactionD
             .and_then(|location| location.location.as_ref()),
         Some(wire_location::Location::Mined(_))
     );
-    let spends_withheld = mined && !response.transparent_outputs.is_empty();
+    if mined && !wire_facts_state_the_fee(response.facts.as_ref()) {
+        response.paid_fee_zat = None;
+    }
+    response.prevout_resolution_status = 0;
+    for input in &mut response.transparent_inputs {
+        input.value_zat = None;
+    }
+    for output in &mut response.transparent_outputs {
+        output.spent_by = None;
+    }
+    for input in &mut response.post_quantum_inputs {
+        input.value_zat = None;
+    }
+    for output in &mut response.post_quantum_outputs {
+        output.spent_by = None;
+    }
+    let spends_withheld = mined
+        && !(response.transparent_outputs.is_empty() && response.post_quantum_outputs.is_empty());
     if let Some(freshness) = response.freshness.as_mut() {
         withhold_view_freshness(freshness);
         let named = freshness
@@ -270,12 +345,14 @@ fn transparent_output_spend_status_unavailable() -> UnavailableField {
 /// The `location` oneof is carried through verbatim so the explorer detail
 /// returns the same `{ mined, in_mempool }` shape the wallet plane answered
 /// with. Facts come from the raw transaction bytes the wallet plane returns.
+/// `next_block_height` prices a mempool transaction's conventional fee.
 fn resolve_facts_and_location(
     network_upgrade_activations: &NetworkUpgradeActivations,
     transaction_id: zinder_core::TransactionId,
     location: wire_location::Location,
+    next_block_height: Option<BlockHeight>,
 ) -> Result<ResolvedTransactionDetail, Status> {
-    let (facts, inner, fact_set) = match location {
+    let (facts, inner, fact_set, fee_height) = match location {
         wire_location::Location::Mined(mined) => {
             let branch_id = mined_consensus_branch_id(&mined)?;
             let raw_transaction_bytes =
@@ -284,17 +361,18 @@ fn resolve_facts_and_location(
                         "raw transaction bytes are not available for {transaction_id:?}"
                     ))
                 })?;
+            let block_height = BlockHeight::new(
+                mined
+                    .location
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ExplorerError::internal("MinedTransaction missing block location")
+                    })?
+                    .block_height,
+            );
             let fact_set = zinder_source::parse_transaction_public_fact_set(
                 raw_transaction_bytes,
-                Some(BlockHeight::new(
-                    mined
-                        .location
-                        .as_ref()
-                        .ok_or_else(|| {
-                            ExplorerError::internal("MinedTransaction missing block location")
-                        })?
-                        .block_height,
-                )),
+                Some(block_height),
                 network_upgrade_activations,
             )
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
@@ -306,9 +384,22 @@ fn resolve_facts_and_location(
             }
             let mut facts = fact_set.public_facts.clone();
             facts.consensus_branch_id = Some(branch_id);
-            (facts, wire_location::Location::Mined(mined), fact_set)
+            (
+                facts,
+                wire_location::Location::Mined(mined),
+                fact_set,
+                Some(block_height),
+            )
         }
         wire_location::Location::InMempool(mempool) => {
+            // The transaction is pending, but ingest could not decode its
+            // bytes, so the explorer has no facts to describe it with.
+            if mempool.compact_transaction_data.is_none() {
+                return Err(ExplorerError::unsatisfied_precondition(
+                    "pending transaction bytes are opaque to this indexer build",
+                )
+                .into());
+            }
             let fact_set = zinder_source::parse_transaction_public_fact_set(
                 &mempool.raw_transaction_bytes,
                 None,
@@ -325,6 +416,7 @@ fn resolve_facts_and_location(
                 fact_set.public_facts.clone(),
                 wire_location::Location::InMempool(mempool),
                 fact_set,
+                next_block_height,
             )
         }
     };
@@ -334,14 +426,24 @@ fn resolve_facts_and_location(
             location: Some(inner),
         },
         fact_set,
+        fee_height,
     })
 }
 
+/// Reads the fee view's record for a mined, non-coinbase transaction.
+///
+/// The view is keyed by transaction ID and keeps the fee a transaction had
+/// in the block that mined it, so a pending transaction, which may be one a
+/// reorg returned to the mempool, never reads it.
 fn resolve_fee_record(
     materialized_view_store: Option<&MaterializedViewStore>,
     transaction: &ResolvedTransactionDetail,
 ) -> Result<Option<TransactionFeesRecord>, Status> {
-    if transaction.facts.is_coinbase {
+    let mined = matches!(
+        transaction.location.location,
+        Some(wire_location::Location::Mined(_))
+    );
+    if !mined || transaction.facts.is_coinbase {
         return Ok(None);
     }
     let Some(materialized_view_store) = materialized_view_store else {
@@ -474,6 +576,7 @@ fn encode_transparent_output_facts(
     outputs: &[TransparentOutputFact],
     spends: &HashMap<TransparentOutPoint, wallet::TransparentSpend>,
 ) -> Vec<WireTransparentOutput> {
+    // Post-quantum outputs have no script; `post_quantum_outputs` lists them.
     outputs
         .iter()
         .filter_map(|output| {
@@ -574,7 +677,7 @@ mod tests {
     use zinder_materialized_views::{MaterializedViewCoverage, MaterializedViewStoreOptions};
     use zinder_proto::v1::explorer::TransparentInputValueRecord;
     use zinder_store::{RocksDbResourceBudget, chain_epoch_message};
-    use zinder_testkit::seed_transparent_outpoint_spends;
+    use zinder_testkit::{Nu8RegtestChain, seed_transparent_outpoint_spends};
 
     use super::*;
 
@@ -834,6 +937,7 @@ mod tests {
             chain_epoch_message(chain_epoch_at(2)),
             wire_location::Location::InMempool(wallet::MempoolEntry {
                 raw_transaction_bytes: payload_bytes,
+                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
                 first_seen_unix_millis: 1_700_000_000_000,
                 ..Default::default()
             }),
@@ -853,6 +957,244 @@ mod tests {
     }
 
     #[test]
+    fn opaque_mempool_detail_is_an_unsatisfied_precondition_not_absence() -> eyre::Result<()> {
+        let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+
+        let outcome = resolve_facts_and_location(
+            &activations,
+            zinder_core::TransactionId::from_bytes([0xEE; 32]),
+            wire_location::Location::InMempool(wallet::MempoolEntry {
+                raw_transaction_bytes: vec![0xFF; 4],
+                compact_transaction_data: None,
+                ..Default::default()
+            }),
+            None,
+        );
+
+        let Err(status) = outcome else {
+            return Err(eyre::eyre!(
+                "an opaque mempool entry has no facts to describe"
+            ));
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        let reason = tonic_types::StatusExt::get_error_details(&status)
+            .error_info()
+            .map(|error_info| error_info.reason.clone());
+        assert_eq!(
+            reason.as_deref(),
+            Some(zinder_proto::v1::ops::ErrorReason::ExplorerPreconditionUnsatisfied.as_str_name())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mempool_detail_ignores_a_fee_view_record_for_the_same_transaction() -> eyre::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let materialized_view_store = open_spend_view_store(tempdir.path())?;
+        let payload_bytes = transparent_transaction_bytes();
+        let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+        let parsed =
+            zinder_source::parse_transaction_public_fact_set(&payload_bytes, None, &activations)?;
+        let transaction_id = parsed.public_facts.transaction_id;
+        seed_stale_fee_record(&materialized_view_store, transaction_id)?;
+        let location = wire_location::Location::InMempool(wallet::MempoolEntry {
+            raw_transaction_bytes: payload_bytes,
+            compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+            first_seen_unix_millis: 1_700_000_000_000,
+            ..Default::default()
+        });
+
+        let resolved = resolve_facts_and_location(
+            &activations,
+            transaction_id,
+            location.clone(),
+            Some(BlockHeight::new(3)),
+        )?;
+        assert!(matches!(
+            resolve_fee_record(Some(&materialized_view_store), &resolved),
+            Ok(None)
+        ));
+
+        let mut response = transaction_detail_response(
+            Some(&materialized_view_store),
+            &activations,
+            transaction_id,
+            chain_epoch_message(chain_epoch_at(2)),
+            location,
+        )?;
+        assert_eq!(response.paid_fee_zat, None);
+        assert_eq!(response.prevout_resolution_status, 0);
+        assert!(
+            response
+                .transparent_inputs
+                .iter()
+                .all(|input| input.value_zat.is_none())
+        );
+        withhold_transaction_detail_view_parts(&mut response);
+        assert_eq!(response.paid_fee_zat, None);
+        Ok(())
+    }
+
+    #[test]
+    fn mempool_detail_keeps_a_fee_from_its_own_bytes_when_views_are_withheld() -> eyre::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let materialized_view_store = open_spend_view_store(tempdir.path())?;
+        // A version 1 transaction with no inputs or outputs pays a zero fee
+        // that its bytes alone determine.
+        let payload_bytes = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+        let parsed =
+            zinder_source::parse_transaction_public_fact_set(&payload_bytes, None, &activations)?;
+        let transaction_id = parsed.public_facts.transaction_id;
+        seed_stale_fee_record(&materialized_view_store, transaction_id)?;
+
+        let mut response = transaction_detail_response(
+            Some(&materialized_view_store),
+            &activations,
+            transaction_id,
+            chain_epoch_message(chain_epoch_at(2)),
+            wire_location::Location::InMempool(wallet::MempoolEntry {
+                raw_transaction_bytes: payload_bytes,
+                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                first_seen_unix_millis: 1_700_000_000_000,
+                ..Default::default()
+            }),
+        )?;
+        assert_eq!(response.paid_fee_zat, Some(0));
+        withhold_transaction_detail_view_parts(&mut response);
+        assert_eq!(response.paid_fee_zat, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn mined_detail_reads_the_fee_view_record() -> eyre::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let materialized_view_store = open_spend_view_store(tempdir.path())?;
+        let (transaction_id, location) = mined_transparent_location()?;
+        seed_stale_fee_record(&materialized_view_store, transaction_id)?;
+
+        let mut response = transaction_detail_response(
+            Some(&materialized_view_store),
+            &NetworkUpgradeActivations::empty(Network::ZcashRegtest),
+            transaction_id,
+            chain_epoch_message(chain_epoch_at(2)),
+            location,
+        )?;
+        assert_eq!(response.paid_fee_zat, Some(77_000));
+        assert_eq!(
+            response
+                .transparent_inputs
+                .first()
+                .and_then(|input| input.value_zat),
+            Some(80_500)
+        );
+        withhold_transaction_detail_view_parts(&mut response);
+        assert_eq!(response.paid_fee_zat, None);
+        assert!(
+            response
+                .transparent_inputs
+                .iter()
+                .all(|input| input.value_zat.is_none())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mined_version_7_detail_reports_its_stated_fee_whatever_the_fee_view_holds()
+    -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        let tempdir = tempfile::tempdir()?;
+        let materialized_view_store = open_spend_view_store(tempdir.path())?;
+        // Block 112 holds a version 7 spend of a post-quantum coin, block 116
+        // a version 7 coinbase without a coinbase input.
+        for (height, index) in [(112, 1), (116, 0)] {
+            let height = BlockHeight::new(height);
+            let oracle = chain
+                .oracles(height)
+                .get(index)
+                .ok_or_else(|| eyre::eyre!("fixture block {height:?} lacks transaction {index}"))?;
+            let location =
+                mined_location_of(chain.transaction_bytes(height, index)?, height, &chain)?;
+            let detail = |view_store| {
+                transaction_detail_response(
+                    view_store,
+                    chain.activations(),
+                    oracle.transaction_id,
+                    chain_epoch_message(chain_epoch_at(120)),
+                    location.clone(),
+                )
+            };
+
+            let without_view = detail(None)?;
+            let lagging_view = detail(Some(&materialized_view_store))?;
+            seed_stale_fee_record(&materialized_view_store, oracle.transaction_id)?;
+            let mut with_record = detail(Some(&materialized_view_store))?;
+            let mut paid_fees = vec![
+                without_view.paid_fee_zat,
+                lagging_view.paid_fee_zat,
+                with_record.paid_fee_zat,
+            ];
+            withhold_transaction_detail_view_parts(&mut with_record);
+            paid_fees.push(with_record.paid_fee_zat);
+
+            let expected = (!oracle.is_coinbase).then_some(oracle.explicit_fee_zat);
+            assert_eq!(paid_fees, vec![expected.flatten(); 4], "{height:?}");
+        }
+        Ok(())
+    }
+
+    fn mined_location_of(
+        payload_bytes: Vec<u8>,
+        block_height: BlockHeight,
+        chain: &Nu8RegtestChain,
+    ) -> eyre::Result<wire_location::Location> {
+        let parsed = zinder_source::parse_transaction_public_fact_set(
+            &payload_bytes,
+            Some(block_height),
+            chain.activations(),
+        )?;
+        Ok(wire_location::Location::Mined(wallet::MinedTransaction {
+            location: Some(wallet::MinedBlockLocation {
+                transaction_id: encode_rpc_transaction_id_hex(parsed.public_facts.transaction_id),
+                block_height: block_height.value(),
+                block_hash: "00".repeat(32),
+                tx_index_in_block: 0,
+            }),
+            chain_context: Some(wallet::MinedTransactionChainContext {
+                consensus_branch_id: 0xAABB_CCDD,
+                block_time: 1_700_000_000,
+                confirmations: 1,
+            }),
+            raw_transaction_bytes: Some(payload_bytes),
+        }))
+    }
+
+    /// Seeds the fee record a block once gave `transaction_id`, as the view
+    /// keeps it after a reorg returns the transaction to the mempool.
+    fn seed_stale_fee_record(
+        materialized_view_store: &MaterializedViewStore,
+        transaction_id: TransactionId,
+    ) -> eyre::Result<()> {
+        let record = TransactionFeesRecord {
+            paid_fee_zat: Some(77_000),
+            prevout_resolution_status: zinder_proto::v1::explorer::PrevoutResolutionStatus::Resolved
+                as i32,
+            transparent_inputs: vec![TransparentInputValueRecord {
+                input_index: 0,
+                value_zat: Some(80_500),
+            }],
+            logical_actions: 2,
+            post_quantum_inputs: Vec::new(),
+        };
+        materialized_view_store.put_consumer(
+            zinder_materialized_views::TRANSACTION_FEES_COLUMN_FAMILY,
+            &zinder_core::wire::encode_internal_transaction_id(transaction_id),
+            &prost::Message::encode_to_vec(&record),
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn mempool_detail_preserves_ordered_transparent_rows_from_payload() -> eyre::Result<()> {
         let payload_bytes = transparent_transaction_bytes();
         let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
@@ -865,10 +1207,13 @@ mod tests {
             transaction_id,
             wire_location::Location::InMempool(wallet::MempoolEntry {
                 raw_transaction_bytes: payload_bytes,
+                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
                 first_seen_unix_millis: 1_700_000_000_000,
                 ..Default::default()
             }),
+            Some(BlockHeight::new(11)),
         )?;
+        assert_eq!(resolved.fee_height, Some(BlockHeight::new(11)));
         let fact_set = resolved.fact_set;
         let inputs = encode_unresolved_transparent_inputs(&fact_set.transparent_inputs, None);
         let outputs = encode_transparent_output_facts(
@@ -895,6 +1240,50 @@ mod tests {
     }
 
     #[test]
+    fn post_quantum_outputs_are_listed_apart_from_script_outputs() {
+        let transaction_id = TransactionId::from_bytes([0x81; 32]);
+        let script_pub_key = vec![0x51];
+        let outputs = [
+            TransparentOutputFact::script(0, 1_000, script_pub_key.clone()),
+            TransparentOutputFact::post_quantum(1, 9_000, 1, 1, [0x5a; 32]),
+        ];
+        let spend = wallet::TransparentSpend {
+            input_index: 2,
+            ..Default::default()
+        };
+        let spends = HashMap::from([(TransparentOutPoint::new(transaction_id, 1), spend.clone())]);
+
+        let script_outputs = encode_transparent_output_facts(transaction_id, &outputs, &spends);
+        let post_quantum_outputs = encode_post_quantum_outputs(transaction_id, &outputs, &spends);
+
+        assert_eq!(
+            script_outputs
+                .iter()
+                .map(|output| (
+                    output.output_index,
+                    output
+                        .output
+                        .as_ref()
+                        .map(|output| output.script_pub_key.clone())
+                ))
+                .collect::<Vec<_>>(),
+            [(0, Some(script_pub_key))]
+        );
+        assert_eq!(post_quantum_outputs.len(), 1);
+        assert_eq!(post_quantum_outputs[0].output_index, 1);
+        assert_eq!(post_quantum_outputs[0].value_zat, 9_000);
+        assert_eq!(
+            post_quantum_outputs[0].lock,
+            Some(zinder_proto::wire::post_quantum_lock_message(
+                1,
+                1,
+                &[0x5a; 32]
+            ))
+        );
+        assert_eq!(post_quantum_outputs[0].spent_by, Some(spend));
+    }
+
+    #[test]
     fn mined_detail_parses_wallet_transaction_bytes() -> eyre::Result<()> {
         let resolved = resolve_mined_transparent_transaction()?;
 
@@ -906,6 +1295,7 @@ mod tests {
             resolved.facts.consensus_branch_id,
             Some(ConsensusBranchId::new(0xAABB_CCDD))
         );
+        assert_eq!(resolved.fee_height, Some(BlockHeight::new(1)));
         Ok(())
     }
 
@@ -962,6 +1352,7 @@ mod tests {
             &NetworkUpgradeActivations::empty(Network::ZcashRegtest),
             transaction_id,
             location,
+            Some(BlockHeight::new(99)),
         )?)
     }
 

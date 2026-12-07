@@ -1232,7 +1232,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         };
         self.serve_canonical_rpc(OP, async {
             Err(ExplorerError::dependency_not_configured(
-                "PaidFeeDistribution is unavailable on zinder-explorer because no canonical paid-fee distribution view is built",
+                "PaidFeeDistribution is unavailable because zinder-explorer does not serve the paid-fee distribution view",
             )
             .into())
         })
@@ -2342,11 +2342,8 @@ mod tests {
 
         let adapter =
             materialized_views_only.with_wallet_query_endpoint(String::from("http://127.0.0.1:1"));
-        assert!(
-            adapter
-                .advertised_capabilities()
-                .contains(&EXPLORER_TRANSACTION_DETAIL_V5)
-        );
+        let capabilities = adapter.advertised_capabilities();
+        assert!(capabilities.contains(&EXPLORER_TRANSACTION_DETAIL_V5));
         Ok(())
     }
 

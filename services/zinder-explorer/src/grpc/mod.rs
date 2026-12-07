@@ -13,6 +13,8 @@ mod commitment_root_search;
 mod conventional_fee_distribution;
 mod displaced_blocks;
 mod error;
+#[cfg(test)]
+mod fee_parity_tests;
 mod fee_summary;
 mod freshness;
 mod mempool;
