@@ -36,13 +36,13 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 2` versions its layout
-(`Canonical Schema v2`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 3` versions its layout
+(`Canonical Schema v3`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v2 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v3 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
@@ -59,7 +59,7 @@ under `<store_root>/segments/`:
 | `subtree_root` | Completed shielded subtree roots per pool (`Sapling`, `Orchard`, `Ironwood`) |
 | `chain_epoch` | Retained chain epochs |
 | `chain_event` | Authenticated append and reorg history |
-| `mempool_event` | Retained mempool history |
+| `mempool_event` | Retained mempool history, including [opaque entries](wallet-data-plane.md#opaque-mempool-entries) that carry raw bytes without decoded facts |
 | `displaced_block_facts` | Full `CanonicalBlockFacts` archived for blocks replaced by a reorg |
 
 `ZSLVTL01` header flag bit 3 records that the writer checked the supplement
@@ -67,6 +67,13 @@ for fees wider than the lightwalletd `u32` field. Bit 4 records that at least
 one such fee is present. A shielded read verifies the whole row digest and
 uses these bits to skip parsing the supplement and facts when a supplement is
 present. A row with bit 3 clear gets a full scan of its supplement.
+
+A `ZSLVTL01` supplement holds the facts `ZSTSUP01` Tag `2` holds in its own
+fixed-field encoding. A version 7 transaction's public facts carry its explicit
+fee. After its explicit transparent facts comes a presence byte, followed, when
+the transaction has a post-quantum input or a lockbox deposit, by the lists of
+them. Earlier transactions have no presence byte, and the codec refuses these
+facts on them and refuses a present but empty list pair.
 
 At `READY` publication, fresh construction stages SSTs for the seven bulk
 families (`block_hash_index`, `block_header`, `live_tail_block`,
@@ -76,11 +83,21 @@ families (`block_hash_index`, `block_header`, `live_tail_block`,
 initial rows across the four post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`).
 
-Canonical Schema v2 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v3 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
+
+Each block's `CanonicalBlockFacts` travel in a replay envelope of format 2
+(`CanonicalBlockReplayFormatVersion::CURRENT`). Format 2 carries the facts of
+version 7 transactions: the explicit fee, post-quantum outputs and inputs, and
+lockbox deposits. A block without a version 7 transaction has the same
+payload bytes in formats 1 and 2. A format 1 payload that holds a version 7
+transaction fails to decode, and the encoder refuses to write one. The
+`CanonicalBlockFactsDigestVersion::V1` digest encodes each version 7 fact
+under its own tag only when present, so every earlier transaction keeps its
+digest.
 
 RocksDB applies these codecs per data column family:
 
@@ -154,7 +171,13 @@ presplit deterministically):
   `fee_zat`, `vin`, `vout`) and Tag `2` extensible canonical block/tx metadata
   (ZIP 229/258/248/226/270/272 fields, explicit anchors,
   `zip317_logical_actions`, `paid_fee`, and `burn_zat`), with `O(index)`
-  `index_sha256` reader opening and sans-I/O `ByteRange` planning. Together with
+  `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
+  stores a version 7 transaction's explicit fee, and its per-transaction
+  extension `0x0002` holds that transaction's post-quantum inputs and lockbox
+  deposits. Explicit transparent facts use encoding version 2 when an output
+  has a post-quantum lock, which records the lock's format, scheme, and
+  32-byte commitment in place of a script. A reader rejects any of these facts
+  on an earlier transaction version. Together with
   `ZSHRNG02` `Slab 0`, `splice_compact_block_wire` yields byte-identical
   transparent-inclusive `CompactBlock` frames. The supplement also provides
   the transaction facts for canonical replay.
@@ -258,8 +281,8 @@ or differs in height, block hash, index, or digest.
 
 The wallet store holds transparent address data. Shielded data, such as
 compact blocks and tree states, stays in the canonical store. The wallet store
-is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 4`) for its layout and
-`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`3`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
+is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 5`) for its layout and
+`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`4`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
 record holds one of two states. `BUILDING` names the canonical target of an
 unpublished build. `READY` binds the store to one canonical source identity and
 records the chain event it has reached and a digest of its rows.
@@ -268,13 +291,13 @@ records the chain event it has reached and a digest of its rows.
 | --- | --- | --- | --- | --- |
 | `transparent_unspent_output` | `txid ‖ output_index_be` (36 bytes) | 8 KiB | LZ4 / Zstandard level 3 | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
 | `transparent_spent_output` | `txid ‖ output_index_be` (36 bytes) | 8 KiB | LZ4 / Zstandard level 3 | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
-| `transparent_unspent_output_by_address` | `address_script_hash ‖ height_be ‖ txid ‖ output_index_be` (72 bytes) | 16 KiB | LZ4 / Zstandard level 3 | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
-| `transparent_address_transaction` | `address_script_hash ‖ height_be ‖ tx_index_be` (40 bytes) | 16 KiB | LZ4 / Zstandard level 3 | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
-| `transparent_address_balance` | `address_script_hash` (32 bytes) | 4 KiB | LZ4 / Zstandard level 3 | None |
+| `transparent_unspent_output_by_address` | `lock_hash ‖ height_be ‖ txid ‖ output_index_be` (72 bytes) | 16 KiB | LZ4 / Zstandard level 3 | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
+| `transparent_address_transaction` | `lock_hash ‖ height_be ‖ tx_index_be` (40 bytes) | 16 KiB | LZ4 / Zstandard level 3 | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
+| `transparent_address_balance` | `lock_hash` (32 bytes) | 4 KiB | LZ4 / Zstandard level 3 | None |
 | `reorg_undo` | `height_be` (4 bytes) | 4 KiB | LZ4 / Zstandard level 3 | None |
 | `block_hash_by_height` | `height_be` (4 bytes) | 4 KiB | None / None | None |
 
-Schema v4 with `WALLET_PROJECTION_VALUE_ENCODING_VERSION = 3` keeps canonical block hashes in `block_hash_by_height` (`4`-byte big-endian height to `32`-byte block hash) and compacts spend and undo rows. `transparent_address_transaction` stores only the `32`-byte `txid` (`WalletAddressTransaction`), `transparent_unspent_output` (`StoredWalletUnspentOutput`) stores a `1`-byte flag header (script kind plus an explicit-address-hash bit), omits derived `address_script_hash` unless overridden, encodes `value_zat`, heights, and `tx_index_in_block` as canonical LEB128 varints, and collapses standard P2PKH and P2SH scripts to `20`-byte `hash160` tags, `transparent_spent_output` (`StoredWalletSpentOutput`) stores only spending coordinates (`spent_at` and `input_index`, stripping redundant creator fields), and `reorg_undo` (`WalletReorgUndo`) embeds displaced `StoredWalletUnspentOutput` rows inline. Compressible wallet column families use LZ4 in upper levels and Zstandard level 3 (`window_bits = -14`) for bottommost compaction and bulk-loaded SSTs, while `block_hash_by_height` stays uncompressed (`None`). `RocksDbWalletStore` pairs `block_hash_by_height` with a bounded FIFO `BlockHashChunkCache` of `128`-block chunks protected by `parking_lot::RwLock` (budgeted at `clamp(block_cache_capacity / 4, 1 MiB, 128 MiB)`): warm page reads resolve cached block hashes under one shared read lock, while misses are sorted and grouped by `128`-block chunk (`resolve_missing_block_hashes`) and populated via forward ordered `iterator_cf` range scans over `block_hash_by_height` (`load_block_hash_chunk`, bounded to each chunk's `[start_height, end_height]` span; missing heights fail closed as `AdmissionChanged`). Transitions and secondary catch-up call `invalidate_from` at the previous settled tip height, evicting chunks from that chunk ID upward.
+Address rows are keyed by the output's `TransparentLockHash`, so a script output and a post-quantum output never share an address key ([Public interfaces](public-interfaces.md) defines the hash). Schema v5 with `WALLET_PROJECTION_VALUE_ENCODING_VERSION = 4` keeps canonical block hashes in `block_hash_by_height` (`4`-byte big-endian height to `32`-byte block hash) and compacts spend and undo rows. `transparent_address_transaction` stores only the `32`-byte `txid` (`WalletAddressTransaction`), `transparent_unspent_output` (`StoredWalletUnspentOutput`) stores a `1`-byte flag header (lock kind in the low two bits plus an explicit-lock-hash bit `0x04`), omits the derived lock hash unless overridden, encodes `value_zat`, heights, and `tx_index_in_block` as canonical LEB128 varints, and collapses standard P2PKH (kind `1`) and P2SH (kind `2`) scripts to `20`-byte `hash160` tags; any other script is kind `0`. A post-quantum output is kind `3` and stores its lock as the format byte, the scheme byte, and the `32`-byte commitment; its lock hash is always derived, so kind `3` never carries the explicit-lock-hash bit. `transparent_spent_output` (`StoredWalletSpentOutput`) stores only spending coordinates (`spent_at` and `input_index`, stripping redundant creator fields), followed by one `0x01` byte when the spending input is post-quantum, in which case `input_index` counts within the transaction's post-quantum inputs. A spend whose input kind does not match the spent output's lock (a script input naming a post-quantum output, or the reverse) fails the transition as a contract violation. Finally, `reorg_undo` (`WalletReorgUndo`) embeds displaced `StoredWalletUnspentOutput` rows inline. Compressible wallet column families use LZ4 in upper levels and Zstandard level 3 (`window_bits = -14`) for bottommost compaction and bulk-loaded SSTs, while `block_hash_by_height` stays uncompressed (`None`). `RocksDbWalletStore` pairs `block_hash_by_height` with a bounded FIFO `BlockHashChunkCache` of `128`-block chunks protected by `parking_lot::RwLock` (budgeted at `clamp(block_cache_capacity / 4, 1 MiB, 128 MiB)`): warm page reads resolve cached block hashes under one shared read lock, while misses are sorted and grouped by `128`-block chunk (`resolve_missing_block_hashes`) and populated via forward ordered `iterator_cf` range scans over `block_hash_by_height` (`load_block_hash_chunk`, bounded to each chunk's `[start_height, end_height]` span; missing heights fail closed as `AdmissionChanged`). Transitions and secondary catch-up call `invalidate_from` at the previous settled tip height, evicting chunks from that chunk ID upward.
 
 The filters let the projector prove quickly that a new output, spend, or
 history row does not exist yet. They use about 10 bits per key, for roughly a
@@ -306,7 +329,7 @@ modulo 2^16. The row digest is the 32-byte BLAKE2b-256 hash of it. Each row
 contributes 2,048 bytes derived from its preimage. The preimage is the
 domain `zinder:wallet-projection:row:v1\0`, the accumulator version
 `WALLET_PROJECTION_ACCUMULATOR_VERSION` (1), the value encoding version
-`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (3), the
+`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (4), the
 family tag, and the key and value, each prefixed with its 32-bit big-endian
 length. An unkeyed 44-byte BLAKE2b hash of the preimage with the
 personalization `ZinderWProjRoot1` supplies a ChaCha12 key (32 bytes) and
@@ -553,7 +576,9 @@ read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 2`);
+- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 3`);
+- the canonical replay format (`2`), which canonical READY evidence records and
+  the wallet store binds as `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION`;
 - the network;
 - the required retained data (`CanonicalStoreRequirements`) and its historical floor for a canonical reader;
 - the exact `raw_blob_policy` (`none` or `all`) for a writer or recovery checkpoint (a store with any other policy or schema version fails closed);
@@ -561,7 +586,7 @@ differ from what the process expects:
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v2 requires all 12 data column families plus `default` listed
+Canonical Schema v3 requires all 12 data column families plus `default` listed
 above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted

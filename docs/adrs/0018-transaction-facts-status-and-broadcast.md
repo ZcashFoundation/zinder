@@ -27,7 +27,10 @@ matched substrings of node messages broke whenever the wording changed.
    block, and every reader uses them. Readers do not re-parse on the normal
    path. Adding a public fact is a storage schema and API change. Raw
    transaction bytes are stored only as the deployment's raw-blob retention
-   allows.
+   allows. Canonical replay format 2 carries the facts that only version 7
+   transactions have: an explicit fee, post-quantum outputs and inputs, and
+   lockbox deposits. A post-quantum input or output counts as transparent in
+   the transaction's component counts and privacy shape.
 2. **Absence is explicit.** A read never fabricates zero for a missing fact
    and never calls the node to fill one. Read-time context such as
    confirmations, block time, and branch ID is computed from the same chain
@@ -103,6 +106,78 @@ matched substrings of node messages broke whenever the wording changed.
     the location and digest checks in decision 8. The validator-only
     boundary in [ADR-0006](0006-node-source-boundary.md) applies to both.
 
+11. **A pending transaction without decoded facts is still pending.** A
+    mempool transaction whose bytes use a newer protocol than this build
+    decodes is an opaque entry ([ADR-0012](0012-mempool-topology-and-retention.md) decision 8).
+    `WalletQuery.Transaction` answers it as `in_mempool` with the
+    node-reported ID, the raw bytes, and no `compact_transaction_data`, so the
+    mempool half of decision 3 hits and the lookup never reads as
+    `TRANSACTION_NOT_FOUND`. Under decision 2, readers that need public facts
+    do not fill them: Explorer `TransactionDetail` fails with
+    `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED` rather than
+    answer a version, fee, or privacy shape it cannot parse.
+12. **One rule for each fee.** `zinder_core::transaction_fee_zat` is the only
+    derivation of the fee a transaction paid, and
+    `zinder_core::zip317_conventional_fee_zat` is the only derivation of the
+    ZIP 317 conventional fee. Every surface that reports a fee calls them:
+    `CompactTx.fee`, Explorer detail, history, and mempool rows, block fee
+    totals, and the fee views.
+    - The paid fee is the transparent input values plus the shielded value
+      balances minus the transparent output values, for every privacy shape.
+      It is unknown for a coinbase, for a transaction with an unresolved
+      transparent input, for a transaction whose version or sections Zinder
+      does not model, and for facts that list a null previous output or
+      disagree with their own input or output counts.
+    - A fee is known, needs previous-output values, or is unknown. A fee
+      without transparent inputs is known from the transaction alone, so a
+      surface that resolves no previous output, such as `CompactTx.fee` and
+      mempool rows, reports the fee exactly when it needs none.
+    - Facts whose outputs exceed their inputs are not a fee. Every field and
+      view reports them as unknown instead of failing the read, and the
+      paid-fee distribution view counts the transaction as unavailable.
+    - The conventional fee prices a mined transaction at its block height and
+      a pending one at the next block height, with the marginal fee that
+      [ZIP 2009](https://zips.z.cash/zip-2009) sets for that network and
+      height.
+    - A version 7 transaction states its fee. The paid-fee derivation
+      returns that stored fee without resolving transparent inputs, so its
+      callers do not change.
+
+    [Explorer plane](../architecture/explorer-plane.md#fees) describes both
+    fees and the reduction heights.
+13. **A coin is keyed by its lock, and a post-quantum coin never gets a
+    script.** A post-quantum output has a lock commitment instead of a script,
+    so no Base58 transparent address derives from it. Every transparent
+    address index keys a coin by its `TransparentLockHash`, a hash of the
+    lock under a tag for its kind
+    ([Public interfaces](../architecture/public-interfaces.md#chain-state)
+    defines it). The tag keeps the two preimage sets apart, so a script
+    chosen to equal a post-quantum preimage, or a commitment equal to a
+    script's untagged digest, never shares a key, a balance, or a history
+    with the other kind. A post-quantum key is named by a lookup string, a
+    unified address that holds its receiver.
+    - The wallet projection, the native transparent address reads, and the
+      Explorer address views track post-quantum coins like script coins
+      ([ADR-0017](0017-transparent-wallet-queries.md) decision 3).
+    - Explorer transaction detail, block transactions, coinbase summaries, and
+      displaced-block archives list post-quantum inputs and outputs apart from
+      the script ones, as the draft lightwalletd protocol's `pqVin` and
+      `pqVout` do. Cipherscan adds them to its input and output arrays and
+      totals.
+    - Surfaces whose wire or record carries only a script leave post-quantum
+      parts out instead of synthesizing a script: native and lightwalletd
+      compact transactions, native mempool entries' transparent outputs and
+      spends, and lightwalletd address methods, which refuse a lookup string
+      with `UNIMPLEMENTED`.
+
+    Component counts include post-quantum inputs and outputs, and value
+    totals include post-quantum values, such as the block summary's coinbase
+    reward and the mempool output totals. A script input that names a
+    post-quantum coin, or a post-quantum input that names a script output,
+    fails the materializer with `TransparentPrevoutUnresolved` and the wallet
+    projection with a contract error. The canonical facts and their digest
+    keep every post-quantum fact.
+
 Method behavior is in
 [Wallet data plane](../architecture/wallet-data-plane.md), and error reasons
 with their retry rules are in
@@ -119,10 +194,45 @@ with their retry rules are in
   for chain and broadcast decisions.
   [ADR-0006](0006-node-source-boundary.md#evidence) decision 10 gives the
   reopening condition.
+- Decision 11: Judgment. The node accepted the transaction, so it is pending
+  whether or not this build can decode it, and a wallet that read it as absent
+  could pay twice. Reopen if a consumer needs decoded facts for a transaction
+  format before Zinder adopts it.
+- Decision 12: External constraint for the fee values. Consensus defines a
+  transaction's fee as its value balance, which the canonical facts hold for
+  every privacy shape. [ZIP 317](https://zips.z.cash/zip-0317) defines the
+  conventional fee, and ZIP 2009 lowers its marginal fee from 5,000 to 1,000
+  zatoshis at Mainnet height 3,590,000 and Testnet height 4,465,026. Two
+  parts are judgment:
+  - Regtest uses 1,000 from genesis. ZIP 2009 names no Regtest height, and
+    Zebra 7.1.0 and Zakura 1.9.0 report 1,000 at every Regtest height, while
+    zingolib applies it from NU7. Reopen if a certified runtime or a served
+    wallet prices Regtest by NU7.
+  - An impossible fee reads as unknown, so one bad transaction never fails a
+    block, detail, or view read. The paid-fee distribution counts it as
+    unavailable, so the gap stays visible in `unavailable_transaction_count`
+    instead of skewing the distribution unseen. Reopen if a surface needs to
+    tell an impossible fee from an unresolved one.
+- Decision 13: External constraint for the lookup string and judgment for
+  the key. librustzcash#3443 gives the post-quantum receiver typecode `0x04`
+  and a 33-byte payload of format, scheme, and commitment, and Zakura 1.9.0
+  indexes a post-quantum coin under that lookup string. The draft ZIP
+  *Post-Quantum Transparent Protocol* (zcash/zips#1518) sets which receivers
+  may sit beside it. Tagging the lock hash is judgment: a `scriptPubKey` is
+  arbitrary bytes, so an untagged digest let a payer merge a post-quantum
+  key with a chosen script. Serving a post-quantum coin under a synthesized
+  script would invent an address no wallet can spend from. Reopen when a
+  lightwalletd protocol release defines post-quantum compact parts, or when
+  the post-quantum receiver encoding changes.
 
 ## Consequences
 
 - A parser fix reaches every reader together.
+- A fee rule change also reaches every surface together. A view that stores
+  a fee raises its schema version, so the views rebuild on a fresh path.
+- A fact that needs a new canonical replay format makes RocksDB canonical
+  and wallet stores of an earlier format fail admission, so they rebuild.
+  PostgreSQL decodes every replay format it has written.
 - A checkpoint-bootstrapped store never answers a transaction absence.
   Wallet-serving deployments build complete history, so they are unaffected.
 - A replica behind its writer answers an unpinned miss with
@@ -154,8 +264,18 @@ with their retry rules are in
   body proves nothing about chain membership, and peer responses cannot
   replace admitted validator evidence. See
   [#709](https://github.com/ZcashFoundation/zinder/issues/709).
+- **Derive the fee at each surface.** Separate formulas drift apart on
+  details such as which privacy shapes carry a paid fee and how to treat
+  impossible facts, so the same transaction shows different fees.
+- **Report a paid fee only for transparent-only transactions.** The shielded
+  value balances determine the fee of every other shape, so withholding it
+  hides a known value.
+- **Price every conventional fee at 5,000 zatoshis per logical action.** It
+  overstates the fee five times over once ZIP 2009 applies.
 
 ## Revision history
+
+- 2026-12-07. Decision 1 stores the facts of version 7 transactions under canonical replay format 2, and the wire gains `TRANSACTION_VERSION_KIND_V7`. Decision 11 keeps a pending transaction whose bytes the build cannot decode visible as an opaque mempool entry, so `MempoolEntry.compact_transaction_data` becomes optional. Decision 12 routes every fee through one paid-fee and one conventional-fee derivation, prices the conventional fee by network and height, reports a paid fee for every privacy shape once its inputs resolve, and reads a version 7 transaction's stated fee. Paid-fee fields and `BlockSummary.fees_collected_zat` change meaning in place, `MempoolActivityEntry.zip317_conventional_fee_zat` becomes optional, and `TransactionDetailResponse` gains `zip317_conventional_fee_zat`. Decision 13 keys every transparent address index by a tagged `TransparentLockHash`, names a post-quantum key by its ZIP 316 Revision 2 lookup string under the draft ZIP's receiver rule, and lists the surfaces that serve post-quantum coins and those that leave them out. Wallet schema 5, UTXO commitment scheme 2, and new Explorer view schema versions mean existing wallet and view stores rebuild. Capabilities whose bytes changed meaning take new names, displaced-block archives keep post-quantum coinbase outputs, and native services advertise `contract_revision` 18.
 
 - 2026-11-30. Decision 7 specifies `-27` for typed duplicate outcomes.
 

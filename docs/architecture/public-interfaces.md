@@ -30,11 +30,20 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `CanonicalActivationSchedule` | The network-upgrade activation table the writer admitted, with its revision and admission tip. | `zinder-store` |
 | `EdgeSnapshotManifest` | Signed checkpoint inventory and consensus commitments for initializing a canonical writer. [ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md) defines the artifact. | `zinder-store` |
 | `CanonicalBlockFacts` | Everything about one block that replay and materialized views need. | `zinder-core` |
+| `TransparentLock` | What spends a transparent output: a script, or a post-quantum lock with a format, a scheme, and a 32-byte commitment. Only version 7 transactions create post-quantum locks. | `zinder-core` |
+| `TransparentLockHash` | The 32-byte key every transparent address index uses for a lock: SHA-256 of `0x00` and the script, or of `0x01`, the format, the scheme, and the commitment. The tag keeps a script and a post-quantum lock from ever sharing a key. `TransparentLockHash::of_address` parses address text into it. | `zinder-core` |
+| Post-quantum lookup string | The text that names a post-quantum lock: a ZIP 316 Revision 2 unified address (`tu1`, `tutest1`, or `turegtest1`) that holds one post-quantum receiver, typecode `0x04`. An Orchard receiver beside it is accepted, a receiver whose typecode Zinder does not recognize is ignored, and a P2PKH, P2SH, or Sapling receiver makes the text invalid. Every native surface that takes a transparent address accepts it, and the lightwalletd address methods refuse it with `UNIMPLEMENTED`. | `zinder_core::wire` |
+| `LockboxDeposit` | Value a version 7 coinbase deposits into one lockbox, by lockbox ID. | `zinder-core` |
 | `ChainEvent` | A durable canonical append or replacement. | `zinder-store`, `zinder-client` |
 | `MempoolEvent` | A live-pool change: added, invalidated, or mined. | `zinder-store`, `zinder-client` |
+| `transaction_fee_zat` | The paid fee: what a transaction paid, from its transparent input and output values and its shielded value balances. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
+| `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
-Native services advertise network contract revision 17. Store admission checks
-the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 2`).
+Native services advertise network contract revision 18. Store admission checks
+the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 3`).
+The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 2)
+and the facts digest (`CanonicalBlockFactsDigestVersion::V1`) have their own
+versions.
 Schema cutovers require fresh canonical, wallet, and materialized-view stores;
 state bundles and recovery archives must be captured again from the rebuilt stores.
 
@@ -102,6 +111,9 @@ above, and brevity.
 - Reserve `fact` for semantic source records such as `CanonicalBlockFacts`,
   `TransactionPublicFacts`, and `TransparentSpendFact`. It is not a runtime,
   topology, migration, or backend label.
+- Name a new fee field for the fee it holds: `paid_fee` for what a
+  transaction paid and `zip317_conventional_fee` for what ZIP 317 asks a
+  wallet to attach.
 - Use `settled_tip` for the reorg-window boundary. Do not use `safe`, which is
   ambiguous, or `finalized`, which collides with Zcash consensus finality.
 - `construction` and `follow` name the writer's two durable modes: building a
@@ -317,7 +329,7 @@ These rules apply at every protocol boundary.
   network-name tables elsewhere fail the `wire_invariants.rs` and
   `capability_string_uniqueness.rs` tests.
 - Persisted keys for heights, positions, timestamps, outpoints, and address
-  script hashes use the `zinder_core::wire` codecs. Storage encodings and
+  lock hashes use the `zinder_core::wire` codecs. Storage encodings and
   protobuf encodings never share a serializer just because they hold the same
   value.
 - An optional field means a genuine absence or an unavailable capability. It
