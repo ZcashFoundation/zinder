@@ -120,4 +120,40 @@ echo '{"txid":"t","detail":{"postQuantumOutputs":[{"outputIndex":0}]}}' >"$detai
 grep -q '^t:1: ' <<<"$(post_quantum_detail_mismatches "$expected" "$details")" \
   || fail "an omitted post-quantum output was not reported"
 
+# E12 expects every mempool capability without the node indexer, because
+# ingest advertises its mempool names for either mempool source and
+# WalletQuery advertises its own when ingest control does.
+eval "$(extract_function check_capabilities)"
+capability_mismatches() {
+  local wallet_names=$1 ingest_names=$2
+  (
+    unset ZINDER_NODE__INDEXER_GRPC_ADDR
+    work="$fixture_root/capabilities"
+    mkdir -p "$work"
+    server_info() { jq -nc --argjson names "$1" '{capabilities: $names, contractRevision: 18}'; }
+    wallet() { jq -nc --argjson common "$(server_info "$wallet_names")" '{info: {common: $common}}'; }
+    explorer() {
+      jq -nc --argjson common "$(server_info '["explorer.search_v2",
+        "explorer.transparent_address.activity_v3", "explorer.transparent_address.deltas_v2",
+        "explorer.transaction.detail_v5"]')" '{info: {common: $common}}'
+    }
+    ingest_control() { jq -nc --argjson info "$(server_info "$ingest_names")" '{serverInfo: $info}'; }
+    tally() { printf '%s' "$3"; }
+    note() { :; }
+    check_capabilities
+  )
+}
+wallet_reads='["wallet.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2"]'
+wallet_all='["wallet.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2",
+  "wallet.snapshot.mempool_v4", "wallet.events.mempool_v3"]'
+ingest_all='["ingest.control.mempool_snapshot_v4", "ingest.control.mempool_transaction_v3",
+  "ingest.control.mempool_events_v3"]'
+mismatches=$(capability_mismatches "$wallet_all" "$ingest_all")
+[[ -z "$mismatches" ]] || fail "E12 reported a complete capability set: $mismatches"
+mismatches=$(capability_mismatches "$wallet_reads" '[]')
+grep -q '^WalletQuery does not advertise .*"wallet.events.mempool_v3"' <<<"$mismatches" \
+  || fail "E12 accepted a WalletQuery without mempool capabilities: $mismatches"
+grep -q '^IngestControl does not advertise .*"ingest.control.mempool_snapshot_v4"' <<<"$mismatches" \
+  || fail "E12 accepted an IngestControl without mempool capabilities: $mismatches"
+
 echo "verify-nu8-regtest checks passed"

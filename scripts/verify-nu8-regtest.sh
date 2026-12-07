@@ -1509,11 +1509,12 @@ check_e6() {
 
 # E12: each native service advertises the capabilities whose bytes changed
 # meaning with post-quantum keys under their new names, none of the names they
-# replace, and contract revision 18 or later. The mempool names need the node
-# indexer, so they are expected only when it is configured.
+# replace, and contract revision 18 or later. Ingest advertises its mempool
+# names whichever mempool source it reads, and WalletQuery advertises its
+# mempool names when ingest control does, so every name is expected with or
+# without the node indexer.
 check_capabilities() {
-  local mempool=false lines
-  [[ -z "${ZINDER_NODE__INDEXER_GRPC_ADDR:-}" ]] || mempool=true
+  local lines
   {
     wallet ServerInfo '{}' | jq -c '{service: "WalletQuery", info: .info.common}' \
       || echo '{"service":"WalletQuery"}'
@@ -1522,10 +1523,10 @@ check_capabilities() {
     ingest_control ServerInfo '{}' | jq -c '{service: "IngestControl", info: .serverInfo}' \
       || echo '{"service":"IngestControl"}'
   } >"$work/server-info.jsonl" 2>>"$work/grpc-errors.log"
-  lines=$(jq -rn --slurpfile infos "$work/server-info.jsonl" --argjson mempool "$mempool" '
+  lines=$(jq -rn --slurpfile infos "$work/server-info.jsonl" '
     {WalletQuery: {
-       current: (["wallet.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2"]
-         + if $mempool then ["wallet.snapshot.mempool_v4", "wallet.events.mempool_v3"] else [] end),
+       current: ["wallet.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2",
+         "wallet.snapshot.mempool_v4", "wallet.events.mempool_v3"],
        retired: ["wallet.read.transaction_by_id_v2", "wallet.read.transparent_outpoint_spend_status_v1",
          "wallet.snapshot.mempool_v3", "wallet.events.mempool_v2"]},
      ExplorerQuery: {
@@ -1534,8 +1535,8 @@ check_capabilities() {
        retired: ["explorer.search_v1", "explorer.transparent_address.activity_v2",
          "explorer.transparent_address.deltas_v1", "explorer.transaction.detail_v4"]},
      IngestControl: {
-       current: (if $mempool then ["ingest.control.mempool_snapshot_v4",
-         "ingest.control.mempool_transaction_v3", "ingest.control.mempool_events_v3"] else [] end),
+       current: ["ingest.control.mempool_snapshot_v4", "ingest.control.mempool_transaction_v3",
+         "ingest.control.mempool_events_v3"],
        retired: ["ingest.control.mempool_snapshot_v3", "ingest.control.mempool_transaction_v2",
          "ingest.control.mempool_events_v2"]}} as $want
     | $infos[] | .service as $s | (.info.capabilities // []) as $has
