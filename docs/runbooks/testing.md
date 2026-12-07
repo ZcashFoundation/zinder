@@ -763,7 +763,7 @@ jq -c '.blocks[] | select(.height > 0)
   services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json |
   while read -r request; do
     curl -sS -H 'content-type: application/json' --data-binary @- "$rpc" <<<"$request" |
-      jq -e '.result == null' >/dev/null || { echo >&2 "submitblock failed"; break; }
+      jq -e '.error == null and .result == null' >/dev/null || { echo >&2 "submitblock failed"; exit 1; }
   done
 ```
 
