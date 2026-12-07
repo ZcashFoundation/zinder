@@ -50,6 +50,7 @@
 //! against this one.
 
 pub mod binary_path;
+pub mod block_fixtures;
 pub mod block_merkle_root;
 pub mod canonical_writer_fixture;
 pub mod chain_fixture;
@@ -66,6 +67,7 @@ pub mod mock_node_source;
 pub mod mock_transaction_broadcaster;
 pub mod network_upgrade_fixtures;
 pub mod note_commitment_chain;
+pub mod nu8_regtest_chain;
 pub mod ops_healthcheck;
 pub mod orchard_test_key;
 pub mod postgres;
@@ -78,7 +80,10 @@ pub mod standard_fee;
 pub mod transparent_signer;
 pub mod wallet_serving_store_fixture;
 
-pub use block_merkle_root::recompute_block_merkle_root;
+pub use block_fixtures::{BLOCK_FIXTURES, fixture_block_bytes};
+pub use block_merkle_root::{
+    child_block_with_coinbase_height, recompute_block_merkle_root, regtest_genesis_block_bytes,
+};
 pub use canonical_writer_fixture::{CanonicalBaseline, CanonicalWriterFixture};
 pub use chain_fixture::{
     ChainFixture, FixtureBlock, FixtureTransactionRows, build_fixture_transaction_rows,
@@ -109,6 +114,10 @@ pub use network_upgrade_fixtures::{
     local_network_from_activations, sample_regtest_upgrade_activations,
 };
 pub use note_commitment_chain::{commitment_tree_checkpoints, with_note_commitments};
+pub use nu8_regtest_chain::{
+    NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8AddressCapture, Nu8AddressUnspentOutput,
+    Nu8ChainState, Nu8PostQuantumOutput, Nu8RegtestChain, Nu8TransactionOracle,
+};
 pub use ops_healthcheck::{OpsEndpointStub, check_binary_healthcheck};
 pub use orchard_test_key::{OrchardAddress, OrchardTestKey, regtest_unified_address};
 pub use public_listener_probe::{

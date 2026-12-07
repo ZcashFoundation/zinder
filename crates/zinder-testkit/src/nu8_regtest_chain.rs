@@ -1,0 +1,862 @@
+//! The Zakura NU8 Regtest chain fixture, decoded for tests.
+//!
+//! The fixture holds every block of a Zakura Regtest chain from genesis to
+//! height 133, captured from `zakurad` with `getblock` verbosity 0 and 2. NU8
+//! and post-quantum transparent coins activate at height
+//! [`NU8_ACTIVATION_HEIGHT`]. Each transaction carries the node's own answer
+//! for its identity, version, stated fee, inputs, and outputs, which tests
+//! compare against what Zinder derives from the raw bytes.
+//!
+//! The fixture also holds the node's address index answers
+//! (`getaddressutxos`, `getaddressbalance`, and `getaddresstxids`) for every
+//! post-quantum lookup string and script address involved, at the tip and
+//! while each of two reorganizations had a block invalidated.
+
+use std::collections::{BTreeMap, HashMap};
+
+use eyre::{Result, eyre};
+use serde_json::Value;
+use zinder_core::{
+    AuthDigest, BlockHash, BlockHeight, BlockId, CommitmentTreeAccumulator,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ConsensusBranchId, LockboxDeposit, Network,
+    NetworkUpgradeActivation, NetworkUpgradeActivations, TransactionId, TransparentLockHash,
+    TransparentOutPoint,
+    wire::{
+        decode_rpc_auth_digest_hex, decode_rpc_block_hash_hex, decode_rpc_transaction_id_hex,
+        encode_internal_transaction_id, encode_rpc_block_hash_hex,
+    },
+};
+use zinder_source::{
+    SourceBlock,
+    decode::{decode_block, decode_block_without_merkle_check, transaction_merkle_root},
+};
+
+const NU8_CHAIN_FIXTURE: &str =
+    include_str!("../../../services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json");
+
+/// Height at which the fixture chain activates NU8 and post-quantum
+/// transparent coins.
+pub const NU8_ACTIVATION_HEIGHT: BlockHeight = BlockHeight::new(110);
+
+/// Network upgrades in activation order, as the fixture names them.
+const UPGRADE_ORDER: [&str; 12] = [
+    "Overwinter",
+    "Sapling",
+    "Blossom",
+    "Heartwood",
+    "Canopy",
+    "NU5",
+    "NU6",
+    "NU6.1",
+    "NU6.2",
+    "NU6.3",
+    "NU7",
+    "NU8",
+];
+
+/// What the node's `getblock` verbosity 2 answer says about one transaction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Nu8TransactionOracle {
+    /// Transaction identifier.
+    pub transaction_id: TransactionId,
+    /// Authorization digest, which a transaction without witness data lacks.
+    pub auth_digest: Option<AuthDigest>,
+    /// Transaction format version.
+    pub version: u32,
+    /// Whether the transaction is the block's coinbase.
+    pub is_coinbase: bool,
+    /// Height a coinbase transaction commits to, which any other transaction
+    /// lacks.
+    pub coinbase_height: Option<BlockHeight>,
+    /// Fee a version 7 transaction states, in zatoshis.
+    pub explicit_fee_zat: Option<u64>,
+    /// Value each lockbox receives from a version 7 coinbase transaction.
+    pub lockbox_deposits: Vec<LockboxDeposit>,
+    /// Output index and value of each script output.
+    pub script_outputs: Vec<(u32, u64)>,
+    /// Locking script of each script output, in the order of
+    /// [`Self::script_outputs`].
+    pub script_pub_keys: Vec<Vec<u8>>,
+    /// Each post-quantum output, by output index.
+    pub post_quantum_outputs: Vec<Nu8PostQuantumOutput>,
+    /// Outpoint each script input spends, in input order. A coinbase input
+    /// is not listed.
+    pub script_inputs: Vec<TransparentOutPoint>,
+    /// Outpoint each post-quantum input spends, in input order.
+    pub post_quantum_inputs: Vec<TransparentOutPoint>,
+}
+
+impl Nu8TransactionOracle {
+    /// Sum of every output value, script and post-quantum, in zatoshis.
+    #[must_use]
+    pub fn output_total_zat(&self) -> u64 {
+        self.script_outputs
+            .iter()
+            .map(|(_, value_zat)| *value_zat)
+            .chain(
+                self.post_quantum_outputs
+                    .iter()
+                    .map(|output| output.value_zat),
+            )
+            .sum()
+    }
+}
+
+/// What the node says about one post-quantum output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Nu8PostQuantumOutput {
+    /// Output index, after the script outputs.
+    pub output_index: u32,
+    /// Output value in zatoshis.
+    pub value_zat: u64,
+    /// Post-quantum output format.
+    pub format: u8,
+    /// Signature scheme within the format.
+    pub scheme: u8,
+    /// Commitment to the key that can spend the output.
+    pub commitment: [u8; 32],
+}
+
+/// A chain state at which the fixture holds the node's address answers.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Nu8ChainState {
+    /// The tip at height 133. The answers before and after both
+    /// reorganizations are identical to these.
+    Final,
+    /// The block at height 133, whose transactions spend a post-quantum coin
+    /// and a zero-value script coin, invalidated: the tip is height 132.
+    ShallowReorgedOut,
+    /// The block at height 124, whose transaction has two post-quantum
+    /// inputs, invalidated: the tip is height 123.
+    DeepReorgedOut,
+}
+
+impl Nu8ChainState {
+    const fn fixture_key(self) -> &'static str {
+        match self {
+            Self::Final => "final",
+            Self::ShallowReorgedOut => "g1_tip_spend_reorged_out",
+            Self::DeepReorgedOut => "g2_deep_two_pq_inputs_reorged_out",
+        }
+    }
+}
+
+/// The node's address index answers for one address at one chain state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Nu8AddressAnswer {
+    /// Script of every unspent output, or `None` when nothing is unspent or
+    /// the address is a post-quantum lookup string, for which the node
+    /// reports an empty script.
+    pub script_pub_key: Option<Vec<u8>>,
+    /// `getaddressbalance` balance in zatoshis.
+    pub balance_zat: u64,
+    /// `getaddressbalance` received total in zatoshis.
+    pub received_zat: u64,
+    /// `getaddressutxos`, in the node's order.
+    pub unspent_outputs: Vec<Nu8AddressUnspentOutput>,
+    /// `getaddresstxids`, in the node's order.
+    pub transaction_ids: Vec<TransactionId>,
+}
+
+/// One `getaddressutxos` entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Nu8AddressUnspentOutput {
+    /// Unspent outpoint.
+    pub outpoint: TransparentOutPoint,
+    /// Value in zatoshis.
+    pub value_zat: u64,
+    /// Height of the block that mined the output.
+    pub block_height: BlockHeight,
+}
+
+/// The node's address answers at one chain state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Nu8AddressCapture {
+    /// The node's tip when it answered.
+    pub tip: BlockId,
+    /// Answers by address text, script addresses and post-quantum lookup
+    /// strings alike.
+    pub answers: BTreeMap<String, Nu8AddressAnswer>,
+}
+
+/// The NU8 fixture chain from height 1 to its tip, with the genesis block's
+/// bytes and the node's answers for it kept apart.
+pub struct Nu8RegtestChain {
+    activations: NetworkUpgradeActivations,
+    genesis_block_bytes: Vec<u8>,
+    blocks: BTreeMap<BlockHeight, SourceBlock>,
+    oracles: BTreeMap<BlockHeight, Vec<Nu8TransactionOracle>>,
+    lookup_strings: Vec<String>,
+    address_captures: BTreeMap<Nu8ChainState, Nu8AddressCapture>,
+}
+
+impl Nu8RegtestChain {
+    /// Decodes the fixture and checks that every block, genesis included,
+    /// hashes to the hash the node reported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture JSON, a block, or an oracle field is
+    /// malformed, or when a block's header hash differs from the node's.
+    pub fn load() -> Result<Self> {
+        let fixture: Value = serde_json::from_str(NU8_CHAIN_FIXTURE)?;
+        let activations = fixture_activations(&fixture)?;
+        let mut genesis_block_bytes = None;
+        let mut blocks = BTreeMap::new();
+        let mut oracles = BTreeMap::new();
+        for block in array(&fixture, "blocks")? {
+            let height = BlockHeight::new(u32::try_from(unsigned(block, "height")?)?);
+            let raw_block_bytes = hex::decode(text(block, "raw_block_hex")?)?;
+            let node_hash = decode_rpc_block_hash_hex(text(block, "hash")?)?;
+            if height.value() == 0 {
+                let decoded_hash = decode_block(&raw_block_bytes)?.header().block_hash();
+                check_block_hash(height, decoded_hash, node_hash)?;
+                genesis_block_bytes = Some(raw_block_bytes);
+            } else {
+                let source_block = SourceBlock::from_raw_block_bytes(
+                    Network::ZcashRegtest,
+                    height,
+                    raw_block_bytes,
+                )?;
+                check_block_hash(height, source_block.hash, node_hash)?;
+                blocks.insert(height, source_block);
+            }
+            let transactions = array(block, "transactions")?
+                .iter()
+                .map(transaction_oracle)
+                .collect::<Result<Vec<_>>>()?;
+            oracles.insert(height, transactions);
+        }
+        let genesis_block_bytes =
+            genesis_block_bytes.ok_or_else(|| eyre!("the NU8 fixture holds no genesis block"))?;
+        let lookup_strings = field(&fixture, "lookup_strings")?
+            .as_object()
+            .ok_or_else(|| eyre!("lookup_strings is not an object"))?
+            .values()
+            .map(|lookup| {
+                lookup
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| eyre!("a lookup string is not a string"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let captures = field(&fixture, "address_captures")?;
+        let address_captures = [
+            Nu8ChainState::Final,
+            Nu8ChainState::ShallowReorgedOut,
+            Nu8ChainState::DeepReorgedOut,
+        ]
+        .into_iter()
+        .map(|state| {
+            Ok((
+                state,
+                address_capture(field(captures, state.fixture_key())?)?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+        Ok(Self {
+            activations,
+            genesis_block_bytes,
+            blocks,
+            oracles,
+            lookup_strings,
+            address_captures,
+        })
+    }
+
+    /// Every post-quantum lookup string the fixture names, those with coins
+    /// and those without.
+    #[must_use]
+    pub fn post_quantum_lookup_strings(&self) -> &[String] {
+        &self.lookup_strings
+    }
+
+    /// The node's address answers at `state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture lacks the capture.
+    pub fn address_capture(&self, state: Nu8ChainState) -> Result<&Nu8AddressCapture> {
+        self.address_captures
+            .get(&state)
+            .ok_or_else(|| eyre!("the NU8 fixture has no address capture for {state:?}"))
+    }
+
+    /// The chain cut after `height`: every block above it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture has no block at `height`.
+    pub fn truncated_at(&self, height: BlockHeight) -> Result<Self> {
+        if !self.blocks.contains_key(&height) {
+            return Err(eyre!("the NU8 fixture has no block at {}", height.value()));
+        }
+        let mut blocks = self.blocks.clone();
+        blocks.retain(|block_height, _| *block_height <= height);
+        let mut oracles = self.oracles.clone();
+        oracles.retain(|block_height, _| *block_height <= height);
+        Ok(Self {
+            activations: self.activations.clone(),
+            genesis_block_bytes: self.genesis_block_bytes.clone(),
+            blocks,
+            oracles,
+            lookup_strings: self.lookup_strings.clone(),
+            address_captures: self.address_captures.clone(),
+        })
+    }
+
+    /// The fixture's network upgrade activations.
+    #[must_use]
+    pub const fn activations(&self) -> &NetworkUpgradeActivations {
+        &self.activations
+    }
+
+    /// Every block from height 1 to the tip, by height.
+    #[must_use]
+    pub const fn source_blocks(&self) -> &BTreeMap<BlockHeight, SourceBlock> {
+        &self.blocks
+    }
+
+    /// Serialized bytes of the block at `height`, which may be the genesis
+    /// block at height 0.
+    #[must_use]
+    pub fn raw_block_bytes(&self, height: BlockHeight) -> Option<&[u8]> {
+        if height.value() == 0 {
+            return Some(&self.genesis_block_bytes);
+        }
+        self.blocks
+            .get(&height)
+            .map(|block| block.raw_block_bytes.as_slice())
+    }
+
+    /// The node's answer for each transaction of the block at `height`, which
+    /// may be the genesis block at height 0.
+    #[must_use]
+    pub fn oracles(&self, height: BlockHeight) -> &[Nu8TransactionOracle] {
+        self.oracles.get(&height).map_or(&[], Vec::as_slice)
+    }
+
+    /// Lock hash of every post-quantum output the chain creates, from the
+    /// node's recorded format, scheme, and commitment.
+    #[must_use]
+    pub fn post_quantum_output_lock_hashes(
+        &self,
+    ) -> HashMap<TransparentOutPoint, TransparentLockHash> {
+        self.oracles
+            .values()
+            .flatten()
+            .flat_map(|oracle| {
+                oracle.post_quantum_outputs.iter().map(|output| {
+                    (
+                        TransparentOutPoint::new(oracle.transaction_id, output.output_index),
+                        TransparentLockHash::of_post_quantum(
+                            output.format,
+                            output.scheme,
+                            &output.commitment,
+                        ),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// The tip block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture holds no block.
+    pub fn tip(&self) -> Result<&SourceBlock> {
+        self.blocks
+            .values()
+            .next_back()
+            .ok_or_else(|| eyre!("the NU8 fixture holds no block"))
+    }
+
+    /// Serialized bytes of the transaction at `index` of the block at
+    /// `height`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture has no such block or transaction, or
+    /// the block does not decode.
+    pub fn transaction_bytes(&self, height: BlockHeight, index: usize) -> Result<Vec<u8>> {
+        let block = self
+            .blocks
+            .get(&height)
+            .ok_or_else(|| eyre!("the NU8 fixture has no block at {}", height.value()))?;
+        let decoded = decode_block(&block.raw_block_bytes)?;
+        let transaction = decoded
+            .transactions()
+            .get(index)
+            .ok_or_else(|| eyre!("block {} has no transaction {index}", height.value()))?;
+        block
+            .raw_block_bytes
+            .get(transaction.byte_range())
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| eyre!("transaction byte range lies outside its block"))
+    }
+
+    /// The chain cut at `height`, with the outpoint `from` renamed to `to` in
+    /// the transaction at `index` of that block.
+    ///
+    /// This forges a spend the node would never mine, such as a post-quantum
+    /// input that names a script output. The block's Merkle root is
+    /// recomputed so the block still decodes, which changes its hash, so
+    /// every later block is dropped. The renamed transaction keeps the node's
+    /// original answer in [`Self::oracles`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture has no such block or transaction, or
+    /// when the transaction does not name `from` exactly once.
+    pub fn with_renamed_outpoint(
+        &self,
+        height: BlockHeight,
+        index: usize,
+        from: TransparentOutPoint,
+        to: TransparentOutPoint,
+    ) -> Result<Self> {
+        let block = self
+            .blocks
+            .get(&height)
+            .ok_or_else(|| eyre!("the NU8 fixture has no block at {}", height.value()))?;
+        let mut raw_block_bytes = block.raw_block_bytes.clone();
+        let transaction_range = decode_block(&raw_block_bytes)?
+            .transactions()
+            .get(index)
+            .ok_or_else(|| eyre!("block {} has no transaction {index}", height.value()))?
+            .byte_range();
+        let from_bytes = outpoint_bytes(from);
+        let offsets = raw_block_bytes
+            .get(transaction_range.clone())
+            .ok_or_else(|| eyre!("transaction byte range lies outside its block"))?
+            .windows(from_bytes.len())
+            .enumerate()
+            .filter(|(_, window)| *window == from_bytes)
+            .map(|(offset, _)| transaction_range.start + offset)
+            .collect::<Vec<_>>();
+        let [offset] = offsets.as_slice() else {
+            return Err(eyre!(
+                "the transaction names the outpoint {} times",
+                offsets.len()
+            ));
+        };
+        raw_block_bytes
+            .get_mut(*offset..*offset + from_bytes.len())
+            .ok_or_else(|| eyre!("outpoint bytes lie outside the block"))?
+            .copy_from_slice(&outpoint_bytes(to));
+        let merkle_root = transaction_merkle_root(
+            decode_block_without_merkle_check(&raw_block_bytes)?
+                .transactions()
+                .iter()
+                .map(zinder_source::decode::DecodedTransaction::transaction_id),
+        )
+        .ok_or_else(|| eyre!("the block holds no transaction"))?;
+        raw_block_bytes
+            .get_mut(MERKLE_ROOT_OFFSET..MERKLE_ROOT_OFFSET + merkle_root.len())
+            .ok_or_else(|| eyre!("the block is shorter than its header"))?
+            .copy_from_slice(&merkle_root);
+        let mut chain = self.truncated_at(height)?;
+        chain.blocks.insert(
+            height,
+            SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, raw_block_bytes)?,
+        );
+        Ok(chain)
+    }
+
+    /// The commitment-tree checkpoint after every block, derived from the
+    /// blocks' note commitments from an empty tree at genesis.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a block does not decode or its commitments do
+    /// not append.
+    pub fn tree_state_checkpoints(
+        &self,
+    ) -> Result<BTreeMap<BlockHeight, CommitmentTreeCheckpoint>> {
+        let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+            BlockHeight::new(0),
+            &CommitmentTreeFrontiers::default(),
+            &self.activations,
+        )?;
+        let mut checkpoints = BTreeMap::new();
+        for (height, block) in &self.blocks {
+            let (mut sapling, mut orchard, mut ironwood) = (Vec::new(), Vec::new(), Vec::new());
+            for transaction in decode_block(&block.raw_block_bytes)?.transactions() {
+                let compact = transaction.compact_transaction_data()?;
+                sapling.extend(
+                    compact
+                        .sapling_outputs
+                        .iter()
+                        .map(|output| output.commitment),
+                );
+                orchard.extend(
+                    compact
+                        .orchard_actions
+                        .iter()
+                        .map(|action| action.commitment),
+                );
+                ironwood.extend(
+                    compact
+                        .ironwood_actions
+                        .iter()
+                        .map(|action| action.commitment),
+                );
+            }
+            accumulator.append_block_commitments(*height, &sapling, &orchard, &ironwood)?;
+            checkpoints.insert(
+                *height,
+                CommitmentTreeCheckpoint::new(
+                    BlockId::new(*height, block.hash),
+                    block.block_time_seconds,
+                    accumulator.validated_frontiers()?,
+                ),
+            );
+        }
+        Ok(checkpoints)
+    }
+}
+
+/// Offset of the Merkle root in a serialized block header, after the
+/// version and the previous block hash.
+const MERKLE_ROOT_OFFSET: usize = 4 + 32;
+
+/// An outpoint as a transaction input serializes it.
+fn outpoint_bytes(outpoint: TransparentOutPoint) -> [u8; 36] {
+    let mut bytes = [0; 36];
+    bytes[..32].copy_from_slice(&encode_internal_transaction_id(outpoint.transaction_id));
+    bytes[32..].copy_from_slice(&outpoint.output_index.to_le_bytes());
+    bytes
+}
+
+fn fixture_activations(fixture: &Value) -> Result<NetworkUpgradeActivations> {
+    let heights = field(fixture, "activation_heights")?;
+    let branch_ids = field(fixture, "branch_ids")?;
+    let activations = UPGRADE_ORDER
+        .into_iter()
+        .map(|name| {
+            Ok(NetworkUpgradeActivation {
+                branch_id: ConsensusBranchId::new(u32::from_str_radix(
+                    text(branch_ids, name)?,
+                    16,
+                )?),
+                activation_height: BlockHeight::new(u32::try_from(unsigned(heights, name)?)?),
+                name: name.to_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        activations,
+    )?)
+}
+
+fn check_block_hash(
+    height: BlockHeight,
+    decoded_hash: BlockHash,
+    node_hash: BlockHash,
+) -> Result<()> {
+    if decoded_hash == node_hash {
+        return Ok(());
+    }
+    Err(eyre!(
+        "the NU8 fixture block at {} hashes to {}, but the node reported {}",
+        height.value(),
+        encode_rpc_block_hash_hex(decoded_hash),
+        encode_rpc_block_hash_hex(node_hash)
+    ))
+}
+
+fn transaction_oracle(transaction: &Value) -> Result<Nu8TransactionOracle> {
+    Ok(Nu8TransactionOracle {
+        transaction_id: decode_rpc_transaction_id_hex(text(transaction, "txid")?)?,
+        auth_digest: optional_text(transaction, "authdigest")?
+            .map(decode_rpc_auth_digest_hex)
+            .transpose()?,
+        version: u32::try_from(unsigned(transaction, "version")?)?,
+        is_coinbase: field(transaction, "is_coinbase")?
+            .as_bool()
+            .ok_or_else(|| eyre!("is_coinbase is not a boolean"))?,
+        coinbase_height: optional_unsigned(transaction, "coinbase_height")?
+            .map(|height| u32::try_from(height).map(BlockHeight::new))
+            .transpose()?,
+        explicit_fee_zat: optional_unsigned(transaction, "explicit_fee_zat")?,
+        lockbox_deposits: array(transaction, "lockbox_deposits")?
+            .iter()
+            .map(|deposit| {
+                Ok(LockboxDeposit::new(
+                    u32::try_from(unsigned(deposit, "lockbox_id")?)?,
+                    unsigned(deposit, "amount_zat")?,
+                ))
+            })
+            .collect::<Result<_>>()?,
+        script_outputs: indexed_values(field(transaction, "vout")?)?,
+        script_pub_keys: array(transaction, "vout")?
+            .iter()
+            .map(|output| Ok(hex::decode(text(output, "script_hex")?)?))
+            .collect::<Result<_>>()?,
+        post_quantum_outputs: array(transaction, "pqvout")?
+            .iter()
+            .map(post_quantum_output)
+            .collect::<Result<_>>()?,
+        script_inputs: outpoints(transaction, "vin")?,
+        post_quantum_inputs: outpoints(transaction, "pqvin")?,
+    })
+}
+
+fn post_quantum_output(output: &Value) -> Result<Nu8PostQuantumOutput> {
+    Ok(Nu8PostQuantumOutput {
+        output_index: u32::try_from(unsigned(output, "n")?)?,
+        value_zat: unsigned(output, "value_zat")?,
+        format: u8::try_from(unsigned(output, "format")?)?,
+        scheme: u8::try_from(unsigned(output, "scheme")?)?,
+        commitment: hex::decode(text(output, "commitment")?)?
+            .try_into()
+            .map_err(|_| eyre!("a post-quantum commitment is not 32 bytes"))?,
+    })
+}
+
+fn outpoints(transaction: &Value, name: &str) -> Result<Vec<TransparentOutPoint>> {
+    array(transaction, name)?
+        .iter()
+        .map(|input| {
+            Ok(TransparentOutPoint::new(
+                decode_rpc_transaction_id_hex(text(input, "txid")?)?,
+                u32::try_from(unsigned(input, "vout")?)?,
+            ))
+        })
+        .collect()
+}
+
+fn address_capture(capture: &Value) -> Result<Nu8AddressCapture> {
+    let tip = BlockId::new(
+        BlockHeight::new(u32::try_from(unsigned(capture, "tip_height")?)?),
+        decode_rpc_block_hash_hex(text(capture, "tip_hash")?)?,
+    );
+    let answers = field(capture, "addresses")?
+        .as_object()
+        .ok_or_else(|| eyre!("addresses is not an object"))?
+        .iter()
+        .map(|(address, answer)| Ok((address.clone(), address_answer(answer)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(Nu8AddressCapture { tip, answers })
+}
+
+fn address_answer(answer: &Value) -> Result<Nu8AddressAnswer> {
+    let script_pub_key = match field(answer, "script_hex")?.as_str() {
+        None | Some("") => None,
+        Some(script_hex) => Some(hex::decode(script_hex)?),
+    };
+    let unspent_outputs = array(answer, "utxos")?
+        .iter()
+        .map(|entry| {
+            let [txid, output_index, value_zat, height] = entry
+                .as_array()
+                .map(Vec::as_slice)
+                .ok_or_else(|| eyre!("a utxo entry is not an array"))?
+            else {
+                return Err(eyre!("a utxo entry does not have four fields"));
+            };
+            let number = |entry: &Value| {
+                entry
+                    .as_u64()
+                    .ok_or_else(|| eyre!("a utxo entry field is not an unsigned integer"))
+            };
+            Ok(Nu8AddressUnspentOutput {
+                outpoint: TransparentOutPoint::new(
+                    decode_rpc_transaction_id_hex(
+                        txid.as_str()
+                            .ok_or_else(|| eyre!("a utxo txid is not a string"))?,
+                    )?,
+                    u32::try_from(number(output_index)?)?,
+                ),
+                value_zat: number(value_zat)?,
+                block_height: BlockHeight::new(u32::try_from(number(height)?)?),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let transaction_ids = array(answer, "txids")?
+        .iter()
+        .map(|txid| {
+            decode_rpc_transaction_id_hex(
+                txid.as_str()
+                    .ok_or_else(|| eyre!("an address txid is not a string"))?,
+            )
+            .map_err(Into::into)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Nu8AddressAnswer {
+        script_pub_key,
+        balance_zat: unsigned(answer, "balance_zat")?,
+        received_zat: unsigned(answer, "received_zat")?,
+        unspent_outputs,
+        transaction_ids,
+    })
+}
+
+fn array<'a>(object: &'a Value, name: &str) -> Result<&'a Vec<Value>> {
+    field(object, name)?
+        .as_array()
+        .ok_or_else(|| eyre!("the NU8 fixture field {name} is not an array"))
+}
+
+fn indexed_values(outputs: &Value) -> Result<Vec<(u32, u64)>> {
+    outputs
+        .as_array()
+        .ok_or_else(|| eyre!("outputs are not an array"))?
+        .iter()
+        .map(|output| {
+            Ok((
+                u32::try_from(unsigned(output, "n")?)?,
+                unsigned(output, "value_zat")?,
+            ))
+        })
+        .collect()
+}
+
+fn field<'a>(object: &'a Value, name: &str) -> Result<&'a Value> {
+    object
+        .get(name)
+        .ok_or_else(|| eyre!("the NU8 fixture lacks the field {name}"))
+}
+
+fn optional_text<'a>(object: &'a Value, name: &str) -> Result<Option<&'a str>> {
+    let entry = field(object, name)?;
+    if entry.is_null() {
+        return Ok(None);
+    }
+    entry
+        .as_str()
+        .map(Some)
+        .ok_or_else(|| eyre!("the NU8 fixture field {name} is neither null nor a string"))
+}
+
+fn optional_unsigned(object: &Value, name: &str) -> Result<Option<u64>> {
+    let entry = field(object, name)?;
+    if entry.is_null() {
+        return Ok(None);
+    }
+    entry.as_u64().map(Some).ok_or_else(|| {
+        eyre!("the NU8 fixture field {name} is neither null nor an unsigned integer")
+    })
+}
+
+fn text<'a>(object: &'a Value, name: &str) -> Result<&'a str> {
+    field(object, name)?
+        .as_str()
+        .ok_or_else(|| eyre!("the NU8 fixture field {name} is not a string"))
+}
+
+fn unsigned(object: &Value, name: &str) -> Result<u64> {
+    field(object, name)?
+        .as_u64()
+        .ok_or_else(|| eyre!("the NU8 fixture field {name} is not an unsigned integer"))
+}
+
+#[cfg(test)]
+mod tests {
+    use zinder_core::{BlockHeight, TransparentOutPoint};
+    use zinder_source::decode::decode_block;
+
+    use super::{NU8_ACTIVATION_HEIGHT, Nu8ChainState, Nu8RegtestChain};
+
+    #[test]
+    fn fixture_decodes_with_node_answers_for_every_block() -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        assert_eq!(chain.tip()?.height.value(), 133);
+        assert_eq!(
+            chain.activations().activation_height_by_name("NU8"),
+            Some(NU8_ACTIVATION_HEIGHT)
+        );
+        for height in chain.source_blocks().keys() {
+            assert!(
+                chain
+                    .oracles(*height)
+                    .first()
+                    .is_some_and(|oracle| oracle.is_coinbase)
+            );
+        }
+        assert_eq!(chain.tree_state_checkpoints()?.len(), 133);
+        Ok(())
+    }
+
+    #[test]
+    fn genesis_keeps_its_bytes_and_answers_apart_from_the_source_blocks() -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        let genesis = BlockHeight::new(0);
+        assert!(!chain.source_blocks().contains_key(&genesis));
+        assert!(chain.raw_block_bytes(genesis).is_some());
+        assert!(
+            chain
+                .oracles(genesis)
+                .first()
+                .is_some_and(|oracle| oracle.is_coinbase && oracle.coinbase_height == Some(genesis))
+        );
+        let tip = chain.tip()?;
+        assert_eq!(
+            chain.raw_block_bytes(tip.height),
+            Some(tip.raw_block_bytes.as_slice())
+        );
+        assert_eq!(chain.raw_block_bytes(BlockHeight::new(134)), None);
+        assert!(
+            chain
+                .truncated_at(BlockHeight::new(123))?
+                .raw_block_bytes(genesis)
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn address_captures_name_their_tips_and_every_lookup_string() -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        for (state, height) in [
+            (Nu8ChainState::Final, 133),
+            (Nu8ChainState::ShallowReorgedOut, 132),
+            (Nu8ChainState::DeepReorgedOut, 123),
+        ] {
+            let capture = chain.address_capture(state)?;
+            assert_eq!(capture.tip.height.value(), height);
+            for lookup in chain.post_quantum_lookup_strings() {
+                assert!(capture.answers.contains_key(lookup), "{state:?} {lookup}");
+            }
+        }
+        assert_eq!(chain.post_quantum_lookup_strings().len(), 16);
+        let truncated = chain.truncated_at(BlockHeight::new(123))?;
+        assert_eq!(truncated.tip()?.height.value(), 123);
+        Ok(())
+    }
+
+    #[test]
+    fn a_renamed_outpoint_reaches_the_decoded_facts() -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        let funding = chain
+            .oracles(BlockHeight::new(111))
+            .get(1)
+            .ok_or_else(|| eyre::eyre!("block 111 has no spend"))?
+            .transaction_id;
+        let forged = chain.with_renamed_outpoint(
+            BlockHeight::new(112),
+            1,
+            TransparentOutPoint::new(funding, 1),
+            TransparentOutPoint::new(funding, 0),
+        )?;
+
+        assert_eq!(forged.tip()?.height, BlockHeight::new(112));
+        let decoded = decode_block(&forged.tip()?.raw_block_bytes)?;
+        let facts = decoded
+            .transactions()
+            .get(1)
+            .ok_or_else(|| eyre::eyre!("block 112 has no spend"))?
+            .public_fact_set(Some(BlockHeight::new(112)), chain.activations())?;
+        assert_eq!(
+            facts
+                .post_quantum_inputs
+                .iter()
+                .map(|input| input.spent_outpoint)
+                .collect::<Vec<_>>(),
+            vec![TransparentOutPoint::new(funding, 0)]
+        );
+        Ok(())
+    }
+}
