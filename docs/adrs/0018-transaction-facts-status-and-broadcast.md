@@ -245,7 +245,7 @@ with their retry rules are in
   a fee raises its schema version, so the views rebuild on a fresh path.
 - A fact that needs a new canonical replay format makes RocksDB canonical
   and wallet stores of an earlier format fail admission, so they rebuild.
-  PostgreSQL decodes every replay format it has written.
+  A build decodes only its own replay format.
 - A checkpoint-bootstrapped store never answers a transaction absence.
   Wallet-serving deployments build complete history, so they are unaffected.
 - A replica behind its writer answers an unpinned miss with

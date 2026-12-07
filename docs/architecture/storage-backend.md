@@ -90,18 +90,20 @@ the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
 
 Each block's `CanonicalBlockFacts` travel in a replay envelope of format 2
-(`CanonicalBlockReplayFormatVersion::CURRENT`). Format 2 adds two kinds of
-facts to format 1:
+(`CanonicalBlockReplayFormatVersion::CURRENT`), the only format this build
+reads. An envelope of any other format fails to decode. Format 2 carries two
+kinds of facts beyond the block and transaction facts:
 
 - the facts of version 7 transactions: the explicit fee, post-quantum outputs
   and inputs, and lockbox deposits;
 - each transaction's transparent input and output serialized sizes, which
   ZIP 317 divides by 150 and 34 bytes to count transparent logical actions.
 
-A format 1 payload that holds either kind fails to decode, and the encoder
-refuses to write one. A format 2 payload also fails when a transaction's
-transparent sizes cannot hold its counted inputs and outputs: each size is zero
-without any, and otherwise at least 41 bytes per input and 9 bytes per output.
+A payload fails to decode, and the encoder refuses to write it, when a
+transaction earlier than version 7 holds a version 7 fact or when a
+transaction's transparent sizes cannot hold its counted inputs and outputs:
+each size is zero without any, and otherwise at least 41 bytes per input and 9
+bytes per output.
 
 The facts digest, `CanonicalBlockFactsDigestVersion::V2`, encodes the
 transparent sizes. It encodes each version 7 fact under its own tag only when

@@ -28,14 +28,12 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum CanonicalBlockReplayFormatVersion {
-    /// Initial fact-only protobuf payload.
-    V1,
-    /// The version 1 payload plus the facts of version 7 transactions (an
-    /// explicit fee, post-quantum outputs and inputs, and lockbox deposits)
-    /// and each transaction's transparent input and output serialized sizes.
+    /// Fact-only protobuf payload, including the facts of version 7
+    /// transactions (an explicit fee, post-quantum outputs and inputs, and
+    /// lockbox deposits) and each transaction's transparent input and output
+    /// serialized sizes.
     ///
-    /// A version 1 payload never carries them, so its facts decode with zero
-    /// transparent sizes.
+    /// Its value is 2, so format 1 bytes from earlier builds stay refused.
     V2,
 }
 
@@ -47,7 +45,6 @@ impl CanonicalBlockReplayFormatVersion {
     #[must_use]
     pub const fn value(self) -> u32 {
         match self {
-            Self::V1 => 1,
             Self::V2 => 2,
         }
     }
@@ -65,7 +62,6 @@ impl TryFrom<u32> for CanonicalBlockReplayFormatVersion {
 
     fn try_from(encoded_version: u32) -> Result<Self, Self::Error> {
         match encoded_version {
-            1 => Ok(Self::V1),
             2 => Ok(Self::V2),
             _ => Err(UnsupportedCanonicalBlockReplayFormatVersion { encoded_version }),
         }
@@ -297,20 +293,19 @@ pub enum CanonicalBlockReplayEncodeError {
 /// # Errors
 ///
 /// Returns [`CanonicalBlockReplayEncodeError::InconsistentField`] when a
-/// transaction earlier than version 7 carries a fact only version 7 has, when
-/// format 1 would hold version 7 facts or transparent serialized sizes, or when
-/// a format 2 transaction's transparent sizes cannot hold its counted inputs
-/// and outputs. The decoder refuses these shapes, so the encoder never writes
-/// them.
+/// transaction earlier than version 7 carries a fact only version 7 has, or
+/// when a transaction's transparent serialized sizes cannot hold its counted
+/// inputs and outputs. The decoder refuses both shapes, so the encoder never
+/// writes them.
 pub fn encode_canonical_block_replay(
     facts: &CanonicalBlockFacts,
     format_version: CanonicalBlockReplayFormatVersion,
     reference_digest_version: CanonicalBlockFactsDigestVersion,
 ) -> Result<CanonicalBlockReplayEnvelope, CanonicalBlockReplayEncodeError> {
-    check_format_facts(facts, format_version).map_err(|(field, reason)| {
+    check_format_facts(facts).map_err(|(field, reason)| {
         CanonicalBlockReplayEncodeError::InconsistentField { field, reason }
     })?;
-    let payload = encode_payload(facts, format_version);
+    let payload = replay_record(facts).encode_to_vec();
     let reference_digest = facts.digest(reference_digest_version);
     let bytes = replay_envelope_record(format_version, payload, reference_digest).encode_to_vec();
     Ok(CanonicalBlockReplayEnvelope {
@@ -346,8 +341,8 @@ pub fn decode_canonical_block_replay(
     if envelope.payload.is_empty() {
         return Err(CanonicalBlockReplayDecodeError::MissingPayload);
     }
-    let facts = decode_payload(&envelope.payload, format_version)?;
-    let canonical_payload = encode_payload(&facts, format_version);
+    let facts = decode_payload(&envelope.payload)?;
+    let canonical_payload = replay_record(&facts).encode_to_vec();
     if canonical_payload != envelope.payload {
         return Err(CanonicalBlockReplayDecodeError::NonCanonicalPayload);
     }
@@ -396,25 +391,11 @@ fn replay_envelope_record(
     }
 }
 
-fn encode_payload(
-    facts: &CanonicalBlockFacts,
-    format_version: CanonicalBlockReplayFormatVersion,
-) -> Vec<u8> {
-    match format_version {
-        CanonicalBlockReplayFormatVersion::V1 | CanonicalBlockReplayFormatVersion::V2 => {
-            replay_record(facts).encode_to_vec()
-        }
-    }
-}
-
-fn decode_payload(
-    payload: &[u8],
-    format_version: CanonicalBlockReplayFormatVersion,
-) -> Result<CanonicalBlockFacts, CanonicalBlockReplayDecodeError> {
+fn decode_payload(payload: &[u8]) -> Result<CanonicalBlockFacts, CanonicalBlockReplayDecodeError> {
     let record = CanonicalBlockReplayRecord::decode(payload)
         .map_err(|source| CanonicalBlockReplayDecodeError::InvalidPayload { source })?;
     let facts = canonical_block_facts_from_record(record)?;
-    check_format_facts(&facts, format_version).map_err(|(field, reason)| {
+    check_format_facts(&facts).map_err(|(field, reason)| {
         CanonicalBlockReplayDecodeError::InconsistentField { field, reason }
     })?;
     Ok(facts)
@@ -423,47 +404,28 @@ fn decode_payload(
 /// Checks the rules the encoder and the decoder share, returning the field and
 /// reason of a violation.
 ///
-/// Only a version 7 transaction carries version 7 facts, and only format 2
-/// holds them. Only format 2 records transparent serialized sizes, and there
-/// they must hold the counted inputs and outputs.
-fn check_format_facts(
-    facts: &CanonicalBlockFacts,
-    format_version: CanonicalBlockReplayFormatVersion,
-) -> Result<(), (&'static str, &'static str)> {
+/// Only a version 7 transaction carries version 7 facts, and each
+/// transaction's transparent serialized sizes must hold its counted inputs and
+/// outputs.
+fn check_format_facts(facts: &CanonicalBlockFacts) -> Result<(), (&'static str, &'static str)> {
     for transaction in &facts.transactions {
-        let is_version_7 = transaction.public_facts.version == TransactionVersion::V7;
-        if !is_version_7 && carries_version_7_only_facts(transaction) {
+        if transaction.public_facts.version != TransactionVersion::V7
+            && carries_version_7_only_facts(transaction)
+        {
             return Err((
                 "payload.transactions",
                 "a transaction earlier than version 7 carries version 7 facts",
             ));
         }
-        if is_version_7 && format_version == CanonicalBlockReplayFormatVersion::V1 {
+        if !transaction
+            .public_facts
+            .counts
+            .transparent_sizes_fit_counts()
+        {
             return Err((
-                "payload.transactions",
-                "a format 1 payload carries version 7 transaction facts",
+                "payload.transactions.public_facts.counts",
+                "transparent sizes cannot hold the counted inputs and outputs",
             ));
-        }
-        let counts = transaction.public_facts.counts;
-        match format_version {
-            CanonicalBlockReplayFormatVersion::V1 => {
-                if counts.transparent_input_size_bytes != 0
-                    || counts.transparent_output_size_bytes != 0
-                {
-                    return Err((
-                        "payload.transactions.public_facts.counts",
-                        "a format 1 payload carries transparent sizes",
-                    ));
-                }
-            }
-            CanonicalBlockReplayFormatVersion::V2 => {
-                if !counts.transparent_sizes_fit_counts() {
-                    return Err((
-                        "payload.transactions.public_facts.counts",
-                        "transparent sizes cannot hold the counted inputs and outputs",
-                    ));
-                }
-            }
         }
     }
     Ok(())
@@ -1343,10 +1305,10 @@ mod tests {
 
     #[test]
     fn encoder_wrapper_exposes_block_identity_without_changing_durable_bytes() -> Result<()> {
-        let facts = format_1_block_facts();
+        let facts = rich_block_facts();
         let encoding = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::V2,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
 
@@ -1362,19 +1324,17 @@ mod tests {
     }
 
     #[test]
-    fn replay_v1_encoding_matches_its_golden_digest() -> Result<()> {
+    fn replay_v2_encoding_matches_its_golden_digest() -> Result<()> {
         let encoding = encoded_replay()?;
         let actual_digest: [u8; 32] = Sha256::digest(encoding.as_bytes()).into();
 
-        // This digest is the durable V1 byte contract. A semantic or wire
-        // change requires a new replay format version, not an updated V1 hash.
-        // The envelope records its facts digest version, so only a new facts
-        // digest version moves it.
+        // This digest is the durable V2 byte contract. A semantic or wire
+        // change requires a new replay format version, not an updated V2 hash.
         assert_eq!(
             actual_digest,
             [
-                38, 178, 33, 0, 65, 142, 83, 164, 97, 82, 140, 24, 36, 240, 130, 176, 183, 235,
-                148, 58, 57, 0, 168, 230, 157, 125, 18, 134, 41, 46, 84, 33,
+                98, 207, 2, 171, 237, 198, 168, 23, 60, 186, 10, 69, 218, 175, 101, 75, 75, 136,
+                222, 200, 88, 168, 77, 28, 241, 88, 125, 48, 125, 188, 240, 11,
             ]
         );
         Ok(())
@@ -1382,20 +1342,20 @@ mod tests {
 
     #[test]
     fn from_authenticated_facts_matches_decoded_replay() -> Result<()> {
-        let facts = format_1_block_facts();
+        let facts = rich_block_facts();
         let encoding = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::V2,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let direct = ValidatedCanonicalBlockReplay::from_authenticated_facts(
             facts.clone(),
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::V2,
             CanonicalBlockFactsDigestVersion::CURRENT,
         );
         assert_eq!(
             direct.format_version(),
-            CanonicalBlockReplayFormatVersion::V1
+            CanonicalBlockReplayFormatVersion::V2
         );
         assert_eq!(direct.reference_digest(), encoding.reference_digest());
         assert_eq!(direct.facts(), &facts);
@@ -1463,7 +1423,7 @@ mod tests {
 
         let encoding = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockReplayFormatVersion::V2,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let replay = decode_canonical_block_replay(encoding.as_bytes())?;
@@ -1475,95 +1435,12 @@ mod tests {
     #[test]
     fn replay_format_versions_fail_closed_when_unknown() {
         assert_eq!(
-            CanonicalBlockReplayFormatVersion::try_from(1),
-            Ok(CanonicalBlockReplayFormatVersion::V1)
-        );
-        assert_eq!(
             CanonicalBlockReplayFormatVersion::try_from(2),
             Ok(CanonicalBlockReplayFormatVersion::V2)
         );
         assert!(CanonicalBlockReplayFormatVersion::try_from(0).is_err());
+        assert!(CanonicalBlockReplayFormatVersion::try_from(1).is_err());
         assert!(CanonicalBlockReplayFormatVersion::try_from(3).is_err());
-    }
-
-    #[test]
-    fn format_2_payload_adds_only_the_transparent_sizes_to_the_format_1_bytes() -> Result<()> {
-        let format_2 = encode_canonical_block_replay(
-            &rich_block_facts(),
-            CanonicalBlockReplayFormatVersion::V2,
-            CanonicalBlockFactsDigestVersion::CURRENT,
-        )?;
-        let format_1 = encode_canonical_block_replay(
-            &format_1_block_facts(),
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::CURRENT,
-        )?;
-        let mut payload = CanonicalBlockReplayRecord::decode(
-            CanonicalBlockReplayEnvelopeRecord::decode(format_2.as_bytes())?
-                .payload
-                .as_slice(),
-        )?;
-        for transaction in &mut payload.transactions {
-            if let Some(counts) = transaction
-                .public_facts
-                .as_mut()
-                .and_then(|public_facts| public_facts.counts.as_mut())
-            {
-                counts.transparent_input_size_bytes = 0;
-                counts.transparent_output_size_bytes = 0;
-            }
-        }
-
-        assert_eq!(
-            payload.encode_to_vec(),
-            CanonicalBlockReplayEnvelopeRecord::decode(format_1.as_bytes())?.payload
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn format_1_payload_carrying_transparent_sizes_is_refused() -> Result<()> {
-        // Either size alone is refused.
-        let only_input_size = |counts: &mut TransactionComponentCounts| {
-            counts.transparent_output_size_bytes = 0;
-        };
-        let only_output_size = |counts: &mut TransactionComponentCounts| {
-            counts.transparent_input_size_bytes = 0;
-        };
-        for keep_one_size in [only_input_size, only_output_size] {
-            let mut facts = rich_block_facts();
-            for transaction in &mut facts.transactions {
-                keep_one_size(&mut transaction.public_facts.counts);
-            }
-            assert!(matches!(
-                encode_canonical_block_replay(
-                    &facts,
-                    CanonicalBlockReplayFormatVersion::V1,
-                    CanonicalBlockFactsDigestVersion::CURRENT,
-                ),
-                Err(CanonicalBlockReplayEncodeError::InconsistentField {
-                    field: "payload.transactions.public_facts.counts",
-                    reason: "a format 1 payload carries transparent sizes",
-                })
-            ));
-        }
-
-        // The format 2 bytes, labelled format 1.
-        let encoding = encode_canonical_block_replay(
-            &rich_block_facts(),
-            CanonicalBlockReplayFormatVersion::V2,
-            CanonicalBlockFactsDigestVersion::CURRENT,
-        )?;
-        let mut envelope = CanonicalBlockReplayEnvelopeRecord::decode(encoding.as_bytes())?;
-        envelope.format_version = CanonicalBlockReplayFormatVersion::V1.value();
-        assert!(matches!(
-            decode_canonical_block_replay(&envelope.encode_to_vec()),
-            Err(CanonicalBlockReplayDecodeError::InconsistentField {
-                field: "payload.transactions.public_facts.counts",
-                reason: "a format 1 payload carries transparent sizes",
-            })
-        ));
-        Ok(())
     }
 
     #[test]
@@ -1632,7 +1509,7 @@ mod tests {
     #[test]
     fn transparent_sizes_change_the_reference_digest() {
         let sized = rich_block_facts();
-        let unsized_facts = format_1_block_facts();
+        let unsized_facts = unsized_block_facts();
 
         assert_ne!(
             sized.digest(CanonicalBlockFactsDigestVersion::CURRENT),
@@ -1652,39 +1529,6 @@ mod tests {
 
         assert_eq!(replay.reference_digest(), encoding.reference_digest());
         assert_eq!(replay.into_facts(), facts);
-        Ok(())
-    }
-
-    #[test]
-    fn format_1_payload_carrying_version_7_facts_is_refused() -> Result<()> {
-        let facts = version_7_block_facts();
-        assert!(matches!(
-            encode_canonical_block_replay(
-                &facts,
-                CanonicalBlockReplayFormatVersion::V1,
-                CanonicalBlockFactsDigestVersion::CURRENT,
-            ),
-            Err(CanonicalBlockReplayEncodeError::InconsistentField {
-                field: "payload.transactions",
-                reason: "a format 1 payload carries version 7 transaction facts",
-            })
-        ));
-
-        // The format 2 bytes, labelled format 1.
-        let encoding = encode_canonical_block_replay(
-            &facts,
-            CanonicalBlockReplayFormatVersion::V2,
-            CanonicalBlockFactsDigestVersion::CURRENT,
-        )?;
-        let mut envelope = CanonicalBlockReplayEnvelopeRecord::decode(encoding.as_bytes())?;
-        envelope.format_version = CanonicalBlockReplayFormatVersion::V1.value();
-        assert!(matches!(
-            decode_canonical_block_replay(&envelope.encode_to_vec()),
-            Err(CanonicalBlockReplayDecodeError::InconsistentField {
-                field: "payload.transactions",
-                reason: "a format 1 payload carries version 7 transaction facts",
-            })
-        ));
         Ok(())
     }
 
@@ -1959,8 +1803,8 @@ mod tests {
 
     fn encoded_replay() -> Result<super::CanonicalBlockReplayEnvelope> {
         Ok(encode_canonical_block_replay(
-            &format_1_block_facts(),
-            CanonicalBlockReplayFormatVersion::V1,
+            &rich_block_facts(),
+            CanonicalBlockReplayFormatVersion::V2,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?)
     }
@@ -1990,9 +1834,9 @@ mod tests {
         }
     }
 
-    /// The rich facts as a format 1 payload holds them: without transparent
-    /// serialized sizes, which format 1 does not record.
-    fn format_1_block_facts() -> CanonicalBlockFacts {
+    /// The rich facts without transparent serialized sizes, which the version
+    /// 1 facts digest leaves out.
+    fn unsized_block_facts() -> CanonicalBlockFacts {
         let mut facts = rich_block_facts();
         for transaction in &mut facts.transactions {
             transaction.public_facts.counts.transparent_input_size_bytes = 0;
