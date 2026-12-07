@@ -39,8 +39,9 @@ use zinder_testkit::{
 };
 
 use super::{
-    assert_report_validator_accepts, bare_report_inputs, fixture_compact_block_oracle,
-    regtest_chain_blocks_with_sapling_transfers, write_fixture_dir_with_subtree_roots,
+    assert_report_validator_accepts, bare_report_inputs, drop_leftover_schemas,
+    fixture_compact_block_oracle, regtest_chain_blocks_with_sapling_transfers,
+    write_fixture_dir_with_subtree_roots,
 };
 
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
@@ -260,6 +261,7 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
     let fixtures = write_attach_fixtures().await?;
     let logs = tempdir()?;
     let schema = "zinder_bench_seg_attach";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
 
     let build_log = logs.path().join("build.phases.jsonl");
     let build = run_postgres_benchmark(postgres_config(
@@ -770,12 +772,9 @@ async fn a_run_that_fails_after_the_build_keeps_its_completed_phases() -> Result
     let logs = tempdir()?;
     let phase_log = logs.path().join("failed.phases.jsonl");
     let reader_count = NonZeroU32::new(2).ok_or_else(|| eyre!("2 must be non-zero"))?;
-    let mut config = postgres_config(
-        fixtures.build.path(),
-        &database_url,
-        "zinder_bench_seg_interrupted",
-        &phase_log,
-    );
+    let schema = "zinder_bench_seg_interrupted";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
+    let mut config = postgres_config(fixtures.build.path(), &database_url, schema, &phase_log);
     // A start height above the build tip fails only once streaming begins,
     // after the build and its validation have finished.
     config.range_streaming = Some(RangeStreamingConfig {
@@ -800,6 +799,7 @@ async fn attach_rolls_back_inherited_live_tail_and_replays_cleanly() -> Result<(
     let fixtures = write_attach_fixtures().await?;
     let logs = tempdir()?;
     let schema = "zinder_bench_seg_attach_rollback";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
 
     let mut build_cfg = postgres_config(
         fixtures.build.path(),
@@ -959,6 +959,7 @@ async fn attach_failure_before_claim_preserves_completed_build_for_retry() -> Re
     let fixtures = write_attach_fixtures().await?;
     let logs = tempdir()?;
     let schema = "zinder_bench_seg_attach_claim_retry";
+    drop_leftover_schemas(&database_url, &[schema]).await?;
 
     let build_cfg = postgres_config(
         fixtures.build.path(),
