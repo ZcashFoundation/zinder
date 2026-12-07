@@ -78,8 +78,13 @@ use zinder_testkit::{
     with_fixture_transparent_sizes,
 };
 
+mod nu8_chain;
+
 const TEST_REORG_WINDOW: u32 = 4;
 const TEST_BITS: u32 = 0x200f_0f0f;
+/// Chain value the stubbed `ChainValuePoolsAtTip` reports for each pool, in
+/// zatoshis, unless a test sets the transparent one.
+const STUB_CHAIN_VALUE_ZAT: i64 = 1_000_000_000;
 const VALUE_POOL_IDS: [&str; 6] = [
     "transparent",
     "sprout",
@@ -93,6 +98,9 @@ type InnerWalletAdapter = WalletQueryGrpcAdapter<WalletServingQuery<(), Admitted
 type MempoolSender = mpsc::Sender<std::result::Result<wallet::MempoolEventEnvelope, Status>>;
 /// Pending transactions `WalletQuery.Transaction` reports, by transaction ID.
 type PendingTransactions = Arc<RwLock<BTreeMap<String, wallet::MempoolEntry>>>;
+/// Transparent chain value `WalletQuery.ChainValuePoolsAtTip` reports, in
+/// zatoshis.
+type TransparentChainValue = Arc<RwLock<i64>>;
 
 #[derive(Clone)]
 struct TestWalletQuery {
@@ -100,6 +108,7 @@ struct TestWalletQuery {
     chain_events_tx: broadcast::Sender<wallet::ChainEventEnvelope>,
     mempool_senders: Arc<RwLock<Vec<MempoolSender>>>,
     pending_transactions: PendingTransactions,
+    transparent_chain_value_zat: TransparentChainValue,
 }
 
 impl TestWalletQuery {
@@ -110,6 +119,7 @@ impl TestWalletQuery {
             chain_events_tx: chain_events_tx.clone(),
             mempool_senders: Arc::new(RwLock::new(Vec::new())),
             pending_transactions: Arc::new(RwLock::new(BTreeMap::new())),
+            transparent_chain_value_zat: Arc::new(RwLock::new(STUB_CHAIN_VALUE_ZAT)),
         };
         (service, chain_events_tx)
     }
@@ -360,12 +370,17 @@ impl WalletQuery for TestWalletQuery {
             height: block_id.height,
             hash: block_id.block_hash,
         });
+        let transparent_chain_value_zat = *self.transparent_chain_value_zat.read();
         let pools = VALUE_POOL_IDS
             .iter()
             .map(|pool_id| wallet::ChainValuePool {
                 id: (*pool_id).to_owned(),
                 monitored: true,
-                chain_value_zat: Some(1_000_000_000),
+                chain_value_zat: Some(if *pool_id == "transparent" {
+                    transparent_chain_value_zat
+                } else {
+                    STUB_CHAIN_VALUE_ZAT
+                }),
             })
             .collect();
         Ok(Response::new(wallet::ChainValuePoolsAtTipResponse {
@@ -1204,6 +1219,7 @@ struct WalletGrpc {
     addr: SocketAddr,
     events_tx: broadcast::Sender<wallet::ChainEventEnvelope>,
     pending_transactions: PendingTransactions,
+    transparent_chain_value_zat: TransparentChainValue,
     task: JoinHandle<()>,
 }
 
@@ -1232,6 +1248,7 @@ async fn spawn_wallet_grpc(
         WalletEndpointMetadata::default(),
     ));
     let pending_transactions = Arc::clone(&wallet_service.pending_transactions);
+    let transparent_chain_value_zat = Arc::clone(&wallet_service.transparent_chain_value_zat);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let shutdown = cancel.clone();
@@ -1249,6 +1266,7 @@ async fn spawn_wallet_grpc(
         addr,
         events_tx: wallet_events_tx,
         pending_transactions,
+        transparent_chain_value_zat,
         task,
     })
 }

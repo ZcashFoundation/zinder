@@ -80,6 +80,7 @@ use zinder_testkit::{
 };
 
 mod ahead_views;
+mod nu8_chain;
 mod retained_epoch;
 mod wallet_query_tip;
 
