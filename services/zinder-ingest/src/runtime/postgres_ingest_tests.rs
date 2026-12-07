@@ -61,7 +61,104 @@ async fn postgres_ingest_reopens_a_store_published_after_its_startup_probe() -> 
         tokio::try_join!(Box::pin(fixture.run(Arc::clone(&activations))), publish)
     })
     .await??;
-    assert_successor_can_acquire(config, reorg, &activations).await
+    assert_successor_can_acquire(config, reorg, &activations, 1).await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_waits_when_the_node_rewinds_before_it_reorgs() -> eyre::Result<()> {
+    // The node reports block 2 of the store's chain, below the visible tip.
+    check_postgres_follower_waits_on_rewind(2, "rewind", "nonempty replacement suffix").await
+}
+
+/// Follows a node whose tip is `node_tip_height`, an older block of the store's chain.
+///
+/// The store's visible tip is block 3 and its settled tip is block 1. The
+/// check passes once the writer reports the node unavailable for
+/// `expected_reason` and stops cleanly on cancellation with its tip intact.
+async fn check_postgres_follower_waits_on_rewind(
+    node_tip_height: u32,
+    label: &str,
+    expected_reason: &str,
+) -> eyre::Result<()> {
+    use zinder_runtime::ReadinessCause;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let (chain, served_block) = rewind_test_chain()?;
+    let node_tip = *chain
+        .iter()
+        .find(|block| block.height.value() == node_tip_height)
+        .ok_or_else(|| eyre::eyre!("the node tip is not in the test chain"))?;
+    let served_block = hex::encode(served_block);
+    let server = JsonRpcTestServer::start([
+        method("getbestblockheightandhash").reply_with(move |_| {
+            RpcReply::result(serde_json::json!({
+                "height": node_tip.height.value(),
+                "hash": node_tip.hash.as_bytes(),
+            }))
+        }),
+        method("getblock")
+            .reply_with(move |_| RpcReply::result(serde_json::Value::String(served_block.clone()))),
+    ])?;
+    let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
+    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
+    let (settled_tip, visible_tip) = chain
+        .first()
+        .zip(chain.last())
+        .ok_or_else(|| eyre::eyre!("empty test chain"))?;
+    publish_postgres_ingest_test_chain(config.clone(), reorg, &activations, &chain, *settled_tip)
+        .await?;
+
+    let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    let waiting_on_node = async {
+        loop {
+            if matches!(
+                readiness.runtime_readiness().report().cause,
+                ReadinessCause::NodeUnavailable(detail) if detail.last_reason.contains(expected_reason)
+            ) {
+                fixture.cancel.cancel();
+                return eyre::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let followed = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::try_join!(
+            Box::pin(fixture.run_with_readiness(Arc::clone(&activations), &readiness)),
+            waiting_on_node,
+        )
+    })
+    .await;
+    let readiness_cause = readiness.runtime_readiness().report().cause;
+    followed.map_err(|_| eyre::eyre!("the writer kept reporting {readiness_cause:?}"))??;
+    assert_successor_can_acquire(config, reorg, &activations, visible_tip.height.value()).await
+}
+
+/// Returns a three-block chain and the serialized second block.
+///
+/// The second block is a real block, so the node can serve it and the
+/// follower finds its hash in the store. The other two exist only there.
+fn rewind_test_chain() -> eyre::Result<(Vec<zinder_core::BlockId>, Vec<u8>)> {
+    use zebra_chain::serialization::ZcashSerialize as _;
+    use zinder_core::{BlockHash, BlockHeight, BlockId};
+
+    let genesis = zebra_chain::block::genesis::regtest_genesis_block();
+    let mut header = *genesis.header;
+    header.previous_block_hash = zebra_chain::block::Hash([1; 32]);
+    let second = zebra_chain::block::Block {
+        header: Arc::new(header),
+        transactions: genesis.transactions.clone(),
+    };
+    let chain = vec![
+        BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32])),
+        BlockId::new(BlockHeight::new(2), BlockHash::from_bytes(second.hash().0)),
+        BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
+    ];
+    Ok((chain, second.zcash_serialize_to_vec()?))
 }
 
 async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
@@ -78,13 +175,14 @@ async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
     )
     .await??;
     assert_eq!(fixture.cancel.is_cancelled(), target.is_none());
-    assert_successor_can_acquire(fixture_config, reorg, &activations).await
+    assert_successor_can_acquire(fixture_config, reorg, &activations, 1).await
 }
 
 async fn assert_successor_can_acquire(
     fixture_config: zinder_postgres::PostgresWriterConfig,
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: &zinder_core::NetworkUpgradeActivations,
+    visible_tip_height: u32,
 ) -> eyre::Result<()> {
     use zinder_postgres::PostgresCanonicalWriter;
     let mut successor = fixture_config;
@@ -97,7 +195,10 @@ async fn assert_successor_can_acquire(
         activations,
     )
     .await?;
-    assert_eq!(writer.event_fence().visible_tip().height.value(), 1);
+    assert_eq!(
+        writer.event_fence().visible_tip().height.value(),
+        visible_tip_height
+    );
     let _mempool = writer.open_mempool_writer().await?;
     writer.release_lease().await?;
     let (client, connection) = tokio_postgres::connect(
@@ -125,17 +226,25 @@ impl PostgresIngestFixture {
         &self,
         activations: Arc<zinder_core::NetworkUpgradeActivations>,
     ) -> eyre::Result<()> {
+        let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+        self.run_with_readiness(activations, &readiness).await
+    }
+
+    async fn run_with_readiness(
+        &self,
+        activations: Arc<zinder_core::NetworkUpgradeActivations>,
+        readiness: &ComposedReadiness,
+    ) -> eyre::Result<()> {
         use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
 
         let writer_config =
             super::canonical_writer_config(&self.command_config, Arc::clone(&activations));
-        let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
         let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
             command_config: &self.command_config,
             nodes: &self.nodes,
             activations,
             writer_config,
-            readiness: &readiness,
+            readiness,
             cancel: &self.cancel,
             endpoint_monitor: None,
         }))
@@ -243,25 +352,75 @@ async fn publish_postgres_ingest_test_baseline(
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: &zinder_core::NetworkUpgradeActivations,
 ) -> eyre::Result<()> {
-    use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-        CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
-        CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlockArtifact,
-        CompactChainMetadata, SerializedBytesDigest, UnixTimestampMillis,
-        encode_canonical_block_replay,
-    };
-    use zinder_store::{CanonicalBuildBlock, CanonicalStoreBuildPlan, RawBlobRetention};
+    use zinder_core::{BlockHash, BlockHeight, BlockId};
 
     let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
-    let parent = activations.network().genesis_hash();
+    publish_postgres_ingest_test_chain(config, reorg, activations, &[tip], tip).await
+}
+
+/// Publishes a READY store that holds `chain`, starting at height 1, and
+/// settles it through `settled_tip`.
+async fn publish_postgres_ingest_test_chain(
+    config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    chain: &[zinder_core::BlockId],
+    settled_tip: zinder_core::BlockId,
+) -> eyre::Result<()> {
+    use zinder_core::UnixTimestampMillis;
+    use zinder_store::{CanonicalStoreBuildPlan, RawBlobRetention};
+
+    let tip = *chain
+        .last()
+        .ok_or_else(|| eyre::eyre!("empty test chain"))?;
+    let mut parent = activations.network().genesis_hash();
+    let mut blocks = Vec::with_capacity(chain.len());
+    for block_id in chain {
+        blocks.push(test_build_block(*block_id, parent));
+        parent = block_id.hash;
+    }
+    let plan =
+        CanonicalStoreBuildPlan::complete(activations, 0, tip, RawBlobRetention::None, reorg)?;
+    let mut builder =
+        zinder_postgres::PostgresCanonicalBuilder::begin_construction(config, plan, [42; 32])
+            .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(settled_tip, UnixTimestampMillis::new(1), activations)
+        .await?;
+    writer.release_lease().await?;
+    Ok(())
+}
+
+/// An empty block with `block_id` and `parent` and a checkpoint at it.
+fn test_build_block(
+    block_id: zinder_core::BlockId,
+    parent: zinder_core::BlockHash,
+) -> zinder_store::CanonicalBuildBlock {
+    use zinder_core::{
+        BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
+        CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
+        CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, SerializedBytesDigest,
+        encode_canonical_block_replay,
+    };
+
     let facts = CanonicalBlockFacts {
         block_header: BlockHeaderArtifact::new(
-            tip.height, tip.hash, parent, [0; 32], [0; 32], 1, 0, [0; 32], 4, 0,
+            block_id.height,
+            block_id.hash,
+            parent,
+            [0; 32],
+            [0; 32],
+            1,
+            0,
+            [0; 32],
+            4,
+            0,
         ),
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
         transactions: Vec::new(),
     };
-    let block = CanonicalBuildBlock {
+    zinder_store::CanonicalBuildBlock {
         replay_envelope: encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::V1,
@@ -269,7 +428,7 @@ async fn publish_postgres_ingest_test_baseline(
         ),
         facts,
         compact_block: CompactBlockArtifact::empty(
-            tip,
+            block_id,
             parent,
             1,
             CompactChainMetadata {
@@ -280,22 +439,11 @@ async fn publish_postgres_ingest_test_baseline(
         ),
         tip_metadata: ChainTipMetadata::new(0, 0, 0),
         tree_state_checkpoint: Some(CommitmentTreeCheckpoint::new(
-            tip,
+            block_id,
             1,
             CommitmentTreeFrontiers::default(),
         )),
         transaction_blobs: Vec::new(),
         block_blob: None,
-    };
-    let plan =
-        CanonicalStoreBuildPlan::complete(activations, 0, tip, RawBlobRetention::None, reorg)?;
-    let mut builder =
-        zinder_postgres::PostgresCanonicalBuilder::begin_construction(config, plan, [42; 32])
-            .await?;
-    builder.bulk_load_blocks(vec![block], Vec::new()).await?;
-    let (writer, _) = builder
-        .finish_baseline(tip, UnixTimestampMillis::new(1), activations)
-        .await?;
-    writer.release_lease().await?;
-    Ok(())
+    }
 }

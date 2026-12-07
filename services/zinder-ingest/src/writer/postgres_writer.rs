@@ -56,7 +56,8 @@ use crate::{
         follow::{
             ReplacementMemory, confirm_live_subtree_roots, follow_readiness, next_settled_height,
             prepare_live_block, prepared_replacement_bytes, publish_follow_readiness,
-            reorg_window_exceeded, source_block_bytes, source_request,
+            reorg_window_exceeded, require_nonempty_replacement, source_block_bytes,
+            source_request,
         },
         require_archive_construction_source, resolve_construction_range,
         validate_first_available_height,
@@ -725,15 +726,29 @@ async fn follow_postgres_writer(
                 Err(other) => return Err(other),
             };
         state.source_outage = None;
-        if !step_postgres_follow_iteration(
+        let stepped = step_postgres_follow_iteration(
             writer,
             nodes,
             &config,
             observed_tip,
             (&mut state, activations, readiness, cancel, epoch_tx),
         )
-        .await?
-        {
+        .await;
+        let keep_following = match stepped {
+            // A step commits only after every read answered, so a failed read
+            // leaves the store as it was and the node is read again.
+            Err(CanonicalFollowError::Source(source_err)) => {
+                recover_postgres_source_failure(
+                    writer,
+                    source_err,
+                    (&mut state.source_outage, &mut state.last_lease_renewal),
+                    (readiness, &config, cancel),
+                )
+                .await?
+            }
+            stepped => stepped?,
+        };
+        if !keep_following {
             return Ok(());
         }
     }
@@ -1087,6 +1102,15 @@ async fn apply_postgres_replacement(
                 local_tip,
                 source_tip: observed_tip,
             })?;
+    let replacement_tip_height = config.target_height.map_or(observed_tip.height, |target| {
+        target.min(observed_tip.height)
+    });
+    require_nonempty_replacement(
+        first_replaced_height,
+        replacement_tip_height,
+        local_tip.height,
+        observed_tip.height,
+    )?;
     let mut predecessor_cp = writer
         .tree_state_checkpoint_at_or_before(common_parent.height)
         .await?
@@ -1095,9 +1119,6 @@ async fn apply_postgres_replacement(
             local_tip,
             source_tip: observed_tip,
         })?;
-    let replacement_tip_height = config.target_height.map_or(observed_tip.height, |target| {
-        target.min(observed_tip.height)
-    });
     let (pairs, final_cp) = prepare_postgres_replacement_suffix(
         nodes,
         config,
