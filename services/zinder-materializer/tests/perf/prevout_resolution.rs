@@ -381,12 +381,12 @@ fn transaction_rows(
         .map(|output_index| {
             produced.push(TransparentOutPoint::new(transaction_id, output_index));
             let script_pub_key = fixture_script_pub_key(position.height, output_index);
-            let address_script_hash = TransparentLockHash::of_script_pub_key(&script_pub_key);
+            let lock_hash = TransparentLockHash::of_script_pub_key(&script_pub_key);
             TransparentOutputFact::new(
                 output_index,
                 u64::from(position.height) * 10_000 + u64::from(output_index),
                 script_pub_key,
-                address_script_hash,
+                lock_hash,
             )
         })
         .collect();

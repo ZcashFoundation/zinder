@@ -7041,6 +7041,8 @@ dependencies = [
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-projection",
+ "zinder-wallet-rocksdb",
 ]
 
 [[package]]

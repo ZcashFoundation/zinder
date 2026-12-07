@@ -1375,10 +1375,10 @@ impl CanonicalHarness {
         &self,
         secondary_name: &str,
     ) -> Result<Arc<RwLock<RocksDbCanonicalSecondary>>, Box<dyn Error>> {
-        let secondary = RocksDbCanonicalSecondary::open_ready(
+        let secondary = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
             self.temporary.path().join("canonical"),
             self.temporary.path().join(secondary_name),
-            &sample_regtest_upgrade_activations(),
+            Network::ZcashRegtest,
             zinder_store::CanonicalStoreRequirements::for_blob_retention(
                 zinder_store::RawBlobRetention::None,
             ),

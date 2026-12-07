@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
 use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts, TransparentLockHash,
-    TransparentOutPoint,
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
+    TransparentInputKind, TransparentLockHash, TransparentOutPoint,
 };
 
 use super::ProducedOutput;
@@ -49,6 +49,7 @@ struct CachedOutput {
     value_zat: u64,
     lock_hash: TransparentLockHash,
     block_height: BlockHeight,
+    spending_input_kind: TransparentInputKind,
 }
 
 /// The outputs one block produced and the outpoints it spent, in the shape the
@@ -79,6 +80,7 @@ impl BlockPrevoutDelta {
                             value_zat: output.value_zat,
                             lock_hash: output.lock_hash(),
                             block_height: header.height,
+                            spending_input_kind: output.lock.spending_input_kind(),
                         },
                     )
                 })
@@ -87,7 +89,12 @@ impl BlockPrevoutDelta {
         let spent = block
             .transactions
             .iter()
-            .flat_map(|transaction| &transaction.transparent_inputs)
+            .flat_map(|transaction| {
+                transaction
+                    .transparent_inputs
+                    .iter()
+                    .chain(&transaction.post_quantum_inputs)
+            })
             .filter(|input| !input.spent_outpoint.is_coinbase_sentinel())
             .map(|input| input.spent_outpoint)
             .collect();
@@ -312,6 +319,7 @@ impl PrevoutCache {
             lock_hash: output.lock_hash,
             block_height: output.block_height,
             block_hash: height.block_hash,
+            spending_input_kind: output.spending_input_kind,
         })
     }
 
@@ -474,6 +482,42 @@ mod tests {
         cache.connect(&block(2, hash(1), &[], 0).block_header);
         cache.apply(&[block(2, hash(1), &[produced], 0)]);
         assert!(lookup(&cache, produced).is_none());
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn a_post_quantum_output_is_cached_until_a_post_quantum_input_spends_it() {
+        let mut cache = PrevoutCache::new(16);
+        let mut funding = block(1, hash(0), &[], 1);
+        for transaction in &mut funding.transactions {
+            transaction
+                .transparent_outputs
+                .push(TransparentOutputFact::post_quantum(
+                    1, 9_000, 1, 1, [0x5a; 32],
+                ));
+        }
+        cache.apply(&[funding]);
+        let post_quantum = TransparentOutPoint::new(txid(1), 1);
+
+        let script = lookup(&cache, TransparentOutPoint::new(txid(1), 0));
+        assert_eq!(
+            script.map(|output| output.spending_input_kind),
+            Some(TransparentInputKind::Script)
+        );
+        let output = lookup(&cache, post_quantum);
+        assert_eq!(output.map(|output| output.value_zat), Some(9_000));
+        assert_eq!(
+            output.map(|output| output.spending_input_kind),
+            Some(TransparentInputKind::PostQuantum)
+        );
+
+        let mut spend = block(2, hash(1), &[], 0);
+        for transaction in &mut spend.transactions {
+            transaction.post_quantum_inputs = vec![TransparentInputFact::new(0, post_quantum)];
+        }
+        cache.connect(&spend.block_header);
+        cache.apply(&[spend]);
+        assert!(lookup(&cache, post_quantum).is_none());
         assert_eq!(cache.len(), 1);
     }
 

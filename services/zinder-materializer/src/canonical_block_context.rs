@@ -25,9 +25,9 @@ use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
     CanonicalBlockFacts, CanonicalTransactionFacts, CommitmentTreeAccumulator,
     CompactBlockArtifact, Network, NetworkUpgradeActivations, TransactionFactsArtifact,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransparentLockHash,
-    TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
-    ValidatedCanonicalBlockReplay,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransparentInputFact,
+    TransparentInputKind, TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
+    TransparentSpendFact, ValidatedCanonicalBlockReplay,
 };
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, TransactionIntrinsicValueBalanceFacts,
@@ -349,7 +349,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
                 let output = produced.get(&request.outpoint).ok_or_else(|| {
                     prevout_unresolved(request.outpoint, "prevout resolution produced no output")
                 })?;
-                Ok((request.outpoint, request.into_spend_fact(output)))
+                Ok((request.outpoint, request.into_spend_fact(output)?))
             })
             .collect()
     }
@@ -631,6 +631,7 @@ const fn has_any_pool_root(roots: &BlockFinalNoteCommitmentRoots) -> bool {
 /// One transparent input awaiting its previous output.
 struct SpendRequest {
     outpoint: TransparentOutPoint,
+    input_kind: TransparentInputKind,
     input_index: u32,
     spending_transaction_id: TransactionId,
     tx_index_in_block: u32,
@@ -639,8 +640,18 @@ struct SpendRequest {
 }
 
 impl SpendRequest {
-    fn into_spend_fact(self, output: &ProducedOutput) -> TransparentSpendFact {
-        TransparentSpendFact::new(
+    /// Builds the spend fact of this input from the output it names.
+    ///
+    /// Only an input of the kind the output's lock asks for spends it: a
+    /// script input a script output, a post-quantum input a post-quantum
+    /// output. Any other pairing is a contract violation the node would not
+    /// accept, so it fails the range rather than miscount a balance.
+    fn into_spend_fact(
+        self,
+        output: &ProducedOutput,
+    ) -> Result<TransparentSpendFact, MaterializerError> {
+        check_spending_input_kind(self.input_kind, output.spending_input_kind, self.outpoint)?;
+        Ok(TransparentSpendFact::new(
             self.outpoint,
             self.input_index,
             self.spending_transaction_id,
@@ -651,7 +662,32 @@ impl SpendRequest {
             output.lock_hash,
             output.block_height,
             output.block_hash,
-        )
+        ))
+    }
+}
+
+/// Refuses an input whose kind differs from the kind of input the output it
+/// names requires.
+fn check_spending_input_kind(
+    input_kind: TransparentInputKind,
+    required: TransparentInputKind,
+    outpoint: TransparentOutPoint,
+) -> Result<(), MaterializerError> {
+    match (input_kind, required) {
+        (TransparentInputKind::Script, TransparentInputKind::Script)
+        | (TransparentInputKind::PostQuantum, TransparentInputKind::PostQuantum) => Ok(()),
+        (TransparentInputKind::Script, TransparentInputKind::PostQuantum) => {
+            Err(prevout_unresolved(
+                outpoint,
+                "a script input names a post-quantum coin, which only a post-quantum input can spend",
+            ))
+        }
+        (TransparentInputKind::PostQuantum, TransparentInputKind::Script) => {
+            Err(prevout_unresolved(
+                outpoint,
+                "a post-quantum input names a script output, which only a script input can spend",
+            ))
+        }
     }
 }
 
@@ -662,6 +698,7 @@ struct ProducedOutput {
     lock_hash: TransparentLockHash,
     block_height: BlockHeight,
     block_hash: BlockHash,
+    spending_input_kind: TransparentInputKind,
 }
 
 fn transparent_spend_requests(
@@ -692,19 +729,27 @@ fn append_spend_requests(
     requests: &mut Vec<SpendRequest>,
 ) {
     let spending_transaction_id = transaction.public_facts.transaction_id;
+    let request = |input_kind: TransparentInputKind, input: &TransparentInputFact| SpendRequest {
+        outpoint: input.spent_outpoint,
+        input_kind,
+        input_index: input.input_index,
+        spending_transaction_id,
+        tx_index_in_block,
+        block_height: block_header.height,
+        block_hash: block_header.block_hash,
+    };
     requests.extend(
         transaction
             .transparent_inputs
             .iter()
             .filter(|input| !input.spent_outpoint.is_coinbase_sentinel())
-            .map(|input| SpendRequest {
-                outpoint: input.spent_outpoint,
-                input_index: input.input_index,
-                spending_transaction_id,
-                tx_index_in_block,
-                block_height: block_header.height,
-                block_hash: block_header.block_hash,
-            }),
+            .map(|input| request(TransparentInputKind::Script, input)),
+    );
+    requests.extend(
+        transaction
+            .post_quantum_inputs
+            .iter()
+            .map(|input| request(TransparentInputKind::PostQuantum, input)),
     );
 }
 
@@ -741,6 +786,7 @@ fn produced_output_entry(
             lock_hash: output.lock_hash(),
             block_height: block_header.height,
             block_hash: block_header.block_hash,
+            spending_input_kind: output.lock.spending_input_kind(),
         },
     )
 }
@@ -750,6 +796,18 @@ fn produced_output(
     outpoint: TransparentOutPoint,
     tx_index_in_block: u32,
 ) -> Result<ProducedOutput, MaterializerError> {
+    let output = located_output(block, outpoint, tx_index_in_block)?;
+    let (_, produced) = produced_output_entry(&block.block_header, outpoint.transaction_id, output);
+    Ok(produced)
+}
+
+/// Returns the output `outpoint` names from the transaction at
+/// `tx_index_in_block` of `block`.
+fn located_output(
+    block: &CanonicalBlockFacts,
+    outpoint: TransparentOutPoint,
+    tx_index_in_block: u32,
+) -> Result<&TransparentOutputFact, MaterializerError> {
     let index = usize::try_from(tx_index_in_block).unwrap_or(usize::MAX);
     let transaction = block
         .transactions
@@ -761,7 +819,14 @@ fn produced_output(
                 "producing block does not carry the located transaction",
             )
         })?;
-    let output = transaction
+    transaction_output(transaction, outpoint)
+}
+
+fn transaction_output(
+    transaction: &CanonicalTransactionFacts,
+    outpoint: TransparentOutPoint,
+) -> Result<&TransparentOutputFact, MaterializerError> {
+    transaction
         .transparent_outputs
         .iter()
         .find(|output| output.output_index == outpoint.output_index)
@@ -770,9 +835,7 @@ fn produced_output(
                 outpoint,
                 "producing transaction has no such transparent output",
             )
-        })?;
-    let (_, produced) = produced_output_entry(&block.block_header, outpoint.transaction_id, output);
-    Ok(produced)
+        })
 }
 
 const fn prevout_unresolved(
@@ -885,8 +948,83 @@ fn transaction_facts(
                     .with_transparent_facts(
                         transaction.transparent_inputs,
                         transaction.transparent_outputs,
-                    ),
+                    )
+                    .with_post_quantum_inputs(transaction.post_quantum_inputs),
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use zinder_core::{
+        BlockHash, BlockHeight, TransactionId, TransparentInputKind, TransparentLockHash,
+        TransparentOutPoint,
+    };
+
+    use super::{ProducedOutput, SpendRequest};
+    use crate::MaterializerError;
+
+    fn spend_of(input_kind: TransparentInputKind) -> SpendRequest {
+        SpendRequest {
+            outpoint: TransparentOutPoint::new(TransactionId::from_bytes([0x81; 32]), 1),
+            input_kind,
+            input_index: 0,
+            spending_transaction_id: TransactionId::from_bytes([0x82; 32]),
+            tx_index_in_block: 1,
+            block_height: BlockHeight::new(112),
+            block_hash: BlockHash::from_bytes([0x12; 32]),
+        }
+    }
+
+    fn output_spent_by(spending_input_kind: TransparentInputKind) -> ProducedOutput {
+        ProducedOutput {
+            value_zat: 9_000,
+            lock_hash: TransparentLockHash::of_post_quantum(1, 1, &[0x5a; 32]),
+            block_height: BlockHeight::new(111),
+            block_hash: BlockHash::from_bytes([0x11; 32]),
+            spending_input_kind,
+        }
+    }
+
+    #[test]
+    fn an_input_spends_an_output_of_its_own_kind() {
+        for kind in [
+            TransparentInputKind::Script,
+            TransparentInputKind::PostQuantum,
+        ] {
+            let spend = spend_of(kind).into_spend_fact(&output_spent_by(kind));
+            assert!(
+                matches!(&spend, Ok(fact) if fact.spent_value_zat == 9_000),
+                "{kind:?}: {spend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_input_naming_an_output_of_the_other_kind_is_refused_by_name() {
+        let cases = [
+            (
+                TransparentInputKind::Script,
+                TransparentInputKind::PostQuantum,
+                "a script input names a post-quantum coin",
+            ),
+            (
+                TransparentInputKind::PostQuantum,
+                TransparentInputKind::Script,
+                "a post-quantum input names a script output",
+            ),
+        ];
+        for (input_kind, output_kind, expected) in cases {
+            let refusal = spend_of(input_kind).into_spend_fact(&output_spent_by(output_kind));
+            assert!(
+                matches!(
+                    &refusal,
+                    Err(MaterializerError::TransparentPrevoutUnresolved { reason, output_index: 1, .. })
+                        if reason.starts_with(expected)
+                ),
+                "{refusal:?}"
+            );
+        }
+    }
 }

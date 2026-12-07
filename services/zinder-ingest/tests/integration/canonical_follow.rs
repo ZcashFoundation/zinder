@@ -18,7 +18,10 @@ use parking_lot::Mutex;
 use tempfile::tempdir;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use zebra_chain::{block::Block as ZebraBlock, serialization::ZcashDeserializeInto};
+use zebra_chain::{
+    block::Block as ZebraBlock,
+    serialization::{ZcashDeserializeInto, ZcashSerialize},
+};
 use zinder_core::{
     BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
     CommitmentTreeFrontier, CommitmentTreeFrontiers, MempoolEvictionReason, Network,
@@ -92,7 +95,7 @@ fn assert_subtree_verification(metrics: &PrometheusHandle, pool: &str, outcome: 
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SourceCall {
+pub(super) enum SourceCall {
     Tip,
     Block(BlockHeight),
     Checkpoint(BlockHeight),
@@ -218,7 +221,7 @@ impl RecordingParseableSource {
         *self.tip_height.lock() = height;
     }
 
-    fn replace_chain(
+    pub(super) fn replace_chain(
         &self,
         blocks: BTreeMap<BlockHeight, SourceBlock>,
         checkpoints: BTreeMap<BlockHeight, CommitmentTreeCheckpoint>,
@@ -229,7 +232,7 @@ impl RecordingParseableSource {
         *self.tip_height.lock() = tip_height;
     }
 
-    fn clear_calls(&self) {
+    pub(super) fn clear_calls(&self) {
         self.calls.lock().clear();
         *self.tip_call_count.lock() = 0;
     }
@@ -238,7 +241,7 @@ impl RecordingParseableSource {
         *self.tip_call_count.lock()
     }
 
-    fn cancel_after_tip_call(&self, call_count: u32, cancel: CancellationToken) {
+    pub(super) fn cancel_after_tip_call(&self, call_count: u32, cancel: CancellationToken) {
         *self.cancel_after_tip_call.lock() = Some((call_count, cancel));
     }
 
@@ -261,7 +264,7 @@ impl RecordingParseableSource {
         *self.cancel_after_subtree_read.lock() = Some(cancel);
     }
 
-    fn calls(&self) -> Vec<SourceCall> {
+    pub(super) fn calls(&self) -> Vec<SourceCall> {
         self.calls.lock().clone()
     }
 
@@ -1712,7 +1715,7 @@ fn follower_to_target<'a, Source: NodeSource>(
     )
 }
 
-fn single_pass_follower<'a>(
+pub(super) fn single_pass_follower<'a>(
     source: &'a RecordingParseableSource,
     activations: &Arc<NetworkUpgradeActivations>,
     readiness: &'a ComposedReadiness,
@@ -2557,6 +2560,86 @@ async fn same_block_tree_state_that_contradicts_the_derived_checkpoint_fails_clo
         );
     }
     Ok(())
+}
+
+/// A source that serves the next block's header with an altered transaction
+/// stops the follower before any write, naming the block's height.
+#[tokio::test]
+async fn a_block_whose_transactions_do_not_hash_to_its_header_merkle_root_stops_the_follower()
+-> Result<(), Box<dyn std::error::Error>> {
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let honest = parseable_multi_block_chain()?;
+    let checkpoints = checkpoints_for_parseable_chain(&honest, &activations)?;
+    let mut altered = honest.clone();
+    let honest_block = honest
+        .get(&BlockHeight::new(3))
+        .ok_or("parseable chain must have a block at height 3")?;
+    let altered_block = with_altered_coinbase_lock_time(honest_block)?;
+    assert_eq!(altered_block.hash, honest_block.hash);
+    altered.insert(BlockHeight::new(3), altered_block);
+
+    let error =
+        append_against_tree_states(&altered, &checkpoints, checkpoints.clone(), &activations)
+            .await?;
+
+    assert!(
+        matches!(
+            error,
+            zinder_ingest::CanonicalFollowError::BlockConstruction {
+                height,
+                source: zinder_ingest::CanonicalBlockConstructionError::TransactionMerkleRootMismatch { .. },
+            } if height == BlockHeight::new(3)
+        ),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// Returns `block` with its coinbase lock time changed under the original header.
+///
+/// Both the version 4 and the version 5 transaction ID commit to the lock
+/// time, so the coinbase no longer matches the header's Merkle root.
+fn with_altered_coinbase_lock_time(
+    block: &SourceBlock,
+) -> Result<SourceBlock, Box<dyn std::error::Error>> {
+    const VERSION_4_HEADER: [u8; 4] = 0x8000_0004_u32.to_le_bytes();
+    const VERSION_5_HEADER: [u8; 4] = 0x8000_0005_u32.to_le_bytes();
+    // Lock time, expiry height, value balance, and three empty shielded counts
+    // end a transparent-only version 4 transaction.
+    const VERSION_4_TRANSPARENT_TAIL: usize = 4 + 4 + 8 + 3;
+    const VERSION_5_LOCK_TIME_OFFSET: usize = 12;
+    let mut parsed: ZebraBlock = block.raw_block_bytes.as_slice().zcash_deserialize_into()?;
+    let coinbase = parsed
+        .transactions
+        .first_mut()
+        .ok_or("fixture block has no coinbase")?;
+    let mut coinbase_bytes = coinbase.zcash_serialize_to_vec()?;
+    let lock_time_offset = match coinbase_bytes.get(..4) {
+        Some(header) if header == VERSION_5_HEADER => VERSION_5_LOCK_TIME_OFFSET,
+        Some(header) if header == VERSION_4_HEADER && coinbase_bytes.ends_with(&[0, 0, 0]) => {
+            coinbase_bytes
+                .len()
+                .checked_sub(VERSION_4_TRANSPARENT_TAIL)
+                .ok_or("fixture coinbase is shorter than its fixed tail")?
+        }
+        Some(_) | None => {
+            return Err("fixture coinbase must be version 4 transparent-only or version 5".into());
+        }
+    };
+    *coinbase_bytes
+        .get_mut(lock_time_offset)
+        .ok_or("fixture coinbase has no lock time")? ^= 1;
+    let altered: zebra_chain::transaction::Transaction =
+        coinbase_bytes.as_slice().zcash_deserialize_into()?;
+    if altered.hash() == coinbase.hash() {
+        return Err("altering the coinbase lock time kept its transaction ID".into());
+    }
+    *coinbase = Arc::new(altered);
+    Ok(SourceBlock::from_raw_block_bytes(
+        Network::ZcashRegtest,
+        block.height,
+        parsed.zcash_serialize_to_vec()?,
+    )?)
 }
 
 /// Publishes `original` through height 2, then follows to height 3 while the
