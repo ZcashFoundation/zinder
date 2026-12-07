@@ -1761,7 +1761,7 @@ where
                 };
                 let statuses = pair
                     .wallet()
-                    .outpoint_spend_statuses(outpoints.clone(), end)
+                    .outpoint_spend_statuses(outpoints, end)
                     .await
                     .map_err(QueryError::wallet_read)?
                     .into_iter()
