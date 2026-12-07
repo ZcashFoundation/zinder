@@ -5,6 +5,7 @@ mod mempool_control_deadline;
 mod mempool_cursor_recovery;
 mod mempool_snapshot_paging;
 mod node_failover;
+mod nu8_fixture_chain;
 mod tree_state_densification;
 mod tree_state_verification;
 mod upgrade_park;

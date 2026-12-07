@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 use zinder_runtime::ComposedReadiness;
 use zinder_source::ZebraJsonRpcSource;
 
+mod nu8_chain;
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_ingest_releases_leases_on_target_completion_and_shutdown() -> eyre::Result<()> {
