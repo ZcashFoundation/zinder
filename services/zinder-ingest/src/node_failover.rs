@@ -988,9 +988,70 @@ fn record_state_metrics(records: &[EndpointRecord]) {
 }
 
 #[cfg(test)]
+impl NodeFailover {
+    /// Failover over `nodes` whose standby evaluations, recorded just now,
+    /// found every endpoint after `[node]` holding the follower's visible tip.
+    pub(crate) fn with_evaluated_standbys<Endpoint>(
+        nodes: (NodeSet<Endpoint>, NodeSetSwitch<Endpoint>),
+        policy: NodeFailoverPolicy,
+    ) -> Self
+    where
+        Endpoint: NodeSource,
+    {
+        Self {
+            shared: Arc::new(evaluated_standbys(nodes, policy, None)),
+        }
+    }
+}
+
+#[cfg(test)]
+fn evaluated_standbys<Endpoint>(
+    (nodes, switch): (NodeSet<Endpoint>, NodeSetSwitch<Endpoint>),
+    policy: NodeFailoverPolicy,
+    fence: Option<FenceTips>,
+) -> FailoverShared<Endpoint> {
+    let records = (0..nodes.endpoint_count())
+        .map(|position| {
+            let standby = position != nodes.active_position();
+            EndpointRecord {
+                excluded: None,
+                state: if standby {
+                    NodeEndpointState::Standby
+                } else {
+                    NodeEndpointState::Active
+                },
+                evaluation: standby.then(|| CandidateEvaluation {
+                    diverged: false,
+                    observed_at: Instant::now(),
+                }),
+                not_ready_since: None,
+            }
+        })
+        .collect();
+    FailoverShared {
+        nodes,
+        switch,
+        fee_commit: Arc::default(),
+        policy,
+        readiness: FailoverReadiness {
+            readiness: ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]),
+            gates_node_source_input: false,
+        },
+        genesis_hash: zinder_core::Network::ZcashRegtest.genesis_hash(),
+        startup_retained_history: RetainedHistoryRequirement::RecoveryFloor(BlockHeight::new(1)),
+        value_pool_capabilities: ValuePoolCapabilities::default(),
+        fence: watch::Sender::new(fence),
+        board: Mutex::new(FailoverBoard {
+            records,
+            evaluations_applied: 1,
+            failed_switch_after: None,
+        }),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use zinder_core::{BlockHeight, Network};
-    use zinder_runtime::Readiness;
     use zinder_source::{
         NodeCapabilities, SourceBlock, UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
         UpstreamHealthSnapshot,
@@ -1069,40 +1130,11 @@ mod tests {
         standbys: Vec<MockNodeSource>,
         policy: NodeFailoverPolicy,
     ) -> FailoverShared<MockNodeSource> {
-        let records = std::iter::once(NodeEndpointState::Active)
-            .chain(standbys.iter().map(|_| NodeEndpointState::Standby))
-            .map(|state| EndpointRecord {
-                excluded: None,
-                state,
-                evaluation: (state == NodeEndpointState::Standby).then(|| CandidateEvaluation {
-                    diverged: false,
-                    observed_at: Instant::now(),
-                }),
-                not_ready_since: None,
-            })
-            .collect();
-        let (nodes, switch) = NodeSet::new(active, standbys);
-        FailoverShared {
-            nodes,
-            switch,
-            fee_commit: Arc::default(),
+        evaluated_standbys(
+            NodeSet::new(active, standbys),
             policy,
-            readiness: FailoverReadiness {
-                readiness: ComposedReadiness::new(Readiness::default(), &[]),
-                gates_node_source_input: false,
-            },
-            genesis_hash: Network::ZcashRegtest.genesis_hash(),
-            startup_retained_history: RetainedHistoryRequirement::RecoveryFloor(BlockHeight::new(
-                1,
-            )),
-            value_pool_capabilities: ValuePoolCapabilities::default(),
-            fence: watch::Sender::new(Some(visible_fence())),
-            board: Mutex::new(FailoverBoard {
-                records,
-                evaluations_applied: 1,
-                failed_switch_after: None,
-            }),
-        }
+            Some(visible_fence()),
+        )
     }
 
     #[test]

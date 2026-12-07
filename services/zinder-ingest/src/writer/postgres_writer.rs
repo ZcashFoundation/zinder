@@ -725,7 +725,6 @@ async fn follow_postgres_writer(
                 }
                 Err(other) => return Err(other),
             };
-        state.source_outage = None;
         let stepped = step_postgres_follow_iteration(
             writer,
             nodes,
@@ -735,6 +734,13 @@ async fn follow_postgres_writer(
         )
         .await;
         let keep_following = match stepped {
+            // An outage ends only once every read of an iteration answered, so
+            // a read that keeps failing after the tip read counts toward
+            // failover.
+            Ok(keep_following) => {
+                state.source_outage = None;
+                keep_following
+            }
             // A step commits only after every read answered, so a failed read
             // leaves the store as it was and the node is read again.
             Err(CanonicalFollowError::Source(source_err)) => {
@@ -746,7 +752,7 @@ async fn follow_postgres_writer(
                 )
                 .await?
             }
-            stepped => stepped?,
+            Err(error) => return Err(error),
         };
         if !keep_following {
             return Ok(());
@@ -832,17 +838,7 @@ async fn step_postgres_follow_iteration(
         )
         .await;
     }
-    let Some(source_block) = fetch_next_postgres_block(
-        writer,
-        nodes,
-        visible_tip,
-        config,
-        (state, readiness, cancel),
-    )
-    .await?
-    else {
-        return Ok(true);
-    };
+    let source_block = fetch_next_postgres_block(nodes, visible_tip, config, cancel).await?;
     if source_block.parent_hash != visible_tip.hash {
         state.tip_checkpoint = apply_postgres_replacement(
             writer,
@@ -903,16 +899,11 @@ fn publish_postgres_follow_epoch(
 }
 
 async fn fetch_next_postgres_block(
-    writer: &PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     visible_tip: BlockId,
     config: &crate::CanonicalFollowConfig,
-    (state, readiness, cancel): (
-        &mut PostgresFollowState,
-        &ComposedReadiness,
-        &CancellationToken,
-    ),
-) -> Result<Option<SourceBlock>, CanonicalFollowError> {
+    cancel: &CancellationToken,
+) -> Result<SourceBlock, CanonicalFollowError> {
     let next_height = visible_tip
         .height
         .next()
@@ -920,30 +911,12 @@ async fn fetch_next_postgres_block(
             local_tip: visible_tip,
             source_tip: visible_tip,
         })?;
-    match source_request(
+    source_request(
         config.request_timeout,
         cancel,
         nodes.fetch_block_at(next_height),
     )
     .await
-    {
-        Ok(block) => Ok(Some(block)),
-        Err(CanonicalFollowError::Cancelled) => Err(CanonicalFollowError::Cancelled),
-        Err(CanonicalFollowError::Source(source_err)) => {
-            if !recover_postgres_source_failure(
-                writer,
-                source_err,
-                (&mut state.source_outage, &mut state.last_lease_renewal),
-                (readiness, config, cancel),
-            )
-            .await?
-            {
-                return Err(CanonicalFollowError::Cancelled);
-            }
-            Ok(None)
-        }
-        Err(other) => Err(other),
-    }
 }
 
 #[allow(

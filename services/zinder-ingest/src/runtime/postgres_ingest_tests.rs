@@ -105,6 +105,78 @@ async fn postgres_follower_stops_when_the_node_forks_at_the_settled_tip() -> eyr
     follower.assert_tip_intact().await
 }
 
+/// Tip reads that answer do not end an outage that a later read of the same
+/// iteration keeps failing, so repeated checkpoint failures reach failover.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_fails_over_when_checkpoint_reads_keep_failing() -> eyre::Result<()> {
+    use zebra_chain::serialization::ZcashSerialize as _;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let (chain, second) = rewind_test_chain()?;
+    let [settled_tip, visible_tip, _] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let next = block_on(visible_tip.hash.as_bytes());
+    let next_tip = zinder_core::BlockId::new(
+        zinder_core::BlockHeight::new(3),
+        zinder_core::BlockHash::from_bytes(next.hash().0),
+    );
+    let primary = JsonRpcTestServer::start([
+        tip_stub(next_tip),
+        block_stub(&next.zcash_serialize_to_vec()?),
+        method("z_gettreestate").reply_with(|_| RpcReply::close()),
+    ])?;
+    let standby_info = serde_json::json!({"blocks": visible_tip.height.value(), "pruned": false});
+    let standby = JsonRpcTestServer::start([
+        tip_stub(*visible_tip),
+        block_stub(&second),
+        method("getblockchaininfo").reply_with(move |_| RpcReply::result(standby_info.clone())),
+    ])?;
+    let mut fixture = postgres_ingest_fixture(
+        None,
+        "checkpoint_failover",
+        CancellationToken::new(),
+        primary,
+    )?;
+    let nodes = zinder_source::NodeSet::new(
+        json_rpc_endpoint(&fixture.server)?,
+        [json_rpc_endpoint(&standby)?],
+    );
+    fixture.nodes = nodes.0.clone();
+    let failover =
+        crate::NodeFailover::with_evaluated_standbys(nodes, crate::NodeFailoverPolicy::default());
+    fixture.node_failover = Some(failover.clone());
+    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
+    publish_postgres_ingest_test_chain(
+        config.clone(),
+        reorg,
+        &activations,
+        &chain[..2],
+        *settled_tip,
+    )
+    .await?;
+    let switched = async {
+        while failover.active_position() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fixture.cancel.cancel();
+        eyre::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::try_join!(Box::pin(fixture.run(Arc::clone(&activations))), switched)
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the writer never left the endpoint whose checkpoints fail"))??;
+    let checkpoint_reads = fixture.server.requests_for("z_gettreestate")?.len();
+    assert!(checkpoint_reads >= 3, "{checkpoint_reads} checkpoint reads");
+    assert_successor_can_acquire(config, reorg, &activations, 2).await
+}
+
 /// Follows a node whose tip is `node_tip_height`, an older block of the store's chain.
 ///
 /// The check passes once the writer reports the node unavailable for
@@ -162,20 +234,10 @@ struct RewoundFollower {
 
 impl RewoundFollower {
     async fn start(node_tip: zinder_core::BlockId, label: &str) -> eyre::Result<Self> {
-        use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
-
         let (chain, served_block) = rewind_test_chain()?;
-        let served_block = hex::encode(served_block);
-        let server = JsonRpcTestServer::start([
-            method("getbestblockheightandhash").reply_with(move |_| {
-                RpcReply::result(serde_json::json!({
-                    "height": node_tip.height.value(),
-                    "hash": node_tip.hash.as_bytes(),
-                }))
-            }),
-            method("getblock").reply_with(move |_| {
-                RpcReply::result(serde_json::Value::String(served_block.clone()))
-            }),
+        let server = zinder_testkit::JsonRpcTestServer::start([
+            tip_stub(node_tip),
+            block_stub(&served_block),
         ])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
         let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
@@ -216,19 +278,41 @@ fn rewind_test_chain() -> eyre::Result<(Vec<zinder_core::BlockId>, Vec<u8>)> {
     use zebra_chain::serialization::ZcashSerialize as _;
     use zinder_core::{BlockHash, BlockHeight, BlockId};
 
-    let genesis = zebra_chain::block::genesis::regtest_genesis_block();
-    let mut header = *genesis.header;
-    header.previous_block_hash = zebra_chain::block::Hash([1; 32]);
-    let second = zebra_chain::block::Block {
-        header: Arc::new(header),
-        transactions: genesis.transactions.clone(),
-    };
+    let second = block_on([1; 32]);
     let chain = vec![
         BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32])),
         BlockId::new(BlockHeight::new(2), BlockHash::from_bytes(second.hash().0)),
         BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
     ];
     Ok((chain, second.zcash_serialize_to_vec()?))
+}
+
+/// A decodable block whose parent is `parent`, built from the Regtest genesis block.
+fn block_on(parent: [u8; 32]) -> zebra_chain::block::Block {
+    let genesis = zebra_chain::block::genesis::regtest_genesis_block();
+    let mut header = *genesis.header;
+    header.previous_block_hash = zebra_chain::block::Hash(parent);
+    zebra_chain::block::Block {
+        header: Arc::new(header),
+        transactions: genesis.transactions.clone(),
+    }
+}
+
+/// Answers every `getbestblockheightandhash` with `tip`.
+fn tip_stub(tip: zinder_core::BlockId) -> zinder_testkit::JsonRpcStub {
+    zinder_testkit::method("getbestblockheightandhash").reply_with(move |_| {
+        zinder_testkit::RpcReply::result(serde_json::json!({
+            "height": tip.height.value(),
+            "hash": tip.hash.as_bytes(),
+        }))
+    })
+}
+
+/// Answers every `getblock` with the serialized `block`.
+fn block_stub(block: &[u8]) -> zinder_testkit::JsonRpcStub {
+    let block = serde_json::Value::String(hex::encode(block));
+    zinder_testkit::method("getblock")
+        .reply_with(move |_| zinder_testkit::RpcReply::result(block.clone()))
 }
 
 async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
@@ -286,9 +370,10 @@ async fn assert_successor_can_acquire(
 struct PostgresIngestFixture {
     command_config: super::IngestCommandConfig,
     nodes: zinder_source::NodeSet<super::IngestNodeEndpoint>,
+    node_failover: Option<crate::NodeFailover>,
     cancel: CancellationToken,
     _temporary: tempfile::TempDir,
-    _server: zinder_testkit::JsonRpcTestServer,
+    server: zinder_testkit::JsonRpcTestServer,
 }
 
 impl PostgresIngestFixture {
@@ -307,8 +392,12 @@ impl PostgresIngestFixture {
     ) -> eyre::Result<()> {
         use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
 
-        let writer_config =
+        let mut writer_config =
             super::canonical_writer_config(&self.command_config, Arc::clone(&activations));
+        writer_config
+            .follow
+            .node_failover
+            .clone_from(&self.node_failover);
         let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
             command_config: &self.command_config,
             nodes: &self.nodes,
@@ -377,20 +466,28 @@ fn postgres_ingest_fixture(
         },
         env,
     )?;
-    let endpoint = super::IngestNodeEndpoint::ZebraJsonRpc(ZebraJsonRpcSource::new(
-        zinder_core::Network::ZcashRegtest,
-        server.url(),
-        zinder_source::NodeAuth::None,
-        Duration::from_secs(2),
-    )?);
-    let (nodes, _) = zinder_source::NodeSet::new(endpoint, []);
+    let (nodes, _) = zinder_source::NodeSet::new(json_rpc_endpoint(&server)?, []);
     Ok(PostgresIngestFixture {
         command_config: config,
         nodes,
+        node_failover: None,
         cancel,
         _temporary: temporary,
-        _server: server,
+        server,
     })
+}
+
+fn json_rpc_endpoint(
+    server: &zinder_testkit::JsonRpcTestServer,
+) -> eyre::Result<super::IngestNodeEndpoint> {
+    Ok(super::IngestNodeEndpoint::ZebraJsonRpc(
+        ZebraJsonRpcSource::new(
+            zinder_core::Network::ZcashRegtest,
+            server.url(),
+            zinder_source::NodeAuth::None,
+            Duration::from_secs(2),
+        )?,
+    ))
 }
 
 fn fixture_writer_config(
