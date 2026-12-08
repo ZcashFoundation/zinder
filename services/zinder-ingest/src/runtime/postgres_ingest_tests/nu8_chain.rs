@@ -7,9 +7,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
     BlockHeight, BlockId, CanonicalTransactionFacts, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, Network, NetworkUpgradeActivations,
-    TransparentInputFact, TransparentLock,
-    wire::{encode_branch_id_hex, encode_rpc_block_hash_hex},
+    CommitmentTreeFrontier, CommitmentTreeFrontiers, Network, TransparentInputFact,
+    TransparentLock, wire::encode_rpc_block_hash_hex,
 };
 use zinder_postgres::{PostgresCanonicalReader, PostgresReaderConfig, PostgresWriterConfig};
 use zinder_runtime::{ComposedReadiness, Readiness};
@@ -42,6 +41,11 @@ async fn postgres_ingest_follows_the_nu8_chain_and_stores_its_post_quantum_coins
         CancellationToken::new(),
         nu8_node(&chain, tip)?,
     )?;
+    assert_eq!(
+        zinder_source::NodeSource::fetch_network_upgrade_activations(&fixture.nodes).await?,
+        *chain.activations(),
+        "the node advertises the fixture's upgrade table in its order"
+    );
     // Construction builds to one reorg window below the node's tip, which
     // this window places just below NU8.
     fixture.command_config.runtime_config.reorg_window_blocks =
@@ -196,14 +200,13 @@ fn nu8_node(chain: &Nu8RegtestChain, tip: BlockId) -> eyre::Result<JsonRpcTestSe
         blocks.insert(encode_rpc_block_hash_hex(block.hash), raw_block);
     }
     let tip_json = json!({"height": tip.height.value(), "hash": tip.hash.as_bytes().to_vec()});
-    let blockchain_info = json!({
-        "pruned": false,
-        "blocks": tip.height.value(),
-        "upgrades": upgrades_json(chain.activations()),
-    });
+    let blockchain_info = RpcReply::blockchain_info(
+        json!({"pruned": false, "blocks": tip.height.value()}),
+        chain.activations(),
+    )?;
     JsonRpcTestServer::start([
         method("getbestblockheightandhash").reply_with(move |_| RpcReply::result(tip_json.clone())),
-        method("getblockchaininfo").reply_with(move |_| RpcReply::result(blockchain_info.clone())),
+        method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
         method("getblock")
             .reply_with(move |params| keyed_reply(&blocks, params, |raw_block| json!(raw_block))),
         method("z_gettreestate")
@@ -223,23 +226,6 @@ fn keyed_reply<Entry>(
         || RpcReply::error_with_code(-8, "block height out of range"),
         |entry| RpcReply::result(encode(entry)),
     )
-}
-
-fn upgrades_json(activations: &NetworkUpgradeActivations) -> Value {
-    activations
-        .activations()
-        .iter()
-        .map(|activation| {
-            (
-                encode_branch_id_hex(activation.branch_id),
-                json!({
-                    "name": activation.name,
-                    "activationheight": activation.activation_height.value(),
-                }),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>()
-        .into()
 }
 
 fn checkpoint_json(checkpoint: &CommitmentTreeCheckpoint) -> Value {
