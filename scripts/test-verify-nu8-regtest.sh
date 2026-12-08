@@ -222,4 +222,34 @@ if mempool_absent_with_failing_lightwalletd; then
   fail "wait_for_mempool counted a failed GetMempoolTx as an empty mempool"
 fi
 
+# A chain longer than the 1,000 blocks one WalletQuery range request may cover
+# is read in bounded requests, so every block is compared.
+long_chain_tally=$(
+  work="$fixture_root/long-chain"
+  mkdir -p "$work"
+  for ((height = 0; height <= 1001; height++)); do
+    printf '{"height":%d,"hash":"h%d","raw_b64":"r%d","txs":[{"txid":"t%d"}]}\n' \
+      "$height" "$height" "$height" "$height"
+  done >"$work/chain.jsonl"
+  wallet() {
+    [[ "$2" =~ \"start_height\":([0-9]+),\"end_height\":([0-9]+) ]] || return 1
+    local start=${BASH_REMATCH[1]} end=${BASH_REMATCH[2]} height
+    ((end - start < 1000)) || { echo >&2 "BLOCK_RANGE_TOO_LARGE"; return 1; }
+    for ((height = start; height <= end; height++)); do
+      printf '{"fullBlock":{"height":%d,"blockHash":"h%d","parentBlockHash":"h%d","payloadBytes":"r%d"}}\n' \
+        "$height" "$height" "$((height - 1))" "$height"
+    done
+  }
+  explorer() {
+    local height=${2//[^0-9]/}
+    printf '{"summary":{"blockHash":"h%s"},"transactionIds":["t%s"]}\n' "$height" "$height"
+  }
+  tally() { printf '%s %s\n%s' "$1" "$2" "$3"; }
+  eval "$(extract_function wallet_range)"
+  eval "$(extract_function compare_chain)"
+  compare_chain E2 "$work/chain.jsonl"
+)
+[[ "$long_chain_tally" == "E2 2002" ]] \
+  || fail "compare_chain did not read a 1,001-block chain in bounded requests: $(head -3 <<<"$long_chain_tally")"
+
 echo "verify-nu8-regtest checks passed"

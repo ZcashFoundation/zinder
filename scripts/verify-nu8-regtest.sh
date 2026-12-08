@@ -260,6 +260,17 @@ grpc() {
     -import-path "$import" -proto "$file" -d "$body" "127.0.0.1:$port" "$method"
 }
 wallet() { grpc "$query_port" "$proto" zinder/v1/wallet/wallet.proto "zinder.v1.wallet.WalletQuery/$1" "$2"; }
+# wallet_range METHOD FROM TO streams a WalletQuery block range method from
+# height FROM to TO in requests of at most 1,000 blocks, the longest range
+# WalletQuery accepts. It reads every request and fails if any failed.
+wallet_range() {
+  local method=$1 from=$2 to=$3 start end status=0
+  for ((start = from; start <= to; start += 1000)); do
+    end=$((start + 999 < to ? start + 999 : to))
+    wallet "$method" "{\"start_height\":$start,\"end_height\":$end}" || status=1
+  done
+  return "$status"
+}
 explorer() { grpc "$explorer_port" "$proto" zinder/v1/explorer/explorer.proto "zinder.v1.explorer.ExplorerQuery/$1" "$2"; }
 ingest_control() {
   grpc "$ingest_port" "$proto" zinder/v1/ingest/ingest.proto "zinder.v1.ingest.IngestControl/$1" "$2" \
@@ -562,7 +573,7 @@ compare_chain() {
   local id=$1 snapshot=$2 from to height lines total
   from=$(jq -s 'map(.height) | min | if . < 1 then 1 else . end' "$snapshot")
   to=$(jq -s 'map(.height) | max' "$snapshot")
-  wallet FullBlocksInRange "{\"start_height\":$from,\"end_height\":$to}" 2>>"$work/grpc-errors.log" \
+  wallet_range FullBlocksInRange "$from" "$to" 2>>"$work/grpc-errors.log" \
     | jq -c 'select(.fullBlock != null) | .fullBlock
       | {height, hash: .blockHash, parent: .parentBlockHash, raw: .payloadBytes}' >"$work/full-blocks.jsonl" || true
   for ((height = from; height <= to; height++)); do
@@ -1091,7 +1102,7 @@ check_e4() {
 # Reads the mined compact surfaces from the activation to the tip.
 collect_compact_blocks() {
   local tip=$1
-  wallet CompactBlocksInRange "{\"start_height\":$activation,\"end_height\":$tip}" \
+  wallet_range CompactBlocksInRange "$activation" "$tip" \
     | jq -c 'select(.item != null) | .item as $b | $b.transactions[]
       | {txid_b64: .transactionId, height: $b.height, fee: .data.feeZat,
          vin: [.data.transparentInputs[] | {txid_b64: .previousTransactionId, vout: .previousOutputIndex}],
