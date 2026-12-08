@@ -5,29 +5,32 @@
 //! upstream nodes, which keeps the [`WalletQueryApi`](crate::WalletQueryApi)
 //! boundary free of `zinder_proto` types.
 
-use zebra_chain::transparent::Address as ZebraTransparentAddress;
-use zinder_core::{
-    BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
-    BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
-    BroadcastUnknown, ChainEpoch, CompactBlockArtifact, MinedTransactionChainContext, Network,
-    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
-    TransactionLocation, TransparentAddressTxIndexArtifact, TransparentLockHash,
-    TransparentOutPoint, TransparentUnspentOutput, TxStatus,
-    wire::{encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex},
-};
-use zinder_proto::v1::{ops, wallet};
-use zinder_proto::wire::{
-    compact_block_message, mempool_entry_message, transparent_outpoint_spend_status_entry_message,
-    transparent_unspent_output_message,
-};
 use zinder_source::{
-    TransparentAddressParseError, parse_transparent_address, transparent_address_matches_network,
+    TransparentReceiver, TransparentReceiverParseError, parse_transparent_receiver,
 };
 
 use crate::{
     BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, FullBlock,
     NativeWalletEndpointCapabilities, QueryError, SettledTipBlock, SubtreeRoots, TransactionStatus,
     TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
+};
+use zinder_core::{
+    BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
+    BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
+    BroadcastUnknown, ChainEpoch, CompactBlockArtifact, MinedTransactionChainContext, Network,
+    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
+    TransactionLocation, TransparentAddressTxIndexArtifact, TransparentLock, TransparentLockHash,
+    TransparentOutPoint, TransparentUnspentOutput, TxStatus,
+    wire::{
+        TransparentAddressError, TransparentAddressTextError, TransparentAddressTextKind,
+        encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex,
+        transparent_address_text_kind,
+    },
+};
+use zinder_proto::v1::{ops, wallet};
+use zinder_proto::wire::{
+    compact_block_message, mempool_entry_message, transparent_outpoint_spend_status_entry_message,
+    transparent_unspent_output_message,
 };
 pub(super) use zinder_store::chain_view_message as build_chain_view_message;
 use zinder_store::{ChainEventEncodeError, chain_event_envelope_message};
@@ -143,9 +146,8 @@ pub(super) fn build_transparent_outpoint_spend_status_response(
 }
 
 /// Resolves a `wallet::AddressLookup` oneof to the typed
-/// `TransparentLockHash`. String addresses are parsed against
-/// `network` and hashed into their lock hash; raw lock-hash bytes are taken
-/// verbatim.
+/// `TransparentLockHash`. Address text is parsed against `network` with
+/// [`TransparentLockHash::of_address`]. Raw lock-hash bytes are taken verbatim.
 pub fn address_lookup_to_lock_hash(
     address: Option<wallet::AddressLookup>,
     network: Network,
@@ -168,43 +170,71 @@ pub fn address_lookup_to_lock_hash(
             Ok(TransparentLockHash::from_bytes(hash_bytes))
         }
         wallet::address_lookup::Selector::Address(address_text) => {
-            let address = parse_receivable_transparent_address(&address_text, network)?;
-            Ok(TransparentLockHash::of_script_pub_key(
-                address.script().as_raw_bytes(),
-            ))
+            TransparentLockHash::of_address(&address_text, network)
+                .map_err(|error| invalid_lock_address(&address_text, &error))
         }
     }
 }
 
-/// Parses a P2PKH or P2SH address that the wallet can look up on `network`.
+/// Parses the transparent lock that request text names on `network`: a
+/// P2PKH or P2SH address, or a lookup string naming one post-quantum key.
 ///
 /// # Errors
 ///
-/// Returns [`QueryError::InvalidAddress`] for an oversized or malformed encoding,
-/// a different network, or a TEX address that has no receivable script.
-pub fn parse_receivable_transparent_address(
+/// Returns [`QueryError::InvalidAddress`] for an oversized or malformed
+/// encoding, a different network, a TEX address that has no receivable
+/// script, or a lookup string that names no single post-quantum key.
+pub fn parse_transparent_lock(text: &str, network: Network) -> Result<TransparentLock, QueryError> {
+    TransparentLock::of_address(text, network).map_err(|error| invalid_lock_address(text, &error))
+}
+
+/// Parses a transparent receiver for a forwarded node lookup.
+///
+/// # Errors
+///
+/// Returns [`QueryError::InvalidAddress`] for an address the node cannot receive on.
+pub fn parse_transparent_lookup(
     text: &str,
     network: Network,
-) -> Result<ZebraTransparentAddress, QueryError> {
-    let address = parse_transparent_address(text).map_err(|error| QueryError::InvalidAddress {
-        reason: if matches!(error, TransparentAddressParseError::TooLong { .. }) {
-            "transparent address is longer than any valid encoding"
-        } else {
-            "transparent address could not be parsed"
-        },
-    })?;
-    if !transparent_address_matches_network(address.network_kind(), network) {
-        return Err(QueryError::InvalidAddress {
-            reason: "transparent address network does not match server network",
-        });
-    }
-    match address {
-        ZebraTransparentAddress::PayToPublicKeyHash { .. }
-        | ZebraTransparentAddress::PayToScriptHash { .. } => Ok(address),
-        ZebraTransparentAddress::Tex { .. } => Err(QueryError::InvalidAddress {
-            reason: "transparent address does not produce a receivable script",
-        }),
-    }
+) -> Result<TransparentReceiver, QueryError> {
+    parse_transparent_receiver(text, network).map_err(|error| {
+        invalid_address(
+            text,
+            matches!(error, TransparentReceiverParseError::WrongNetwork),
+            matches!(error, TransparentReceiverParseError::NotReceivable),
+        )
+    })
+}
+
+fn invalid_lock_address(text: &str, error: &TransparentAddressError) -> QueryError {
+    invalid_address(
+        text,
+        matches!(error, TransparentAddressError::WrongNetwork { .. }),
+        matches!(error, TransparentAddressError::NotTransparent { .. }),
+    )
+}
+
+fn invalid_address(text: &str, wrong_network: bool, not_receivable: bool) -> QueryError {
+    let reason = match transparent_address_text_kind(text) {
+        Err(TransparentAddressTextError::TooLong {
+            kind: TransparentAddressTextKind::Script,
+            ..
+        }) => "transparent address is longer than any valid encoding",
+        Err(TransparentAddressTextError::TooLong {
+            kind: TransparentAddressTextKind::PostQuantumLookup,
+            ..
+        }) => "post-quantum lookup string is longer than any valid encoding",
+        Ok(_) if wrong_network => "transparent address network does not match server network",
+        Ok(TransparentAddressTextKind::PostQuantumLookup) => {
+            "post-quantum lookup string does not name one post-quantum key"
+        }
+        Ok(TransparentAddressTextKind::Script) if not_receivable => {
+            "transparent address does not produce a receivable script"
+        }
+        Err(TransparentAddressTextError::SurroundingWhitespace)
+        | Ok(TransparentAddressTextKind::Script) => "transparent address could not be parsed",
+    };
+    QueryError::InvalidAddress { reason }
 }
 
 /// Builds the leading header chunk carrying the chain epoch pinned for the

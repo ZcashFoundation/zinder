@@ -11,11 +11,11 @@ use std::{
 use clap::{Args, Subcommand};
 use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
-use zebra_chain::{block::Block, serialization::ZcashDeserializeInto};
-use zinder_core::{
-    BlockHeight, BlockId, Network, NetworkUpgradeActivations, SubtreeRootArtifact, TransactionId,
+use zinder_core::{BlockHeight, BlockId, Network, NetworkUpgradeActivations, SubtreeRootArtifact};
+use zinder_source::{
+    NodeSource, SourceError,
+    decode::{DecodeError, DecodedBlock, DecodedTransaction, decode_block},
 };
-use zinder_source::{NodeSource, SourceError};
 use zinder_store::{
     CanonicalReorgPolicy, RocksDbCanonicalStore,
     edge_snapshot::{
@@ -243,9 +243,9 @@ async fn attest(
     for block in evidence.blocks {
         let observed = require_block(validator, network, block.block).await?;
         let observed_ids = observed
-            .transactions
+            .transactions()
             .iter()
-            .map(|tx| TransactionId::from_bytes(tx.hash().0));
+            .map(DecodedTransaction::transaction_id);
         if !observed_ids.eq(block.transaction_ids) {
             return Err(SnapshotCommandError::Refused(
                 "validator spot-check transaction sequence differs",
@@ -297,23 +297,36 @@ async fn require_block(
     validator: &impl NodeSource,
     network: Network,
     expected: BlockId,
-) -> Result<Block, SnapshotCommandError> {
+) -> Result<DecodedBlock, SnapshotCommandError> {
     let block = validator.fetch_block_at(expected.height).await?;
     if block.network != network || block.height != expected.height || block.hash != expected.hash {
         return Err(SnapshotCommandError::Refused(
             "validator best-chain block identity differs",
         ));
     }
-    let mut bytes = block.raw_block_bytes.as_slice();
-    let decoded: Block = (&mut bytes)
-        .zcash_deserialize_into()
-        .map_err(|_| SnapshotCommandError::Refused("validator block could not be decoded"))?;
-    if !bytes.is_empty() || decoded.hash().0 != expected.hash.as_bytes() {
+    let decoded = decode_block(&block.raw_block_bytes)
+        .map_err(|error| SnapshotCommandError::Refused(validator_block_refusal(&error)))?;
+    if decoded.header().block_hash() != expected.hash {
         return Err(SnapshotCommandError::Refused(
             "validator block header differs",
         ));
     }
     Ok(decoded)
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "every other decode refusal means the validator block is undecodable"
+)]
+const fn validator_block_refusal(error: &DecodeError) -> &'static str {
+    match error {
+        DecodeError::TrailingBytes { .. } => "validator block header differs",
+        DecodeError::TransactionMerkleRootMismatch { .. }
+        | DecodeError::DuplicateTransactionId { .. } => {
+            "validator block transactions do not match its header"
+        }
+        _ => "validator block could not be decoded",
+    }
 }
 
 async fn prepare_source(

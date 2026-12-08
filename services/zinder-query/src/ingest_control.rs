@@ -118,7 +118,10 @@ impl AdmittedIngestControl {
         IngestControlClient::new(self.channel.clone())
     }
 
-    pub(crate) fn channel(&self) -> AuthenticatedChannel {
+    /// Returns the channel admitted to this ingest control, so every caller
+    /// that reads it shares the admitted contract revision and capabilities.
+    #[must_use]
+    pub fn channel(&self) -> AuthenticatedChannel {
         self.channel.clone()
     }
 

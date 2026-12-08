@@ -29,7 +29,8 @@ use zinder_core::{
     CompactBlockArtifact, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction,
     Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
-    TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
+    TransparentAddressTxIndexArtifact, TransparentLock, TransparentLockHash,
+    TransparentUnspentOutput, TxStatus,
     wire::{
         decode_internal_transaction_id, decode_rpc_block_hash_bytes, encode_bip70_chain_name,
         encode_internal_transaction_id, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex,
@@ -37,18 +38,15 @@ use zinder_core::{
     },
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock, compact_tx_streamer_server};
-use zinder_proto::v1::wallet::{self as wallet_proto, address_lookup};
 use zinder_query::{
     ArtifactKey, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError,
     StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus,
     TransactionsInOrder, TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
     TransparentAddressUnspentOutputsRequest, TreeState, WalletQueryApi, WalletServingQuery,
-    address_lookup_to_lock_hash, status_from_query_error,
+    parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 use zinder_runtime::{RepeatedFieldGuard, ResponseCompression, RetryPushback};
-use zinder_source::{
-    NodeCapability, SourceError, parse_transparent_address, transparent_address_matches_network,
-};
+use zinder_source::{NodeCapability, SourceError, TransparentReceiver, parse_transparent_receiver};
 use zinder_store::{
     ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest, MempoolEvent,
     RawBlobRetention,
@@ -1049,28 +1047,48 @@ where
 
 const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
 
+/// Message of the `UNIMPLEMENTED` status for a post-quantum lookup string.
+///
+/// The lightwalletd protocol has no field for a post-quantum coin, so a
+/// balance, UTXO list, or history for the address would silently leave its
+/// coins out.
+pub(crate) const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "post-quantum transparent addresses \
+     are not part of the lightwalletd protocol; read them through the native WalletQuery API";
+
 /// Parses a transparent address on `network` and rejects unreceivable (TEX)
 /// encodings with the exact lightwalletd `INVALID_ARGUMENT` message.
+///
+/// A valid post-quantum lookup string returns `UNIMPLEMENTED` with
+/// [`POST_QUANTUM_ADDRESS_UNIMPLEMENTED`].
 fn parse_compat_receivable_address(
     text: &str,
     network: Network,
 ) -> Result<zebra_chain::transparent::Address, Status> {
-    let address = parse_transparent_address(text)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    if !transparent_address_matches_network(address.network_kind(), network) {
-        return Err(Status::invalid_argument(
-            "transparent address network does not match server network",
-        ));
+    match parse_transparent_receiver(text, network) {
+        Ok(TransparentReceiver::Script(address)) => Ok(address),
+        Ok(TransparentReceiver::PostQuantum(_)) => {
+            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
+        }
+        Err(error) => Err(Status::invalid_argument(error.to_string())),
     }
-    if matches!(address, zebra_chain::transparent::Address::Tex { .. }) {
-        return Err(Status::invalid_argument(
-            "transparent address does not produce a receivable script",
-        ));
-    }
-    Ok(address)
 }
 
-/// The distinct script hashes of one balance request, in request order.
+/// Parses an address for a forwarded balance read with native wallet errors.
+fn parse_compat_balance_address(
+    text: &str,
+    network: Network,
+) -> Result<zebra_chain::transparent::Address, Status> {
+    match parse_transparent_lookup(text, network)
+        .map_err(|error| status_from_query_error(&error))?
+    {
+        TransparentReceiver::Script(address) => Ok(address),
+        TransparentReceiver::PostQuantum(_) => {
+            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
+        }
+    }
+}
+
+/// The distinct lock hashes of one balance request, in request order.
 ///
 /// A request may repeat an address, so it is counted once; the request is
 /// refused at the first distinct address over
@@ -1101,19 +1119,17 @@ impl DistinctBalanceAddresses {
     }
 }
 
-/// Parses a streamed or listed lightwalletd address into its script hash on
+/// Parses a streamed or listed lightwalletd address into its lock hash on
 /// `network`, so callers keep 32 bytes per address instead of the raw string.
-fn compat_address_script_hash(
-    address: String,
-    network: Network,
-) -> Result<TransparentLockHash, Status> {
-    address_lookup_to_lock_hash(
-        Some(wallet_proto::AddressLookup {
-            selector: Some(address_lookup::Selector::Address(address)),
-        }),
-        network,
-    )
-    .map_err(|error| status_from_query_error(&error))
+fn compat_lock_hash(address: &str, network: Network) -> Result<TransparentLockHash, Status> {
+    match parse_transparent_lock(address, network)
+        .map_err(|error| status_from_query_error(&error))?
+    {
+        lock @ TransparentLock::Script { .. } => Ok(lock.lock_hash()),
+        TransparentLock::PostQuantum { .. } => {
+            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
+        }
+    }
 }
 
 fn lightwalletd_balance_value_zat(
@@ -1290,7 +1306,7 @@ where
             .network;
         let mut balance_addresses = DistinctBalanceAddresses::default();
         for address in addresses {
-            balance_addresses.admit(compat_address_script_hash(address, network)?)?;
+            balance_addresses.admit(compat_lock_hash(&address, network)?)?;
         }
         adapter
             .compat_balance_response(balance_addresses.script_hashes)
@@ -1311,7 +1327,7 @@ where
             .network;
         let mut balance_addresses = DistinctBalanceAddresses::default();
         while let Some(received) = stream.next().await {
-            balance_addresses.admit(compat_address_script_hash(received?.address, network)?)?;
+            balance_addresses.admit(compat_lock_hash(&received?.address, network)?)?;
         }
         adapter
             .compat_balance_response(balance_addresses.script_hashes)
@@ -3330,6 +3346,7 @@ mod tests {
     use zinder_core::{
         ArtifactSchemaVersion, ChainTipMetadata, TransparentAddressBalance, UnixTimestampMillis,
     };
+    use zinder_source::parse_transparent_receiver;
 
     #[test]
     fn a_forwarded_read_refusal_is_unavailable_and_other_errors_keep_their_status() {
@@ -3950,7 +3967,7 @@ mod tests {
     fn parse_compat_receivable_address_preserves_malformed_and_length_error_details()
     -> Result<(), Box<dyn std::error::Error>> {
         let malformed = "not-a-valid-zcash-address";
-        let expected_malformed = parse_transparent_address(malformed)
+        let expected_malformed = parse_transparent_receiver(malformed, Network::ZcashMainnet)
             .err()
             .ok_or("malformed address must fail")?
             .to_string();
@@ -3962,7 +3979,7 @@ mod tests {
         assert_eq!(malformed_status.message(), expected_malformed);
 
         let overlong = "t".repeat(150);
-        let expected_overlong = parse_transparent_address(&overlong)
+        let expected_overlong = parse_transparent_receiver(&overlong, Network::ZcashMainnet)
             .err()
             .ok_or("overlong address must fail")?
             .to_string();

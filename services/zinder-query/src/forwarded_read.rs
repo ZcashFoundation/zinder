@@ -571,6 +571,11 @@ pub(crate) fn owned_source_error(error: Arc<SourceError>) -> SourceError {
                 reason: reason.clone(),
             }
         }
+        SourceError::TransparentAddressUnreadableByNode { reason } => {
+            SourceError::TransparentAddressUnreadableByNode {
+                reason: reason.clone(),
+            }
+        }
         SourceError::BlockCommittedDuringRead { operation, reason } => {
             SourceError::BlockCommittedDuringRead {
                 operation,

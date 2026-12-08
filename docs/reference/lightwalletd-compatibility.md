@@ -432,7 +432,11 @@ A PostgreSQL reader can return the writer-published fee for its served tip under
 
 An unreachable endpoint, or one still awaiting verification, takes precedence over one that lacks the method, so an outage is not reported as a permanent absence. A zero fee or a reply of another shape is a node bug, not an outage, so it ends the call with `INTERNAL` without asking the next endpoint, as Go lightwalletd answers it.
 
-[ZIP 2009](https://zips.z.cash/zip-2009) lowers the ZIP 317 marginal fee from 5,000 to 1,000 zatoshis per logical action, as ZIP 317 Revision 2, and requires a node that provides `getstandardfee` to report 1,000 from `FEE_REDUCTION_HEIGHT`. That height is block 3,590,000 on Mainnet and block 4,465,026, the Testnet NU7 activation height, on Testnet. ZIP 2009 does not name Regtest, and wallets such as zingolib apply Revision 2 from NU7 there. A node prices the next block, so the height that counts is the tip plus one. Zinder forwards the node's value and never substitutes its own, so a wallet sees the fee only as current as the node it reads from.
+A node prices the next block under [ZIP 2009](https://zips.z.cash/zip-2009).
+[Explorer fees](../architecture/explorer-plane.md#fees) lists the Mainnet
+and Testnet reduction heights. ZIP 2009 leaves Regtest unspecified, and
+wallets such as zingolib use the lower fee from NU7 there. Zinder
+forwards the node's value, so the estimate is as current as the node.
 
 | Certified runtime | Reported fee, with estimator version 0 |
 | --- | --- |
@@ -585,7 +589,7 @@ snapshot continuation.
 
 When suffixes overlap, the shortest matching suffix takes precedence, as in Go lightwalletd v0.6.3. A list containing an empty suffix therefore excludes the only transaction in a singleton snapshot. An empty list excludes nothing. [Go mempool filter](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L1037-L1077)
 
-A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. Snapshot reads page through the live mempool within the 3.5 MiB unary response budget; an admitted entry that cannot fit in a single snapshot page fails the call with `UNAVAILABLE` and `UNSUPPORTED_WALLET_ENCODING`.
+A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
 
 ### `GetMempoolStream`
 
@@ -593,7 +597,6 @@ A pool list containing only unrecognized numeric values yields an empty stream. 
 
 - The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. This notification is independent of the reader's one-second secondary catch-up poll. Clients reconnect, as with lightwalletd.
 - If the tip-change signal itself closes, for example during shutdown, the stream ends with `UNAVAILABLE`, so a client does not mistake it for a new block.
-- An admitted mempool entry that exceeds the 3.5 MiB unary snapshot response budget fails the stream with `UNAVAILABLE` and `UNSUPPORTED_WALLET_ENCODING` (after any earlier snapshot pages already sent).
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`.
 
 ## RPC wait budgets

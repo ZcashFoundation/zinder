@@ -59,7 +59,7 @@ under `<store_root>/segments/`:
 | `subtree_root` | Completed shielded subtree roots per pool (`Sapling`, `Orchard`, `Ironwood`) |
 | `chain_epoch` | Retained chain epochs |
 | `chain_event` | Authenticated append and reorg history |
-| `mempool_event` | Retained mempool history. Decoded entries group compact and post-quantum facts in one payload. Opaque entries omit this payload. |
+| `mempool_event` | Retained mempool history. Decoded entries group compact and post-quantum facts in one payload. [Opaque entries](wallet-data-plane.md#opaque-mempool-entries) omit this payload. |
 | `displaced_block_facts` | Full `CanonicalBlockFacts` archived for blocks replaced by a reorg |
 
 `ZSLVTL01` records in the header whether the supplement has a fee wider

@@ -63,9 +63,10 @@ them in order. For a JSON-RPC `getblock` batch, each requested ID must appear
 once in the reply. A short reply or a repeated ID causes ingest to report
 `SourceProtocolMismatch` for the batch before assigning any reply to a height.
 
-Preparing a block parses it with Zebra's block codec. The coinbase height,
-header hash, parent hash, and time must match what the node reported, and the
-transaction IDs must hash to the header's Merkle root with no ID repeated.
+Preparing a block decodes it with `zinder_source::decode::decode_block`, which
+refuses a block whose transaction IDs do not hash to the header's Merkle root
+or repeat an ID. The coinbase height, header hash, parent hash, and time must
+then match what the node reported.
 Construction, following, and reorg replacement share this preparation, so a
 block that fails it stops ingest before any write. For version 5 and later
 transactions the Merkle root commits to the transaction ID, which leaves out
@@ -176,8 +177,8 @@ A node failure does not stop the writer. Ingest keeps its committed state,
 reports `node_unavailable` with the failure class, backs off, and resumes from
 its last commit. It logs `canonical_source_recovery` and counts retries in
 `zinder_ingest_canonical_source_recoveries_total`. Storage corruption, a schema
-mismatch, a reorg beyond the window, and a broken internal invariant stop the
-writer instead.
+mismatch, a reorg beyond the window, a block that fails to decode, and a
+broken internal invariant stop the writer instead.
 
 While it waits on the node, the follower still answers read-only control
 commands such as `WriterStatus` at once. Writes, such as mempool appends, queue
@@ -605,6 +606,10 @@ ingest logs one `mempool_staged_removals_capped` warning for that snapshot. A
 removal of a transaction that is not live, or a second addition of one that is,
 appends nothing. A client that follows events from an earlier snapshot
 therefore stays in sync, on either storage engine.
+
+Ingest uses the block decoder to hydrate each added transaction. The
+[opaque mempool rules](wallet-data-plane.md#opaque-mempool-entries) define
+when it keeps raw bytes and when a hydration failure ends the generation.
 
 After a tip change, the certified mempool can serve at its own tip for up to
 30 seconds while ingest stages a replacement. Further tip changes do not

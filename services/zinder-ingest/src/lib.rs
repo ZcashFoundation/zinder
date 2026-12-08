@@ -25,7 +25,7 @@ mod writer;
 pub use artifact_builder::{
     BlockMismatchField, CanonicalBlockConstructionError, CommitmentTreeSizes,
     PositionedCanonicalBlock, PreparedCanonicalBlock, RawBlobPolicy, RetainedRawBlobs,
-    compact_transaction_data, position_canonical_block, prepare_canonical_block,
+    position_canonical_block, prepare_canonical_block,
 };
 pub use chain_ingest::{IngestError, NodeSourceKind};
 pub use memory_pressure::{

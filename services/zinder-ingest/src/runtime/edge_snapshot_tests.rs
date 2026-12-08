@@ -12,14 +12,9 @@ use tokio::{
     net::TcpListener,
 };
 use tokio_util::sync::CancellationToken;
-use zebra_chain::{
-    block::{Height, genesis::regtest_genesis_block, merkle::Root},
-    serialization::ZcashSerialize,
-    transparent::Input,
-};
 use zinder_core::{
     BlockHash, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ShieldedProtocol,
-    SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, UnixTimestampMillis,
+    SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, TransactionId, UnixTimestampMillis,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::{NodeStorageMode, SourceBlock, SourceSubtreeRoot};
@@ -59,11 +54,10 @@ struct Validator {
 impl Validator {
     fn fixture() -> TestResult<Self> {
         let network = Network::ZcashRegtest;
-        let genesis = regtest_genesis_block();
         let genesis = SourceBlock::from_raw_block_bytes(
             network,
             BlockHeight::new(0),
-            genesis.zcash_serialize_to_vec()?,
+            zinder_testkit::regtest_genesis_block_bytes()?,
         )?;
         let early = block_after(&genesis, BlockHeight::new(4093))?;
         let before_floor = block_after(&early, BlockHeight::new(4094))?;
@@ -232,30 +226,14 @@ fn checkpoint(block: &SourceBlock) -> CommitmentTreeCheckpoint {
 }
 
 fn block_after(parent: &SourceBlock, height: BlockHeight) -> TestResult<SourceBlock> {
-    let mut block: Block = parent.raw_block_bytes.as_slice().zcash_deserialize_into()?;
-    let coinbase = block.transactions.first().ok_or("missing coinbase")?;
-    let input = coinbase
-        .inputs()
-        .into_iter()
-        .next()
-        .ok_or("missing coinbase input")?;
-    let original = input.zcash_serialize_to_vec()?;
-    let replacement = Input::Coinbase {
-        height: Height(height.value()),
-        data: vec![0],
-        sequence: u32::MAX,
-    };
-    let mut tx = coinbase.zcash_serialize_to_vec()?;
-    assert_eq!(tx.get(5..5 + original.len()), Some(original.as_slice()));
-    tx.splice(5..5 + original.len(), replacement.zcash_serialize_to_vec()?);
-    block.transactions = vec![Arc::new(tx.as_slice().zcash_deserialize_into()?)];
-    let header = Arc::make_mut(&mut block.header);
-    header.previous_block_hash = zebra_chain::block::Hash(parent.hash.as_bytes());
-    header.merkle_root = block.transactions.iter().collect::<Root>();
     Ok(SourceBlock::from_raw_block_bytes(
         parent.network,
         height,
-        block.zcash_serialize_to_vec()?,
+        zinder_testkit::child_block_with_coinbase_height(
+            &parent.raw_block_bytes,
+            parent.hash,
+            height,
+        )?,
     )?)
 }
 

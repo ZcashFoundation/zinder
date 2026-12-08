@@ -318,7 +318,11 @@ pub enum MempoolHydrationFailureReason {
     RpcError,
     /// No visible chain epoch was available to stamp the entry with.
     NoVisibleChainEpoch,
-    /// Parsing the raw transaction bytes into a typed transaction failed.
+    /// The raw transaction is longer than the largest transaction a block can
+    /// hold.
+    TransactionTooLarge,
+    /// The decoder refused the raw transaction bytes for a reason other than a
+    /// newer protocol, such as a malformed or truncated payload.
     TransactionParseFailed,
     /// Source-reported transaction identity disagreed with the hydrated bytes.
     TransactionIdMismatch,
@@ -342,6 +346,7 @@ impl MempoolHydrationFailureReason {
             Self::NotFound => "not_found",
             Self::RpcError => "rpc_error",
             Self::NoVisibleChainEpoch => "no_visible_chain_epoch",
+            Self::TransactionTooLarge => "transaction_too_large",
             Self::TransactionParseFailed => "transaction_parse_failed",
             Self::TransactionIdMismatch => "transaction_id_mismatch",
             Self::AuthDigestMismatch => "auth_digest_mismatch",

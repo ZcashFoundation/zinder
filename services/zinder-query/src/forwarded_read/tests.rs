@@ -883,6 +883,9 @@ fn a_shared_source_error_keeps_its_class_for_every_caller() {
         SourceError::TransparentAddressIndexesUnavailable {
             reason: "disabled".to_owned(),
         },
+        SourceError::TransparentAddressUnreadableByNode {
+            reason: "parse error: invalid Bech32 encoding".to_owned(),
+        },
         SourceError::BlockCommittedDuringRead {
             operation: "getaddressutxos",
             reason: "committing".to_owned(),

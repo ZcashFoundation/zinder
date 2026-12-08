@@ -434,7 +434,7 @@ impl DecodedTransaction {
     }
 }
 
-pub(crate) fn zebra_public_fact_set(
+fn zebra_public_fact_set(
     transaction: &ZebraTransaction,
     serialized_size_bytes: usize,
     mined_height: Option<BlockHeight>,

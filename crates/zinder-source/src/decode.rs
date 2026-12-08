@@ -72,5 +72,3 @@ pub use error::{DecodeError, NewerProtocol, admits_transaction_version, decodes_
 pub use transaction::{
     DecodedTransaction, TransactionPublicFactSet, decode_transaction, decode_transaction_prefix,
 };
-
-pub(crate) use transaction::zebra_public_fact_set;

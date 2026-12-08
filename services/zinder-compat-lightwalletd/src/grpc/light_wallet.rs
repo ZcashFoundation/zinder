@@ -36,8 +36,7 @@ use zinder_query::{
     ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
     ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
     MinedTransactionDigest, QueryError, ServedCanonicalReader, StorageReadError, SubtreeRoots,
-    VerifiedNodeTarget, parse_receivable_transparent_address, read_on_blocking_thread,
-    status_from_query_error,
+    VerifiedNodeTarget, read_on_blocking_thread, status_from_query_error,
 };
 use zinder_runtime::RetryPushback;
 use zinder_source::{
@@ -50,10 +49,10 @@ use zinder_store::{ArtifactFamily, BlockHashLookup};
 use super::{
     AddressUtxoResponseBudget, CanonicalTransactionMiss, CanonicalTransactionRead, CompatBackend,
     GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads, address_utxo_height_limit_exceeded,
-    lightwalletd_tree_state, lightwalletd_tree_state_from_hex, parse_compat_receivable_address,
-    reject_future_tree_state_height, reject_genesis_tree_state, require_sapling_tree_state,
-    standard_fee_response, transparent_address_tx_history_request, tree_state_block_lookup_status,
-    tree_state_status, u32_to_usize, wire_decode_error_to_status,
+    lightwalletd_tree_state, lightwalletd_tree_state_from_hex, parse_compat_balance_address,
+    parse_compat_receivable_address, reject_future_tree_state_height, reject_genesis_tree_state,
+    require_sapling_tree_state, standard_fee_response, transparent_address_tx_history_request,
+    tree_state_block_lookup_status, tree_state_status, u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
 use crate::block_methods::RequestedBlock;
@@ -352,8 +351,7 @@ impl NodeBackedLightWallet {
         let network = self.slot.capture().network();
         let mut distinct = HashSet::new();
         while let Some(address) = addresses.next().await {
-            let parsed = parse_receivable_transparent_address(&address?, network)
-                .map_err(|error| status_from_query_error(&error))?;
+            let parsed = parse_compat_balance_address(&address?, network)?;
             distinct.insert(parsed);
             if distinct.len() > u32_to_usize(MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES) {
                 return Err(status_from_query_error(
@@ -742,7 +740,7 @@ fn utxo_page_replies(
     let mut height = None;
     let mut height_start = 0;
     for row in rows {
-        let reply = utxo_reply(row)?;
+        let reply = utxo_reply(&row)?;
         if height != Some(reply.height) {
             height = Some(reply.height);
             height_start = replies.len();
@@ -769,14 +767,19 @@ fn utxo_page_replies(
 }
 
 fn utxo_reply(
-    row: SourceTransparentUnspentOutput,
+    row: &SourceTransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
+    // The lookup holds script addresses only, and the source refuses a row
+    // for a receiver the lookup does not hold.
+    let script = row.receiver.script_pub_key().ok_or_else(|| {
+        Status::internal("a script address lookup returned a post-quantum output")
+    })?;
     Ok(lightwalletd::GetAddressUtxosReply {
-        address: row.address.to_string(),
+        address: row.receiver.canonical_text(),
         txid: encode_internal_transaction_id(row.outpoint.transaction_id).to_vec(),
         index: i32::try_from(row.outpoint.output_index)
             .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?,
-        script: row.script_pub_key,
+        script,
         value_zat: i64::try_from(row.value_zat)
             .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
         height: u64::from(row.block_height.value()),
@@ -1414,24 +1417,20 @@ mod tests {
             zebra_chain::parameters::NetworkKind::Mainnet,
             [0xff; 20],
         );
-        let script = address.script().as_raw_bytes().to_vec();
         let node_rows: Vec<SourceTransparentUnspentOutput> = (0..rows)
             .map(|_| SourceTransparentUnspentOutput {
-                address,
+                receiver: address.into(),
                 outpoint: zinder_core::TransparentOutPoint {
                     transaction_id: zinder_core::TransactionId::from_bytes([0xff; 32]),
                     output_index: i32::MAX.unsigned_abs(),
                 },
-                script_pub_key: script.clone(),
                 value_zat: 21_000_000 * 100_000_000,
                 block_height: BlockHeight::new(u32::MAX),
             })
             .collect();
-        let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>()
-            + node_rows
-                .iter()
-                .map(|row| row.script_pub_key.capacity())
-                .sum::<usize>();
+        // A script receiver holds its address inline, so a row owns no heap
+        // bytes beyond itself.
+        let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>();
 
         let replies = utxo_page_replies(node_rows, 0, rows)?;
         assert_eq!(replies.len(), rows);

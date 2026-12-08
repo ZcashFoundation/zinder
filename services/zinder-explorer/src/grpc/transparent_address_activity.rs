@@ -25,6 +25,7 @@ use zinder_proto::v1::wallet::{
     block_selector, wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::post_quantum_lock_message;
+use zinder_query::{parse_transparent_lock, status_from_query_error};
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::{epoch_block, resolve_chain_epoch};
@@ -524,43 +525,14 @@ fn resolve_address_lookup(
             })
         }
         AddressSelector::Address(text) => {
-            let parsed = zinder_source::parse_transparent_address(text).map_err(|_| {
-                ExplorerError::invalid_request("transparent address could not be parsed")
-            })?;
-            if !network_matches(parsed.network_kind(), network) {
-                return Err(ExplorerError::invalid_request(
-                    "transparent address network does not match server network",
-                )
-                .into());
-            }
-            if matches!(parsed, zebra_chain::transparent::Address::Tex { .. }) {
-                return Err(ExplorerError::invalid_request(
-                    "transparent address does not produce a receivable script",
-                )
-                .into());
-            }
-            let script_pub_key = parsed.script().as_raw_bytes().to_vec();
+            let lock = parse_transparent_lock(text, network)
+                .map_err(|error| status_from_query_error(&error))?;
             Ok(ResolvedAddressLookup {
-                lock_hash: TransparentLockHash::of_script_pub_key(&script_pub_key),
-                lock: Some(TransparentLock::script(script_pub_key)),
+                lock_hash: lock.lock_hash(),
+                lock: Some(lock),
             })
         }
     }
-}
-
-fn network_matches(
-    address_network: zebra_chain::parameters::NetworkKind,
-    server_network: Network,
-) -> bool {
-    use zebra_chain::parameters::NetworkKind;
-    matches!(
-        (address_network, server_network),
-        (NetworkKind::Mainnet, Network::ZcashMainnet)
-            | (
-                NetworkKind::Testnet | NetworkKind::Regtest,
-                Network::ZcashTestnet | Network::ZcashRegtest
-            )
-    )
 }
 
 #[cfg(test)]
@@ -586,6 +558,43 @@ mod tests {
     use super::*;
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    #[test]
+    fn a_post_quantum_lookup_string_resolves_to_its_key() -> TestResult {
+        let chain = zinder_testkit::Nu8RegtestChain::load()?;
+        let text = chain
+            .post_quantum_lookup_strings()
+            .first()
+            .ok_or("the fixture names post-quantum keys")?;
+        let lookup = AddressLookup {
+            selector: Some(AddressSelector::Address(text.clone())),
+        };
+        let receiver = zinder_source::parse_transparent_receiver(text, Network::ZcashRegtest)?;
+
+        let resolved = resolve_address_lookup(&lookup, Network::ZcashRegtest)?;
+        let summary = encode_address_summary(None, resolved.lock.as_ref());
+        let refused = resolve_address_lookup(&lookup, Network::ZcashMainnet)
+            .err()
+            .ok_or("a Regtest lookup string must be refused on Mainnet")?;
+
+        assert_eq!(resolved.lock_hash, receiver.lock_hash());
+        assert_eq!(resolved.lock, Some(receiver.lock()));
+        assert_eq!(summary.script_pub_key, None);
+        let TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        } = receiver.lock()
+        else {
+            return Err("the lookup string must name a post-quantum key".into());
+        };
+        assert_eq!(
+            summary.post_quantum,
+            Some(post_quantum_lock_message(format, scheme, &commitment))
+        );
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        Ok(())
+    }
 
     #[test]
     fn offset_and_cursor_are_mutually_exclusive() {

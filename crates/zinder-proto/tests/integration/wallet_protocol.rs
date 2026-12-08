@@ -585,6 +585,107 @@ fn opaque_mempool_entry_round_trips_without_scan_data() -> eyre::Result<()> {
 }
 
 #[test]
+fn mempool_entry_size_matches_prost_for_opaque_and_empty_entries() -> eyre::Result<()> {
+    use zinder_core::MAX_RAW_TRANSACTION_BYTES;
+    use zinder_proto::wire::{mempool_entry_encoded_len, mempool_entry_message};
+
+    let transaction_id = TransactionId::from_bytes([0x45; 32]);
+    let observation = MempoolObservation {
+        first_seen_unix_millis: UnixTimestampMillis::new(0),
+        first_seen_chain_epoch: zinder_proto::wire::chain_epoch_from_message(
+            synthetic_chain_epoch(),
+        )?,
+    };
+    for raw_len in [0, 127, 128, MAX_RAW_TRANSACTION_BYTES] {
+        let entry = MempoolEntry::opaque(
+            transaction_id,
+            None,
+            RawTransactionBytes::new(vec![0; raw_len]),
+            observation,
+        );
+        assert_eq!(
+            mempool_entry_encoded_len(&entry),
+            mempool_entry_message(&entry).encoded_len()
+        );
+    }
+    let empty = MempoolEntry::new(
+        transaction_id,
+        None,
+        RawTransactionBytes::new(Vec::new()),
+        CompactTransactionData::default(),
+        observation,
+    )?;
+    assert_eq!(
+        mempool_entry_encoded_len(&empty),
+        mempool_entry_message(&empty).encoded_len()
+    );
+    Ok(())
+}
+
+#[test]
+fn mempool_entry_size_matches_prost_for_every_decoded_field() -> eyre::Result<()> {
+    use zinder_core::{
+        ArtifactSchemaVersion, ChainEpochId, ChainTipMetadata, MAX_RAW_TRANSACTION_BYTES,
+    };
+    use zinder_proto::wire::{mempool_entry_encoded_len, mempool_entry_message};
+
+    let mixed = post_quantum_mempool_entry()?;
+    assert_eq!(
+        mempool_entry_encoded_len(&mixed),
+        mempool_entry_message(&mixed).encoded_len()
+    );
+    let mut epoch = mixed.first_seen_chain_epoch();
+    epoch.id = ChainEpochId::new(u64::MAX);
+    epoch.created_at = UnixTimestampMillis::new(u64::MAX);
+    epoch.visible_tip_height = BlockHeight::new(u32::MAX);
+    epoch.artifact_schema_version = ArtifactSchemaVersion::new(u16::MAX);
+    epoch.tip_metadata = ChainTipMetadata::new(u32::MAX, u32::MAX, u32::MAX);
+    let observation = MempoolObservation {
+        first_seen_unix_millis: UnixTimestampMillis::new(u64::MAX),
+        first_seen_chain_epoch: epoch,
+    };
+    let mut scan = all_pool_scan_fields();
+    scan.transparent_inputs[0].previous_output_index = u32::MAX;
+    scan.transparent_outputs
+        .extend([0, 127, 128, 16_384].map(|len| CompactTransparentOutput {
+            value_zat: if len == 0 { 0 } else { u64::MAX },
+            script_pub_key: vec![0x51; len],
+        }));
+    for fee in [None, Some(0), Some(u64::MAX)] {
+        scan.fee_zat = fee;
+        let entry = MempoolEntry::new(
+            mixed.transaction_id(),
+            mixed.auth_digest(),
+            RawTransactionBytes::new(vec![0; MAX_RAW_TRANSACTION_BYTES]),
+            MempoolTransactionData {
+                compact_transaction_data: scan.clone(),
+                post_quantum: PostQuantumTransparentFacts {
+                    outputs: vec![
+                        PostQuantumOutput {
+                            value_zat: u64::MAX,
+                            format: u8::MAX,
+                            scheme: u8::MAX,
+                            commitment: [0xAA; 32],
+                        };
+                        25_001
+                    ],
+                    spent_outpoints: vec![TransparentOutPoint::new(
+                        mixed.transaction_id(),
+                        u32::MAX,
+                    )],
+                },
+            },
+            observation,
+        )?;
+        assert_eq!(
+            mempool_entry_encoded_len(&entry),
+            mempool_entry_message(&entry).encoded_len()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn full_block_round_trips_through_prost() -> eyre::Result<()> {
     let full_block = wallet::FullBlock {
         height: 42,

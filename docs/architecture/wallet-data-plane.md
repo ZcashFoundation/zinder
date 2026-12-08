@@ -178,7 +178,7 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 `Transaction(transaction_id, at_epoch_id)` returns where a transaction is, as a `TransactionLocation` with one of two arms:
 
 - `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `wallet.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#wallet-capabilities).
-- `in_mempool`: the live `MempoolEntry`, including raw bytes and transparent outputs and spends.
+- `in_mempool`: the live `MempoolEntry`, including raw bytes. The [opaque-entry rules](#opaque-mempool-entries) describe when decoded facts are available.
 
 Without `at_epoch_id`, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With `at_epoch_id`, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
@@ -217,7 +217,7 @@ The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards
 
 - A page holds at most `max_entries` entries (clamped to 1,024; zero means 256) and at most 3.5 MiB (`3,670,016` bytes) of encoded protobuf response, which fits the 4 MiB receive limit most gRPC clients default to.
 - `next_cursor` is set when more entries remain, whether bounded by `max_entries` or by the response byte budget. Pass it as `from_cursor` for the next page; a multi-page walk serves from the point-in-time mempool membership anchored when the walk began (retaining up to 64 concurrent multi-page walks for 30 seconds at the active chain epoch).
-- A single mempool entry whose one-entry response exceeds the 3.5 MiB budget fails with `UNAVAILABLE` and `UNSUPPORTED_WALLET_ENCODING`.
+- Every admitted entry fits an otherwise empty page, so a walk always reaches the end of the snapshot. Ingest reserves 4 KiB of each page for the chain view, cursors, source tip, and age. See [opaque mempool entries](#opaque-mempool-entries) for how ingest enforces the entry budget.
 - `source_tip` equals `chain_view.chain_epoch.visible_tip` by height and hash. When the chain tip moves, the writer waits up to five seconds for the mempool to catch up. A view still not coherent then fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A view with no certified generation yet, or one being rebuilt, fails with `UNAVAILABLE`. The server never returns a stale or falsely empty page.
 - `snapshot_age_millis` is the time since the current mempool view was certified.
 - `events_resume_cursor` is the same on every page of one walk. Pass it as `after_cursor` to `MempoolEvents` to follow changes after the walk. Replay from it is at-least-once, so apply events idempotently. It is empty when the writer has applied no event yet; then subscribe with `earliest_retained`.
@@ -227,9 +227,38 @@ The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards
 
 Mempool events are retained for 60 minutes after mining and 24 hours after invalidation by default. An expired cursor fails with `MEMPOOL_EVENT_CURSOR_EXPIRED`.
 
-A mempool entry's `compact_transaction_data.fee_zat` is always absent, because Zinder derives fees when it indexes a block.
+A mempool entry's `compact_transaction_data.fee_zat` carries the fee a version 7 transaction states, when it fits `uint32`, as the mined transaction's compact data will. Every other mempool entry leaves it absent, because Zinder derives those fees when it indexes a block.
 
-A client that watches transparent addresses filters mempool entries itself, using the `transparent_outputs` and `transparent_spends` each `MempoolEntry` carries. The mempool has no lookup by address or outpoint. Shielded mempool interest is found the same way, by scanning `compact_transaction_data` locally.
+A client that watches transparent addresses filters the `transparent_outputs` and `transparent_spends` of decoded mempool entries. The mempool has no lookup by address or outpoint. Shielded mempool interest is found the same way, by scanning `compact_transaction_data` locally. A pending version 7 transaction lists its post-quantum outputs after its script outputs, numbered from the script output count, and its post-quantum spends after its script spends. A post-quantum output carries a post-quantum lock instead of a `script_pub_key`, and a post-quantum spend sets `post_quantum_input`. See the [chain data catalog](../reference/chain-data-catalog.md#post-quantum-transparent-coins) for compact coverage.
+
+### Opaque mempool entries
+
+An opaque entry keeps a pending transaction in the mempool with its raw bytes,
+identifiers, first-seen time, and chain epoch. Ingest uses this form in two cases.
+
+- The decoder classifies the transaction as [newer protocol](node-source-boundary.md#decoding-blocks-and-transactions). The entry carries the node-reported transaction ID and authorization digest.
+- The decoded entry exceeds the budget of an otherwise empty snapshot page. Ingest verifies the transaction ID and authorization digest before applying this limit. Each input and output appears in the decoded entry, so it can exceed the raw transaction size by more than a factor of two.
+
+In Rust, `MempoolEntry::decoded` returns the decoded fields, including
+`compact_transaction_data`, only for a decoded entry. On the native wire, the
+absence of `compact_transaction_data` marks an opaque entry. The
+`zinder_mempool_opaque_entries_total` counter distinguishes the cases with
+`reason="newer_protocol"` and `reason="entry_too_large"`. Ingest logs
+`mempool_transaction_kept_opaque`.
+
+Every other refusal fails hydration, in the RocksDB and PostgreSQL writers alike. That covers malformed, truncated, or empty bytes, bytes followed by trailing data, and decoded bytes that contradict the node-reported transaction ID or authorization digest. A transaction longer than 2,000,000 bytes, the largest a block can hold, fails hydration before it is decoded, so every opaque entry fits one snapshot response. Ingest ends the mempool generation, logs `mempool_transaction_hydration_failed`, counts the failure in `zinder_mempool_hydration_failures_total` with the step as `reason`, and reopens the node's mempool after 10 seconds.
+
+Each reader treats an opaque entry as follows. None of them reports it as absent or invents facts for it.
+
+| Reader | Behavior |
+| --- | --- |
+| `MempoolSnapshot`, `MempoolEvents`, `Transaction` | Included like any other entry. `Transaction` answers `in_mempool`, never `TRANSACTION_NOT_FOUND`. An `Invalidated` or `Mined` event removes it. |
+| Transparent address and outpoint overlays, conflict checks | Excluded, because the entry does not list its outputs and spends. A conflicting spend from an opaque entry is not detected. |
+| Lightwalletd `GetMempoolTx` | Omitted, because it has no compact form. |
+| Lightwalletd `GetMempoolStream`, `GetTransaction` | Included with its raw bytes, at height 0 like any pending transaction. |
+| Explorer `MempoolSummary`, `MempoolSnapshot`, `MempoolActivity`, `OverviewSnapshot` | Omitted from rows and totals. |
+
+An entry kept opaque for its size stays opaque until the transaction leaves the mempool. An entry kept opaque for a newer protocol stays opaque while the running build cannot decode it. After an upgrade to a build that decodes it, the next mempool generation replaces the stored opaque entry with the decoded one and emits one `Added` event for it, in both writer backends. The decoded entry keeps the opaque entry's first-seen time and chain epoch, because the transaction never left the mempool. A decoded entry is never replaced by an opaque one. A consumer that needs an opaque entry's contents decodes `raw_transaction_bytes` itself or waits for the transaction to be mined.
 
 ## Transparent address data
 
