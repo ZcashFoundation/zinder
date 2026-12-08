@@ -1,4 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
 use secrecy::ExposeSecret as _;
 use tokio_util::sync::CancellationToken;
@@ -535,9 +542,9 @@ async fn postgres_ingest_holds_below_an_undefined_post_quantum_scheme() -> eyre:
 /// The draft NU8 consensus branch, which this build decodes.
 const NU8_TEST_BRANCH: u32 = 0x42E1_3092;
 
-/// A PostgreSQL writer drops a hold that an earlier build recorded on a
-/// consensus branch this build decodes, and judges the node's block at that
-/// height itself.
+/// A PostgreSQL writer rechecks a hold that an earlier build recorded on a
+/// branch this build decodes. Readers keep refusing until it confirms or
+/// replaces the stored tip.
 ///
 /// The store holds a branch past the held height that the node abandoned
 /// for one forking there. Kept, the recorded hold would bound every
@@ -547,7 +554,7 @@ const NU8_TEST_BRANCH: u32 = 0x42E1_3092;
 /// visible tip unconfirmed.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn postgres_ingest_drops_a_recorded_hold_on_a_branch_it_decodes() -> eyre::Result<()> {
+async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -> eyre::Result<()> {
     use zinder_core::{BlockHash, BlockHeight, BlockId, ConsensusBranchId, Network};
     use zinder_postgres::{PostgresCanonicalWriter, PostgresWriterUpgradePark};
 
@@ -582,14 +589,13 @@ async fn postgres_ingest_drops_a_recorded_hold_on_a_branch_it_decodes() -> eyre:
         &activations,
     )
     .await?;
-    earlier
-        .record_upgrade_park(PostgresWriterUpgradePark {
-            height: BlockHeight::new(3),
-            consensus_branch_id: ConsensusBranchId::new(NU8_TEST_BRANCH),
-            transaction_version: None,
-            tip_unconfirmed: true,
-        })
-        .await?;
+    let recorded = PostgresWriterUpgradePark {
+        height: BlockHeight::new(3),
+        consensus_branch_id: ConsensusBranchId::new(NU8_TEST_BRANCH),
+        transaction_version: None,
+        tip_unconfirmed: true,
+    };
+    earlier.record_upgrade_park(recorded).await?;
     earlier.release_lease().await?;
     let (reader, _, _) =
         zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
@@ -606,13 +612,26 @@ async fn postgres_ingest_drops_a_recorded_hold_on_a_branch_it_decodes() -> eyre:
     });
 
     let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    let checked_paused_writer = AtomicBool::new(false);
     run_until(
         &fixture,
         &fixture.nodes,
         &activations,
         &readiness,
         || async {
-            Ok(reader.refresh_snapshot().await?.1.upgrade_not_decodable == refused_on_node_branch)
+            if !node.tip_read_started.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let (_, status) = reader.refresh_snapshot().await?;
+            if !checked_paused_writer.swap(true, Ordering::AcqRel) {
+                node.resume_tip_read.send(())?;
+                eyre::ensure!(status.lease_active && status.fence.visible_tip() == chain[2]);
+                eyre::ensure!(
+                    status.upgrade_not_decodable == Some(recorded),
+                    "reader lost the durable tip refusal before confirmation"
+                );
+            }
+            Ok(status.upgrade_not_decodable == refused_on_node_branch)
         },
     )
     .await?;
@@ -633,6 +652,8 @@ struct AbandoningTestNode {
     server: zinder_testkit::JsonRpcTestServer,
     /// The node's block at height 2, which the store also holds.
     common_parent: zinder_core::BlockId,
+    tip_read_started: Arc<AtomicBool>,
+    resume_tip_read: mpsc::Sender<()>,
 }
 
 fn abandoning_test_node(
@@ -668,6 +689,11 @@ fn abandoning_test_node(
         "2".to_owned(),
         encode_rpc_block_hash_hex(common_parent.hash),
     ];
+    let tip_keys = ["3".to_owned(), encode_rpc_block_hash_hex(tip.hash)];
+    let tip_read_started = Arc::new(AtomicBool::new(false));
+    let notify_tip_read = Arc::clone(&tip_read_started);
+    let (resume_tip_read, resumed) = mpsc::channel();
+    let wait_once = parking_lot::Mutex::new(Some(resumed));
     let blockchain_info = RpcReply::blockchain_info(json!({}), activations)?;
     let empty_tree = |protocol| {
         let frontier = CommitmentTreeFrontier::empty(protocol);
@@ -690,6 +716,14 @@ fn abandoning_test_node(
         method("z_gettreestate").reply_with(move |_| RpcReply::result(tree_state.clone())),
         method("getblock").reply_with(move |params| {
             let key = params.get(0).and_then(Value::as_str).unwrap_or_default();
+            if tip_keys.iter().any(|known| known == key)
+                && let Some(resumed) = wait_once.lock().take()
+            {
+                notify_tip_read.store(true, Ordering::Release);
+                if resumed.recv_timeout(Duration::from_secs(8)).is_err() {
+                    return RpcReply::error("fixture did not resume the tip block read");
+                }
+            }
             RpcReply::result(if genesis_keys.iter().any(|known| known == key) {
                 genesis.clone()
             } else if parent_keys.iter().any(|known| known == key) {
@@ -702,6 +736,8 @@ fn abandoning_test_node(
     Ok(AbandoningTestNode {
         server,
         common_parent,
+        tip_read_started,
+        resume_tip_read,
     })
 }
 
