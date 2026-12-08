@@ -1084,15 +1084,16 @@ async fn a_displaced_mixed_coinbase_reads_back_every_output_in_order() -> Result
     env.cleanup().await
 }
 
-/// Gives the first transaction of `block` a version 7 coinbase's outputs:
-/// two script outputs followed by two post-quantum outputs with different
-/// formats, schemes, and commitments.
+/// Makes the first transaction of `block` a version 7 coinbase with two script
+/// outputs followed by two post-quantum outputs with different formats,
+/// schemes, and commitments.
 fn with_mixed_coinbase(mut block: CanonicalBuildBlock) -> Result<CanonicalBuildBlock> {
     let coinbase = block
         .facts
         .transactions
         .first_mut()
         .ok_or_else(|| eyre!("the block has no transaction"))?;
+    coinbase.public_facts.is_coinbase = true;
     coinbase.public_facts.version = TransactionVersion::V7;
     coinbase.public_facts.unsupported_sections = Vec::new();
     coinbase.transparent_outputs = vec![
