@@ -1906,6 +1906,31 @@ mod tests {
     }
 
     #[test]
+    fn ready_open_refuses_an_unknown_default_family_key() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("canonical");
+        let store = published_store(&path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+        store.bounded_open.db.put(b"unrecognized", b"extra")?;
+        drop(store);
+
+        let activations =
+            crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
+        assert!(matches!(
+            RocksDbCanonicalStore::open_ready(
+                &path,
+                &activations,
+                RawBlobRetention::All,
+                CanonicalReorgPolicy::new(2)?,
+                RocksDbResourceBudget::for_local_tests(),
+            ),
+            Err(CanonicalStoreError::AdmissionRefused { reason, .. })
+                if reason.contains("unexpected default-column-family key")
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn ready_open_rejects_activation_table_mismatch() -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
         let path = temporary.path().join("activation-mismatch");

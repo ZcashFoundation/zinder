@@ -1236,6 +1236,51 @@ mod tests {
     use crate::canonical_store::live_replacement_tests::{canonical_block, published_store};
 
     #[test]
+    fn replay_slice_rejects_a_hash_mismatch_at_either_ready_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let store = published_store(
+            &temporary.path().join("canonical"),
+            2,
+            BlockHeight::new(4),
+            BlockHeight::new(2),
+        )?;
+        let ready = store.ready_evidence();
+        let wrong_hash = BlockHash::from_bytes([0xff; 32]);
+        let first = ready.first_retained_block.height;
+        let wrong_first = CanonicalStoreReadyEvidence {
+            first_retained_block: BlockId::new(first, wrong_hash),
+            ..ready
+        };
+        let first_source = CanonicalReplaySliceSource::new(store.segment_context(), &wrong_first);
+        let mut first_scan = first_source.scan_slice(BlockHeightRange::inclusive(first, first))?;
+        assert!(matches!(
+            first_scan.next(),
+            Some(Err(CanonicalStoreError::BlockReplaySequenceInvalid { reason }))
+                if reason.contains("replay slice observed an unexpected block")
+        ));
+
+        let tip = ready.visible_tip.height;
+        let wrong_tip = CanonicalStoreReadyEvidence {
+            visible_tip: BlockId::new(tip, wrong_hash),
+            ..ready
+        };
+        let tip_source = CanonicalReplaySliceSource::new(store.segment_context(), &wrong_tip);
+        let mut tip_scan = tip_source.scan_slice(BlockHeightRange::inclusive(tip, tip))?;
+        let replay = tip_scan.next().ok_or("missing replay tip")??;
+        assert_eq!(
+            replay.facts().block_header.block_hash,
+            ready.visible_tip.hash
+        );
+        assert!(matches!(
+            tip_scan.next(),
+            Some(Err(CanonicalStoreError::BlockReplaySequenceInvalid { reason }))
+                if reason == "replay scan tip does not match READY"
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn incremental_replay_range_enforces_the_exact_span_limit() {
         let maximum_end = BlockHeight::new(MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS - 1);
         assert!(
