@@ -1,7 +1,0 @@
-kind: fixed
-body: 'On RocksDB, a node that churns transactions while ingest loads a mempool snapshot no longer grows ingest memory without limit: ingest keeps at most 16,384 reported removals per snapshot, as on PostgreSQL, and logs a `mempool_staged_removals_capped` warning the first time it drops one. A transaction removed past that limit is recorded as invalidated with reason `Unknown`.'
-time: 2026-12-07T14:07:02.087028698Z
-custom:
-    Bump: patch
-    PR: "1032"
-    Upgrade: compatible
