@@ -4,12 +4,12 @@
 //! stream and forwards scripted events into the most recently opened
 //! stream. The mock exposes a control handle ([`MockMempoolSourceControl`])
 //! that tests use to push lifecycle and generation-control
-//! [`MempoolSourceEvent`] values, push [`SourceError`] errors, and close the
-//! stream.
+//! [`MempoolSourceEvent`] values, push [`SourceError`] errors, close the
+//! stream, and refuse new streams as a node that is down does.
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use async_trait::async_trait;
@@ -33,6 +33,8 @@ pub struct MockMempoolSource {
 struct MockMempoolSourceInner {
     pending_sender: Mutex<Option<mpsc::UnboundedSender<Result<MempoolSourceEvent, SourceError>>>>,
     open_count: AtomicU32,
+    node_unavailable: AtomicBool,
+    refused_count: AtomicU32,
 }
 
 /// Control handle used by tests to push events into the most recently
@@ -67,6 +69,8 @@ impl MockMempoolSource {
         let inner = Arc::new(MockMempoolSourceInner {
             pending_sender: Mutex::new(None),
             open_count: AtomicU32::new(0),
+            node_unavailable: AtomicBool::new(false),
+            refused_count: AtomicU32::new(0),
         });
         let mock = Self {
             capabilities,
@@ -153,6 +157,23 @@ impl MockMempoolSourceControl {
         self.inner.open_count.load(Ordering::SeqCst)
     }
 
+    /// While `unavailable` is true, refuses every new event stream with
+    /// [`SourceError::NodeUnavailable`], as a source whose node is down does.
+    ///
+    /// An open stream is unaffected; close it with [`Self::close_stream`].
+    pub fn set_node_unavailable(&self, unavailable: bool) {
+        self.inner
+            .node_unavailable
+            .store(unavailable, Ordering::SeqCst);
+    }
+
+    /// Returns the number of event streams refused while the node was
+    /// unavailable.
+    #[must_use]
+    pub fn refused_count(&self) -> u32 {
+        self.inner.refused_count.load(Ordering::SeqCst)
+    }
+
     fn push_result(
         &self,
         outcome: Result<MempoolSourceEvent, SourceError>,
@@ -177,6 +198,12 @@ impl MempoolSource for MockMempoolSource {
     }
 
     async fn events(&self) -> Result<MempoolSourceEventStream, SourceError> {
+        if self.inner.node_unavailable.load(Ordering::SeqCst) {
+            self.inner.refused_count.fetch_add(1, Ordering::SeqCst);
+            return Err(SourceError::NodeUnavailable {
+                reason: "mock mempool source node is unavailable".to_owned(),
+            });
+        }
         let (event_sender, event_receiver) = mpsc::unbounded_channel();
         *self.inner.pending_sender.lock() = Some(event_sender);
         self.inner.open_count.fetch_add(1, Ordering::SeqCst);

@@ -338,24 +338,33 @@ async fn assert_successor_can_acquire(
     activations: &zinder_core::NetworkUpgradeActivations,
     visible_tip_height: u32,
 ) -> eyre::Result<()> {
-    use zinder_postgres::PostgresCanonicalWriter;
-    let mut successor = fixture_config;
-    successor.owner_id = "fixture-successor".to_owned();
-    let writer = PostgresCanonicalWriter::open_ready(
-        successor.clone(),
-        activations.network(),
-        zinder_store::RawBlobRetention::None,
-        reorg,
-        activations,
-    )
-    .await?;
+    let pool = fixture_config.pool.clone();
+    let writer = open_successor_writer(fixture_config, reorg, activations).await?;
     assert_eq!(
         writer.event_fence().visible_tip().height.value(),
         visible_tip_height
     );
     let _mempool = writer.open_mempool_writer().await?;
     writer.release_lease().await?;
-    drop_fixture_schema(&successor.pool).await
+    drop_fixture_schema(&pool).await
+}
+
+/// Opens the store as a second writer, `fixture-successor`.
+async fn open_successor_writer(
+    fixture_config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: &zinder_core::NetworkUpgradeActivations,
+) -> eyre::Result<zinder_postgres::PostgresCanonicalWriter> {
+    let mut successor = fixture_config;
+    successor.owner_id = "fixture-successor".to_owned();
+    Ok(zinder_postgres::PostgresCanonicalWriter::open_ready(
+        successor,
+        activations.network(),
+        zinder_store::RawBlobRetention::None,
+        reorg,
+        activations,
+    )
+    .await?)
 }
 
 async fn drop_fixture_schema(pool: &zinder_postgres::PostgresPoolConfig) -> eyre::Result<()> {
@@ -379,7 +388,7 @@ async fn postgres_mempool_snapshot_applies_removals_reported_while_it_loads() ->
     use zinder_core::MempoolEvictionReason;
     use zinder_store::MempoolEvent;
 
-    let mut harness = PostgresMempoolHarness::start("mempool_removals").await?;
+    let mut harness = PostgresMempoolHarness::start("mempool_removals", None).await?;
     let [expired, mined, added, transient, returned, unknown] =
         [1, 2, 3, 4, 5, 6].map(synthetic_mempool_source_entry);
     let (expired, mined, added, transient) = (expired?, mined?, added?, transient?);
@@ -449,10 +458,88 @@ async fn postgres_mempool_snapshot_applies_removals_reported_while_it_loads() ->
     harness.finish().await
 }
 
+/// A writer lease short enough to lapse within a test, with a one-second
+/// renewal cadence.
+const SHORT_WRITER_LEASE: Duration = Duration::from_secs(3);
+
+/// The mempool worker renews its lease while its node is down for longer than
+/// the lease, keeps the same lease term, and writes again when the node
+/// returns.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_worker_keeps_its_lease_through_a_node_outage() -> eyre::Result<()> {
+    let mut harness =
+        PostgresMempoolHarness::start("mempool_outage", Some(SHORT_WRITER_LEASE)).await?;
+    harness.certify_generation().await?;
+    let lease = harness.mempool_lease().await?;
+
+    harness.source.set_node_unavailable(true);
+    harness.source.close_stream();
+    tokio::time::sleep(SHORT_WRITER_LEASE * 2).await;
+    assert!(
+        harness.source.refused_count() > 1,
+        "the worker must keep retrying the unavailable node"
+    );
+    harness.source.set_node_unavailable(false);
+    harness.wait_for_generation(2).await?;
+    let certified = harness.certify_generation().await;
+    harness.ensure_worker_running().await?;
+    certified?;
+    let entry = synthetic_mempool_source_entry(1)?;
+    harness.source.push_added(entry.clone())?;
+    harness.wait_until_live(entry.transaction_id).await?;
+
+    harness.ensure_worker_running().await?;
+    assert_eq!(harness.mempool_lease().await?, lease);
+    harness.finish().await
+}
+
+/// A worker whose leases pass to another writer stops with a lost fence,
+/// even while its node is down.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_worker_stops_when_another_writer_takes_its_lease() -> eyre::Result<()> {
+    let mut harness =
+        PostgresMempoolHarness::start("mempool_takeover", Some(SHORT_WRITER_LEASE)).await?;
+    harness.certify_generation().await?;
+    harness.source.set_node_unavailable(true);
+    harness.source.close_stream();
+    let PostgresMempoolHarness {
+        _fixture: fixture,
+        config,
+        reorg,
+        writer,
+        reader,
+        worker,
+        ..
+    } = harness;
+    writer.release_lease().await?;
+    let activations = zinder_testkit::sample_regtest_upgrade_activations();
+    let successor = open_successor_writer(config.clone(), reorg, &activations).await?;
+    let _successor_mempool = successor.open_mempool_writer().await?;
+
+    let outcome = tokio::time::timeout(SHORT_WRITER_LEASE * 2, worker)
+        .await
+        .map_err(|_| eyre::eyre!("the worker kept running after another writer took its lease"))?;
+    assert!(
+        matches!(
+            outcome,
+            Ok(Err(
+                zinder_postgres::PostgresStoreError::WriterFenceLost { .. }
+            ))
+        ),
+        "{outcome:?}"
+    );
+    successor.release_lease().await?;
+    drop((reader, fixture));
+    drop_fixture_schema(&config.pool).await
+}
+
 /// A PostgreSQL mempool worker following a scripted source at the baseline tip.
 struct PostgresMempoolHarness {
     _fixture: PostgresIngestFixture,
-    pool: zinder_postgres::PostgresPoolConfig,
+    config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
     writer: zinder_postgres::PostgresCanonicalWriter,
     reader: zinder_postgres::PostgresMempoolReader,
     source: zinder_testkit::MockMempoolSourceControl,
@@ -464,11 +551,16 @@ struct PostgresMempoolHarness {
 }
 
 impl PostgresMempoolHarness {
-    async fn start(label: &str) -> eyre::Result<Self> {
+    /// Starts a worker whose writer holds leases of `lease_ttl`, or the
+    /// default duration.
+    async fn start(label: &str, lease_ttl: Option<Duration>) -> eyre::Result<Self> {
         let server = zinder_testkit::JsonRpcTestServer::start([])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
         let activations = zinder_testkit::sample_regtest_upgrade_activations();
-        let config = fixture_writer_config(&fixture)?;
+        let mut config = fixture_writer_config(&fixture)?;
+        if let Some(lease_ttl) = lease_ttl {
+            config.lease_ttl = lease_ttl;
+        }
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
         )?;
@@ -502,7 +594,8 @@ impl PostgresMempoolHarness {
         ));
         let harness = Self {
             _fixture: fixture,
-            pool: config.pool,
+            config,
+            reorg,
             writer,
             reader: reader.mempool_reader(),
             source: control,
@@ -539,6 +632,51 @@ impl PostgresMempoolHarness {
             Ok::<_, eyre::Report>(())
         })
         .await?
+    }
+
+    /// Fails with the worker's outcome if the worker has stopped.
+    async fn ensure_worker_running(&mut self) -> eyre::Result<()> {
+        if self.worker.is_finished() {
+            let outcome = (&mut self.worker).await?;
+            return Err(eyre::eyre!("the mempool worker stopped: {outcome:?}"));
+        }
+        Ok(())
+    }
+
+    /// Returns the mempool lease's term and holder.
+    async fn mempool_lease(&self) -> eyre::Result<(i64, String)> {
+        let pool = &self.config.pool;
+        let (client, connection) =
+            tokio_postgres::connect(pool.database_url.expose_secret(), tokio_postgres::NoTls)
+                .await?;
+        let driver = tokio::spawn(connection);
+        let row = client
+            .query_one(
+                &format!(
+                    "SELECT writer_term, writer_identity FROM {}.mempool_writer_state WHERE id = 1",
+                    pool.schema_name
+                ),
+                &[],
+            )
+            .await;
+        driver.abort();
+        let row = row?;
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    }
+
+    /// Waits until the store lists `transaction_id` as live.
+    async fn wait_until_live(
+        &self,
+        transaction_id: zinder_core::TransactionId,
+    ) -> eyre::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.live_transactions().await?.contains(&transaction_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, eyre::Report>(())
+        })
+        .await
+        .map_err(|_| eyre::eyre!("the worker never stored transaction {transaction_id:?}"))?
     }
 
     async fn latest_sequence(&self) -> eyre::Result<u64> {
@@ -590,7 +728,7 @@ impl PostgresMempoolHarness {
         self.worker.await??;
         self.writer.release_lease().await?;
         drop(self.reader);
-        drop_fixture_schema(&self.pool).await
+        drop_fixture_schema(&self.config.pool).await
     }
 }
 
