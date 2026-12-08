@@ -70,15 +70,15 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 | `BlockTransactions` | Canonical block summary, ordered block transactions with public facts, outputs, and resolved transparent inputs, plus final note-commitment roots | Views and canonical. Optional wallet fallback for network-upgrade activations |
 | `BlockActivityDistribution` | Transactions and blocks by weekday and hour over a height range, with a missing-row count | Views and wallet. At most 20,000 blocks |
 | `RecentTransactions`, `TransactionHistory` | Newest-first canonical transactions. `TransactionHistory` adds filters, a read fence, coverage, and intrinsic value balances when canonical is open | Views, wallet, and optional canonical. History pages up to 256 rows |
-| `TransactionDetail` | Parsed public facts, mined or mempool location, transparent inputs and outputs, paid fee, spent-by relations, and intrinsic value balances when canonical is open | Wallet, plus views for fees/spends and canonical for intrinsic balances. See [Transaction detail](#transaction-detail) |
+| `TransactionDetail` | Parsed public facts, mined or mempool location, transparent inputs and outputs, paid and conventional [fees](#fees), spent-by relations, and intrinsic value balances when canonical is open | Wallet, plus views for fees/spends and canonical for intrinsic balances. See [Transaction detail](#transaction-detail) |
 | `Search` | Typed candidates for a height, block hash, transaction id, or address | Wallet. Input up to 4 KiB |
 | `CommitmentRootSearch` | Canonical and displaced block matches for a 32-byte final note-commitment root plus coverage | Views and canonical. Up to 1,024 matches per request |
-| `MempoolSummary`, `MempoolSnapshot`, `MempoolActivity` | Mempool totals; a summary and one page from a single snapshot; newest-first entries with component counts and ZIP-317 fee floors | Wallet, computed per request. Snapshot reads up to 4,096 entries; activity pages up to 256 |
+| `MempoolSummary`, `MempoolSnapshot`, `MempoolActivity` | Mempool totals; a summary and one page from a single snapshot; newest-first entries with component counts and [fees](#fees) | Wallet, computed per request. Snapshot reads up to 4,096 entries; activity pages up to 256 |
 | `MempoolEventCounts` | Added, mined, and invalidated counts over a 60 to 3,600 second window | Views and wallet. Unadvertised; see [Methods that return no data](#methods-that-return-no-data) |
 | `TransparentAddressActivity`, `TransparentAddressDeltas`, `TransparentAddressRanking` | Per-address transaction rows and summary; per-output and per-spend value events; addresses ordered by balance | Views and wallet. See [Transparent addresses](#transparent-addresses) |
-| `FeeSummary` | ZIP-317 conventional fee floors over a block range, excluding coinbase | Views and wallet. At most 256 blocks |
+| `FeeSummary` | [Conventional fees](#fees) over a block range, each priced at its block's height, excluding coinbase | Views and wallet. At most 256 blocks |
 | `ConventionalFeeDistribution` | Exact conventional-fee frequencies by UTC day over a time range | Views and wallet, with coverage |
-| `PaidFeeDistribution` | Per-UTC-day miner-collected fee frequencies | Unadvertised (`DEPENDENCY_NOT_CONFIGURED`); Cipherscan falls back to `ConventionalFeeDistribution` |
+| `PaidFeeDistribution` | Per-UTC-day miner-collected fee frequencies | Unadvertised (`DEPENDENCY_NOT_CONFIGURED`). The materializer builds the `paid_fee_distribution` view, but the Explorer does not serve it; Cipherscan falls back to `ConventionalFeeDistribution` |
 | `TransactionComponentSummary` | Transparent, Sapling, Orchard, Ironwood, and Sprout component totals by UTC day | Views and wallet, with coverage |
 | `ValuePoolSummary` | The pool totals the node reports in `getblockchaininfo`, bound to one tip | Wallet. Unadvertised with `zinder-query`; see [Methods that return no data](#methods-that-return-no-data) |
 | `ValuePoolFlowHistory`, `ValuePoolFlowEventsInRange`, `ValuePoolFlowSummary`, `ValuePoolFlowAmountThresholdSummary`, `ValuePoolFlowRoundedAmountSummary` | Per-transaction value moving into or out of the shielded pools, and aggregates by time, amount threshold, or rounded amount | Views and wallet. Summaries fail above 500,000 scanned events |
@@ -93,16 +93,52 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 
 `TransactionDetail` reads the transaction's location and raw bytes from `WalletQuery.Transaction` and parses them with the parser ingest uses.
 
+The Explorer gRPC server and the Cipherscan client use
+`zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES` as their response
+limit. Its 64,000,000 bytes are 32 times the serialized block limit, allowing
+one response to carry the raw transaction, its outputs, and their spend records.
+
 - **Inputs.** Mined inputs carry the spent outpoint and, when the fee view resolved it, the previous output's value, but never its script.
+- **Post-quantum coins.** A version 7 transaction's post-quantum inputs and outputs have no script, so `post_quantum_inputs` and `post_quantum_outputs` list them apart from the script lists. They map onto the draft lightwalletd protocol's `pqVin` and `pqVout`. A post-quantum output carries its lock (format, scheme, and commitment), and its `output_index` continues after the script outputs, so it is also the outpoint index. A post-quantum input carries its spent outpoint and, when the fee view resolved it, the spent value. Its `input_index` counts within the post-quantum inputs, and so does the `input_index` in a post-quantum output's `spent_by`. Block transactions list both parts with resolved values and no `spent_by`, and coinbase summaries list the post-quantum outputs. Displaced-block summaries and their canonical counterparts list post-quantum coinbase outputs in `post_quantum_coinbase_outputs`, with value and lock.
 - **Outputs.** Outputs carry their value and script. A mined output carries `spent_by` when a canonical transaction spent it at the response's epoch. When the spend view does not cover exactly that epoch, or no view store is attached, every `spent_by` is omitted and `freshness.unavailable` lists `transparent_outputs.spent_by` with `UNAVAILABLE_STALE`. Unknown spent state is never reported as unspent.
-- **Paid fee.** `paid_fee_zat` appears only for a transparent-only transaction whose inputs all resolved. In a shielding or mixed transaction, a transparent value difference does not prove a fee.
-- **Mempool transactions** carry their inputs and outputs but no resolved parents, spent state, or paid fee.
+- **Fees.** `paid_fee_zat` is the [paid fee](#fees). A mined transaction carries it once the fee view resolved every transparent input, whatever its privacy shape. A version 7 transaction carries the fee it states from its own bytes, also when no view store is attached, the fee view has not reached it, or the response withholds what it read from the views. `zip317_conventional_fee_zat` is the [conventional fee](#fees) at the block height.
+- **Mempool transactions** carry their inputs and outputs but no resolved parents or spent state. The Explorer resolves no previous output for them, so they carry a paid fee only when it needs no previous-output value, and a conventional fee priced at the next block height. The fee view never supplies a pending transaction's fee. An [opaque mempool entry](wallet-data-plane.md#opaque-mempool-entries) has no published transaction facts, so its detail request fails with `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED`.
+
+## Fees
+
+The Explorer reports two different fees. A field holds one or the other, never both.
+
+- **Paid fee.** The fee a transaction paid: its transparent input values, plus its Sprout, Sapling, Orchard, and Ironwood value balances, minus its transparent output values. A transaction without transparent inputs needs no previous-output value, so its paid fee is known from its own bytes. Otherwise it is known once every transparent input's previous output is resolved, for every privacy shape. A version 7 transaction states its fee, so its paid fee is that stated value, known from its own bytes whatever its inputs. A surface that does not resolve previous outputs reports the paid fee only when it needs none. A coinbase has none, and a transaction whose version or sections Zinder does not model, or whose facts list a null previous output, has an unknown paid fee. Fields named `paid_fee_zat` and `paid_fees_collected_zat` hold it, and `CompactTx.fee` holds it in [compact blocks](../reference/lightwalletd-compatibility.md#compacttxfee).
+- **Conventional fee.** The [ZIP 317](https://zips.z.cash/zip-0317) fee a wallet should attach to a transaction of that shape: the marginal fee times the larger of 2 and the transaction's logical actions. It is not what the transaction paid. Fields named `zip317_conventional_fee_zat`, the `FeeSummary` and `ConventionalFeeDistribution` results, and, despite its name, `BlockSummary.fees_collected_zat` hold it.
+
+A transaction's logical actions are the sum of these parts:
+
+- the transparent part, described below;
+- two for each Sprout JoinSplit;
+- the larger of the Sapling spend and output counts;
+- one for each Orchard and Ironwood action.
+
+The transparent part follows [ZIP 317](https://zips.z.cash/zip-0317). Zinder divides the total serialized size of the transparent inputs by 150 bytes and the total serialized size of the transparent outputs by 34 bytes, rounds each quotient up, and takes the larger. An input's serialized size covers its outpoint, its length-prefixed script, and its sequence number. An output's serialized size covers its value and its length-prefixed script. A post-quantum input in a version 7 transaction also counts its 2-byte `sighashInfo`. It takes 42 bytes plus its length-prefixed script. A post-quantum output takes 42 bytes.
+
+For example, one 148-byte P2PKH input and two 34-byte P2PKH outputs are 2 logical actions. Seventeen 32-byte P2SH outputs take 544 bytes, which is 16 logical actions. The component counts on the wire carry no serialized sizes. Answers that carry component counts report the count in a `logical_actions` field beside them. You can reproduce the count from the transaction's bytes.
+
+The marginal fee depends on the network and the height. [ZIP 2009](https://zips.z.cash/zip-2009), as ZIP 317 Revision 2, lowers it from 5,000 to 1,000 zatoshis per logical action at `FEE_REDUCTION_HEIGHT`:
+
+| Network | `FEE_REDUCTION_HEIGHT` |
+| --- | --- |
+| Mainnet | 3,590,000 |
+| Testnet | 4,465,026, the NU7 activation height |
+| Regtest | Genesis |
+
+ZIP 2009 names no Regtest height. Zinder applies 1,000 from genesis there, because both certified node runtimes report it at every Regtest height ([`GetStandardFee`](../reference/lightwalletd-compatibility.md#getstandardfee)). A mined transaction is priced at its block height. A mempool transaction is priced at the next block height, the height a node prices.
+
+`zinder_core::transaction_fee_zat` and `zinder_core::zip317_conventional_fee_zat` are the only derivations of the two fees, so every method and view reports the same value for the same transaction. An unknown fee is absent, never zero. The conventional fee is unknown for a transaction whose version or sections Zinder does not model. Facts whose outputs exceed their inputs cannot come from valid chain data. Every field and view reports them as an unknown fee, and the paid-fee distribution view counts the transaction as unavailable.
 
 ## Block view shape
 
 Block listing and block detail share one view: a `BlockSummaryRecord` per canonical block, keyed by big-endian height. Each record holds a `BlockSummary` and the block's transaction ids in block order, coinbase first.
 
-`BlockSummary` carries the height, block hash and previous hash (in RPC byte order), header time, transaction count, size, fee totals, transparent coinbase reward, and shielded output and action counts. `confirmations` and `is_canonical` are computed per request against the epoch the read resolved ([Epoch pins](#epoch-pins)).
+`BlockSummary` carries the height, block hash and previous hash (in RPC byte order), header time, transaction count, size, conventional and paid [fee](#fees) totals, coinbase reward, and shielded output and action counts. The coinbase reward is the value of every transparent output of the coinbase, post-quantum outputs included. A paid-fee total spends no previous-output budget on a transaction whose fee is known from its own bytes, so a block whose fees are all known that way keeps its total when the request's budget runs out. `confirmations` and `is_canonical` are computed per request against the epoch the read resolved ([Epoch pins](#epoch-pins)).
 
 `BlockSummariesInRange` returns summaries in ascending height without transaction ids, so long ranges stay cheap. `BlockDetail` resolves a height, or a hash through `WalletQuery.BlockIdBySelector` at the resolved epoch, and adds the transaction ids. A reorg deletes replaced records in the same write that adds their replacements, so the view never serves a summary for a height that left the canonical chain.
 
@@ -113,6 +149,7 @@ Block listing and block detail share one view: a `BlockSummaryRecord` per canoni
 - A number becomes a block candidate if a block exists at that height.
 - 64 hex characters are checked as a block hash and a transaction id. Two matches each get confidence 0.5.
 - Transparent, ZIP-320 TEX, and ZIP-316 unified addresses decode locally. Transparent receivers become address candidates.
+- A post-quantum lookup string goes through the parser the address reads use. It becomes a transparent address candidate keyed by its lock hash, with its canonical lookup string and its key in `post_quantum`. When an Orchard or unrecognized receiver sits beside the post-quantum receiver, a unified address candidate follows that lists the post-quantum receiver as routable, refuses the Orchard one, and reports an unrecognized one as unknown.
 - Sapling and Sprout addresses, shielded receivers inside a unified address, and viewing keys return the typed `NotPubliclyIndexable` arm with a reason. A viewing key is never echoed back.
 - Unparseable input returns an unclassified candidate with a hint.
 
@@ -120,13 +157,15 @@ Shielded input is refused without any lookup. A refusal is a typed answer, never
 
 ## Transparent addresses
 
-`TransparentAddressActivity` returns one newest-first row per transaction that touched an address, paged by cursor or by an `offset` of at most 100,000 rows. Rows carry the address's net value, not other inputs, outputs, or scripts. The response adds a summary from the address ranking: balance, lifetime received and sent, transaction count, first and last activity, and coverage. A valid address with no history returns a zero summary.
+The address readers key every address by its `TransparentLockHash`. A request names the address by lock hash or by text: a P2PKH or P2SH address, or a post-quantum lookup string, the ZIP 316 Revision 2 unified address (`tu1`, `tutest1`, or `turegtest1`) that carries a post-quantum receiver. [Public interfaces](public-interfaces.md) defines both.
+
+`TransparentAddressActivity` returns one newest-first row per transaction that touched an address, paged by cursor or by an `offset` of at most 100,000 rows. Rows carry the address's net value, not other inputs, outputs, or scripts. The response adds a summary from the address ranking: balance, lifetime received and sent, transaction count, first and last activity, and coverage. The summary names the address's lock as `script_pub_key` for a script address or `post_quantum` for a post-quantum key. A valid address with no history returns a zero summary.
 
 The answer is pinned to the epoch of `WalletQuery.VisibleTipBlock`. The views usually run a few blocks ahead of the wallet reader, so the Explorer rewinds the summary through per-block undo records and drops rows above the visible tip. The read fails with `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED` when the views and the epoch disagree about a block, or when the rewind would exceed 1,000 blocks. A retry at a newer epoch can succeed. Ranking coverage, such as `balance_complete_through_height`, says whether the summary is complete for the epoch.
 
 `TransparentAddressDeltas` returns one row per received output and per resolved spend, oldest first, with a signed `value_zat` and a `RECEIVED` or `SPENT` kind. An address's net activity over a range equals the sum of its deltas. A spend whose previous output did not resolve produces no delta rather than a wrong value.
 
-`TransparentAddressRanking` returns positive-balance standard transparent scripts ordered by balance, as raw `script_pub_key` bytes, in pages of up to 500. It includes totals, top-10 and top-100 sums, P2PKH and P2SH aggregates, and coverage. The materializer builds and activates the ranking without an operator step.
+`TransparentAddressRanking` returns positive-balance addresses ordered by balance, then by lock hash, in pages of up to 500. Each entry carries its lock: the raw `script_pub_key` of a standard P2PKH or P2SH script, or the `post_quantum` lock of a post-quantum key. It includes totals, top-10 and top-100 sums, P2PKH, P2SH, and post-quantum aggregates, and coverage. Check for `explorer.transparent_address.ranking_v2` before calling the method. The materializer builds and activates the ranking without an operator step.
 
 ## Freshness envelope
 
@@ -161,7 +200,7 @@ The view store keeps one row per height, not per epoch, so the view rows a pinne
 
 Every other method that serves view rows as data of the chain it reports admits the views first, through `WalletQuery` for the reported epoch. A method that reads through a height, the lower of its range end and the reported tip, is admitted when the views' block at that height is the reported chain's, however far the views extend above it; it reads nothing above that height and, when the views extend past it, reports the views' block there as their indexed tip. `RecentTransactions`, `OverviewSnapshot`, and `FeeSummary` read through the reported tip, and `TransparentAddressDeltas`, `BlockActivityDistribution`, `MigrationCohorts`, `MigrationDenominations`, and `MigrationOverview` with an `end_height` read through their range end; blocks above the height count as missing. A method that reads an aggregate it cannot fence is admitted only while the views end on the reported chain. While `WalletQuery`'s publication trails the views, as when all its generation slots are pinned, those methods fail with `UNAVAILABLE` and can be retried, and the fenced methods keep serving. Every response reports the epoch `WalletQuery` published. When membership cannot be established, the method fails with `UNAVAILABLE` instead of returning rows, so a reorg the views have not replayed never surfaces as current data, whether or not a replay-stop marker was written. Admission covers `RecentTransactions`, `OverviewSnapshot`, `FeeSummary`, `ConventionalFeeDistribution`, `BlockActivityDistribution`, `TransactionComponentSummary`, `TransparentAddressDeltas`, `TransparentAddressRanking`, the migration methods, every value-pool flow method including `ValuePoolFlowEventsInRange`, and `ValuePoolBalanceHistory`. `TransactionHistory` requires its views on the current chain and its recorded epoch to resolve. Exempt are the methods that join on canonical block identity (`BlockTransactions`, block production, and `CommitmentRootSearch`) and `BlockDetail` and `BlockSummariesInRange`, which mark other rows `is_canonical` unset as described above. Every response whose view rows are its payload is also refused when a secondary catch-up during it brings in any view write, which a persisted view-data revision records, so its rows, coverage, and freshness come from one view state. A method whose payload is canonical and whose view contribution is optional, such as `TransactionDetail`, `Search`, the mempool methods, `ValuePoolSummary`, `NetworkUpgradeStatus`, and the displaced-block methods, instead answers with the canonical payload it read, once, without its view-derived parts, as it does when one of its view reads fails. Each view read waits up to 100 milliseconds for a catch-up in progress, so a view method whose reads straddle the start of a catch-up can fail with `UNAVAILABLE` even when the catch-up completes. A catch-up that runs longer counts as stalled: the views are withdrawn, view methods refuse with `UNAVAILABLE` without waiting behind it, canonical methods keep serving, `/readyz` lists the views under `degraded` until it returns, and the Explorer still exits promptly on `SIGTERM`. A canonical catch-up has no such bound: canonical reads wait for one in progress.
 
-The mempool methods (`MempoolSummary`, `MempoolSnapshot`, and `MempoolActivity`) take no pin. They always read the current mempool observation, and their freshness names the epoch that observation was taken at.
+The mempool methods (`MempoolSummary`, `MempoolSnapshot`, and `MempoolActivity`) take no pin. They always read the current mempool observation, and their freshness names the epoch that observation was taken at. They and the `OverviewSnapshot` mempool totals omit [opaque mempool entries](wallet-data-plane.md#opaque-mempool-entries), which publish no decoded facts.
 
 ## Coverage and absence
 
@@ -181,7 +220,7 @@ The proto defines a `CursorExpiredError` message, but no method returns it.
 
 ## Unadvertised methods
 
-`zinder-explorer` does not advertise `PaidFeeDistribution`, `MempoolEventCounts`, or `ValuePoolBalanceHistory`. No materialized view supplies paid-fee distribution or daily value-pool balance history, and no runtime indexes mempool event counts. [Methods that return no data](#methods-that-return-no-data) lists what a direct call returns.
+`zinder-explorer` does not advertise `PaidFeeDistribution`, `MempoolEventCounts`, or `ValuePoolBalanceHistory`. The Explorer does not serve the `paid_fee_distribution` view the materializer builds, no materialized view supplies daily value-pool balance history, and no runtime indexes mempool event counts. [Methods that return no data](#methods-that-return-no-data) lists what a direct call returns.
 
 `BlockDetail`, `BlockSummariesInRange`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail` fail with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED` when a canonical secondary store, view store, or `WalletQuery` endpoint they need is absent. That includes a canonical store that was not yet `READY` at Explorer startup: start or restart `zinder-explorer` once `storage.path` has a `READY` canonical primary. The [Query families](#query-families) table lists what each method needs.
 

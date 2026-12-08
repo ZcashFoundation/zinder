@@ -91,7 +91,8 @@ fn simulated_zebra_utxo_reply(params: &Value, tip: BlockId, call_number: usize) 
         .as_str()
         .unwrap_or(ADDRESS)
         .to_owned();
-    let parsed_script = zinder_source::parse_transparent_address(&requested_addr)
+    let parsed_script = requested_addr
+        .parse::<zebra_chain::transparent::Address>()
         .map_or_default(|parsed| hex::encode(parsed.script().as_raw_bytes()));
     let delay = Duration::from_micros(if call_number.is_multiple_of(2) {
         500

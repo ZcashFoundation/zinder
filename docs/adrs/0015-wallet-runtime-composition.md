@@ -58,7 +58,7 @@ A lightwalletd `GetBlockRange` stream has no width limit, and the client sets it
 - The publisher coalesces updates while retained pairs and slow reads occupy the four generation slots. A longer retention window can extend the delay before another generation is available. A burst of blocks that no request observes does not wait on the retention window.
 - A block-range stream can end early during a reorg in the unsettled suffix. The client requests again from the height it needs. An `OK` stream is one chain as read, not a promise that the chain is still best.
 - A new capability needs a registry entry, an implementation, evidence derivation, positive and negative tests, and a production consumer flow.
-- A wallet can resume a wide scan without a server session. `zinder-client` requires contract revision 17 or later.
+- A wallet can resume a wide scan without a server session on any server at contract revision 17 or later.
 
 ## Alternatives rejected
 

@@ -88,6 +88,8 @@ Canonical history never contains height 0. A complete store retains blocks from 
 
 A compact transaction's `data.fee_zat` holds the fee in zatoshis when Zinder derived one while indexing the block. An absent field means the fee is unknown, not zero. [`CompactTx.fee`](../reference/lightwalletd-compatibility.md#compacttxfee) owns the derivation and lists the transactions that carry no fee.
 
+A compact transaction's transparent inputs and outputs are script coins only. A version 7 transaction's post-quantum inputs and outputs are absent, and a transaction that moves only post-quantum coins is absent from its compact block. Native and lightwalletd compact blocks share this stored form, so both leave post-quantum coins out until a lightwallet protocol release defines fields for them ([Post-quantum addresses](../reference/lightwalletd-compatibility.md#post-quantum-addresses)). A wallet reads post-quantum coins through [transparent address data](#transparent-address-data).
+
 `zinder-client` validates the range stream. It fails with `IndexerError::MalformedResponse` when the server sends a block before the header, a second header, no header, a header for another network or another pinned epoch, a skipped, repeated, or extra height, a short stream, or a block above the header's visible tip. The client requires contract revision 18 or later and caches the initial validated `ServerInfo` descriptor for capability checks while keeping explicit `server_info()` calls live. For a compact-block range wider than 1,000 blocks, it requires `wallet.read.wide_compact_block_range_v1` and sends the range as one call, failing closed with `IndexerError::FailedPrecondition` if the endpoint does not advertise it. Use `ChainSnapshot::scan_compact_blocks` to select pools or scan descending, and `ChainSnapshot::scan_compact_nullifiers` for spends. The remote SDK checks the endpoint's exact capability before it requests either extension.
 
 ### Resume a range on one branch
@@ -257,6 +259,9 @@ Each reader treats an opaque entry as follows. None of them reports it as absent
 | Lightwalletd `GetMempoolTx` | Omitted, because it has no compact form. |
 | Lightwalletd `GetMempoolStream`, `GetTransaction` | Included with its raw bytes, at height 0 like any pending transaction. |
 | Explorer `MempoolSummary`, `MempoolSnapshot`, `MempoolActivity`, `OverviewSnapshot` | Omitted from rows and totals. |
+| Explorer `TransactionDetail` | Fails with `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED`. |
+| Cipherscan `/api/tx/:txid`, `/api/mempool/tx/:txid` | HTTP 501 with `code` `pending_transaction_opaque`, `inMempool: true`, `status: "mempool"`, the first-seen time, and the raw size. [Cipherscan](cipherscan-adapter.md) describes the body. |
+| Cipherscan realtime WebSocket | No `mempool_tx` frame. Its removal still sends `mempool_removed`. |
 
 An entry kept opaque for its size stays opaque until the transaction leaves the mempool. An entry kept opaque for a newer protocol stays opaque while the running build cannot decode it. After an upgrade to a build that decodes it, the next mempool generation replaces the stored opaque entry with the decoded one and emits one `Added` event for it, in both writer backends. The decoded entry keeps the opaque entry's first-seen time and chain epoch, because the transaction never left the mempool. A decoded entry is never replaced by an opaque one. A consumer that needs an opaque entry's contents decodes `raw_transaction_bytes` itself or waits for the transaction to be mined.
 
@@ -264,13 +269,22 @@ An entry kept opaque for its size stays opaque until the transaction leaves the 
 
 Transparent addresses and their outputs are public on chain. These reads still reveal which addresses a client cares about, so a privacy-sensitive wallet should send them over a channel it trusts. [ADR-0017](../adrs/0017-transparent-wallet-queries.md) explains which consumers each method serves.
 
-An address is given as an `AddressLookup`: either the 32-byte SHA-256 of its `scriptPubKey`, or the base58 address text. Text longer than 64 bytes, an invalid address, or an address for another network fails with `INVALID_ARGUMENT` and `INVALID_ADDRESS`.
+An address is given as an `AddressLookup`: either the 32-byte lock hash its outputs are indexed by, or the address text. [Public interfaces](public-interfaces.md#chain-state) defines the lock hash, which keeps a script address and a post-quantum key from ever sharing a balance or a history, and the receivers a post-quantum lookup string may hold.
+
+Address text is one of:
+
+- A P2PKH or P2SH address in base58 form, at most 64 bytes.
+- A post-quantum lookup string, at most 256 bytes, in all-lowercase or all-uppercase text. It names one post-quantum key, and a transparent read ignores any other receiver it holds.
+
+Text is taken exactly as sent: leading or trailing whitespace is refused, never trimmed, and oversized text is refused before decoding. Any other text, an invalid address, a TEX address, or an address for another network fails with `INVALID_ARGUMENT` and `INVALID_ADDRESS`. `zinder_client::TransparentLockHash::of_address` applies the same rules before a request is sent, and its `TransparentAddressError` tells a wrong network, an address without a transparent lock, and malformed text apart. Balance, unspent outputs, history, and spend status read script and post-quantum coins alike.
 
 These reads come from the wallet store that `zinder-projector` writes. Its history matches the canonical store's. A wallet-serving store starts at height 1. Wallets that restore from an old birthday need a store with complete history, because a store built from a recent checkpoint lacks older rows.
 
 ### Unspent outputs
 
 `TransparentAddressUnspentOutputs(address, start_height, at_epoch_id)` streams every unspent output of one address mined at or above `start_height`: first a `ChainView` header, then one `TransparentUnspentOutput` per output. There is no cursor and no entry cap, so a client cannot truncate the set by ignoring pagination.
+
+Each `TransparentUnspentOutput` carries its outpoint, value, mining block, lock hash, and the lock itself in the `lock` field: the `scriptPubKey` of a script output, or a `PostQuantumLock` with the format, scheme, and commitment of a post-quantum output. A post-quantum output has no script, so the message never carries one for it. The outpoint index of post-quantum output `j` of a transaction with `n` script outputs is `n + j`.
 
 The server reads the set in pages of 1,024 outputs and reads the next page only when the client has taken the previous one. It holds at most three pages per stream. A client that stops reading stalls the storage reads. Cancelling the stream releases them. A stream ends without an error only after the address's last output.
 
@@ -302,14 +316,16 @@ History is in ascending order. For newest-first address history, use `ExplorerQu
 | Status | Meaning |
 | --- | --- |
 | `unspent` | A mined transaction created the output, and no mined transaction spends it. |
-| `spent_by` | A mined transaction spends it. The entry names the spending transaction, input index, and block. |
+| `spent_by` | A mined transaction spends it. The entry names the spending transaction, the input, and the block. |
 | `not_found` | No mined transaction created this outpoint, including the coinbase input sentinel and the unspendable genesis coinbase output. |
 
 The status covers mined transactions from height 1 through the epoch's visible tip. A spend that is only in the mempool leaves the output `unspent`; pending spends appear on mempool entries.
 
 The request reveals which outpoints the wallet tracks, and the server can link them to the addresses that own them. It is not a privacy improvement over reading address history.
 
-A request with no outpoints or more than 1,024 fails with `INVALID_ARGUMENT` and `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE`. On a store whose history starts after a checkpoint, a request in which any outpoint is not found fails with `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`, because absence cannot be proven there. `zinder-client` splits a longer list into requests of at most 1,024 and pins them all to the first response's epoch.
+A request with no outpoints or more than 1,024 fails with `INVALID_ARGUMENT` and `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE`. On a store whose history starts after a checkpoint, a request in which any outpoint is not found fails with `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`, because absence cannot be proven there.
+
+The status covers script outputs and the post-quantum outputs of version 7 transactions alike. A version 7 transaction lists its script inputs and its post-quantum inputs separately, and only an input of the matching kind spends an output: a script input spends a script output, and a post-quantum input spends a post-quantum output. `spent_by` names the input by `input_index` within its own list, and `post_quantum_input` is true when that list is the post-quantum inputs. `zinder-client` splits a longer list into requests of at most 1,024 and pins them all to the first response's epoch.
 
 ### Balance
 

@@ -1,3 +1,4 @@
+mod address_lookup;
 mod broadcast_failover;
 mod compact_block_range;
 mod full_block_range;

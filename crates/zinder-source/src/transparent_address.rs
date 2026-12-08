@@ -12,19 +12,14 @@ use zinder_core::wire::{
 };
 use zinder_core::{Network, TransparentLock, TransparentLockHash};
 
-/// Longest transparent-address text [`parse_transparent_address`] decodes:
-/// [`zinder_core::wire::TRANSPARENT_ADDRESS_TEXT_MAX_LEN`], the bound every
-/// client and server shares.
-pub const MAX_TRANSPARENT_ADDRESS_TEXT_BYTES: usize = TRANSPARENT_ADDRESS_TEXT_MAX_LEN;
-
-/// Why [`parse_transparent_address`] refused its input.
+/// Why script address decoding refused its input.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransparentAddressParseError {
     /// The text is longer than any valid transparent-address encoding.
     #[error(
         "transparent address is {length} bytes, longer than any valid encoding \
-         ({MAX_TRANSPARENT_ADDRESS_TEXT_BYTES} bytes)"
+         ({TRANSPARENT_ADDRESS_TEXT_MAX_LEN} bytes)"
     )]
     TooLong {
         /// Length of the refused text in bytes.
@@ -40,18 +35,17 @@ pub enum TransparentAddressParseError {
 
 /// Parses transparent-address text from a request.
 ///
-/// Every request surface parses through this function. Base58 decoding is
-/// quadratic in the input length, so text longer than
-/// [`MAX_TRANSPARENT_ADDRESS_TEXT_BYTES`] is refused before decoding.
+/// Base58 decoding is quadratic in the input length, so text longer than
+/// [`TRANSPARENT_ADDRESS_TEXT_MAX_LEN`] is refused before decoding.
 ///
 /// # Errors
 ///
 /// Returns [`TransparentAddressParseError::TooLong`] for oversized text and
 /// [`TransparentAddressParseError::Invalid`] for text that does not decode.
-pub fn parse_transparent_address(
+pub(crate) fn parse_transparent_address(
     text: &str,
 ) -> Result<ZebraTransparentAddress, TransparentAddressParseError> {
-    if text.len() > MAX_TRANSPARENT_ADDRESS_TEXT_BYTES {
+    if text.len() > TRANSPARENT_ADDRESS_TEXT_MAX_LEN {
         return Err(TransparentAddressParseError::TooLong { length: text.len() });
     }
     text.parse()
@@ -227,10 +221,7 @@ pub fn parse_transparent_receiver(
     clippy::wildcard_enum_match_arm,
     reason = "Network is non_exhaustive; future variants must fail closed against transparent address validation until they are explicitly handled"
 )]
-pub fn transparent_address_matches_network(
-    address_kind: ZebraNetworkKind,
-    network: Network,
-) -> bool {
+fn transparent_address_matches_network(address_kind: ZebraNetworkKind, network: Network) -> bool {
     match network {
         Network::ZcashMainnet => address_kind == ZebraNetworkKind::Mainnet,
         Network::ZcashTestnet => address_kind == ZebraNetworkKind::Testnet,
@@ -248,11 +239,11 @@ mod tests {
 
     #[test]
     fn oversized_address_text_is_refused_before_decoding() {
-        let oversized = "t".repeat(MAX_TRANSPARENT_ADDRESS_TEXT_BYTES + 1);
+        let oversized = "t".repeat(TRANSPARENT_ADDRESS_TEXT_MAX_LEN + 1);
         assert_eq!(
             parse_transparent_address(&oversized),
             Err(TransparentAddressParseError::TooLong {
-                length: MAX_TRANSPARENT_ADDRESS_TEXT_BYTES + 1
+                length: TRANSPARENT_ADDRESS_TEXT_MAX_LEN + 1
             })
         );
     }

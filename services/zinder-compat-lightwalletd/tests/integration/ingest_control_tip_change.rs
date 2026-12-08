@@ -32,7 +32,7 @@ use tracing_subscriber::{
     layer::{Context, SubscriberExt as _},
 };
 use zinder_compat_lightwalletd::{
-    IngestControlMempoolSurface, LightwalletdGrpcAdapter, spawn_ingest_control_tip_change_publisher,
+    LightwalletdGrpcAdapter, spawn_ingest_control_tip_change_publisher,
 };
 use zinder_core::{
     BlockHeight, BlockId, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
@@ -157,19 +157,6 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
-    // Nothing serves the endpoint yet, so the publisher's channel holds its
-    // starting value of zero, and a watcher fenced at zero must stay pending.
-    // No replay timing can decide this check, and the baseline wait below
-    // relies on the strict comparison it proves.
-    let (watcher, publisher) =
-        spawn_ingest_control_tip_change_publisher(endpoint.clone(), None, cancel.clone());
-    let unpublished_poll = poll_once(watcher.await_tip_change_after(ChainEpochId::new(0))).await;
-    assert!(
-        unpublished_poll.is_pending(),
-        "the tip-change watcher resolved at its own fence before any event was published: \
-         {unpublished_poll:?}"
-    );
-
     let owner = LiveMempoolOwner::default();
     let (mempool_source, feed) = MockMempoolSource::streaming();
     let (ready_signal, ready_gate) = mempool_ready_channel();
@@ -203,6 +190,11 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
             wait_for_ingest_control(&endpoint, &mut server),
         )
         .await??;
+    let ingest_control =
+        zinder_query::AdmittedIngestControl::connect(&endpoint, None, Network::ZcashRegtest)
+            .await?;
+    let (watcher, publisher) =
+        spawn_ingest_control_tip_change_publisher(&ingest_control, cancel.clone());
     // The publisher replays retained events asynchronously, so wait until it
     // has published the starting sequence. Only then does a pending first poll
     // prove the watcher rejects that sequence, and the event that resolves it
@@ -228,7 +220,9 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
 
     let (wallet_query, _store_fixture) = single_block_serving_query()?;
     let compat_adapter = LightwalletdGrpcAdapter::new(wallet_query)
-        .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(endpoint)))
+        .with_mempool_surface(Arc::new(
+            zinder_compat_lightwalletd::IngestControlMempoolSurface::admitted(&ingest_control),
+        ))
         .with_tip_change_watcher(watcher.clone());
     let compat_listener = TcpListener::bind("127.0.0.1:0").await?;
     let compat_endpoint = format!("http://{}", compat_listener.local_addr()?);

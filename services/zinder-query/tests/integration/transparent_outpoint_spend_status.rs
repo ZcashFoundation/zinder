@@ -17,8 +17,9 @@ use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, Network,
-    TransactionId, TransparentInputKind, TransparentLockHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus, TransparentSpendFact, TransparentUnspentOutput,
+    TransactionId, TransactionVersion, TransparentInputFact, TransparentInputKind,
+    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
 };
 use zinder_proto::capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2;
 use zinder_proto::v1::{
@@ -352,6 +353,76 @@ async fn miss_on_checkpointed_history_reports_history_unavailable() -> eyre::Res
             "expected the history floor for pin {at_epoch_id:?}, got {outcome:?}"
         );
     }
+    Ok(())
+}
+
+/// The projection tracks post-quantum coins like script coins, so a spend
+/// through a post-quantum input names that input list and its index.
+#[tokio::test]
+async fn post_quantum_outpoints_report_their_spend_status() -> eyre::Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+    let block_at = |height| {
+        chain
+            .block_at(BlockHeight::new(height))
+            .cloned()
+            .ok_or_else(|| eyre!("fixture must contain height {height}"))
+    };
+    let block_one = block_at(1)?;
+    let block_two = block_at(2)?;
+    let funding = TransactionId::from_bytes([0x30; 32]);
+    let mut funding_rows = FixtureTransactionRows::from_raw_transaction(
+        funding,
+        block_one.height,
+        block_one.hash,
+        0,
+        b"post-quantum-funding".to_vec(),
+    );
+    funding_rows.facts.public_facts.version = TransactionVersion::V7;
+    funding_rows.facts.transparent_outputs = vec![
+        TransparentOutputFact::post_quantum(0, 9_000, 1, 1, [0x5a; 32]),
+        TransparentOutputFact::post_quantum(1, 4_000, 1, 1, [0x5b; 32]),
+    ];
+    let spender = TransactionId::from_bytes([0x31; 32]);
+    let mut spending_rows = FixtureTransactionRows::from_raw_transaction(
+        spender,
+        block_two.height,
+        block_two.hash,
+        1,
+        b"post-quantum-spend".to_vec(),
+    );
+    spending_rows.facts.public_facts.version = TransactionVersion::V7;
+    let spent_coin = TransparentOutPoint::new(funding, 0);
+    let unspent_coin = TransparentOutPoint::new(funding, 1);
+    spending_rows.post_quantum_inputs = vec![TransparentInputFact::new(0, spent_coin)];
+    let chain = chain
+        .with_transaction_rows(funding_rows)
+        .with_transaction_rows(FixtureTransactionRows::coinbase(
+            TransactionId::from_bytes([0x2C; 32]),
+            block_two.height,
+            block_two.hash,
+            b"block-two-coinbase".to_vec(),
+        ))
+        .with_transaction_rows(spending_rows);
+    let (wallet_query, _store_fixture) = serving_query_over(&chain)?;
+    let never_created = TransparentOutPoint::new(funding, 2);
+
+    let answered = wallet_query
+        .transparent_outpoint_spend_status(vec![never_created, spent_coin, unspent_coin], None)
+        .await?;
+
+    assert_eq!(
+        answered.statuses,
+        vec![
+            TransparentOutpointSpendStatus::NotFound,
+            TransparentOutpointSpendStatus::SpentBy {
+                transaction_id: spender,
+                input_kind: TransparentInputKind::PostQuantum,
+                input_index: 0,
+                block: BlockId::new(block_two.height, block_two.hash),
+            },
+            TransparentOutpointSpendStatus::Unspent,
+        ]
+    );
     Ok(())
 }
 

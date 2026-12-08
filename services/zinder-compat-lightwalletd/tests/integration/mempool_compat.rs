@@ -10,6 +10,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use crate::common::admitted_mempool_surface;
 use async_trait::async_trait;
 use eyre::eyre;
 use parking_lot::Mutex;
@@ -17,9 +18,8 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_stream::{Stream, StreamExt as _, wrappers::UnboundedReceiverStream};
 use tonic::{Code, Request};
 use zinder_compat_lightwalletd::{
-    IngestControlMempoolSurface, LightwalletdGrpcAdapter, MempoolEventEnvelopeStream,
-    MempoolSnapshotPage, MempoolSurface, MempoolSurfaceError, MempoolTransactionLookup,
-    TipChangeWatcher, TipChangeWatcherError,
+    LightwalletdGrpcAdapter, MempoolEventEnvelopeStream, MempoolSnapshotPage, MempoolSurface,
+    MempoolSurfaceError, MempoolTransactionLookup, TipChangeWatcher, TipChangeWatcherError,
 };
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
@@ -565,9 +565,8 @@ async fn lightwalletd_get_transaction_reads_pending_transactions_through_ingest_
     let ingest_control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let pending_entry = synthetic_entry(0x5c, synthetic_chain_epoch())?;
     ingest_control.set_mempool_entries(std::slice::from_ref(&pending_entry));
-    let adapter = LightwalletdGrpcAdapter::new(wallet_query).with_mempool_surface(Arc::new(
-        IngestControlMempoolSurface::new(ingest_control.endpoint().to_owned()),
-    ));
+    let adapter = LightwalletdGrpcAdapter::new(wallet_query)
+        .with_mempool_surface(admitted_mempool_surface(ingest_control.endpoint()).await?);
 
     let pending = adapter
         .get_transaction(Request::new(transaction_filter(
@@ -625,9 +624,8 @@ async fn lightwalletd_get_transaction_retries_a_mempool_miss_at_another_epoch() 
     let (wallet_query, _store_fixture) = single_block_serving_query()?;
     let canonical_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
     let ingest_control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
-    let adapter = LightwalletdGrpcAdapter::new(wallet_query).with_mempool_surface(Arc::new(
-        IngestControlMempoolSurface::new(ingest_control.endpoint().to_owned()),
-    ));
+    let adapter = LightwalletdGrpcAdapter::new(wallet_query)
+        .with_mempool_surface(admitted_mempool_surface(ingest_control.endpoint()).await?);
 
     for writer_epoch_id in [
         canonical_epoch.id.value() + 1,

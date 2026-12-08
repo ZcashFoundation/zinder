@@ -16,7 +16,9 @@ use super::{ADDRESS, Fixture};
 
 #[tokio::test]
 async fn a_tex_address_returns_wallet_validation_errors_before_contacting_the_node() -> Result<()> {
-    let hash = zinder_source::parse_transparent_address(ADDRESS)?.hash_bytes();
+    let hash = ADDRESS
+        .parse::<zebra_chain::transparent::Address>()?
+        .hash_bytes();
     let tex = Address::from_tex(NetworkKind::Regtest, hash).to_string();
     let fixture = Fixture::new([])?;
     let addresses = vec![ADDRESS.to_owned(), tex];

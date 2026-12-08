@@ -75,9 +75,8 @@ pub use source_transparent_address::{
     TransparentAddressLookupError, TransparentAddressRowLimit,
 };
 pub use transparent_address::{
-    MAX_TRANSPARENT_ADDRESS_TEXT_BYTES, TransparentAddressParseError, TransparentReceiver,
-    TransparentReceiverParseError, parse_transparent_address, parse_transparent_receiver,
-    transparent_address_matches_network,
+    TransparentAddressParseError, TransparentReceiver, TransparentReceiverParseError,
+    parse_transparent_receiver,
 };
 pub use transport::{
     ResilientClient, ZEBRA_REBUILD_THRESHOLD, ZebraIndexerChannelOptions, ZebraTransportError,

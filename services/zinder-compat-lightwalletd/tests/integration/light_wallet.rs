@@ -1027,7 +1027,8 @@ async fn unreadable_upstream_address_balance_reply_is_unavailable() -> Result<()
 #[tokio::test]
 async fn node_outage_keeps_canonical_reads_and_readyz_available() -> Result<()> {
     let script = hex::encode(
-        zinder_source::parse_transparent_address(ADDRESS)?
+        ADDRESS
+            .parse::<zebra_chain::transparent::Address>()?
             .script()
             .as_raw_bytes(),
     );
@@ -1117,7 +1118,8 @@ async fn assert_degraded_node_readiness(
 #[tokio::test]
 async fn utxo_overflow_count_requires_one_node_tip() -> Result<()> {
     let script = hex::encode(
-        zinder_source::parse_transparent_address(ADDRESS)?
+        ADDRESS
+            .parse::<zebra_chain::transparent::Address>()?
             .script()
             .as_raw_bytes(),
     );
@@ -1252,7 +1254,8 @@ fn populated_utxo_fixture_with(
     reads: ForwardedReadLimit,
 ) -> Result<Fixture> {
     let script = hex::encode(
-        zinder_source::parse_transparent_address(ADDRESS)?
+        ADDRESS
+            .parse::<zebra_chain::transparent::Address>()?
             .script()
             .as_raw_bytes(),
     );
@@ -1726,7 +1729,8 @@ async fn history_rows_out_of_canonical_order_end_the_stream() -> Result<()> {
 /// and whose reread from height 2 returns `continuation`.
 fn utxo_cutoff_fixture(continuation: RpcReply) -> Result<Fixture> {
     let script = hex::encode(
-        zinder_source::parse_transparent_address(ADDRESS)?
+        ADDRESS
+            .parse::<zebra_chain::transparent::Address>()?
             .script()
             .as_raw_bytes(),
     );
@@ -1768,7 +1772,8 @@ async fn a_reread_that_drops_outputs_at_the_cutoff_height_is_unavailable() -> Re
 #[tokio::test]
 async fn a_reread_that_changes_an_output_value_is_unavailable() -> Result<()> {
     let script = hex::encode(
-        zinder_source::parse_transparent_address(ADDRESS)?
+        ADDRESS
+            .parse::<zebra_chain::transparent::Address>()?
             .script()
             .as_raw_bytes(),
     );
@@ -1806,7 +1811,8 @@ async fn a_continuation_page_without_chain_info_is_refused() -> Result<()> {
 /// `(height, repeated txid byte)` outputs.
 fn utxo_pages_fixture(blocks: u32, pages: &[&[(u32, &str)]]) -> Result<Fixture> {
     let script = hex::encode(
-        zinder_source::parse_transparent_address(ADDRESS)?
+        ADDRESS
+            .parse::<zebra_chain::transparent::Address>()?
             .script()
             .as_raw_bytes(),
     );
