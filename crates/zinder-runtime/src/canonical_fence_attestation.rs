@@ -440,6 +440,11 @@ impl WriterAttestation {
     /// cannot decode turns the reader's admitting state into
     /// `upgrade_not_decodable`. See
     /// [`ComposedReadiness::publish_writer_upgrade_park`].
+    ///
+    /// A status that refuses traffic publishes its refusal on `admission`
+    /// together with the block, so a hold the status ends never uncovers the
+    /// admitting state beneath it. The caller's own publication of that
+    /// refusal then changes nothing.
     #[must_use]
     pub fn publishing_upgrade_park_to(mut self, admission: ComposedReadiness) -> Self {
         self.upgrade_park_admission = Some(admission);
@@ -485,9 +490,24 @@ impl WriterAttestation {
             self.remembered_halt = None;
             return None;
         }
+        let refusal = self.writer_refusal(status, visible_height);
         if let Some(admission) = &self.upgrade_park_admission {
-            admission.publish_writer_upgrade_park(status.upgrade_not_decodable);
+            match &refusal {
+                Some(refusal) => admission.publish_admission_and_writer_upgrade_park(
+                    refusal.clone(),
+                    status.upgrade_not_decodable,
+                ),
+                None => admission.publish_writer_upgrade_park(status.upgrade_not_decodable),
+            }
         }
+        refusal
+    }
+
+    fn writer_refusal(
+        &mut self,
+        status: &CanonicalWriterStatusResponse,
+        visible_height: Option<u32>,
+    ) -> Option<ReadinessState> {
         if let Some(halt) = status.reorg_window_exceeded {
             let halt = refusing(ReadinessCause::from(halt), visible_height);
             self.remembered_halt = Some(halt.clone());
@@ -1603,6 +1623,39 @@ mod tests {
         );
         assert_eq!(runtime.upgrade_not_decodable(), None);
         assert_eq!(runtime.report().cause, ReadinessCause::Ready);
+    }
+
+    /// A held writer that restarts without its hold and with an unconfirmed
+    /// tip refuses traffic in the same publication that clears the hold, so
+    /// the reader never projects the admitting state it held before.
+    #[test]
+    fn a_cleared_upgrade_park_never_projects_the_admission_beneath_it() {
+        let runtime = crate::Readiness::default();
+        let admission = ComposedReadiness::new(runtime.clone(), &[]);
+        admission.publish_admission(ReadinessState::ready(Some(7)));
+        let mut attestation = WriterAttestation::new(NETWORK, Duration::from_mins(1))
+            .publishing_upgrade_park_to(admission);
+        let held = CanonicalWriterStatusResponse {
+            upgrade_not_decodable: Some(UpgradeNotDecodableDetail {
+                height: 8,
+                consensus_branch_id: 0xFFFF_FFF0,
+                transaction_version: None,
+            }),
+            ..following_writer_status()
+        };
+        assert_eq!(attestation.observe(&held, Some(7)), None);
+
+        let refusal = attestation.observe(&unconfirmed_writer_status(), Some(7));
+
+        // The caller has not published the refusal yet.
+        let report = runtime.report();
+        assert_eq!(report.cause, ReadinessCause::CanonicalTipUnconfirmed);
+        assert!(!report.is_ready);
+        assert_eq!(runtime.upgrade_not_decodable(), None);
+        assert_eq!(
+            refusal.map(|refusal| refusal.cause),
+            Some(ReadinessCause::CanonicalTipUnconfirmed)
+        );
     }
 
     /// A parked writer can also report store damage; its reorg halt keeps the

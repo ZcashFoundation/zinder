@@ -288,6 +288,26 @@ impl ComposedReadiness {
         self.publish_with(|composition| composition.writer_upgrade_park = park);
     }
 
+    /// Replaces the admission state as [`Self::publish_admission`] does and
+    /// records `park` as [`Self::publish_writer_upgrade_park`] does, in one
+    /// publication.
+    ///
+    /// A reader that learns a refusal and the end of a hold from the same
+    /// writer status uses it, so no projection between the two writes admits
+    /// traffic with the admission state the hold replaced.
+    pub fn publish_admission_and_writer_upgrade_park(
+        &self,
+        admission: ReadinessState,
+        park: Option<UpgradeNotDecodableDetail>,
+    ) {
+        self.publish_with(|composition| {
+            if !composition.is_parked {
+                composition.admission = admission.replacing(&composition.admission);
+            }
+            composition.writer_upgrade_park = park;
+        });
+    }
+
     /// Returns the block last recorded with
     /// [`Self::publish_writer_upgrade_park`], whatever the admission state.
     #[must_use]
