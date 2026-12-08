@@ -22,9 +22,9 @@ use crate::{
     cli::ServiceRole,
     config::{RoleLaunchSpec, SupervisionPlan},
     ops::{
-        RoleOpsSnapshot, SharedOpsState, StartupStage, SupervisorOpsError, SupervisorOpsHandle,
-        fetch_child_capabilities, fetch_child_readyz, fetch_child_served_chain,
-        spawn_supervisor_ops,
+        ChildReadyz, ChildReadyzPayload, RoleOpsSnapshot, SharedOpsState, StartupStage,
+        SupervisorOpsError, SupervisorOpsHandle, fetch_child_capabilities, fetch_child_readyz,
+        fetch_child_served_chain, spawn_supervisor_ops,
     },
 };
 
@@ -355,7 +355,7 @@ async fn signal_tls_roles(managed: &[ManagedChild]) {
             continue;
         };
         // The role installs its signal handler before its ops endpoint can respond.
-        if fetch_child_readyz(entry.ops_addr).await.is_some()
+        if fetch_child_readyz(entry.ops_addr).await.answered()
             && let Err(error) = rustix::process::kill_process(pid, rustix::process::Signal::HUP)
         {
             tracing::warn!(role = entry.spec.role.label(), %error, "unable to forward SIGHUP");
@@ -705,28 +705,42 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
         }
     });
     entry.snapshot.served_chain = served_chain;
-    if let Some((is_ready, payload)) = readyz {
-        if !entry.snapshot.capabilities_loaded
-            && let Some(capabilities) = fetch_child_capabilities(entry.ops_addr).await
-        {
-            entry.snapshot.capabilities = capabilities;
-            entry.snapshot.capabilities_loaded = true;
+    let (is_ready, payload, detail) = match readyz {
+        ChildReadyz::Unreachable => {
+            entry.snapshot.ready = false;
+            "starting".clone_into(&mut entry.snapshot.state);
+            return;
         }
-        entry.snapshot.ready = is_ready;
-        entry.snapshot.state = if is_ready {
-            "ready".to_owned()
-        } else {
-            "not_ready".to_owned()
-        };
-        entry.snapshot.cause = payload.cause;
-        entry.snapshot.phase = payload.phase;
-        entry.snapshot.current_height = payload.current_height;
-        entry.snapshot.target_height = payload.target_height;
-        entry.snapshot.detail = None;
-    } else {
-        entry.snapshot.ready = false;
-        "starting".clone_into(&mut entry.snapshot.state);
+        ChildReadyz::Answered { ready, payload } => (ready, payload, None),
+        ChildReadyz::Unreadable { ready, error } => {
+            let detail = format!("unreadable /readyz body: {error}");
+            if entry.snapshot.detail.as_deref() != Some(detail.as_str()) {
+                tracing::warn!(
+                    role = entry.spec.role.label(),
+                    %error,
+                    "child /readyz body is unreadable; its HTTP status alone decides readiness"
+                );
+            }
+            (ready, ChildReadyzPayload::default(), Some(detail))
+        }
+    };
+    if !entry.snapshot.capabilities_loaded
+        && let Some(capabilities) = fetch_child_capabilities(entry.ops_addr).await
+    {
+        entry.snapshot.capabilities = capabilities;
+        entry.snapshot.capabilities_loaded = true;
     }
+    entry.snapshot.ready = is_ready;
+    entry.snapshot.state = if is_ready {
+        "ready".to_owned()
+    } else {
+        "not_ready".to_owned()
+    };
+    entry.snapshot.cause = payload.cause;
+    entry.snapshot.phase = payload.phase;
+    entry.snapshot.current_height = payload.current_height;
+    entry.snapshot.target_height = payload.target_height;
+    entry.snapshot.detail = detail;
 }
 
 fn compute_startup_stage(managed: &[ManagedChild]) -> StartupStage {
@@ -800,6 +814,8 @@ mod tests {
         atomic::{AtomicU8, Ordering},
     };
 
+    use axum::http::StatusCode;
+
     use super::*;
 
     #[tokio::test]
@@ -850,6 +866,116 @@ mod tests {
         .await?;
         stopped?;
         drop(accepted?);
+        Ok(())
+    }
+
+    /// A required child the supervisor polls at `ops_addr`, with no process.
+    fn polled_child(role: ServiceRole, ops_addr: SocketAddr) -> ManagedChild {
+        ManagedChild {
+            spec: RoleLaunchSpec {
+                role,
+                non_secret_toml: String::new(),
+                secret_env: std::collections::BTreeMap::new(),
+                required_for_readyz: true,
+                validation_config: zinder_runtime::ZinderConfig::default(),
+            },
+            config_file: PathBuf::new(),
+            ops_addr,
+            process: None,
+            snapshot: RoleOpsSnapshot::starting(role, true, Some(ops_addr)),
+            #[cfg(target_os = "linux")]
+            isolated_process_group: false,
+        }
+    }
+
+    fn free_loopback_addr() -> io::Result<SocketAddr> {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()
+    }
+
+    /// Polls `managed`, then answers the supervisor's own `/readyz`.
+    async fn aggregate_readyz(
+        managed: &mut [ManagedChild],
+    ) -> eyre::Result<(StatusCode, serde_json::Value)> {
+        for entry in managed.iter_mut() {
+            refresh_child_snapshot(entry).await;
+        }
+        let shared = shared_ops(managed);
+        shared.update(
+            compute_startup_stage(managed),
+            managed.iter().map(|entry| entry.snapshot.clone()).collect(),
+        );
+        let supervisor_addr = free_loopback_addr()?;
+        let supervisor = spawn_supervisor_ops(supervisor_addr, shared).await?;
+        let (status, body) = crate::ops::http_get_localhost(supervisor_addr, "/readyz")
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        supervisor.shutdown().await?;
+        Ok((status, serde_json::from_str(&body)?))
+    }
+
+    /// A reader serving a stale pair admits traffic, so the supervisor stays
+    /// ready and reports the cause the child serialized.
+    #[tokio::test]
+    async fn a_stale_serving_pair_keeps_the_aggregate_ready_with_its_cause() -> eyre::Result<()> {
+        let readiness = zinder_runtime::Readiness::new(
+            zinder_runtime::ReadinessState::serving_pair_stale(2, 42, Some(109)),
+        );
+        let query_addr = free_loopback_addr()?;
+        let query = zinder_runtime::spawn_ops_endpoint(
+            query_addr,
+            zinder_runtime::OpsServer {
+                service_name: "zinder-query",
+                service_version: env!("CARGO_PKG_VERSION"),
+                network_name: "zcash-regtest",
+                advertised_capabilities: std::sync::Arc::from([]),
+            },
+            readiness,
+        )
+        .await?;
+        let mut managed = vec![polled_child(ServiceRole::Query, query_addr)];
+
+        let (status, body) = aggregate_readyz(&mut managed).await?;
+        query.shutdown().await?;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ready");
+        assert_eq!(body["roles"][0]["state"], "ready");
+        assert_eq!(
+            body["roles"][0]["cause"],
+            serde_json::json!({
+                "serving_pair_stale": { "lag_chain_epochs": 2, "staleness_seconds": 42 }
+            })
+        );
+        assert_eq!(body["roles"][0]["current_height"], 109);
+        Ok(())
+    }
+
+    /// The child's HTTP status decides readiness when the supervisor cannot
+    /// read its body, and the role names the unreadable body.
+    #[tokio::test]
+    async fn an_unreadable_child_body_keeps_its_status_and_is_named() -> eyre::Result<()> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let child_addr = listener.local_addr()?;
+        let child = tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/readyz",
+                axum::routing::get(|| async { (StatusCode::OK, "{\"status\": 7}") }),
+            );
+            axum::serve(listener, router).await
+        });
+        let mut managed = vec![polled_child(ServiceRole::Ingest, child_addr)];
+
+        let (status, body) = aggregate_readyz(&mut managed).await?;
+        child.abort();
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["roles"][0]["state"], "ready");
+        assert!(
+            body["roles"][0]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.starts_with("unreadable /readyz body: ")),
+            "{body}"
+        );
         Ok(())
     }
 

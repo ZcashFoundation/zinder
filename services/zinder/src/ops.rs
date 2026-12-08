@@ -75,9 +75,9 @@ pub struct RoleOpsSnapshot {
     pub state: String,
     /// Whether `/readyz` on this role returned HTTP 200 on the latest poll.
     pub ready: bool,
-    /// Optional readiness cause string reported by the child role.
+    /// Readiness cause the child role reported, as it serialized it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cause: Option<String>,
+    pub cause: Option<serde_json::Value>,
     /// Optional startup phase reported by the child role.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
@@ -365,8 +365,10 @@ struct SupervisorHttpState {
 pub struct ChildReadyzPayload {
     /// Child readiness string (`ready` / `not_ready`).
     pub status: Option<String>,
-    /// Child readiness cause label.
-    pub cause: Option<String>,
+    /// Child readiness cause as the child serialized its
+    /// `zinder_runtime::ReadinessCause`: a label, or an object whose one key
+    /// names the cause and whose value carries its detail.
+    pub cause: Option<serde_json::Value>,
     /// Child startup phase label.
     pub phase: Option<String>,
     /// Current synced chain height.
@@ -639,11 +641,51 @@ struct ChildHealthzPayload {
     capabilities: Vec<String>,
 }
 
+/// One poll of a child's operational `/readyz` endpoint.
+#[derive(Debug)]
+pub enum ChildReadyz {
+    /// The child did not answer.
+    Unreachable,
+    /// The child answered with a body the supervisor reads.
+    Answered {
+        /// Whether the child answered HTTP 200.
+        ready: bool,
+        /// Fields read from the body.
+        payload: ChildReadyzPayload,
+    },
+    /// The child answered with a body the supervisor cannot read.
+    Unreadable {
+        /// Whether the child answered HTTP 200.
+        ready: bool,
+        /// Why the body did not parse.
+        error: String,
+    },
+}
+
+impl ChildReadyz {
+    /// Whether the child's operational endpoint answered.
+    #[must_use]
+    pub const fn answered(&self) -> bool {
+        !matches!(self, Self::Unreachable)
+    }
+}
+
 /// Fetches a child operational `/readyz` endpoint over loopback HTTP/1.1.
-pub async fn fetch_child_readyz(addr: SocketAddr) -> Option<(bool, ChildReadyzPayload)> {
-    let (status, body) = http_get_localhost(addr, "/readyz").await.ok()?;
-    let payload = serde_json::from_str::<ChildReadyzPayload>(&body).ok()?;
-    Some((status == StatusCode::OK, payload))
+///
+/// The HTTP status alone decides readiness, so a body the supervisor cannot
+/// read still reports the child's verdict.
+pub async fn fetch_child_readyz(addr: SocketAddr) -> ChildReadyz {
+    let Ok((status, body)) = http_get_localhost(addr, "/readyz").await else {
+        return ChildReadyz::Unreachable;
+    };
+    let ready = status == StatusCode::OK;
+    match serde_json::from_str::<ChildReadyzPayload>(&body) {
+        Ok(payload) => ChildReadyz::Answered { ready, payload },
+        Err(error) => ChildReadyz::Unreadable {
+            ready,
+            error: error.to_string(),
+        },
+    }
 }
 
 pub(crate) async fn fetch_child_served_chain(addr: SocketAddr) -> Option<ServedChainStatus> {
@@ -665,7 +707,7 @@ pub async fn fetch_child_capabilities(addr: SocketAddr) -> Option<Vec<String>> {
     Some(payload.capabilities)
 }
 
-async fn http_get_localhost(
+pub(crate) async fn http_get_localhost(
     addr: SocketAddr,
     path: &str,
 ) -> Result<(StatusCode, String), &'static str> {
