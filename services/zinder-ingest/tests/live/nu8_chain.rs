@@ -32,8 +32,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
     BlockHash, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, Network,
-    NetworkUpgradeActivations, SerializedBytesDigest, TransactionVersion, TransparentInputFact,
-    TransparentLock, TransparentOutPoint,
+    NetworkUpgradeActivations, SerializedBytesDigest, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionVersion, TransparentInputFact, TransparentLock,
+    TransparentOutPoint,
     wire::{
         decode_rpc_block_hash_hex, decode_rpc_transaction_id_hex, encode_rpc_block_hash_hex,
         encode_rpc_transaction_id_hex,
@@ -52,6 +53,7 @@ use zinder_store::{
 use zinder_testkit::{
     ChainFixture,
     live::{LiveTestEnv, init, require_live_for},
+    synthetic_transaction_public_facts,
 };
 
 use crate::common::{
@@ -63,8 +65,14 @@ use crate::common::{
 const TIP_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Smallest reorg window of the test stores.
 const MIN_REORG_WINDOW_BLOCKS: u32 = 100;
-/// Longest wait for the writer to reach a node tip.
-const FOLLOW_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bounds every writer wait of one test, and everything the reorg test does
+/// before it restores the node, counted from the writer's start.
+///
+/// It stays well below the 10-minute kill window `.config/nextest.toml`
+/// grants `live::nu8_chain`, so a stalled writer or node fails the test, and
+/// the reorg test still reconsiders the blocks it invalidated before the
+/// runner kills it.
+const SCENARIO_DEADLINE: Duration = Duration::from_secs(300);
 /// Longest wait for one writer status answer.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Value pool delta bundle type that carries a version 7 transaction's fee.
@@ -99,24 +107,29 @@ async fn follower_follows_reorgs_that_remove_and_restore_a_post_quantum_spend() 
         return Ok(());
     };
     let writer = LiveWriter::start(&env, &node)?;
-    let tip = writer.wait_for_node_tip(&env).await?;
-    let spend_height = newest_post_quantum_spend_height(&env, node.nu8_height, tip.height)
-        .await?
-        .ok_or_else(|| eyre!("no block from NU8 to the tip spends a post-quantum coin"))?;
-    let depth = tip.height.value() - spend_height.value() + 1;
-    ensure!(
-        depth < node.reorg_window_blocks,
-        "a {depth}-block reorg exceeds the {}-block window",
-        node.reorg_window_blocks
-    );
-
     let mut invalidated = Vec::new();
-    let reorgs =
-        reorganize_out_and_back(&env, &node, &writer, spend_height, &mut invalidated).await;
-    for block_hash in &invalidated {
-        rpc_reconsider_block(&env, block_hash).await?;
-    }
+    let reorgs = tokio::time::timeout_at(tokio::time::Instant::from_std(writer.deadline), async {
+        let tip = writer.wait_for_node_tip(&env).await?;
+        let spend_height = newest_post_quantum_spend_height(&env, node.nu8_height, tip.height)
+            .await?
+            .ok_or_else(|| eyre!("no block from NU8 to the tip spends a post-quantum coin"))?;
+        let depth = tip.height.value() - spend_height.value() + 1;
+        ensure!(
+            depth < node.reorg_window_blocks,
+            "a {depth}-block reorg exceeds the {}-block window",
+            node.reorg_window_blocks
+        );
+        reorganize_out_and_back(&env, &node, &writer, spend_height, &mut invalidated).await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(eyre!(
+            "the reorgs did not finish before the {SCENARIO_DEADLINE:?} scenario deadline"
+        ))
+    });
+    let restored = reconsider_newest_first(&env, &invalidated).await;
     reorgs?;
+    restored?;
 
     let final_tip = writer.wait_for_node_tip(&env).await?;
     let stopped = writer.stop().await?;
@@ -151,6 +164,86 @@ fn a_stored_block_that_differs_from_the_node_fails_without_panicking() -> Result
     Ok(())
 }
 
+/// A version 7 transaction that is not a coinbase states a fee, so a node
+/// answer without its fee bundle fails the comparison, even when the stored
+/// transaction has no fee either.
+#[test]
+fn a_version_7_transaction_without_a_node_fee_bundle_fails() -> Result<()> {
+    let fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let header = fixture
+        .block_at(BlockHeight::new(1))
+        .ok_or_else(|| eyre!("the fixture has no block 1"))?
+        .block_header_artifact();
+    let stored_transaction = |byte: u8, is_coinbase: bool, fee_zat: Option<u64>| {
+        let mut public_facts =
+            synthetic_transaction_public_facts(TransactionId::from_bytes([byte; 32]), 0);
+        public_facts.version = TransactionVersion::V7;
+        public_facts.is_coinbase = is_coinbase;
+        public_facts.explicit_fee_zat = fee_zat;
+        CanonicalTransactionFacts {
+            public_facts,
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[byte]),
+            intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
+            transparent_inputs: Vec::new(),
+            transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
+        }
+    };
+    let node_transaction = |byte: u8, fee_delta: Option<i64>| NodeTransaction {
+        txid: encode_rpc_transaction_id_hex(TransactionId::from_bytes([byte; 32])),
+        version: 7,
+        vout: Vec::new(),
+        pqvin: Vec::new(),
+        pqvout: Vec::new(),
+        value_pool_deltas: fee_delta
+            .map(|value_zat| NodeValuePoolDelta {
+                bundle_type: FEE_BUNDLE_TYPE,
+                value_zat,
+            })
+            .into_iter()
+            .collect(),
+    };
+    let compare = |stored_fee_zat: Option<u64>, node_fee_delta: Option<i64>| {
+        let facts = CanonicalBlockFacts {
+            block_header: header.clone(),
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
+            transactions: vec![
+                stored_transaction(0, true, None),
+                stored_transaction(1, false, stored_fee_zat),
+            ],
+        };
+        let node = NodeBlock {
+            hash: encode_rpc_block_hash_hex(header.block_hash),
+            tx: vec![
+                node_transaction(0, None),
+                node_transaction(1, node_fee_delta),
+            ],
+        };
+        assert_stored_block_matches_node(&facts, &node, &mut Coverage::default())
+    };
+    compare(Some(1_000), Some(-1_000))?;
+    ensure!(
+        compare(None, None).is_err(),
+        "a version 7 transaction matched a node answer without a fee bundle"
+    );
+    Ok(())
+}
+
+/// Reconsiders every block in `invalidated`, newest first, because a block
+/// invalidated later can sit on a branch an earlier invalidation removed.
+/// Tries them all and returns the first failure.
+async fn reconsider_newest_first(env: &LiveTestEnv, invalidated: &[String]) -> Result<()> {
+    let mut first_failure = None;
+    for block_hash in invalidated.iter().rev() {
+        if let Err(error) = rpc_reconsider_block(env, block_hash).await {
+            tracing::warn!(%block_hash, ?error, "could not reconsider an invalidated block");
+            first_failure.get_or_insert(error);
+        }
+    }
+    first_failure.map_or(Ok(()), Err)
+}
+
 /// Reorganizes the blocks from `spend_height` to the tip out and back in.
 ///
 /// The node first switches to a replacement branch longer than the original
@@ -170,8 +263,11 @@ async fn reorganize_out_and_back(
     let original_tip = node_tip(env).await?;
     let original = rpc_block_hash_at_height(env, spend_height.value()).await?;
     let spent = post_quantum_outpoints_spent_at(env, spend_height).await?;
-    rpc_invalidate_block(env, &original).await?;
+    // Each block is recorded before its invalidation, so the caller
+    // reconsiders it even when the node applies the invalidation but its
+    // answer is lost.
     invalidated.push(original.clone());
+    rpc_invalidate_block(env, &original).await?;
     // The node may move to an older side branch, such as one an earlier
     // verification run left, that spends the same coins. Invalidate each of
     // its blocks that does, so the replacement branch removes the spend. The
@@ -184,8 +280,8 @@ async fn reorganize_out_and_back(
             "block {block_hash} at {height} spends a post-quantum coin block {} spent, but the block at {height} is already invalidated",
             spend_height.value()
         );
+        invalidated.push(block_hash.clone());
         rpc_invalidate_block(env, &block_hash).await?;
-        invalidated.push(block_hash);
     }
     // Mine from wherever the node is to one block above the original tip.
     let rewound_tip = node_tip(env).await?;
@@ -215,8 +311,8 @@ async fn reorganize_out_and_back(
     let replacement = rpc_block_hash_at_height(env, spend_height.value()).await?;
     rpc_reconsider_block(env, &original).await?;
     invalidated.retain(|block_hash| *block_hash != original);
-    rpc_invalidate_block(env, &replacement).await?;
     invalidated.push(replacement.clone());
+    rpc_invalidate_block(env, &replacement).await?;
     let restored_tip = writer.wait_for_node_tip(env).await?;
     ensure!(
         restored_tip == original_tip,
@@ -307,6 +403,7 @@ async fn node_tip(env: &LiveTestEnv) -> Result<NodeTip> {
 struct LiveWriter {
     canonical: CanonicalControlHandle,
     reorg_window_blocks: u32,
+    deadline: Instant,
     task: JoinHandle<Result<RocksDbCanonicalStore, CanonicalWriterError>>,
     cancel: CancellationToken,
     readiness: ComposedReadiness,
@@ -372,6 +469,7 @@ impl LiveWriter {
         Ok(Self {
             canonical,
             reorg_window_blocks: node.reorg_window_blocks,
+            deadline: Instant::now() + SCENARIO_DEADLINE,
             task,
             cancel,
             readiness,
@@ -381,7 +479,6 @@ impl LiveWriter {
 
     /// Waits until the writer's visible tip is the node's tip, and returns it.
     async fn wait_for_node_tip(&self, env: &LiveTestEnv) -> Result<NodeTip> {
-        let deadline = Instant::now() + FOLLOW_TIMEOUT;
         let mut visible = None;
         loop {
             let tip = node_tip(env).await?;
@@ -401,8 +498,8 @@ impl LiveWriter {
                 "the writer stopped before it reached the node tip {tip:?}"
             );
             ensure!(
-                Instant::now() < deadline,
-                "the writer did not reach the node tip {} {} within {FOLLOW_TIMEOUT:?}; it shows {visible:?}",
+                Instant::now() < self.deadline,
+                "the writer did not reach the node tip {} {} before the {SCENARIO_DEADLINE:?} scenario deadline; it shows {visible:?}",
                 tip.height.value(),
                 encode_rpc_block_hash_hex(tip.hash)
             );
@@ -712,9 +809,15 @@ fn assert_stored_block_matches_node(
         )?;
         coverage.post_quantum_inputs += expected_inputs.len();
         if public_facts.version == TransactionVersion::V7 && index > 0 {
+            let node_fee = oracle.stated_fee_zat()?.ok_or_else(|| {
+                eyre!(
+                    "the node reports no fee bundle for {}, a version 7 transaction that is not a coinbase",
+                    oracle.txid
+                )
+            })?;
             ensure_matches(
                 &public_facts.explicit_fee_zat,
-                &oracle.stated_fee_zat()?,
+                &Some(node_fee),
                 format_args!("stated fee of {}", oracle.txid),
             )?;
             coverage.stated_fees += 1;

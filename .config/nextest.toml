@@ -242,6 +242,16 @@ filter = "test(live::deep_chain) or test(live::cli) or test(/live::broadcast_fal
 test-group = "node-mutating"
 
 [[profile.ci-live.overrides]]
+# The NU8 reorg test invalidates blocks on the shared node and bounds
+# everything before it reconsiders them by a 5-minute scenario deadline, with
+# each node call capped at 2 minutes. The kill window leaves time to restore
+# the node and compare the final chain. A retry would start on a chain the
+# failed attempt changed, so it reports the first failure instead.
+filter = "test(/^live::nu8_chain::/)"
+slow-timeout = { period = "10m", terminate-after = 1 }
+retries = { count = 0, backoff = "fixed", delay = "0s" }
+
+[[profile.ci-live.overrides]]
 filter = "test(standalone_wallet_query_serves_native_contract)"
 slow-timeout = { period = "15s", terminate-after = 1 }
 
