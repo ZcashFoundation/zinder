@@ -98,10 +98,17 @@ For `zip317-conventional` and `unavailable`, `zinderUnavailable` says why `fee` 
 
 ## Post-quantum transparent coins
 
-A version 7 transaction can create and spend post-quantum transparent coins. `/api/tx/:txid`, the block transaction rows, and `/api/mempool/tx/:txid` list them in the same `inputs` and `outputs` arrays as script inputs and outputs, after the script ones, and count their values in `totalInput` and `totalOutput`. The realtime `mempool_tx` event counts them in `totalOutput`. A post-quantum row has the extra field `post_quantum: true`, and some fields cannot describe a post-quantum coin:
+A version 7 transaction can create and spend post-quantum transparent coins. In each array, post-quantum rows follow the script rows and carry `post_quantum: true`.
 
-- A post-quantum output's `vout_index` (`n` in the mempool shape) is its outpoint index, which follows the script outputs. Its `script_pubkey` is `null`, because the coin has no script. Its `address` is the coin's [post-quantum lookup string](wallet-data-plane.md#transparent-address-data), the same text `/api/address/:address` accepts. A lookup string names only lock format 0, so an output of another format has a `null` address, and `zinderUnavailable` says so.
-- A post-quantum input's `vout_index` is its position after the script inputs. Its `script_pubkey` and `address` are `null`, because the explorer does not resolve the lock of the coin it spends, and `zinderUnavailable` says so.
+- `/api/tx/:txid` returns `inputs`, `outputs`, `totalInput`, and `totalOutput`. Both totals include post-quantum values. `totalInput` is `null` if any listed input value is unknown.
+- The canonical transaction rows from `/api/block/:heightOrHash` return `inputs` and `outputs` and omit both totals.
+- `/api/mempool/tx/:txid` returns `outputs` and `totalOutput`, including post-quantum output values. It reports `vinCount` and omits `inputs` and `totalInput`.
+
+A post-quantum output's index is its outpoint index, which follows the script outputs. Transaction detail and block rows call it `vout_index` and set `script_pubkey` to `null`. Mempool detail calls it `n` and omits `script_pubkey` from all output rows. The output's `address` is its [post-quantum lookup string](wallet-data-plane.md#transparent-address-data). A lookup string names only lock format 0, so an output of another format has a `null` address, and `zinderUnavailable` says so.
+
+A post-quantum input's `vout_index` is its position after the script inputs. Its `script_pubkey` and `address` are `null` because Explorer leaves the spent lock unresolved.
+
+The realtime `mempool_tx` event includes post-quantum output values in `totalOutput`.
 
 `/api/address/:address` accepts a post-quantum lookup string, and `/api/rich-list` ranks post-quantum keys by their lookup string with P2PKH and P2SH addresses. A ranked key whose lock format has no lookup string keeps its row with a `null` address, and the page's `unavailable` says so. A block production point and an uncle's `miner_address` name a coinbase's miner by its first payout, which is a post-quantum lookup string when the coinbase pays no script.
 
