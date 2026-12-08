@@ -317,7 +317,9 @@ transfer_parts=$(
       'getblock ["00",2]')
         echo '{"height": 5, "hash": "00", "tx": [{"txid": "01", "version": 7, "hex": "aa",
           "vin": [{"txid": "02", "vout": 0}], "vout": [],
-          "pqvout": [{"n": 0, "valueZat": 5, "format": 1, "scheme": 1, "commitment": "cc"}]}]}' ;;
+          "pqvout": [{"n": 0, "valueZat": 5, "format": 1, "scheme": 1, "commitment": "cc"}]},
+          {"txid": "03", "version": 7, "hex": "bb", "vin": [{"coinbase": "00"}], "vout": [],
+            "pqvout": [{"n": 0, "valueZat": 6, "format": 0, "scheme": 1, "commitment": "dd"}]}]}' ;;
       *) return 1 ;;
     esac
   }
@@ -325,9 +327,10 @@ transfer_parts=$(
   eval "$(extract_function block_hash_at)"
   eval "$(extract_function base64_map)"
   eval "$(extract_function snapshot_node_chain)"
-  snapshot_node_chain "$work/chain.jsonl" 5 5 && jq -c '.txs[0] | {compact, mempool_compact}' "$work/chain.jsonl"
+  snapshot_node_chain "$work/chain.jsonl" 5 5 && jq -c '.txs[] | {compact, mempool_compact, script_input_count}' "$work/chain.jsonl"
 )
-[[ "$transfer_parts" == '{"compact":1,"mempool_compact":0}' ]] \
+[[ "$transfer_parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1}
+{"compact":0,"mempool_compact":0,"script_input_count":1}' ]] \
   || fail "a transfer from a script input into a post-quantum output counts its parts as $transfer_parts"
 
 # E8 replaces blocks down to the newest one holding a version 7 transaction
@@ -851,6 +854,7 @@ snapshot_block() {
     raw_b64: "cmF3", hash_b64: "aGFzaA==", txs: [$txs | to_entries[] | .key as $index | {index: $index,
       txid: "t\($height)\($index)", txid_b64: "dA==", version: 5, hex: "00", hex_b64: "AA==", vin: [],
       vout: [], pqvin: [], pqvout: [], fee_delta: null, ironwood: 0, shielded: 0} + .value
+      | .script_input_count //= (.vin | length)
       | .mempool_compact = ((.vout | length) + .shielded + .ironwood)
       | .compact = (.mempool_compact + (.vin | length))]}'
 }
@@ -1253,6 +1257,8 @@ e4_populated=$(
   mkdir -p "$work"
   snapshot="$work/chain.jsonl"
   address_chain "$snapshot"
+  snapshot_block 4 h4 '[{"txid":"c4","version":7,"script_input_count":1,
+    "pqvout":[{"n":0,"value":6,"format":0,"scheme":1,"commitment_b64":"Bw=="}]}]' >>"$snapshot"
   jq -c '.height as $h | .txs[] | select(.version == 7 or (.pqvin | length) + (.pqvout | length) > 0)
     | . + {height: $h}' "$snapshot" >"$work/v7-transactions.jsonl"
   jq -n --arg c "$commitment_b64" '{
@@ -1268,14 +1274,20 @@ e4_populated=$(
         transparentOutputs: [{outputIndex: 0, output: {valueZat: "4", scriptPubKey: "dqk="}}],
         postQuantumOutputs: [],
         postQuantumInputs: [{inputIndex: 0, spentOutpoint: {transactionId: "a1", outputIndex: 1},
-          valueZat: "5"}]}}}' >"$work/transaction-reads.json"
+          valueZat: "5"}]}},
+    c4: {txid: "c4", native: {location: {mined: {location: {blockHeight: 4, txIndexInBlock: 0},
+        rawTransactionBytes: "AA=="}}},
+      detail: {facts: {counts: {transparentInputCount: 1, transparentOutputCount: 1}},
+        transparentOutputs: [],
+        postQuantumOutputs: [{outputIndex: 0, valueZat: "6", lock: {format: 0, scheme: 1, commitment: "Bw=="}}],
+        postQuantumInputs: []}}}' >"$work/transaction-reads.json"
   record_outcomes
   eval "$(extract_function check_e4)"
   eval "$(extract_function check_e4_spent_values)"
   check_e4
   check_e4_spent_values
 )
-[[ "$e4_populated" == "tally E4 12
+[[ "$e4_populated" == "tally E4 18
 passed E4" ]] || fail "E4 rejected a post-quantum funding and spend served as the node holds them: $e4_populated"
 
 # A transaction read that fails leaves nothing to compare, which fails E4 for
@@ -1371,9 +1383,10 @@ pending_surfaces() {
   work="$fixture_root/pending-surfaces-$mode"
   mkdir -p "$work"
   all_pools='["TRANSPARENT"]'
-  jq -nc '{txid: "a1", txid_b64: "oQ==", version: 7, hex_b64: "AA==", height: 2,
+  jq -nc --arg mode "$mode" '{txid: "a1", txid_b64: "oQ==", version: 7, hex_b64: "AA==", height: 2,
     vout: [{n: 0, value: 10, script_b64: "dqk="}], pqvout: [{n: 1, value: 5}], mempool_compact: 1,
-    fee_delta: -1000}' >"$work/resubmitted.jsonl"
+    fee_delta: -1000} | if $mode == "no-parts" then .vout = [] | .mempool_compact = 0 else . end' \
+    >"$work/resubmitted.jsonl"
   echo '{"a1": {"fee": 0.00001}}' >"$work/node-mempool.json"
   # Prints ENTRY, after a copy with a fee it cannot have when MODE is
   # `repeated`, and before an entry for TXID when MODE is `extra`.
@@ -1398,7 +1411,12 @@ pending_surfaces() {
   }
   lightwalletd() {
     [[ "$1" == GetMempoolTx ]] || return 1
-    listed '{"txid": "oQ==", "fee": 1000, "vout": [{"value": "10", "scriptPubKey": "dqk="}]}' eg==
+    local entry='{"txid": "oQ==", "fee": 1000, "vout": [{"value": "10", "scriptPubKey": "dqk="}]}'
+    case "$mode" in
+      no-parts) entry=$(jq -c '.vout = []' <<<"$entry") ;;
+      unexpected-vin) entry=$(jq -c '.vin = [{prevoutTxid: "eg==", prevoutIndex: 0}]' <<<"$entry") ;;
+    esac
+    listed "$entry" eg==
   }
   read_transactions() {
     cat >/dev/null
@@ -1433,6 +1451,13 @@ for line in "WalletQuery.MempoolSnapshot lists z9" "ExplorerQuery.MempoolActivit
   grep -qx "$line, which the node mempool does not hold" <<<"$(tallied E8 <<<"$pending_extra")" \
     || fail "E8 accepted a pending transaction the node does not hold: $pending_extra"
 done
+
+grep -qx 'a1: CompactTxStreamer.GetMempoolTx lists it without mempool compact parts' \
+  <<<"$(pending_surfaces no-parts | tallied E11)" \
+  || fail "E11 accepted a listed transaction with no mempool compact parts"
+grep -qx 'a1: pending CompactTx.vin must be empty' \
+  <<<"$(pending_surfaces unexpected-vin | tallied E11)" \
+  || fail "E11 accepted a pending compact transaction with transparent inputs"
 
 # A mempool surface read that fails is an E8 mismatch, not an empty mempool.
 pending_unread=$(
@@ -1592,12 +1617,17 @@ supply_outcome() {
             "transparentTotal": 0.00000015, "indexedStandardTotal": 0.0000001,
             "unattributedTransparent": 0.00000005}' ;;
         *" /api/supply/transparent-breakdown")
-          echo '{"coverage": {"rankingHeight": 4, "valuePoolHeight": 4}, "addressTypes": [
+          local pool_height=4
+          [[ "$mode" != pool-stale ]] || pool_height=3
+          jq -c --argjson height "$pool_height" '.coverage.valuePoolHeight = $height' <<'JSON'
+{"coverage": {"rankingHeight": 4, "valuePoolHeight": 4}, "addressTypes": [
             {"type": "P2PKH", "addressCount": 1, "totalBalance": 0.00000004},
             {"type": "P2SH", "addressCount": 1, "totalBalance": 0.00000006},
             {"type": "PostQuantum", "addressCount": 0, "totalBalance": 0}],
             "transparentTotal": 0.00000015, "indexedStandardTotal": 0.0000001,
-            "unattributedTransparent": 0.00000005}' ;;
+            "unattributedTransparent": 0.00000005}
+JSON
+          ;;
         "empty /api/rich-list?limit=500&offset=0") echo '{"addresses": [], "pagination": {"hasNext": false}}' ;;
         "rich-list-malformed /api/rich-list?limit=500&offset=0") echo '{"error": "not ready"}' ;;
         "rich-list-fails /api/rich-list?limit=500&offset=500")
@@ -1620,7 +1650,7 @@ supply_outcome() {
     eval "$jq_definitions"
     eval "$(sed -n '/^compare_rich_list_program=/,/^'"'"'$/p' "$verify_script")"
     eval "$(sed -n '/^compare_breakdown_program=/,/^'"'"'$/p' "$verify_script")"
-    for function in node_paid_addresses fetch_rich_list rich_list_mismatches await_breakdown \
+    for function in node_paid_addresses fetch_rich_list rich_list_mismatches breakdown_at_tip await_breakdown \
       check_cipherscan_supply; do
       eval "$(extract_function "$function")"
     done
@@ -1646,6 +1676,8 @@ tally E14 5
 tally E14 6
 /api/supply/transparent-breakdown: the comparison could not read its answers" ]] \
   || fail "E14 passed a breakdown it could not read: $(supply_outcome breakdown-unreadable 2>/dev/null)"
+grep -q '^mismatch E14 /api/supply/transparent-breakdown did not answer at the node tip 4:' \
+  <<<"$(supply_outcome pool-stale)" || fail "E14 accepted a stale value-pool height beside current rankings"
 grep -qx 'tmA: /api/rich-list ranks it 2 times' <<<"$(supply_outcome rich-list-repeated | tallied E14)" \
   || fail "E14 compared one copy of an address the rich list ranks twice: $(supply_outcome rich-list-repeated)"
 grep -qx '/api/supply/transparent-breakdown lists the P2PKH type 2 times' \

@@ -602,6 +602,7 @@ snapshot_node_chain() {
         | if length == 0 then null else add end;
       {height, hash, txs: [.tx | to_entries[] | .key as $index | .value | {
         index: $index, txid, version, hex,
+        script_input_count: ((.vin // []) | length),
         vin: [(.vin // [])[] | select(has("txid")) | {txid, vout}],
         vout: [(.vout // [])[] | {n, value: .valueZat, script: .scriptPubKey.hex,
           address: ((.scriptPubKey.addresses // [])[0])}],
@@ -1192,9 +1193,9 @@ check_e4() {
          "\(.txid): WalletQuery.Transaction bytes differ from node getrawtransaction verbosity 0"
        else empty end),
       (if $d == null then "\(.txid): ExplorerQuery.TransactionDetail failed"
-       elif $d.facts.counts.transparentInputCount != (($tx.vin | length) + ($tx.pqvin | length))
+       elif $d.facts.counts.transparentInputCount != ($tx.script_input_count + ($tx.pqvin | length))
          or $d.facts.counts.transparentOutputCount != (($tx.vout | length) + ($tx.pqvout | length)) then
-         "\(.txid): ExplorerQuery.TransactionDetail counts \($d.facts.counts | {transparentInputCount, transparentOutputCount}), node vin \($tx.vin | length) + pqvin \($tx.pqvin | length), vout \($tx.vout | length) + pqvout \($tx.pqvout | length)"
+         "\(.txid): ExplorerQuery.TransactionDetail counts \($d.facts.counts | {transparentInputCount, transparentOutputCount}), node vin \($tx.script_input_count) + pqvin \($tx.pqvin | length), vout \($tx.vout | length) + pqvout \($tx.pqvout | length)"
        else empty end),
       (if $d != null and ([$d.transparentOutputs[] | {n: .outputIndex, value: (.output.valueZat | tonumber), script: .output.scriptPubKey}]
            != [$tx.vout[] | {n, value, script: .script_b64}]) then
@@ -1566,10 +1567,13 @@ check_mempool_surfaces() {
          "\(.txid): CompactTxStreamer.GetMempoolTx fee \($z), node mempool fee \($fee)" else empty end end)')
   tally E7 $((total * 5 + listed)) "$lines"
   note E7 "pending version 7 transactions: $total at five surfaces, $listed of them also listed by GetMempoolTx; every pending fee surface serves the stated fee"
-  # E11: the pending CompactTx carries only the script outputs.
+  # E11: only transactions with compact parts are listed, and the pending
+  # CompactTx excludes script inputs.
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "pending CompactTx outputs" jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
     | if $l[.txid_b64].listed then "\(.txid): CompactTxStreamer.GetMempoolTx lists it \($l[.txid_b64].listed) times"
+      elif .mempool_compact == 0 then "\(.txid): CompactTxStreamer.GetMempoolTx lists it without mempool compact parts"
+      elif ($l[.txid_b64].vin // [] | length) != 0 then "\(.txid): pending CompactTx.vin must be empty"
       else ([$l[.txid_b64].vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
       | if $vout != [.vout[] | {value, script_b64}] then
           "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout | length) and pqvout \(.pqvout | length)"
@@ -1975,6 +1979,11 @@ rich_list_mismatches() {
     "$compare_rich_list_program"
 }
 
+breakdown_at_tip() {
+  jq -e --argjson t "$2" '.coverage.rankingHeight == $t and .coverage.valuePoolHeight == $t' \
+    "$1" >/dev/null 2>&1
+}
+
 # Reads /api/supply/transparent-breakdown into DIR until it answers at TIP or
 # DEADLINE passes. Prints `gap` when it answers that no wallet endpoint serves
 # chain value pools, which `zinder-query` never does.
@@ -1982,8 +1991,7 @@ await_breakdown() {
   local dir=$1 tip=$2 deadline=$3
   while :; do
     cipherscan /api/supply/transparent-breakdown >"$dir/breakdown.json" 2>>"$dir/errors.log" || true
-    jq -e --argjson t "$tip" '.coverage.rankingHeight == $t and .coverage.valuePoolHeight == $t' \
-      "$dir/breakdown.json" >/dev/null 2>&1 && return
+    breakdown_at_tip "$dir/breakdown.json" "$tip" && return
     if jq -e '.code == "upstream_error" and (.error | contains("wallet.read.chain_value_pools_at_tip_v1"))' \
       "$dir/breakdown.json" >/dev/null 2>&1; then
       echo gap
@@ -2022,7 +2030,7 @@ check_cipherscan_supply() {
     done
     tally E14 $((funded + 3)) "$lines"
   else
-    if jq -e --argjson t "$tip" '.coverage.rankingHeight == $t' "$dir/breakdown.json" >/dev/null 2>&1; then
+    if breakdown_at_tip "$dir/breakdown.json" "$tip"; then
       passed E14
     else
       mismatch E14 "/api/supply/transparent-breakdown did not answer at the node tip $tip: $(head -c 500 "$dir/breakdown.json")"
