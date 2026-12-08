@@ -142,7 +142,8 @@ async fn reconsider_newest_first(env: &LiveTestEnv, invalidated: &[String]) -> R
     first_failure.map_or(Ok(()), Err)
 }
 
-/// Reorganizes the blocks from `spend_height` to the tip out and back in.
+/// Removes and restores the spend at `spend_height`, checking both branches
+/// from the earliest invalidated height.
 ///
 /// The node first switches to a replacement branch longer than the original
 /// one that spends none of the post-quantum coins the block at `spend_height`
@@ -172,6 +173,7 @@ async fn reorganize_out_and_back(
     // node keeps one invalidated block per height, so a second one at a height
     // would make the first impossible to reconsider.
     let mut invalidated_heights = HashSet::from([spend_height.value()]);
+    let mut first_invalidated_height = spend_height;
     while let Some((height, block_hash)) = block_spending_any(env, node.nu8_height, &spent).await? {
         ensure!(
             invalidated_heights.insert(height),
@@ -180,7 +182,13 @@ async fn reorganize_out_and_back(
         );
         invalidated.push(block_hash.clone());
         rpc_invalidate_block(env, &block_hash).await?;
+        first_invalidated_height = first_invalidated_height.min(BlockHeight::new(height));
     }
+    tracing::info!(
+        spend_height = spend_height.value(),
+        first_invalidated_height = first_invalidated_height.value(),
+        "checking the affected reorg range"
+    );
     // Mine from wherever the node is to one block above the original tip.
     let rewound_tip = node_tip(env).await?;
     let blocks_to_mine = (original_tip.height.value() + 1)
@@ -203,7 +211,7 @@ async fn reorganize_out_and_back(
     );
     writer.assert_no_upgrade_hold()?;
     writer
-        .assert_visible_chain_matches_node(env, spend_height, replaced_tip.height)
+        .assert_visible_chain_matches_node(env, first_invalidated_height, replaced_tip.height)
         .await?;
 
     let replacement = rpc_block_hash_at_height(env, spend_height.value()).await?;
@@ -218,7 +226,7 @@ async fn reorganize_out_and_back(
     );
     writer.assert_no_upgrade_hold()?;
     writer
-        .assert_visible_chain_matches_node(env, spend_height, restored_tip.height)
+        .assert_visible_chain_matches_node(env, first_invalidated_height, restored_tip.height)
         .await?;
 
     regtest_generate_blocks(env, 2).await?;
