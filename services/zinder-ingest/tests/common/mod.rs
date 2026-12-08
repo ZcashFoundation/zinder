@@ -11,6 +11,7 @@
 )]
 
 pub(crate) mod construction_fixture;
+pub(crate) mod nu8_comparison;
 
 use std::sync::Arc;
 
@@ -45,6 +46,10 @@ pub(crate) async fn fetch_live_tip_height(env: &LiveTestEnv) -> Result<BlockHeig
     Ok(NodeSource::tip_id(&probe_source).await?.height)
 }
 
+/// Longest time one node JSON-RPC call may take, in seconds, so a node that
+/// stops answering fails the test rather than hanging it.
+const NODE_RPC_MAX_TIME_SECS: &str = "120";
+
 /// Calls a raw Zebra JSON-RPC method by name.
 ///
 /// Returns the `result` field as a `serde_json::Value`. Live tests use this
@@ -75,6 +80,7 @@ pub(crate) async fn regtest_json_rpc_call(
     let mut command = tokio::process::Command::new("curl");
     command
         .arg("-s")
+        .args(["--max-time", NODE_RPC_MAX_TIME_SECS])
         .args(["-X", "POST"])
         .args(["-H", "content-type: application/json"])
         .arg("-d")

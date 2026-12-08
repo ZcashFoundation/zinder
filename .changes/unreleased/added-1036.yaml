@@ -1,0 +1,8 @@
+kind: added
+body: |-
+  Use `scripts/verify-nu8-regtest.sh` to qualify a draft NU8 Regtest deployment. It compares served data with the node and reports mismatches, including repeated compact transactions, repeated post-quantum detail outputs, and outpoint-status responses with the wrong number of entries.
+time: 2026-12-08T12:15:00Z
+custom:
+    Bump: minor
+    PR: "1036"
+    Upgrade: compatible
