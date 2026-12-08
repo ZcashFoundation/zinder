@@ -624,10 +624,7 @@ fn build_mempool_activity_entry(
 }
 
 /// Sums every transparent output the transaction creates, post-quantum ones
-/// included.
-///
-/// The entry's own output list comes from its compact data, which has no
-/// field for a post-quantum output, so the parsed facts are the source.
+/// included, from its parsed facts.
 fn transparent_output_total_zat(fact_set: &TransactionPublicFactSet) -> u64 {
     fact_set
         .transparent_outputs
@@ -798,7 +795,7 @@ mod tests {
             1_700_000_000_000,
             chain.activations(),
         )?;
-        // The wallet entry lists only script outputs.
+        // An entry list without the post-quantum outputs leaves the total unchanged.
         entry.transparent_outputs = oracle
             .script_outputs
             .iter()

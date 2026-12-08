@@ -15906,8 +15906,8 @@ mod tests {
             ..Default::default()
         };
         let mut fact_set = parse_realtime_mempool_facts(Network::ZcashRegtest, &entry)?;
-        // The entry lists only the script output; the total also counts the
-        // post-quantum output the parsed transaction creates.
+        // The total comes from the parsed facts, which add a post-quantum
+        // output the entry's list leaves out.
         fact_set.transparent_outputs = vec![
             zinder_core::TransparentOutputFact::script(0, 25_000, [0x51]),
             zinder_core::TransparentOutputFact::post_quantum(1, 75_000, 0, 1, [0x5a; 32]),
