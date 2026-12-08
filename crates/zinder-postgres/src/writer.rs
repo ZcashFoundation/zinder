@@ -1271,6 +1271,9 @@ impl PostgresCanonicalWriter {
     /// it, once this writer committed a block at or above it or found that no
     /// upgrade table activates an undecodable branch at or below it.
     ///
+    /// When the row records an unconfirmed tip, the follower keeps it until
+    /// the node confirms that tip or the writer replaces it.
+    ///
     /// The delete runs in one transaction with the writer-fence check, so
     /// only the writer that holds a live lease clears it.
     pub async fn clear_upgrade_park(&self) -> Result<(), PostgresStoreError> {

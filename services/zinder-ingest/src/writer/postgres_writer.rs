@@ -709,9 +709,8 @@ impl PostgresFollowState {
         let recorded = recorded_upgrade(park);
         if park.transaction_version.is_none() && !recorded.named_by_schedule() {
             // An earlier build recorded a hold on a consensus branch that this
-            // build decodes. Kept, it would bound every replacement below its
-            // height without any upgrade table able to end it.
-            clear_stored_postgres_park(writer, &mut state).await?;
+            // build decodes. Leave it out of the follow bounds, but keep the
+            // reader's refusal until a node observation confirms the tip.
             return Ok(state);
         }
         // A hold an earlier writer recorded stays in force until this writer
@@ -860,8 +859,8 @@ async fn maybe_prune_postgres_events(
 
 /// What one PostgreSQL follow iteration did.
 enum PostgresStep {
-    /// Following continues.
-    Continue,
+    /// The node confirmed the visible tip, or the writer committed its chain.
+    TipConfirmed,
     /// Shutdown began.
     Stopped,
     /// The writer holds below an upgrade this build cannot decode.
@@ -897,13 +896,11 @@ async fn step_or_park_postgres_follow_iteration(
         &watch::Sender<ChainEpoch>,
     ),
 ) -> Result<bool, CanonicalFollowError> {
-    if state.upgrade_park.release_unless_scheduled(
+    state.upgrade_park.release_unless_scheduled(
         &state.upgrade_schedules,
         readiness,
         writer.event_fence().visible_tip(),
-    ) {
-        clear_stored_postgres_park(writer, state).await?;
-    }
+    );
     let boundary = state.upgrade_park.bound(state.upgrade_schedules.boundary());
     let stepped = step_postgres_follow_iteration(
         writer,
@@ -914,13 +911,11 @@ async fn step_or_park_postgres_follow_iteration(
     )
     .await;
     let (upgrade, tip_unconfirmed, recheck_now) = match stepped? {
-        PostgresStep::Continue => {
-            if state
+        PostgresStep::TipConfirmed => {
+            state
                 .upgrade_park
-                .release_after_commit(readiness, writer.event_fence().visible_tip())
-            {
-                clear_stored_postgres_park(writer, state).await?;
-            }
+                .release_after_commit(readiness, writer.event_fence().visible_tip());
+            sync_stored_postgres_park(writer, state, false).await?;
             return Ok(true);
         }
         PostgresStep::Stopped => return Ok(false),
@@ -930,7 +925,10 @@ async fn step_or_park_postgres_follow_iteration(
             recheck_now,
         } => (upgrade, tip_unconfirmed, recheck_now),
     };
-    hold_postgres_upgrade_park(writer, (upgrade, tip_unconfirmed), state, readiness).await?;
+    state
+        .upgrade_park
+        .hold(upgrade, readiness, writer.event_fence().visible_tip());
+    sync_stored_postgres_park(writer, state, tip_unconfirmed).await?;
     if recheck_now {
         return Ok(true);
     }
@@ -944,22 +942,15 @@ async fn step_or_park_postgres_follow_iteration(
     .await
 }
 
-/// Holds the writer below `upgrade` and records the hold for PostgreSQL
-/// readers under this writer's lease term.
-///
-/// A recording that fails, or that finds this writer no longer holds the
-/// fence, stops the writer rather than leaving readers without the hold.
-async fn hold_postgres_upgrade_park(
+/// Records the local hold and tip evidence from this follow step together.
+/// Only a confirmed tip can reach this function without a local hold.
+async fn sync_stored_postgres_park(
     writer: &PostgresCanonicalWriter,
-    (upgrade, tip_unconfirmed): (UndecodableUpgrade, bool),
     state: &mut PostgresFollowState,
-    readiness: &ComposedReadiness,
+    tip_unconfirmed: bool,
 ) -> Result<(), CanonicalFollowError> {
-    state
-        .upgrade_park
-        .hold(upgrade, readiness, writer.event_fence().visible_tip());
     let Some(held) = state.upgrade_park.holding() else {
-        return Ok(());
+        return clear_stored_postgres_park(writer, state).await;
     };
     let park = PostgresWriterUpgradePark {
         height: held.height,
@@ -1081,7 +1072,7 @@ async fn step_postgres_follow_iteration(
         )
         .await;
     }
-    Ok(PostgresStep::Continue)
+    Ok(PostgresStep::TipConfirmed)
 }
 
 /// Holds below the undecodable upgrade that `error`, a decoder refusal an
@@ -1133,7 +1124,7 @@ async fn wait_postgres_poll(
     )
     .await?;
     Ok(if proceed {
-        PostgresStep::Continue
+        PostgresStep::TipConfirmed
     } else {
         PostgresStep::Stopped
     })
@@ -1237,7 +1228,7 @@ async fn follow_postgres_replacement(
             state.tip_checkpoint = tip_checkpoint;
             publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
             state.last_lease_renewal = TokioInstant::now();
-            Ok(PostgresStep::Continue)
+            Ok(PostgresStep::TipConfirmed)
         }
         PostgresReplacement::ForkAtOrAbove(boundary) => Ok(PostgresStep::Held {
             upgrade: UndecodableUpgrade::scheduled(boundary),

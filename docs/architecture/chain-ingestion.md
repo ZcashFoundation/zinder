@@ -248,8 +248,11 @@ renewing its lease and records the held block in the
 record outlives the writer: a writer that starts on a store with a recorded
 hold holds below it from its first iteration. The exception is a hold an
 earlier release recorded because an upgrade table activated a consensus branch
-it could not decode. When this release decodes that branch, the writer clears
-the record when it starts and reads the node's block at that height itself.
+it could not decode. When this release decodes that branch, the recorded
+hold does not bound the new writer's reads or replacement. The writer keeps
+the record for readers until the node confirms the visible tip or the writer
+commits the node's chain. If the record marks the tip unconfirmed, readers
+continue to refuse traffic while that check is pending.
 Every 30 seconds ingest reads the node's tip and the block at its own tip
 again, and never the held block unless the hold is on a version 7 draft.
 
