@@ -511,13 +511,13 @@ fn resolve_address_lookup(
                 )
                 .into());
             }
-            let script_pub_key = parsed.script().as_raw_bytes().to_vec();
-            if script_pub_key.is_empty() {
+            if matches!(parsed, zebra_chain::transparent::Address::Tex { .. }) {
                 return Err(ExplorerError::invalid_request(
-                    "transparent address resolved to empty scriptPubKey",
+                    "transparent address does not produce a receivable script",
                 )
                 .into());
             }
+            let script_pub_key = parsed.script().as_raw_bytes().to_vec();
             Ok(ResolvedAddressLookup {
                 script_hash: TransparentAddressScriptHash::of_script_pub_key(&script_pub_key),
                 script_pub_key: Some(script_pub_key),
@@ -569,6 +569,29 @@ mod tests {
     fn offset_and_cursor_are_mutually_exclusive() {
         let outcome = validate_activity_pagination(1, &[0xAA]);
         assert!(matches!(outcome, Err(error) if error.code() == Code::InvalidArgument));
+    }
+
+    #[test]
+    fn a_tex_address_is_refused_while_its_transparent_form_resolves() -> TestResult {
+        use zebra_chain::{parameters::NetworkKind, transparent::Address};
+
+        let lookup = |address: Address| AddressLookup {
+            selector: Some(AddressSelector::Address(address.to_string())),
+        };
+        let p2pkh = Address::from_pub_key_hash(NetworkKind::Regtest, [7; 20]);
+
+        let tex = resolve_address_lookup(
+            &lookup(Address::from_tex(NetworkKind::Regtest, [7; 20])),
+            Network::ZcashRegtest,
+        );
+        let resolved = resolve_address_lookup(&lookup(p2pkh), Network::ZcashRegtest)?;
+
+        assert!(matches!(tex, Err(error) if error.code() == Code::InvalidArgument));
+        assert_eq!(
+            resolved.script_hash,
+            TransparentAddressScriptHash::of_script_pub_key(p2pkh.script().as_raw_bytes())
+        );
+        Ok(())
     }
 
     #[test]

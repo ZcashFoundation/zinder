@@ -21,7 +21,7 @@ import tomllib
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE_IMAGE = 'docker.io/zfnd/zebra:7.2.0@sha256:1584e661f3aecfc29e7e2f815ea83629dac7b7dec09bb30ef58cfb97d3d43492'
+NODE_IMAGE = 'docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e'
 SERVICES = {'index': 5, 'serve': 8}
 NODE_RELAY_PORT = (32, 39232)
 ZINDER_RELAY_PORTS = [(2, 9102), (5, 9105), (8, 9108), (67, 9067)]

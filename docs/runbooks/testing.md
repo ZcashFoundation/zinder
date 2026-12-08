@@ -474,7 +474,7 @@ commits.
 
 CI runs every Regtest job twice: once against Zebra with
 [`deploy/zebra/regtest.toml`](../../deploy/zebra/regtest.toml), and once
-against Zakura 1.9.0 with
+against Zakura 1.9.1 with
 [`deploy/zakura/regtest.toml`](../../deploy/zakura/regtest.toml). A Regtest
 node started without such a file stays on Canopy and never produces
 version-5 or version-6 transactions. Both files activate the upgrades on the
@@ -509,7 +509,7 @@ docker run -d --name zebra-regtest \
   -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
   -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  docker.io/zfnd/zebra:7.2.0@sha256:1584e661f3aecfc29e7e2f815ea83629dac7b7dec09bb30ef58cfb97d3d43492
+  docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
 scripts/mine-live-regtest.sh http://127.0.0.1:39232 120
 ```
 
@@ -544,7 +544,7 @@ start_zakura() {
     -e ZAKURA_RPC__INDEXER_TLS__KEY_FILE=/etc/zakura/indexer-tls/server-key.pem \
     -e ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE=/etc/zakura/indexer-tls/ca.pem \
     "$@" \
-    docker.io/zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e \
+    docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6 \
     --config /etc/zakura/zakurad.toml start
 }
 start_zakura
@@ -615,8 +615,8 @@ without checking anything.
 
 #### Wallet handshake gate at NU7
 
-Run this gate immediately after the activation test on Zebra 7.2.0 or
-Zakura 1.9.0, with the same environment:
+Run this gate immediately after the activation test on Zebra 7.3.0 or
+Zakura 1.9.1, with the same environment:
 
 ```bash
 cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
@@ -782,7 +782,7 @@ height. A tip change between successful reads returns `UNAVAILABLE`.
 In the synthetic cutoff fixture, one height supplies 100,000 outputs and a
 later height supplies one more. The node has no ending-height filter, so
 light-wallet serving returns `RESOURCE_EXHAUSTED` when it cannot establish wallet
-order. On Zebra 7.2.0 and Zakura 1.9.0, each indexed output takes at least
+order. On Zebra 7.3.0 and Zakura 1.9.1, each indexed output takes at least
 32 bytes. Those 100,000 outputs alone exceed the 2,000,000-byte block limit.
 
 Each light-wallet instance admits one nonempty UTXO request and one

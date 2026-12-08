@@ -1,4 +1,4 @@
-# Zakura 1.9.0 Regtest configuration for Zinder's live and parity suites.
+# Zakura 1.9.1 Regtest configuration for Zinder's live and parity suites.
 #
 # The activation schedule, funding streams, and lockbox disbursement match
 # deploy/zebra/regtest.toml, so a live run crosses the same upgrades at the

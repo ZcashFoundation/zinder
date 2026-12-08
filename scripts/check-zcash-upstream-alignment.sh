@@ -34,10 +34,10 @@ require_single_runtime_pin() {
 }
 
 require_single_runtime_pin Zebra \
-  'docker.io/zfnd/zebra:7.2.0@sha256:1584e661f3aecfc29e7e2f815ea83629dac7b7dec09bb30ef58cfb97d3d43492' \
+  'docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e' \
   '(docker\.io/)?zfnd/zebra:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'
 require_single_runtime_pin Zakura \
-  'docker.io/zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e' \
+  'docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6' \
   '(docker\.io/)?zakuracore/zakura:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'
 
 workspace_tree="$(cargo tree --workspace --locked --prefix none)"
@@ -57,7 +57,7 @@ resolved_versions() {
 }
 
 # The parser must be the zebra-chain release the certified Zebra image uses.
-expected_zebra_chain_version='16.1.0'
+expected_zebra_chain_version='17.0.0'
 mapfile -t zebra_chain_versions < <(
   resolved_versions zebra-chain "$workspace_tree"
 )

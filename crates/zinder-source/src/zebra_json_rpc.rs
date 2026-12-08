@@ -2158,8 +2158,8 @@ fn block_read_error(height: BlockHeight, node_message: &str) -> SourceError {
 /// Maps a call error from a read that needs per-height commitment trees,
 /// keyed by height or by block hash.
 ///
-/// Zebra reads the block body to answer `z_gettreestate`, so that call
-/// carries its block-read refusals too.
+/// Zebra 7.2.0 and earlier read the block body to answer `z_gettreestate`,
+/// so that call can carry their block-read refusals too.
 fn tree_state_call_error(height: BlockHeight, error: JsonRpcCallError) -> SourceError {
     if error.message.contains(FAST_SYNCED_TREE_STATE_REFUSAL) {
         SourceError::HistoricalTreeStateUnavailable {

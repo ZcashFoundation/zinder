@@ -7,7 +7,7 @@ Ingest admits network-upgrade table changes strictly above the store's tip (assi
 ## Before you start
 
 - Run the same Zinder release across ingest, projector, query, compat, and Explorer.
-- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.2.0**, **Zakura 1.9.0**).
+- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.3.0**, **Zakura 1.9.1**).
 - Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
 - Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height. Check `end_of_support.last_supported_height` for the height and `end_of_support.remaining_blocks` for the blocks left.
 - Before a Zakura state format upgrade, let the [non-finalized state backup](testing.md#regtest-through-nu7) catch up with the tip so your copy includes the most recent blocks.

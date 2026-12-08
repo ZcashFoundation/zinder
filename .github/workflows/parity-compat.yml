@@ -2,8 +2,8 @@ name: parity-compat
 
 # T3 (live) fixed-fence parity diff between Zinder's `zinder-compat-lightwalletd`
 # and the pinned upstream `electriccoinco/lightwalletd` Go reference, both
-# pointed at the same pinned regtest node. One leg runs against Zebra 7.2.0 and
-# one against Zakura 1.9.0; both legs must pass on a release commit. Each
+# pointed at the same pinned regtest node. One leg runs against Zebra 7.3.0 and
+# one against Zakura 1.9.1; both legs must pass on a release commit. Each
 # leg also compares the qualification build with ordinary wallet serving,
 # including a signed spend and a node outage under both retention policies.
 # A separate Zebra fixture checks GetTreeState immediately before Sapling.
@@ -195,7 +195,7 @@ jobs:
             -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 \
             -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
             "${miner_args[@]}" \
-            docker.io/zfnd/zebra:7.2.0@sha256:1584e661f3aecfc29e7e2f815ea83629dac7b7dec09bb30ef58cfb97d3d43492
+            docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
 
       # Zakura runs on the host network with every listener on loopback
       # (deploy/zakura/regtest.toml), because it refuses a plaintext indexer
@@ -219,7 +219,7 @@ jobs:
               -v "${GITHUB_WORKSPACE}/deploy/zakura/regtest.toml:/etc/zakura/zakurad.toml:ro" \
               -v "${state_dir}:/var/lib/zakura/state" \
               "$@" \
-              docker.io/zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e \
+              docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6 \
               --config /etc/zakura/zakurad.toml start
           }
           rpc() {

@@ -9,10 +9,10 @@ all-features = true
 unmaintained = "all"
 ignore = [
     # Unmaintained notices with no known vulnerability. Both crates are
-    # unconditional dependencies of the pinned zebra-chain 16.1.0. Remove each
+    # unconditional dependencies of the pinned zebra-chain 17.0.0. Remove each
     # entry when a Zebra crate cohort advance drops the crate from Cargo.lock.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no known vulnerability); reached only through zebra-chain 16.1.0" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained (no known vulnerability); reached only through zebra-chain 16.1.0" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no known vulnerability); reached only through zebra-chain 17.0.0" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained (no known vulnerability); reached only through zebra-chain 17.0.0" },
 ]
 
 [licenses]

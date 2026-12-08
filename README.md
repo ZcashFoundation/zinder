@@ -10,7 +10,7 @@ Zinder is a self-hosted Zcash indexer. It builds its index from an archive [Zebr
 - **One index, multiple protocols.** Serve [lightwalletd](https://github.com/zcash/lightwalletd) `CompactTxStreamer`, native `WalletQuery` / `zinder-client`, and optional `ExplorerQuery` + Cipherscan REST compatibility from one store. Each gRPC API accepts gRPC-Web by default, and serves browsers once you set its `cors_origins`.
 - **One binary, zero required config files.** Run `zinder serve --preset <light-wallet|wallet|explorer>` (or Compose `zinder-index` + `zinder-serve`) configured strictly via `ZINDER_*` environment variables, with optional TOML when needed.
 - **Reorg-safe snapshots and resumable events.** Pin multiple native calls to one chain epoch so syncs never mix competing tips, and follow blocks and reorgs through durable `ChainEvents` cursors.
-- **Serving through node outages.** Keep answering stored block, tree-state, and local transparent queries while the node is down, with ingest and broadcast failover across certified Zebra 7.2.0 and Zakura 1.9.0 nodes.
+- **Serving through node outages.** Keep answering stored block, tree-state, and local transparent queries while the node is down, with ingest and broadcast failover across certified Zebra 7.3.0 and Zakura 1.9.1 nodes.
 - **Verified data path.** Serve SHA-256 and optional `fs-verity`-verified canonical `ZSHRNG02` settled segments, SHA-256 verified transaction bodies, and verified edge-snapshot bootstraps.
 - **Client and test tooling.** Use the `zinder-client` Rust SDK, the protobuf contract archive published with each release ([Generate bindings from a pinned release](docs/reference/integration-surfaces.md#generate-bindings-from-a-pinned-release)), and `zinder dev darkside` for [wallet SDK tests](docs/runbooks/testing.md#run-darkside-in-wallet-sdk-ci).
 
@@ -20,7 +20,7 @@ See [Features and roadmap](docs/features.md) for the full breakdown and [Indexer
 
 ```mermaid
 flowchart LR
-    Node["Zebra 7.2.0 or Zakura 1.9.0"] --> Ingest["zinder index / ingest role"]
+    Node["Zebra 7.3.0 or Zakura 1.9.1"] --> Ingest["zinder index / ingest role"]
     Ingest --> Canonical[("Canonical RocksDB")]
     Canonical --> Readers["zinder serve --readers-only"]
     Readers --> PresetLW["Preset: light-wallet (Compat :9067)"]

@@ -6,7 +6,7 @@
 //! the Orchard or the Ironwood pool, which share one address format.
 //!
 //! [`regtest_unified_address`] combines that receiver with a transparent test
-//! key's P2PKH receiver. Zakura 1.9.0, mining to this address, pays the
+//! key's P2PKH receiver. Zakura 1.9.1, mining to this address, pays the
 //! transparent receiver before NU6.3 and an Ironwood note to the Orchard
 //! receiver from NU6.3 onward. The test seed controls the miner's share of
 //! each coinbase.

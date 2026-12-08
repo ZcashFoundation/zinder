@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-Zebra 7.2.0 and Zakura 1.9.0 finalize a block once their best chain grows 1000 blocks past it. Zebra can also finalize earlier under index pressure, which only makes the reorgs it can present shallower. A certified node therefore never presents a reorg deeper than 1000 blocks.
+Zebra 7.3.0 and Zakura 1.9.1 finalize a block once their best chain grows 1000 blocks past it. Zebra can also finalize earlier under index pressure, which only makes the reorgs it can present shallower. A certified node therefore never presents a reorg deeper than 1000 blocks.
 
 Zinder's reorg window bounds how far below the visible tip a replacement may start. A deeper replacement parks ingest with `reorg_window_exceeded`. Any window below the node's bound parks on reorgs the node itself produces: a 114-block Testnet reorg exceeded a 100-block window.
 
