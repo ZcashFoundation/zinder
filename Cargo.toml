@@ -219,3 +219,20 @@ opt-level = 3
 
 [profile.dev.package.pasta_curves]
 opt-level = 3
+
+# Wallet-store fixtures hash every row with LtHash16, BLAKE2b, and SHA-256.
+# Unoptimized, a 200,000-output fixture takes about 55 seconds to build
+# instead of 3, which pushes UTXO tests past their timeouts on CI runners.
+# The `ChaCha` expansion is generic over its round count, so it compiles in
+# `zinder-core` rather than in `chacha20`.
+[profile.dev.package.zinder-core]
+opt-level = 3
+
+[profile.dev.package.zinder-wallet-projection]
+opt-level = 3
+
+[profile.dev.package.blake2b_simd]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
