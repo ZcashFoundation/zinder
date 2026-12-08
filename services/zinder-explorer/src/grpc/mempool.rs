@@ -470,8 +470,10 @@ where
         }
         let page_cap = usize::try_from(remaining).unwrap_or(usize::MAX);
         for entry in response.entries.iter().take(page_cap) {
-            observe(&mut output, entry)?;
             observed_entries = observed_entries.saturating_add(1);
+            if entry.compact_transaction_data.is_some() {
+                observe(&mut output, entry)?;
+            }
         }
         drop(response.entries);
         let next_cursor = response.next_cursor;

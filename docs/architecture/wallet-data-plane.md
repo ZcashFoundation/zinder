@@ -246,9 +246,6 @@ Each reader treats an opaque entry as follows. None of them reports it as absent
 | Lightwalletd `GetMempoolTx` | Omitted, because it has no compact form. |
 | Lightwalletd `GetMempoolStream`, `GetTransaction` | Included with its raw bytes, at height 0 like any pending transaction. |
 | Explorer `MempoolSummary`, `MempoolSnapshot`, `MempoolActivity`, `OverviewSnapshot` | Omitted from rows and totals. |
-| Explorer `TransactionDetail` | Fails with `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED`. |
-| Cipherscan `/api/tx/:txid`, `/api/mempool/tx/:txid` | HTTP 501 with `code` `pending_transaction_opaque`, `inMempool: true`, `status: "mempool"`, the first-seen time, and the raw size. [Cipherscan](cipherscan-adapter.md) describes the body. |
-| Cipherscan realtime WebSocket | No `mempool_tx` frame. Its removal still sends `mempool_removed`. |
 
 An entry kept opaque for its size stays opaque until the transaction leaves the mempool. An entry kept opaque for a newer protocol stays opaque while the running build cannot decode it. After an upgrade to a build that decodes it, the next mempool generation replaces the stored opaque entry with the decoded one and emits one `Added` event for it, in both writer backends. The decoded entry keeps the opaque entry's first-seen time and chain epoch, because the transaction never left the mempool. A decoded entry is never replaced by an opaque one. A consumer that needs an opaque entry's contents decodes `raw_transaction_bytes` itself or waits for the transaction to be mined.
 

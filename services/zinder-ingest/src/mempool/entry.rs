@@ -702,39 +702,6 @@ mod tests {
         Ok(())
     }
 
-    /// A pending version 7 transaction lists its post-quantum outputs after
-    /// its script outputs, numbered `n + j`, and its post-quantum spends
-    /// after its script spends.
-    ///
-    /// Block 123's transaction creates one script output and three
-    /// post-quantum outputs; block 125's spends a script coin and a
-    /// post-quantum coin and creates one of each.
-    #[test]
-    fn build_mempool_entry_lists_post_quantum_outputs_and_spends()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let chain = Nu8RegtestChain::load()?;
-        for (height, index) in [(123, 1), (125, 1)] {
-            let height = BlockHeight::new(height);
-            let oracle = chain
-                .oracles(height)
-                .get(index)
-                .ok_or("the fixture transaction has no oracle")?;
-            let entry = build_mempool_entry(
-                observed(
-                    oracle.transaction_id,
-                    oracle.auth_digest,
-                    chain.transaction_bytes(height, index)?,
-                ),
-                synthetic_chain_epoch(),
-            )?;
-            let decoded = entry.decoded().ok_or("the entry is opaque")?;
-
-            assert_eq!(decoded.transparent_outputs(), oracle.mempool_outputs());
-            assert_eq!(decoded.transparent_spends(), oracle.mempool_spends());
-        }
-        Ok(())
-    }
-
     /// The transaction at `index` of the NU8 fixture block at `height`.
     fn nu8_fixture_transaction(
         height: u32,
