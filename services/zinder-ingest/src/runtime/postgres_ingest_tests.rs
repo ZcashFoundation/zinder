@@ -604,7 +604,7 @@ async fn postgres_mempool_serves_pending_post_quantum_outputs_and_spends() -> ey
         .oracles(height)
         .get(1)
         .ok_or_else(|| eyre::eyre!("the fixture transaction has no oracle"))?;
-    let mut harness = PostgresMempoolHarness::start("mempool_post_quantum").await?;
+    let mut harness = PostgresMempoolHarness::start("mempool_post_quantum", None).await?;
     harness
         .source
         .push_added(zinder_source::MempoolSourceEntry {
