@@ -156,4 +156,58 @@ grep -q '^WalletQuery does not advertise .*"wallet.events.mempool_v3"' <<<"$mism
 grep -q '^IngestControl does not advertise .*"ingest.control.mempool_snapshot_v4"' <<<"$mismatches" \
   || fail "E12 accepted an IngestControl without mempool capabilities: $mismatches"
 
+# A failed read is a failure, never an empty answer. A node that does not
+# answer fails rpc, even inside a command substitution, where errexit is off.
+cat >"$stub_bin/curl" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+echo >&2 "curl: (7) Failed to connect"
+exit 7
+STUB
+if (
+  PATH="$stub_bin:$PATH"
+  rpc_addr=http://127.0.0.1:1/
+  curl_auth=()
+  eval "$(extract_function rpc)"
+  # shellcheck disable=SC2034 # only the assignment's status matters
+  answer=$(rpc getblockcount)
+) 2>/dev/null; then
+  fail "rpc reported success when the node did not answer"
+fi
+
+# A node chain read that fails is not a chain without version 7 blocks.
+if (
+  work="$fixture_root/e8"
+  mkdir -p "$work"
+  activation=1
+  rpc() { return 1; }
+  eval "$(extract_function block_hash_at)"
+  eval "$(extract_function base64_map)"
+  eval "$(extract_function snapshot_node_chain)"
+  eval "$(extract_function e8_replacement_height)"
+  e8_replacement_height 3 >/dev/null
+) 2>/dev/null; then
+  fail "e8_replacement_height succeeded when the node chain read failed"
+fi
+
+# The mempool surfaces count as empty only when every listing answers; a
+# CompactTxStreamer.GetMempoolTx that fails without output is not an empty
+# mempool.
+mempool_absent_with_failing_lightwalletd() {
+  (
+    timeout_secs=1
+    all_pools='["TRANSPARENT"]'
+    wallet() { echo '{"entries": []}'; }
+    explorer() { echo '{"entries": []}'; }
+    lightwalletd() { return 1; }
+    eval "$(extract_function mempool_listing)"
+    eval "$(extract_function wait_for_mempool)"
+    echo '{"txid": "t", "txid_b64": "dA=="}' >"$fixture_root/pending.jsonl"
+    wait_for_mempool absent "$fixture_root/pending.jsonl"
+  ) 2>/dev/null
+}
+if mempool_absent_with_failing_lightwalletd; then
+  fail "wait_for_mempool counted a failed GetMempoolTx as an empty mempool"
+fi
+
 echo "verify-nu8-regtest checks passed"

@@ -235,9 +235,14 @@ reconsider() {
 # command-line argument may hold.
 rpc() {
   local reply
-  reply=$(printf '{"jsonrpc":"2.0","id":1,"method":"%s","params":%s}' "$1" "${2:-[]}" \
+  # Callers often run inside a command substitution, where errexit is off, so
+  # a node that does not answer must fail here rather than print nothing.
+  if ! reply=$(printf '{"jsonrpc":"2.0","id":1,"method":"%s","params":%s}' "$1" "${2:-[]}" \
     | curl -sS --max-time 120 "${curl_auth[@]}" -H 'content-type: application/json' \
-      --data-binary @- "$rpc_addr")
+      --data-binary @- "$rpc_addr") || [[ -z "$reply" ]]; then
+    echo >&2 "node $1 failed: no answer from $rpc_addr"
+    return 1
+  fi
   if jq -e '(.error // null) != null' <<<"$reply" >/dev/null; then
     echo >&2 "node $1 failed: $(jq -c .error <<<"$reply")"
     return 1
@@ -505,13 +510,14 @@ start_postgres_composition() {
 # actions.
 snapshot_node_chain() {
   local out=$1 from=${2:-0} to=${3:-} height hash block="$1.block"
-  [[ -n "$to" ]] || to=$(rpc getblockcount)
+  [[ -n "$to" ]] || to=$(rpc getblockcount) || return 1
   : >"$out"
   # Blocks and their maps can exceed the kernel's limit on one argument, so
-  # they pass through files.
+  # they pass through files. Each read returns on failure, because callers
+  # run this in a command substitution, where errexit is off.
   for ((height = from; height <= to; height++)); do
-    hash=$(block_hash_at "$height")
-    rpc getblock "[\"$hash\",0]" >"$block.raw"
+    hash=$(block_hash_at "$height") || return 1
+    rpc getblock "[\"$hash\",0]" >"$block.raw" || return 1
     rpc getblock "[\"$hash\",2]" | jq -c '
       def fee_delta: [(.valuePoolDeltas // [])[] | select(.bundleType == 5) | .valueZat]
         | if length == 0 then null else add end;
@@ -526,10 +532,11 @@ snapshot_node_chain() {
         ironwood: ((.ironwood.actions // []) | length),
         shielded: (((.vShieldedSpend // []) | length) + ((.vShieldedOutput // []) | length)
           + ((.orchard.actions // []) | length))}
-        | .compact = ((.vin | length) + (.vout | length) + .shielded + .ironwood)]}' >"$block.json"
+        | .compact = ((.vin | length) + (.vout | length) + .shielded + .ironwood)]}' >"$block.json" \
+      || return 1
     { jq -r '"raw \(.)"' "$block.raw"; jq -r '"rev \(.hash)", (.txs[] | "rev \(.txid)", "raw \(.hex)",
         (.vin[] | "rev \(.txid)"), (.vout[] | "raw \(.script)"), (.pqvout[] | "raw \(.commitment)"))' \
-        "$block.json"; } | base64_map >"$block.map"
+        "$block.json"; } | base64_map >"$block.map" || return 1
     jq -c --slurpfile maps "$block.map" --slurpfile raws "$block.raw" '
       $maps[0] as $m
       | .raw_b64 = $m["raw:\($raws[0])"]
@@ -537,7 +544,8 @@ snapshot_node_chain() {
       | .txs |= map(.txid_b64 = $m["rev:\(.txid)"] | .hex_b64 = $m["raw:\(.hex)"]
           | .vin |= map(.txid_b64 = $m["rev:\(.txid)"])
           | .vout |= map(.script_b64 = $m["raw:\(.script)"])
-          | .pqvout |= map(.commitment_b64 = $m["raw:\(.commitment)"]))' "$block.json" >>"$out"
+          | .pqvout |= map(.commitment_b64 = $m["raw:\(.commitment)"]))' "$block.json" >>"$out" \
+      || return 1
   done
   rm -f "$block.raw" "$block.json" "$block.map"
   # Every block the node served, for the displaced-block archive check.
@@ -1211,9 +1219,14 @@ check_lightwalletd_refusals() {
 # ExplorerQuery.MempoolActivity, and CompactTxStreamer.GetMempoolTx list, as
 # one JSON object of three arrays.
 mempool_listing() {
-  jq -nc --argjson snapshot "$(wallet MempoolSnapshot '{"max_entries":1000}' | jq -c '[.entries[].transactionId]')" \
-    --argjson activity "$(explorer MempoolActivity '{"max_entries":256}' | jq -c '[.entries[].transactionId]')" \
-    --argjson lightwalletd "$(lightwalletd GetMempoolTx "{\"poolTypes\":$all_pools}" | jq -sc '[.[].txid]')" \
+  local snapshot activity compact
+  # A failed call prints nothing, which a slurp would read as an empty list.
+  snapshot=$(wallet MempoolSnapshot '{"max_entries":1000}') || return 1
+  activity=$(explorer MempoolActivity '{"max_entries":256}') || return 1
+  compact=$(lightwalletd GetMempoolTx "{\"poolTypes\":$all_pools}") || return 1
+  jq -nc --argjson snapshot "$(jq -c '[.entries[].transactionId]' <<<"$snapshot")" \
+    --argjson activity "$(jq -c '[.entries[].transactionId]' <<<"$activity")" \
+    --argjson lightwalletd "$(jq -sc '[.[].txid]' <<<"$compact")" \
     '{$snapshot, $activity, $lightwalletd}'
 }
 
@@ -1242,9 +1255,13 @@ wait_for_mempool() {
 # now serves.
 check_mempool_surfaces() {
   local mempool=$1 lines total listed
-  wallet MempoolSnapshot '{"max_entries":1000}' >"$work/mempool-snapshot.json"
-  explorer MempoolActivity '{"max_entries":256}' >"$work/mempool-activity.json"
-  lightwalletd GetMempoolTx "{\"poolTypes\":$all_pools}" | jq -sc . >"$work/mempool-lightwalletd.json"
+  if ! { wallet MempoolSnapshot '{"max_entries":1000}' >"$work/mempool-snapshot.json" \
+    && explorer MempoolActivity '{"max_entries":256}' >"$work/mempool-activity.json" \
+    && lightwalletd GetMempoolTx "{\"poolTypes\":$all_pools}" | jq -sc . >"$work/mempool-lightwalletd.json"; }
+  then
+    mismatch E8 "a mempool surface read failed while the resubmitted transactions were pending"
+    return
+  fi
   jq -r .txid "$work/resubmitted.jsonl" | read_transactions "$work/mempool-reads.json"
   total=$(jq -s '[.[] | select(.version == 7)] | length' "$work/resubmitted.jsonl")
   listed=$(jq -s --slurpfile lwd "$work/mempool-lightwalletd.json" \
@@ -1317,7 +1334,8 @@ check_mempool_surfaces() {
 # version 7 block is replaced.
 e8_replacement_height() {
   local tip=$1 chain newest compact
-  chain=$(snapshot_node_chain "$work/e8-candidates.jsonl" "$activation" "$tip" && cat "$work/e8-candidates.jsonl")
+  chain=$(snapshot_node_chain "$work/e8-candidates.jsonl" "$activation" "$tip" \
+    && cat "$work/e8-candidates.jsonl") || return 1
   newest=$(jq -s '[.[] | select(any(.txs[1:][]; .version == 7)) | .height] | max // empty' <<<"$chain")
   compact=$(jq -s '[.[] | select(any(.txs[1:][]; .version == 7 and .compact > 0)) | .height] | max // empty' <<<"$chain")
   [[ -n "$newest" ]] || return 0
@@ -1336,7 +1354,10 @@ e8_replacement_height() {
 check_e8() {
   local tip hash height block_hash pending mempool mined lines txid
   read -r tip hash <<<"$(node_tip)"
-  height=$(e8_replacement_height "$tip")
+  if ! height=$(e8_replacement_height "$tip"); then
+    mismatch E8 "the node chain from NU8 to $tip could not be read"
+    return
+  fi
   if [[ -z "$height" ]]; then
     mismatch E8 "no block after NU8 holds a non-coinbase version 7 transaction"
     return
