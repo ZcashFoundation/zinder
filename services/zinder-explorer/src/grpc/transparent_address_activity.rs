@@ -610,8 +610,8 @@ mod tests {
 
         assert!(matches!(tex, Err(error) if error.code() == Code::InvalidArgument));
         assert_eq!(
-            resolved.script_hash,
-            TransparentAddressScriptHash::of_script_pub_key(p2pkh.script().as_raw_bytes())
+            resolved.lock_hash,
+            TransparentLockHash::of_script_pub_key(p2pkh.script().as_raw_bytes())
         );
         Ok(())
     }
