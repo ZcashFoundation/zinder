@@ -675,4 +675,93 @@ grep -q '^c: CompactTxStreamer.GetBlockRange lists it without compact parts$' <<
 grep -q '^c: WalletQuery.CompactBlocksInRange lists it without compact parts$' <<<"$e11_mismatches" \
   || fail "E11 accepted a CompactBlocksInRange entry without compact parts: $e11_mismatches"
 
+# Extracts the multi-line jq program assigned to NAME in the script.
+extract_program() {
+  local body
+  body=$(sed -n "/^$1='\$/,/^'\$/p" "$verify_script")
+  [[ -n "$body" ]] || fail "verify-nu8-regtest.sh no longer defines $1"
+  printf '%s\n' "$body"
+}
+
+# E15 reads ExplorerQuery.DisplacedBlockHistory page by page, as grpcurl
+# prints it with default values, and compares every archived block with the
+# blocks the node served. DISPLACED_COINBASE_VALUE is the value the archive
+# states for the first displaced block's script coinbase output.
+displaced_blocks() {
+  local mode=$1 displaced_coinbase_value=${2:-625000000}
+  (
+    work="$fixture_root/e15-$mode"
+    mkdir -p "$work"
+    capability='{"service":"ExplorerQuery","info":{"capabilities":["explorer.chain.displaced_block_history_v1"]}}'
+    echo "$capability" >"$work/server-info.jsonl"
+    node_block() {
+      jq -nc --arg h "$1" --argjson height "$2" --argjson pq "$3" '{hash: $h, height: $height,
+        txids: ["c\($h)"], coinbase: {vout: [{n: 0, value: 625000000, script: "76a9", address: "tmA",
+          script_b64: "dqk="}], pqvout: (if $pq then [{n: 1, value: 1000, format: 0, scheme: 1,
+          commitment: "cc", commitment_b64: "zA=="}] else [] end)}}'
+    }
+    final_block() {
+      node_block "$@" | jq -c '{hash, height, txs: [.coinbase + {txid: .txids[0]}]}'
+    }
+    {
+      node_block b5 5 false
+      node_block b6 6 false
+    } >"$work/final-seen.jsonl"
+    {
+      final_block b5 5 false
+      final_block b6 6 false
+    } >"$work/final.jsonl"
+    cp "$work/final-seen.jsonl" "$work/node-blocks-seen.jsonl"
+    if [[ "$mode" == populated ]]; then
+      node_block a5 5 true >>"$work/node-blocks-seen.jsonl"
+      node_block a6 6 false >>"$work/node-blocks-seen.jsonl"
+    fi
+    archived_block() {
+      jq -nc --arg h "$1" --argjson height "$2" --argjson pq "$3" --arg value "$4" '{
+        blockHeight: $height, blockHash: $h, previousBlockHash: "p", blockTimeUnixSeconds: "1",
+        totalSizeBytes: "100", difficultyBits: 1, transactionIds: ["c\($h)"],
+        coinbaseOutputs: [{outputIndex: 0, valueZat: $value, scriptPubKey: "dqk="}],
+        displacementEventSequence: "3", displacementEpochId: "2", displacedAtMillis: "1000",
+        postQuantumCoinbaseOutputs: (if $pq then [{outputIndex: 1, valueZat: "1000",
+          lock: {format: 0, scheme: 1, commitment: "zA=="}}] else [] end)}'
+    }
+    counterpart() {
+      jq -nc --arg h "$1" --argjson height "$2" '{blockHeight: $height, blockHash: $h,
+        previousBlockHash: "p", blockTimeUnixSeconds: "1", totalSizeBytes: "100", difficultyBits: 1,
+        transactionCount: 1, coinbaseOutputs: [{outputIndex: 0, valueZat: "625000000", scriptPubKey: "dqk="}],
+        postQuantumCoinbaseOutputs: []}'
+    }
+    # The populated archive answers two pages of one entry each.
+    explorer() {
+      [[ "$1" == DisplacedBlockHistory ]] || return 1
+      local cursor entries="[]" next="" more=false
+      cursor=$(jq -r '.cursor // ""' <<<"$2")
+      if [[ "$mode" == populated ]]; then
+        if [[ -z "$cursor" ]]; then
+          entries=$(jq -nc --argjson b "$(archived_block a5 5 true "$displaced_coinbase_value")" \
+            --argjson c "$(counterpart b5 5)" '[{block: $b, currentCanonicalBlock: $c}]')
+          next=Yw== more=true
+        else
+          entries=$(jq -nc --argjson b "$(archived_block a6 6 false 625000000)" \
+            --argjson c "$(counterpart b6 6)" '[{block: $b, currentCanonicalBlock: $c}]')
+        fi
+      fi
+      jq -n --argjson e "$entries" --arg n "$next" --argjson m "$more" '{freshness: {}, entries: $e,
+        nextCursor: $n, hasMore: $m, totalCount: ($e | length | tostring), coverage: {}}'
+    }
+    tally() { printf '%s %s\n%s' "$1" "$2" "$3"; }
+    mismatch() { printf 'mismatch %s %s\n' "$1" "$2"; }
+    note() { :; }
+    eval "$(extract_function pages)"
+    eval "$(extract_program compare_displaced_program)"
+    eval "$(extract_function check_displaced_blocks)"
+    check_displaced_blocks "$work/final.jsonl"
+  )
+}
+[[ "$(displaced_blocks populated)" == "E15 6" ]] \
+  || fail "E15 did not pass two pages of archived blocks: $(displaced_blocks populated)"
+[[ "$(displaced_blocks empty)" == "E15 2" ]] || fail "E15 did not pass an empty archive: $(displaced_blocks empty)"
+grep -q '^displaced block a5 at 5: ExplorerQuery.DisplacedBlockHistory ' <<<"$(displaced_blocks populated 1)" \
+  || fail "E15 accepted an archived coinbase that differs from the node's"
+
 echo "verify-nu8-regtest checks passed"

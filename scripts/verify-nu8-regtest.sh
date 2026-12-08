@@ -1958,7 +1958,7 @@ check_displaced_blocks() {
   local final=$1 lines count
   if ! pages cursor 'if .[0].hasMore then .[0].nextCursor else null end' '{"page_size":100}' \
       explorer DisplacedBlockHistory 2>>"$work/grpc-errors.log" \
-      | jq -c '.[][] | (.entries // [])[]' >"$work/displaced.jsonl"; then
+      | jq -c '.[] | (.entries // [])[]' >"$work/displaced.jsonl"; then
     mismatch E15 "ExplorerQuery.DisplacedBlockHistory failed; see grpc-errors.log"
   fi
   count=$(jq -s length "$work/displaced.jsonl")
