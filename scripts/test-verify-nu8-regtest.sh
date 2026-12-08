@@ -288,6 +288,49 @@ if (
   fail "e8_replacement_height succeeded when the node chain read failed"
 fi
 
+# A transfer from a script input into a post-quantum output carries its
+# script input in a mined compact block, but GetMempoolTx serves no part of it.
+transfer_parts=$(
+  work="$fixture_root/transfer-parts"
+  mkdir -p "$work"
+  rpc() {
+    case "$1 $2" in
+      'getblockhash [5]') echo '"00"' ;;
+      'getblock ["00",0]') echo '"0a0b"' ;;
+      'getblock ["00",2]')
+        echo '{"height": 5, "hash": "00", "tx": [{"txid": "01", "version": 7, "hex": "aa",
+          "vin": [{"txid": "02", "vout": 0}], "vout": [],
+          "pqvout": [{"n": 0, "valueZat": 5, "format": 1, "scheme": 1, "commitment": "cc"}]}]}' ;;
+      *) return 1 ;;
+    esac
+  }
+  eval "$base64_map_program"
+  eval "$(extract_function block_hash_at)"
+  eval "$(extract_function base64_map)"
+  eval "$(extract_function snapshot_node_chain)"
+  snapshot_node_chain "$work/chain.jsonl" 5 5 && jq -c '.txs[0] | {compact, mempool_compact}' "$work/chain.jsonl"
+)
+[[ "$transfer_parts" == '{"compact":1,"mempool_compact":0}' ]] \
+  || fail "a transfer from a script input into a post-quantum output counts its parts as $transfer_parts"
+
+# E8 replaces blocks down to the newest one holding a version 7 transaction
+# that GetMempoolTx serves, which a transfer from only script inputs into
+# post-quantum outputs is not.
+e8_height=$(
+  work="$fixture_root/e8-mempool-compact"
+  mkdir -p "$work"
+  activation=1
+  printf '%s\n' \
+    '{"height":5,"txs":[{"txid":"c5"},{"txid":"a","version":7,"vin":[{"txid":"x","vout":0}],"pqvin":[],"compact":2,"mempool_compact":1}]}' \
+    '{"height":6,"txs":[{"txid":"c6"},{"txid":"u","version":7,"vin":[{"txid":"y","vout":0}],"pqvin":[],"compact":1,"mempool_compact":0}]}' \
+    >"$work/chain.jsonl"
+  snapshot_node_chain() { cp "$work/chain.jsonl" "$1"; }
+  eval "$(extract_function e8_replacement_height)"
+  e8_replacement_height 6
+)
+[[ "$e8_height" == 5 ]] \
+  || fail "E8 did not replace down to a version 7 transaction that GetMempoolTx serves: $e8_height"
+
 # The mempool surfaces count as empty only when every listing answers; a
 # CompactTxStreamer.GetMempoolTx that fails without output is not an empty
 # mempool.
@@ -331,13 +374,51 @@ mempool_present_reads=$(
   eval "$(extract_function read_mempool_surfaces)"
   eval "$(extract_function mempool_listing)"
   eval "$(extract_function wait_for_mempool)"
-  printf '%s\n' '{"txid": "t", "txid_b64": "dA==", "version": 7, "compact": 1}' \
-    '{"txid": "s", "txid_b64": "cw==", "version": 4, "compact": 1}' >"$work/pending.jsonl"
+  printf '%s\n' '{"txid": "t", "txid_b64": "dA==", "version": 7, "compact": 1, "mempool_compact": 1}' \
+    '{"txid": "s", "txid_b64": "cw==", "version": 4, "compact": 1, "mempool_compact": 1}' >"$work/pending.jsonl"
   wait_for_mempool present "$work/pending.jsonl" 2>/dev/null || echo "wait failed"
   wc -l <"$work/activity-reads"
 )
 [[ "$mempool_present_reads" == 3 ]] \
   || fail "wait_for_mempool present did not wait for every compared mempool surface: $mempool_present_reads"
+
+# A pending version 7 transfer from a script input into post-quantum outputs
+# has compact parts in a mined block, its script input, but none that
+# CompactTxStreamer.GetMempoolTx serves, so neither the wait nor E8 expects
+# GetMempoolTx to list it.
+pending_input_only=$(
+  timeout_secs=2
+  work="$fixture_root/pending-input-only"
+  mkdir -p "$work"
+  all_pools='["TRANSPARENT"]'
+  sleep() { :; }
+  echo '{"txid":"u","txid_b64":"dQ==","hex_b64":"aGV4","version":7,"index":1,"vin":[{"txid":"p","vout":0}],
+    "vout":[],"pqvin":[],"pqvout":[{"n":0}],"fee_delta":-1000,"compact":1,"mempool_compact":0}' \
+    | jq -c . >"$work/resubmitted.jsonl"
+  echo '{"u": {"fee": 0.00001}}' >"$work/node-mempool.json"
+  wallet() { echo '{"entries": [{"transactionId": "u", "rawTransactionBytes": "aGV4", "compactTransactionData": {"feeZat": "1000"}}]}'; }
+  explorer() {
+    echo '{"entries": [{"transactionId": "u", "version": {"kind": "TRANSACTION_VERSION_KIND_V7"}, "paidFeeZat": "1000"}]}'
+  }
+  lightwalletd() { :; }
+  read_transactions() {
+    cat >/dev/null
+    echo '{"u": {"native": {"location": {"inMempool": {"compactTransactionData": {"feeZat": "1000"}}}},
+      "detail": {"location": {"inMempool": {}}, "paidFeeZat": "1000"}}}' >"$1"
+  }
+  tally() { [[ "$1" != E8 ]] || printf '%s %s\n%s' "$1" "$2" "$3"; }
+  note() { :; }
+  eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+  eval "$(extract_function pages)"
+  eval "$(extract_function read_mempool_surfaces)"
+  eval "$(extract_function mempool_listing)"
+  eval "$(extract_function wait_for_mempool)"
+  eval "$(extract_function check_mempool_surfaces)"
+  wait_for_mempool present "$work/resubmitted.jsonl" 2>/dev/null || echo "wait failed"
+  check_mempool_surfaces "$work/node-mempool.json"
+)
+[[ "$pending_input_only" == "E8 5" ]] \
+  || fail "a pending transfer with only script inputs was expected from GetMempoolTx: $pending_input_only"
 
 # A chain longer than the 1,000 blocks one WalletQuery range request may cover
 # is read in bounded requests, so every block is compared.
