@@ -268,9 +268,8 @@ fn render_tables_ddl(schema: &str) -> String {
     )
 }
 
-/// The first block a writer cannot decode because a network upgrade
-/// activates a consensus branch its build does not support, and whether the
-/// writer's node abandoned the visible tip at or above it.
+/// The first block a writer's build cannot decode, and whether the writer's
+/// node abandoned the visible tip at or above it.
 ///
 /// The row outlives the lease term that wrote it: a successor writer clears
 /// it only once it commits a block at or above `undecodable_height` or finds

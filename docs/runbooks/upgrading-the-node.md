@@ -52,9 +52,9 @@ Readers keep broadcasting through verified nodes during the rollout; once an upg
 
 If the node activates a network upgrade whose blocks this Zinder release cannot decode, ingest keeps its store at the last block below that upgrade and keeps running ([Chain ingestion](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode)). Ingest holds as soon as its own or the node's upgrade table names the upgrade, before it reads the first block of it. You see:
 
-- `upgrade_not_decodable` as the cause on the `/readyz` of ingest, every reader, Explorer, and the Cipherscan adapter, which stays `200`. Its detail names the `height` of the first block ingest cannot decode and the `consensus_branch_id` the node activates there. The same block appears as `upgrade_hold`, which stays while another cause, such as `canonical_tip_unconfirmed`, replaces `upgrade_not_decodable`.
+- `upgrade_not_decodable` as the cause on the `/readyz` of ingest, every reader, Explorer, and the Cipherscan adapter, which stays `200`. Its detail names the `height` of the first block ingest cannot decode, the `consensus_branch_id` the node activates there, and, when ingest refused a transaction format or bundle, the refused `transaction_version`. The same block appears as `upgrade_hold`, which stays while another cause, such as `canonical_tip_unconfirmed`, replaces `upgrade_not_decodable`.
 - `zinder_readiness_upgrade_not_decodable_height` at that height, and the `ZinderUpgradeNotDecodable` alert after a minute.
-- A `canonical_upgrade_not_decodable` error in ingest's logs.
+- A `canonical_upgrade_not_decodable` error in ingest's logs. Its message names the refused transaction version or the unsupported consensus branch.
 - Requests whose answer depends on the chain tip failing with `SERVICE_NOT_READY` and `grpc-retry-pushback-ms: -1`: the latest block and tree state, chain value pools, the mempool, lookups of a transaction the store does not hold, and light-wallet transparent balance and UTXO reads. Block ranges, tree states by height, mined transactions, and address history below the held block keep serving. [Readiness](../reference/readiness.md#upgrade-not-decodable) lists every surface.
 
 A node outage or restart does not end the hold, and a PostgreSQL deployment keeps it in the store across writer restarts and lease terms.

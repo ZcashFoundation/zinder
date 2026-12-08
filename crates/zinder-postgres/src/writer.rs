@@ -1207,9 +1207,8 @@ impl PostgresCanonicalWriter {
         crate::reader::read_writer_upgrade_park(&self.pool, self.pool.schema_name()).await
     }
 
-    /// Records that this writer holds below `park`, the first block it cannot
-    /// decode because a network upgrade activates a consensus branch its
-    /// build does not support, so that readers report it.
+    /// Records that this writer holds below `park`, the first block its build
+    /// cannot decode, so that readers report it.
     ///
     /// The write runs in one transaction with the writer-fence check, so only
     /// the writer that holds a live lease records it, and it fails unless it

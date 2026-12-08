@@ -265,8 +265,9 @@ pub struct NodeRetainedHistoryInsufficientDetail {
 }
 /// Detail for READINESS_CAUSE_UPGRADE_NOT_DECODABLE.
 ///
-/// Names the first block the canonical writer cannot decode and the network
-/// upgrade the node activates there.
+/// Names the first block the canonical writer cannot decode, the consensus
+/// branch the node activates there, and the version of the transaction it
+/// refused when it refused a transaction format or bundle.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpgradeNotDecodableDetail {
@@ -416,8 +417,9 @@ pub enum ReadinessCause {
     /// is covered again or an operator points ingest at a validator that covers
     /// it.
     NodeRetainedHistoryInsufficient = 22,
-    /// The canonical writer reached a block this build cannot decode because
-    /// the node activated a network upgrade the build does not support. The
+    /// The canonical writer reached a block this build cannot decode: the node
+    /// activated a consensus branch the build does not support, or the block
+    /// carries a transaction format or bundle the build does not decode. The
     /// writer holds its store at the last block it decoded and checks the node
     /// again until the block decodes or the node no longer serves it. Readers
     /// keep admitting traffic but refuse calls that answer with the chain tip.

@@ -199,8 +199,11 @@ impl UpgradeSchedules {
     }
 }
 
-/// The first block a canonical writer cannot decode because a network
-/// upgrade activates a consensus branch this build does not support.
+/// The first block a canonical writer cannot decode.
+///
+/// A network upgrade activates a consensus branch this build does not
+/// support there, or the block carries a transaction format or bundle this
+/// build does not decode.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UndecodableUpgrade {
     /// Height of the first block the writer cannot decode.
@@ -245,6 +248,28 @@ impl UndecodableUpgrade {
     /// instead.
     pub(crate) fn named_by_schedule(&self) -> bool {
         !decodes_consensus_branch(self.consensus_branch_id.value())
+    }
+
+    /// What the writer refused, for its log.
+    ///
+    /// It names the refused transaction's version when the writer refused a
+    /// transaction format or bundle, and otherwise the consensus branch.
+    /// `reason` names the version group ID when the decoder read one.
+    fn refused(&self) -> String {
+        self.transaction_version.map_or_else(
+            || {
+                format!(
+                    "the node activated consensus branch {}, which this Zinder release does not support",
+                    self.consensus_branch_id
+                )
+            },
+            |version| {
+                format!(
+                    "it carries a version {version} transaction under consensus branch {} that this Zinder release cannot decode",
+                    self.consensus_branch_id
+                )
+            },
+        )
     }
 
     fn names_same_block(&self, other: &Self) -> bool {
@@ -569,7 +594,9 @@ fn log_hold(upgrade: &UndecodableUpgrade, visible_tip: BlockId) {
         transaction_version = ?upgrade.transaction_version,
         visible_tip_height = visible_tip.height.value(),
         reason = %upgrade.reason,
-        "canonical writer holds below a block that uses a network upgrade this Zinder release cannot decode: a consensus branch it does not know, or a transaction format or bundle it does not decode. Upgrade Zinder to a release that supports it"
+        "canonical writer holds below block {}: {}. Upgrade Zinder to a release that supports it",
+        upgrade.height.value(),
+        upgrade.refused(),
     );
 }
 

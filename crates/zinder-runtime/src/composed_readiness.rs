@@ -951,13 +951,14 @@ mod tests {
     }
 
     /// A composing runtime records the hold its `WalletQuery` refuses with,
-    /// keeps it through an unrelated failure, and clears it on an answer.
+    /// including the refused transaction version, keeps it through an
+    /// unrelated failure, and clears it on an answer.
     #[tokio::test(start_paused = true)]
     async fn a_composing_runtime_follows_the_hold_of_the_wallet_query_it_calls() {
         let park = UpgradeNotDecodableDetail {
             height: 12,
-            consensus_branch_id: 0xFFFF_FFF0,
-            transaction_version: None,
+            consensus_branch_id: 0x42e1_3092,
+            transaction_version: Some(7),
         };
         let runtime = Readiness::default();
         let composed = ComposedReadiness::new(runtime.clone(), &[]);
@@ -981,7 +982,15 @@ mod tests {
         ));
         tokio::task::yield_now().await;
         assert_eq!(composed.writer_upgrade_park(), Some(park));
-        assert!(runtime.report().is_ready);
+        let report = runtime.report();
+        assert!(report.is_ready);
+        assert_eq!(report.upgrade_hold, Some(park));
+        assert_eq!(
+            serde_json::to_value(&report)
+                .map_err(|error| error.to_string())
+                .map(|rendered| rendered["upgrade_hold"]["transaction_version"].clone()),
+            Ok(serde_json::json!(7))
+        );
         tokio::time::sleep(WALLET_UPGRADE_HOLD_POLL_INTERVAL).await;
         tokio::task::yield_now().await;
         assert_eq!(composed.writer_upgrade_park(), Some(park));

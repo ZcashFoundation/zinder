@@ -4,3 +4,4 @@
 )]
 
 mod cipherscan_canonical_end_to_end;
+mod wallet_upgrade_hold;

@@ -58,7 +58,7 @@ groups:
           severity: critical
         annotations:
           summary: "Zinder cannot decode the node's network upgrade"
-          description: "{{ $labels.service }} holds below a block of a network upgrade this Zinder release cannot decode. Upgrade Zinder."
+          description: "{{ $labels.service }} holds below a block this Zinder release cannot decode. Upgrade Zinder."
 
       # The cause clears itself once storage.serving_pair_staleness_ceiling_ms
       # passes, so this window must stay well inside the shortest ceiling an

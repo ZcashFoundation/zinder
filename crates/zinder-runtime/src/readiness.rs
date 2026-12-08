@@ -239,10 +239,12 @@ pub enum ReadinessCause {
         /// minus its reorg window, never below its first retained height.
         required_recovery_floor: u32,
     },
-    /// The canonical writer reached a block this build cannot decode because
-    /// the node activated a network upgrade the build does not support. The
-    /// writer holds its store at the last block it decoded and checks the
-    /// node again until the block decodes or the node stops serving it.
+    /// The canonical writer reached a block this build cannot decode: the
+    /// node activated a consensus branch the build does not support, or the
+    /// block carries a transaction format or bundle the build does not
+    /// decode. The writer holds its store at the last block it decoded and
+    /// checks the node again until the block decodes or the node stops
+    /// serving it.
     ///
     /// Traffic stays admitted: the served chain view is still a real one, so
     /// readers keep serving ranges, tree states, and transactions in it.
@@ -1093,7 +1095,10 @@ impl Interceptor for TrafficReadinessInterceptor {
 /// `replacement_depth_blocks`, `reorg_window_blocks`, and, when known,
 /// `covered_depth_blocks` metadata, because
 /// retrying cannot succeed until an operator reconciles the store. Every
-/// other cause maps to `SERVICE_NOT_READY`.
+/// other cause maps to `SERVICE_NOT_READY`. A writer held by
+/// `upgrade_not_decodable` adds `undecodable_height` and
+/// `consensus_branch_id` metadata, and `transaction_version` when the writer
+/// refused a transaction format or bundle rather than a consensus branch.
 #[must_use]
 pub fn not_ready_status(cause: &ReadinessCause) -> Status {
     let readiness_cause = cause.metric_label();
@@ -1125,11 +1130,7 @@ pub fn not_ready_status(cause: &ReadinessCause) -> Status {
         metadata.extend(encode_upgrade_not_decodable_metadata(park));
         return crate::RetryPushback::DoNotRetry.apply(status_with_reason_and_metadata(
             ErrorReason::ServiceNotReady,
-            format!(
-                "the canonical writer cannot decode block {}: the node activated consensus branch {}, which this Zinder release does not support, so this call cannot answer with the chain tip",
-                park.height,
-                ConsensusBranchId::new(park.consensus_branch_id),
-            ),
+            upgrade_not_decodable_message(park),
             ErrorDetails::new(),
             metadata,
         ));
@@ -1152,6 +1153,23 @@ pub fn not_ready_status(cause: &ReadinessCause) -> Status {
         ErrorDetails::new(),
         metadata,
     ))
+}
+
+/// Names what the held writer refused.
+///
+/// That is the refused transaction's version when the writer refused a
+/// transaction format or bundle, and otherwise the consensus branch the node
+/// activated.
+fn upgrade_not_decodable_message(park: ops_proto::UpgradeNotDecodableDetail) -> String {
+    let branch = ConsensusBranchId::new(park.consensus_branch_id);
+    let refused = park.transaction_version.map_or_else(
+        || format!("the node activated consensus branch {branch}, which this Zinder release does not support"),
+        |version| format!("it carries a version {version} transaction under consensus branch {branch} that this Zinder release cannot decode"),
+    );
+    format!(
+        "the canonical writer cannot decode block {}: {refused}, so this call cannot answer with the chain tip",
+        park.height
+    )
 }
 
 /// Mutable readiness state owned by the service's runtime task.
@@ -2691,6 +2709,36 @@ mod tests {
         assert_eq!(
             zinder_proto::wire::upgrade_not_decodable_refusal(&other),
             None
+        );
+    }
+
+    /// The refusal names what the writer refused: the transaction version
+    /// when it refused a transaction format or bundle, and otherwise the
+    /// consensus branch the node activated.
+    #[test]
+    fn an_upgrade_hold_refusal_names_what_the_writer_refused() {
+        let branch = ops_proto::UpgradeNotDecodableDetail {
+            height: 3_146_400,
+            consensus_branch_id: 0x0a1b_2c3d,
+            transaction_version: None,
+        };
+        assert_eq!(
+            not_ready_status(&ReadinessCause::upgrade_not_decodable(branch)).message(),
+            "the canonical writer cannot decode block 3146400: the node activated consensus branch 0x0a1b2c3d, which this Zinder release does not support, so this call cannot answer with the chain tip"
+        );
+        let version_7 = ops_proto::UpgradeNotDecodableDetail {
+            consensus_branch_id: 0x42e1_3092,
+            transaction_version: Some(7),
+            ..branch
+        };
+        let refused = not_ready_status(&ReadinessCause::upgrade_not_decodable(version_7));
+        assert_eq!(
+            refused.message(),
+            "the canonical writer cannot decode block 3146400: it carries a version 7 transaction under consensus branch 0x42e13092 that this Zinder release cannot decode, so this call cannot answer with the chain tip"
+        );
+        assert_eq!(
+            zinder_proto::wire::upgrade_not_decodable_refusal(&refused),
+            Some(version_7)
         );
     }
 

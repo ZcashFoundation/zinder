@@ -113,14 +113,12 @@ pub struct PostgresWriterFenceStatus {
     pub metadata_updated_age_ms: u64,
     /// Writer-admitted activation schedule, when present.
     pub activation_schedule: Option<CanonicalActivationSchedule>,
-    /// The first block the canonical writer cannot decode because a network
-    /// upgrade activates a consensus branch its build does not support, as
-    /// the writer last recorded it, whatever lease term recorded it.
+    /// The first block the canonical writer's build cannot decode, as the
+    /// writer last recorded it, whatever lease term recorded it.
     pub upgrade_not_decodable: Option<PostgresWriterUpgradePark>,
 }
 
-/// The first block a PostgreSQL canonical writer cannot decode because a
-/// network upgrade activates a consensus branch its build does not support.
+/// The first block a PostgreSQL canonical writer's build cannot decode.
 ///
 /// The writer commits no block at or above `height` and checks its node
 /// again on a cadence. The record ends only when a writer commits a block at

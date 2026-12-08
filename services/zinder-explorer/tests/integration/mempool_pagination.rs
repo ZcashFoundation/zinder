@@ -1519,8 +1519,8 @@ async fn a_stalled_view_read_during_search_serves_the_candidates() -> Result<()>
 
 const HELD_AT: UpgradeNotDecodableDetail = UpgradeNotDecodableDetail {
     height: 2,
-    consensus_branch_id: 0xFFFF_FFF0,
-    transaction_version: None,
+    consensus_branch_id: 0x42e1_3092,
+    transaction_version: Some(7),
 };
 
 /// The Explorer serves the held chain view while the wallet plane's writer
@@ -1590,8 +1590,9 @@ async fn a_held_wallet_plane_refuses_explorer_tip_answers_and_serves_its_chain_v
     Ok(())
 }
 
-/// The `RocksDB` Explorer's follower records the wallet plane's hold on the
-/// Explorer's readiness, which keeps admitting traffic.
+/// The `RocksDB` Explorer's follower records the wallet plane's hold, with
+/// the refused transaction version, on the Explorer's readiness, which keeps
+/// admitting traffic.
 async fn assert_follower_records_the_hold(wallet_addr: SocketAddr) -> Result<()> {
     let readiness = Readiness::default();
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
@@ -1611,7 +1612,13 @@ async fn assert_follower_records_the_hold(wallet_addr: SocketAddr) -> Result<()>
     follower.await?;
     let report = readiness.report();
     assert_eq!(report.cause, ReadinessCause::upgrade_not_decodable(HELD_AT));
+    assert_eq!(report.upgrade_hold, Some(HELD_AT));
     assert!(report.is_ready);
+    let rendered = serde_json::to_value(&report)?;
+    assert_eq!(
+        rendered["upgrade_hold"]["transaction_version"],
+        serde_json::json!(7)
+    );
     Ok(())
 }
 
