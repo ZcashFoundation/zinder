@@ -191,6 +191,10 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
             Some(CanonicalTransactionRead::Missing(miss)) => miss,
             None => return Err(super::canonical_transaction_timeout()),
         };
+        // A transaction the store does not hold may be in the mempool or in
+        // a block above the held one, so no answer is current.
+        self.block_methods
+            .admit_chain_tip_answer("GetTransaction")?;
         self.pending_transaction(id, miss, deadline, |writer_epoch| {
             self.recover_transaction(&self.query_api.slot, writer_epoch, deadline, |deadline| {
                 self.light_wallet_canonical_transaction(id, deadline)
@@ -559,11 +563,17 @@ struct ServedView {
 }
 
 fn served_view(reader: &ServedCanonicalReader) -> Result<ServedView, Status> {
+    served_view_with(reader, VerifiedNodeTarget::of(reader))
+}
+
+fn served_view_with(
+    reader: &ServedCanonicalReader,
+    target: Result<VerifiedNodeTarget, SourceError>,
+) -> Result<ServedView, Status> {
     let epoch = reader.chain_epoch();
     Ok(ServedView {
         tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-        target: VerifiedNodeTarget::of(reader)
-            .map_err(|error| status_from_query_error(&QueryError::Node(error)))?,
+        target: target.map_err(|error| status_from_query_error(&QueryError::Node(error)))?,
     })
 }
 
@@ -1202,6 +1212,11 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter: &LightwalletdGrpcAdapter<Self>,
         addresses: Vec<String>,
     ) -> Result<lightwalletd::Balance, Status> {
+        // The node answers at its own tip, above the block the writer holds
+        // below, so the answer would not match the served chain view.
+        adapter
+            .block_methods
+            .admit_chain_tip_answer("GetTaddressBalance")?;
         adapter
             .query_api
             .balance(
@@ -1216,6 +1231,9 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter: &LightwalletdGrpcAdapter<Self>,
         stream: tonic::Streaming<lightwalletd::Address>,
     ) -> Result<lightwalletd::Balance, Status> {
+        adapter
+            .block_methods
+            .admit_chain_tip_answer("GetTaddressBalanceStream")?;
         adapter
             .query_api
             .balance(
@@ -1278,6 +1296,9 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter: &LightwalletdGrpcAdapter<Self>,
         request: lightwalletd::GetAddressUtxosArg,
     ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
+        adapter
+            .block_methods
+            .admit_chain_tip_answer("GetAddressUtxos")?;
         let outputs = adapter
             .query_api
             .utxos(
@@ -1305,6 +1326,9 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter: &LightwalletdGrpcAdapter<Self>,
         request: lightwalletd::GetAddressUtxosArg,
     ) -> Result<GrpcStream<lightwalletd::GetAddressUtxosReply>, Status> {
+        adapter
+            .block_methods
+            .admit_chain_tip_answer("GetAddressUtxosStream")?;
         let outputs = adapter
             .query_api
             .utxos(
@@ -1337,7 +1361,9 @@ impl CompatBackend for NodeBackedLightWallet {
         if let Some(fee) = reader.published_standard_fee().await {
             return standard_fee_response(Ok(fee));
         }
-        let view = served_view(&reader)?;
+        // The fee prices a transaction for the next block, so the node must
+        // agree with the served schedule there, as a broadcast must.
+        let view = served_view_with(&reader, VerifiedNodeTarget::for_new_transactions(&reader))?;
         drop(reader);
         let node = self.node(&view).await?;
         self.fees.get(view.tip, node).await.map(Response::new)

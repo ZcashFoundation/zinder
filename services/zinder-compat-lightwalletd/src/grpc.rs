@@ -45,7 +45,7 @@ use zinder_query::{
     TransparentAddressUnspentOutputsRequest, TreeState, WalletQueryApi, WalletServingQuery,
     parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
-use zinder_runtime::{RepeatedFieldGuard, ResponseCompression, RetryPushback};
+use zinder_runtime::{Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback};
 use zinder_source::{NodeCapability, SourceError, TransparentReceiver, parse_transparent_receiver};
 use zinder_store::{
     ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest, MempoolEvent,
@@ -287,6 +287,18 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     #[must_use]
     pub fn with_node_tip_witness(mut self, node_tip_witness: NodeTipWitness) -> Self {
         self.block_methods = self.block_methods.with_node_tip_witness(node_tip_witness);
+        self
+    }
+
+    /// Sets the readiness this adapter's listener admits traffic by.
+    ///
+    /// While its cause reports a canonical writer held at a network upgrade
+    /// this build cannot decode, `GetLightdInfo` answers with the served tip
+    /// below the undecodable block and an `estimatedHeight` of at least that
+    /// block, instead of refusing the served tip as stale.
+    #[must_use]
+    pub fn with_serving_readiness(mut self, serving_readiness: Readiness) -> Self {
+        self.block_methods = self.block_methods.with_serving_readiness(serving_readiness);
         self
     }
 
@@ -576,7 +588,10 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
             } else {
                 Box::pin(raw_transaction_stream)
             };
-        Ok(Response::new(bounded_stream))
+        Ok(Response::new(
+            self.block_methods
+                .end_chain_tip_stream_on_upgrade_hold(bounded_stream, "GetMempoolStream"),
+        ))
     }
 }
 
@@ -1252,6 +1267,11 @@ where
             CanonicalTransactionRead::Found(transaction) => return Ok(transaction),
             CanonicalTransactionRead::Missing(miss) => miss,
         };
+        // A transaction the store does not hold may be in the mempool or in
+        // a block above the held one, so no answer is current.
+        adapter
+            .block_methods
+            .admit_chain_tip_answer("GetTransaction")?;
         adapter
             .pending_transaction(transaction_id, canonical_miss, deadline, |writer_epoch| {
                 adapter.recover_transaction(

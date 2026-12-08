@@ -78,6 +78,7 @@ pub mod repeated_request_fields;
 pub mod runtime_allocator;
 pub mod standard_fee;
 pub mod transparent_signer;
+pub mod upgrade_park_fixture;
 pub mod wallet_serving_store_fixture;
 
 pub use block_fixtures::{BLOCK_FIXTURES, fixture_block_bytes};
@@ -130,5 +131,8 @@ pub use transparent_signer::{
     LocalNetwork, P2pkhShieldingSpendArgs, P2pkhSpendArgs, ShieldedOutputPool,
     TRANSPARENT_BROADCAST_TEST_SEED, TransparentAddress, TransparentSignerError,
     TransparentTestKey, ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, regtest_local_network,
+};
+pub use upgrade_park_fixture::{
+    UNDECODABLE_TEST_BRANCH_ID, chain_mining_at_height_one, check_upgrade_park_refusal,
 };
 pub use wallet_serving_store_fixture::WalletServingStoreFixture;

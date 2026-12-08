@@ -13,10 +13,10 @@ use zinder_core::{
     BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, CompactBlockArtifact, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
-    SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
-    TransactionLocation, UnixTimestampMillis,
+    CommitmentTreeCheckpoint, CompactBlockArtifact, ConsensusBranchId,
+    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
+    StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
+    TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
@@ -113,6 +113,42 @@ pub struct PostgresWriterFenceStatus {
     pub metadata_updated_age_ms: u64,
     /// Writer-admitted activation schedule, when present.
     pub activation_schedule: Option<CanonicalActivationSchedule>,
+    /// The first block the canonical writer's build cannot decode, as the
+    /// writer last recorded it, whatever lease term recorded it.
+    pub upgrade_not_decodable: Option<PostgresWriterUpgradePark>,
+}
+
+/// The first block a PostgreSQL canonical writer's build cannot decode.
+///
+/// The writer commits no block at or above `height` and checks its node
+/// again on a cadence. The record ends only when a writer commits a block at
+/// or above `height` or finds that no upgrade table activates an undecodable
+/// branch at or below it, so it outlives the lease term that recorded it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PostgresWriterUpgradePark {
+    /// Height of the first block the writer cannot decode.
+    pub height: BlockHeight,
+    /// Consensus branch the upgrade schedule activates at `height`.
+    pub consensus_branch_id: ConsensusBranchId,
+    /// Transaction version the decoder refused, when it refused a version
+    /// rather than a consensus branch.
+    pub transaction_version: Option<u32>,
+    /// Whether the writer's node abandoned the store's visible tip for a
+    /// branch that forks at or above `height`, which the writer cannot
+    /// follow. Readers then refuse every call with `canonical_tip_unconfirmed`.
+    pub tip_unconfirmed: bool,
+}
+
+impl PostgresWriterUpgradePark {
+    /// Returns the readiness detail a reader publishes for this hold.
+    #[must_use]
+    pub const fn readiness_detail(self) -> zinder_proto::v1::ops::UpgradeNotDecodableDetail {
+        zinder_proto::v1::ops::UpgradeNotDecodableDetail {
+            height: self.height.value(),
+            consensus_branch_id: self.consensus_branch_id.value(),
+            transaction_version: self.transaction_version,
+        }
+    }
 }
 
 /// Probes whether `pool_config`'s schema exists and holds a READY baseline for `expected_network`.
@@ -2408,7 +2444,7 @@ async fn load_admitted_state(
                     CatalogRead::Skip | CatalogRead::Open => None,
                 };
                 let meta_sql = admission_metadata_sql(&schema_owned);
-                let (row_opt, fence) = tokio::try_join!(
+                let (row_opt, fence, upgrade_park) = tokio::try_join!(
                     async {
                         txn.query_typed_opt(&meta_sql, &[(&admission_lsn, Type::TEXT)])
                             .await
@@ -2420,6 +2456,7 @@ async fn load_admitted_state(
                             })
                     },
                     read_writer_fence_row(&txn, &schema_owned),
+                    read_writer_upgrade_park_row(&txn, &schema_owned),
                 )?;
                 let row = row_opt.ok_or_else(|| PostgresStoreError::StoreNotReady {
                     schema: schema_owned.clone(),
@@ -2447,7 +2484,8 @@ async fn load_admitted_state(
                 let decoded =
                     decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
                 let sealed_tip = row.get("sealed_tip");
-                let mut state = build_admitted_store_state(decoded, fence, sealed_tip);
+                let mut state =
+                    build_admitted_store_state(decoded, fence, upgrade_park, sealed_tip);
                 load_ready_catalog(&txn, &schema_owned, &row, catalog_read, &mut state).await?;
                 Ok((txn, Some(state)))
             })
@@ -2852,6 +2890,7 @@ async fn read_writer_fence_row(
 fn build_admitted_store_state(
     meta: DecodedAdmittedMetadata,
     fence_tuple: (Option<String>, Option<u64>, bool, i64),
+    upgrade_not_decodable: Option<PostgresWriterUpgradePark>,
     sealed_tip: i64,
 ) -> AdmittedStoreState {
     let (owner_id, lease_term, lease_active, lease_expires_in_ms) = fence_tuple;
@@ -2882,8 +2921,58 @@ fn build_admitted_store_state(
             lease_expires_in_ms,
             metadata_updated_age_ms: meta.metadata_updated_age_ms,
             activation_schedule: meta.activation_schedule,
+            upgrade_not_decodable,
         },
     }
+}
+
+/// Reads the writer's upgrade park row, whatever lease term recorded it.
+///
+/// The table is part of the `postgres-canonical-v3` schema, so a store
+/// without it returns the SQL error rather than a store with no hold.
+pub(crate) async fn read_writer_upgrade_park(
+    pool: &PostgresClientPool,
+    schema: &str,
+) -> Result<Option<PostgresWriterUpgradePark>, PostgresStoreError> {
+    let schema = schema.to_owned();
+    pool.with_read_transaction("reading postgres writer upgrade park", move |txn| {
+        Box::pin(async move {
+            let park = read_writer_upgrade_park_row(&txn, &schema).await?;
+            Ok((txn, park))
+        })
+    })
+    .await
+}
+
+async fn read_writer_upgrade_park_row(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<Option<PostgresWriterUpgradePark>, PostgresStoreError> {
+    let sql = format!(
+        "SELECT undecodable_height, consensus_branch_id, transaction_version, tip_unconfirmed
+         FROM {schema}.canonical_writer_park WHERE id = 1"
+    );
+    let Some(row) = txn
+        .query_typed_opt(&sql, &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading canonical_writer_park", &err))?
+    else {
+        return Ok(None);
+    };
+    let family = ArtifactFamily::BlockHeader;
+    Ok(Some(PostgresWriterUpgradePark {
+        height: BlockHeight::new(i64_to_u32(row.get(0), family, "undecodable_height")?),
+        consensus_branch_id: ConsensusBranchId::new(i64_to_u32(
+            row.get(1),
+            family,
+            "consensus_branch_id",
+        )?),
+        transaction_version: row
+            .get::<_, Option<i64>>(2)
+            .map(|version| i64_to_u32(version, family, "transaction_version"))
+            .transpose()?,
+        tip_unconfirmed: row.get(3),
+    }))
 }
 
 fn parse_activation_schedule(

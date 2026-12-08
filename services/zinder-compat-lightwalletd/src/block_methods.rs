@@ -34,6 +34,7 @@ use zinder_core::{
     },
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock, LIGHTWALLETD_PROTOCOL_VERSION};
+use zinder_runtime::{Readiness, WalletRpcMetricsLayer};
 use zinder_store::{
     CompactBlockSpliceSelection, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
     HeightOrder,
@@ -288,6 +289,9 @@ pub(crate) struct BlockMethods {
     node_tip_witness: NodeTipWitness,
     unix_clock: UnixClock,
     tip_wait: TipWait,
+    /// The readiness the adapter's listener admits traffic by, whose cause
+    /// reports a canonical writer held at an undecodable upgrade.
+    serving_readiness: Option<Readiness>,
 }
 
 impl std::fmt::Debug for BlockMethods {
@@ -317,6 +321,7 @@ impl Default for BlockMethods {
             node_tip_witness: NodeTipWitness::default(),
             unix_clock: Arc::new(unix_now_seconds),
             tip_wait: TipWait::disabled(),
+            serving_readiness: None,
         }
     }
 }
@@ -367,6 +372,38 @@ impl BlockMethods {
     pub(crate) fn with_node_tip_witness(mut self, node_tip_witness: NodeTipWitness) -> Self {
         self.node_tip_witness = node_tip_witness;
         self
+    }
+
+    /// Sets the readiness whose cause tells `GetLightdInfo` and the requests
+    /// that depend on the chain tip that the canonical writer holds at a block
+    /// this build cannot decode.
+    pub(crate) fn with_serving_readiness(mut self, serving_readiness: Readiness) -> Self {
+        self.serving_readiness = Some(serving_readiness);
+        self
+    }
+
+    /// Refuses a `method` request whose answer depends on the chain tip
+    /// while the canonical writer holds below a block it cannot decode.
+    pub(crate) fn admit_chain_tip_answer(&self, method: &'static str) -> Result<(), Status> {
+        self.serving_readiness.as_ref().map_or(Ok(()), |readiness| {
+            readiness.admit_chain_tip_answer(WalletRpcMetricsLayer::Lightwalletd, method)
+        })
+    }
+
+    /// Ends an open `method` stream whose answers depend on the chain tip
+    /// with the refusal of [`Self::admit_chain_tip_answer`] once the
+    /// canonical writer holds below a block it cannot decode.
+    pub(crate) fn end_chain_tip_stream_on_upgrade_hold<Message: Send + 'static>(
+        &self,
+        stream: crate::grpc::GrpcStream<Message>,
+        method: &'static str,
+    ) -> crate::grpc::GrpcStream<Message> {
+        zinder_runtime::end_chain_tip_stream_on_upgrade_hold(
+            stream,
+            self.serving_readiness.as_ref(),
+            WalletRpcMetricsLayer::Lightwalletd,
+            method,
+        )
     }
 
     /// Sets how long and how far past the visible tip a height-selected read
@@ -452,12 +489,25 @@ impl BlockMethods {
     }
 
     /// Answers `GetLightdInfo` from the served tip.
+    ///
+    /// While the canonical writer holds at a block this build cannot decode,
+    /// the served tip is the last block below it and only grows older, so the
+    /// stale-tip limit does not refuse it: `estimatedHeight` reaches at least
+    /// the undecodable block instead, which reports the served tip as behind
+    /// the chain rather than as its tip.
     pub(crate) async fn lightd_info<Reads: CompactBlockReads>(
         &self,
         reads: &Reads,
         transparent_address_support: bool,
     ) -> Result<lightwalletd::LightdInfo, Status> {
-        let served_tip = self.served_tip(reads, "get_lightd_info").await?;
+        let upgrade_park = self
+            .serving_readiness
+            .as_ref()
+            .and_then(Readiness::upgrade_not_decodable);
+        let served_tip = match upgrade_park {
+            Some(_) => self.capture_served_tip(reads).await?,
+            None => self.served_tip(reads, "get_lightd_info").await?,
+        };
         // Read after the tip: a later view can only carry the same or a newer
         // admitted schedule, and revisions never change activations at or
         // below the tip they were admitted at.
@@ -474,6 +524,9 @@ impl BlockMethods {
             served_tip.times.block_time_unix_seconds,
             served_tip.now_unix_seconds,
         );
+        let estimated_height = upgrade_park.map_or(estimated_height, |park| {
+            estimated_height.max(BlockHeight::new(park.height))
+        });
         Ok(lightd_info(
             &activations,
             tip_height,
@@ -565,6 +618,22 @@ impl BlockMethods {
         reads: &Reads,
         method: &'static str,
     ) -> Result<ServedTip<Reads::View>, Status> {
+        let served_tip = self.capture_served_tip(reads).await?;
+        self.stale_tip_limit.check(
+            method,
+            served_tip.times.aged_from_unix_seconds,
+            served_tip.now_unix_seconds,
+            self.node_tip_witness
+                .vouches_for(served_tip.chain_epoch.visible_tip_height),
+        )?;
+        Ok(served_tip)
+    }
+
+    /// Captures the current view and reads the times of its tip.
+    async fn capture_served_tip<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+    ) -> Result<ServedTip<Reads::View>, Status> {
         let TipCapture {
             view,
             block_time_unix_seconds,
@@ -583,12 +652,6 @@ impl BlockMethods {
         // Sampled after the header read, which can wait for a blocking
         // thread, so the tip's age is the one it has when the call answers.
         let now_unix_seconds = (self.unix_clock)();
-        self.stale_tip_limit.check(
-            method,
-            times.aged_from_unix_seconds,
-            now_unix_seconds,
-            self.node_tip_witness.vouches_for(tip_height),
-        )?;
         Ok(ServedTip {
             view,
             chain_epoch,

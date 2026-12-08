@@ -10,7 +10,7 @@ use zinder_source::ZebraJsonRpcSource;
 
 use crate::{
     CanonicalReader, ForwardedReadKind, ForwardedReadLimit, MinedTransactionDigest, QueryError,
-    node_broadcast::{LightWalletNodeVerification, VerificationTarget},
+    node_broadcast::{LightWalletNodeVerification, ScheduleAgreement, VerificationTarget},
 };
 
 /// Reads mined transaction bytes the store omits from the primary node,
@@ -55,21 +55,22 @@ impl ColdTransactionSource {
             .node
             .verification_view()
             .unwrap_or_else(|| self.node.clone());
-        let verified = match VerificationTarget::from_canonical(reader) {
-            Ok(target) => {
-                self.verification
-                    .verify_schedule_and_capabilities(&self.node, &target)
-                    .await
-                    .is_ok()
-                    && matches!(
-                        self.verification
-                            .holds_block(&probe, target.served_tip())
-                            .await,
-                        Ok(true)
-                    )
-            }
-            Err(_) => false,
-        };
+        let verified =
+            match VerificationTarget::from_canonical(reader, ScheduleAgreement::ServedChain) {
+                Ok(target) => {
+                    self.verification
+                        .verify_schedule_and_capabilities(&self.node, &target)
+                        .await
+                        .is_ok()
+                        && matches!(
+                            self.verification
+                                .holds_block(&probe, target.served_tip())
+                                .await,
+                            Ok(true)
+                        )
+                }
+                Err(_) => false,
+            };
         let archive = verified
             && matches!(
                 zinder_source::NodeSource::fetch_storage_mode(&probe).await,
@@ -121,7 +122,8 @@ impl ColdTransactionSource {
             return Ok(bytes.to_vec());
         }
         let deadline = self.reads.deadline();
-        let target = VerificationTarget::from_canonical(reader).map_err(QueryError::Node)?;
+        let target = VerificationTarget::from_canonical(reader, ScheduleAgreement::ServedChain)
+            .map_err(QueryError::Node)?;
         // The node reports the block that mines the transaction, and the bytes
         // must match the digest the served chain committed, so the reply binds
         // itself to the served view without a separate tip check.

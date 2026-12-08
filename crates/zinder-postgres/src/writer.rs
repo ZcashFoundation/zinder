@@ -27,6 +27,7 @@ use crate::encoding::{
     encode_raw_blob_retention, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32,
     u32_to_i32, u64_to_i64,
 };
+use crate::reader::PostgresWriterUpgradePark;
 use crate::schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, validate_schema_name,
 };
@@ -1193,6 +1194,107 @@ impl PostgresCanonicalWriter {
     /// fence term leaves the current owner's leases intact.
     pub async fn release_lease(self) -> Result<(), PostgresStoreError> {
         release_writer_fence(&self.pool, &self.owner_id, self.lease_term).await
+    }
+
+    /// Returns the upgrade park recorded in the store, whatever lease term
+    /// recorded it, so a writer that takes the fence can confirm or clear a
+    /// predecessor's hold.
+    pub async fn upgrade_park(
+        &self,
+    ) -> Result<Option<PostgresWriterUpgradePark>, PostgresStoreError> {
+        crate::reader::read_writer_upgrade_park(&self.pool, self.pool.schema_name()).await
+    }
+
+    /// Records that this writer holds below `park`, the first block its build
+    /// cannot decode, so that readers report it.
+    ///
+    /// The write runs in one transaction with the writer-fence check, so only
+    /// the writer that holds a live lease records it, and it fails unless it
+    /// wrote the row. The row stays until a writer clears it.
+    pub async fn record_upgrade_park(
+        &self,
+        park: PostgresWriterUpgradePark,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        let term_i64 = u64_to_i64(term, "lease_term")?;
+        self.pool
+            .with_write_transaction("recording the postgres writer upgrade park", move |txn| {
+                Box::pin(async move {
+                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    let written = txn
+                        .execute_typed(
+                            &format!(
+                                "INSERT INTO {schema}.canonical_writer_park
+                                     (id, undecodable_height, consensus_branch_id,
+                                      transaction_version, tip_unconfirmed, lease_term, observed_at)
+                                 VALUES (1, $1, $2, $3, $4, $5, clock_timestamp())
+                                 ON CONFLICT (id) DO UPDATE SET
+                                    undecodable_height = EXCLUDED.undecodable_height,
+                                    consensus_branch_id = EXCLUDED.consensus_branch_id,
+                                    transaction_version = EXCLUDED.transaction_version,
+                                    tip_unconfirmed = EXCLUDED.tip_unconfirmed,
+                                    lease_term = EXCLUDED.lease_term,
+                                    observed_at = EXCLUDED.observed_at"
+                            ),
+                            &[
+                                (&i64::from(park.height.value()), Type::INT8),
+                                (&i64::from(park.consensus_branch_id.value()), Type::INT8),
+                                (&park.transaction_version.map(i64::from), Type::INT8),
+                                (&park.tip_unconfirmed, Type::BOOL),
+                                (&term_i64, Type::INT8),
+                            ],
+                        )
+                        .await
+                        .map_err(|err| {
+                            PostgresStoreError::sql(
+                                "recording the postgres writer upgrade park",
+                                &err,
+                            )
+                        })?;
+                    if written != 1 {
+                        return Err(PostgresStoreError::admission(format!(
+                            "recording the writer upgrade park wrote {written} rows instead of 1"
+                        )));
+                    }
+                    Ok((txn, ()))
+                })
+            })
+            .await
+    }
+
+    /// Removes the upgrade park from the store, whatever lease term recorded
+    /// it, once this writer committed a block at or above it or found that no
+    /// upgrade table activates an undecodable branch at or below it.
+    ///
+    /// When the row records an unconfirmed tip, the follower keeps it until
+    /// the node confirms that tip or the writer replaces it.
+    ///
+    /// The delete runs in one transaction with the writer-fence check, so
+    /// only the writer that holds a live lease clears it.
+    pub async fn clear_upgrade_park(&self) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        self.pool
+            .with_write_transaction("clearing the postgres writer upgrade park", move |txn| {
+                Box::pin(async move {
+                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    txn.execute_typed(
+                        &format!("DELETE FROM {schema}.canonical_writer_park WHERE id = 1"),
+                        &[],
+                    )
+                    .await
+                    .map_err(|err| {
+                        PostgresStoreError::sql("clearing the postgres writer upgrade park", &err)
+                    })?;
+                    Ok((txn, ()))
+                })
+            })
+            .await
     }
 
     /// Monotonically admits a newer `NetworkUpgradeActivations` revision if changed above visible tip.

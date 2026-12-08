@@ -1,4 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
 use secrecy::ExposeSecret as _;
 use tokio_util::sync::CancellationToken;
@@ -596,6 +603,539 @@ fn block_stub(block: &[u8]) -> zinder_testkit::JsonRpcStub {
     let block = serde_json::Value::String(hex::encode(block));
     zinder_testkit::method("getblock")
         .reply_with(move |_| zinder_testkit::RpcReply::result(block.clone()))
+}
+
+/// A PostgreSQL writer whose node schedules a branch this build cannot
+/// decode holds below it and records the hold for readers.
+///
+/// A writer that starts later, in a new lease term, keeps the hold while its
+/// node is unreachable, and a writer whose node no longer schedules the
+/// branch clears it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_holds_at_an_undecodable_upgrade_across_lease_terms() -> eyre::Result<()> {
+    use zinder_core::{BlockHeight, ConsensusBranchId};
+    use zinder_postgres::PostgresWriterUpgradePark;
+    use zinder_runtime::ReadinessCause;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
+    let (fixture, config, reader) =
+        upgrade_hold_fixture(&activations, upgrade_test_node(&activations, Some(2), 2)?).await?;
+    let recorded = Some(PostgresWriterUpgradePark {
+        height: BlockHeight::new(2),
+        consensus_branch_id: ConsensusBranchId::new(UPGRADE_TEST_BRANCH),
+        transaction_version: None,
+        tip_unconfirmed: false,
+    });
+    let stored_park = || async {
+        Ok::<_, eyre::Report>(reader.refresh_snapshot().await?.1.upgrade_not_decodable)
+    };
+
+    let held = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(&fixture, &fixture.nodes, &activations, &held, || async {
+        Ok(stored_park().await?.is_some())
+    })
+    .await?;
+    let report = held.runtime_readiness().report();
+    assert!(matches!(
+        report.cause,
+        ReadinessCause::UpgradeNotDecodable { .. }
+    ));
+    assert!(report.is_ready, "readers keep serving below the held block");
+    assert_eq!(stored_park().await?, recorded);
+
+    let offline = JsonRpcTestServer::start([method("getbestblockheightandhash")
+        .reply_with(|_| RpcReply::error("the node is restarting"))])?;
+    let restarted = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &fixture,
+        &json_rpc_nodes(&offline)?,
+        &activations,
+        &restarted,
+        || async {
+            Ok(matches!(
+                restarted.runtime_readiness().report().cause,
+                ReadinessCause::NodeUnavailable(_)
+            ))
+        },
+    )
+    .await?;
+    assert_eq!(
+        restarted.writer_upgrade_park().map(|park| park.height),
+        Some(2),
+        "a writer in a new lease term keeps the recorded hold through a node outage"
+    );
+    assert_eq!(stored_park().await?, recorded);
+
+    let upgraded = upgrade_test_node(&activations, None, 1)?;
+    let released = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &fixture,
+        &json_rpc_nodes(&upgraded)?,
+        &activations,
+        &released,
+        || async { Ok(stored_park().await?.is_none()) },
+    )
+    .await?;
+    assert_eq!(released.writer_upgrade_park(), None);
+    drop(reader);
+    drop_fixture_schema(&config.pool).await
+}
+
+/// A consensus branch no build knows.
+const UPGRADE_TEST_BRANCH: u32 = 0xFFFF_FFF0;
+
+/// A fixture writing against `server`, a published one-block baseline, and
+/// a reader of its store.
+///
+/// The baseline's tip is the genesis hash, because [`upgrade_test_node`]
+/// serves the genesis block at every height and the writer compares the
+/// block at its tip height with that tip.
+async fn upgrade_hold_fixture(
+    activations: &zinder_core::NetworkUpgradeActivations,
+    server: zinder_testkit::JsonRpcTestServer,
+) -> eyre::Result<(
+    PostgresIngestFixture,
+    zinder_postgres::PostgresWriterConfig,
+    zinder_postgres::PostgresCanonicalReader,
+)> {
+    let network = zinder_core::Network::ZcashRegtest;
+    let fixture = postgres_ingest_fixture(None, "upgrade_hold", CancellationToken::new(), server)?;
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
+    publish_postgres_ingest_test_baseline_at(
+        config.clone(),
+        reorg,
+        activations,
+        network.genesis_hash(),
+    )
+    .await?;
+    let (reader, _, _) =
+        zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
+            config.pool.clone(),
+            Arc::clone(&config.blob_store),
+            network,
+        ))
+        .await?;
+    Ok((fixture, config, reader))
+}
+
+/// A node whose tip is at `tip_height` and that serves the genesis block at
+/// every height, advertising `activations` and, when `unknown_at` is set,
+/// [`UPGRADE_TEST_BRANCH`] activating there.
+fn upgrade_test_node(
+    activations: &zinder_core::NetworkUpgradeActivations,
+    unknown_at: Option<u32>,
+    tip_height: u32,
+) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+    use serde_json::json;
+    use zinder_core::{BlockHeight, ConsensusBranchId, Network};
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let advertised = match unknown_at {
+        Some(height) => activating(
+            activations,
+            ConsensusBranchId::new(UPGRADE_TEST_BRANCH),
+            BlockHeight::new(height),
+        )?,
+        None => activations.clone(),
+    };
+    let tip_hash = if tip_height == 1 {
+        Network::ZcashRegtest.genesis_hash().as_bytes()
+    } else {
+        [7; 32]
+    };
+    let genesis = hex::encode(zinder_testkit::regtest_genesis_block_bytes()?);
+    let blockchain_info = RpcReply::blockchain_info(json!({}), &advertised)?;
+    let tip = json!({"height": tip_height, "hash": tip_hash.to_vec()});
+    JsonRpcTestServer::start([
+        method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
+        method("getbestblockheightandhash").reply_with(move |_| RpcReply::result(tip.clone())),
+        method("getblock")
+            .reply_with(move |_| RpcReply::result(serde_json::Value::String(genesis.clone()))),
+    ])
+}
+
+/// `activations` with `branch_id` activating at `height` after every upgrade
+/// at or below it.
+fn activating(
+    activations: &zinder_core::NetworkUpgradeActivations,
+    branch_id: zinder_core::ConsensusBranchId,
+    height: zinder_core::BlockHeight,
+) -> eyre::Result<zinder_core::NetworkUpgradeActivations> {
+    let mut entries = activations.activations().to_vec();
+    entries.push(zinder_core::NetworkUpgradeActivation {
+        branch_id,
+        activation_height: height,
+        name: zinder_core::wire::encode_branch_id_hex(branch_id),
+    });
+    Ok(zinder_core::NetworkUpgradeActivations::new(
+        activations.network(),
+        entries,
+    )?)
+}
+
+/// A PostgreSQL writer holds below an undefined post-quantum scheme.
+///
+/// The block's version 7 transaction locks a post-quantum output under a
+/// format and scheme this build does not define, where the node activates
+/// NU8, and the writer records the hold for readers.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_holds_below_an_undefined_post_quantum_scheme() -> eyre::Result<()> {
+    use zinder_core::{BlockHeight, ConsensusBranchId};
+    use zinder_postgres::PostgresWriterUpgradePark;
+    use zinder_runtime::ReadinessCause;
+
+    let activations = Arc::new(activating(
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+        ConsensusBranchId::new(NU8_TEST_BRANCH),
+        BlockHeight::new(2),
+    )?);
+    let (fixture, config, reader) =
+        upgrade_hold_fixture(&activations, undefined_scheme_test_node(&activations)?).await?;
+    let stored_park = || async {
+        Ok::<_, eyre::Report>(reader.refresh_snapshot().await?.1.upgrade_not_decodable)
+    };
+
+    let held = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(&fixture, &fixture.nodes, &activations, &held, || async {
+        Ok(stored_park().await?.is_some())
+    })
+    .await?;
+    assert!(matches!(
+        held.runtime_readiness().report().cause,
+        ReadinessCause::UpgradeNotDecodable { .. }
+    ));
+    assert_eq!(
+        stored_park().await?,
+        Some(PostgresWriterUpgradePark {
+            height: BlockHeight::new(2),
+            consensus_branch_id: ConsensusBranchId::new(NU8_TEST_BRANCH),
+            transaction_version: Some(7),
+            tip_unconfirmed: false,
+        })
+    );
+    drop(reader);
+    drop_fixture_schema(&config.pool).await
+}
+
+/// The draft NU8 consensus branch, which this build decodes.
+const NU8_TEST_BRANCH: u32 = 0x42E1_3092;
+
+/// A PostgreSQL writer rechecks a hold that an earlier build recorded on a
+/// branch this build decodes. Readers keep refusing until it confirms or
+/// replaces the stored tip.
+///
+/// The store holds a branch past the held height that the node abandoned
+/// for one forking there. Kept, the recorded hold would bound every
+/// replacement below its height, so the writer would hold forever without
+/// reading the node's block. This writer reads that block instead, refuses
+/// its undefined post-quantum scheme, and records a hold on it with the
+/// visible tip unconfirmed.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -> eyre::Result<()> {
+    use zinder_core::{BlockHash, BlockHeight, BlockId, ConsensusBranchId, Network};
+    use zinder_postgres::PostgresWriterUpgradePark;
+
+    let network = Network::ZcashRegtest;
+    let activations = Arc::new(activating(
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+        ConsensusBranchId::new(NU8_TEST_BRANCH),
+        BlockHeight::new(3),
+    )?);
+    let node = abandoning_test_node(&activations)?;
+    let fixture =
+        postgres_ingest_fixture(None, "recorded_hold", CancellationToken::new(), node.server)?;
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
+    let settled = BlockId::new(BlockHeight::new(1), network.genesis_hash());
+    let chain = [
+        settled,
+        node.common_parent,
+        BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
+    ];
+    publish_postgres_ingest_test_chain(config.clone(), reorg, &activations, &chain, settled)
+        .await?;
+    let recorded = PostgresWriterUpgradePark {
+        height: BlockHeight::new(3),
+        consensus_branch_id: ConsensusBranchId::new(NU8_TEST_BRANCH),
+        transaction_version: None,
+        tip_unconfirmed: true,
+    };
+    record_earlier_writer_hold(config.clone(), reorg, &activations, recorded).await?;
+    let (reader, _, _) =
+        zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
+            config.pool.clone(),
+            Arc::clone(&config.blob_store),
+            network,
+        ))
+        .await?;
+    let refused_on_node_branch = Some(PostgresWriterUpgradePark {
+        height: BlockHeight::new(3),
+        consensus_branch_id: ConsensusBranchId::new(NU8_TEST_BRANCH),
+        transaction_version: Some(7),
+        tip_unconfirmed: true,
+    });
+
+    let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    let checked_paused_writer = AtomicBool::new(false);
+    run_until(
+        &fixture,
+        &fixture.nodes,
+        &activations,
+        &readiness,
+        || async {
+            if !node.tip_read_started.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let (_, status) = reader.refresh_snapshot().await?;
+            if !checked_paused_writer.swap(true, Ordering::AcqRel) {
+                node.resume_tip_read.send(())?;
+                eyre::ensure!(status.lease_active && status.fence.visible_tip() == chain[2]);
+                eyre::ensure!(
+                    status.upgrade_not_decodable == Some(recorded),
+                    "reader lost the durable tip refusal before confirmation"
+                );
+            }
+            Ok(status.upgrade_not_decodable == refused_on_node_branch)
+        },
+    )
+    .await?;
+    assert_eq!(
+        readiness
+            .writer_upgrade_park()
+            .and_then(|park| park.transaction_version),
+        Some(7)
+    );
+    drop(reader);
+    drop_fixture_schema(&config.pool).await
+}
+
+async fn record_earlier_writer_hold(
+    mut config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    hold: zinder_postgres::PostgresWriterUpgradePark,
+) -> eyre::Result<()> {
+    config.owner_id = "earlier-build".to_owned();
+    let writer = zinder_postgres::PostgresCanonicalWriter::open_ready(
+        config,
+        activations.network(),
+        zinder_store::RawBlobRetention::None,
+        reorg,
+        activations,
+    )
+    .await?;
+    writer.record_upgrade_park(hold).await?;
+    writer.release_lease().await?;
+    Ok(())
+}
+
+/// A node whose branch forks above the block at height 2 it shares with the
+/// store, and whose tip block at height 3 locks a coin under an undefined
+/// post-quantum scheme.
+struct AbandoningTestNode {
+    server: zinder_testkit::JsonRpcTestServer,
+    /// The node's block at height 2, which the store also holds.
+    common_parent: zinder_core::BlockId,
+    tip_read_started: Arc<AtomicBool>,
+    resume_tip_read: mpsc::Sender<()>,
+}
+
+fn abandoning_test_node(
+    activations: &zinder_core::NetworkUpgradeActivations,
+) -> eyre::Result<AbandoningTestNode> {
+    use serde_json::{Value, json};
+    use zebra_chain::serialization::ZcashSerialize as _;
+    use zinder_core::{
+        BlockHash, BlockHeight, BlockId, CommitmentTreeFrontier, Network, ShieldedProtocol,
+        wire::encode_rpc_block_hash_hex,
+    };
+    use zinder_testkit::{JsonRpcTestServer, Nu8RegtestChain, RpcReply, method};
+
+    let genesis_hash = Network::ZcashRegtest.genesis_hash();
+    let parent_block = block_on(genesis_hash.as_bytes());
+    let common_parent = BlockId::new(
+        BlockHeight::new(2),
+        BlockHash::from_bytes(parent_block.hash().0),
+    );
+    let tip_block = block_on(common_parent.hash.as_bytes());
+    let mut tip_bytes = tip_block.header.zcash_serialize_to_vec()?;
+    tip_bytes.push(1);
+    tip_bytes.extend(Nu8RegtestChain::load()?.with_post_quantum_output_pair(0, 2)?);
+    let tip = BlockId::new(
+        BlockHeight::new(3),
+        BlockHash::from_bytes(tip_block.hash().0),
+    );
+    let genesis = Value::String(hex::encode(zinder_testkit::regtest_genesis_block_bytes()?));
+    let parent = Value::String(hex::encode(parent_block.zcash_serialize_to_vec()?));
+    let tip_hex = Value::String(hex::encode(tip_bytes));
+    let genesis_keys = ["1".to_owned(), encode_rpc_block_hash_hex(genesis_hash)];
+    let parent_keys = [
+        "2".to_owned(),
+        encode_rpc_block_hash_hex(common_parent.hash),
+    ];
+    let tip_keys = ["3".to_owned(), encode_rpc_block_hash_hex(tip.hash)];
+    let tip_read_started = Arc::new(AtomicBool::new(false));
+    let notify_tip_read = Arc::clone(&tip_read_started);
+    let (resume_tip_read, resumed) = mpsc::channel();
+    let wait_once = parking_lot::Mutex::new(Some(resumed));
+    let blockchain_info = RpcReply::blockchain_info(json!({}), activations)?;
+    let empty_tree = |protocol| {
+        let frontier = CommitmentTreeFrontier::empty(protocol);
+        json!({"commitments": {
+            "finalRoot": hex::encode(frontier.final_root().as_bytes()),
+            "finalState": hex::encode(frontier.final_state_bytes()),
+        }})
+    };
+    let tree_state = json!({
+        "height": tip.height.value(),
+        "hash": encode_rpc_block_hash_hex(tip.hash),
+        "time": tip_block.header.time.timestamp(),
+        "sapling": empty_tree(ShieldedProtocol::Sapling),
+        "orchard": empty_tree(ShieldedProtocol::Orchard),
+        "ironwood": {"commitments": {}},
+    });
+    let server = JsonRpcTestServer::start([
+        method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
+        tip_stub(tip),
+        method("z_gettreestate").reply_with(move |_| RpcReply::result(tree_state.clone())),
+        method("getblock").reply_with(move |params| {
+            let key = params.get(0).and_then(Value::as_str).unwrap_or_default();
+            if tip_keys.iter().any(|known| known == key)
+                && let Some(resumed) = wait_once.lock().take()
+            {
+                notify_tip_read.store(true, Ordering::Release);
+                if resumed.recv_timeout(Duration::from_secs(8)).is_err() {
+                    return RpcReply::error("fixture did not resume the tip block read");
+                }
+            }
+            RpcReply::result(if genesis_keys.iter().any(|known| known == key) {
+                genesis.clone()
+            } else if parent_keys.iter().any(|known| known == key) {
+                parent.clone()
+            } else {
+                tip_hex.clone()
+            })
+        }),
+    ])?;
+    Ok(AbandoningTestNode {
+        server,
+        common_parent,
+        tip_read_started,
+        resume_tip_read,
+    })
+}
+
+/// A node whose tip block locks a coin under an undefined post-quantum scheme.
+///
+/// It advertises `activations`, serves the genesis block at height 1, and
+/// at its tip at height 2 serves a block on it whose only transaction locks
+/// a post-quantum output under format 0, scheme 2, which no build defines.
+/// The writer reads the tip's tree state before it decodes the block, so
+/// the tree state of empty pools serves.
+fn undefined_scheme_test_node(
+    activations: &zinder_core::NetworkUpgradeActivations,
+) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+    use serde_json::{Value, json};
+    use zebra_chain::serialization::ZcashSerialize as _;
+    use zinder_core::{
+        BlockHash, BlockHeight, BlockId, CommitmentTreeFrontier, Network, ShieldedProtocol,
+        wire::encode_rpc_block_hash_hex,
+    };
+    use zinder_testkit::{JsonRpcTestServer, Nu8RegtestChain, RpcReply, method};
+
+    let genesis_hash = Network::ZcashRegtest.genesis_hash();
+    let held_block = block_on(genesis_hash.as_bytes());
+    let mut held_bytes = held_block.header.zcash_serialize_to_vec()?;
+    held_bytes.push(1);
+    held_bytes.extend(Nu8RegtestChain::load()?.with_post_quantum_output_pair(0, 2)?);
+    let tip = BlockId::new(
+        BlockHeight::new(2),
+        BlockHash::from_bytes(held_block.hash().0),
+    );
+    let genesis = Value::String(hex::encode(zinder_testkit::regtest_genesis_block_bytes()?));
+    let held = Value::String(hex::encode(held_bytes));
+    let genesis_keys = ["1".to_owned(), encode_rpc_block_hash_hex(genesis_hash)];
+    let blockchain_info = RpcReply::blockchain_info(json!({}), activations)?;
+    let empty_tree = |protocol| {
+        let frontier = CommitmentTreeFrontier::empty(protocol);
+        json!({"commitments": {
+            "finalRoot": hex::encode(frontier.final_root().as_bytes()),
+            "finalState": hex::encode(frontier.final_state_bytes()),
+        }})
+    };
+    let tree_state = json!({
+        "height": tip.height.value(),
+        "hash": encode_rpc_block_hash_hex(tip.hash),
+        "time": held_block.header.time.timestamp(),
+        "sapling": empty_tree(ShieldedProtocol::Sapling),
+        "orchard": empty_tree(ShieldedProtocol::Orchard),
+        "ironwood": {"commitments": {}},
+    });
+    JsonRpcTestServer::start([
+        method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
+        tip_stub(tip),
+        method("z_gettreestate").reply_with(move |_| RpcReply::result(tree_state.clone())),
+        method("getblock").reply_with(move |params| {
+            let key = params.get(0).and_then(Value::as_str).unwrap_or_default();
+            RpcReply::result(
+                if genesis_keys.iter().any(|genesis_key| genesis_key == key) {
+                    genesis.clone()
+                } else {
+                    held.clone()
+                },
+            )
+        }),
+    ])
+}
+
+/// Runs the fixture's writer against `nodes` until `reached` holds, then
+/// stops it.
+async fn run_until<Check, Checked>(
+    fixture: &PostgresIngestFixture,
+    nodes: &zinder_source::NodeSet<super::IngestNodeEndpoint>,
+    activations: &Arc<zinder_core::NetworkUpgradeActivations>,
+    readiness: &ComposedReadiness,
+    reached: Check,
+) -> eyre::Result<()>
+where
+    Check: Fn() -> Checked + Sync,
+    Checked: std::future::Future<Output = eyre::Result<bool>> + Send,
+{
+    let cancel = CancellationToken::new();
+    let observe = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let outcome = loop {
+            match reached().await {
+                Ok(true) => break Ok(()),
+                Ok(false) if tokio::time::Instant::now() < deadline => {}
+                Ok(false) => {
+                    break Err(eyre::eyre!(
+                        "the writer never reached the awaited state; readiness {:?}",
+                        readiness.runtime_readiness().report().cause
+                    ));
+                }
+                Err(error) => break Err(error),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        cancel.cancel();
+        outcome
+    };
+    let (observed, ran) = tokio::join!(
+        observe,
+        Box::pin(fixture.run_with(nodes, Arc::clone(activations), (readiness, &cancel))),
+    );
+    ran?;
+    observed
 }
 
 async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {

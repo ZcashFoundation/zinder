@@ -734,7 +734,7 @@
             "uid": "zinder-prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(zinder_readiness_state{cause!~\"^(ready|cursor_at_risk|serving_pair_stale)$\"})",
+          "expr": "sum(zinder_readiness_state{cause!~\"^(ready|cursor_at_risk|serving_pair_stale|upgrade_not_decodable)$\"})",
           "legendFormat": "traffic-blocking services",
           "range": true,
           "refId": "A"
@@ -815,8 +815,8 @@
             "uid": "zinder-prometheus"
           },
           "editorMode": "code",
-          "expr": "min_over_time(zinder_readiness_state{service=~\"zinder-query|zinder-compat-lightwalletd\", cause=\"ready\"}[5m])",
-          "legendFormat": "{{service}} wallet-serving pair ready",
+          "expr": "min_over_time((sum without (cause) (zinder_readiness_state{service=~\"zinder-query|zinder-compat-lightwalletd\", cause=~\"^(ready|cursor_at_risk|serving_pair_stale|upgrade_not_decodable)$\"}))[5m:])",
+          "legendFormat": "{{service}} {{instance}} wallet-serving pair admits traffic",
           "range": true,
           "refId": "C"
         }
@@ -2515,6 +2515,72 @@
       "title": "Tree-State Integrity Mismatches",
       "type": "stat",
       "description": "Any non-zero value indicates canonical store damage; rebuild the canonical store."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zinder-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 94
+      },
+      "id": 27,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "zinder-prometheus"
+          },
+          "editorMode": "code",
+          "expr": "max by (service) (zinder_readiness_upgrade_not_decodable_height)",
+          "legendFormat": "{{service}} held below",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Upgrade Not Decodable",
+      "type": "stat",
+      "description": "Height of the first block the canonical writer cannot decode while it holds below a network upgrade this release does not support; 0 when no service reports the hold."
     }
   ],
   "refresh": "5s",

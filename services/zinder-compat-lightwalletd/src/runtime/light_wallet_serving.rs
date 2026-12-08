@@ -230,7 +230,8 @@ impl LightWalletPublisher {
                 .with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
         let resources = SharedSecondaryResources::new(config.resource_budget);
         let mut writer_attestation =
-            WriterAttestation::new(config.network, config.staleness_ceiling);
+            WriterAttestation::new(config.network, config.staleness_ceiling)
+                .publishing_upgrade_park_to(readiness.dependencies().canonical_admission().clone());
         let (candidate, attesting_status) = converge_candidate(
             &mut writer_status,
             &config,

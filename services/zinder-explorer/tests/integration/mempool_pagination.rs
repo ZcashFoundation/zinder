@@ -13,6 +13,7 @@ use eyre::{Result, eyre};
 use prost::Message as _;
 use tokio::{net::TcpListener, sync::Mutex};
 use tokio_stream::wrappers::TcpListenerStream;
+use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status, transport::Channel};
 use tonic_types::StatusExt as _;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
@@ -31,11 +32,11 @@ use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
     v1::{
         explorer::{
-            BlockSummary, BlockSummaryRecord, MempoolActivityRequest, MempoolSnapshotRequest,
-            MempoolSummaryRequest, OverviewSnapshotRequest, RecentTransactionsRequest,
-            explorer_query_client::ExplorerQueryClient,
+            BlockSummariesInRangeRequest, BlockSummary, BlockSummaryRecord, MempoolActivityRequest,
+            MempoolSnapshotRequest, MempoolSummaryRequest, OverviewSnapshotRequest,
+            RecentTransactionsRequest, explorer_query_client::ExplorerQueryClient,
         },
-        ops::ErrorReason,
+        ops::{ErrorReason, UpgradeNotDecodableDetail},
         wallet::{
             self, ChainValuePoolsAtTipRequest, ChainValuePoolsAtTipResponse,
             MempoolSnapshotRequest as WalletMempoolSnapshotRequest,
@@ -44,6 +45,9 @@ use zinder_proto::{
             wallet_query_server::{WalletQuery, WalletQueryServer},
         },
     },
+};
+use zinder_runtime::{
+    ComposedReadiness, Readiness, ReadinessCause, ReadinessState, not_ready_status,
 };
 use zinder_source::decode::decode_transaction;
 use zinder_testkit::ChainFixture;
@@ -593,6 +597,9 @@ pub(super) struct ScriptedWalletQuery {
     reported_tip: wallet::BlockTip,
     /// Whether a `VisibleTipBlock` pinned to an epoch never answers.
     stalls_epoch_pins: bool,
+    /// The block the canonical writer behind this wallet plane cannot
+    /// decode, so its tip answers refuse.
+    holds_at: Option<UpgradeNotDecodableDetail>,
 }
 
 impl ScriptedWalletQuery {
@@ -607,6 +614,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 
@@ -623,6 +631,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 
@@ -636,6 +645,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 
@@ -653,6 +663,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 
@@ -663,6 +674,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 
@@ -673,6 +685,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 
@@ -694,6 +707,21 @@ impl ScriptedWalletQuery {
     fn stalling_epoch_pins(mut self) -> Self {
         self.stalls_epoch_pins = true;
         self
+    }
+
+    /// Refuses every tip answer, as a wallet plane whose canonical writer
+    /// holds below `park` does, and serves the rest of its chain view.
+    fn holding_at(mut self, park: UpgradeNotDecodableDetail) -> Self {
+        self.holds_at = Some(park);
+        self
+    }
+
+    fn refuse_while_held(&self) -> Result<(), Status> {
+        self.holds_at.map_or(Ok(()), |park| {
+            Err(not_ready_status(&ReadinessCause::upgrade_not_decodable(
+                park,
+            )))
+        })
     }
 
     fn run_hook(&self, method: &'static str) -> Result<(), Status> {
@@ -724,6 +752,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 
@@ -734,6 +763,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 }
@@ -797,19 +827,35 @@ impl WalletQuery for ScriptedWalletQuery {
         &self,
         _request: Request<wallet::SettledTipBlockRequest>,
     ) -> Result<Response<wallet::SettledTipBlockResponse>, Status> {
-        unused_wallet_method()
+        if self.holds_at.is_none() {
+            return unused_wallet_method();
+        }
+        Ok(Response::new(wallet::SettledTipBlockResponse {
+            chain_view: Some(test_chain_view(1)),
+            settled_tip_block: Some(wallet::BlockId {
+                height: test_block_tip().height,
+                block_hash: test_block_tip().hash,
+            }),
+        }))
     }
 
     async fn block_id_by_selector(
         &self,
         request: Request<wallet::BlockSelectorRequest>,
     ) -> Result<Response<wallet::BlockIdResponse>, Status> {
-        let Some(wallet::block_selector::Selector::Height(height)) = request
+        let height = match request
             .into_inner()
             .selector
             .and_then(|selector| selector.selector)
-        else {
-            return unused_wallet_method();
+        {
+            Some(wallet::block_selector::Selector::Height(height)) => height,
+            Some(wallet::block_selector::Selector::Hash(hash)) if hash == test_block_tip().hash => {
+                test_block_tip().height
+            }
+            Some(wallet::block_selector::Selector::Hash(_)) => {
+                return Err(Status::not_found("no block with that hash"));
+            }
+            _ => return unused_wallet_method(),
         };
         let block_hash = if height == self.reported_tip.height {
             self.reported_tip.hash.clone()
@@ -863,6 +909,9 @@ impl WalletQuery for ScriptedWalletQuery {
         &self,
         _request: Request<wallet::TransactionRequest>,
     ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
+        // No transaction is mined here, so a held wallet plane refuses the
+        // mempool fallback of every lookup.
+        self.refuse_while_held()?;
         unused_wallet_method()
     }
 
@@ -950,6 +999,9 @@ impl WalletQuery for ScriptedWalletQuery {
     ) -> Result<Response<VisibleTipBlockResponse>, Status> {
         self.run_hook("VisibleTipBlock")?;
         let at_epoch_id = request.into_inner().at_epoch_id;
+        if at_epoch_id.is_none() {
+            self.refuse_while_held()?;
+        }
         if at_epoch_id.is_some() && self.stalls_epoch_pins {
             std::future::pending::<()>().await;
         }
@@ -977,6 +1029,7 @@ impl WalletQuery for ScriptedWalletQuery {
         &self,
         _request: Request<ChainValuePoolsAtTipRequest>,
     ) -> Result<Response<ChainValuePoolsAtTipResponse>, Status> {
+        self.refuse_while_held()?;
         Ok(Response::new(ChainValuePoolsAtTipResponse {
             chain_view: Some(test_chain_view(1)),
             pools: Vec::new(),
@@ -990,6 +1043,7 @@ impl WalletQuery for ScriptedWalletQuery {
     ) -> Result<Response<WalletMempoolSnapshotResponse>, Status> {
         let inner = request.into_inner();
         self.run_hook("MempoolSnapshot")?;
+        self.refuse_while_held()?;
         self.recorded_max_entries
             .lock()
             .await
@@ -1460,6 +1514,126 @@ async fn a_stalled_view_read_during_search_serves_the_candidates() -> Result<()>
         .and_then(|freshness| freshness.chain_view)
         .and_then(|chain_view| chain_view.indexed_tip);
     assert_eq!(indexed_tip, None, "the views' parts are withheld");
+    Ok(())
+}
+
+const HELD_AT: UpgradeNotDecodableDetail = UpgradeNotDecodableDetail {
+    height: 2,
+    consensus_branch_id: 0x42e1_3092,
+    transaction_version: Some(7),
+};
+
+/// The Explorer serves the held chain view while the wallet plane's writer
+/// holds at an upgrade.
+///
+/// Reads that select data, pinned or not, serve from the held chain view,
+/// and answers that report the tip or the mempool return the wallet plane's
+/// refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_wallet_plane_refuses_explorer_tip_answers_and_serves_its_chain_view() -> Result<()>
+{
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .holding_at(HELD_AT);
+    let (mut client, guard) = spawn_explorer_over_scripted_wallet(wallet).await?;
+
+    for at_epoch_id in [None, Some(1)] {
+        let summaries = client
+            .block_summaries_in_range(BlockSummariesInRangeRequest {
+                start_height: 1,
+                end_height: 1,
+                at_epoch_id,
+            })
+            .await
+            .map_err(|status| eyre!("block summaries at {at_epoch_id:?} refused: {status:?}"))?
+            .into_inner();
+        assert_eq!(summaries.summaries.len(), 1, "{summaries:?}");
+    }
+    for query in ["1".to_owned(), test_block_tip().hash] {
+        let search = client
+            .search(zinder_proto::v1::explorer::SearchRequest {
+                query: query.clone(),
+            })
+            .await
+            .map_err(|status| eyre!("search {query} refused: {status:?}"))?
+            .into_inner();
+        assert_eq!(search.candidates.len(), 1, "{search:?}");
+    }
+
+    assert_held_refusal(
+        client
+            .search(zinder_proto::v1::explorer::SearchRequest {
+                query: "22".repeat(32),
+            })
+            .await
+            .map(drop),
+    )?;
+    assert_held_refusal(
+        client
+            .overview_snapshot(OverviewSnapshotRequest {
+                recent_blocks_limit: 0,
+                recent_transactions_limit: 0,
+                mempool_window_seconds: 0,
+                fee_summary_block_count: 0,
+            })
+            .await
+            .map(drop),
+    )?;
+    assert_held_refusal(
+        client
+            .mempool_summary(MempoolSummaryRequest::default())
+            .await
+            .map(drop),
+    )?;
+
+    assert_follower_records_the_hold(guard.wallet_addr).await?;
+    guard.shutdown().await;
+    Ok(())
+}
+
+/// The `RocksDB` Explorer's follower records the wallet plane's hold, with
+/// the refused transaction version, on the Explorer's readiness, which keeps
+/// admitting traffic.
+async fn assert_follower_records_the_hold(wallet_addr: SocketAddr) -> Result<()> {
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    composed.publish_admission(ReadinessState::ready(None));
+    let stopping = CancellationToken::new();
+    let follower = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_wallet_query_endpoint(format!("http://{wallet_addr}"))
+    .spawn_wallet_upgrade_hold_follower(composed.clone(), stopping.clone())
+    .ok_or_else(|| eyre!("the follower needs the WalletQuery endpoint"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while composed.writer_upgrade_park().is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stopping.cancel();
+    follower.await?;
+    let report = readiness.report();
+    assert_eq!(report.cause, ReadinessCause::upgrade_not_decodable(HELD_AT));
+    assert_eq!(report.upgrade_hold, Some(HELD_AT));
+    assert!(report.is_ready);
+    let rendered = serde_json::to_value(&report)?;
+    assert_eq!(
+        rendered["upgrade_hold"]["transaction_version"],
+        serde_json::json!(7)
+    );
+    Ok(())
+}
+
+fn assert_held_refusal(answer: std::result::Result<(), Status>) -> Result<()> {
+    let Err(refusal) = answer else {
+        return Err(eyre!(
+            "the Explorer answered a tip read while the writer holds"
+        ));
+    };
+    assert_eq!(refusal.code(), Code::Unavailable, "{refusal:?}");
+    assert_eq!(
+        zinder_proto::wire::upgrade_not_decodable_refusal(&refusal),
+        Some(HELD_AT),
+        "{refusal:?}"
+    );
     Ok(())
 }
 
@@ -1995,6 +2169,7 @@ async fn history_recorded_at_an_expired_epoch_is_not_advertised() -> Result<()> 
 
 struct RunningServers {
     _tempdir: tempfile::TempDir,
+    wallet_addr: SocketAddr,
     explorer_handle: tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
     wallet_handle: tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
 }
@@ -2073,6 +2248,7 @@ async fn spawn_explorer_on(
         ExplorerQueryClient::new(channel),
         RunningServers {
             _tempdir: tempdir,
+            wallet_addr,
             explorer_handle,
             wallet_handle,
         },

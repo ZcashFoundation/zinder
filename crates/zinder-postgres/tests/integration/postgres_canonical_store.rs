@@ -13,17 +13,18 @@ use zinder_core::{
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
     ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
     CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend, CompactTransaction,
-    CompactTransactionData, LockTime, MempoolEntry, MempoolEvictionReason, MempoolObservation,
-    Network, NetworkUpgradeActivations, PrivacyShape, RawTransactionBytes, SerializedBytesDigest,
-    ShieldedProtocol, StandardFee, TransactionBlobArtifact, TransactionComponentCounts,
-    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-    TransactionVersion, UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
+    CompactTransactionData, ConsensusBranchId, LockTime, MempoolEntry, MempoolEvictionReason,
+    MempoolObservation, Network, NetworkUpgradeActivations, PrivacyShape, RawTransactionBytes,
+    SerializedBytesDigest, ShieldedProtocol, StandardFee, TransactionBlobArtifact,
+    TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionLocation,
+    TransactionPublicFacts, TransactionVersion, UnixTimestampMillis, UnsupportedSection,
+    encode_canonical_block_replay,
 };
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
     PostgresCanonicalReader, PostgresCanonicalWriter, PostgresMempoolDelta,
     PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
-    PostgresStoreError, PostgresWriterConfig, probe_ready_store,
+    PostgresStoreError, PostgresWriterConfig, PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_proto::wire::decode_projected_block_nullifiers;
 use zinder_segment_store::{
@@ -115,6 +116,19 @@ impl PostgresTestEnv {
             min_reorg_window_blocks: 1,
             index_cache_entries: 64,
         }
+    }
+
+    /// Returns the direct `PostgreSQL` URL with `statement_timeout` set for
+    /// every session, as a role or database setting sets it.
+    ///
+    /// A transaction-mode pooler refuses the startup option, so both pools
+    /// that use it connect directly.
+    fn backend_statement_timeout_url(&self, timeout_ms: u32) -> SecretString {
+        let url = self.write_url.expose_secret();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        SecretString::from(format!(
+            "{url}{separator}options=-c%20statement_timeout%3D{timeout_ms}"
+        ))
     }
 
     async fn count_query(&self, sql_suffix: &str) -> Result<i64> {
@@ -1428,6 +1442,170 @@ async fn releasing_writer_leases_allows_immediate_takeover_and_ignores_stale_ter
     let successor = open("successor").await?;
     assert!(successor.lease_term() > term);
     let _mempool = successor.open_mempool_writer().await?;
+    env.cleanup().await
+}
+
+/// Readers report a writer's upgrade park until a writer clears it.
+///
+/// The park outlives the lease term that recorded it, and a writer that lost
+/// its lease can neither record nor clear it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_upgrade_park_outlives_the_lease_term_that_recorded_it() -> Result<()> {
+    let env = PostgresTestEnv::setup("upgrade_park").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let lease_ttl = Duration::from_secs(1);
+    // Reopening under the same owner with a short lease takes a new term.
+    drop(build_fee_test_writer(&env).await?);
+    let writer = PostgresCanonicalWriter::open_ready(
+        env.writer_config("fee-test", 2, lease_ttl),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    let (reader, _, opened) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    assert_eq!(opened.upgrade_not_decodable, None);
+    assert_eq!(writer.upgrade_park().await?, None);
+
+    let park = PostgresWriterUpgradePark {
+        height: BlockHeight::new(3),
+        consensus_branch_id: ConsensusBranchId::new(0xFFFF_FFF0),
+        transaction_version: Some(7),
+        tip_unconfirmed: false,
+    };
+    writer.record_upgrade_park(park).await?;
+    let (_, held) = reader.refresh_snapshot().await?;
+    assert_eq!(held.upgrade_not_decodable, Some(park));
+    let (_, _, reopened) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    assert_eq!(reopened.upgrade_not_decodable, Some(park));
+
+    writer.clear_upgrade_park().await?;
+    let (_, cleared) = reader.refresh_snapshot().await?;
+    assert_eq!(cleared.upgrade_not_decodable, None);
+
+    // A successor writer, such as a restart of the held release, finds the
+    // park its predecessor recorded, and readers keep reporting it.
+    let unconfirmed = PostgresWriterUpgradePark {
+        tip_unconfirmed: true,
+        ..park
+    };
+    writer.record_upgrade_park(unconfirmed).await?;
+    tokio::time::sleep(lease_ttl + Duration::from_millis(300)).await;
+    let successor = PostgresCanonicalWriter::open_ready(
+        env.writer_config("successor", 2, Duration::from_secs(60)),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    assert_eq!(successor.upgrade_park().await?, Some(unconfirmed));
+    let (_, after_takeover) = reader.refresh_snapshot().await?;
+    assert_eq!(after_takeover.lease_term, Some(successor.lease_term()));
+    assert_eq!(after_takeover.upgrade_not_decodable, Some(unconfirmed));
+
+    // The predecessor no longer holds the fence, so its writes fail rather
+    // than pass for recorded, and the park stays as the successor left it.
+    assert!(matches!(
+        writer.record_upgrade_park(park).await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    assert!(matches!(
+        writer.clear_upgrade_park().await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    let (_, after_stale_writes) = reader.refresh_snapshot().await?;
+    assert_eq!(after_stale_writes.upgrade_not_decodable, Some(unconfirmed));
+
+    successor.clear_upgrade_park().await?;
+    let (_, after_successor_clear) = reader.refresh_snapshot().await?;
+    assert_eq!(after_successor_clear.upgrade_not_decodable, None);
+    env.cleanup().await
+}
+
+/// Readers and writers read the upgrade park when the backend
+/// `statement_timeout` lies inside the read budget, with or without a park.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_upgrade_park_reads_under_a_backend_statement_timeout() -> Result<()> {
+    let env = PostgresTestEnv::setup("upgrade_park_timeout").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let timeout_url = env.backend_statement_timeout_url(5_000);
+    let mut writer_config = env.writer_config("fee-test", 2, Duration::from_secs(60));
+    writer_config.pool.database_url = timeout_url.clone();
+    let writer = build_fee_test_writer_with_config(writer_config).await?;
+    let mut reader_config = env.reader_config(activations.network(), false);
+    reader_config.pool.database_url = timeout_url;
+    let (reader, _, opened) = PostgresCanonicalReader::open(reader_config).await?;
+    assert_eq!(opened.upgrade_not_decodable, None);
+    assert_eq!(writer.upgrade_park().await?, None);
+    let (_, refreshed) = reader.refresh_snapshot().await?;
+    assert_eq!(refreshed.upgrade_not_decodable, None);
+
+    let park = PostgresWriterUpgradePark {
+        height: BlockHeight::new(3),
+        consensus_branch_id: ConsensusBranchId::new(0xFFFF_FFF0),
+        transaction_version: None,
+        tip_unconfirmed: true,
+    };
+    writer.record_upgrade_park(park).await?;
+    assert_eq!(writer.upgrade_park().await?, Some(park));
+    let (_, held) = reader.refresh_snapshot().await?;
+    assert_eq!(held.upgrade_not_decodable, Some(park));
+    env.cleanup().await
+}
+
+/// The writer park table is part of the schema: a reader of a store without
+/// it fails instead of reporting no hold, and a writer refuses to open it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_store_without_the_upgrade_park_table_is_refused() -> Result<()> {
+    let env = PostgresTestEnv::setup("upgrade_park_table").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let writer = build_fee_test_writer(&env).await?;
+    let (reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "DROP TABLE {}.canonical_writer_park",
+            env.schema_name
+        ))
+        .await?;
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::Sql { code: Some(code), .. }) if code == "42P01"
+    ));
+    assert!(
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false))
+            .await
+            .is_err()
+    );
+    drop(writer);
+    let refusal = PostgresCanonicalWriter::open_ready(
+        env.writer_config("fee-test", 2, Duration::from_secs(60)),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await
+    .err()
+    .ok_or_else(|| eyre!("a writer opened a store without the park table"))?;
+    assert!(
+        matches!(
+            &refusal,
+            PostgresStoreError::AdmissionRefused { reason } if reason.contains("canonical_writer_park")
+        ),
+        "{refusal}"
+    );
+    driver.abort();
     env.cleanup().await
 }
 

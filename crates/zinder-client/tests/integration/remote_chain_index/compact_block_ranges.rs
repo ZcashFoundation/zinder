@@ -27,7 +27,7 @@ use tonic::{
 use zinder_client::{
     BOUNDED_RANGE_MAX_BLOCKS, BlockHeight, BlockHeightRange, ChainEpochId, ChainIndex,
     CompactBlockSyncCheckpoint, CompactRangeQuery, IndexerError, Network, RemoteChainIndex,
-    RemoteOpenOptions, SyncedCompactBlock,
+    RemoteOpenOptions, RetryPolicy, SyncedCompactBlock,
 };
 use zinder_proto::{
     capabilities::{
@@ -1614,17 +1614,28 @@ async fn compact_block_sync_can_reopen_after_a_disconnect_before_the_header() ->
 
 #[tokio::test]
 async fn compact_block_sync_obeys_retry_refusal_after_a_block() -> Result<()> {
-    assert_compact_block_sync_does_not_reopen(tonic::Code::Unavailable, Some("-1")).await
+    assert_compact_block_sync_does_not_reopen(
+        tonic::Code::Unavailable,
+        Some("-1"),
+        RetryPolicy::OperatorActionRequired,
+    )
+    .await
 }
 
 #[tokio::test]
 async fn compact_block_sync_does_not_retry_untyped_cancellation() -> Result<()> {
-    assert_compact_block_sync_does_not_reopen(tonic::Code::Cancelled, None).await
+    assert_compact_block_sync_does_not_reopen(
+        tonic::Code::Cancelled,
+        None,
+        RetryPolicy::RetryWithBackoff,
+    )
+    .await
 }
 
 async fn assert_compact_block_sync_does_not_reopen(
     code: tonic::Code,
     pushback: Option<&'static str>,
+    cause_retry_policy: RetryPolicy,
 ) -> Result<()> {
     let (index, mut requests) = RangeEndpoint::spawn(
         true,
@@ -1635,15 +1646,18 @@ async fn assert_compact_block_sync_does_not_reopen(
     let mut sync = index.sync_compact_blocks(range, None);
     let block = sync.try_next().await?.ok_or_eyre("first block missing")?;
     assert_eq!(block.block.height().value(), 1);
+    let Some(Err(IndexerError::CompactRangeInterrupted { cause, .. })) = sync.next().await else {
+        eyre::bail!("{code:?} should stop the sync");
+    };
     assert!(
         matches!(
-            sync.next().await,
-            Some(Err(IndexerError::CompactRangeInterrupted { cause, .. }))
-                if matches!(cause.as_ref(), IndexerError::ServiceUnavailable { reason }
-                if reason == "missing zinder.dev ErrorInfo: bounded request refused")
+            cause.as_ref(),
+            IndexerError::ServiceUnavailable { reason } | IndexerError::FailedPrecondition { reason }
+                if reason == "missing zinder.dev ErrorInfo: bounded request refused"
         ),
-        "{code:?} should stop the sync"
+        "{cause:?}"
     );
+    assert_eq!(cause.retry_policy(), cause_retry_policy);
     assert!(sync.next().await.is_none());
     assert_eq!(recorded(&mut requests), [(1, RANGE_END, Some(EPOCH_ID))]);
     Ok(())

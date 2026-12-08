@@ -38,7 +38,7 @@ carries a `BroadcastRejectionReason` verdict instead, as
 
 ## Retry pushback
 
-Zinder sends `grpc-retry-pushback-ms` as trailing metadata, including on trailers-only responses, when it refuses a call for admission, overload, readiness, or a lost tree-state pin. Wallet listener range admission uses a fixed delay of 250 milliseconds, and forwarded transparent UTXO and balance reads use 1,000 milliseconds for `SERVED_TIP_MISMATCH`. Other retryable refusals with pushback use a delay selected from 500 to 1,500 milliseconds. A value of `-1` stops automatic retries on the current call. Examples include a schema mismatch and a [projector parked at its wallet transition limit](readiness.md#projector).
+Zinder sends `grpc-retry-pushback-ms` as trailing metadata, including on trailers-only responses, when it refuses a call for admission, overload, readiness, or a lost tree-state pin. Wallet listener range admission uses a fixed delay of 250 milliseconds, and forwarded transparent UTXO and balance reads use 1,000 milliseconds for `SERVED_TIP_MISMATCH`. Other retryable refusals with pushback use a delay selected from 500 to 1,500 milliseconds. A value of `-1` stops automatic retries on the current call. Examples include a schema mismatch, a [projector parked at its wallet transition limit](readiness.md#projector), and a [writer held at a network upgrade](readiness.md#upgrade-not-decodable). `zinder-client` reports a refusal with `-1` as `RetryPolicy::OperatorActionRequired` and does not retry it.
 
 Apply the delay to calls that your retry policy permits you to retry. A pushback delay alone does not make transaction submission safe to retry. See the [gRPC retry specification](https://github.com/grpc/proposal/blob/master/A6-client-retries.md).
 
@@ -193,7 +193,9 @@ for PostgreSQL admission and the unary deadline.
 
 ### `UNAVAILABLE`
 
-`RetryAfterBackoff`. Client policy: `RetryWithBackoff`.
+`RetryAfterBackoff`. Client policy: `RetryWithBackoff`, except a refusal with
+`grpc-retry-pushback-ms: -1` or the `upgrade_not_decodable` readiness cause,
+which is `OperatorActionRequired`.
 
 | Reason | Meaning |
 | --- | --- |
@@ -204,7 +206,7 @@ for PostgreSQL admission and the unary deadline.
 | `SERVED_TIP_MISMATCH` | A forwarded transparent UTXO or balance lookup in light-wallet serving answered at a different tip than the reader's served tip, or consecutive UTXO pages disagreed at that tip. Lightwalletd tree-state reads also return this reason when the pinned epoch becomes unavailable. Retry after the delay in [retry pushback](#retry-pushback). |
 | `STORAGE_UNAVAILABLE` | Local storage cannot serve the request. Tree-state replay returns this reason when a required checkpoint or retained header is missing, block linkage fails, or the commitments do not reach the recorded tree sizes. Native query forwards this reason for mempool reads and stream establishment when the writer’s store owner stalls or stops. The writer reserves up to one second of the caller’s deadline to return the refusal. Reads without a deadline and owner writes retain the 60-second bound. |
 | `UPSTREAM_UNREACHABLE` | A configured federated endpoint, such as the explorer's wallet query endpoint or native query's ingest control, is temporarily unreachable. |
-| `SERVICE_NOT_READY` | The process is alive but not ready. Metadata: `readiness_cause`, a label from [Readiness](readiness.md#readiness-causes). With `canonical_store_damaged`, retrying does not succeed until an operator rebuilds the canonical store. |
+| `SERVICE_NOT_READY` | The process is alive but not ready. Metadata: `readiness_cause`, a label from [Readiness](readiness.md#readiness-causes). With `canonical_store_damaged`, retrying does not succeed until an operator rebuilds the canonical store. With `upgrade_not_decodable`, only the [requests whose answer depends on the chain tip](readiness.md#upgrade-not-decodable) fail. Their metadata adds `undecodable_height`, the first block ingest cannot decode, `consensus_branch_id`, the branch the node activates there as 8 lowercase hex digits, and, when ingest refused a transaction format or bundle rather than the branch, `transaction_version`, the refused transaction's version in decimal. The response carries `grpc-retry-pushback-ms: -1`, because retrying does not succeed until an operator upgrades Zinder or the node stops serving that block. |
 | `NO_VISIBLE_CHAIN_EPOCH` | No chain epoch has been committed yet. |
 | `BROADCAST_BUDGET_EXHAUSTED` | The process is already broadcasting its 16 MiB budget of transaction bytes. Covers lightwalletd `SendTransaction` too. The broadcast never reached a node. |
 | `BLOCKING_TASK_FAILED` | An internal background task failed. |

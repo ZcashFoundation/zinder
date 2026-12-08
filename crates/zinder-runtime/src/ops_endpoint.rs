@@ -428,6 +428,11 @@ struct ReadinessResponseBody {
     degraded: Vec<crate::ReadinessDependency>,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_node: Option<crate::ActiveNodeEndpoint>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::readiness::serialize_upgrade_hold"
+    )]
+    upgrade_hold: Option<zinder_proto::v1::ops::UpgradeNotDecodableDetail>,
 }
 
 fn readyz_handler(readiness: &Readiness) -> (StatusCode, Json<ReadinessResponseBody>) {
@@ -451,6 +456,7 @@ fn readyz_handler(readiness: &Readiness) -> (StatusCode, Json<ReadinessResponseB
         served_epoch_age_seconds: report.served_epoch_age_seconds,
         degraded: report.degraded,
         active_node: report.active_node,
+        upgrade_hold: report.upgrade_hold,
     };
 
     (status_code, Json(body))
@@ -536,6 +542,17 @@ fn record_readiness_metrics(state: &MetricsState) {
     .set(readiness_sync_lag_blocks(&report.cause));
 
     metrics::gauge!(
+        "zinder_readiness_upgrade_not_decodable_height",
+        "service" => state.service_name,
+        "network" => state.network_name
+    )
+    .set(
+        report
+            .upgrade_hold
+            .map_or(0.0, |hold| f64::from(hold.height)),
+    );
+
+    metrics::gauge!(
         "zinder_readiness_replica_lag_chain_epochs",
         "service" => state.service_name,
         "network" => state.network_name
@@ -568,6 +585,7 @@ fn readiness_sync_lag_blocks(cause: &crate::ReadinessCause) -> f64 {
         | crate::ReadinessCause::CursorAtRisk { .. }
         | crate::ReadinessCause::CanonicalStoreDamaged { .. }
         | crate::ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+        | crate::ReadinessCause::UpgradeNotDecodable { .. }
         | crate::ReadinessCause::ShuttingDown
         | crate::ReadinessCause::UpstreamNotReady(_) => 0.0,
     }
@@ -594,6 +612,7 @@ fn readiness_replica_lag_chain_epochs(cause: &crate::ReadinessCause) -> f64 {
         | crate::ReadinessCause::CursorAtRisk { .. }
         | crate::ReadinessCause::CanonicalStoreDamaged { .. }
         | crate::ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+        | crate::ReadinessCause::UpgradeNotDecodable { .. }
         | crate::ReadinessCause::ShuttingDown
         | crate::ReadinessCause::UpstreamNotReady(_) => 0.0,
     }

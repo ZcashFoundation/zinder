@@ -123,6 +123,9 @@ lists the version group and refusal rules.
    If the group ID, branch, or bundle encoding changes, review the pending
    transaction fixtures in `services/zinder-ingest/src/mempool/entry.rs` and
    `services/zinder-ingest/src/runtime/postgres_ingest_tests.rs`.
+   Review the hold logic and fixtures in
+   `services/zinder-ingest/src/writer/upgrade_park.rs` and
+   `services/zinder-ingest/tests/integration/upgrade_park.rs`.
 3. Check the independent wire walk in
    `crates/zinder-testkit/src/nu8_regtest_chain.rs` against the new
    transaction header and bundle layout.

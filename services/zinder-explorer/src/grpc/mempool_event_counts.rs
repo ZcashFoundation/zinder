@@ -15,7 +15,7 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
-use super::chain_epoch::resolve_chain_epoch;
+use super::chain_epoch::resolve_visible_tip;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
@@ -47,7 +47,10 @@ pub(crate) async fn query_mempool_event_counts(
         .ok_or_else(|| ExplorerError::not_materialized(MEMPOOL_EVENT_COUNTS_NOT_INDEXED))?;
 
     let mut client = wallet_client.await?;
-    let chain_epoch = resolve_chain_epoch(&mut client, None).await?;
+    // The window ends at the mempool's present, which the wallet plane
+    // refuses to answer while the canonical writer holds, so the counts keep
+    // its tip refusal rather than read as an idle mempool.
+    let (chain_epoch, _tip_height) = resolve_visible_tip(&mut client).await?;
 
     let freshness = attach_upstream_observation(
         upstream_observation_cache,

@@ -22,9 +22,12 @@ use zinder_query::{
     WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
-use zinder_store::{ChainEventStreamFamily, EventStreamStartPosition, event_stream_start_message};
+use zinder_store::{
+    ChainEventStreamFamily, EventStreamStartPosition, RawBlobRetention, event_stream_start_message,
+};
 use zinder_testkit::{
-    ChainFixture, IngestControlFixture, WalletServingStoreFixture,
+    ChainFixture, FixtureTransactionRows, IngestControlFixture, UNDECODABLE_TEST_BRANCH_ID,
+    WalletServingStoreFixture, chain_mining_at_height_one, check_upgrade_park_refusal,
     sample_regtest_upgrade_activations,
 };
 
@@ -109,6 +112,294 @@ async fn native_listener_counts_readiness_refusals_and_completed_ranges_once() -
         );
     }
     Ok(())
+}
+
+/// A native listener whose writer holds at an undecodable upgrade refuses only
+/// the answers that depend on the chain tip.
+///
+/// Ranges, tree states, mined transactions, and requests pinned to a chain
+/// epoch keep serving the held chain view. Unpinned tip reads, value pools at
+/// the tip, mempool reads, and lookups of transactions the store does not
+/// hold fail at once, naming the undecodable block.
+#[tokio::test]
+async fn native_listener_refuses_only_tip_answers_while_the_writer_holds_at_an_undecodable_upgrade()
+-> eyre::Result<()> {
+    use tokio::net::TcpListener;
+    use wallet::wallet_query_client::WalletQueryClient;
+    use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
+    use zinder_runtime::{
+        ClientAddressSource, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
+        WalletRpcMetricsLayer,
+    };
+
+    let mined = TransactionId::from_bytes([0x5A; 32]);
+    let release =
+        ReleaseAdapter::open_over(chain_mining_at_height_one(RawBlobRetention::None, mined)?)
+            .await?;
+    let epoch = release
+        .adapter_query
+        .visible_tip_block(None)
+        .await?
+        .chain_epoch
+        .id
+        .value();
+    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let park = UpgradeNotDecodableDetail {
+        height: 3,
+        consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
+        transaction_version: None,
+    };
+    let readiness = Readiness::new(ReadinessState::upgrade_not_decodable(park, Some(2)));
+    let router = runtime.public_grpc_router_with_transport(
+        (
+            release
+                .adapter
+                .with_traffic_readiness(readiness.clone())
+                .into_server(),
+            zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
+        ),
+        ClientAddressSource::Connection,
+        &readiness,
+        |server| server.layer(WalletRpcMetricsLayer::WalletQuery),
+    )?;
+    let incoming = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", incoming.local_addr()?);
+    let server =
+        tokio::spawn(router.serve_with_incoming_shutdown(incoming, runtime.grpc_server_shutdown()));
+    let mut client = WalletQueryClient::connect(endpoint).await?;
+
+    held_chain_view_serves(&mut client, epoch, mined).await?;
+    for refused in tip_answer_refusals(&mut client).await? {
+        check_upgrade_park_refusal(&refused, 3)?;
+    }
+    drop(client);
+    runtime.stopping().cancel();
+    server.await??;
+    Ok(())
+}
+
+/// An upgrade hold refuses tip answers but leaves the spend status of a
+/// post-quantum coin served from the held chain view, with and without a
+/// hold.
+#[tokio::test]
+async fn an_upgrade_hold_leaves_a_post_quantum_spend_status_served() -> eyre::Result<()> {
+    use tokio::net::TcpListener;
+    use wallet::wallet_query_client::WalletQueryClient;
+    use zinder_core::TransparentOutPoint;
+    use zinder_proto::{v1::ops::UpgradeNotDecodableDetail, wire::outpoint_message};
+    use zinder_runtime::{
+        ClientAddressSource, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
+        WalletRpcMetricsLayer,
+    };
+
+    let funding = TransactionId::from_bytes([0x30; 32]);
+    let release = ReleaseAdapter::open_over(chain_funding_a_post_quantum_coin(funding)?).await?;
+    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let park = UpgradeNotDecodableDetail {
+        height: 3,
+        consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
+        transaction_version: None,
+    };
+    let readiness = Readiness::new(ReadinessState::upgrade_not_decodable(park, Some(2)));
+    let router = runtime.public_grpc_router_with_transport(
+        (
+            release
+                .adapter
+                .with_traffic_readiness(readiness.clone())
+                .into_server(),
+            zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
+        ),
+        ClientAddressSource::Connection,
+        &readiness,
+        |server| server.layer(WalletRpcMetricsLayer::WalletQuery),
+    )?;
+    let incoming = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", incoming.local_addr()?);
+    let server =
+        tokio::spawn(router.serve_with_incoming_shutdown(incoming, runtime.grpc_server_shutdown()));
+    let mut client = WalletQueryClient::connect(endpoint).await?;
+    let spend_status_request = wallet::TransparentOutpointSpendStatusRequest {
+        outpoints: vec![outpoint_message(&TransparentOutPoint::new(funding, 0))],
+        at_epoch_id: None,
+    };
+
+    for holding in [true, false] {
+        let answered = client
+            .transparent_outpoint_spend_status(spend_status_request.clone())
+            .await?
+            .into_inner();
+        assert!(
+            matches!(
+                answered.entries.as_slice(),
+                [wallet::TransparentOutpointSpendStatusEntry {
+                    status: Some(
+                        wallet::transparent_outpoint_spend_status_entry::Status::Unspent(_)
+                    ),
+                    ..
+                }]
+            ),
+            "{answered:?}"
+        );
+        let tip = client
+            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+            .await;
+        if holding {
+            let refused_tip = tip
+                .err()
+                .ok_or_else(|| eyre!("a held writer's last block was served as the tip"))?;
+            check_upgrade_park_refusal(&refused_tip, 3)?;
+            readiness.set(ReadinessState::ready(Some(2)));
+        } else {
+            assert_eq!(
+                tip?.into_inner()
+                    .visible_tip_block
+                    .map(|block| block.height),
+                Some(2)
+            );
+        }
+    }
+    drop(client);
+    runtime.stopping().cancel();
+    server.await??;
+    Ok(())
+}
+
+/// A two-block chain whose first block holds a version 7 transaction
+/// `funding` with one post-quantum output.
+fn chain_funding_a_post_quantum_coin(funding: TransactionId) -> eyre::Result<ChainFixture> {
+    use zinder_core::{TransactionVersion, TransparentOutputFact};
+
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+    let block = chain
+        .block_at(BlockHeight::new(1))
+        .cloned()
+        .ok_or_else(|| eyre!("fixture must contain height 1"))?;
+    let mut rows = FixtureTransactionRows::from_raw_transaction(
+        funding,
+        block.height,
+        block.hash,
+        0,
+        b"post-quantum-funding".to_vec(),
+    );
+    rows.facts.public_facts.version = TransactionVersion::V7;
+    rows.facts.public_facts.counts.transparent_output_count = 1;
+    rows.facts.transparent_outputs = vec![TransparentOutputFact::post_quantum(
+        0, 9_000, 1, 1, [0x5a; 32],
+    )];
+    Ok(chain.with_transaction_rows(rows))
+}
+
+/// Reads of the held chain view that a hold leaves serving: a range, a tree
+/// state, a mined transaction, and requests pinned to chain epoch `epoch`.
+async fn held_chain_view_serves(
+    client: &mut wallet::wallet_query_client::WalletQueryClient<tonic::transport::Channel>,
+    epoch: u64,
+    mined: TransactionId,
+) -> eyre::Result<()> {
+    use zinder_core::wire::encode_rpc_transaction_id_hex;
+
+    let mut chunks = client
+        .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+            start_height: 1,
+            end_height: 2,
+            at_epoch_id: None,
+            pool_types: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    let mut chunk_count = 0;
+    while chunks.message().await?.is_some() {
+        chunk_count += 1;
+    }
+    assert_eq!(chunk_count, 3);
+    let tree_state = client
+        .tree_state_at_height(wallet::TreeStateAtHeightRequest {
+            height: 2,
+            at_epoch_id: None,
+        })
+        .await?
+        .into_inner();
+    assert_eq!(tree_state.height, 2);
+    client.server_info(wallet::ServerInfoRequest {}).await?;
+    client
+        .transaction(wallet::TransactionRequest {
+            transaction_id: encode_rpc_transaction_id_hex(mined),
+            at_epoch_id: None,
+        })
+        .await?;
+    let pinned_tip = client
+        .visible_tip_block(wallet::VisibleTipBlockRequest {
+            at_epoch_id: Some(epoch),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        pinned_tip.visible_tip_block.map(|block| block.height),
+        Some(2)
+    );
+    client
+        .latest_tree_state_checkpoint(wallet::LatestTreeStateCheckpointRequest {
+            at_epoch_id: Some(epoch),
+        })
+        .await?;
+    let pinned_absence = client
+        .transaction(wallet::TransactionRequest {
+            transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes([0x22; 32])),
+            at_epoch_id: Some(epoch),
+        })
+        .await
+        .err()
+        .ok_or_else(|| eyre!("an absent transaction was found"))?;
+    assert_eq!(
+        pinned_absence.code(),
+        tonic::Code::NotFound,
+        "{pinned_absence:?}"
+    );
+    Ok(())
+}
+
+/// The refusals of every unpinned request whose answer depends on the chain
+/// tip.
+async fn tip_answer_refusals(
+    client: &mut wallet::wallet_query_client::WalletQueryClient<tonic::transport::Channel>,
+) -> eyre::Result<Vec<tonic::Status>> {
+    use zinder_core::wire::encode_rpc_transaction_id_hex;
+
+    let visible_tip = client
+        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a held writer's last block was served as the tip"))?;
+    let latest_tree_state = client
+        .latest_tree_state_checkpoint(wallet::LatestTreeStateCheckpointRequest::default())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a held writer's last tree state was served as the tip's"))?;
+    let pools = client
+        .chain_value_pools_at_tip(wallet::ChainValuePoolsAtTipRequest {})
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a held writer's last value pools were served as the tip's"))?;
+    let mempool = client
+        .mempool_snapshot(wallet::MempoolSnapshotRequest::default())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a held writer's mempool was served"))?;
+    let unmined = client
+        .transaction(wallet::TransactionRequest {
+            transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes([0x22; 32])),
+            at_epoch_id: None,
+        })
+        .await
+        .err()
+        .ok_or_else(|| eyre!("an unmined transaction lookup answered"))?;
+    Ok(vec![
+        visible_tip,
+        latest_tree_state,
+        pools,
+        mempool,
+        unmined,
+    ])
 }
 
 async fn compare_gate_and_stream_shutdown(
@@ -500,11 +791,13 @@ struct ReleaseAdapter {
 
 impl ReleaseAdapter {
     async fn open() -> eyre::Result<Self> {
+        Self::open_over(ChainFixture::new(Network::ZcashRegtest).extend_blocks(2)).await
+    }
+
+    async fn open_over(chain: ChainFixture) -> eyre::Result<Self> {
         let activations = Arc::new(sample_regtest_upgrade_activations());
-        let mut store_fixture = WalletServingStoreFixture::from_chain(
-            &ChainFixture::new(Network::ZcashRegtest).extend_blocks(2),
-            activations.as_ref(),
-        )?;
+        let mut store_fixture =
+            WalletServingStoreFixture::from_chain(&chain, activations.as_ref())?;
         let (canonical, wallet) = store_fixture.take_readers()?;
         let (ingest_control, ingest_control_fixture) =
             crate::common::admitted_ingest_control_fixture().await?;

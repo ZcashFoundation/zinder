@@ -68,11 +68,12 @@ use zinder_proto::v1::{
         explorer_query_server::{ExplorerQuery, ExplorerQueryServer},
     },
     ops,
-    wallet::wallet_query_client::WalletQueryClient,
+    wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient},
 };
 use zinder_runtime::{
-    AuthenticatedChannel, BearerToken, BearerTokenServerInterceptor, LazyZinderGrpcChannel,
-    RepeatedFieldGuard, ResponseCompression, RpcMetricNames, RpcOutcome, describe_rpc_metrics,
+    AuthenticatedChannel, BearerToken, BearerTokenServerInterceptor, ComposedReadiness,
+    LazyZinderGrpcChannel, RepeatedFieldGuard, ResponseCompression, RpcMetricNames, RpcOutcome,
+    WALLET_UPGRADE_HOLD_POLL_INTERVAL, describe_rpc_metrics, follow_wallet_upgrade_hold,
     record_rpc_request,
 };
 use zinder_source::NodeSource;
@@ -363,6 +364,39 @@ impl ExplorerQueryGrpcAdapter {
             poll_interval,
             cancel,
         )
+    }
+
+    /// Spawns the task that records on `readiness` whether the canonical
+    /// writer behind the configured `WalletQuery` holds below a block it
+    /// cannot decode, as
+    /// [`follow_wallet_upgrade_hold`](zinder_runtime::follow_wallet_upgrade_hold)
+    /// describes.
+    ///
+    /// Returns `None` without a `WalletQuery` endpoint.
+    #[must_use]
+    pub fn spawn_wallet_upgrade_hold_follower(
+        &self,
+        readiness: ComposedReadiness,
+        cancel: CancellationToken,
+    ) -> Option<JoinHandle<()>> {
+        let channel = self.wallet_channel.clone()?;
+        Some(tokio::spawn(follow_wallet_upgrade_hold(
+            readiness,
+            WALLET_UPGRADE_HOLD_POLL_INTERVAL,
+            cancel,
+            move || {
+                let channel = channel.clone();
+                async move {
+                    connect_wallet_client(&channel)
+                        .await?
+                        .visible_tip_block(Request::new(VisibleTipBlockRequest {
+                            at_epoch_id: None,
+                        }))
+                        .await
+                        .map(drop)
+                }
+            },
+        )))
     }
 
     /// Wraps the adapter into a tonic [`ExplorerQueryServer`] ready to be

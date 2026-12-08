@@ -284,10 +284,16 @@ async fn serve_explorer(
     publish_served_epoch(&readiness, canonical_secondary.as_ref());
     // A view fault never makes the Explorer unready: it serves its canonical
     // methods and reports the views as a degraded dependency.
-    let required_inputs: &[ReadinessInput] = if canonical_secondary.is_some() {
-        &[ReadinessInput::CanonicalCatchup]
-    } else {
-        &[]
+    let required_inputs: &[ReadinessInput] = match (
+        canonical_secondary.is_some(),
+        explorer_config.wallet_query_endpoint.is_some(),
+    ) {
+        (true, true) => &[
+            ReadinessInput::CanonicalCatchup,
+            ReadinessInput::WalletQueryTip,
+        ],
+        (true, false) => &[ReadinessInput::CanonicalCatchup],
+        (false, _) => &[],
     };
     let composed_readiness = ComposedReadiness::with_required_and_dependency_inputs(
         readiness.clone(),
@@ -340,7 +346,16 @@ async fn serve_explorer(
         &composed_readiness,
         runtime.stopping(),
     );
-    let tasks = supervised_tasks(ops_handle, upstream_observation, Some(secondary_refresh));
+    // The RocksDB Explorer has no channel to the canonical writer, so it
+    // learns the writer's upgrade hold from the `WalletQuery` it composes.
+    let wallet_upgrade_hold = grpc_adapter
+        .spawn_wallet_upgrade_hold_follower(composed_readiness.clone(), runtime.stopping());
+    let tasks = supervised_tasks(
+        ops_handle,
+        upstream_observation,
+        Some(secondary_refresh),
+        wallet_upgrade_hold,
+    );
 
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
@@ -403,6 +418,7 @@ fn supervised_tasks(
     operations: Option<OpsEndpointHandle>,
     upstream_observation: Option<JoinHandle<()>>,
     secondary_refresh: Option<JoinHandle<()>>,
+    wallet_upgrade_hold: Option<JoinHandle<()>>,
 ) -> SupervisedTasks {
     let mut tasks = SupervisedTasks::new().with_operations_endpoint(operations);
     if let Some(handle) = upstream_observation {
@@ -410,6 +426,9 @@ fn supervised_tasks(
     }
     if let Some(handle) = secondary_refresh {
         tasks = tasks.with("secondary catch-up", handle);
+    }
+    if let Some(handle) = wallet_upgrade_hold {
+        tasks = tasks.with("wallet upgrade-hold follower", handle);
     }
     tasks
 }

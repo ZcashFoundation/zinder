@@ -307,6 +307,7 @@ async fn execute_wallet(
         .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
         .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
         .with_node_tip_witness(node_tip_witness)
+        .with_serving_readiness(serving_readiness.runtime_readiness())
         .with_donation_address(lightwalletd_config.donation_address.as_deref())
         .with_ping(configured_ping(&lightwalletd_config, &cancel))
         .with_response_compression(lightwalletd_config.response_compression);
@@ -504,6 +505,7 @@ async fn execute_light_wallet(
     .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
     .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
     .with_node_tip_witness(node_tip_witness)
+    .with_serving_readiness(serving_readiness.runtime())
     .with_donation_address(lightwalletd_config.donation_address.as_deref())
     .with_ping(configured_ping(&lightwalletd_config, &cancel))
     .with_response_compression(lightwalletd_config.response_compression);
