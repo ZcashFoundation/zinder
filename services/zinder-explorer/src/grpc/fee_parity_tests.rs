@@ -618,7 +618,7 @@ fn commit_block(
 }
 
 fn counts(values: [u32; 7]) -> TransactionComponentCounts {
-    TransactionComponentCounts {
+    zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
         transparent_input_count: values[0],
         transparent_output_count: values[1],
         sapling_spend_count: values[2],
@@ -626,5 +626,7 @@ fn counts(values: [u32; 7]) -> TransactionComponentCounts {
         orchard_action_count: values[4],
         ironwood_action_count: values[5],
         sprout_joinsplit_count: values[6],
-    }
+        transparent_input_size_bytes: 0,
+        transparent_output_size_bytes: 0,
+    })
 }
