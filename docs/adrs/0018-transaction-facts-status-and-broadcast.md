@@ -142,8 +142,11 @@ matched substrings of node messages broke whenever the wording changed.
     - The conventional fee counts transparent logical actions as ZIP 317
       does, from the serialized sizes of the transparent inputs and outputs:
       the larger of their totals divided by 150 and 34 bytes, each rounded
-      up. Canonical facts record both sizes, and a post-quantum input or
-      output counts at its serialized size.
+      up. Canonical facts record both sizes. A legacy input counts as a
+      version 5 transaction encodes it. A post-quantum input also counts the
+      2-byte `sighashInfo` of its authorizing data, so it takes 42 bytes plus
+      its length-prefixed script, and a post-quantum output takes 42 bytes.
+      Zakura's transaction builder counts the same sizes.
     - A version 7 transaction states its fee. The paid-fee derivation
       returns that stored fee without resolving transparent inputs, so its
       callers do not change.

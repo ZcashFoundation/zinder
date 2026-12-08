@@ -261,6 +261,74 @@ fn post_quantum_transparent_facts_match_the_fact_set() -> Result<(), Box<dyn Err
     Ok(())
 }
 
+/// The transparent sizes of every version 7 fixture transaction reconcile
+/// with the bytes of its transparent bundle and the node's output scripts.
+///
+/// ZIP 317 sizes a legacy input as a version 5 transaction encodes it,
+/// without the 2-byte `sighashInfo` that version 7 authorizing data adds, and
+/// a post-quantum input with it. The bundle's other bytes are its four
+/// `compactSize` list counts and, with any input, its 4-byte lock time.
+#[test]
+fn version_7_transparent_sizes_reconcile_with_the_transparent_bundle_bytes()
+-> Result<(), Box<dyn Error>> {
+    let mut sized = (0, 0, 0);
+    for transaction in decoded_fixture_chain()? {
+        let oracle = &transaction.oracle;
+        if oracle.version != 7 {
+            continue;
+        }
+        let counts = transaction.decoded.component_counts();
+        let mut output_size = 42 * oracle.post_quantum_outputs.len();
+        for script in &oracle.script_pub_keys {
+            output_size += 8 + compact_size(script.len())?.len() + script.len();
+        }
+        assert_eq!(
+            usize::try_from(counts.transparent_output_size_bytes)?,
+            output_size
+        );
+
+        let envelope = Envelope::read(Cursor::new(&transaction.raw_transaction))?;
+        let bundle_bytes = |bundle: Option<&BundleData>| bundle.map_or(0, |data| data.data.len());
+        let transparent_bytes = bundle_bytes(envelope.effect_bundle(BundleType::TRANSPARENT))
+            + bundle_bytes(envelope.auth_bundle(BundleType::TRANSPARENT));
+        let legacy_inputs = oracle.script_inputs.len();
+        let post_quantum_inputs = oracle.post_quantum_inputs.len();
+        let mut framing = if legacy_inputs + post_quantum_inputs > 0 {
+            4
+        } else {
+            0
+        };
+        for list_count in [
+            legacy_inputs,
+            oracle.script_outputs.len(),
+            post_quantum_inputs,
+            oracle.post_quantum_outputs.len(),
+        ] {
+            framing += compact_size(list_count)?.len();
+        }
+        let expected_size = if transparent_bytes == 0 {
+            0
+        } else {
+            transparent_bytes - framing - 2 * legacy_inputs
+        };
+        assert_eq!(
+            usize::try_from(counts.transparent_input_size_bytes)?
+                + usize::try_from(counts.transparent_output_size_bytes)?,
+            expected_size,
+            "transparent sizes of {}",
+            encode_rpc_transaction_id_hex(oracle.transaction_id)
+        );
+        sized.0 += legacy_inputs;
+        sized.1 += post_quantum_inputs;
+        sized.2 += oracle.post_quantum_outputs.len();
+    }
+    assert!(
+        sized.0 > 0 && sized.1 > 0 && sized.2 > 0,
+        "version 7 fixtures lack a legacy input, a post-quantum input, or a post-quantum output: {sized:?}"
+    );
+    Ok(())
+}
+
 /// E7 at the facts level: the stated fee and the shared fee rule both give
 /// the node's fee.
 #[test]
