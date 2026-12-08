@@ -1,0 +1,7 @@
+kind: fixed
+body: A PostgreSQL `zinder index` writer no longer exits when its node answers a request slowly. Ingest now renews its 30-second writer lease while it waits for the node, and `node.request_timeout_secs` can exceed the lease.
+time: 2026-12-08T09:22:19.766547812Z
+custom:
+    Bump: patch
+    PR: "1052"
+    Upgrade: compatible
