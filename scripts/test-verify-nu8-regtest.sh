@@ -614,11 +614,11 @@ e7_mined_mismatches() {
     : >"$work/lightwalletd-compact.jsonl"
     # A repeated answer lists the transaction first with a fee it cannot have.
     if [[ -n "$repeated" ]]; then
-      echo '{"txid_b64":"YQ==","fee":"7"}' >>"$work/native-compact.jsonl"
-      echo '{"txid_b64":"YQ==","fee":7}' >>"$work/lightwalletd-compact.jsonl"
+      echo '{"txs":[{"txid_b64":"YQ==","fee":"7"}]}' >>"$work/native-compact.jsonl"
+      echo '{"txs":[{"txid_b64":"YQ==","fee":7}]}' >>"$work/lightwalletd-compact.jsonl"
     fi
-    echo '{"txid_b64":"YQ==","fee":null}' >>"$work/native-compact.jsonl"
-    echo '{"txid_b64":"YQ==","fee":0}' >>"$work/lightwalletd-compact.jsonl"
+    echo '{"txs":[{"txid_b64":"YQ==","fee":null}]}' >>"$work/native-compact.jsonl"
+    echo '{"txs":[{"txid_b64":"YQ==","fee":0}]}' >>"$work/lightwalletd-compact.jsonl"
     jq -nc --arg fee "$explorer_fee" '{a: {detail: {paidFeeZat: $fee}}}' >"$work/transaction-reads.json"
     eval "$jq_definitions"
     tally() { printf '%s' "$3"; }
@@ -662,8 +662,8 @@ no_fee_bundle=$(
   mkdir -p "$work"
   echo '{"txid":"a","txid_b64":"YQ==","version":7,"index":1,"fee_delta":null,"compact":1}' \
     >"$work/v7-transactions.jsonl"
-  echo '{"txid_b64":"YQ==","fee":null}' >"$work/native-compact.jsonl"
-  echo '{"txid_b64":"YQ==","fee":0}' >"$work/lightwalletd-compact.jsonl"
+  echo '{"txs":[{"txid_b64":"YQ==","fee":null}]}' >"$work/native-compact.jsonl"
+  echo '{"txs":[{"txid_b64":"YQ==","fee":0}]}' >"$work/lightwalletd-compact.jsonl"
   echo '{"a":{"detail":{}}}' >"$work/transaction-reads.json"
   eval "$jq_definitions"
   tally() { printf '%s %s\n%s' "$1" "$2" "$3"; }
@@ -681,10 +681,11 @@ e11_mismatches=$(
   mkdir -p "$work"
   activation=1
   snapshot="$work/chain.jsonl"
-  echo '{"height":2,"txs":[{"txid":"c","txid_b64":"Yw==","index":1,"vin":[],"vout":[],
+  echo '{"height":2,"hash":"h2","hash_b64":"aDI=","txs":[{"txid":"c","txid_b64":"Yw==","index":1,"vin":[],"vout":[],
     "pqvin":[{"txid":"p","vout":0}],"pqvout":[],"ironwood":0,"compact":0}]}' | jq -c . >"$snapshot"
-  echo '{"txid_b64":"Yw==","vin":[],"vout":[],"ironwood":0}' >"$work/lightwalletd-compact.jsonl"
-  cp "$work/lightwalletd-compact.jsonl" "$work/native-compact.jsonl"
+  echo '{"height":2,"hash":"aDI=","txs":[{"txid_b64":"Yw==","vin":[],"vout":[],"ironwood":0}]}' \
+    >"$work/lightwalletd-compact.jsonl"
+  jq -c '.hash = "h2"' "$work/lightwalletd-compact.jsonl" >"$work/native-compact.jsonl"
   tally() { printf '%s' "$3"; }
   passed() { :; }
   mismatch() { :; }
@@ -897,9 +898,8 @@ height 1: ExplorerQuery.BlockDetail failed" ]] || fail "E2 did not report block 
 # and CompactTxStreamer.GetBlockRange as grpcurl prints them, and E11 compares
 # them with the node chain: a script spend with post-quantum and Ironwood
 # parts passes, and a chain with no transaction after NU8 fails only the
-# check that some transaction holds both. MODE `extra` makes both surfaces
-# answer a transaction the node did not mine, and `duplicate` makes them
-# answer the script spend twice.
+# check that some transaction holds both. Other modes change the block hash,
+# move or reorder a transaction, or include an extra or repeated transaction.
 e11_outcome() {
   local mode=$1
   (
@@ -913,18 +913,24 @@ e11_outcome() {
       snapshot_block 2 h2 "[{\"txid_b64\": \"Yw==\", \"version\": 7, \"vout\": [$script]},
         {\"txid_b64\": \"dA==\", \"version\": 7, \"vin\": [{\"txid\": \"70\", \"vout\": 1, \"txid_b64\": \"cA==\"}],
          \"vout\": [$script], \"pqvout\": [{\"n\": 1, \"value\": 5}], \"ironwood\": 2}]" >"$snapshot"
+      snapshot_block 3 h3 '[]' | jq -c '.hash_b64 = "aDM="' >>"$snapshot"
     else
       : >"$snapshot"
     fi
     # shellcheck disable=SC2016 # a jq program, not a shell expansion
-    served='def served: if $mode == "extra" then .txs + [.txs[0] | .txid_b64 = "ZQ=="]
-      elif $mode == "duplicate" then .txs + [.txs[1]] else .txs end;'
+    served='def served:
+      if $mode == "extra" then .[0].txs += [.[0].txs[0] | .txid_b64 = "ZQ=="]
+      elif $mode == "duplicate" then .[0].txs += [.[0].txs[1]]
+      elif $mode == "wrong-hash" then .[0] |= (.hash = "h9" | .hash_b64 = "aDk=")
+      elif $mode == "wrong-block" then .[1].txs += [.[0].txs[1]] | del(.[0].txs[1])
+      elif $mode == "reordered" then .[0].txs |= reverse
+      else . end | .[];'
     wallet_range() {
       [[ "$1" == CompactBlocksInRange && "$mode" != failing ]] || return 1
       echo '{"header": {"chainEpoch": {}}}'
       [[ -s "$snapshot" ]] || return 0
-      jq -c --arg mode "$mode" "$served"'{item: {height, blockHash: .hash, previousBlockHash: "p", time: 1, chainMetadata: {},
-        transactions: [served[] | {index: (.index | tostring), transactionId: .txid_b64, data: {feeZat: "0",
+      jq -sc --arg mode "$mode" "$served"'served | {item: {height, blockHash: .hash, previousBlockHash: "p", time: 1, chainMetadata: {},
+        transactions: [.txs[] | {index: (.index | tostring), transactionId: .txid_b64, data: {feeZat: "0",
           saplingSpends: [], saplingOutputs: [], orchardActions: [],
           ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}],
           transparentInputs: [.vin[] | {previousTransactionId: .txid_b64, previousOutputIndex: .vout}],
@@ -934,8 +940,8 @@ e11_outcome() {
     lightwalletd() {
       [[ "$1" == GetBlockRange && "$mode" != failing ]] || return 1
       [[ -s "$snapshot" ]] || return 0
-      jq -c --arg mode "$mode" "$served"'{protoVersion: 1, height: (.height | tostring), hash: .hash_b64, prevHash: "", time: 1, header: "",
-        vtx: [served[] | {index: (.index | tostring), txid: .txid_b64, fee: 0, spends: [], outputs: [], actions: [],
+      jq -sc --arg mode "$mode" "$served"'served | {protoVersion: 1, height: (.height | tostring), hash: .hash_b64, prevHash: "", time: 1, header: "",
+        vtx: [.txs[] | {index: (.index | tostring), txid: .txid_b64, fee: 0, spends: [], outputs: [], actions: [],
           vin: [.vin[] | {prevoutTxid: .txid_b64, prevoutIndex: .vout}],
           vout: [.vout[] | {value: (.value | tostring), scriptPubKey: .script_b64}],
           ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}]}],
@@ -945,24 +951,30 @@ e11_outcome() {
     eval "$(extract_function collect_compact_blocks)"
     eval "$jq_definitions"
     eval "$(extract_function check_e11)"
-    collect_compact_blocks 2
+    collect_compact_blocks 3
     check_e11
   )
 }
-[[ "$(e11_outcome populated)" == "tally E11 10
+[[ "$(e11_outcome populated)" == "tally E11 14
 passed E11" ]] || fail "E11 rejected compact blocks that match the node: $(e11_outcome populated)"
 [[ "$(e11_outcome empty)" == "tally E11 0
 mismatch E11 no transaction after NU8 holds both post-quantum parts and Ironwood actions" ]] \
   || fail "E11 did not report a chain without post-quantum and Ironwood parts: $(e11_outcome empty)"
 for surface in WalletQuery.CompactBlocksInRange CompactTxStreamer.GetBlockRange; do
   for id in E7 E11; do
-    grep -qx "mismatch $id $surface from 2 to 2 failed; see grpc-errors.log" <<<"$(e11_outcome failing)" \
+    grep -qx "mismatch $id $surface from 2 to 3 failed; see grpc-errors.log" <<<"$(e11_outcome failing)" \
       || fail "$id did not report a $surface read that failed: $(e11_outcome failing)"
   done
   grep -qx "$surface lists transaction ZQ== (base64), which the node did not mine from height 2" \
     <<<"$(e11_outcome extra | tallied E11)" || fail "E11 accepted a $surface transaction the node did not mine: $(e11_outcome extra)"
   grep -qx "t21: $surface lists it 2 times" <<<"$(e11_outcome duplicate | tallied E11)" \
     || fail "E11 accepted a $surface transaction listed twice: $(e11_outcome duplicate)"
+  grep -Fq "height 2: $surface serves compact block 2 " <<<"$(e11_outcome wrong-hash | tallied E11)" \
+    || fail "E11 accepted a wrong block hash from $surface"
+  for mode in wrong-block reordered; do
+    grep -Fqx "height 2: $surface ordered compact transaction IDs differ from node getblock" \
+      <<<"$(e11_outcome "$mode" | tallied E11)" || fail "E11 accepted $mode from $surface"
+  done
 done
 
 # Checks over transactions the node chain does not hold count nothing and

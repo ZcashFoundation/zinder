@@ -1253,20 +1253,21 @@ check_e4_spent_values() {
 collect_compact_blocks() {
   local tip=$1 id
   wallet_range CompactBlocksInRange "$activation" "$tip" 2>>"$work/grpc-errors.log" \
-    | jq -c 'select(.item != null) | .item as $b | $b.transactions[]
-      | {txid_b64: .transactionId, height: $b.height, fee: .data.feeZat,
+    | jq -c 'select(.item != null) | .item
+      | {height, hash: .blockHash, txs: [(.transactions // [])[]
+      | {txid_b64: .transactionId, fee: .data.feeZat,
          vin: [.data.transparentInputs[] | {txid_b64: .previousTransactionId, vout: .previousOutputIndex}],
          vout: [.data.transparentOutputs[] | {value: (.valueZat | tonumber), script_b64: .scriptPubKey}],
-         ironwood: (.data.ironwoodActions | length)}' >"$work/native-compact.jsonl" \
+         ironwood: (.data.ironwoodActions | length)}]}' >"$work/native-compact.jsonl" \
     || for id in E7 E11; do
       mismatch "$id" "WalletQuery.CompactBlocksInRange from $activation to $tip failed; see grpc-errors.log"
     done
   lightwalletd GetBlockRange "{\"start\":{\"height\":$activation},\"end\":{\"height\":$tip},
       \"poolTypes\":$all_pools}" 2>>"$work/grpc-errors.log" \
-    | jq -c '(.height | tonumber) as $h | .vtx[] | {txid_b64: .txid, height: $h, fee,
+    | jq -c '{height: (.height | tonumber), hash, txs: [(.vtx // [])[] | {txid_b64: .txid, fee,
         vin: [.vin[] | {txid_b64: .prevoutTxid, vout: .prevoutIndex}],
         vout: [.vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}],
-        ironwood: (.ironwoodActions | length)}' >"$work/lightwalletd-compact.jsonl" \
+        ironwood: (.ironwoodActions | length)}]}' >"$work/lightwalletd-compact.jsonl" \
     || for id in E7 E11; do
       mismatch "$id" "CompactTxStreamer.GetBlockRange from $activation to $tip failed; see grpc-errors.log"
     done
@@ -1302,7 +1303,7 @@ check_e7_mined() {
     --slurpfile reads "$work/transaction-reads.json" --slurpfile native "$work/native-compact.jsonl" \
     --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
     "$fee_definitions$listing_definitions"'
-    ($native | by_id(.txid_b64)) as $n | ($lwd | by_id(.txid_b64)) as $l | $reads[0] as $r
+    ([$native[].txs[]] | by_id(.txid_b64)) as $n | ([$lwd[].txs[]] | by_id(.txid_b64)) as $l | $reads[0] as $r
     | $txs[] | select(.version == 7 and .index > 0)
     | (if .fee_delta == null then null else -.fee_delta end) as $fee | ($fee | compact_fee) as $compact_fee
     | (if $fee == null then "\(.txid): the node reports no fee bundle for it" else empty end),
@@ -1331,19 +1332,32 @@ check_e7_mined() {
 
 # E11 (compact half): CompactTxStreamer and WalletQuery compact blocks list
 # exactly the node's script inputs and outputs, never a post-quantum coin, and
-# serve Ironwood actions in the same transactions. They list a transaction only
-# when it has compact parts, once, and no transaction the node did not mine.
+# serve Ironwood actions in the same transactions. They serve the node's block
+# identities and list the transactions with compact parts in consensus order.
 # The absent post-quantum parts are a documented gap.
 check_e11() {
   local lines total both
-  total=$(jq -s --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] | length * 5' "$snapshot")
+  total=$(jq -s --argjson a "$activation" '[.[] | select(.height >= $a)]
+    | 2 * length + (5 * ([.[].txs[]] | length))' "$snapshot")
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "mined compact blocks" jq -rn --slurpfile node "$snapshot" \
     --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
     --slurpfile native "$work/native-compact.jsonl" --argjson a "$activation" "$listing_definitions"'
-    ($lwd | by_id(.txid_b64)) as $l | ($native | by_id(.txid_b64)) as $n
-    | [$node[] | select(.height >= $a) | .txs[]] as $txs | INDEX($txs[]; .txid_b64) as $mined
-    | (["CompactTxStreamer.GetBlockRange", $l], ["WalletQuery.CompactBlocksInRange", $n]
+    def compare_blocks($surface; $served; $expected):
+      [$served, $expected] | transpose[] | .[0] as $got | .[1] as $want
+      | if $want == null then "\($surface) serves an extra compact block at height \($got.height)"
+        elif $got == null then "height \($want.height): \($surface) omits the compact block"
+        elif $got.height != $want.height or $got.hash != $want.hash then
+          "height \($want.height): \($surface) serves compact block \($got.height) \($got.hash), node hash \($want.hash)"
+        elif [$got.txs[].txid_b64] != [$want.txs[] | select(.compact > 0) | .txid_b64] then
+          "height \($want.height): \($surface) ordered compact transaction IDs differ from node getblock"
+        else empty end;
+    ([$lwd[].txs[]] | by_id(.txid_b64)) as $l | ([$native[].txs[]] | by_id(.txid_b64)) as $n
+    | [$node[] | select(.height >= $a)] as $blocks
+    | [$blocks[].txs[]] as $txs | INDEX($txs[]; .txid_b64) as $mined
+    | compare_blocks("CompactTxStreamer.GetBlockRange"; $lwd; ($blocks | map(.hash = .hash_b64))),
+      compare_blocks("WalletQuery.CompactBlocksInRange"; $native; $blocks),
+      (["CompactTxStreamer.GetBlockRange", $l], ["WalletQuery.CompactBlocksInRange", $n]
        | .[0] as $surface | .[1] | keys[] | select($mined[.] == null)
        | "\($surface) lists transaction \(.) (base64), which the node did not mine from height \($a)"),
     ($txs[] | ($l[.txid_b64] // null) as $z | ($n[.txid_b64] // null) as $w
