@@ -3776,6 +3776,46 @@ mod tests {
     }
 
     #[test]
+    fn a_single_settled_height_produces_one_chunk() {
+        let height = BlockHeight::new(10);
+        assert_eq!(
+            partition_settled_height_chunks(height, height, NonZeroU32::MIN),
+            [BlockHeightRange::inclusive(height, height)]
+        );
+    }
+
+    #[test]
+    fn settled_replay_chunk_reserves_one_digest_slot_per_height() -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let canonical = build_ready_test_canonical_store(
+            &temporary.path().join("canonical"),
+            &multi_chunk_canonical_blocks(),
+            11,
+            5,
+        )?;
+        let range = BlockHeightRange::inclusive(BlockHeight::new(10), BlockHeight::new(12));
+        let window = ChunkWindow::new(vec![range], 1, None);
+        let staging = TempDir::new()?;
+        let sorter = ShardedKeyPrefixSorter::<OUTPOINT_EVENT_KEY_BYTES>::new(
+            staging.path(),
+            "wallet-outpoint-events",
+            NonZeroU32::MIN,
+            TEST_SORT_MEMORY_BYTES,
+            TEST_TEMPORARY_FILE_BYTES,
+        )?;
+        let chunk = scan_one_settled_chunk(
+            &canonical.canonical_replay_slice_source(),
+            &window,
+            staging.path(),
+            (0, range),
+            &mut sorter.writer(NonZeroU32::MIN),
+        )?;
+        assert_eq!(chunk.digests.len(), 3);
+        assert_eq!(chunk.digests.capacity(), 3);
+        Ok(())
+    }
+
+    #[test]
     fn partition_settled_height_chunks_covers_every_height_once() -> Result<(), Box<dyn Error>> {
         let empty = partition_settled_height_chunks(
             BlockHeight::new(5),
