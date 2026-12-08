@@ -1725,6 +1725,9 @@ mod tests {
         Ok(())
     }
 
+    // Both primary metrics tests share occupancy state for canonical_primary/rows.
+    static PRIMARY_LEVEL_GAUGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn primary_reports_level_counts_without_expensive_properties()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1733,6 +1736,7 @@ mod tests {
         primary.resource_gauge_throttle = ResourceGaugeThrottle::new(Duration::ZERO);
         write_row(&primary, 7)?;
         assert!(read_row(&primary)??.is_some());
+        let _level_gauge_guard = PRIMARY_LEVEL_GAUGE_TEST_LOCK.lock();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let _recorder_guard = metrics::set_default_local_recorder(&recorder);
         let record = || primary.record_resource_gauges(StoreRole::CanonicalPrimary, &["rows"]);
@@ -1834,6 +1838,7 @@ mod tests {
         assert!(expected_bytes > 0);
         drop(rows);
 
+        let _level_gauge_guard = PRIMARY_LEVEL_GAUGE_TEST_LOCK.lock();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let _recorder_guard = metrics::set_default_local_recorder(&recorder);
         primary.record_resource_gauges(StoreRole::CanonicalPrimary, &["rows", "empty"]);
