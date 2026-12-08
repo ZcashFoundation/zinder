@@ -229,7 +229,7 @@ Mempool events are retained for 60 minutes after mining and 24 hours after inval
 
 A mempool entry's `compact_transaction_data.fee_zat` is always absent, because Zinder derives fees when it indexes a block.
 
-A client that watches transparent addresses filters mempool entries itself, using the `transparent_outputs` and `transparent_spends` each `MempoolEntry` carries. The mempool has no lookup by address or outpoint. Shielded mempool interest is found the same way, by scanning `compact_transaction_data` locally.
+A client that watches transparent addresses filters mempool entries itself, using the `transparent_outputs` and `transparent_spends` each `MempoolEntry` carries. The mempool has no lookup by address or outpoint. Shielded mempool interest is found the same way, by scanning `compact_transaction_data` locally. A pending version 7 transaction lists its post-quantum outputs after its script outputs, numbered from the script output count, and its post-quantum spends after its script spends. A post-quantum output carries a post-quantum lock instead of a `script_pub_key`, and a post-quantum spend sets `post_quantum_input`. `compact_transaction_data` holds the script coins only.
 
 ## Transparent address data
 

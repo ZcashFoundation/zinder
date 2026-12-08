@@ -16,7 +16,9 @@
 //!    consumer reads the entry.
 
 use thiserror::Error;
-use zinder_core::{AuthDigest, ChainEpoch, MempoolEntry, MempoolObservation, TransactionId};
+use zinder_core::{
+    AuthDigest, ChainEpoch, MempoolEntry, MempoolObservation, MempoolTransactionData, TransactionId,
+};
 use zinder_source::{
     MempoolSourceEntry,
     decode::{DecodeError, decode_transaction},
@@ -104,7 +106,10 @@ pub fn build_mempool_entry(
         source_entry.transaction_id,
         auth_digest,
         source_entry.raw_transaction_bytes,
-        compact_transaction_data,
+        MempoolTransactionData {
+            compact_transaction_data,
+            post_quantum: parsed_transaction.post_quantum_transparent_facts(),
+        },
         MempoolObservation {
             first_seen_unix_millis: source_entry.observed_at_unix_millis,
             first_seen_chain_epoch: visible_chain_epoch,
@@ -133,6 +138,7 @@ mod tests {
     };
     use zinder_source::MempoolSourceEntry;
     use zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION;
+    use zinder_testkit::Nu8RegtestChain;
 
     fn synthetic_chain_epoch() -> ChainEpoch {
         ChainEpoch {
@@ -146,6 +152,35 @@ mod tests {
             tip_metadata: ChainTipMetadata::empty(),
             created_at: UnixTimestampMillis::new(1_700_000_000_000),
         }
+    }
+
+    #[test]
+    fn build_mempool_entry_lists_post_quantum_outputs_and_spends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain = Nu8RegtestChain::load()?;
+        for (height, index) in [(123, 1), (125, 1)] {
+            let height = BlockHeight::new(height);
+            let oracle = chain
+                .oracles(height)
+                .get(index)
+                .ok_or("the fixture transaction has no oracle")?;
+            let entry = build_mempool_entry(
+                MempoolSourceEntry {
+                    transaction_id: oracle.transaction_id,
+                    auth_digest: oracle.auth_digest,
+                    raw_transaction_bytes: RawTransactionBytes::new(
+                        chain.transaction_bytes(height, index)?,
+                    ),
+                    observed_at_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
+                },
+                synthetic_chain_epoch(),
+            )?;
+            let decoded = entry.decoded().ok_or("the entry is opaque")?;
+
+            assert_eq!(decoded.transparent_outputs(), oracle.mempool_outputs());
+            assert_eq!(decoded.transparent_spends(), oracle.mempool_spends());
+        }
+        Ok(())
     }
 
     #[test]

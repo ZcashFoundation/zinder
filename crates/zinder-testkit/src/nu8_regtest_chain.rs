@@ -19,7 +19,8 @@ use serde_json::Value;
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, BlockId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ConsensusBranchId, LockboxDeposit, Network,
-    NetworkUpgradeActivation, NetworkUpgradeActivations, TransactionId, TransparentLockHash,
+    NetworkUpgradeActivation, NetworkUpgradeActivations, TransactionId, TransparentInputKind,
+    TransparentLock, TransparentLockHash, TransparentMempoolOutput, TransparentMempoolSpend,
     TransparentOutPoint,
     wire::{
         decode_rpc_auth_digest_hex, decode_rpc_block_hash_hex, decode_rpc_transaction_id_hex,
@@ -99,6 +100,54 @@ impl Nu8TransactionOracle {
                     .map(|output| output.value_zat),
             )
             .sum()
+    }
+
+    /// Transparent outputs a mempool entry for this transaction lists: the
+    /// script outputs, then the post-quantum outputs.
+    #[must_use]
+    pub fn mempool_outputs(&self) -> Vec<TransparentMempoolOutput> {
+        let script = self.script_outputs.iter().zip(&self.script_pub_keys).map(
+            |((output_index, value_zat), script_pub_key)| TransparentMempoolOutput {
+                lock: TransparentLock::script(script_pub_key.clone()),
+                outpoint: TransparentOutPoint::new(self.transaction_id, *output_index),
+                value_zat: *value_zat,
+            },
+        );
+        let post_quantum =
+            self.post_quantum_outputs
+                .iter()
+                .map(|output| TransparentMempoolOutput {
+                    lock: TransparentLock::PostQuantum {
+                        format: output.format,
+                        scheme: output.scheme,
+                        commitment: output.commitment,
+                    },
+                    outpoint: TransparentOutPoint::new(self.transaction_id, output.output_index),
+                    value_zat: output.value_zat,
+                });
+        script.chain(post_quantum).collect()
+    }
+
+    /// Transparent spends a mempool entry for this transaction lists: the
+    /// script inputs' spends, then the post-quantum inputs'.
+    #[must_use]
+    pub fn mempool_spends(&self) -> Vec<TransparentMempoolSpend> {
+        let spend = |input_kind| {
+            move |spent_outpoint: &TransparentOutPoint| TransparentMempoolSpend {
+                spent_outpoint: *spent_outpoint,
+                spending_transaction_id: self.transaction_id,
+                input_kind,
+            }
+        };
+        self.script_inputs
+            .iter()
+            .map(spend(TransparentInputKind::Script))
+            .chain(
+                self.post_quantum_inputs
+                    .iter()
+                    .map(spend(TransparentInputKind::PostQuantum)),
+            )
+            .collect()
     }
 }
 
