@@ -214,7 +214,7 @@ with their retry rules are in
   zatoshis at Mainnet height 3,590,000 and Testnet height 4,465,026. Two
   parts are judgment:
   - Regtest uses 1,000 from genesis. ZIP 2009 names no Regtest height, and
-    Zebra 7.1.0 and Zakura 1.9.0 report 1,000 at every Regtest height, while
+    Zebra 7.1.0 and Zakura 1.9 report 1,000 at every Regtest height, while
     zingolib applies it from NU7. Reopen if a certified runtime or a served
     wallet prices Regtest by NU7.
   - An impossible fee reads as unknown, so one bad transaction never fails a
@@ -224,7 +224,7 @@ with their retry rules are in
     tell an impossible fee from an unresolved one.
 - Decision 13: External constraint for the lookup string and judgment for
   the key. librustzcash#3443 gives the post-quantum receiver typecode `0x04`
-  and a 33-byte payload of format, scheme, and commitment, and Zakura 1.9.0
+  and a 33-byte payload of format, scheme, and commitment, and Zakura 1.9
   indexes a post-quantum coin under that lookup string. The draft ZIP
   *Post-Quantum Transparent Protocol* (zcash/zips#1518) sets which receivers
   may sit beside it. Tagging the lock hash is judgment: a `scriptPubKey` is
