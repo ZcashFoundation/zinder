@@ -864,6 +864,57 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn snapshot_page_prices_entries_at_the_block_after_the_visible_tip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = zinder_core::NetworkUpgradeActivations::empty(Network::ZcashMainnet);
+        let entry = mempool_entry(
+            transparent_transaction_bytes(),
+            1_700_000_000_000,
+            &activations,
+        )?;
+
+        // Mainnet lowers the marginal fee from 5,000 to 1,000 zatoshis per
+        // logical action at height 3,590,000. The entry is billed the
+        // two-action grace floor.
+        for (visible_tip_height, fee_zat) in [(3_589_998, 10_000), (3_589_999, 2_000)] {
+            let page = build_mempool_snapshot_page(
+                &wallet::MempoolSnapshotResponse {
+                    chain_view: Some(chain_view_at(visible_tip_height)),
+                    entries: vec![entry.clone()],
+                    ..Default::default()
+                },
+                &activations,
+                10,
+                None,
+                1_700_000_001_000,
+            )?;
+
+            assert_eq!(
+                page.entries
+                    .iter()
+                    .map(|entry| entry.zip317_conventional_fee_zat)
+                    .collect::<Vec<_>>(),
+                [Some(fee_zat)],
+                "visible tip {visible_tip_height}"
+            );
+        }
+        Ok(())
+    }
+
+    fn chain_view_at(visible_tip_height: u32) -> wallet::ChainView {
+        wallet::ChainView {
+            chain_epoch: Some(wallet::ChainEpoch {
+                visible_tip: Some(wallet::BlockTip {
+                    height: visible_tip_height,
+                    hash: "11".repeat(32),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     fn transparent_transaction_bytes() -> Vec<u8> {
         let mut bytes = vec![1, 0, 0, 0, 1];
         bytes.extend_from_slice(&[0xA5; 32]);

@@ -1067,6 +1067,72 @@ mod tests {
     }
 
     #[test]
+    fn mempool_detail_prices_its_conventional_fee_at_the_block_after_the_visible_tip()
+    -> eyre::Result<()> {
+        let payload_bytes = transparent_transaction_bytes();
+        let activations = NetworkUpgradeActivations::empty(Network::ZcashMainnet);
+        let parsed =
+            zinder_source::parse_transaction_public_fact_set(&payload_bytes, None, &activations)?;
+        let transaction_id = parsed.public_facts.transaction_id;
+
+        // Mainnet lowers the marginal fee from 5,000 to 1,000 zatoshis per
+        // logical action at height 3,590,000. The transaction is billed the
+        // two-action grace floor.
+        for (visible_tip_height, fee_zat) in [(3_589_998, 10_000), (3_589_999, 2_000)] {
+            let response = transaction_detail_response(
+                None,
+                &activations,
+                transaction_id,
+                chain_epoch_message(mainnet_chain_epoch_at(visible_tip_height)),
+                wire_location::Location::InMempool(wallet::MempoolEntry {
+                    raw_transaction_bytes: payload_bytes.clone(),
+                    compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                    first_seen_unix_millis: 1_700_000_000_000,
+                    ..Default::default()
+                }),
+            )?;
+
+            assert_eq!(
+                response.zip317_conventional_fee_zat,
+                Some(fee_zat),
+                "visible tip {visible_tip_height}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mined_detail_prices_its_conventional_fee_at_its_block_height() -> eyre::Result<()> {
+        let activations = NetworkUpgradeActivations::empty(Network::ZcashMainnet);
+
+        for (block_height, fee_zat) in [(3_589_999, 10_000), (3_590_000, 2_000)] {
+            let (transaction_id, location) = mined_transparent_location_at(block_height)?;
+            let response = transaction_detail_response(
+                None,
+                &activations,
+                transaction_id,
+                chain_epoch_message(mainnet_chain_epoch_at(3_590_000)),
+                location,
+            )?;
+
+            assert_eq!(
+                response.zip317_conventional_fee_zat,
+                Some(fee_zat),
+                "block height {block_height}"
+            );
+        }
+        Ok(())
+    }
+
+    fn mainnet_chain_epoch_at(height: u32) -> ChainEpoch {
+        ChainEpoch {
+            network: Network::ZcashMainnet,
+            settled_tip_hash: Network::ZcashMainnet.genesis_hash(),
+            ..chain_epoch_at(height)
+        }
+    }
+
+    #[test]
     fn mined_detail_reads_the_fee_view_record() -> eyre::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let materialized_view_store = open_spend_view_store(tempdir.path())?;
@@ -1358,11 +1424,17 @@ mod tests {
 
     /// The two-output transparent transaction mined at height 1.
     fn mined_transparent_location() -> eyre::Result<(TransactionId, wire_location::Location)> {
+        mined_transparent_location_at(1)
+    }
+
+    fn mined_transparent_location_at(
+        block_height: u32,
+    ) -> eyre::Result<(TransactionId, wire_location::Location)> {
         let payload_bytes = transparent_transaction_bytes();
         let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
         let parsed = zinder_source::parse_transaction_public_fact_set(
             &payload_bytes,
-            Some(BlockHeight::new(1)),
+            Some(BlockHeight::new(block_height)),
             &activations,
         )?;
         let transaction_id = parsed.public_facts.transaction_id;
@@ -1372,7 +1444,7 @@ mod tests {
             wire_location::Location::Mined(wallet::MinedTransaction {
                 location: Some(wallet::MinedBlockLocation {
                     transaction_id: encode_rpc_transaction_id_hex(transaction_id),
-                    block_height: 1,
+                    block_height,
                     block_hash: "00".repeat(32),
                     tx_index_in_block: 0,
                 }),
