@@ -542,6 +542,12 @@ When ingest loses its live mempool because its node is unavailable, wallet
 and light-wallet compatibility refuse new mempool calls. Losing only the
 forwarding node does not withdraw ingest's mempool.
 
+With `storage.engine = "postgres"`, ingest keeps renewing its mempool
+heartbeat while it waits for the node, and resumes when the node returns.
+PostgreSQL light-wallet readers keep reporting `ingest_control` as ready,
+because the heartbeat stays live. They refuse mempool calls until ingest
+certifies a new mempool snapshot.
+
 In both compatibility modes, `GetLatestBlock` and `GetLightdInfo`
 can fail with `UNAVAILABLE` while `/readyz` returns 200. The
 [stale-tip rule](lightwalletd-compatibility.md#stale-tip) applies when the tip

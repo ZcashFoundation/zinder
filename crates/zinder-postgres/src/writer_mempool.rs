@@ -369,6 +369,12 @@ impl PostgresMempoolWriter {
         Ok(())
     }
 
+    /// Returns the lease duration each heartbeat renews.
+    #[must_use]
+    pub const fn lease_ttl(&self) -> Duration {
+        self.lease_ttl
+    }
+
     const fn event_encoder(&self) -> MempoolEventEncoder {
         MempoolEventEncoder {
             network: self.network,
