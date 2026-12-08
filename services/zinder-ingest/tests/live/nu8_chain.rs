@@ -32,8 +32,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
     BlockHash, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, Network,
-    NetworkUpgradeActivations, TransactionVersion, TransparentInputFact, TransparentLock,
-    TransparentOutPoint,
+    NetworkUpgradeActivations, SerializedBytesDigest, TransactionVersion, TransparentInputFact,
+    TransparentLock, TransparentOutPoint,
     wire::{
         decode_rpc_block_hash_hex, decode_rpc_transaction_id_hex, encode_rpc_block_hash_hex,
         encode_rpc_transaction_id_hex,
@@ -49,7 +49,10 @@ use zinder_store::{
     CanonicalReorgPolicy, CanonicalReplayScan, CanonicalStoreRequirements, RawBlobRetention,
     RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
-use zinder_testkit::live::{LiveTestEnv, init, require_live_for};
+use zinder_testkit::{
+    ChainFixture,
+    live::{LiveTestEnv, init, require_live_for},
+};
 
 use crate::common::{
     fetch_live_network_upgrade_activations, fetch_live_tip_height, regtest_generate_blocks,
@@ -120,6 +123,32 @@ async fn follower_follows_reorgs_that_remove_and_restore_a_post_quantum_spend() 
     let stored = stored_chain(stopped.store.scan_canonical_replay()?)?;
     let coverage = assert_stored_chain_matches_node(&env, &stored, final_tip.height).await?;
     coverage.assert_crosses_nu8_with_a_post_quantum_spend(node.nu8_height)
+}
+
+/// A stored block that differs from the node's fails the comparison with an
+/// error rather than a panic, so a test that reorganized the node still
+/// reconsiders the blocks it invalidated.
+#[test]
+fn a_stored_block_that_differs_from_the_node_fails_without_panicking() -> Result<()> {
+    let fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let block = fixture
+        .block_at(BlockHeight::new(1))
+        .ok_or_else(|| eyre!("the fixture has no block 1"))?;
+    let facts = CanonicalBlockFacts {
+        block_header: block.block_header_artifact(),
+        serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
+        transactions: Vec::new(),
+    };
+    let node = NodeBlock {
+        hash: "00".repeat(32),
+        tx: Vec::new(),
+    };
+    let mismatch = assert_stored_block_matches_node(&facts, &node, &mut Coverage::default());
+    ensure!(
+        mismatch.is_err(),
+        "a block with another hash matched the node"
+    );
+    Ok(())
 }
 
 /// Reorganizes the blocks from `spend_height` to the tip out and back in.
@@ -628,11 +657,11 @@ async fn assert_stored_chain_matches_node(
     stored: &BTreeMap<u32, CanonicalBlockFacts>,
     tip_height: BlockHeight,
 ) -> Result<Coverage> {
-    assert_eq!(
-        stored.keys().copied().collect::<Vec<_>>(),
-        (1..=tip_height.value()).collect::<Vec<_>>(),
-        "stored heights"
-    );
+    ensure_matches(
+        &stored.keys().copied().collect::<Vec<_>>(),
+        &(1..=tip_height.value()).collect::<Vec<_>>(),
+        "stored heights",
+    )?;
     let mut coverage = Coverage::default();
     for (height, facts) in stored {
         let node = node_block(env, BlockHeight::new(*height)).await?;
@@ -647,29 +676,28 @@ fn assert_stored_block_matches_node(
     coverage: &mut Coverage,
 ) -> Result<()> {
     let height = facts.block_header.height.value();
-    assert_eq!(
-        encode_rpc_block_hash_hex(facts.block_header.block_hash),
-        node.hash,
-        "block hash at {height}"
-    );
-    assert_eq!(
-        facts.transactions.len(),
-        node.tx.len(),
-        "transaction count at {height}"
-    );
+    ensure_matches(
+        &encode_rpc_block_hash_hex(facts.block_header.block_hash),
+        &node.hash,
+        format_args!("block hash at {height}"),
+    )?;
+    ensure_matches(
+        &facts.transactions.len(),
+        &node.tx.len(),
+        format_args!("transaction count at {height}"),
+    )?;
     for (index, (stored, oracle)) in facts.transactions.iter().zip(&node.tx).enumerate() {
         let public_facts = &stored.public_facts;
-        assert_eq!(
-            encode_rpc_transaction_id_hex(public_facts.transaction_id),
-            oracle.txid,
-            "transaction {index} at {height}"
-        );
-        assert_eq!(
-            public_facts.version.effective_version(),
-            oracle.version,
-            "version of {}",
-            oracle.txid
-        );
+        ensure_matches(
+            &encode_rpc_transaction_id_hex(public_facts.transaction_id),
+            &oracle.txid,
+            format_args!("transaction {index} at {height}"),
+        )?;
+        ensure_matches(
+            &public_facts.version.effective_version(),
+            &oracle.version,
+            format_args!("version of {}", oracle.txid),
+        )?;
         coverage
             .versions_by_height
             .entry(height)
@@ -677,19 +705,18 @@ fn assert_stored_block_matches_node(
             .insert(oracle.version);
         coverage.post_quantum_outputs += assert_stored_outputs(stored, oracle)?;
         let expected_inputs = oracle.post_quantum_inputs()?;
-        assert_eq!(
-            stored.post_quantum_inputs, expected_inputs,
-            "post-quantum inputs of {}",
-            oracle.txid
-        );
+        ensure_matches(
+            &stored.post_quantum_inputs,
+            &expected_inputs,
+            format_args!("post-quantum inputs of {}", oracle.txid),
+        )?;
         coverage.post_quantum_inputs += expected_inputs.len();
         if public_facts.version == TransactionVersion::V7 && index > 0 {
-            assert_eq!(
-                public_facts.explicit_fee_zat,
-                oracle.stated_fee_zat()?,
-                "stated fee of {}",
-                oracle.txid
-            );
+            ensure_matches(
+                &public_facts.explicit_fee_zat,
+                &oracle.stated_fee_zat()?,
+                format_args!("stated fee of {}", oracle.txid),
+            )?;
             coverage.stated_fees += 1;
         }
     }
@@ -703,22 +730,25 @@ fn assert_stored_outputs(
     stored: &CanonicalTransactionFacts,
     oracle: &NodeTransaction,
 ) -> Result<usize> {
-    assert_eq!(
-        stored.transparent_outputs.len(),
-        oracle.vout.len() + oracle.pqvout.len(),
-        "output count of {}",
-        oracle.txid
-    );
-    assert!(
-        stored
+    ensure_matches(
+        &stored.transparent_outputs.len(),
+        &(oracle.vout.len() + oracle.pqvout.len()),
+        format_args!("output count of {}", oracle.txid),
+    )?;
+    ensure_matches(
+        &stored
             .transparent_outputs
             .iter()
             .filter(|output| output.script_pub_key().is_some())
             .map(|output| output.output_index)
-            .eq(oracle.vout.iter().map(|output| output.n)),
-        "script output indexes of {}",
-        oracle.txid
-    );
+            .collect::<Vec<_>>(),
+        &oracle
+            .vout
+            .iter()
+            .map(|output| output.n)
+            .collect::<Vec<_>>(),
+        format_args!("script output indexes of {}", oracle.txid),
+    )?;
     for output in &oracle.pqvout {
         let matching = stored
             .transparent_outputs
@@ -732,24 +762,35 @@ fn assert_stored_outputs(
                 oracle.txid
             ));
         };
-        assert_eq!(
-            stored_output.value_zat, output.value_zat,
-            "value of {}:{}",
-            oracle.txid, output.n
-        );
-        assert_eq!(
-            stored_output.lock,
-            TransparentLock::PostQuantum {
+        ensure_matches(
+            &stored_output.value_zat,
+            &output.value_zat,
+            format_args!("value of {}:{}", oracle.txid, output.n),
+        )?;
+        ensure_matches(
+            &stored_output.lock,
+            &TransparentLock::PostQuantum {
                 format: output.format,
                 scheme: output.scheme,
                 commitment: hex::decode(&output.commitment)?
                     .try_into()
                     .map_err(|_| eyre!("a post-quantum commitment is 32 bytes"))?,
             },
-            "lock of {}:{}",
-            oracle.txid,
-            output.n
-        );
+            format_args!("lock of {}:{}", oracle.txid, output.n),
+        )?;
     }
     Ok(oracle.pqvout.len())
+}
+
+/// Fails with `what` when the stored value differs from the node's.
+///
+/// A comparison returns its mismatch instead of panicking, so a test that
+/// reorganized the shared node still reconsiders the blocks it invalidated.
+fn ensure_matches<Value: PartialEq + std::fmt::Debug + ?Sized>(
+    stored: &Value,
+    node: &Value,
+    what: impl std::fmt::Display,
+) -> Result<()> {
+    ensure!(stored == node, "{what}: stored {stored:?}, node {node:?}");
+    Ok(())
 }
