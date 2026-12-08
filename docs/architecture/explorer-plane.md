@@ -106,7 +106,16 @@ The Explorer reports two different fees. A field holds one or the other, never b
 - **Paid fee.** The fee a transaction paid: its transparent input values, plus its Sprout, Sapling, Orchard, and Ironwood value balances, minus its transparent output values. A transaction without transparent inputs needs no previous-output value, so its paid fee is known from its own bytes. Otherwise it is known once every transparent input's previous output is resolved, for every privacy shape. A version 7 transaction states its fee, so its paid fee is that stated value, known from its own bytes whatever its inputs. A surface that does not resolve previous outputs reports the paid fee only when it needs none. A coinbase has none, and a transaction whose version or sections Zinder does not model, or whose facts list a null previous output, has an unknown paid fee. Fields named `paid_fee_zat` and `paid_fees_collected_zat` hold it, and `CompactTx.fee` holds it in [compact blocks](../reference/lightwalletd-compatibility.md#compacttxfee).
 - **Conventional fee.** The [ZIP 317](https://zips.z.cash/zip-0317) fee a wallet should attach to a transaction of that shape: the marginal fee times the larger of 2 and the transaction's logical actions. It is not what the transaction paid. Fields named `zip317_conventional_fee_zat`, the `FeeSummary` and `ConventionalFeeDistribution` results, and, despite its name, `BlockSummary.fees_collected_zat` hold it.
 
-Logical actions count the larger of the transparent input and output counts, two per Sprout JoinSplit, the larger of the Sapling spend and output counts, and every Orchard and Ironwood action. ZIP 317 sizes the transparent part by total serialized bytes instead, 150 per input and 34 per output. The two agree for P2PKH outputs and for up to 74 compressed-key P2PKH inputs. Counting gives more logical actions than ZIP 317 when inputs or outputs are smaller than those sizes, such as 75 or more 148-byte P2PKH inputs or 17 or more 32-byte P2SH outputs, and fewer when they are larger, such as multisig inputs or long scripts.
+A transaction's logical actions are the sum of these parts:
+
+- the transparent part, described below;
+- two for each Sprout JoinSplit;
+- the larger of the Sapling spend and output counts;
+- one for each Orchard and Ironwood action.
+
+The transparent part follows [ZIP 317](https://zips.z.cash/zip-0317). Zinder divides the total serialized size of the transparent inputs by 150 bytes and the total serialized size of the transparent outputs by 34 bytes, rounds each quotient up, and takes the larger. An input's serialized size covers its outpoint, its length-prefixed script, and its sequence number. An output's serialized size covers its value and its length-prefixed script. A post-quantum input in a version 7 transaction also counts its 2-byte `sighashInfo`. It takes 42 bytes plus its length-prefixed script. A post-quantum output takes 42 bytes.
+
+For example, one 148-byte P2PKH input and two 34-byte P2PKH outputs are 2 logical actions. Seventeen 32-byte P2SH outputs take 544 bytes, which is 16 logical actions. The component counts on the wire carry no serialized sizes. Answers that carry component counts report the count in a `logical_actions` field beside them. You can reproduce the count from the transaction's bytes.
 
 The marginal fee depends on the network and the height. [ZIP 2009](https://zips.z.cash/zip-2009), as ZIP 317 Revision 2, lowers it from 5,000 to 1,000 zatoshis per logical action at `FEE_REDUCTION_HEIGHT`:
 
