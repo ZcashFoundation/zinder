@@ -445,6 +445,57 @@ impl Nu8RegtestChain {
             .ok_or_else(|| eyre!("transaction byte range lies outside its block"))
     }
 
+    /// The first transaction that creates a post-quantum output, with that
+    /// output's format and scheme bytes set to `format` and `scheme`.
+    ///
+    /// Zakura defines only scheme 1 of format 0, so any other pair forges a
+    /// transaction that locks a coin under a post-quantum scheme this build
+    /// does not define and that otherwise decodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture creates no post-quantum output, or
+    /// its transaction does not hold the output's commitment exactly once.
+    pub fn with_post_quantum_output_pair(&self, format: u8, scheme: u8) -> Result<Vec<u8>> {
+        let (height, index, commitment) = self
+            .oracles
+            .iter()
+            .flat_map(|(height, oracles)| {
+                oracles
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, oracle)| (*height, index, oracle))
+            })
+            .find_map(|(height, index, oracle)| {
+                oracle
+                    .post_quantum_outputs
+                    .first()
+                    .map(|output| (height, index, output.commitment))
+            })
+            .ok_or_else(|| eyre!("the NU8 fixture creates no post-quantum output"))?;
+        let mut transaction = self.transaction_bytes(height, index)?;
+        let offsets = transaction
+            .windows(commitment.len())
+            .enumerate()
+            .filter(|(_, window)| *window == commitment)
+            .map(|(offset, _)| offset)
+            .collect::<Vec<_>>();
+        let [commitment_offset] = offsets.as_slice() else {
+            return Err(eyre!(
+                "the transaction holds the commitment {} times",
+                offsets.len()
+            ));
+        };
+        // A post-quantum output encodes its format and scheme just before
+        // its commitment.
+        commitment_offset
+            .checked_sub(2)
+            .and_then(|start| transaction.get_mut(start..*commitment_offset))
+            .ok_or_else(|| eyre!("the commitment starts the transaction"))?
+            .copy_from_slice(&[format, scheme]);
+        Ok(transaction)
+    }
+
     /// The chain cut at `height`, with the outpoint `from` renamed to `to` in
     /// the transaction at `index` of that block.
     ///

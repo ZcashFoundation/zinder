@@ -403,7 +403,9 @@ mod tests {
     ///
     /// The transactions name an unknown consensus branch, an overwintered
     /// version above 7, version 7 under a version group ID this build does
-    /// not decode, and a version 7 bundle this build does not decode.
+    /// not decode, a version 7 bundle this build does not decode, and a
+    /// version 7 post-quantum output under a scheme this build does not
+    /// define.
     #[test]
     fn build_mempool_entry_keeps_a_newer_protocol_transaction_opaque()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -418,6 +420,8 @@ mod tests {
             0x8787_A320,
         );
         let zip_233_bundle = version_7_with_zip_233_delta();
+        let undefined_post_quantum_scheme =
+            Nu8RegtestChain::load()?.with_post_quantum_output_pair(0, 2)?;
         let node_identity = (
             TransactionId::from_bytes([0xEE; 32]),
             Some(AuthDigest::from_bytes([0xAB; 32])),
@@ -428,6 +432,7 @@ mod tests {
             version_eight,
             other_version_7_draft,
             zip_233_bundle,
+            undefined_post_quantum_scheme,
         ] {
             assert!(
                 zinder_source::decode::decode_transaction(&raw_transaction_bytes)
@@ -459,7 +464,7 @@ mod tests {
         assert!(
             metrics_handle
                 .render()
-                .contains("zinder_mempool_opaque_entries_total 4")
+                .contains("zinder_mempool_opaque_entries_total 5")
         );
         Ok(())
     }
