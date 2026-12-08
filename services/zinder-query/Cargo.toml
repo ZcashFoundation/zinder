@@ -31,7 +31,6 @@ tonic-health.workspace = true
 tonic-reflection.workspace = true
 tonic-types.workspace = true
 tracing.workspace = true
-zebra-chain.workspace = true
 zinder-core.workspace = true
 zinder-postgres.workspace = true
 zinder-proto.workspace = true
@@ -59,4 +58,5 @@ tokio = { workspace = true, features = ["macros", "process", "rt", "rt-multi-thr
 tonic = { workspace = true, features = ["transport"] }
 tonic-reflection.workspace = true
 tracing-subscriber.workspace = true
+zebra-chain.workspace = true
 zinder-testkit.workspace = true
