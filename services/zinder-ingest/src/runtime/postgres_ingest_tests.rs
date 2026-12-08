@@ -177,6 +177,212 @@ async fn postgres_follower_fails_over_when_checkpoint_reads_keep_failing() -> ey
     assert_successor_can_acquire(config, reorg, &activations, 2).await
 }
 
+/// The node answers the next block's checkpoint read only after the writer's
+/// lease would have expired. The writer keeps its lease while it waits and
+/// commits the block under the same fence term.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_keeps_its_lease_through_a_slow_node_request() -> eyre::Result<()> {
+    let follower = SlowNodeFollower::start("slow_request").await?;
+    let mut writer = follower.open_writer().await?;
+    let lease_term = writer.lease_term();
+    tokio::time::timeout(
+        SlowNodeFollower::RUN_DEADLINE,
+        Box::pin(follower.follow(&mut writer)),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("the writer did not commit the block the node held"))??;
+    assert_eq!(writer.event_fence().visible_tip(), follower.next_tip);
+    // A renewal succeeds only for the same owner and term on a live lease.
+    writer.renew_lease().await?;
+    assert_eq!(writer.lease_term(), lease_term);
+    writer.release_lease().await?;
+    follower.assert_visible_tip(3).await
+}
+
+/// A writer whose lease is taken while the node holds a request stops with
+/// the lost fence and commits nothing.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_stops_when_its_lease_is_taken_mid_request() -> eyre::Result<()> {
+    let follower = SlowNodeFollower::start("taken_lease").await?;
+    let mut writer = follower.open_writer().await?;
+    let lease_term = writer.lease_term();
+    let take_lease = async {
+        while follower
+            .fixture
+            .server
+            .requests_for("z_gettreestate")?
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Reopening under the same owner takes the lease with a new term.
+        follower.open_writer().await
+    };
+    let (follow_outcome, successor) = tokio::time::timeout(SlowNodeFollower::RUN_DEADLINE, async {
+        tokio::join!(Box::pin(follower.follow(&mut writer)), take_lease)
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the writer kept following after its lease was taken"))?;
+    let successor = successor?;
+    assert!(successor.lease_term() > lease_term);
+    assert!(
+        matches!(
+            follow_outcome,
+            Err(crate::CanonicalFollowError::PostgresStore(
+                zinder_postgres::PostgresStoreError::WriterFenceLost { expected_term, .. }
+            )) if expected_term == lease_term
+        ),
+        "{follow_outcome:?}"
+    );
+    successor.release_lease().await?;
+    follower.assert_visible_tip(2).await
+}
+
+/// A store at the second block of [`rewind_test_chain`] and a slow node.
+///
+/// The node reports the next block and answers each checkpoint read only
+/// after [`Self::SLOW_REQUEST`], which is longer than the writer's lease.
+/// Every network upgrade activates above these blocks, so their empty
+/// checkpoints are valid and the next block can commit.
+struct SlowNodeFollower {
+    fixture: PostgresIngestFixture,
+    config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: Arc<zinder_core::NetworkUpgradeActivations>,
+    next_tip: zinder_core::BlockId,
+}
+
+impl SlowNodeFollower {
+    const SLOW_REQUEST: Duration = Duration::from_secs(5);
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+    const RUN_DEADLINE: Duration = Duration::from_secs(20);
+
+    async fn start(label: &str) -> eyre::Result<Self> {
+        use zebra_chain::serialization::ZcashSerialize as _;
+        use zinder_core::{BlockHash, BlockHeight, BlockId};
+        use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+        let (chain, _) = rewind_test_chain()?;
+        let [settled_tip, visible_tip, _] = chain.as_slice() else {
+            return Err(eyre::eyre!("the test chain has three blocks"));
+        };
+        let next = block_at_height(visible_tip.hash.as_bytes(), 3)?;
+        let next_tip = BlockId::new(BlockHeight::new(3), BlockHash::from_bytes(next.hash().0));
+        let empty = serde_json::json!({"commitments": {}});
+        let checkpoint = serde_json::json!({
+            "height": next_tip.height.value(),
+            "hash": zinder_core::wire::encode_rpc_block_hash_hex(next_tip.hash),
+            "time": next.header.time.timestamp(),
+            "sapling": empty,
+            "orchard": empty,
+            "ironwood": empty,
+        });
+        let server = JsonRpcTestServer::start([
+            tip_stub(next_tip),
+            block_stub(&next.zcash_serialize_to_vec()?),
+            method("z_gettreestate").reply_with(move |_| {
+                RpcReply::delayed(Self::SLOW_REQUEST, RpcReply::result(checkpoint.clone()))
+            }),
+        ])?;
+        let mut fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
+        let endpoint = super::IngestNodeEndpoint::ZebraJsonRpc(ZebraJsonRpcSource::new(
+            zinder_core::Network::ZcashRegtest,
+            fixture.server.url(),
+            zinder_source::NodeAuth::None,
+            Self::REQUEST_TIMEOUT,
+        )?);
+        fixture.nodes = zinder_source::NodeSet::new(endpoint, []).0;
+        let delayed_upgrades = zinder_testkit::sample_regtest_upgrade_activations()
+            .activations()
+            .iter()
+            .cloned()
+            .map(|mut upgrade| {
+                upgrade.activation_height = BlockHeight::new(1_000);
+                upgrade
+            })
+            .collect();
+        let activations = Arc::new(zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashRegtest,
+            delayed_upgrades,
+        )?);
+        let config = fixture_writer_config(&fixture)?;
+        let reorg = zinder_store::CanonicalReorgPolicy::new(
+            fixture.command_config.runtime_config.reorg_window_blocks,
+        )?;
+        publish_postgres_ingest_test_chain(
+            config.clone(),
+            reorg,
+            &activations,
+            &chain[..2],
+            *settled_tip,
+        )
+        .await?;
+        Ok(Self {
+            fixture,
+            config,
+            reorg,
+            activations,
+            next_tip,
+        })
+    }
+
+    /// Opens the store as the fixture's owner with a [`SHORT_WRITER_LEASE`].
+    async fn open_writer(&self) -> eyre::Result<zinder_postgres::PostgresCanonicalWriter> {
+        let mut config = self.config.clone();
+        config.lease_ttl = SHORT_WRITER_LEASE;
+        Ok(zinder_postgres::PostgresCanonicalWriter::open_ready(
+            config,
+            self.activations.network(),
+            zinder_store::RawBlobRetention::None,
+            self.reorg,
+            &self.activations,
+        )
+        .await?)
+    }
+
+    /// Follows the node until `writer` commits the node's tip.
+    async fn follow(
+        &self,
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+    ) -> Result<(), crate::CanonicalFollowError> {
+        let mut follow = super::canonical_writer_config(
+            &self.fixture.command_config,
+            Arc::clone(&self.activations),
+        )
+        .follow;
+        follow.request_timeout = Self::REQUEST_TIMEOUT;
+        follow.target_height = Some(self.next_tip.height);
+        let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+        let (epoch_tx, _epochs) = tokio::sync::watch::channel(writer.visible_epoch());
+        crate::writer::postgres_writer::follow_postgres_writer(
+            writer,
+            &self.fixture.nodes,
+            follow,
+            (
+                &self.activations,
+                &readiness,
+                &self.fixture.cancel,
+                &epoch_tx,
+            ),
+        )
+        .await
+    }
+
+    /// Checks that a successor opens the store at `visible_tip_height`, then
+    /// drops the store.
+    async fn assert_visible_tip(self, visible_tip_height: u32) -> eyre::Result<()> {
+        assert_successor_can_acquire(
+            self.config,
+            self.reorg,
+            &self.activations,
+            visible_tip_height,
+        )
+        .await
+    }
+}
+
 /// Follows a node whose tip is `node_tip_height`, an older block of the store's chain.
 ///
 /// The check passes once the writer reports the node unavailable for
@@ -296,6 +502,43 @@ fn block_on(parent: [u8; 32]) -> zebra_chain::block::Block {
         header: Arc::new(header),
         transactions: genesis.transactions.clone(),
     }
+}
+
+/// A block at `height` whose parent is `parent`, made from [`block_on`] by
+/// moving its coinbase to `height`.
+fn block_at_height(parent: [u8; 32], height: u32) -> eyre::Result<zebra_chain::block::Block> {
+    use zebra_chain::{
+        block::{Height, merkle::Root},
+        serialization::{ZcashDeserializeInto as _, ZcashSerialize as _},
+        transparent::Input,
+    };
+
+    let mut block = block_on(parent);
+    let coinbase = block
+        .transactions
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing coinbase"))?;
+    let original = coinbase
+        .inputs()
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing coinbase input"))?
+        .zcash_serialize_to_vec()?;
+    let replacement = Input::Coinbase {
+        height: Height(height),
+        data: vec![0],
+        sequence: u32::MAX,
+    };
+    // The only input of a version 1 transaction follows its version and input count.
+    let input_bytes = 5..5 + original.len();
+    let mut transaction = coinbase.zcash_serialize_to_vec()?;
+    if transaction.get(input_bytes.clone()) != Some(original.as_slice()) {
+        return Err(eyre::eyre!("the coinbase is not a version 1 transaction"));
+    }
+    transaction.splice(input_bytes, replacement.zcash_serialize_to_vec()?);
+    block.transactions = vec![Arc::new(transaction.as_slice().zcash_deserialize_into()?)];
+    let header = Arc::make_mut(&mut block.header);
+    header.merkle_root = block.transactions.iter().collect::<Root>();
+    Ok(block)
 }
 
 /// Answers every `getbestblockheightandhash` with `tip`.

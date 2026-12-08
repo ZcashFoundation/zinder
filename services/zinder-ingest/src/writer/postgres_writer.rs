@@ -675,7 +675,7 @@ struct PostgresFollowState {
     next_event_retention_check: TokioInstant,
 }
 
-async fn follow_postgres_writer(
+pub(crate) async fn follow_postgres_writer(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     config: crate::CanonicalFollowConfig,
@@ -709,25 +709,30 @@ async fn follow_postgres_writer(
             writer.renew_lease(),
         )
         .await?;
-        let observed_tip =
-            match source_request(config.request_timeout, cancel, nodes.tip_id()).await {
-                Ok(tip) => tip,
-                Err(CanonicalFollowError::Cancelled) => return Ok(()),
-                Err(CanonicalFollowError::Source(source_err)) => {
-                    if !recover_postgres_source_failure(
-                        writer,
-                        source_err,
-                        (&mut state.source_outage, &mut state.last_lease_renewal),
-                        (readiness, &config, cancel),
-                    )
-                    .await?
-                    {
-                        return Ok(());
-                    }
-                    continue;
+        let tip_read = renew_lease_while(
+            source_request(config.request_timeout, cancel, nodes.tip_id()),
+            || writer.renew_lease(),
+            state.lease_renew_interval,
+            &mut state.last_lease_renewal,
+        );
+        let observed_tip = match tip_read.await {
+            Ok(tip) => tip,
+            Err(CanonicalFollowError::Cancelled) => return Ok(()),
+            Err(CanonicalFollowError::Source(source_err)) => {
+                if !recover_postgres_source_failure(
+                    writer,
+                    source_err,
+                    (&mut state.source_outage, &mut state.last_lease_renewal),
+                    (readiness, &config, cancel),
+                )
+                .await?
+                {
+                    return Ok(());
                 }
-                Err(other) => return Err(other),
-            };
+                continue;
+            }
+            Err(other) => return Err(other),
+        };
         let stepped = step_postgres_follow_iteration(
             writer,
             nodes,
@@ -819,7 +824,11 @@ async fn step_postgres_follow_iteration(
             writer,
             nodes,
             config,
-            (activations, cancel),
+            (
+                activations,
+                cancel,
+                (state.lease_renew_interval, &mut state.last_lease_renewal),
+            ),
             (observed_tip, None),
         )
         .await?;
@@ -841,13 +850,23 @@ async fn step_postgres_follow_iteration(
         )
         .await;
     }
-    let source_block = fetch_next_postgres_block(nodes, visible_tip, config, cancel).await?;
+    let source_block = renew_lease_while(
+        fetch_next_postgres_block(nodes, visible_tip, config, cancel),
+        || writer.renew_lease(),
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
+    )
+    .await?;
     if source_block.parent_hash != visible_tip.hash {
         state.tip_checkpoint = apply_postgres_replacement(
             writer,
             nodes,
             config,
-            (activations, cancel),
+            (
+                activations,
+                cancel,
+                (state.lease_renew_interval, &mut state.last_lease_renewal),
+            ),
             (observed_tip, Some(source_block)),
         )
         .await?;
@@ -942,10 +961,15 @@ async fn commit_postgres_live_append(
 ) -> Result<(), CanonicalFollowError> {
     let next_height = source_block.height;
     let next_id = BlockId::new(next_height, source_block.hash);
-    let source_checkpoint = source_request(
-        config.request_timeout,
-        cancel,
-        nodes.fetch_chain_checkpoint_for_block(next_id, activations),
+    let source_checkpoint = renew_lease_while(
+        source_request(
+            config.request_timeout,
+            cancel,
+            nodes.fetch_chain_checkpoint_for_block(next_id, activations),
+        ),
+        || writer.renew_lease(),
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
     )
     .await?;
     let prepared = prepare_live_block(
@@ -955,12 +979,17 @@ async fn commit_postgres_live_append(
         activations,
         writer.raw_blob_retention(),
     )?;
-    let subtree_roots = confirm_live_subtree_roots(
-        nodes,
-        config.request_timeout,
-        cancel,
-        activations,
-        &prepared,
+    let subtree_roots = renew_lease_while(
+        confirm_live_subtree_roots(
+            nodes,
+            config.request_timeout,
+            cancel,
+            activations,
+            &prepared,
+        ),
+        || writer.renew_lease(),
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
     )
     .await?;
     let settled_tip = resolve_append_settled_tip(writer, next_height, source_block.hash).await?;
@@ -1062,7 +1091,11 @@ async fn apply_postgres_replacement(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     config: &crate::CanonicalFollowConfig,
-    (activations, cancel): (&NetworkUpgradeActivations, &CancellationToken),
+    (activations, cancel, (renew_cadence, last_renewal)): (
+        &NetworkUpgradeActivations,
+        &CancellationToken,
+        (Duration, &mut TokioInstant),
+    ),
     (observed_tip, prefetched): (BlockId, Option<SourceBlock>),
 ) -> Result<CommitmentTreeCheckpoint, CanonicalFollowError> {
     let mut memory = ReplacementMemory::new(config.max_replacement_bytes);
@@ -1070,7 +1103,7 @@ async fn apply_postgres_replacement(
         writer,
         nodes,
         config,
-        cancel,
+        (cancel, (renew_cadence, &mut *last_renewal)),
         (observed_tip, prefetched, &mut memory),
     )
     .await?;
@@ -1100,19 +1133,25 @@ async fn apply_postgres_replacement(
             local_tip,
             source_tip: observed_tip,
         })?;
-    let (pairs, final_cp) = prepare_postgres_replacement_suffix(
-        nodes,
-        config,
-        activations,
-        cancel,
-        &mut memory,
-        (
-            first_replaced_height,
-            replacement_tip_height,
-            writer.raw_blob_retention(),
-            &mut predecessor_cp,
-            &mut source_blocks,
+    // Preparing the suffix reads only the node, so the lease renews meanwhile.
+    let (pairs, final_cp) = renew_lease_while(
+        prepare_postgres_replacement_suffix(
+            nodes,
+            config,
+            activations,
+            cancel,
+            &mut memory,
+            (
+                first_replaced_height,
+                replacement_tip_height,
+                writer.raw_blob_retention(),
+                &mut predecessor_cp,
+                &mut source_blocks,
+            ),
         ),
+        || writer.renew_lease(),
+        renew_cadence,
+        last_renewal,
     )
     .await?;
     writer
@@ -1130,7 +1169,7 @@ async fn discover_postgres_fork(
     writer: &PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     config: &crate::CanonicalFollowConfig,
-    cancel: &CancellationToken,
+    (cancel, (renew_cadence, last_renewal)): (&CancellationToken, (Duration, &mut TokioInstant)),
     (observed_tip, prefetched, memory): (BlockId, Option<SourceBlock>, &mut ReplacementMemory),
 ) -> Result<(BlockId, BTreeMap<BlockHeight, SourceBlock>), CanonicalFollowError> {
     let epoch = writer.visible_epoch();
@@ -1155,8 +1194,13 @@ async fn discover_postgres_fork(
     let mut common_parent = None;
     let mut discovered_blocks = 0_u32;
     while let Some(height) = search_height.filter(|h| *h > settled_tip.height) {
-        let src_blk =
-            source_request(config.request_timeout, cancel, nodes.fetch_block_at(height)).await?;
+        let src_blk = renew_lease_while(
+            source_request(config.request_timeout, cancel, nodes.fetch_block_at(height)),
+            || writer.renew_lease(),
+            renew_cadence,
+            last_renewal,
+        )
+        .await?;
         let local_hash = writer.block_hash_at_height(height).await?.ok_or(
             CanonicalFollowError::ReorgRequired {
                 local_tip,
@@ -1324,7 +1368,7 @@ async fn recover_postgres_source_failure(
 }
 
 async fn wait_postgres_tip_or_cancel<Renew, Renewed>(
-    mut renew: Renew,
+    renew: Renew,
     wait_duration: Duration,
     renew_cadence: Duration,
     last_renewal: &mut TokioInstant,
@@ -1335,10 +1379,35 @@ where
     Renewed: Future<Output = Result<(), PostgresStoreError>>,
 {
     let deadline = TokioInstant::now() + wait_duration;
+    let wait = async {
+        tokio::select! {
+            () = cancel.cancelled() => Ok(false),
+            () = tokio::time::sleep_until(deadline) => Ok(true),
+        }
+    };
+    renew_lease_while(wait, renew, renew_cadence, last_renewal).await
+}
+
+/// Awaits `wait`, renewing the lease each time `renew_cadence` passes after
+/// `last_renewal`.
+///
+/// A renewal pauses `wait`, so `wait` must not use the database: a paused
+/// commit would hold the fence row the renewal locks, and a paused read could
+/// hold the pool connection the renewal needs.
+async fn renew_lease_while<T, Renew, Renewed>(
+    wait: impl Future<Output = Result<T, CanonicalFollowError>>,
+    mut renew: Renew,
+    renew_cadence: Duration,
+    last_renewal: &mut TokioInstant,
+) -> Result<T, CanonicalFollowError>
+where
+    Renew: FnMut() -> Renewed,
+    Renewed: Future<Output = Result<(), PostgresStoreError>>,
+{
+    tokio::pin!(wait);
     loop {
         tokio::select! {
-            () = cancel.cancelled() => return Ok(false),
-            () = tokio::time::sleep_until(deadline) => return Ok(true),
+            outcome = &mut wait => return outcome,
             () = tokio::time::sleep_until(*last_renewal + renew_cadence) => {
                 renew().await?;
                 *last_renewal = TokioInstant::now();

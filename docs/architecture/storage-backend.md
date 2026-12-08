@@ -722,6 +722,13 @@ batch writes and overlapping seal catalog commits use `synchronous_commit = off`
 The synchronous ready commit flushes every earlier commit before readers see
 the store.
 
+The `zinder index` writer holds its lease for 30 seconds. While it waits for
+its node, it renews the lease every 10 seconds. This covers each node
+request, the wait at the tip, and the backoff after a failed request. A node
+request can therefore take longer than the lease. Each commit also renews the
+lease in its own transaction. If a renewal or a commit finds that the lease
+expired or that a newer term holds it, the writer stops.
+
 On orderly shutdown or when ingest reaches its target height, the writer stops
 the mempool worker and attempts to release both leases within three seconds,
 which outlasts the server-side timeout of an abandoned cleanup delete.
