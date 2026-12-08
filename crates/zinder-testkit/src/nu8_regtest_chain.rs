@@ -12,10 +12,14 @@
 //! post-quantum lookup string and script address involved, at the tip and
 //! while each of two reorganizations had a block invalidated.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Cursor,
+};
 
 use eyre::{Result, eyre};
 use serde_json::Value;
+use zakura_primitives::transaction::v7::{BundleId, Envelope};
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, BlockId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ConsensusBranchId, LockboxDeposit, Network,
@@ -457,22 +461,7 @@ impl Nu8RegtestChain {
     /// Returns an error when the fixture creates no post-quantum output, or
     /// its transaction does not hold the output's commitment exactly once.
     pub fn with_post_quantum_output_pair(&self, format: u8, scheme: u8) -> Result<Vec<u8>> {
-        let (height, index, commitment) = self
-            .oracles
-            .iter()
-            .flat_map(|(height, oracles)| {
-                oracles
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, oracle)| (*height, index, oracle))
-            })
-            .find_map(|(height, index, oracle)| {
-                oracle
-                    .post_quantum_outputs
-                    .first()
-                    .map(|output| (height, index, output.commitment))
-            })
-            .ok_or_else(|| eyre!("the NU8 fixture creates no post-quantum output"))?;
+        let (height, index, commitment) = self.first_post_quantum_output()?;
         let mut transaction = self.transaction_bytes(height, index)?;
         let offsets = transaction
             .windows(commitment.len())
@@ -494,6 +483,55 @@ impl Nu8RegtestChain {
             .ok_or_else(|| eyre!("the commitment starts the transaction"))?
             .copy_from_slice(&[format, scheme]);
         Ok(transaction)
+    }
+
+    /// The first transaction that creates a post-quantum output, with
+    /// `extra_outputs` more post-quantum outputs appended. Each copies the
+    /// transaction's last post-quantum output with no value.
+    ///
+    /// The transaction still decodes. Each added output takes 42 bytes of
+    /// the transaction and one more entry in every list of its post-quantum
+    /// outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture creates no post-quantum output, or
+    /// its transaction's transparent bundle does not parse.
+    pub fn with_extra_post_quantum_outputs(&self, extra_outputs: usize) -> Result<Vec<u8>> {
+        let (height, index, _) = self.first_post_quantum_output()?;
+        let transaction = self.transaction_bytes(height, index)?;
+        let (header, deltas, mut effects, auths) =
+            Envelope::read(Cursor::new(&transaction))?.into_parts();
+        let transparent = effects
+            .iter_mut()
+            .find(|bundle| bundle.bundle == BundleId::TRANSPARENT)
+            .ok_or_else(|| eyre!("the transaction has no transparent bundle"))?;
+        transparent.data = with_appended_post_quantum_outputs(&transparent.data, extra_outputs)?;
+        let mut rewritten = Vec::new();
+        Envelope::new(header, deltas, effects, auths)
+            .map_err(|error| eyre!("the rewritten envelope is invalid: {error}"))?
+            .write(&mut rewritten)?;
+        Ok(rewritten)
+    }
+
+    /// The block height, block position, and commitment of the first
+    /// transaction that creates a post-quantum output.
+    fn first_post_quantum_output(&self) -> Result<(BlockHeight, usize, [u8; 32])> {
+        self.oracles
+            .iter()
+            .flat_map(|(height, oracles)| {
+                oracles
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, oracle)| (*height, index, oracle))
+            })
+            .find_map(|(height, index, oracle)| {
+                oracle
+                    .post_quantum_outputs
+                    .first()
+                    .map(|output| (height, index, output.commitment))
+            })
+            .ok_or_else(|| eyre!("the NU8 fixture creates no post-quantum output"))
     }
 
     /// The chain cut at `height`, with the outpoint `from` renamed to `to` in
@@ -851,6 +889,98 @@ fn unsigned(object: &Value, name: &str) -> Result<u64> {
     field(object, name)?
         .as_u64()
         .ok_or_else(|| eyre!("the NU8 fixture field {name} is not an unsigned integer"))
+}
+
+/// Appends `extra_outputs` copies of the last post-quantum output, with no
+/// value, to the effecting data of a version 7 transparent bundle.
+///
+/// The effecting data lists the legacy inputs (40 bytes each), the legacy outputs (a
+/// value and a `compactSize`-prefixed script each), the post-quantum inputs
+/// (40 bytes each), and the post-quantum outputs (42 bytes each), every list
+/// after a `compactSize` count. The bytes after the outputs stay last.
+fn with_appended_post_quantum_outputs(effects: &[u8], extra_outputs: usize) -> Result<Vec<u8>> {
+    const INPUT_BYTES: usize = 40;
+    const VALUE_BYTES: usize = 8;
+    const POST_QUANTUM_OUTPUT_BYTES: usize = 42;
+    let mut position = 0;
+    let legacy_inputs = usize::try_from(compact_size_at(effects, &mut position)?)?;
+    position += legacy_inputs * INPUT_BYTES;
+    for _ in 0..compact_size_at(effects, &mut position)? {
+        position += VALUE_BYTES;
+        position += usize::try_from(compact_size_at(effects, &mut position)?)?;
+    }
+    let post_quantum_inputs = usize::try_from(compact_size_at(effects, &mut position)?)?;
+    position += post_quantum_inputs * INPUT_BYTES;
+    let count_start = position;
+    let post_quantum_outputs = compact_size_at(effects, &mut position)?;
+    let outputs_end = position + usize::try_from(post_quantum_outputs)? * POST_QUANTUM_OUTPUT_BYTES;
+    let outputs = effects
+        .get(position..outputs_end)
+        .ok_or_else(|| eyre!("the transparent bundle ends inside its post-quantum outputs"))?;
+    let mut appended = outputs
+        .as_chunks::<POST_QUANTUM_OUTPUT_BYTES>()
+        .0
+        .last()
+        .ok_or_else(|| eyre!("the transparent bundle has no post-quantum output"))?
+        .to_vec();
+    appended
+        .get_mut(..VALUE_BYTES)
+        .ok_or_else(|| eyre!("a post-quantum output is shorter than its value"))?
+        .fill(0);
+    let mut rewritten = effects
+        .get(..count_start)
+        .ok_or_else(|| eyre!("the post-quantum output count lies outside the bundle"))?
+        .to_vec();
+    rewritten.extend(encode_compact_size(
+        post_quantum_outputs + u64::try_from(extra_outputs)?,
+    ));
+    rewritten.extend_from_slice(outputs);
+    for _ in 0..extra_outputs {
+        rewritten.extend_from_slice(&appended);
+    }
+    rewritten.extend_from_slice(effects.get(outputs_end..).unwrap_or_default());
+    Ok(rewritten)
+}
+
+/// Reads the `compactSize` at `position` and moves `position` past it.
+fn compact_size_at(bytes: &[u8], position: &mut usize) -> Result<u64> {
+    let marker = *bytes
+        .get(*position)
+        .ok_or_else(|| eyre!("a compactSize lies past the end of the bytes"))?;
+    let width = match marker {
+        0xFD => 2,
+        0xFE => 4,
+        0xFF => 8,
+        _ => {
+            *position += 1;
+            return Ok(u64::from(marker));
+        }
+    };
+    let start = *position + 1;
+    let field = bytes
+        .get(start..start + width)
+        .ok_or_else(|| eyre!("a compactSize lies past the end of the bytes"))?;
+    let mut little_endian = [0_u8; 8];
+    little_endian
+        .get_mut(..width)
+        .ok_or_else(|| eyre!("a compactSize is wider than eight bytes"))?
+        .copy_from_slice(field);
+    *position = start + width;
+    Ok(u64::from_le_bytes(little_endian))
+}
+
+/// Encodes `count` as the shortest `compactSize`.
+fn encode_compact_size(count: u64) -> Vec<u8> {
+    match (
+        u8::try_from(count),
+        u16::try_from(count),
+        u32::try_from(count),
+    ) {
+        (Ok(byte), _, _) if byte < 0xFD => vec![byte],
+        (_, Ok(field), _) => [&[0xFD][..], &field.to_le_bytes()].concat(),
+        (_, _, Ok(field)) => [&[0xFE][..], &field.to_le_bytes()].concat(),
+        _ => [&[0xFF][..], &count.to_le_bytes()].concat(),
+    }
 }
 
 #[cfg(test)]

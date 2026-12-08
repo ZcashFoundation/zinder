@@ -17,7 +17,11 @@
 //!    decoded entry and checked by the index's live-outpoint invariants: the
 //!    script ones from the scan data, then a version 7 transaction's
 //!    post-quantum ones, which the scan data leaves out.
-//! 4. Stamps the visible [`ChainEpoch`] supplied by ingest at observation
+//! 4. Keeps the transaction as an opaque entry when its decoded entry would
+//!    not fit an otherwise empty snapshot page, so every admitted entry does.
+//!    The lists of step 3 repeat each input and output, so an entry can
+//!    encode to more than twice its raw bytes.
+//! 5. Stamps the visible [`ChainEpoch`] supplied by ingest at observation
 //!    time. The chain epoch is the one stored alongside the source entry's
 //!    wall-clock observation time, not the chain epoch at the moment a
 //!    consumer reads the entry.
@@ -27,15 +31,30 @@ use std::time::Duration;
 use thiserror::Error;
 use zinder_core::{
     AuthDigest, ChainEpoch, MAX_RAW_TRANSACTION_BYTES, MempoolEntry, MempoolObservation,
-    MempoolTransactionData, TransactionId, wire::encode_rpc_transaction_id_hex,
+    MempoolTransactionData, RawTransactionBytes, TransactionId,
+    wire::encode_rpc_transaction_id_hex,
 };
 use zinder_source::{
     MempoolHydrationFailureReason, MempoolSourceEntry, SourceFailureClass,
     decode::{DecodeError, DecodedTransaction, decode_transaction},
 };
 
+use zinder_proto::v1::wallet;
+use zinder_store::mempool_entry_message;
+
 use crate::artifact_builder::compact_transaction_data;
 use crate::source_recovery::default_recovery_backoff;
+use crate::writer::ingest_control::MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES;
+
+/// Bytes a `MempoolSnapshotResponse` reserves for everything but its
+/// entries: the chain view, the event and page cursors, the source tip, and
+/// the snapshot age.
+pub(crate) const SNAPSHOT_ENVELOPE_HEADROOM_BYTES: usize = 4 * 1_024;
+
+/// The most bytes one entry may take in a snapshot response, so that any
+/// admitted entry fits an otherwise empty page.
+pub(crate) const MAX_SNAPSHOT_ENTRY_BYTES: usize =
+    MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES - SNAPSHOT_ENVELOPE_HEADROOM_BYTES;
 
 /// Error returned while finalizing a [`MempoolEntry`] from a source entry.
 ///
@@ -103,9 +122,11 @@ pub enum MempoolEntryBuildError {
 /// A refusal that names a newer protocol yields an opaque entry and increments
 /// `zinder_mempool_opaque_entries_total`. The node admitted the transaction to
 /// its mempool, which corroborates that the bytes use a protocol this build
-/// does not decode. Bytes longer than [`MAX_RAW_TRANSACTION_BYTES`], any other
-/// refusal, and decodable bytes that contradict the source-reported identity
-/// are an error.
+/// does not decode. A decoded entry longer than [`MAX_SNAPSHOT_ENTRY_BYTES`]
+/// in a snapshot response is kept opaque too, because the node relays it in
+/// every snapshot and refusing it would withdraw the mempool until it leaves.
+/// Bytes longer than [`MAX_RAW_TRANSACTION_BYTES`], any other refusal, and
+/// decodable bytes that contradict the source-reported identity are an error.
 pub fn build_mempool_entry(
     source_entry: MempoolSourceEntry,
     visible_chain_epoch: ChainEpoch,
@@ -127,9 +148,11 @@ pub fn build_mempool_entry(
         Ok(parsed_transaction) => parsed_transaction,
         Err(decode_error) if decode_error.newer_protocol().is_some() => {
             return Ok(opaque_mempool_entry(
-                source_entry,
+                source_entry.transaction_id,
+                source_entry.auth_digest,
+                source_entry.raw_transaction_bytes,
                 observation,
-                &decode_error,
+                &OpaqueCause::NewerProtocol(&decode_error),
             ));
         }
         Err(source) => return Err(MempoolEntryBuildError::TransactionDecodeFailed { source }),
@@ -155,7 +178,7 @@ pub fn build_mempool_entry(
     let mut compact_transaction_data = compact_transaction_data(&parsed_transaction)
         .map_err(|source| MempoolEntryBuildError::CompactTransactionBuildFailed { source })?;
     compact_transaction_data.fee_zat = stated_compact_fee(&parsed_transaction);
-    MempoolEntry::new(
+    let entry = MempoolEntry::new(
         source_entry.transaction_id,
         auth_digest,
         source_entry.raw_transaction_bytes,
@@ -165,7 +188,34 @@ pub fn build_mempool_entry(
         },
         observation,
     )
-    .map_err(|_| MempoolEntryBuildError::TransparentOutputIndexOverflow)
+    .map_err(|_| MempoolEntryBuildError::TransparentOutputIndexOverflow)?;
+    let encoded_bytes = encoded_repeated_snapshot_entry_len(&mempool_entry_message(&entry));
+    if encoded_bytes <= MAX_SNAPSHOT_ENTRY_BYTES {
+        return Ok(entry);
+    }
+    let parts = entry.into_parts();
+    Ok(opaque_mempool_entry(
+        parts.transaction_id,
+        parts.auth_digest,
+        parts.raw_transaction_bytes,
+        parts.observation,
+        &OpaqueCause::EntryTooLarge { encoded_bytes },
+    ))
+}
+
+/// Returns the bytes `entry` takes in the repeated `entries` field of a
+/// `MempoolSnapshotResponse`.
+pub(crate) fn encoded_repeated_snapshot_entry_len(entry: &wallet::MempoolEntry) -> usize {
+    use prost::Message as _;
+
+    let payload_len = entry.encoded_len();
+    // `MempoolSnapshotResponse.entries` uses field tag 4 (`(4 << 3) | 2`),
+    // whose wire key is 1 byte, followed by the length-delimiter varint.
+    1_usize
+        .saturating_add(prost::encoding::encoded_len_varint(
+            u64::try_from(payload_len).unwrap_or(u64::MAX),
+        ))
+        .saturating_add(payload_len)
 }
 
 /// Returns the fee a pending transaction states, as its mined compact data
@@ -235,24 +285,62 @@ pub(crate) fn record_mempool_hydration_failure(
     retry_after
 }
 
+/// Why ingest keeps a node mempool transaction as an opaque entry.
+enum OpaqueCause<'refusal> {
+    /// The decoder refused the bytes as a newer protocol.
+    NewerProtocol(&'refusal DecodeError),
+    /// The decoded entry takes `encoded_bytes` in a snapshot response, more
+    /// than [`MAX_SNAPSHOT_ENTRY_BYTES`].
+    EntryTooLarge { encoded_bytes: usize },
+}
+
+impl OpaqueCause<'_> {
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::NewerProtocol(_) => "newer_protocol",
+            Self::EntryTooLarge { .. } => "entry_too_large",
+        }
+    }
+}
+
+impl std::fmt::Display for OpaqueCause<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NewerProtocol(decode_error) => write!(
+                formatter,
+                "the transaction uses a protocol this build does not decode: {decode_error}"
+            ),
+            Self::EntryTooLarge { encoded_bytes } => write!(
+                formatter,
+                "the decoded entry takes {encoded_bytes} bytes, above the \
+                 {MAX_SNAPSHOT_ENTRY_BYTES}-byte snapshot entry limit"
+            ),
+        }
+    }
+}
+
 fn opaque_mempool_entry(
-    source_entry: MempoolSourceEntry,
+    transaction_id: TransactionId,
+    auth_digest: Option<AuthDigest>,
+    raw_transaction_bytes: RawTransactionBytes,
     observation: MempoolObservation,
-    decode_error: &DecodeError,
+    cause: &OpaqueCause<'_>,
 ) -> MempoolEntry {
-    metrics::counter!("zinder_mempool_opaque_entries_total").increment(1);
+    metrics::counter!("zinder_mempool_opaque_entries_total", "reason" => cause.label())
+        .increment(1);
     tracing::warn!(
         target: "zinder::ingest",
         event = "mempool_transaction_kept_opaque",
-        transaction_id = %encode_rpc_transaction_id_hex(source_entry.transaction_id),
-        raw_transaction_byte_count = source_entry.raw_transaction_bytes.as_slice().len(),
-        error = %decode_error,
-        "mempool transaction uses a protocol this build does not decode; keeping it as an opaque entry"
+        transaction_id = %encode_rpc_transaction_id_hex(transaction_id),
+        raw_transaction_byte_count = raw_transaction_bytes.as_slice().len(),
+        reason = cause.label(),
+        error = %cause,
+        "keeping a node mempool transaction as an opaque entry"
     );
     MempoolEntry::opaque(
-        source_entry.transaction_id,
-        source_entry.auth_digest,
-        source_entry.raw_transaction_bytes,
+        transaction_id,
+        auth_digest,
+        raw_transaction_bytes,
         observation,
     )
 }
@@ -466,7 +554,62 @@ mod tests {
         assert!(
             metrics_handle
                 .render()
-                .contains("zinder_mempool_opaque_entries_total 5")
+                .contains(r#"zinder_mempool_opaque_entries_total{reason="newer_protocol"} 5"#)
+        );
+        Ok(())
+    }
+
+    /// Returns the bytes `entry` takes in a snapshot response.
+    fn snapshot_entry_bytes(entry: &zinder_core::MempoolEntry) -> usize {
+        super::encoded_repeated_snapshot_entry_len(&super::mempool_entry_message(entry))
+    }
+
+    /// A transaction whose decoded entry would not fit an otherwise empty
+    /// snapshot page is kept opaque, so every admitted entry fits one.
+    ///
+    /// Each post-quantum output takes 42 bytes of the transaction but about
+    /// 188 bytes of its entry, so 25,000 more outputs make a transaction of
+    /// about 1.05 MB whose decoded entry would take about 4.7 MB.
+    #[test]
+    fn build_mempool_entry_keeps_an_entry_too_large_for_a_snapshot_page_opaque()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let metrics_handle = recorder.handle();
+        let chain = Nu8RegtestChain::load()?;
+        let build = |extra_outputs| -> Result<_, Box<dyn std::error::Error>> {
+            let raw_transaction_bytes = chain.with_extra_post_quantum_outputs(extra_outputs)?;
+            let transaction = decode_transaction(&raw_transaction_bytes)?;
+            assert_eq!(
+                transaction.post_quantum_transparent_facts().outputs.len(),
+                extra_outputs + 1
+            );
+            let entry = metrics::with_local_recorder(&recorder, || {
+                build_mempool_entry(
+                    observed(
+                        transaction.transaction_id(),
+                        transaction.auth_digest(),
+                        raw_transaction_bytes.clone(),
+                    ),
+                    synthetic_chain_epoch(),
+                )
+            })?;
+            assert_eq!(
+                entry.raw_transaction_bytes().as_slice(),
+                raw_transaction_bytes.as_slice()
+            );
+            assert!(snapshot_entry_bytes(&entry) <= super::MAX_SNAPSHOT_ENTRY_BYTES);
+            Ok((raw_transaction_bytes.len(), entry))
+        };
+
+        let (_, fits) = build(10_000)?;
+        assert!(!fits.is_opaque());
+        let (raw_byte_count, too_large) = build(25_000)?;
+        assert_eq!(raw_byte_count, 1_050_178);
+        assert!(too_large.is_opaque());
+        assert!(
+            metrics_handle
+                .render()
+                .contains(r#"zinder_mempool_opaque_entries_total{reason="entry_too_large"} 1"#)
         );
         Ok(())
     }
@@ -493,6 +636,7 @@ mod tests {
             synthetic_chain_epoch(),
         )?;
         assert!(at_limit.is_opaque());
+        assert!(snapshot_entry_bytes(&at_limit) <= super::MAX_SNAPSHOT_ENTRY_BYTES);
         let error = build_mempool_entry(
             padded_to(MAX_RAW_TRANSACTION_BYTES + 1),
             synthetic_chain_epoch(),

@@ -108,7 +108,8 @@ matched substrings of node messages broke whenever the wording changed.
 
 11. **A pending transaction without decoded facts is still pending.** A
     mempool transaction whose bytes use a newer protocol than this build
-    decodes is an opaque entry ([ADR-0012](0012-mempool-topology-and-retention.md) decision 8).
+    decodes, or whose entry would not fit one snapshot page, is an opaque
+    entry ([ADR-0012](0012-mempool-topology-and-retention.md) decision 8).
     `WalletQuery.Transaction` answers it as `in_mempool` with the
     node-reported ID, the raw bytes, and no `compact_transaction_data`, so the
     mempool half of decision 3 hits and the lookup never reads as
@@ -290,7 +291,7 @@ with their retry rules are in
 
 ## Revision history
 
-- 2026-12-08. Decision 13 moves native mempool entries' transparent outputs and spends to the surfaces that serve post-quantum coins. Decision 12 counts transparent logical actions from serialized sizes, which canonical replay format 2 and facts digest version 2 record, so every logical-action count and conventional fee on the wire changes meaning in place for transactions whose transparent parts are not P2PKH-sized.
+- 2026-12-08. Decision 11 also covers a pending transaction whose entry would not fit one snapshot page. Decision 13 moves native mempool entries' transparent outputs and spends to the surfaces that serve post-quantum coins. Decision 12 counts transparent logical actions from serialized sizes, which canonical replay format 2 and facts digest version 2 record, so every logical-action count and conventional fee on the wire changes meaning in place for transactions whose transparent parts are not P2PKH-sized.
 
 - 2026-12-07. Decision 1 stores the facts of version 7 transactions under canonical replay format 2, and the wire gains `TRANSACTION_VERSION_KIND_V7`. Decision 11 keeps a pending transaction whose bytes the build cannot decode visible as an opaque mempool entry, so `MempoolEntry.compact_transaction_data` becomes optional. Decision 12 routes every fee through one paid-fee and one conventional-fee derivation, prices the conventional fee by network and height, reports a paid fee for every privacy shape once its inputs resolve, and reads a version 7 transaction's stated fee. Paid-fee fields and `BlockSummary.fees_collected_zat` change meaning in place, `MempoolActivityEntry.zip317_conventional_fee_zat` becomes optional, and `TransactionDetailResponse` gains `zip317_conventional_fee_zat`. Decision 13 keys every transparent address index by a tagged `TransparentLockHash`, names a post-quantum key by its ZIP 316 Revision 2 lookup string under the draft ZIP's receiver rule, and lists the surfaces that serve post-quantum coins and those that leave them out. Wallet schema 5, UTXO commitment scheme 2, and new Explorer view schema versions mean existing wallet and view stores rebuild. Capabilities whose bytes changed meaning take new names, displaced-block archives keep post-quantum coinbase outputs, and native services advertise `contract_revision` 18.
 

@@ -7471,6 +7471,7 @@ dependencies = [
  "tonic-reflection",
  "tracing",
  "tracing-subscriber",
+ "zakura-primitives",
  "zcash_address",
  "zcash_primitives",
  "zcash_protocol",

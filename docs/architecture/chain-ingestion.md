@@ -612,7 +612,9 @@ Bytes the decoder refuses because they use a newer protocol than the release
 decodes become an
 [opaque entry](wallet-data-plane.md#opaque-mempool-entries) with the
 node-reported ID and no decoded facts, so an unfamiliar transaction format
-never withdraws the snapshot. Every other refusal, and decoded bytes that
+never withdraws the snapshot. A decoded transaction whose entry would not fit
+an otherwise empty snapshot page becomes an opaque entry too. Every other
+refusal, and decoded bytes that
 contradict the node-reported ID or authorization digest, fail hydration: the
 owner ends the generation and reopens the node's mempool after 10 seconds.
 A release that decodes an entry an earlier release kept opaque replaces it

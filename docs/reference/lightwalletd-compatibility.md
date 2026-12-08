@@ -583,7 +583,7 @@ an expired snapshot continuation, or an uncertified reorg tip.
 
 When suffixes overlap, the shortest matching suffix takes precedence, as in Go lightwalletd v0.6.3. A list containing an empty suffix therefore excludes the only transaction in a singleton snapshot. An empty list excludes nothing. [Go mempool filter](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L1037-L1077)
 
-A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. Snapshot reads page through the live mempool within the 3.5 MiB unary response budget; an admitted entry that cannot fit in a single snapshot page fails the call with `UNAVAILABLE` and `UNSUPPORTED_WALLET_ENCODING`.
+A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. Snapshot reads page through the live mempool within the 3.5 MiB unary response budget, and every admitted entry fits one page. A transaction kept as an [opaque entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) has no compact form, so the stream omits it.
 
 ### `GetMempoolStream`
 
@@ -591,7 +591,6 @@ A pool list containing only unrecognized numeric values yields an empty stream. 
 
 - The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. This notification is independent of the reader's one-second secondary catch-up poll. Clients reconnect, as with lightwalletd.
 - If the tip-change signal itself closes, for example during shutdown, the stream ends with `UNAVAILABLE`, so a client does not mistake it for a new block.
-- An admitted mempool entry that exceeds the 3.5 MiB unary snapshot response budget fails the stream with `UNAVAILABLE` and `UNSUPPORTED_WALLET_ENCODING` (after any earlier snapshot pages already sent).
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`.
 
 ## RPC wait budgets

@@ -53,8 +53,8 @@ use crate::writer::{
 use super::{
     MempoolApplyOutcome, MempoolIndex, MempoolIndexPreflight, MempoolReadySignal,
     ObservedNodeEndpoint, StagedMempoolRemovals, build_mempool_entry,
-    index::snapshot_page_from_pinned_entries, ready_gate::MEMPOOL_TIP_TRANSITION_GRACE,
-    record_mempool_hydration_failure,
+    entry::encoded_repeated_snapshot_entry_len, index::snapshot_page_from_pinned_entries,
+    ready_gate::MEMPOOL_TIP_TRANSITION_GRACE, record_mempool_hydration_failure,
 };
 
 const MEMPOOL_EVENT_PAGE_SIZE: u32 = 64;
@@ -1630,17 +1630,6 @@ fn snapshot_envelope_encoded_len(
         source_tip: Some(block_tip_message(source_tip.height, source_tip.hash)),
     }
     .encoded_len()
-}
-
-fn encoded_repeated_snapshot_entry_len(entry: &wallet::MempoolEntry) -> usize {
-    let payload_len = entry.encoded_len();
-    // `MempoolSnapshotResponse.entries` uses field tag 4 (`(4 << 3) | 2`),
-    // whose wire key is 1 byte, followed by the length-delimiter varint.
-    1_usize
-        .saturating_add(prost::encoding::encoded_len_varint(
-            u64::try_from(payload_len).unwrap_or(u64::MAX),
-        ))
-        .saturating_add(payload_len)
 }
 
 fn select_bounded_snapshot_entries(
@@ -4367,7 +4356,7 @@ mod tests {
         assert!(
             metrics_handle
                 .render()
-                .contains("zinder_mempool_opaque_entries_total 1"),
+                .contains(r#"zinder_mempool_opaque_entries_total{reason="newer_protocol"} 1"#),
             "the opaque entry must be counted once"
         );
 
@@ -5060,6 +5049,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok(())
+    }
+
+    /// The largest envelope a snapshot response can carry fits the headroom
+    /// hydration reserves, so every admitted entry fits an otherwise empty
+    /// page.
+    #[test]
+    fn the_largest_snapshot_envelope_fits_the_reserved_headroom() {
+        use zinder_core::{
+            ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpochId, ChainTipMetadata, Network,
+        };
+
+        let largest_epoch = ChainEpoch {
+            id: ChainEpochId::new(u64::MAX),
+            network: Network::ZcashMainnet,
+            visible_tip_height: BlockHeight::new(u32::MAX),
+            visible_tip_hash: BlockHash::from_bytes([0xFF; 32]),
+            settled_tip_height: BlockHeight::new(u32::MAX),
+            settled_tip_hash: BlockHash::from_bytes([0xFF; 32]),
+            artifact_schema_version: ArtifactSchemaVersion::new(u16::MAX),
+            tip_metadata: ChainTipMetadata::new(u32::MAX, u32::MAX, u32::MAX),
+            created_at: UnixTimestampMillis::new(u64::MAX),
+        };
+        let envelope_bytes = super::snapshot_envelope_encoded_len(
+            largest_epoch,
+            visible_tip(largest_epoch),
+            &[0xFF; zinder_store::STREAM_CURSOR_TOKEN_V1_LEN],
+            u64::MAX,
+        );
+        assert!(
+            envelope_bytes <= super::super::entry::SNAPSHOT_ENVELOPE_HEADROOM_BYTES,
+            "{envelope_bytes}"
+        );
+        assert_eq!(
+            super::super::entry::MAX_SNAPSHOT_ENTRY_BYTES
+                + super::super::entry::SNAPSHOT_ENVELOPE_HEADROOM_BYTES,
+            super::MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES
+        );
     }
 
     #[test]

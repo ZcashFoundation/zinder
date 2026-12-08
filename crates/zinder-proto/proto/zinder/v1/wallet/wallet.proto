@@ -1180,11 +1180,12 @@ message TransparentMempoolSpend {
 
 // Record describing a mempool transaction observed by the indexer.
 //
-// An entry without `compact_transaction_data` is opaque: its bytes use a
-// newer protocol than this Zinder build decodes. It carries its identifiers,
-// raw bytes, and first-seen fields, and its transparent lists are empty
-// because its outputs and spends are unknown. An upgraded build that decodes
-// it replaces it with a decoded entry through an `Added` event.
+// An entry without `compact_transaction_data` is opaque. Either its bytes use
+// a newer protocol than this Zinder build decodes, or its decoded entry would
+// not fit an otherwise empty snapshot page. It carries its identifiers, raw
+// bytes, and first-seen fields, and its transparent lists are empty. An
+// upgraded build that decodes a newer-protocol entry replaces it with a
+// decoded entry through an `Added` event.
 message MempoolEntry {
   // Canonical transaction id in RPC byte order (64 lowercase hex
   // characters). Reference: Zcash protocol spec term `\rpcByteOrder`.
