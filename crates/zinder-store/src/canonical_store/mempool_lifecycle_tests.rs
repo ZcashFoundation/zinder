@@ -7,9 +7,9 @@ use std::{
 
 use tempfile::TempDir;
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, CompactTransactionData,
-    CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolEvictionReason,
-    MempoolObservation, Network, RawTransactionBytes, TransactionId, UnixTimestampMillis,
+    BlockHash, BlockHeight, ChainEpoch, CompactTransactionData, CompactTransparentInput,
+    CompactTransparentOutput, MempoolEntry, MempoolEvictionReason, MempoolObservation, Network,
+    RawTransactionBytes, TransactionId, UnixTimestampMillis,
 };
 use zinder_proto::v1::wallet;
 
@@ -19,10 +19,10 @@ use super::{
     mempool_lifecycle::ActiveAddSequences,
 };
 use crate::{
-    CANONICAL_STORE_SCHEMA_VERSION, CURRENT_ARTIFACT_SCHEMA_VERSION, EventStreamStartPosition,
-    MempoolEvent, MempoolEventEnvelope, MempoolEventHistoryRequest, MempoolEventReadCounts,
-    MempoolEventRetentionConfig, MempoolEventRetentionStepBudget, MempoolEventRetentionStepStop,
-    StreamCursorTokenV1, mempool_event_envelope_message,
+    CURRENT_ARTIFACT_SCHEMA_VERSION, EventStreamStartPosition, MempoolEvent, MempoolEventEnvelope,
+    MempoolEventHistoryRequest, MempoolEventReadCounts, MempoolEventRetentionConfig,
+    MempoolEventRetentionStepBudget, MempoolEventRetentionStepStop, StreamCursorTokenV1,
+    mempool_event_envelope_message,
 };
 
 const REORG_WINDOW: u32 = 2;
@@ -327,12 +327,9 @@ fn mempool_retention_floor_persists_across_primary_reopen() -> Result<(), Box<dy
 
 /// A replayed added event reports the artifact schema version of its
 /// first-seen epoch that a canonical read of that epoch reports.
-///
-/// Events saved by earlier releases carry the store layout version in that
-/// epoch. After a reopen, the replayed entry and its wire message report the
-/// current version instead.
+
 #[test]
-fn a_reopened_pre_upgrade_added_event_reports_the_canonical_artifact_schema_version()
+fn a_reopened_added_event_reports_the_canonical_artifact_schema_version()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
@@ -343,17 +340,14 @@ fn a_reopened_pre_upgrade_added_event_reports_the_canonical_artifact_schema_vers
             BlockHeight::new(4),
             BlockHeight::new(2),
         )?;
-        let pre_upgrade_epoch = ChainEpoch {
-            artifact_schema_version: ArtifactSchemaVersion::new(CANONICAL_STORE_SCHEMA_VERSION),
-            ..store.chain_epoch()?
-        };
+        let first_seen_epoch = store.chain_epoch()?;
         store.append_mempool_event(
             MempoolEvent::Added {
-                entry: synthetic_entry(0xA0, pre_upgrade_epoch)?,
+                entry: synthetic_entry(0xA0, first_seen_epoch)?,
             },
             RECENT_OBSERVATION,
         )?;
-        pre_upgrade_epoch.id
+        first_seen_epoch.id
     };
 
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;

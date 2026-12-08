@@ -16,6 +16,8 @@ The "Stored in" column names where the data lives. `zinder-ingest` writes the ca
 | Transaction location and status | Canonical | `WalletQuery.Transaction`; lightwalletd `GetTransaction`; `ExplorerQuery.TransactionDetail` | Absence is reported only when proven |
 | Raw transaction bytes | Canonical (`ZSBLKB01` / `live_tail_raw_block` slice) or node-verified | `WalletQuery.Transaction`; lightwalletd `GetTransaction`, `GetTaddressTransactions` | Stored locally only when `storage.raw_blob_policy = "all"` (`storage.full_blocks = true`); under `none`, fetched from a verified node and checked against `transaction_location`'s 32-byte SHA-256 digest |
 | Transaction facts: components, value balances, transparent inputs and outputs | Canonical and materialized views | `ExplorerQuery.TransactionDetail`, `BlockTransactions` | `BlockTransactions` requires materialized views alongside `RocksDbCanonicalSecondary` (and optional `WalletQuery` fallback for network-upgrade activations); missing optional facts mean unknown, not zero |
+| Version 7 post-quantum inputs and outputs | Canonical, wallet, and materialized views | The `WalletQuery` transparent address methods, `TransparentOutpointSpendStatus`, and mempool entries; `ExplorerQuery.TransactionDetail`, `BlockTransactions`, `Search`, the transparent address methods, the block production coinbase summaries, and the displaced-block methods | See [Post-quantum transparent coins](#post-quantum-transparent-coins) for surface coverage |
+| Lockbox deposits of a version 7 coinbase | Canonical | None | Stored with the coinbase's canonical facts; no method returns them |
 | Chain events (commits and reorgs) | Canonical | `WalletQuery.ChainEvents` | Cursor-resumable, retention-bounded |
 | Reorg incident history | Materialized views, derived from canonical chain events | `ExplorerQuery.ChainReorgHistory` | Requires the materialized-view store |
 | Displaced blocks | Canonical | `ExplorerQuery.DisplacedBlockHistory`, `DisplacedBlockDetail` | Archive of blocks a reorg replaced; served from `RocksDbCanonicalSecondary` without materialized views or `WalletQuery` |
@@ -40,3 +42,20 @@ The "Stored in" column names where the data lives. `zinder-ingest` writes the ca
 1. Check the method's capability in `ServerInfo` before you rely on it. [Capabilities](capabilities.md) lists the strings.
 2. An absent optional fact means unknown or unavailable. Zinder does not turn missing retention, unresolved prevouts, inactive pools, or incomplete backfill into zero.
 3. A materialized-view response is bounded by that view's own checkpoint and coverage, which its freshness envelope reports. The canonical tip does not prove that a view is complete. [Explorer plane](../architecture/explorer-plane.md) explains freshness.
+
+## Post-quantum transparent coins
+
+Use a [post-quantum lookup string](../architecture/wallet-data-plane.md#transparent-address-data)
+to name a post-quantum lock. Address indexes use the lock hash as the key.
+
+| Surface | Post-quantum data |
+| --- | --- |
+| Native wallet | Address balances, history, UTXOs, and outpoint spend status. Decoded mempool entries list pending post-quantum outputs and spends after their script counterparts. |
+| Explorer | Address activity, deltas, and ranking include post-quantum keys. Transaction and block detail use separate post-quantum fields. The canonical store keeps one ordered coinbase output list for each displaced block. Explorer puts its post-quantum outputs in the response’s `post_quantum_coinbase_outputs` field. |
+| Cipherscan | Address reads and ranking use lookup strings. Transaction arrays list post-quantum inputs and outputs after their script counterparts. [Cipherscan fields](../architecture/cipherscan-adapter.md#post-quantum-transparent-coins) describes the response fields. |
+| Compact transactions | Native and lightwalletd compact transactions, including mempool compact entries, omit post-quantum inputs and outputs. |
+| lightwalletd address methods | A post-quantum lookup returns `UNIMPLEMENTED`. |
+
+Coinbase rewards and transparent value totals include post-quantum values.
+The wallet projection and materializer reject a spend when the input kind
+does not match the output's lock.

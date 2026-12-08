@@ -6,9 +6,8 @@ use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
-    ChainEpochId, DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedBlockCoinbaseOutput,
-    DisplacedRootArchiveCoverage, DisplacedRootCandidate, FinalNoteCommitmentRoot, Network,
-    TransactionId, UnixTimestampMillis,
+    ChainEpochId, DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
+    DisplacedRootCandidate, FinalNoteCommitmentRoot, Network, TransactionId, UnixTimestampMillis,
 };
 use zinder_store::{
     ArchivedDisplacedBlockSummary, ArtifactFamily, ChainEpochCommitted, ChainEvent,
@@ -147,16 +146,15 @@ fn parse_displaced_summary_row(
         .into_iter()
         .map(TransactionId::from_bytes)
         .collect();
-    let coinbase_outputs = summary
-        .coinbase_outputs
-        .into_iter()
-        .map(|(idx, val_zat, spk)| DisplacedBlockCoinbaseOutput::new(idx, val_zat, spk))
-        .collect();
     Ok(ArchivedDisplacedBlockSummary {
         block_hash: hash,
         header,
         transaction_ids,
-        coinbase_outputs,
+        coinbase_outputs: summary
+            .coinbase_outputs
+            .into_iter()
+            .map(Into::into)
+            .collect(),
         displacement_event_sequence: seq,
         displacement_epoch: ChainEpochId::new(summary.displacement_epoch_id),
         displaced_at: UnixTimestampMillis::new(summary.displaced_at_ms),
@@ -267,18 +265,17 @@ pub(crate) async fn read_displaced_block_by_hash(
         .into_iter()
         .map(TransactionId::from_bytes)
         .collect();
-    let coinbase_outputs = summary
-        .coinbase_outputs
-        .into_iter()
-        .map(|(idx, val_zat, spk)| DisplacedBlockCoinbaseOutput::new(idx, val_zat, spk))
-        .collect();
     let final_note_commitment_roots =
         decode_displaced_roots_tuple(header.height, detail.final_roots);
     Ok(Some(DisplacedBlock {
         block_hash,
         header,
         transaction_ids,
-        coinbase_outputs,
+        coinbase_outputs: summary
+            .coinbase_outputs
+            .into_iter()
+            .map(Into::into)
+            .collect(),
         raw_block_bytes: detail.raw_block_bytes,
         final_note_commitment_roots,
         displacement_event_sequence: seq,

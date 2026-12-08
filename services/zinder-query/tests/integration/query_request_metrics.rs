@@ -13,7 +13,7 @@ use tokio_stream::StreamExt as _;
 use tonic::Request;
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockSelector, Network, RawTransactionBytes, ShieldedProtocol,
-    SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentAddressScriptHash,
+    SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentLockHash,
 };
 use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
 use zinder_query::{
@@ -358,7 +358,7 @@ fn transparent_address_balance_records_its_own_rejection() -> eyre::Result<()> {
             .map(|index| {
                 let mut script_hash = [0_u8; 32];
                 script_hash[..4].copy_from_slice(&index.to_be_bytes());
-                TransparentAddressScriptHash::from_bytes(script_hash)
+                TransparentLockHash::from_bytes(script_hash)
             })
             .collect();
         if release
@@ -438,14 +438,14 @@ async fn request_every_transaction_read(query: &WalletServingQuery<()>) {
 }
 
 async fn request_every_transparent_read(query: &WalletServingQuery<()>) {
-    let address_script_hash = TransparentAddressScriptHash::from_bytes([0x11; 32]);
+    let lock_hash = TransparentLockHash::from_bytes([0x11; 32]);
     let _ = query
-        .transparent_addresses_unspent_outputs(vec![address_script_hash], BlockHeight::new(0), None)
+        .transparent_addresses_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
         .await;
     let _ = query
         .transparent_address_tx_ids_in_range(
             TransparentAddressTxIdsInRangeRequest {
-                address_script_hash,
+                lock_hash,
                 start_height: BlockHeight::new(0),
                 end_height: BlockHeight::new(2),
                 max_entries: NonZeroU32::MIN,
@@ -455,7 +455,7 @@ async fn request_every_transparent_read(query: &WalletServingQuery<()>) {
         )
         .await;
     let _ = query
-        .transparent_address_balance(vec![address_script_hash], None)
+        .transparent_address_balance(vec![lock_hash], None)
         .await;
 }
 

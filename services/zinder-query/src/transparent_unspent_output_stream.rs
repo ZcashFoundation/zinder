@@ -25,9 +25,7 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tracing::Instrument as _;
-use zinder_core::{
-    BlockHeight, ChainEpoch, TransparentAddressScriptHash, TransparentUnspentOutput,
-};
+use zinder_core::{BlockHeight, ChainEpoch, TransparentLockHash, TransparentUnspentOutput};
 use zinder_wallet_projection::{WalletAddressUnspentOutputKey, WalletUnspentOutput};
 
 use crate::{
@@ -87,14 +85,14 @@ enum Pacing {
 }
 
 struct UnspentOutputSelection {
-    addresses: Vec<TransparentAddressScriptHash>,
+    addresses: Vec<TransparentLockHash>,
     start_height: BlockHeight,
 }
 
 impl From<&TransparentAddressUnspentOutputsRequest> for UnspentOutputSelection {
     fn from(request: &TransparentAddressUnspentOutputsRequest) -> Self {
         Self {
-            addresses: vec![request.address_script_hash],
+            addresses: vec![request.lock_hash],
             start_height: request.start_height,
         }
     }
@@ -117,7 +115,7 @@ impl TransparentAddressUnspentOutputs {
     pub(crate) fn spawn_addresses(
         slot: WalletServingPairSlot,
         pair: Arc<WalletServingReadPair>,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
         chain_epoch: ChainEpoch,
     ) -> Self {
@@ -285,9 +283,8 @@ impl Stream for TransparentAddressUnspentOutputs {
 }
 
 fn unspent_output(output: WalletUnspentOutput) -> TransparentUnspentOutput {
-    TransparentUnspentOutput::new(
-        output.address_script_hash,
-        output.script_pub_key,
+    TransparentUnspentOutput::with_lock(
+        output.lock,
         output.outpoint,
         output.value_zat,
         output.created_at.block.height,
@@ -324,7 +321,7 @@ async fn produce_pages(
         start_height,
     } = selection;
     let mut addresses = addresses.into_iter().peekable();
-    let Some(mut address_script_hash) = addresses.next() else {
+    let Some(mut lock_hash) = addresses.next() else {
         return;
     };
     let mut after = None;
@@ -348,8 +345,7 @@ async fn produce_pages(
         }
         let page_read =
             serving_read::read_pair(&slot, pair, Some(chain_epoch_id), move |pair| async move {
-                let page =
-                    read_page(&pair, address_script_hash, start_height, after, page_size).await?;
+                let page = read_page(&pair, lock_hash, start_height, after, page_size).await?;
                 Ok((pair, page))
             });
         // The storage read cannot be interrupted, but a caller that leaves
@@ -385,7 +381,7 @@ async fn produce_pages(
                 if after.is_none()
                     && let Some(next_address) = addresses.next()
                 {
-                    address_script_hash = next_address;
+                    lock_hash = next_address;
                 }
             }
             PageDelivery::ReceiverDropped => return,
@@ -408,7 +404,7 @@ async fn fail(
 
 async fn read_page(
     pair: &WalletServingReadPair,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     start_height: BlockHeight,
     after: Option<WalletAddressUnspentOutputKey>,
     page_size: NonZeroU16,
@@ -421,12 +417,7 @@ async fn read_page(
 > {
     let page = pair
         .wallet()
-        .address_unspent_outputs_page_from_height(
-            address_script_hash,
-            start_height,
-            after,
-            page_size,
-        )
+        .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
         .await
         .map_err(QueryError::wallet_read)?;
     Ok((page.outputs, page.next_page_after))
@@ -446,10 +437,10 @@ mod tests {
 
     use parking_lot::Mutex;
     use tokio_stream::StreamExt as _;
+    use zinder_core::wire::encode_transparent_lock_hash;
     use zinder_core::{
-        BlockHeight, BlockHeightRange, ChainEpochId, Network, TransactionId,
-        TransparentAddressScriptHash, TransparentOutPoint, TransparentOutpointSpendStatus,
-        TransparentUnspentOutput,
+        BlockHeight, BlockHeightRange, ChainEpochId, Network, TransactionId, TransparentLockHash,
+        TransparentOutPoint, TransparentOutpointSpendStatus, TransparentUnspentOutput,
     };
     use zinder_testkit::{
         ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
@@ -506,7 +497,7 @@ mod tests {
     async fn an_address_without_outputs_streams_no_output_at_its_epoch()
     -> Result<(), Box<dyn Error>> {
         let fixture = CountedPair::with_outputs(3)?;
-        let empty_address = TransparentAddressScriptHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
+        let empty_address = TransparentLockHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
         let stream = fixture.open(empty_address).await?;
         assert_eq!(
             stream.chain_epoch.id,
@@ -693,11 +684,9 @@ mod tests {
                 .block_at(BlockHeight::new(u32::from(height)))
                 .cloned()
                 .ok_or("fixture must contain each address's block")?;
-            let address = TransparentAddressScriptHash::of_script_pub_key(script);
             let creator = TransactionId::from_bytes([height; 32]);
             for output_index in 0..2 {
                 chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-                    address,
                     script.to_vec(),
                     TransparentOutPoint::new(creator, output_index),
                     1_000,
@@ -713,9 +702,7 @@ mod tests {
                 .query
                 .transparent_address_unspent_outputs_on_demand(
                     TransparentAddressUnspentOutputsRequest {
-                        address_script_hash: TransparentAddressScriptHash::of_script_pub_key(
-                            script,
-                        ),
+                        lock_hash: TransparentLockHash::of_script_pub_key(script),
                         start_height: BlockHeight::new(0),
                     },
                     SMALL_FIRST_PAGE_SIZE,
@@ -791,7 +778,7 @@ mod tests {
             .query
             .transparent_address_unspent_outputs_on_demand(
                 TransparentAddressUnspentOutputsRequest {
-                    address_script_hash: fixture.address,
+                    lock_hash: fixture.address,
                     start_height: BlockHeight::new(0),
                 },
                 SMALL_FIRST_PAGE_SIZE,
@@ -903,7 +890,7 @@ mod tests {
 
         let first = next_output(&mut stream).await?;
         assert_eq!(first.block_height, 2);
-        assert_eq!(first.address_script_hash, fixture.address.as_bytes());
+        assert_eq!(first.lock_hash, fixture.address.as_bytes());
         fixture.wait_for_page_reads(3).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(fixture.page_reads(), 3);
@@ -914,7 +901,7 @@ mod tests {
         for expected_index in 1..u32::try_from(first_count)? {
             let output = next_output(&mut stream).await?;
             assert_eq!(output.block_height, 2);
-            assert_eq!(output.address_script_hash, fixture.address.as_bytes());
+            assert_eq!(output.lock_hash, fixture.address.as_bytes());
             assert_eq!(
                 output.outpoint.ok_or("missing outpoint")?.output_index,
                 expected_index
@@ -922,8 +909,8 @@ mod tests {
         }
         let final_output = next_output(&mut stream).await?;
         assert_eq!(
-            final_output.address_script_hash,
-            TransparentAddressScriptHash::of_script_pub_key(FINAL_SCRIPT_PUB_KEY).as_bytes()
+            final_output.lock_hash,
+            TransparentLockHash::of_script_pub_key(FINAL_SCRIPT_PUB_KEY).as_bytes()
         );
         assert_eq!(final_output.block_height, 2);
         assert!(stream.next().await.is_none());
@@ -1009,7 +996,7 @@ mod tests {
         pair: Arc<WalletServingReadPair>,
         slot: WalletServingPairSlot,
         query: WalletServingQuery<()>,
-        address: TransparentAddressScriptHash,
+        address: TransparentLockHash,
         page_reads: Arc<AtomicUsize>,
         page_sizes: Arc<Mutex<Vec<u16>>>,
         _store: WalletServingStoreFixture,
@@ -1022,12 +1009,10 @@ mod tests {
                 .block_at(BlockHeight::new(1))
                 .cloned()
                 .ok_or("fixture must contain height 1")?;
-            let address = TransparentAddressScriptHash::of_script_pub_key(SCRIPT_PUB_KEY);
             let creator = TransactionId::from_bytes([0x10; 32]);
             let mut chain = chain;
             for output_index in 0..u32::try_from(output_count)? {
                 chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-                    address,
                     SCRIPT_PUB_KEY.to_vec(),
                     TransparentOutPoint::new(creator, output_index),
                     1_000,
@@ -1053,7 +1038,6 @@ mod tests {
             for (script, block, count, tx_tag) in addresses {
                 for index in 0..u32::try_from(count)? {
                     chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-                        TransparentAddressScriptHash::of_script_pub_key(script),
                         script.to_vec(),
                         TransparentOutPoint::new(TransactionId::from_bytes([tx_tag; 32]), index),
                         1000,
@@ -1070,7 +1054,7 @@ mod tests {
             final_read_gate: Option<Arc<tokio::sync::Notify>>,
         ) -> Result<Self, Box<dyn Error>> {
             let activations = sample_regtest_upgrade_activations();
-            let address = TransparentAddressScriptHash::of_script_pub_key(SCRIPT_PUB_KEY);
+            let address = TransparentLockHash::of_script_pub_key(SCRIPT_PUB_KEY);
             let mut store = WalletServingStoreFixture::from_chain(chain, &activations)?;
             let (canonical, wallet) = store.take_readers()?;
             let page_reads = Arc::new(AtomicUsize::new(0));
@@ -1111,13 +1095,13 @@ mod tests {
             let query =
                 WalletServingQuery::from_admitted_native_serving_pair(self.slot.clone(), admitted);
             let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
-            let empty = TransparentAddressScriptHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
-            let last = TransparentAddressScriptHash::of_script_pub_key(FINAL_SCRIPT_PUB_KEY);
+            let empty = TransparentLockHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
+            let last = TransparentLockHash::of_script_pub_key(FINAL_SCRIPT_PUB_KEY);
             let addresses = [self.address, empty, self.address, last, last]
                 .into_iter()
                 .map(|address| wallet::AddressLookup {
-                    selector: Some(wallet::address_lookup::Selector::ScriptHash(
-                        address.as_bytes().to_vec(),
+                    selector: Some(wallet::address_lookup::Selector::LockHash(
+                        encode_transparent_lock_hash(address).to_vec(),
                     )),
                 })
                 .collect();
@@ -1146,7 +1130,7 @@ mod tests {
             self.query
                 .transparent_address_unspent_outputs_on_demand(
                     TransparentAddressUnspentOutputsRequest {
-                        address_script_hash: self.address,
+                        lock_hash: self.address,
                         start_height: BlockHeight::new(0),
                     },
                     first_page_size,
@@ -1161,14 +1145,10 @@ mod tests {
 
         async fn open(
             &self,
-            address_script_hash: TransparentAddressScriptHash,
+            lock_hash: TransparentLockHash,
         ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
             self.query
-                .transparent_addresses_unspent_outputs(
-                    vec![address_script_hash],
-                    BlockHeight::new(0),
-                    None,
-                )
+                .transparent_addresses_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
                 .await
         }
 
@@ -1179,7 +1159,7 @@ mod tests {
                 self.slot.clone(),
                 Arc::clone(&self.pair),
                 &TransparentAddressUnspentOutputsRequest {
-                    address_script_hash: self.address,
+                    lock_hash: self.address,
                     start_height: BlockHeight::new(0),
                 },
                 self.pair.canonical().chain_epoch(),
@@ -1239,49 +1219,38 @@ mod tests {
 
         async fn address_unspent_outputs_page_from_height(
             &self,
-            address_script_hash: TransparentAddressScriptHash,
+            lock_hash: TransparentLockHash,
             start_height: BlockHeight,
             after: Option<WalletAddressUnspentOutputKey>,
             page_size: NonZeroU16,
         ) -> Result<WalletAddressUnspentOutputsPage, StorageReadError> {
             self.page_reads.fetch_add(1, Ordering::AcqRel);
             self.page_sizes.lock().push(page_size.get());
-            if address_script_hash
-                == TransparentAddressScriptHash::of_script_pub_key(FINAL_SCRIPT_PUB_KEY)
+            if lock_hash == TransparentLockHash::of_script_pub_key(FINAL_SCRIPT_PUB_KEY)
                 && let Some(gate) = &self.final_read_gate
             {
                 gate.notified().await;
             }
             self.inner
-                .address_unspent_outputs_page_from_height(
-                    address_script_hash,
-                    start_height,
-                    after,
-                    page_size,
-                )
+                .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
                 .await
         }
 
         async fn address_transaction_history_range_page(
             &self,
-            address_script_hash: TransparentAddressScriptHash,
+            lock_hash: TransparentLockHash,
             height_range: BlockHeightRange,
             after: Option<WalletAddressTransactionKey>,
             page_size: NonZeroU16,
         ) -> Result<WalletAddressTransactionHistoryPage, StorageReadError> {
             self.inner
-                .address_transaction_history_range_page(
-                    address_script_hash,
-                    height_range,
-                    after,
-                    page_size,
-                )
+                .address_transaction_history_range_page(lock_hash, height_range, after, page_size)
                 .await
         }
 
         async fn total_address_balance(
             &self,
-            addresses: Vec<TransparentAddressScriptHash>,
+            addresses: Vec<TransparentLockHash>,
         ) -> Result<u64, StorageReadError> {
             self.inner.total_address_balance(addresses).await
         }

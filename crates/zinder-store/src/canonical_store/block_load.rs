@@ -1131,20 +1131,13 @@ fn validate_block(
 ) -> Result<(), CanonicalStoreError> {
     let header = &block.facts.block_header;
     let height = header.height;
-    if block.replay_envelope.format_version() != CanonicalBlockReplayFormatVersion::V1
-        || block.replay_envelope.reference_digest().version()
-            != CanonicalBlockFactsDigestVersion::V1
-    {
-        return Err(CanonicalStoreError::block_load_sequence(format!(
-            "block {} does not use the version-1 replay and fact-digest contracts",
-            height.value()
-        )));
-    }
     if block.replay_envelope.block_height() != height
         || block.replay_envelope.block_hash() != header.block_hash
         || block.replay_envelope.parent_hash() != header.parent_hash
         || block.replay_envelope.reference_digest()
-            != block.facts.digest(CanonicalBlockFactsDigestVersion::V1)
+            != block
+                .facts
+                .digest(CanonicalBlockFactsDigestVersion::CURRENT)
     {
         return Err(CanonicalStoreError::block_load_sequence(format!(
             "block {} replay envelope does not match its canonical facts",
@@ -1755,8 +1748,8 @@ impl BlockSequence {
             logical_bytes,
             sst_file_bytes,
             sst_file_count,
-            replay_format_version: CanonicalBlockReplayFormatVersion::V1,
-            block_digest_version: CanonicalBlockFactsDigestVersion::V1,
+            replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
+            block_digest_version: CanonicalBlockFactsDigestVersion::CURRENT,
             sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
             sequence_digest: self.sequence_digest.finish(),
         };

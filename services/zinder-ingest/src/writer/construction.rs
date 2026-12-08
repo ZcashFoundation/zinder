@@ -2884,7 +2884,7 @@ mod tests {
             &facts,
             zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
             zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
-        );
+        )?;
         let compact_transactions = if sapling_commitments.is_empty() {
             Vec::new()
         } else {

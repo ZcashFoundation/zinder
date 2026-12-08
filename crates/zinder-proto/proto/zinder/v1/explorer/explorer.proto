@@ -130,6 +130,7 @@ enum TransactionVersionKind {
   TRANSACTION_VERSION_KIND_V5 = 5;
   TRANSACTION_VERSION_KIND_UNSUPPORTED = 6;
   TRANSACTION_VERSION_KIND_V6 = 7;
+  TRANSACTION_VERSION_KIND_V7 = 8;
 }
 
 // Transaction-format identifier carried on the explorer wire.
@@ -170,6 +171,10 @@ message LockTime {
 message LockTimeUnlocked {}
 
 // Component counts feeding the privacy classifier and the wire surface.
+//
+// The counts carry no serialized sizes, and ZIP 317 counts transparent inputs
+// and outputs by size, so a transaction's logical actions cannot be derived
+// from them. Read the `logical_actions` field beside them instead.
 message TransactionComponentCounts {
   uint32 transparent_input_count = 1;
   uint32 transparent_output_count = 2;
@@ -180,12 +185,10 @@ message TransactionComponentCounts {
   uint32 ironwood_action_count = 7;
 }
 
-// Single typed value carrying every public fact the explorer renders for a
-// transaction.
+// Scalar public facts the explorer renders for a transaction.
 //
-// Parsed once by `zinder_source::parse_transaction_public_facts` from raw
-// transaction bytes plus the node-discovered network upgrade table per
-// [ADR-0018](../../../../../docs/adrs/0018-transaction-facts-status-and-broadcast.md).
+// The node source decoder derives these facts from the serialized
+// transaction and the network upgrade table.
 message TransactionPublicFacts {
   // Canonical Zcash transaction identifier in RPC byte order (64 lowercase
   // hex characters; the form `zcash-cli`, every wallet UI, and every block
@@ -299,6 +302,33 @@ message TransparentOutput {
   zinder.v1.wallet.TransparentSpend spent_by = 3;
 }
 
+// One post-quantum input of a version 7 transaction.
+//
+// A post-quantum input spends a post-quantum output and has no script.
+// `input_index` counts within the transaction's post-quantum inputs, the list
+// the draft lightwalletd protocol names `pqVin`. `value_zat` is the spent
+// output's value when the fee view resolved it; absence must not be
+// interpreted as zero.
+message PostQuantumInput {
+  uint32 input_index = 1;
+  zinder.v1.wallet.OutPoint spent_outpoint = 2;
+  optional uint64 value_zat = 3;
+}
+
+// One post-quantum output of a version 7 transaction.
+//
+// `output_index` continues the transaction's output index space after its
+// script outputs, so it is also the output's outpoint index. The draft
+// lightwalletd protocol names this list `pqVout`. `spent_by` follows the rules
+// of `TransparentOutput.spent_by`, and its `input_index` counts within the
+// spending transaction's post-quantum inputs.
+message PostQuantumOutput {
+  uint32 output_index = 1;
+  uint64 value_zat = 2;
+  zinder.v1.wallet.PostQuantumLock lock = 3;
+  zinder.v1.wallet.TransparentSpend spent_by = 4;
+}
+
 // `ExplorerQuery.TransactionDetail` request.
 //
 // `at_epoch_id` optionally pins the read to a specific chain epoch so the
@@ -326,14 +356,28 @@ message TransactionDetailRequest {
 // bytes plus projected fee rows. Each entry combines input identity and
 // optional prevout resolution so callers do not have to correlate parallel
 // arrays. Library compositions with a canonical secondary may merge values and
-// scripts recovered from retained parent facts. `prevout_resolution_status`
-// and `paid_fee_zat` remain fee materialized-view fields advertised by
-// `EXPLORER_TRANSACTION_FEES_V1`.
-// `paid_fee_zat` additionally requires `facts.privacy_shape ==
-// TRANSPARENT_ONLY`; shielded and unclassified transactions omit it because
-// canonical facts do not retain the value balances needed to prove their
-// actual fee. Consumers fall back to
-// `TransactionPublicFacts.counts.zip317_conventional_fee_zat` when absent.
+// scripts recovered from retained parent facts.
+//
+// `paid_fee_zat` is the fee the transaction paid: its transparent input
+// values plus its Sprout, Sapling, Orchard, and Ironwood value balances, minus
+// its transparent output values. A version 7 transaction states its fee, and
+// the explorer reports that fee from the transaction alone, mined or pending,
+// whatever the fee view holds. For another mined transaction the fee and
+// `prevout_resolution_status` come from the fee materialized view advertised by
+// `EXPLORER_TRANSACTION_FEES_V1`, which sets the fee once every transparent
+// input's previous output is resolved, for every privacy shape. For another
+// mempool transaction the explorer derives it from the transaction alone and
+// resolves no previous output, so it is present only when the transaction has
+// no transparent inputs. Coinbase transactions never carry it.
+//
+// `zip317_conventional_fee_zat` is the ZIP 317 conventional fee for the
+// transaction's shape: the marginal fee at the mined block height, or at the
+// next block height for a mempool transaction, times its logical actions,
+// with the ZIP 317 grace floor. Transparent inputs and outputs count by
+// serialized size: one action per started 150 bytes of inputs or 34 bytes of
+// outputs, whichever is larger. It is absent for a coinbase and for a
+// transaction whose version or sections Zinder does not model. It is the fee
+// a wallet should attach, not the fee the transaction paid.
 //
 // `transparent_inputs` and `transparent_outputs` are ordered public facts for
 // mined and mempool transactions. Mined inputs may carry retained parent values
@@ -362,6 +406,15 @@ message TransactionDetailResponse {
   repeated TransparentInput transparent_inputs = 7;
   repeated TransparentOutput transparent_outputs = 9;
   TransactionIntrinsicValueBalances intrinsic_value_balances = 10;
+  optional uint64 zip317_conventional_fee_zat = 11;
+
+  // Post-quantum inputs of a version 7 transaction, in input order.
+  repeated PostQuantumInput post_quantum_inputs = 12;
+
+  // Post-quantum outputs of a version 7 transaction, in output order. The
+  // `transparent_outputs.spent_by` unavailable field also covers their
+  // `spent_by`.
+  repeated PostQuantumOutput post_quantum_outputs = 13;
 }
 
 // Compact summary of one canonical block.
@@ -394,16 +447,17 @@ message BlockSummary {
   // renders block size without re-fetching the block.
   uint64 total_size_bytes = 6;
 
-  // Sum of `zip317_conventional_fee_zat` across every non-coinbase
-  // transaction in the block. ZIP-317 conventional floor; the actual
-  // paid-fee sum is in `paid_fees_collected_zat` and only populated when
-  // the `TransactionFeesConsumer` has resolved every transparent input.
+  // Sum of the ZIP 317 conventional fee, at this block's height, across
+  // every non-coinbase transaction whose logical actions Zinder can count.
+  // This is what wallets should have attached, not what they paid; the paid
+  // sum is `paid_fees_collected_zat`.
   uint64 fees_collected_zat = 7;
 
-  // Sum of actual paid fees across every non-coinbase transaction, when
-  // every transparent input could be resolved through the wallet plane's
-  // prevout index. Absent when at least one transaction is missing prevout
-  // values; consumers fall back to `fees_collected_zat`.
+  // Sum of the fees the block's non-coinbase transactions paid, each their
+  // transparent input values plus shielded value balances minus transparent
+  // output values. Absent when any transaction's fee is unknown, such as when
+  // a previous output could not be resolved; consumers fall back to
+  // `fees_collected_zat`.
   optional uint64 paid_fees_collected_zat = 8;
 
   // Sum of transparent coinbase outputs, in zatoshis. Shielded coinbase
@@ -447,13 +501,14 @@ message BlockSummaryRecord {
   // hex characters in RPC byte order). The leading entry is the coinbase.
   // Reference: Zcash protocol spec term `\rpcByteOrder`.
   repeated string transaction_ids = 2;
-  // Number of non-coinbase transactions in this block.
+  // Number of non-coinbase transactions in this block whose ZIP 317
+  // conventional fee Zinder can price.
   uint32 fee_transaction_count = 3;
-  // Smallest ZIP-317 conventional fee floor among non-coinbase transactions,
-  // zero when the block has no non-coinbase transactions.
+  // Smallest ZIP-317 conventional fee among those transactions, zero when
+  // there are none.
   uint64 min_zip317_conventional_fee_zat = 4;
-  // Largest ZIP-317 conventional fee floor among non-coinbase transactions,
-  // zero when the block has no non-coinbase transactions.
+  // Largest ZIP-317 conventional fee among those transactions, zero when
+  // there are none.
   uint64 max_zip317_conventional_fee_zat = 5;
 }
 
@@ -512,6 +567,9 @@ message CoinbaseTransactionSummary {
   // shielded outputs. Absent when unsupported transaction sections prevent a
   // complete classification. Shielded values and receivers remain encrypted.
   optional bool has_shielded_outputs = 3;
+
+  // Post-quantum coinbase outputs, in output order, without `spent_by`.
+  repeated PostQuantumOutput post_quantum_outputs = 4;
 }
 
 // `ExplorerQuery.BlockProductionSeries` request.
@@ -716,6 +774,14 @@ message BlockTransaction {
   // facts remain absent, never zero or an empty script. Address decoding stays
   // at the product edge.
   repeated TransparentInput transparent_inputs = 6;
+
+  // Post-quantum outputs of a version 7 transaction, in output order, without
+  // `spent_by`.
+  repeated PostQuantumOutput post_quantum_outputs = 7;
+
+  // Post-quantum inputs of a version 7 transaction, in input order, with the
+  // retained value of each spent output.
+  repeated PostQuantumInput post_quantum_inputs = 8;
 }
 
 // `ExplorerQuery.BlockTransactions` response.
@@ -831,21 +897,30 @@ message TransactionMatch {
   string mined_block_hash = 4;
 }
 
-// Transparent (P2PKH or P2SH) address candidate.
+// Transparent address candidate: a P2PKH or P2SH address, or a post-quantum
+// lookup string.
 //
 // The classifier verifies that the input parses as a valid Zcash
-// transparent address on the configured network; existence of on-chain
-// history is not asserted.
+// transparent address on the configured network, through the same parser
+// the transparent address reads use; existence of on-chain history is not
+// asserted.
 message TransparentAddressMatch {
-  // Canonical base58check form of the address.
+  // Canonical base58check form of a script address, or the canonical
+  // lookup string of a post-quantum key: lowercase, holding the
+  // post-quantum receiver alone.
   string canonical_form = 1;
 
-  // SHA-256 of the canonical scriptPubKey, in 32-byte form. Matches the
-  // `script_hash` selector accepted by every transparent-address request.
-  bytes address_script_hash = 2;
+  // Transparent lock hash, in 32-byte form: of the canonical scriptPubKey
+  // for a script address, or of the post-quantum lock for a lookup string.
+  // Matches the `lock_hash` selector accepted by every transparent-address
+  // request.
+  bytes lock_hash = 2;
 
-  // True for P2PKH; false for P2SH.
+  // True for P2PKH; false for P2SH and post-quantum keys.
   bool is_p2pkh = 3;
+
+  // The post-quantum key a lookup string names; unset for a script address.
+  zinder.v1.wallet.PostQuantumLock post_quantum = 4;
 }
 
 // ZIP-320 TEX address candidate.
@@ -876,9 +951,12 @@ message TexAddressMatch {
 // ZIP-316 unified address candidate.
 //
 // The classifier decodes the receiver typecodes and surfaces each
-// receiver as its own routing hint; transparent receivers carry a
-// `TransparentAddressMatch`, while shielded receivers carry the typed
-// `NotPubliclyIndexable` refusal.
+// receiver as its own routing hint; transparent and post-quantum receivers
+// carry a `TransparentAddressMatch`, while shielded receivers carry the
+// typed `NotPubliclyIndexable` refusal. A post-quantum lookup string with an
+// Orchard or unrecognized receiver beside its post-quantum receiver produces
+// this candidate after its `TransparentAddressMatch`; a lookup string without
+// one produces only the `TransparentAddressMatch`.
 message UnifiedAddressMatch {
   // Original Bech32m encoding of the input.
   string canonical_form = 1;
@@ -922,6 +1000,12 @@ enum UnifiedAddressReceiverKind {
   // body carries a `NotPubliclyIndexable` shape with
   // `UNAVAILABLE_PARSER_VERSION_UNSUPPORTED` semantics.
   UNIFIED_ADDRESS_RECEIVER_KIND_UNKNOWN = 5;
+
+  // Post-quantum receiver (provisional typecode 0x04) of a `tu` address
+  // that is a post-quantum lookup string. The receiver body carries a
+  // `TransparentAddressMatch` whose `canonical_form` is the lookup string
+  // naming that key alone.
+  UNIFIED_ADDRESS_RECEIVER_KIND_POST_QUANTUM = 6;
 }
 
 // Shielded-address candidate. The classifier always routes this arm
@@ -1101,9 +1185,8 @@ message MempoolSummaryRequest {
 //
 // Aggregates the current mempool snapshot into a single page-friendly
 // shape: total counts, byte size, privacy-shape distribution, version
-// distribution, and freshness extremes. The handler parses every entry
-// via `zinder_source::parse_transaction_public_facts` so the shape and
-// version classifiers stay in lockstep with `TransactionDetail`.
+// distribution, and freshness extremes. The summary uses the same
+// transaction facts as `TransactionDetail`.
 message MempoolSummaryResponse {
   ExplorerFreshness freshness = 1;
 
@@ -1195,19 +1278,23 @@ message MempoolActivityEntry {
   // Coarse transaction version classification.
   TransactionVersion version = 5;
 
-  // ZIP-317 conventional fee floor for this entry, in zatoshis. Always
-  // populated.
-  uint64 zip317_conventional_fee_zat = 6;
+  // ZIP-317 conventional fee for this entry at the next block height, in
+  // zatoshis. Absent when Zinder cannot count the entry's logical actions or
+  // the snapshot carries no tip.
+  optional uint64 zip317_conventional_fee_zat = 6;
 
-  // Actual paid fee, in zatoshis. Populated when the explorer advertises
-  // `EXPLORER_TRANSACTION_FEES_V1` and the wallet plane's mempool prevout
-  // index resolved every transparent input for this entry. Absent
-  // otherwise; consumers fall back to `zip317_conventional_fee_zat`.
+  // Fee the entry pays, in zatoshis: transparent input values plus shielded
+  // value balances minus transparent output values. The mempool surface does
+  // not resolve previous outputs, so this is present only when the fee needs
+  // no previous-output value: a version 7 entry, which states its fee, or an
+  // entry without transparent inputs. Consumers fall back to
+  // `zip317_conventional_fee_zat`.
   optional uint64 paid_fee_zat = 7;
 
-  // ZIP-317 logical-action count for this entry. The fee floor formula's
-  // input; surfaced separately so consumers can render fee-per-action
-  // without re-deriving from the component counts.
+  // ZIP-317 logical-action count for this entry, the fee floor formula's
+  // input. Transparent inputs and outputs count by serialized size, which
+  // `component_counts` does not carry, so consumers cannot derive this count
+  // from them.
   uint32 logical_actions = 8;
 
   // Parsed transaction component counts. These are derived from the live
@@ -1215,9 +1302,9 @@ message MempoolActivityEntry {
   // materialized view is involved.
   TransactionComponentCounts component_counts = 9;
 
-  // Sum of every transparent output created by this transaction, in
-  // zatoshis. Shielded output values are encrypted and are deliberately not
-  // included.
+  // Sum of every transparent output created by this transaction, script and
+  // post-quantum, in zatoshis. Shielded output values are encrypted and are
+  // deliberately not included.
   uint64 transparent_output_total_zat = 10;
 }
 
@@ -1338,13 +1425,19 @@ message TransparentAddressActivityEntry {
   bool input_facts_complete = 15;
 }
 
-// Current balance and lifetime facts for one transparent script hash.
+// Current balance and lifetime facts for one transparent lock hash.
 //
 // Lifetime fields are absent for a valid address with no retained history.
-// `script_pub_key` is absent when the request supplied only a script hash and
-// neither snapshot nor tail facts retained the corresponding raw script.
+// The address's lock is `script_pub_key` for a script address and
+// `post_quantum` for a post-quantum key. Both are absent when the request
+// supplied only a lock hash and neither snapshot nor tail facts retained the
+// corresponding lock.
 message TransparentAddressSummary {
   optional bytes script_pub_key = 1;
+
+  // Lock of a post-quantum address.
+  zinder.v1.wallet.PostQuantumLock post_quantum = 8;
+
   uint64 balance_zat = 2;
   optional uint64 total_received_zat = 3;
   optional uint64 total_sent_zat = 4;
@@ -1441,7 +1534,7 @@ message TransparentAddressDeltasResponse {
 //
 // Storage-only: never returned directly on the wire. Encoded into the
 // `transparent_address_deltas` column family value bytes; the key carries
-// `(address_script_hash, ascending_height, in_block_position, kind, index)`.
+// `(lock_hash, ascending_height, in_block_position, kind, index)`.
 // The handler projects this onto `TransparentAddressDeltasEntry`, pulling
 // the height from the key.
 message TransparentAddressDeltasRecord {
@@ -1465,18 +1558,19 @@ message FeeSummaryRequest {
 
 // `ExplorerQuery.FeeSummary` response.
 //
-// The fee fields are ZIP-317 conventional fee floors, not miner-collected
-// fees. Computing actual fees requires prevout resolution and is
-// intentionally out of scope for `v1`; the conventional-fee floor is the
-// minimum a wallet should attach to a transaction with the given shape.
+// The fee fields are ZIP-317 conventional fees, each priced at its block's
+// height, not miner-collected fees. The conventional fee is what a wallet
+// should attach to a transaction of the given shape;
+// `BlockSummary.paid_fees_collected_zat` carries the paid totals.
 message FeeSummaryResponse {
   ExplorerFreshness freshness = 1;
 
   // Number of canonical blocks the response aggregated.
   uint32 block_count = 2;
 
-  // Number of non-coinbase transactions across the aggregated range.
-  // Coinbase transactions are excluded because they have no fee.
+  // Number of non-coinbase transactions across the aggregated range whose
+  // conventional fee Zinder can price. Coinbase transactions are excluded
+  // because they have no fee.
   uint32 transaction_count = 3;
 
   // Sum of `zip317_conventional_fee_zat` across every non-coinbase
@@ -1825,20 +1919,30 @@ message TransactionComponentSummaryResponse {
 // `ExplorerQuery.TransparentAddressRanking` request.
 //
 // Offset is a rank offset in the response's deterministic
-// `(balance descending, script hash ascending)` order. The server caps limit;
+// `(balance descending, lock hash ascending)` order. The server caps limit;
 // callers must not assume an unbounded page.
 message TransparentAddressRankingRequest {
   uint32 limit = 1;
   uint64 offset = 2;
 }
 
-// One positive-balance standard transparent script in rank order.
+// One positive-balance transparent address in rank order: a standard P2PKH
+// or P2SH script, or a post-quantum key.
 //
 // Address string encoding remains an edge concern because it depends on the
-// target network. The native surface returns the canonical raw script.
+// target network. The native surface returns the canonical lock.
 message TransparentAddressRankingEntry {
   uint64 rank = 1;
-  bytes script_pub_key = 2;
+
+  // What spending the address's coins must satisfy. Exactly one arm is set.
+  oneof lock {
+    // Raw scriptPubKey of a P2PKH or P2SH address.
+    bytes script_pub_key = 2;
+
+    // Lock of a post-quantum address.
+    zinder.v1.wallet.PostQuantumLock post_quantum = 9;
+  }
+
   uint64 balance_zat = 3;
   optional uint64 total_received_zat = 4;
   optional uint64 total_sent_zat = 5;
@@ -1855,14 +1959,16 @@ message TransparentAddressRankingCoverage {
   bool lifetime_statistics_complete = 4;
 }
 
-// Standard transparent script template represented by a ranking aggregate.
+// Kind of transparent address a ranking aggregate represents: a standard
+// script template or a post-quantum key.
 enum TransparentScriptType {
   TRANSPARENT_SCRIPT_TYPE_UNSPECIFIED = 0;
   TRANSPARENT_SCRIPT_TYPE_P2PKH = 1;
   TRANSPARENT_SCRIPT_TYPE_P2SH = 2;
+  TRANSPARENT_SCRIPT_TYPE_POST_QUANTUM = 3;
 }
 
-// Positive-address count and balance for one standard script template.
+// Positive-address count and balance for one kind of transparent address.
 message TransparentAddressScriptTypeSummary {
   TransparentScriptType script_type = 1;
   uint64 positive_address_count = 2;
@@ -1887,7 +1993,7 @@ service ExplorerQuery {
   rpc ServerInfo(ServerInfoRequest) returns (ServerInfoResponse);
 
   // Returns a typed read model for one transaction. Capability:
-  // `explorer.transaction.detail_v4`.
+  // `explorer.transaction.detail_v5`.
   rpc TransactionDetail(TransactionDetailRequest)
       returns (TransactionDetailResponse);
 
@@ -1920,9 +2026,9 @@ service ExplorerQuery {
   rpc TransactionComponentSummary(TransactionComponentSummaryRequest)
       returns (TransactionComponentSummaryResponse);
 
-  // Returns positive standard transparent scripts in deterministic balance
-  // order with optional lifetime activity facts. Capability:
-  // `explorer.transparent_address.ranking_v1`.
+  // Returns positive-balance transparent addresses, standard scripts and
+  // post-quantum keys, in deterministic balance order with optional lifetime
+  // activity facts. Capability: `explorer.transparent_address.ranking_v2`.
   rpc TransparentAddressRanking(TransparentAddressRankingRequest)
       returns (TransparentAddressRankingResponse);
 
@@ -1938,7 +2044,7 @@ service ExplorerQuery {
   // [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
   // Shielded receivers, viewing keys, and shielded receivers inside
   // unified addresses route to the typed `NotPubliclyIndexable` arm and
-  // never reach a storage read. Capability: `explorer.search_v1`.
+  // never reach a storage read. Capability: `explorer.search_v2`.
   rpc Search(SearchRequest) returns (SearchResponse);
 
   // Finds canonical blocks whose post-block Sapling, Orchard, or Ironwood
@@ -1970,7 +2076,7 @@ service ExplorerQuery {
   // no per-address mempool read; pending activity comes from filtering
   // `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
   // `transparent_outputs` and `transparent_spends`. Capability:
-  // `explorer.transparent_address.activity_v2`.
+  // `explorer.transparent_address.activity_v3`.
   rpc TransparentAddressActivity(TransparentAddressActivityRequest)
       returns (TransparentAddressActivityResponse);
 
@@ -1979,7 +2085,7 @@ service ExplorerQuery {
   // Materialized by `TransparentAddressDeltasConsumer`. The per-transaction
   // net folds these same events; this surface emits each received output and
   // each resolved spend individually. Capability:
-  // `explorer.transparent_address.deltas_v1`.
+  // `explorer.transparent_address.deltas_v2`.
   rpc TransparentAddressDeltas(TransparentAddressDeltasRequest)
       returns (TransparentAddressDeltasResponse);
 
@@ -2463,7 +2569,7 @@ message NetworkUpgradeStatusResponse {
 //
 // Storage-only: never returned directly on the wire. Encoded into the
 // `transparent_address_activity` column family value bytes; the key
-// carries `(address_script_hash, reverse_height, in_block_position)`.
+// carries `(lock_hash, reverse_height, in_block_position)`.
 // The handler projects this onto the wire `TransparentAddressActivityEntry`
 // shape and pulls the height + timestamp it already knows from the key.
 message TransparentAddressActivityRecord {
@@ -2490,16 +2596,18 @@ message TransparentAddressActivityRecord {
 //
 // Storage-only: never returned directly on the wire. The
 // `TransactionDetail` handler reads this record and projects the values
-// onto `TransactionDetailResponse`; the `RecentTransactions` handler reads
-// it to populate the per-entry `paid_fee_zat`. One record per non-
+// onto `TransactionDetailResponse`; the `RecentTransactions`,
+// `TransactionHistory`, and `OverviewSnapshot` handlers read it to populate
+// the per-entry `paid_fee_zat`. One record per non-
 // coinbase transaction the consumer has indexed; the key is the canonical
 // 32-byte transaction id.
 message TransactionFeesRecord {
-  // Paid fee in zatoshis (`sum(transparent_input_value) -
-  // sum(transparent_output_value)`). Set only for fully resolved
-  // transparent-only transactions. Shielded and unclassified transactions
-  // leave it unset because canonical facts do not retain the value balances
-  // required to distinguish shielded transfers from the actual paid fee.
+  // Paid fee in zatoshis: the transparent input values plus the Sprout,
+  // Sapling, Orchard, and Ironwood value balances, minus the transparent
+  // output values. Set for a version 7 transaction to the fee it states, and
+  // for another transaction when every transparent input's previous output
+  // is resolved and the transaction's value balances are known, whatever its
+  // privacy shape.
   optional uint64 paid_fee_zat = 1;
 
   // Status of the prevout resolution that produced `paid_fee_zat`.
@@ -2510,10 +2618,14 @@ message TransactionFeesRecord {
   // do not appear in this column family).
   repeated TransparentInputValueRecord transparent_inputs = 3;
 
-  // ZIP-317 logical-action count, mirrored from the parsed component
-  // counts so the mempool path can populate `MempoolActivityEntry.logical_actions`
-  // without re-parsing.
+  // ZIP-317 logical-action count, computed from the parsed component counts
+  // and transparent serialized sizes so the mempool path can populate
+  // `MempoolActivityEntry.logical_actions` without re-parsing.
   uint32 logical_actions = 4;
+
+  // Per-input post-quantum prevout values of a version 7 transaction,
+  // indexed by post-quantum input position.
+  repeated TransparentInputValueRecord post_quantum_inputs = 5;
 }
 
 // `ExplorerQuery.RecentTransactions` request.
@@ -2540,8 +2652,10 @@ message RecentTransactionsChunk {
 // One row in the `recent_transactions` materialized view.
 //
 // Denormalized to keep a recent-transactions panel renderable from one
-// streaming RPC. `zip317_conventional_fee_zat` is unset for coinbase rows;
-// `paid_fee_zat` is set only when every transparent prevout was resolved.
+// streaming RPC. `zip317_conventional_fee_zat` is priced at the row's block
+// height and unset for coinbase rows and for transactions whose logical
+// actions Zinder cannot count; `paid_fee_zat` is set only when every
+// transparent prevout was resolved.
 message RecentTransactionEntry {
   // Canonical transaction id in RPC byte order (64 lowercase hex characters).
   string transaction_id = 1;
@@ -2555,7 +2669,9 @@ message RecentTransactionEntry {
   uint32 size_bytes = 8;
   optional uint64 zip317_conventional_fee_zat = 9;
   optional uint64 paid_fee_zat = 10;
-  // ZIP-317 logical-action count before applying the fee layer's grace floor.
+  // ZIP-317 logical-action count before applying the fee layer's grace
+  // floor. Transparent inputs and outputs count by serialized size, so the
+  // count cannot be derived from `component_counts`.
   uint32 logical_actions = 11;
 }
 
@@ -2679,11 +2795,10 @@ message TransactionHistoryEntry {
   uint32 size_bytes = 8;
   optional uint64 zip317_conventional_fee_zat = 9;
   optional uint64 paid_fee_zat = 10;
-  // ZIP-317 logical-action count for the transaction. Always set,
-  // including for coinbase (which contributes a single transparent
-  // output and therefore logical_actions = 1 after the GRACE_ACTIONS
-  // floor is applied at the fee layer, but the unfloored count here is
-  // the raw shape value).
+  // ZIP-317 logical-action count for the transaction before the fee
+  // layer's grace floor. Always set, including for a coinbase. Transparent
+  // inputs and outputs count by serialized size, so the count cannot be
+  // derived from `component_counts`.
   uint32 logical_actions = 11;
   // Canonical zero-based position inside the block.
   uint32 transaction_index = 12;
@@ -2789,8 +2904,23 @@ message DisplacedBlockCoinbaseOutput {
   bytes script_pub_key = 3;
 }
 
+// One post-quantum coinbase payout retained with a displaced block.
+//
+// `output_index` continues the coinbase's output index space after its script
+// outputs. The lock is exposed instead of a lookup string, for the same reason
+// `DisplacedBlockCoinbaseOutput` exposes the raw script.
+message DisplacedBlockPostQuantumCoinbaseOutput {
+  uint32 output_index = 1;
+  uint64 value_zat = 2;
+  zinder.v1.wallet.PostQuantumLock lock = 3;
+}
+
 // Product-neutral facts captured when a previously canonical block is
 // displaced by an accepted replacement branch.
+//
+// `coinbase_outputs` lists the coinbase's script outputs and
+// `post_quantum_coinbase_outputs` its post-quantum outputs, each in output
+// order.
 message DisplacedBlockSummary {
   uint32 block_height = 1;
   string block_hash = 2;
@@ -2803,6 +2933,7 @@ message DisplacedBlockSummary {
   uint64 displacement_event_sequence = 9;
   uint64 displacement_epoch_id = 10;
   uint64 displaced_at_millis = 11;
+  repeated DisplacedBlockPostQuantumCoinbaseOutput post_quantum_coinbase_outputs = 12;
 }
 
 // Current canonical block facts compared with one displaced block at the same
@@ -2820,6 +2951,7 @@ message DisplacedBlockCanonicalCounterpart {
   uint32 difficulty_bits = 6;
   uint32 transaction_count = 7;
   repeated DisplacedBlockCoinbaseOutput coinbase_outputs = 8;
+  repeated DisplacedBlockPostQuantumCoinbaseOutput post_quantum_coinbase_outputs = 9;
 }
 
 // One displaced block and the canonical block currently visible at its former
@@ -2940,7 +3072,7 @@ message OverviewSnapshotResponse {
 
   // Mempool snapshot (counts and freshness extremes) at the bundle's
   // observation instant. Absent when the wallet query structurally lacks
-  // `wallet.snapshot.mempool_v3`; `freshness.unavailable` then contains the
+  // `wallet.snapshot.mempool_v4`; `freshness.unavailable` then contains the
   // field path `mempool`.
   OverviewMempool mempool = 3;
 
@@ -3020,9 +3152,10 @@ message OverviewMempoolEvents {
 
 // Fee-summary sub-field of `OverviewSnapshotResponse`.
 //
-// Mirrors `FeeSummaryResponse`. The values aggregate ZIP-317
-// conventional-fee floors across non-coinbase transactions in the last
-// `block_count` blocks ending at the snapshot's tip.
+// Mirrors `FeeSummaryResponse`. The values aggregate ZIP-317 conventional
+// fees, each priced at its block's height, across the non-coinbase
+// transactions Zinder can price in the last `block_count` blocks ending at
+// the snapshot's tip.
 message OverviewFeeSummary {
   // Effective number of blocks the aggregate was computed over after
   // server clamping. Identical to `recent_blocks.len()` only when the
@@ -3031,7 +3164,7 @@ message OverviewFeeSummary {
   uint32 block_count = 1;
 
   // Number of non-coinbase transactions in the aggregate. Zero when the
-  // window contains only coinbases.
+  // window holds no transaction Zinder can price.
   uint32 transaction_count = 2;
 
   // Sum of `zip317_conventional_fee_zat` across the window. Zero when

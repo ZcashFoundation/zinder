@@ -6,8 +6,7 @@ use eyre::eyre;
 use tokio_stream::StreamExt as _;
 use tonic::Request;
 use zinder_core::{
-    BlockHeight, BlockId, Network, TransactionId, TransparentAddressScriptHash,
-    TransparentOutPoint, TransparentUnspentOutput,
+    BlockHeight, BlockId, Network, TransactionId, TransparentOutPoint, TransparentUnspentOutput,
 };
 use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as _};
 use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
@@ -52,7 +51,6 @@ fn credited_chain(key: &TransparentTestKey, first_match: u32) -> eyre::Result<Ch
             .block_at(BlockHeight::new(first_match + u32::from(tag)))
             .ok_or_else(|| eyre!("missing credit block"))?;
         let credit = TransparentUnspentOutput::new(
-            TransparentAddressScriptHash::of_script_pub_key(&script),
             script.clone(),
             TransparentOutPoint::new(TransactionId::from_bytes([tag + 1; 32]), 0),
             10,

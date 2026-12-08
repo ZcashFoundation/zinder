@@ -28,7 +28,6 @@ use zinder_ingest::{
     PositionedCanonicalBlock, RawBlobPolicy, admit_canonical_store, position_canonical_block,
     prepare_canonical_block,
 };
-use zinder_materialized_views::project_block_summary_record;
 use zinder_proto::compat::lightwalletd;
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::SourceBlock;
@@ -108,9 +107,8 @@ fn fixture_block_builds_canonical_facts() -> Result<(), Box<dyn Error>> {
         &block_header_artifact,
         &source_block.raw_block_bytes,
         &transaction_rows,
-    );
+    )?;
     assert_eq!(block.replay_envelope, expected_replay_envelope);
-    let expected_block_summary = project_block_summary_record(&block.facts);
     let replay_envelope = block.replay_envelope;
     let compact_block_artifact = block.compact_block;
 
@@ -175,9 +173,9 @@ fn fixture_block_builds_canonical_facts() -> Result<(), Box<dyn Error>> {
 
     let decoded_replay = decode_canonical_block_replay(replay_envelope.as_bytes())?;
     assert_eq!(
-        project_block_summary_record(decoded_replay.facts()),
-        expected_block_summary,
-        "the replay envelope must reproduce the BlockSummary materialized view without hydration"
+        decoded_replay.facts(),
+        &block.facts,
+        "the replay envelope must reproduce the canonical block facts"
     );
 
     Ok(())
@@ -226,7 +224,7 @@ fn canonical_block_facts_digest_is_stable_and_content_sensitive() -> Result<(), 
     );
     assert_eq!(
         hex::encode(digest.as_bytes()),
-        "76474516b2f4184e9f434750ed6970ed8eac53e5fbb698e1959dcc6c33c5456f"
+        "c681058ff3938140e310bd4a84c975092caa582fd995a8c15920c60be5d3ba8c"
     );
 
     let mut changed_facts = facts;
@@ -250,7 +248,7 @@ fn canonical_block_facts_digest_is_stable_and_content_sensitive() -> Result<(), 
     );
     assert_eq!(
         hex::encode(reference_sequence_digest.as_bytes()),
-        "ed2a1aad9e6f996361f05f507b02f4ed8a7da714ad02ebaf81747cccea6f5170"
+        "7a20754829beddaadcfe799f7805ff9c307590608fcb07328cea50d42a15c069"
     );
 
     let mut repeated_builder = CanonicalBlockFactsSequenceDigestBuilder::new(
@@ -294,11 +292,43 @@ fn ironwood_canonical_block_facts_digest_matches_known_answer() -> Result<(), Bo
                 .digest(CanonicalBlockFactsDigestVersion::CURRENT)
                 .as_bytes()
         ),
-        "86cb193efe15992d994f9813e061d8f3b247fd86980d50a2585ee1137a0d3f70"
+        "e74305892aaba0bc04669ee37a666647407bb7644ea6a22033ab4c4bf7b97ece"
     );
 
     Ok(())
 }
+
+/// Captured historical blocks, each with the network its fixture comes from.
+const HISTORICAL_FIXTURES: [(Network, &str); 7] = [
+    (
+        Network::ZcashRegtest,
+        include_str!("../fixtures/z3-regtest-block-1.json"),
+    ),
+    (
+        Network::ZcashRegtest,
+        include_str!("../fixtures/z3-regtest-ironwood-block-603.json"),
+    ),
+    (
+        Network::ZcashTestnet,
+        include_str!("../fixtures/zcash-testnet-sapling-block-1842432.json"),
+    ),
+    (
+        Network::ZcashTestnet,
+        include_str!("../fixtures/zcash-testnet-orchard-block-1842462.json"),
+    ),
+    (
+        Network::ZcashRegtest,
+        include_str!("../fixtures/zakura-1.8.6-regtest-orchard-block-111.json"),
+    ),
+    (
+        Network::ZcashRegtest,
+        include_str!("../fixtures/zakura-1.8.6-regtest-ironwood-block-132.json"),
+    ),
+    (
+        Network::ZcashRegtest,
+        include_str!("../fixtures/zakura-1.8.6-regtest-nu7-block-162.json"),
+    ),
+];
 
 /// Known answers for every captured historical block: the canonical facts
 /// digest and the SHA-256 of the stored compact-block encoding.
@@ -309,38 +339,8 @@ fn ironwood_canonical_block_facts_digest_matches_known_answer() -> Result<(), Bo
 )]
 fn historical_fixture_blocks_keep_known_facts_and_compact_block_bytes() -> Result<(), Box<dyn Error>>
 {
-    let fixtures = [
-        (
-            Network::ZcashRegtest,
-            include_str!("../fixtures/z3-regtest-block-1.json"),
-        ),
-        (
-            Network::ZcashRegtest,
-            include_str!("../fixtures/z3-regtest-ironwood-block-603.json"),
-        ),
-        (
-            Network::ZcashTestnet,
-            include_str!("../fixtures/zcash-testnet-sapling-block-1842432.json"),
-        ),
-        (
-            Network::ZcashTestnet,
-            include_str!("../fixtures/zcash-testnet-orchard-block-1842462.json"),
-        ),
-        (
-            Network::ZcashRegtest,
-            include_str!("../fixtures/zakura-1.8.6-regtest-orchard-block-111.json"),
-        ),
-        (
-            Network::ZcashRegtest,
-            include_str!("../fixtures/zakura-1.8.6-regtest-ironwood-block-132.json"),
-        ),
-        (
-            Network::ZcashRegtest,
-            include_str!("../fixtures/zakura-1.8.6-regtest-nu7-block-162.json"),
-        ),
-    ];
-    let mut observed = Vec::with_capacity(fixtures.len());
-    for (network, fixture_json) in fixtures {
+    let mut observed = Vec::with_capacity(HISTORICAL_FIXTURES.len());
+    for (network, fixture_json) in HISTORICAL_FIXTURES {
         let source_block = fixture_source_block_from(network, fixture_json)?;
         let block = build_positioned_block_for_test(&source_block)?;
         let compact_block_bytes = encode_compact_block_artifact(&block.compact_block);
@@ -362,43 +362,43 @@ fn historical_fixture_blocks_keep_known_facts_and_compact_block_bytes() -> Resul
         [
             (
                 1,
-                "76474516b2f4184e9f434750ed6970ed8eac53e5fbb698e1959dcc6c33c5456f".to_owned(),
+                "c681058ff3938140e310bd4a84c975092caa582fd995a8c15920c60be5d3ba8c".to_owned(),
                 215,
                 "0bc6254121524d279308856f11d27f5e758b7786e405446108ef3004c262c740".to_owned(),
             ),
             (
                 603,
-                "86cb193efe15992d994f9813e061d8f3b247fd86980d50a2585ee1137a0d3f70".to_owned(),
+                "e74305892aaba0bc04669ee37a666647407bb7644ea6a22033ab4c4bf7b97ece".to_owned(),
                 613,
                 "fa06b824eeed703ed33a0e277fc2a352f2cb3d2804a8ed19c7997f7f0afc73cb".to_owned(),
             ),
             (
                 1_842_432,
-                "9b04c3c83f7a00b6abab9f25f64506e8b0b6e8f0d46d073824b461029fc050b3".to_owned(),
+                "79e080866a00151a13b8f6bf740c63a57d5ec0be066106b9b9784a5d2151a4aa".to_owned(),
                 2_282,
                 "6b45d365d02561d69a8ab566fd8c34dbf27d4d0247d20a8be6cd9a233ee35408".to_owned(),
             ),
             (
                 1_842_462,
-                "867c271ea799a896212975f9b764898c8d00166df7f27f5ddba7743c77999be3".to_owned(),
+                "80dd9d3a54761f4975811dc2d2811ee7c1dc6fb18dcb70f5f3c28e641e1fd88e".to_owned(),
                 748,
                 "48abd79ee8d53c7b9101d919d9d7ea0aad40dca27d996b90a1acb1beac8f3fae".to_owned(),
             ),
             (
                 111,
-                "e481073ef183c7b8c3bf280db3a49cbe1880f20a4d4ac03e17b5900d20eba8e1".to_owned(),
+                "a8ee41b0ff3a560cc3c41b3ded10705eee69d478512e89aae626617754c1d6e0".to_owned(),
                 645,
                 "d3ce1093a06e9dc81e987b2ba96c97f4ba6708053747bb84baf337b18ea5f802".to_owned(),
             ),
             (
                 132,
-                "a297f129efc982f882b190abb53f4c41be89edbddac406fef181c66ac497e32c".to_owned(),
+                "f018fdeac01586fdb21dd14dbb60561c37b5ea3b40cdbd234a58ebe0730a2912".to_owned(),
                 883,
                 "886fbc3f112e5fd1a6da25bcf9e760884153e5aa329f20acd2c8f939fe68faa9".to_owned(),
             ),
             (
                 162,
-                "bcb8860eed4f36d5570ce2dfbd683edac5be5c6a4405d0493c322b9e757ea305".to_owned(),
+                "6625481d0ebb97dc762dd9b195b836be8b082a58ba077ab1623c14229fb94d0f".to_owned(),
                 883,
                 "95d3954a2e03f65fe986d5260ebb5267fc87ceb03f2c5378d369fc7ebb108978".to_owned(),
             ),
@@ -478,7 +478,7 @@ fn mainnet_sprout_and_sapling_spend_blocks_keep_known_facts_and_compact_block_by
                 vec![-14_250_000],
                 0,
                 vec![],
-                "3ebae4b98f78c45c590e2dfebd290b7a8fbce0e31506ddba04e262d202eea1a5".to_owned(),
+                "6afeba16f9ba8e0b162a0b0d648ec18f3986c186f9fd50e51dcd7b54e9057789".to_owned(),
                 333,
                 "df6d949c85cd7df946da4d4b0bf4c49ca43e2b531b25593097717d5f276cffa2".to_owned(),
             ),
@@ -487,7 +487,7 @@ fn mainnet_sprout_and_sapling_spend_blocks_keep_known_facts_and_compact_block_by
                 vec![-165_594_882],
                 1,
                 vec![10_000],
-                "68b5228d0295c5c7c940a7e2bb213366f8e404edba10f46b3122177e7d801d3b".to_owned(),
+                "01f7da83c377b32355196f05c4fbcbe1ad4c16453f9510bef436f2454e3f1336".to_owned(),
                 2_479,
                 "c4b5d8e8fb8ce495f2a04ead9659fb9708f577a25e7e8b65a8feabf26d8ab61c".to_owned(),
             ),

@@ -17,7 +17,7 @@
 //! 4. Subscribes to chain events with `address_filter = [watched]`. Each
 //!    received envelope is an *invalidation hint*: the watched address may
 //!    have new activity at the committed range; the consumer re-derives
-//!    per-address state from the committed compact block.
+//!    per-address state by reading the address again.
 //!
 //! Run it after starting Zinder:
 //!
@@ -26,19 +26,19 @@
 //!     http://127.0.0.1:9102 zcash-regtest tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx
 //! ```
 //!
-//! The third argument is the transparent t-address you want to watch. The
-//! example handles reconnect with exponential backoff.
+//! The third argument is the transparent address you want to watch: a P2PKH
+//! or P2SH address, or a post-quantum lookup string. The example handles
+//! reconnect with exponential backoff.
 
 use std::env;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
 use zinder_client::{
     BlockHeight, ChainEvent, ChainEventStreamFamily, ChainIndex, ChainSnapshot, EventStreamStart,
     IndexerError, Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy,
-    TransparentAddressScriptHash,
+    TransparentAddressError, TransparentLockHash,
 };
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -75,17 +75,52 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(error) = run(endpoint, network, address).await {
+    // Parse the address once, before connecting: no server can fix bad text.
+    let lock_hash = match TransparentLockHash::of_address(&address, network) {
+        Ok(lock_hash) => lock_hash,
+        Err(error) => {
+            eprintln!(
+                "observe_transparent_address: {}",
+                address_refusal(&address, &error)
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Err(error) = run(endpoint, network, address, lock_hash).await {
         eprintln!("observe_transparent_address: fatal: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
 
-async fn run(endpoint: String, network: Network, address: String) -> Result<(), IndexerError> {
+/// Explains why `address` cannot be watched, by what the user can do about it.
+fn address_refusal(address: &str, error: &TransparentAddressError) -> String {
+    match error {
+        TransparentAddressError::WrongNetwork { expected } => {
+            format!("{address:?} is an address for another network, not {expected:?}")
+        }
+        TransparentAddressError::NotTransparent { .. } => format!(
+            "{address:?} holds no transparent coins; pass a P2PKH or P2SH address \
+             or a post-quantum lookup string"
+        ),
+        TransparentAddressError::Malformed { reason } => {
+            format!("{address:?} is not a valid address: {reason}")
+        }
+        // TransparentAddressError is non-exhaustive.
+        _ => format!("{address:?}: {error}"),
+    }
+}
+
+async fn run(
+    endpoint: String,
+    network: Network,
+    address: String,
+    lock_hash: TransparentLockHash,
+) -> Result<(), IndexerError> {
     let mut backoff = INITIAL_BACKOFF;
     loop {
-        match observe_once(&endpoint, network, &address).await {
+        match observe_once(&endpoint, network, &address, lock_hash).await {
             Ok(()) => return Ok(()),
             Err(error) => match error.retry_policy() {
                 RetryPolicy::RetryWithBackoff => {
@@ -111,7 +146,12 @@ async fn run(endpoint: String, network: Network, address: String) -> Result<(), 
     }
 }
 
-async fn observe_once(endpoint: &str, network: Network, address: &str) -> Result<(), IndexerError> {
+async fn observe_once(
+    endpoint: &str,
+    network: Network,
+    address: &str,
+    lock_hash: TransparentLockHash,
+) -> Result<(), IndexerError> {
     let chain_index = RemoteChainIndex::connect_with_options(
         RemoteOpenOptions {
             endpoint: endpoint.to_owned(),
@@ -128,22 +168,20 @@ async fn observe_once(endpoint: &str, network: Network, address: &str) -> Result
         wallet_info.schema_version.value()
     );
 
-    let script_hash = transparent_address_script_hash(address)?;
-
     let snapshot = chain_index.snapshot().await?;
-    snapshot_utxos(&snapshot, script_hash, address).await?;
+    snapshot_utxos(&snapshot, lock_hash, address).await?;
     subscribe_chain_events(chain_index, address).await
 }
 
 async fn snapshot_utxos(
     snapshot: &ChainSnapshot<&RemoteChainIndex>,
-    script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     address: &str,
 ) -> Result<(), IndexerError> {
     let mut total_zat: u64 = 0;
     let mut utxo_count: u32 = 0;
     let mut unspent_outputs = snapshot
-        .transparent_address_unspent_outputs(script_hash, BlockHeight::new(0))
+        .transparent_address_unspent_outputs(lock_hash, BlockHeight::new(0))
         .await?;
     while let Some(unspent_item) = unspent_outputs.next().await {
         let utxo = unspent_item?.output;
@@ -205,31 +243,10 @@ async fn subscribe_chain_events(
                 );
             }
         }
-        // Production consumers re-derive per-address UTXO state here by
-        // calling `compact_block_at` for each height in the committed
-        // range and merging the result into their wallet store.
+        // Production consumers re-derive per-address UTXO state here, for
+        // example by reading the address's unspent outputs from a new
+        // snapshot as `snapshot_utxos` does. Compact blocks carry script
+        // coins only, so they cannot re-derive a post-quantum key's state.
     }
     Ok(())
-}
-
-fn transparent_address_script_hash(
-    address: &str,
-) -> Result<TransparentAddressScriptHash, IndexerError> {
-    use zebra_chain::transparent::Address as ZebraTransparentAddress;
-    let zebra_address =
-        address
-            .parse::<ZebraTransparentAddress>()
-            .map_err(|_| IndexerError::InvalidRequest {
-                reason: format!("transparent address {address:?} could not be parsed"),
-            })?;
-    if matches!(zebra_address, ZebraTransparentAddress::Tex { .. }) {
-        return Err(IndexerError::InvalidRequest {
-            reason: format!("transparent address {address:?} has no receivable script"),
-        });
-    }
-    let script_pub_key = zebra_address.script().as_raw_bytes().to_vec();
-    let mut hasher = Sha256::new();
-    hasher.update(&script_pub_key);
-    let digest: [u8; 32] = hasher.finalize().into();
-    Ok(TransparentAddressScriptHash::from_bytes(digest))
 }

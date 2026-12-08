@@ -180,6 +180,8 @@ fn build_dense_canonical_facts(block: &CompactBlockArtifact) -> CanonicalBlockFa
                     orchard_action_count: 1,
                     ironwood_action_count: 0,
                     sprout_joinsplit_count: 0,
+                    transparent_input_size_bytes: 0,
+                    transparent_output_size_bytes: 0,
                 },
                 orchard_value_balance_zat: Some(-25_000),
                 orchard_anchor: Some([0x77; 32]),
@@ -187,11 +189,14 @@ fn build_dense_canonical_facts(block: &CompactBlockArtifact) -> CanonicalBlockFa
                 privacy_shape: PrivacyShape::ShieldedOnly,
                 is_coinbase: pos == 0,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0x33; 16]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, 0, 25_000, 0),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         })
         .collect();
     CanonicalBlockFacts {

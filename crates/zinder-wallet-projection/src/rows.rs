@@ -3,8 +3,8 @@
 use zinder_core::wire::UtxoSetCommitmentElement;
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, Network, TransactionId, TransparentAddressScriptHash,
-    TransparentOutPoint,
+    CanonicalBlockFactsSequenceDigestVersion, Network, TransactionId, TransparentInputKind,
+    TransparentInputKindMismatch, TransparentLock, TransparentLockHash, TransparentOutPoint,
 };
 
 use crate::WalletProjectionContractError;
@@ -16,15 +16,15 @@ const ADDRESS_TRANSACTION_KEY_LEN: usize = 40;
 const BLOCK_HASH_KEY_LEN: usize = 4;
 const BLOCK_HASH_VALUE_LEN: usize = 32;
 const ADDRESS_TRANSACTION_VALUE_LEN: usize = 32;
-const SCRIPT_KIND_MASK: u8 = 0x03;
 const SCRIPT_KIND_RAW: u8 = 0;
 const SCRIPT_KIND_P2PKH: u8 = 1;
 const SCRIPT_KIND_P2SH: u8 = 2;
-const EXPLICIT_ADDRESS_HASH_FLAG: u8 = 0x04;
-const VALID_OUTPUT_FLAGS_MASK: u8 = 0x07;
+const LOCK_KIND_POST_QUANTUM: u8 = 3;
 const P2PKH_SCRIPT_LEN: usize = 25;
 const P2SH_SCRIPT_LEN: usize = 23;
 const SCRIPT_HASH160_LEN: usize = 20;
+/// Byte after a spend position that marks a post-quantum spending input.
+const POST_QUANTUM_INPUT_MARKER: u8 = 0x01;
 const SOURCE_SEQUENCE_DIGEST_ENCODED_LEN: usize = 2 + 8 + 32;
 const REORG_UNDO_FIXED_VALUE_LEN: usize = 32 + 32 + (SOURCE_SEQUENCE_DIGEST_ENCODED_LEN * 2) + 12;
 
@@ -147,12 +147,10 @@ impl WalletBlockHash {
 pub struct WalletUnspentOutput {
     /// Output identity.
     pub outpoint: TransparentOutPoint,
-    /// Hash of the raw output script.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// What spending the output must satisfy: a script or a post-quantum lock.
+    pub lock: TransparentLock,
     /// Output value in zatoshi.
     pub value_zat: u64,
-    /// Raw `scriptPubKey` bytes.
-    pub script_pub_key: Vec<u8>,
     /// Transaction and block that created the output.
     pub created_at: WalletTransactionPosition,
 }
@@ -161,9 +159,8 @@ impl WalletUnspentOutput {
     /// Creates an unspent wallet output.
     pub fn new(
         outpoint: TransparentOutPoint,
-        address_script_hash: TransparentAddressScriptHash,
+        lock: TransparentLock,
         value_zat: u64,
-        script_pub_key: impl Into<Vec<u8>>,
         created_at: WalletTransactionPosition,
     ) -> Result<Self, WalletProjectionContractError> {
         if outpoint.transaction_id != created_at.transaction_id {
@@ -171,21 +168,25 @@ impl WalletUnspentOutput {
         }
         Ok(Self {
             outpoint,
-            address_script_hash,
+            lock,
             value_zat,
-            script_pub_key: script_pub_key.into(),
             created_at,
         })
     }
 
-    /// Encodes the exact version-2 `transparent_unspent_output` value.
+    /// Lock hash of the output, the key of its address rows.
+    #[must_use]
+    pub fn lock_hash(&self) -> TransparentLockHash {
+        self.lock.lock_hash()
+    }
+
+    /// Encodes the exact `transparent_unspent_output` value.
     pub fn encode_value(&self) -> Result<Vec<u8>, WalletProjectionContractError> {
         encode_unspent_parts(&UnspentOutputParts {
-            address_script_hash: self.address_script_hash,
+            lock: &self.lock,
             value_zat: self.value_zat,
             block_height: self.created_at.block.height,
             tx_index_in_block: self.created_at.tx_index_in_block,
-            script_pub_key: &self.script_pub_key,
         })
     }
 
@@ -200,18 +201,16 @@ impl WalletUnspentOutput {
     }
 }
 
-/// Compact version-2 stored form of an unspent transparent output without its
-/// creation block hash.
+/// Compact stored form of an unspent transparent output without its creation
+/// block hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredWalletUnspentOutput {
     /// Output identity.
     pub outpoint: TransparentOutPoint,
-    /// Hash of the raw output script.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// What spending the output must satisfy: a script or a post-quantum lock.
+    pub lock: TransparentLock,
     /// Output value in zatoshi.
     pub value_zat: u64,
-    /// Raw `scriptPubKey` bytes.
-    pub script_pub_key: Vec<u8>,
     /// Transaction and creation height for the output.
     pub created_at: WalletStoredTransactionPosition,
 }
@@ -220,9 +219,8 @@ impl StoredWalletUnspentOutput {
     /// Creates a compact stored unspent output.
     pub fn new(
         outpoint: TransparentOutPoint,
-        address_script_hash: TransparentAddressScriptHash,
+        lock: TransparentLock,
         value_zat: u64,
-        script_pub_key: impl Into<Vec<u8>>,
         created_at: WalletStoredTransactionPosition,
     ) -> Result<Self, WalletProjectionContractError> {
         if outpoint.transaction_id != created_at.transaction_id {
@@ -230,9 +228,8 @@ impl StoredWalletUnspentOutput {
         }
         Ok(Self {
             outpoint,
-            address_script_hash,
+            lock,
             value_zat,
-            script_pub_key: script_pub_key.into(),
             created_at,
         })
     }
@@ -242,9 +239,8 @@ impl StoredWalletUnspentOutput {
     pub fn from_unspent(output: &WalletUnspentOutput) -> Self {
         Self {
             outpoint: output.outpoint,
-            address_script_hash: output.address_script_hash,
+            lock: output.lock.clone(),
             value_zat: output.value_zat,
-            script_pub_key: output.script_pub_key.clone(),
             created_at: WalletStoredTransactionPosition::from_position(output.created_at),
         }
     }
@@ -254,35 +250,57 @@ impl StoredWalletUnspentOutput {
     pub fn into_unspent(self, created_block_hash: BlockHash) -> WalletUnspentOutput {
         WalletUnspentOutput {
             outpoint: self.outpoint,
-            address_script_hash: self.address_script_hash,
+            lock: self.lock,
             value_zat: self.value_zat,
-            script_pub_key: self.script_pub_key,
             created_at: self.created_at.with_block_hash(created_block_hash),
         }
+    }
+
+    /// Lock hash of the output, the key of its address rows.
+    #[must_use]
+    pub fn lock_hash(&self) -> TransparentLockHash {
+        self.lock.lock_hash()
     }
 
     /// Returns the secondary address-index key corresponding to this output.
     #[must_use]
     pub fn address_unspent_output_key(&self) -> WalletAddressUnspentOutputKey {
         WalletAddressUnspentOutputKey::from_parts(
-            self.address_script_hash,
+            self.lock_hash(),
             self.created_at.block_height,
             self.outpoint,
         )
     }
 
-    /// Encodes the exact version-2 `transparent_unspent_output` value.
+    /// Refuses a spend by an input of `input_kind` unless that kind of input
+    /// can spend this output's lock.
+    pub fn check_spending_input_kind(
+        &self,
+        input_kind: TransparentInputKind,
+    ) -> Result<(), WalletProjectionContractError> {
+        input_kind
+            .check_spend(self.lock.spending_input_kind())
+            .map_err(|error| match error {
+                TransparentInputKindMismatch::PostQuantumInputSpendsScriptOutput => {
+                    WalletProjectionContractError::PostQuantumInputSpendsScriptOutput
+                }
+                TransparentInputKindMismatch::ScriptInputSpendsPostQuantumOutput => {
+                    WalletProjectionContractError::ScriptInputSpendsPostQuantumOutput
+                }
+            })
+    }
+
+    /// Encodes the exact `transparent_unspent_output` value.
     pub fn encode_value(&self) -> Result<Vec<u8>, WalletProjectionContractError> {
         encode_unspent_parts(&UnspentOutputParts {
-            address_script_hash: self.address_script_hash,
+            lock: &self.lock,
             value_zat: self.value_zat,
             block_height: self.created_at.block_height,
             tx_index_in_block: self.created_at.tx_index_in_block,
-            script_pub_key: &self.script_pub_key,
         })
     }
 
-    /// Decodes one exact version-2 `transparent_unspent_output` row.
+    /// Decodes one exact `transparent_unspent_output` row.
     pub fn decode_value(
         key: WalletOutpointKey,
         encoded: &[u8],
@@ -309,7 +327,7 @@ impl StoredWalletUnspentOutput {
             network_id: network.id(),
             outpoint: self.outpoint,
             value_zat: self.value_zat,
-            script_pub_key: &self.script_pub_key,
+            lock: (&self.lock).into(),
             block_height: self.created_at.block_height,
         }
     }
@@ -320,16 +338,23 @@ impl StoredWalletUnspentOutput {
 pub struct WalletSpentOutput {
     /// Transaction and block that spent the output.
     pub spent_at: WalletTransactionPosition,
-    /// Transparent input index inside the spending transaction.
+    /// Input list of the spending input.
+    pub input_kind: TransparentInputKind,
+    /// Index of the spending input within its list.
     pub input_index: u32,
 }
 
 impl WalletSpentOutput {
-    /// Creates a spend position from its canonical transaction and input index.
+    /// Creates a spend position from its canonical transaction and input.
     #[must_use]
-    pub const fn new(spent_at: WalletTransactionPosition, input_index: u32) -> Self {
+    pub const fn new(
+        spent_at: WalletTransactionPosition,
+        input_kind: TransparentInputKind,
+        input_index: u32,
+    ) -> Self {
         Self {
             spent_at,
+            input_kind,
             input_index,
         }
     }
@@ -346,16 +371,23 @@ impl WalletSpentOutput {
 pub struct StoredWalletSpentOutput {
     /// Transaction and height that spent the output.
     pub spent_at: WalletStoredTransactionPosition,
-    /// Transparent input index inside the spending transaction.
+    /// Input list of the spending input.
+    pub input_kind: TransparentInputKind,
+    /// Index of the spending input within its list.
     pub input_index: u32,
 }
 
 impl StoredWalletSpentOutput {
     /// Creates a compact stored spend position.
     #[must_use]
-    pub const fn new(spent_at: WalletStoredTransactionPosition, input_index: u32) -> Self {
+    pub const fn new(
+        spent_at: WalletStoredTransactionPosition,
+        input_kind: TransparentInputKind,
+        input_index: u32,
+    ) -> Self {
         Self {
             spent_at,
+            input_kind,
             input_index,
         }
     }
@@ -365,6 +397,7 @@ impl StoredWalletSpentOutput {
     pub const fn from_spent(spent: &WalletSpentOutput) -> Self {
         Self::new(
             WalletStoredTransactionPosition::from_position(spent.spent_at),
+            spent.input_kind,
             spent.input_index,
         )
     }
@@ -374,22 +407,27 @@ impl StoredWalletSpentOutput {
     pub const fn into_spent(self, spent_block_hash: BlockHash) -> WalletSpentOutput {
         WalletSpentOutput::new(
             self.spent_at.with_block_hash(spent_block_hash),
+            self.input_kind,
             self.input_index,
         )
     }
 
-    /// Encodes the spending transaction id, height, transaction index, and input index.
+    /// Encodes the spending transaction id, height, transaction index, and
+    /// input index, then a marker byte for a post-quantum input.
     #[must_use]
     pub fn encode_value(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(40);
+        let mut bytes = Vec::with_capacity(41);
         bytes.extend_from_slice(&self.spent_at.transaction_id.as_bytes());
         encode_varint_u32(self.spent_at.block_height.value(), &mut bytes);
         encode_varint_u32(self.spent_at.tx_index_in_block, &mut bytes);
         encode_varint_u32(self.input_index, &mut bytes);
+        if self.input_kind == TransparentInputKind::PostQuantum {
+            bytes.push(POST_QUANTUM_INPUT_MARKER);
+        }
         bytes
     }
 
-    /// Decodes one exact version-3 `transparent_spent_output` value.
+    /// Decodes one exact `transparent_spent_output` value.
     pub fn decode_value(encoded: &[u8]) -> Result<Self, WalletProjectionContractError> {
         let field = "transparent_spent_output value";
         let spent_txid_bytes = array_at::<32>(encoded, 0, "transparent_spent_output txid")?;
@@ -406,15 +444,20 @@ impl StoredWalletSpentOutput {
         )?;
         let input_index =
             decode_varint_u32(encoded, &mut offset, "transparent_spent_output input index")?;
-        if offset != encoded.len() {
-            return Err(WalletProjectionContractError::DurableTrailingBytes { field });
-        }
+        let input_kind = match encoded.get(offset..) {
+            Some([]) => TransparentInputKind::Script,
+            Some([POST_QUANTUM_INPUT_MARKER]) => TransparentInputKind::PostQuantum,
+            Some(_) | None => {
+                return Err(WalletProjectionContractError::DurableTrailingBytes { field });
+            }
+        };
         Ok(Self::new(
             WalletStoredTransactionPosition::new(
                 TransactionId::from_bytes(spent_txid_bytes),
                 spent_tx_index,
                 spent_height,
             ),
+            input_kind,
             input_index,
         ))
     }
@@ -482,12 +525,9 @@ impl WalletAddressUnspentOutputKey {
     /// the address's creation-height ordering; it is not required to name an
     /// existing output.
     #[must_use]
-    pub fn first_at_or_after(
-        address_script_hash: TransparentAddressScriptHash,
-        height: BlockHeight,
-    ) -> Self {
+    pub fn first_at_or_after(lock_hash: TransparentLockHash, height: BlockHeight) -> Self {
         let mut bytes = [0u8; ADDRESS_UNSPENT_OUTPUT_KEY_LEN];
-        bytes[..32].copy_from_slice(&address_script_hash.as_bytes());
+        bytes[..32].copy_from_slice(&lock_hash.as_bytes());
         bytes[32..36].copy_from_slice(&height.value().to_be_bytes());
         Self(bytes)
     }
@@ -496,7 +536,7 @@ impl WalletAddressUnspentOutputKey {
     #[must_use]
     pub fn new(output: &WalletUnspentOutput) -> Self {
         Self::from_parts(
-            output.address_script_hash,
+            output.lock_hash(),
             output.created_at.block.height,
             output.outpoint,
         )
@@ -506,12 +546,12 @@ impl WalletAddressUnspentOutputKey {
     /// directly from stored key components.
     #[must_use]
     pub fn from_parts(
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         creation_height: BlockHeight,
         outpoint: TransparentOutPoint,
     ) -> Self {
         let mut bytes = [0u8; ADDRESS_UNSPENT_OUTPUT_KEY_LEN];
-        bytes[..32].copy_from_slice(&address_script_hash.as_bytes());
+        bytes[..32].copy_from_slice(&lock_hash.as_bytes());
         bytes[32..36].copy_from_slice(&creation_height.value().to_be_bytes());
         bytes[36..68].copy_from_slice(&outpoint.transaction_id.as_bytes());
         bytes[68..].copy_from_slice(&outpoint.output_index.to_be_bytes());
@@ -532,12 +572,12 @@ impl WalletAddressUnspentOutputKey {
         )?))
     }
 
-    /// Returns the address script hash encoded by this key.
+    /// Returns the address lock hash encoded by this key.
     #[must_use]
-    pub fn address_script_hash(self) -> TransparentAddressScriptHash {
-        let mut address_script_hash = [0; 32];
-        address_script_hash.copy_from_slice(&self.0[..32]);
-        TransparentAddressScriptHash::from_bytes(address_script_hash)
+    pub fn lock_hash(self) -> TransparentLockHash {
+        let mut lock_hash = [0; 32];
+        lock_hash.copy_from_slice(&self.0[..32]);
+        TransparentLockHash::from_bytes(lock_hash)
     }
 
     /// Returns the creation height encoded by this key.
@@ -573,22 +613,19 @@ impl WalletAddressTransactionKey {
     /// address's block-height ordering; it is not required to name an existing
     /// transaction.
     #[must_use]
-    pub fn first_at_or_after(
-        address_script_hash: TransparentAddressScriptHash,
-        height: BlockHeight,
-    ) -> Self {
-        Self::new(address_script_hash, height, 0)
+    pub fn first_at_or_after(lock_hash: TransparentLockHash, height: BlockHeight) -> Self {
+        Self::new(lock_hash, height, 0)
     }
 
     /// Encodes `address_hash || height_be || transaction_index_be`.
     #[must_use]
     pub fn new(
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         block_height: BlockHeight,
         tx_index_in_block: u32,
     ) -> Self {
         let mut bytes = [0u8; ADDRESS_TRANSACTION_KEY_LEN];
-        bytes[..32].copy_from_slice(&address_script_hash.as_bytes());
+        bytes[..32].copy_from_slice(&lock_hash.as_bytes());
         bytes[32..36].copy_from_slice(&block_height.value().to_be_bytes());
         bytes[36..].copy_from_slice(&tx_index_in_block.to_be_bytes());
         Self(bytes)
@@ -608,12 +645,12 @@ impl WalletAddressTransactionKey {
         )?))
     }
 
-    /// Returns the address script hash encoded by this key.
+    /// Returns the address lock hash encoded by this key.
     #[must_use]
-    pub fn address_script_hash(self) -> TransparentAddressScriptHash {
-        let mut address_script_hash = [0; 32];
-        address_script_hash.copy_from_slice(&self.0[..32]);
-        TransparentAddressScriptHash::from_bytes(address_script_hash)
+    pub fn lock_hash(self) -> TransparentLockHash {
+        let mut lock_hash = [0; 32];
+        lock_hash.copy_from_slice(&self.0[..32]);
+        TransparentLockHash::from_bytes(lock_hash)
     }
 
     /// Returns the block height encoded by this key.
@@ -706,11 +743,11 @@ pub struct WalletAddressTransactionHistoryPage {
     pub next_page_after: Option<WalletAddressTransactionKey>,
 }
 
-/// Current transparent balance for one address script hash.
+/// Current transparent balance for one address lock hash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalletAddressBalance {
-    /// Address script hash.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// Address lock hash.
+    pub lock_hash: TransparentLockHash,
     /// Sum of currently unspent outputs in zatoshi.
     pub balance_zat: u64,
 }
@@ -719,7 +756,7 @@ impl WalletAddressBalance {
     /// Encodes the exact `address_balance` key.
     #[must_use]
     pub const fn encode_key(self) -> [u8; 32] {
-        self.address_script_hash.as_bytes()
+        self.lock_hash.as_bytes()
     }
 
     /// Encodes the exact version-1 balance value.
@@ -731,7 +768,7 @@ impl WalletAddressBalance {
     /// Decodes one exact version-1 address-balance row.
     pub fn decode(key: &[u8], encoded: &[u8]) -> Result<Self, WalletProjectionContractError> {
         Ok(Self {
-            address_script_hash: TransparentAddressScriptHash::from_bytes(fixed_array::<32>(
+            lock_hash: TransparentLockHash::from_bytes(fixed_array::<32>(
                 key,
                 "transparent_address_balance key",
             )?),
@@ -1067,11 +1104,10 @@ fn decode_count(
 }
 
 struct UnspentOutputParts<'a> {
-    address_script_hash: TransparentAddressScriptHash,
+    lock: &'a TransparentLock,
     value_zat: u64,
     block_height: BlockHeight,
     tx_index_in_block: u32,
-    script_pub_key: &'a [u8],
 }
 
 fn encode_unspent_parts(
@@ -1086,10 +1122,22 @@ fn append_unspent_parts(
     parts: &UnspentOutputParts<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<(), WalletProjectionContractError> {
-    let derived_hash = TransparentAddressScriptHash::of_script_pub_key(parts.script_pub_key);
-    let explicit_hash = parts.address_script_hash != derived_hash;
-    let p2pkh_hash160 = standard_p2pkh_hash160(parts.script_pub_key);
-    let p2sh_hash160 = standard_p2sh_hash160(parts.script_pub_key);
+    let script_pub_key = match parts.lock {
+        TransparentLock::Script { script_pub_key } => script_pub_key,
+        TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        } => {
+            bytes.push(LOCK_KIND_POST_QUANTUM);
+            append_position_parts(parts, bytes);
+            bytes.extend_from_slice(&[*format, *scheme]);
+            bytes.extend_from_slice(commitment);
+            return Ok(());
+        }
+    };
+    let p2pkh_hash160 = standard_p2pkh_hash160(script_pub_key);
+    let p2sh_hash160 = standard_p2sh_hash160(script_pub_key);
     let kind_bits = if p2pkh_hash160.is_some() {
         SCRIPT_KIND_P2PKH
     } else if p2sh_hash160.is_some() {
@@ -1097,27 +1145,24 @@ fn append_unspent_parts(
     } else {
         SCRIPT_KIND_RAW
     };
-    let flags = kind_bits
-        | if explicit_hash {
-            EXPLICIT_ADDRESS_HASH_FLAG
-        } else {
-            0
-        };
-    bytes.push(flags);
-    if explicit_hash {
-        bytes.extend_from_slice(&parts.address_script_hash.as_bytes());
-    }
-    encode_varint_u64(parts.value_zat, bytes);
-    encode_varint_u32(parts.block_height.value(), bytes);
-    encode_varint_u32(parts.tx_index_in_block, bytes);
+    bytes.push(kind_bits);
+    append_position_parts(parts, bytes);
     if let Some(hash160) = p2pkh_hash160.or(p2sh_hash160) {
         bytes.extend_from_slice(hash160);
     } else {
-        let script_len = encoded_len(parts.script_pub_key.len(), "unspent output script")?;
+        let script_len = encoded_len(script_pub_key.len(), "unspent output script")?;
         encode_varint_u32(script_len, bytes);
-        bytes.extend_from_slice(parts.script_pub_key);
+        bytes.extend_from_slice(script_pub_key);
     }
     Ok(())
+}
+
+/// Appends the value, creation height, and transaction index every unspent
+/// output row carries after its flags.
+fn append_position_parts(parts: &UnspentOutputParts<'_>, bytes: &mut Vec<u8>) {
+    encode_varint_u64(parts.value_zat, bytes);
+    encode_varint_u32(parts.block_height.value(), bytes);
+    encode_varint_u32(parts.tx_index_in_block, bytes);
 }
 
 fn decode_stored_unspent_prefix(
@@ -1126,32 +1171,10 @@ fn decode_stored_unspent_prefix(
     offset: &mut usize,
     field: &'static str,
 ) -> Result<StoredWalletUnspentOutput, WalletProjectionContractError> {
-    let flags = array_at::<1>(encoded, *offset, field)?[0];
+    let lock_kind = array_at::<1>(encoded, *offset, field)?[0];
     *offset = offset
         .checked_add(1)
         .ok_or(WalletProjectionContractError::DurableLengthPrefixMismatch { field })?;
-    if (flags & !VALID_OUTPUT_FLAGS_MASK) != 0 {
-        return Err(WalletProjectionContractError::UnsupportedEncodedValue {
-            field: "wallet output flags",
-            encoded: u64::from(flags),
-        });
-    }
-    let script_kind = flags & SCRIPT_KIND_MASK;
-    if script_kind > SCRIPT_KIND_P2SH {
-        return Err(WalletProjectionContractError::UnsupportedEncodedValue {
-            field: "wallet output script kind",
-            encoded: u64::from(script_kind),
-        });
-    }
-    let explicit_hash = if (flags & EXPLICIT_ADDRESS_HASH_FLAG) != 0 {
-        let hash_bytes = array_at::<32>(encoded, *offset, "transparent output address hash")?;
-        *offset = offset
-            .checked_add(32)
-            .ok_or(WalletProjectionContractError::DurableLengthPrefixMismatch { field })?;
-        Some(TransparentAddressScriptHash::from_bytes(hash_bytes))
-    } else {
-        None
-    };
     let value_zat = decode_varint_u64(encoded, offset, "transparent output amount")?;
     let creation_height = BlockHeight::new(decode_varint_u32(
         encoded,
@@ -1160,23 +1183,12 @@ fn decode_stored_unspent_prefix(
     )?);
     let tx_index_in_block =
         decode_varint_u32(encoded, offset, "transparent output transaction index")?;
-    let script_pub_key = decode_script_pub_key(script_kind, encoded, offset, field)?;
-    let derived_hash = TransparentAddressScriptHash::of_script_pub_key(&script_pub_key);
-    let address_script_hash = match explicit_hash {
-        Some(explicit) if explicit == derived_hash => {
-            return Err(WalletProjectionContractError::DurableNonCanonicalEncoding {
-                field: "wallet output address script hash",
-            });
-        }
-        Some(explicit) => explicit,
-        None => derived_hash,
-    };
+    let lock = decode_output_lock(lock_kind, encoded, offset, field)?;
     let outpoint = key.outpoint();
     StoredWalletUnspentOutput::new(
         outpoint,
-        address_script_hash,
+        lock,
         value_zat,
-        script_pub_key,
         WalletStoredTransactionPosition::new(
             outpoint.transaction_id,
             tx_index_in_block,
@@ -1185,20 +1197,41 @@ fn decode_stored_unspent_prefix(
     )
 }
 
-fn decode_script_pub_key(
-    script_kind: u8,
+fn decode_post_quantum_lock(
     encoded: &[u8],
     offset: &mut usize,
     field: &'static str,
-) -> Result<Vec<u8>, WalletProjectionContractError> {
-    match script_kind {
+) -> Result<TransparentLock, WalletProjectionContractError> {
+    let [format, scheme] = array_at::<2>(encoded, *offset, "transparent output post-quantum lock")?;
+    let commitment = array_at::<32>(
+        encoded,
+        offset.saturating_add(2),
+        "transparent output post-quantum commitment",
+    )?;
+    *offset = offset
+        .checked_add(34)
+        .ok_or(WalletProjectionContractError::DurableLengthPrefixMismatch { field })?;
+    Ok(TransparentLock::PostQuantum {
+        format,
+        scheme,
+        commitment,
+    })
+}
+
+fn decode_output_lock(
+    lock_kind: u8,
+    encoded: &[u8],
+    offset: &mut usize,
+    field: &'static str,
+) -> Result<TransparentLock, WalletProjectionContractError> {
+    match lock_kind {
         SCRIPT_KIND_P2PKH => {
             let hash160 =
                 array_at::<SCRIPT_HASH160_LEN>(encoded, *offset, "transparent output p2pkh hash")?;
             *offset = offset
                 .checked_add(SCRIPT_HASH160_LEN)
                 .ok_or(WalletProjectionContractError::DurableLengthPrefixMismatch { field })?;
-            Ok(expand_p2pkh(&hash160))
+            Ok(TransparentLock::script(expand_p2pkh(&hash160)))
         }
         SCRIPT_KIND_P2SH => {
             let hash160 =
@@ -1206,7 +1239,7 @@ fn decode_script_pub_key(
             *offset = offset
                 .checked_add(SCRIPT_HASH160_LEN)
                 .ok_or(WalletProjectionContractError::DurableLengthPrefixMismatch { field })?;
-            Ok(expand_p2sh(&hash160))
+            Ok(TransparentLock::script(expand_p2sh(&hash160)))
         }
         SCRIPT_KIND_RAW => {
             let script_len = usize::try_from(decode_varint_u32(
@@ -1233,10 +1266,11 @@ fn decode_script_pub_key(
                     field: "wallet output raw script",
                 });
             }
-            Ok(raw_bytes.to_vec())
+            Ok(TransparentLock::script(raw_bytes))
         }
+        LOCK_KIND_POST_QUANTUM => decode_post_quantum_lock(encoded, offset, field),
         other => Err(WalletProjectionContractError::UnsupportedEncodedValue {
-            field: "wallet output script kind",
+            field: "wallet output flags",
             encoded: u64::from(other),
         }),
     }
@@ -1371,9 +1405,8 @@ mod tests {
         let script = p2pkh_script(0x5a);
         WalletUnspentOutput::new(
             sample_outpoint(),
-            TransparentAddressScriptHash::of_script_pub_key(&script),
+            TransparentLock::script(script),
             100_000_000,
-            script,
             WalletTransactionPosition::new(
                 TransactionId::from_bytes([0x11; 32]),
                 7,
@@ -1417,7 +1450,7 @@ mod tests {
     #[test]
     fn outpoint_and_address_keys_have_exact_version_three_bytes() {
         let output = sample_unspent_output();
-        let expected_address_hex = hex::encode(output.address_script_hash.as_bytes());
+        let expected_address_hex = hex::encode(output.lock_hash().as_bytes());
         assert_eq!(
             hex::encode(WalletOutpointKey::new(output.outpoint).as_bytes()),
             concat!(
@@ -1464,6 +1497,7 @@ mod tests {
                     BlockHash::from_bytes([0x55; 32]),
                 ),
             ),
+            TransparentInputKind::Script,
             1,
         );
         assert_eq!(
@@ -1479,7 +1513,7 @@ mod tests {
 
     #[test]
     fn address_transaction_balance_block_hash_and_undo_have_exact_version_three_bytes() {
-        let address = TransparentAddressScriptHash::from_bytes([0x22; 32]);
+        let address = TransparentLockHash::from_bytes([0x22; 32]);
         let address_transaction_key =
             WalletAddressTransactionKey::new(address, BlockHeight::new(0x0a0b_0c0d), 0x1112_1314);
         let address_transaction = WalletAddressTransaction::new(
@@ -1512,7 +1546,7 @@ mod tests {
         );
 
         let balance = WalletAddressBalance {
-            address_script_hash: address,
+            lock_hash: address,
             balance_zat: 0x0102_0304_0506_0708,
         };
         assert_eq!(hex::encode(balance.encode_key()), "22".repeat(32));
@@ -1601,6 +1635,7 @@ mod tests {
                     BlockHash::from_bytes([0x55; 32]),
                 ),
             ),
+            TransparentInputKind::Script,
             2,
         );
         assert_eq!(
@@ -1630,7 +1665,7 @@ mod tests {
         assert_eq!(addr_out_key.outpoint(), unspent_output.outpoint);
 
         let addr_tx_key = WalletAddressTransactionKey::new(
-            unspent_output.address_script_hash,
+            unspent_output.lock_hash(),
             unspent_output.created_at.block.height,
             unspent_output.created_at.tx_index_in_block,
         );
@@ -1649,7 +1684,7 @@ mod tests {
         );
 
         let balance = WalletAddressBalance {
-            address_script_hash: unspent_output.address_script_hash,
+            lock_hash: unspent_output.lock_hash(),
             balance_zat: unspent_output.value_zat,
         };
         assert_eq!(
@@ -1671,45 +1706,20 @@ mod tests {
     }
 
     #[test]
-    fn v3_output_round_trips_p2sh_raw_empty_and_explicit_address_variants()
+    fn output_round_trips_standard_raw_and_empty_scripts()
     -> Result<(), WalletProjectionContractError> {
         let p2sh = p2sh_script(0x7c);
         let variants = [
-            (
-                p2sh.clone(),
-                TransparentAddressScriptHash::of_script_pub_key(&p2sh),
-                u64::MAX,
-                u32::MAX,
-                u32::MAX,
-            ),
-            (
-                vec![0x51, 0xac],
-                TransparentAddressScriptHash::of_script_pub_key(&[0x51, 0xac]),
-                0,
-                0,
-                0,
-            ),
-            (
-                Vec::new(),
-                TransparentAddressScriptHash::of_script_pub_key(&[]),
-                42,
-                1,
-                2,
-            ),
-            (
-                p2pkh_script(0x19),
-                TransparentAddressScriptHash::from_bytes([0x99; 32]),
-                12_345,
-                500,
-                19,
-            ),
+            (p2sh, u64::MAX, u32::MAX, u32::MAX),
+            (vec![0x51, 0xac], 0, 0, 0),
+            (Vec::new(), 42, 1, 2),
+            (p2pkh_script(0x19), 12_345, 500, 19),
         ];
-        for (script, address_hash, amount_zat, height, tx_index) in variants {
+        for (script, amount_zat, height, tx_index) in variants {
             let output = WalletUnspentOutput::new(
                 sample_outpoint(),
-                address_hash,
+                TransparentLock::script(script),
                 amount_zat,
-                script,
                 WalletTransactionPosition::new(
                     sample_outpoint().transaction_id,
                     tx_index,
@@ -1727,7 +1737,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_decoders_reject_noncanonical_encodings_and_trailing_bytes()
+    fn output_decoders_reject_noncanonical_encodings_and_trailing_bytes()
     -> Result<(), WalletProjectionContractError> {
         let output = sample_unspent_output();
         let outpoint_key = WalletOutpointKey::new(output.outpoint);
@@ -1748,21 +1758,9 @@ mod tests {
         encode_varint_u32(output.created_at.block.height.value(), &mut raw_p2pkh);
         encode_varint_u32(output.created_at.tx_index_in_block, &mut raw_p2pkh);
         encode_varint_u32(25, &mut raw_p2pkh);
-        raw_p2pkh.extend_from_slice(&output.script_pub_key);
+        raw_p2pkh.extend_from_slice(output.lock.script_pub_key().unwrap_or_default());
         assert!(matches!(
             StoredWalletUnspentOutput::decode_value(outpoint_key, &raw_p2pkh),
-            Err(WalletProjectionContractError::DurableNonCanonicalEncoding { .. })
-        ));
-
-        // Explicit address hash matching SHA256(script) must be rejected.
-        let mut redundant_hash = vec![SCRIPT_KIND_P2PKH | EXPLICIT_ADDRESS_HASH_FLAG];
-        redundant_hash.extend_from_slice(&output.address_script_hash.as_bytes());
-        encode_varint_u64(output.value_zat, &mut redundant_hash);
-        encode_varint_u32(output.created_at.block.height.value(), &mut redundant_hash);
-        encode_varint_u32(output.created_at.tx_index_in_block, &mut redundant_hash);
-        redundant_hash.extend_from_slice(&[0x5a; SCRIPT_HASH160_LEN]);
-        assert!(matches!(
-            StoredWalletUnspentOutput::decode_value(outpoint_key, &redundant_hash),
             Err(WalletProjectionContractError::DurableNonCanonicalEncoding { .. })
         ));
 
@@ -1774,13 +1772,8 @@ mod tests {
             Err(WalletProjectionContractError::DurableNonCanonicalEncoding { .. })
         ));
 
-        // Reserved script kind 3 and reserved upper flag bits must be rejected.
+        // Reserved upper flag bits must be rejected.
         let mut reserved_kind = output.encode_value()?;
-        reserved_kind[0] = 0x03;
-        assert!(matches!(
-            StoredWalletUnspentOutput::decode_value(outpoint_key, &reserved_kind),
-            Err(WalletProjectionContractError::UnsupportedEncodedValue { .. })
-        ));
         reserved_kind[0] = 0x08;
         assert!(matches!(
             StoredWalletUnspentOutput::decode_value(outpoint_key, &reserved_kind),
@@ -1801,7 +1794,7 @@ mod tests {
         ));
 
         let address_transaction_key = WalletAddressTransactionKey::new(
-            output.address_script_hash,
+            output.lock_hash(),
             output.created_at.block.height,
             output.created_at.tx_index_in_block,
         );
@@ -1840,7 +1833,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_reorg_undo_round_trips_multiple_displaced_output_variants_and_rejects_invalid_entries()
+    fn reorg_undo_round_trips_displaced_outputs_and_rejects_invalid_entries()
     -> Result<(), WalletProjectionContractError> {
         let displaced_block = BlockId::new(
             BlockHeight::new(2_499_999),
@@ -1856,9 +1849,8 @@ mod tests {
         let mut displaced = vec![
             StoredWalletUnspentOutput::from_unspent(&WalletUnspentOutput::new(
                 TransparentOutPoint::new(TransactionId::from_bytes([0x11; 32]), 0),
-                TransparentAddressScriptHash::of_script_pub_key(&p2pkh),
+                TransparentLock::script(p2pkh),
                 1_000,
-                p2pkh,
                 WalletTransactionPosition::new(
                     TransactionId::from_bytes([0x11; 32]),
                     0,
@@ -1867,9 +1859,8 @@ mod tests {
             )?),
             StoredWalletUnspentOutput::from_unspent(&WalletUnspentOutput::new(
                 TransparentOutPoint::new(TransactionId::from_bytes([0x12; 32]), 1),
-                TransparentAddressScriptHash::of_script_pub_key(&p2sh),
+                TransparentLock::script(p2sh),
                 2_000,
-                p2sh,
                 WalletTransactionPosition::new(
                     TransactionId::from_bytes([0x12; 32]),
                     1,
@@ -1878,9 +1869,8 @@ mod tests {
             )?),
             StoredWalletUnspentOutput::from_unspent(&WalletUnspentOutput::new(
                 TransparentOutPoint::new(TransactionId::from_bytes([0x13; 32]), 2),
-                TransparentAddressScriptHash::from_bytes([0x99; 32]),
+                TransparentLock::script(raw_script),
                 3_000,
-                raw_script,
                 WalletTransactionPosition::new(
                     TransactionId::from_bytes([0x13; 32]),
                     2,
@@ -1906,6 +1896,130 @@ mod tests {
             reversed.encode_value(),
             Err(WalletProjectionContractError::DurableKeyOrder { .. })
         ));
+        Ok(())
+    }
+
+    fn post_quantum_unspent_output()
+    -> Result<StoredWalletUnspentOutput, WalletProjectionContractError> {
+        StoredWalletUnspentOutput::new(
+            sample_outpoint(),
+            TransparentLock::PostQuantum {
+                format: 0,
+                scheme: 1,
+                commitment: [0x5c; 32],
+            },
+            10_000_000,
+            WalletStoredTransactionPosition::new(
+                sample_outpoint().transaction_id,
+                1,
+                BlockHeight::new(111),
+            ),
+        )
+    }
+
+    #[test]
+    fn post_quantum_output_rows_have_exact_bytes() -> Result<(), WalletProjectionContractError> {
+        let output = post_quantum_unspent_output()?;
+        let encoded = output.encode_value()?;
+        // Lock kind 3 + value(10_000_000 = 80ade204) + height(111 = 6f)
+        // + tx_index(1 = 01) + format 0 + scheme 1 + 32-byte commitment.
+        assert_eq!(
+            hex::encode(&encoded),
+            concat!(
+                "03",
+                "80ade204",
+                "6f",
+                "01",
+                "00",
+                "01",
+                "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
+            )
+        );
+        let key = WalletOutpointKey::new(output.outpoint);
+        assert_eq!(
+            StoredWalletUnspentOutput::decode_value(key, &encoded)?,
+            output
+        );
+        assert_eq!(
+            output.lock_hash(),
+            TransparentLockHash::of_post_quantum(0, 1, &[0x5c; 32])
+        );
+
+        let mut unknown_lock_kind = encoded.clone();
+        unknown_lock_kind[0] |= 0x04;
+        assert!(matches!(
+            StoredWalletUnspentOutput::decode_value(key, &unknown_lock_kind),
+            Err(WalletProjectionContractError::UnsupportedEncodedValue { .. })
+        ));
+        assert!(matches!(
+            StoredWalletUnspentOutput::decode_value(key, &encoded[..encoded.len() - 1]),
+            Err(WalletProjectionContractError::DurableValueTooShort { .. })
+        ));
+        let mut trailing = encoded;
+        trailing.push(0);
+        assert!(matches!(
+            StoredWalletUnspentOutput::decode_value(key, &trailing),
+            Err(WalletProjectionContractError::DurableTrailingBytes { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn post_quantum_spend_rows_mark_their_input_list() -> Result<(), WalletProjectionContractError>
+    {
+        let position = WalletStoredTransactionPosition::new(
+            TransactionId::from_bytes([0x44; 32]),
+            1,
+            BlockHeight::new(112),
+        );
+        let spent = StoredWalletSpentOutput::new(position, TransparentInputKind::PostQuantum, 0);
+        let encoded = spent.encode_value();
+        assert_eq!(
+            hex::encode(&encoded),
+            concat!(
+                "4444444444444444444444444444444444444444444444444444444444444444",
+                "70",
+                "01",
+                "00",
+                "01"
+            )
+        );
+        assert_eq!(StoredWalletSpentOutput::decode_value(&encoded)?, spent);
+        let mut unknown_marker = encoded.clone();
+        if let Some(marker) = unknown_marker.last_mut() {
+            *marker = 0x02;
+        }
+        let mut doubled_marker = encoded;
+        doubled_marker.push(POST_QUANTUM_INPUT_MARKER);
+        for refused in [unknown_marker, doubled_marker] {
+            assert!(matches!(
+                StoredWalletSpentOutput::decode_value(&refused),
+                Err(WalletProjectionContractError::DurableTrailingBytes { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_matching_input_kind_spends_a_lock() -> Result<(), WalletProjectionContractError> {
+        let post_quantum = post_quantum_unspent_output()?;
+        let script = StoredWalletUnspentOutput::from_unspent(&sample_unspent_output());
+        assert_eq!(
+            post_quantum.check_spending_input_kind(TransparentInputKind::PostQuantum),
+            Ok(())
+        );
+        assert_eq!(
+            script.check_spending_input_kind(TransparentInputKind::Script),
+            Ok(())
+        );
+        assert_eq!(
+            post_quantum.check_spending_input_kind(TransparentInputKind::Script),
+            Err(WalletProjectionContractError::ScriptInputSpendsPostQuantumOutput)
+        );
+        assert_eq!(
+            script.check_spending_input_kind(TransparentInputKind::PostQuantum),
+            Err(WalletProjectionContractError::PostQuantumInputSpendsScriptOutput)
+        );
         Ok(())
     }
 }

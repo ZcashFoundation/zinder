@@ -26,17 +26,26 @@ pub use error_policy::{
 /// existing wire surface are revised in place. Consumers require the minimum
 /// revision they implement and may accept newer revisions when the server's
 /// advertised capabilities satisfy their requirements.
-pub const CONTRACT_REVISION: u32 = 17;
+pub const CONTRACT_REVISION: u32 = 18;
 
 /// Most heights one bounded `WalletQuery` range request may name.
 ///
-/// At [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and
+/// From [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and
 /// `FullBlocksInRange` are always bounded, and `CompactBlocksInRange` is
 /// bounded only on a server that does not advertise
 /// [`capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1`]. Earlier
 /// revisions bound every native range method. A bounded server refuses a wider
 /// range with `BLOCK_RANGE_TOO_LARGE`.
 pub const BOUNDED_RANGE_MAX_BLOCKS: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
+
+/// Byte limit for an encoded Explorer transaction detail, including spend records.
+///
+/// An output takes at least nine serialized transaction bytes. Its detail
+/// can add up to 256 bytes of encoding and spend coordinates besides the
+/// script itself. The remaining budget covers the raw transaction, copied
+/// scripts, and metadata.
+pub const MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES: usize =
+    32 * zinder_core::MAX_RAW_TRANSACTION_BYTES;
 
 /// Milliseconds an ingest-control caller can wait for `MempoolEvents` response
 /// headers. Unlike a gRPC deadline, this budget ends once the stream opens.

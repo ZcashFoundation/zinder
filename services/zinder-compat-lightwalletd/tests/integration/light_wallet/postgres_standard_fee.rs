@@ -26,7 +26,6 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
     let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
     let pool = PostgresPoolConfig::new(url.into(), &schema);
     let schedule = one_upgrade_per_height()?;
-    let network = schedule.network();
     let policy = CanonicalReorgPolicy::new(10)?;
     let config = PostgresWriterConfig::new(pool, blobs, "fee-test");
     let writer = build_store(config.clone(), &schedule, policy).await?;
@@ -69,30 +68,51 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
         .await?;
     assert!(!publisher.publish(epoch, fee, Instant::now()).await?);
     assert_eq!(read().await?.fee_zat, 1000);
-
-    client
-        .batch_execute(&format!("DROP TABLE {schema}.canonical_standard_fee"))
-        .await?;
-    assert_eq!(read().await?.fee_zat, 1000);
     let node_calls = node.requests_for("getstandardfee")?.len();
-    assert_eq!(node_calls, stale_fees.len() + 2);
-    let reopened = zinder_postgres::PostgresCanonicalWriter::open_ready(
-        config,
-        network,
-        RawBlobRetention::None,
-        policy,
-        &schedule,
-    )
-    .await?;
+    assert_eq!(node_calls, stale_fees.len() + 1);
+    let reopened = reopen_writer(&config, &schedule, policy).await?;
     assert!(!publisher.publish(epoch, fee, Instant::now()).await?);
     let replacement = reopened.standard_fee_publisher(Arc::default());
     assert!(replacement.publish(epoch, fee, Instant::now()).await?);
     assert_eq!(read().await?.fee_zat, 2500);
     assert_eq!(node.requests_for("getstandardfee")?.len(), node_calls);
 
+    // Without the fee table, a reader asks the node and a writer refuses
+    // the store.
+    client
+        .batch_execute(&format!("DROP TABLE {schema}.canonical_standard_fee"))
+        .await?;
+    assert_eq!(read().await?.fee_zat, 1000);
+    assert_eq!(node.requests_for("getstandardfee")?.len(), node_calls + 1);
+    let refusal = reopen_writer(&config, &schedule, policy)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a writer opened a store without the fee table"))?;
+    assert!(
+        refusal
+            .to_string()
+            .contains("canonical_standard_fee is missing"),
+        "{refusal}"
+    );
+
     let dropped = zinder_testkit::postgres::drop_test_schema(&client, &schema).await;
     driver.abort();
     dropped.map_err(Into::into)
+}
+
+async fn reopen_writer(
+    config: &PostgresWriterConfig,
+    schedule: &zinder_core::NetworkUpgradeActivations,
+    policy: CanonicalReorgPolicy,
+) -> Result<zinder_postgres::PostgresCanonicalWriter, zinder_postgres::PostgresStoreError> {
+    zinder_postgres::PostgresCanonicalWriter::open_ready(
+        config.clone(),
+        schedule.network(),
+        RawBlobRetention::None,
+        policy,
+        schedule,
+    )
+    .await
 }
 
 async fn fee_adapter(
@@ -154,7 +174,7 @@ async fn build_store(
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan, [0x42; 32]).await?;
     builder
-        .bulk_load_blocks(vec![empty_block(block, network)], Vec::new())
+        .bulk_load_blocks(vec![empty_block(block, network)?], Vec::new())
         .await?;
     let (writer, _) = builder
         .finish_baseline(tip, UnixTimestampMillis::new(1), schedule)
@@ -162,7 +182,10 @@ async fn build_store(
     Ok(writer)
 }
 
-fn empty_block(block: &zinder_testkit::FixtureBlock, network: Network) -> CanonicalBuildBlock {
+fn empty_block(
+    block: &zinder_testkit::FixtureBlock,
+    network: Network,
+) -> Result<CanonicalBuildBlock> {
     let mut header = block.block_header_artifact();
     header.parent_hash = network.genesis_hash();
     let tip = BlockId::new(header.height, header.block_hash);
@@ -172,12 +195,12 @@ fn empty_block(block: &zinder_testkit::FixtureBlock, network: Network) -> Canoni
         transactions: Vec::new(),
     };
     let compact = block.compact_block_artifact();
-    CanonicalBuildBlock {
+    Ok(CanonicalBuildBlock {
         replay_envelope: encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        ),
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?,
         compact_block: zinder_core::CompactBlockArtifact::empty(
             tip,
             facts.block_header.parent_hash,
@@ -193,5 +216,5 @@ fn empty_block(block: &zinder_testkit::FixtureBlock, network: Network) -> Canoni
         )),
         transaction_blobs: Vec::new(),
         block_blob: None,
-    }
+    })
 }

@@ -138,7 +138,7 @@ mod tests {
         AuthDigest, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata, Network,
         RawTransactionBytes, TransactionId, UnixTimestampMillis,
     };
-    use zinder_source::MempoolSourceEntry;
+    use zinder_source::{MempoolSourceEntry, decode::decode_transaction};
     use zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION;
 
     fn synthetic_chain_epoch() -> ChainEpoch {
@@ -361,11 +361,8 @@ mod tests {
                     source_entry(transaction_bytes.clone()),
                     synthetic_chain_epoch(),
                 )?;
-                zinder_source::parse_transaction_public_facts(
-                    entry.raw_transaction_bytes().as_slice(),
-                    None,
-                    &activations,
-                )?;
+                decode_transaction(entry.raw_transaction_bytes().as_slice())?
+                    .public_facts(None, &activations)?;
 
                 let mut with_trailing_byte = transaction_bytes;
                 with_trailing_byte.push(0);

@@ -473,9 +473,8 @@ mod tests {
         DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, LockTime, NetworkUpgradeActivation,
         NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact,
         TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-        TransactionLocation, TransactionPublicFacts, TransactionVersion,
-        TransparentAddressScriptHash, TransparentOutputFact, UnixTimestampMillis,
-        UnsupportedSection, encode_canonical_block_replay,
+        TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentOutputFact,
+        UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
     };
     use zinder_testkit::process_crash;
 
@@ -566,8 +565,12 @@ mod tests {
                 BlockHeight::new(1),
                 [1; 32],
                 Network::ZcashTestnet.genesis_hash().as_bytes(),
-            )),
-            Ok(canonical_build_block(BlockHeight::new(2), [2; 32], [1; 32])),
+            )?),
+            Ok(canonical_build_block(
+                BlockHeight::new(2),
+                [2; 32],
+                [1; 32],
+            )?),
         ];
         let mut blocks = blocks;
         if let Some(Ok(tip)) = blocks.last_mut() {
@@ -653,7 +656,7 @@ mod tests {
                 BlockHeight::new(height),
                 [block_byte; 32],
                 [parent_byte; 32],
-            );
+            )?;
             add_tree_state_checkpoint(&mut block)?;
             blocks.push(Ok::<_, std::io::Error>(block));
         }
@@ -796,7 +799,7 @@ mod tests {
             let published = validated.publish_baseline(publication)?;
             assert_eq!(
                 published.construction_tree_state_checkpoint_policy(),
-                Some(policy)
+                policy
             );
 
             let manifest: serde_json::Value = serde_json::from_slice(&fs::read(
@@ -813,7 +816,7 @@ mod tests {
             )?;
             assert_eq!(
                 secondary.construction_tree_state_checkpoint_policy(),
-                Some(policy)
+                policy
             );
         }
         Ok(())
@@ -952,8 +955,12 @@ mod tests {
                 BlockHeight::new(1),
                 [1; 32],
                 Network::ZcashTestnet.genesis_hash().as_bytes(),
-            )),
-            Ok(canonical_build_block(BlockHeight::new(2), [2; 32], [1; 32])),
+            )?),
+            Ok(canonical_build_block(
+                BlockHeight::new(2),
+                [2; 32],
+                [1; 32],
+            )?),
         ];
         if let Some(Ok(tip)) = blocks.last_mut() {
             add_tree_state_checkpoint(tip)?;
@@ -1018,8 +1025,8 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
-        let mut tip = canonical_build_block(BlockHeight::new(2), [2; 32], [1; 32]);
+        )?;
+        let mut tip = canonical_build_block(BlockHeight::new(2), [2; 32], [1; 32])?;
         add_tree_state_checkpoint(&mut tip)?;
         store.bulk_load_blocks(
             &testnet_activations()?,
@@ -1205,9 +1212,9 @@ mod tests {
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
             vec![11],
-        );
+        )?;
         let mut second =
-            canonical_build_block_with_block_blob(BlockHeight::new(2), [2; 32], [1; 32], vec![22]);
+            canonical_build_block_with_block_blob(BlockHeight::new(2), [2; 32], [1; 32], vec![22])?;
         add_tree_state_checkpoint(&mut second)?;
         builder.bulk_load_blocks(
             &testnet_activations()?,
@@ -1908,10 +1915,7 @@ mod tests {
             newest.transaction_ids,
             vec![TransactionId::from_bytes([9; 32])]
         );
-        assert_eq!(newest.coinbase_outputs.len(), 1);
-        assert_eq!(newest.coinbase_outputs[0].output_index, 0);
-        assert_eq!(newest.coinbase_outputs[0].value_zat, 42);
-        assert_eq!(newest.coinbase_outputs[0].script_pub_key, vec![0x51]);
+        assert_keeps_both_coinbase_payout_kinds(newest, &page.blocks[0].coinbase_outputs);
         assert_eq!(newest.raw_block_bytes, Some(vec![6, 7, 8, 1, 2, 3, 4, 5]));
         assert_eq!(
             newest
@@ -1946,6 +1950,20 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    fn assert_keeps_both_coinbase_payout_kinds(
+        block: &zinder_core::DisplacedBlock,
+        summary_coinbase_outputs: &[zinder_core::TransparentOutputFact],
+    ) {
+        assert_eq!(
+            block.coinbase_outputs,
+            [
+                zinder_core::TransparentOutputFact::script(0, 42, [0x51]),
+                zinder_core::TransparentOutputFact::post_quantum(1, 77, 1, 1, [0x5a; 32]),
+            ]
+        );
+        assert_eq!(summary_coinbase_outputs, block.coinbase_outputs);
     }
 
     #[test]
@@ -2081,7 +2099,7 @@ mod tests {
 
         overwrite_second_archive_replay(
             &store,
-            replay(BlockHeight::new(2), [22; 32], [11; 32]).into_bytes(),
+            replay(BlockHeight::new(2), [22; 32], [11; 32])?.into_bytes(),
         )?;
         let zero_coinbase_error = store
             .displaced_block_by_hash(BlockHash::from_bytes([22; 32]))
@@ -2136,7 +2154,7 @@ mod tests {
             zinder_core::UnixTimestampMillis::new(1_750_000_000_000),
         ))?;
         let mut store = validated.publish_baseline(publication)?;
-        let mut live_block = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32]);
+        let mut live_block = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32])?;
         add_tree_state_checkpoint(&mut live_block)?;
         let expected_fence = store.event_fence();
         let activations =
@@ -2177,7 +2195,7 @@ mod tests {
         );
         assert_eq!(canonical_replay_count(&reopened)?, 3);
         let expected_fence = reopened.event_fence();
-        let mut block_four = canonical_build_block(BlockHeight::new(4), [4; 32], [3; 32]);
+        let mut block_four = canonical_build_block(BlockHeight::new(4), [4; 32], [3; 32])?;
         add_tree_state_checkpoint(&mut block_four)?;
         let (store, second_outcome) = reopened.commit_live_append(
             crate::CanonicalLiveAppend::new(
@@ -2273,7 +2291,7 @@ mod tests {
         );
         assert_eq!(secondary.network_upgrade_activations(), Some(&extended));
         let expected_fence = store.event_fence();
-        let mut block = canonical_build_block(BlockHeight::new(11), [11; 32], [10; 32]);
+        let mut block = canonical_build_block(BlockHeight::new(11), [11; 32], [10; 32])?;
         add_tree_state_checkpoint(&mut block)?;
         let (store, _) = store.commit_live_append(
             crate::CanonicalLiveAppend::new(
@@ -2474,7 +2492,7 @@ mod tests {
                 BlockHeight::new(height),
                 [height_byte; 32],
                 [parent_byte; 32],
-            );
+            )?;
             add_tree_state_checkpoint(&mut block)?;
             let expected_fence = store.event_fence();
             let (next, _) = store.commit_live_append(
@@ -2516,7 +2534,7 @@ mod tests {
         ))?;
         let store = validated.publish_baseline(publication)?;
         let expected_fence = store.event_fence();
-        let mut block = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32]);
+        let mut block = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32])?;
         add_tree_state_checkpoint(&mut block)?;
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
@@ -2578,7 +2596,7 @@ mod tests {
             &store_path,
             CanonicalHistoryBounds::checkpointed(predecessor)?,
         )?;
-        let mut block = canonical_build_block(BlockHeight::new(100), [10; 32], [9; 32]);
+        let mut block = canonical_build_block(BlockHeight::new(100), [10; 32], [9; 32])?;
         add_tree_state_checkpoint(&mut block)?;
         let expected_replay_bytes = u64::try_from(block.replay_envelope.as_bytes().len())?;
         builder.bulk_load_blocks(&testnet_activations()?, [Ok::<_, std::io::Error>(block)])?;
@@ -2685,7 +2703,7 @@ mod tests {
             .commit_live_append(
                 crate::CanonicalLiveAppend::new(
                     expected_fence,
-                    canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32]),
+                    canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32])?,
                     Vec::new(),
                     BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32])),
                     zinder_core::UnixTimestampMillis::new(1_750_000_001_000),
@@ -2706,7 +2724,7 @@ mod tests {
             CanonicalReorgPolicy::new(100)?,
             RocksDbResourceBudget::for_local_tests(),
         )?;
-        let mut block_three = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32]);
+        let mut block_three = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32])?;
         add_tree_state_checkpoint(&mut block_three)?;
         let expected_fence = store.event_fence();
         let unexpected_root = CanonicalBuildSubtreeRoot {
@@ -2770,7 +2788,7 @@ mod tests {
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
 
-        let mut disconnected_block = canonical_build_block(BlockHeight::new(3), [3; 32], [9; 32]);
+        let mut disconnected_block = canonical_build_block(BlockHeight::new(3), [3; 32], [9; 32])?;
         add_tree_state_checkpoint(&mut disconnected_block)?;
         let error = store
             .commit_live_append(
@@ -2824,7 +2842,7 @@ mod tests {
         ))?;
         let mut store = validated.publish_baseline(publication)?;
         let stale_fence = store.event_fence();
-        let mut block_three = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32]);
+        let mut block_three = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32])?;
         add_tree_state_checkpoint(&mut block_three)?;
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
@@ -2844,7 +2862,7 @@ mod tests {
             .commit_live_append(
                 crate::CanonicalLiveAppend::new(
                     stale_fence,
-                    canonical_build_block(BlockHeight::new(4), [4; 32], [3; 32]),
+                    canonical_build_block(BlockHeight::new(4), [4; 32], [3; 32])?,
                     Vec::new(),
                     BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32])),
                     zinder_core::UnixTimestampMillis::new(1_750_000_002_000),
@@ -2889,7 +2907,7 @@ mod tests {
         let store = validated.publish_baseline(publication)?;
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
-        let mut block = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32]);
+        let mut block = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32])?;
         block.tree_state_checkpoint = Some(zinder_core::CommitmentTreeCheckpoint::new(
             BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
             3,
@@ -2942,7 +2960,7 @@ mod tests {
             zinder_core::UnixTimestampMillis::new(1_750_000_000_000),
         ))?;
         let store = validated.publish_baseline(publication)?;
-        let mut block = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32]);
+        let mut block = canonical_build_block(BlockHeight::new(3), [3; 32], [2; 32])?;
         add_tree_state_checkpoint(&mut block)?;
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
@@ -3539,7 +3557,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         add_tree_state_checkpoint(&mut block)?;
         let expected_tail = crate::canonical_store::settled_segments::store_access::encode_live_tail_from_build_block(
             &block,
@@ -3619,8 +3637,11 @@ mod tests {
         let mut expected_sequence_digest = CanonicalBlockFactsSequenceDigestBuilder::new(
             CanonicalBlockFactsSequenceDigestVersion::V1,
         );
-        expected_sequence_digest
-            .try_append(reference.facts.digest(CanonicalBlockFactsDigestVersion::V1))?;
+        expected_sequence_digest.try_append(
+            reference
+                .facts
+                .digest(CanonicalBlockFactsDigestVersion::CURRENT),
+        )?;
 
         let evidence = store.bulk_load_blocks(
             &testnet_activations()?,
@@ -3687,7 +3708,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         add_tree_state_checkpoint(&mut block)?;
         // Height, hash, and parent still match the envelope; only the digest differs.
         block.facts.serialized_bytes_digest = SerializedBytesDigest::from_serialized_bytes(&[1]);
@@ -3733,7 +3754,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         add_tree_state_checkpoint(&mut block)?;
         Ok(block)
     }
@@ -3761,7 +3782,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         block.transaction_blobs.clear();
         block.block_blob = None;
         add_tree_state_checkpoint(&mut block)?;
@@ -3803,9 +3824,17 @@ mod tests {
                 BlockHeight::new(1),
                 [3; 32],
                 Network::ZcashTestnet.genesis_hash().as_bytes(),
-            )),
-            Ok(canonical_build_block(BlockHeight::new(2), [1; 32], [3; 32])),
-            Ok(canonical_build_block(BlockHeight::new(3), [2; 32], [1; 32])),
+            )?),
+            Ok(canonical_build_block(
+                BlockHeight::new(2),
+                [1; 32],
+                [3; 32],
+            )?),
+            Ok(canonical_build_block(
+                BlockHeight::new(3),
+                [2; 32],
+                [1; 32],
+            )?),
         ];
         let mut blocks = blocks;
         if let Some(Ok(tip)) = blocks.last_mut() {
@@ -3843,7 +3872,7 @@ mod tests {
                 BlockHeight::new(1),
                 [1; 32],
                 Network::ZcashTestnet.genesis_hash().as_bytes(),
-            )),
+            )?),
             Err(std::io::Error::other("source stopped")),
         ];
 
@@ -3869,7 +3898,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         wallet_block.block_blob = Some(zinder_core::BlockBlobArtifact::new(
             wallet_block.facts.block_header.height,
             wallet_block.facts.block_header.block_hash,
@@ -3896,7 +3925,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         compact_block.compact_block = CompactBlockArtifact::empty(
             zinder_core::BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0xff; 32])),
             Network::ZcashTestnet.genesis_hash(),
@@ -3935,7 +3964,7 @@ mod tests {
             (BlockHash::from_bytes([99; 32]), height.value()),
             (BlockHash::from_bytes(parent_hash), height.value() + 1),
         ] {
-            let mut block = canonical_build_block(height, block_hash, parent_hash);
+            let mut block = canonical_build_block(height, block_hash, parent_hash)?;
             block.compact_block = CompactBlockArtifact::empty(
                 BlockId::new(height, BlockHash::from_bytes(block_hash)),
                 parent,
@@ -3953,7 +3982,7 @@ mod tests {
             (1, TransactionId::from_bytes([9; 32])),
             (0, TransactionId::from_bytes([10; 32])),
         ] {
-            let mut block = canonical_build_block_with_raw_blobs(height, block_hash, parent_hash);
+            let mut block = canonical_build_block_with_raw_blobs(height, block_hash, parent_hash)?;
             block.compact_block = CompactBlockArtifact::new(
                 BlockId::new(height, BlockHash::from_bytes(block_hash)),
                 BlockHash::from_bytes(parent_hash),
@@ -3997,7 +4026,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         let error = missing_checkpoint_store
             .bulk_load_blocks(
                 &testnet_activations()?,
@@ -4026,7 +4055,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         let (encoded_live_tail, _) = LiveTailBlockRecord::encode_from_compact_block_v1(
             &build_block.compact_block,
             Some(build_block.facts),
@@ -4067,7 +4096,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         let (encoded_live_tail, _) = LiveTailBlockRecord::encode_from_compact_block_v1(
             &build_block.compact_block,
             Some(build_block.facts),
@@ -4111,7 +4140,7 @@ mod tests {
             BlockHeight::new(1),
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
-        );
+        )?;
         let (mut encoded_live_tail, _) = LiveTailBlockRecord::encode_from_compact_block_v1(
             &build_block.compact_block,
             Some(build_block.facts),
@@ -4348,7 +4377,7 @@ mod tests {
                 replay.facts(),
                 replay.format_version(),
                 replay.reference_digest().version(),
-            );
+            )?;
             prefix_bytes = prefix_bytes
                 .checked_add(u64::try_from(encoded.as_bytes().len())?)
                 .ok_or("serial prefix bytes overflow")?;
@@ -4451,7 +4480,7 @@ mod tests {
         height: BlockHeight,
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
-    ) -> CanonicalBlockReplayEnvelope {
+    ) -> Result<CanonicalBlockReplayEnvelope, zinder_core::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,
@@ -4470,8 +4499,8 @@ mod tests {
         };
         encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )
     }
 
@@ -4479,7 +4508,7 @@ mod tests {
         height: BlockHeight,
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
-    ) -> crate::CanonicalBuildBlock {
+    ) -> Result<crate::CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,
@@ -4498,10 +4527,10 @@ mod tests {
         };
         let replay_envelope = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        );
-        crate::CanonicalBuildBlock {
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?;
+        Ok(crate::CanonicalBuildBlock {
             compact_block: CompactBlockArtifact::empty(
                 zinder_core::BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,
@@ -4518,15 +4547,15 @@ mod tests {
             transaction_blobs: Vec::new(),
             block_blob: None,
             facts,
-        }
+        })
     }
 
     fn canonical_build_block_with_raw_blobs(
         height: BlockHeight,
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
-    ) -> crate::CanonicalBuildBlock {
-        let mut block = canonical_build_block(height, block_hash, parent_hash);
+    ) -> Result<crate::CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+        let mut block = canonical_build_block(height, block_hash, parent_hash)?;
         let raw_transaction_bytes = vec![1, 2, 3, 4, 5];
         let raw_block_bytes = vec![6, 7, 8, 1, 2, 3, 4, 5];
         let transaction_id = TransactionId::from_bytes([9; 32]);
@@ -4550,6 +4579,7 @@ mod tests {
                 privacy_shape: PrivacyShape::Unclassified,
                 is_coinbase: false,
                 unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 &raw_transaction_bytes,
@@ -4557,6 +4587,8 @@ mod tests {
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         });
         block.facts.serialized_bytes_digest =
             SerializedBytesDigest::from_serialized_bytes(&raw_block_bytes);
@@ -4577,10 +4609,10 @@ mod tests {
         ));
         block.replay_envelope = encode_canonical_block_replay(
             &block.facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        );
-        block
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?;
+        Ok(block)
     }
 
     fn canonical_build_block_with_block_blob(
@@ -4588,8 +4620,8 @@ mod tests {
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
         raw_block_bytes: Vec<u8>,
-    ) -> crate::CanonicalBuildBlock {
-        let mut block = canonical_build_block(height, block_hash, parent_hash);
+    ) -> Result<crate::CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+        let mut block = canonical_build_block(height, block_hash, parent_hash)?;
         block.facts.serialized_bytes_digest =
             SerializedBytesDigest::from_serialized_bytes(&raw_block_bytes);
         block.block_blob = Some(zinder_core::BlockBlobArtifact::new(
@@ -4600,10 +4632,10 @@ mod tests {
         ));
         block.replay_envelope = encode_canonical_block_replay(
             &block.facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        );
-        block
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?;
+        Ok(block)
     }
 
     #[expect(
@@ -4727,7 +4759,7 @@ mod tests {
 
     fn displaced_archive_block_two() -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
         let mut block =
-            canonical_build_block_with_raw_blobs(BlockHeight::new(2), [22; 32], [11; 32]);
+            canonical_build_block_with_raw_blobs(BlockHeight::new(2), [22; 32], [11; 32])?;
         let transaction = block
             .facts
             .transactions
@@ -4736,17 +4768,16 @@ mod tests {
         transaction.public_facts.is_coinbase = true;
         transaction
             .transparent_outputs
-            .push(TransparentOutputFact::new(
-                0,
-                42,
-                [0x51],
-                TransparentAddressScriptHash::of_script_pub_key(&[0x51]),
-            ));
+            .push(TransparentOutputFact::script(0, 42, [0x51]));
+        transaction.public_facts.version = TransactionVersion::V7;
+        transaction
+            .transparent_outputs
+            .push(TransparentOutputFact::post_quantum(1, 77, 1, 1, [0x5a; 32]));
         let replay = encode_canonical_block_replay(
             &block.facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        )
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?
         .into_bytes();
         let raw_block_bytes = block
             .block_blob
@@ -4764,7 +4795,7 @@ mod tests {
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let mut block = canonical_build_block_with_raw_blobs(height, block_hash, parent_hash);
+        let mut block = canonical_build_block_with_raw_blobs(height, block_hash, parent_hash)?;
         block
             .facts
             .transactions
@@ -4774,15 +4805,15 @@ mod tests {
             .is_coinbase = true;
         Ok(encode_canonical_block_replay(
             &block.facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        )
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?
         .into_bytes())
     }
 
     fn displaced_archive_late_coinbase_replay() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut block =
-            canonical_build_block_with_raw_blobs(BlockHeight::new(2), [22; 32], [11; 32]);
+            canonical_build_block_with_raw_blobs(BlockHeight::new(2), [22; 32], [11; 32])?;
         let mut late_coinbase = block
             .facts
             .transactions
@@ -4794,9 +4825,9 @@ mod tests {
         block.facts.transactions.push(late_coinbase);
         Ok(encode_canonical_block_replay(
             &block.facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        )
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?
         .into_bytes())
     }
 
@@ -4880,7 +4911,7 @@ mod tests {
                 [u8::try_from(height - 1)?; 32]
             };
             let mut block =
-                canonical_build_block(BlockHeight::new(height), [block_hash; 32], parent_hash);
+                canonical_build_block(BlockHeight::new(height), [block_hash; 32], parent_hash)?;
             if height == build_tip_height.value()
                 || height.is_multiple_of(crate::TREE_STATE_CHECKPOINT_STRIDE)
             {

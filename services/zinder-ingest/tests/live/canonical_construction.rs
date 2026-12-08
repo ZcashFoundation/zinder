@@ -201,11 +201,11 @@ fn assert_and_record_live_evidence(
     assert_eq!(evidence.tip_hash, fixed_tip.hash);
     assert_eq!(
         evidence.replay_format_version,
-        CanonicalBlockReplayFormatVersion::V1
+        CanonicalBlockReplayFormatVersion::CURRENT
     );
     assert_eq!(
         evidence.block_digest_version,
-        CanonicalBlockFactsDigestVersion::V1
+        CanonicalBlockFactsDigestVersion::CURRENT
     );
     assert_eq!(
         evidence.sequence_digest_version,

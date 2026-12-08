@@ -2,31 +2,9 @@
 
 use crate::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockId, ChainEpochId,
-    FinalNoteCommitmentRoot, ShieldedProtocol, TransactionId, UnixTimestampMillis,
+    FinalNoteCommitmentRoot, ShieldedProtocol, TransactionId, TransparentOutputFact,
+    UnixTimestampMillis,
 };
-
-/// Transparent coinbase payout retained with a displaced block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DisplacedBlockCoinbaseOutput {
-    /// Output index within the coinbase transaction.
-    pub output_index: u32,
-    /// Output value in zatoshis.
-    pub value_zat: u64,
-    /// Raw transparent `scriptPubKey` bytes used to derive the payout address.
-    pub script_pub_key: Vec<u8>,
-}
-
-impl DisplacedBlockCoinbaseOutput {
-    /// Creates a retained transparent coinbase payout.
-    #[must_use]
-    pub fn new(output_index: u32, value_zat: u64, script_pub_key: impl Into<Vec<u8>>) -> Self {
-        Self {
-            output_index,
-            value_zat,
-            script_pub_key: script_pub_key.into(),
-        }
-    }
-}
 
 /// Product-neutral facts retained when a canonical block is displaced.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,8 +15,9 @@ pub struct DisplacedBlock {
     pub header: BlockHeaderArtifact,
     /// Transaction identifiers in block order.
     pub transaction_ids: Vec<TransactionId>,
-    /// Transparent payout outputs from the coinbase transaction, in output order.
-    pub coinbase_outputs: Vec<DisplacedBlockCoinbaseOutput>,
+    /// Every output of the coinbase transaction, in output order: script
+    /// outputs first, then post-quantum outputs.
+    pub coinbase_outputs: Vec<TransparentOutputFact>,
     /// Serialized consensus block bytes when raw block retention was enabled.
     pub raw_block_bytes: Option<Vec<u8>>,
     /// Final post-block roots captured from the canonical artifact before displacement.

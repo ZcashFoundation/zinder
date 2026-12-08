@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio_stream::StreamExt as _;
 use tonic::Status;
 use zinder_core::{
-    BlockHash, BlockHeight, CanonicalTransactionFacts, ChainEpoch, TransactionId,
-    TransparentOutPoint,
+    BlockHash, BlockHeight, CanonicalTransactionFacts, ChainEpoch, PendingTransactionFee,
+    TransactionFeeBasis, TransactionId, TransparentOutPoint,
 };
 use zinder_proto::v1::explorer::{BlockSummary, CoinbaseTransactionSummary};
 use zinder_query::CanonicalReader;
@@ -108,7 +108,36 @@ impl FeeHydrationBudget {
     }
 }
 
-/// Extracted per-block transparent inputs, intra-block outputs, and shielded net balances.
+/// What a sub-batch keeps for one block's paid fees until previous outputs resolve.
+enum RetainedBlockFees {
+    /// Every fee in the block is known without a previous output, so only
+    /// their total is kept.
+    Total(Option<u64>),
+    /// Fee inputs the request budget admitted.
+    Inputs(BlockFeeInputs),
+}
+
+impl RetainedBlockFees {
+    /// Reads the paid fees of the block at `block_index` from `transactions`.
+    ///
+    /// Returns `None` when the block's total is unknowable or `budget` refuses
+    /// its inputs.
+    fn retain(
+        transactions: &[CanonicalTransactionFacts],
+        block_index: usize,
+        budget: &mut FeeHydrationBudget,
+    ) -> Option<Self> {
+        let fee_inputs = BlockFeeInputs::from_transactions(transactions)?;
+        if fee_inputs.needs_no_input_values() {
+            return Some(Self::Total(fee_inputs.compute_paid_fees(|_| None)));
+        }
+        budget
+            .reserve_block_inputs(block_index, &fee_inputs)
+            .then_some(Self::Inputs(fee_inputs))
+    }
+}
+
+/// Extracted per-block transparent inputs, intra-block outputs, and fee bases.
 pub(crate) struct BlockFeeInputs {
     intra_block_outputs: HashMap<TransparentOutPoint, u64>,
     non_coinbase_txs: Vec<TxFeeInputs>,
@@ -117,17 +146,24 @@ pub(crate) struct BlockFeeInputs {
     estimated_bytes: usize,
 }
 
-struct TxFeeInputs {
-    spent_outpoints: Vec<TransparentOutPoint>,
-    transparent_output_sum_zat: u64,
-    shielded_net_to_transparent_zat: i128,
+enum TxFeeInputs {
+    Known {
+        fee_zat: u64,
+    },
+    NeedsInputValues {
+        spent_outpoints: Vec<TransparentOutPoint>,
+        pending: PendingTransactionFee,
+    },
 }
 
 impl BlockFeeInputs {
-    /// Collects transparent input/output totals and shielded value balances from `transactions`.
+    /// Collects each non-coinbase transaction's fee basis and spent outpoints from
+    /// `transactions`.
     ///
-    /// Returns `None` if any non-coinbase transaction uses an unsupported version, unsupported
-    /// sections, a coinbase sentinel input, or overflowing arithmetic.
+    /// Returns `None` when the block's fee total is unknowable before any previous output
+    /// is resolved: a non-coinbase transaction whose fee basis is
+    /// [`TransactionFeeBasis::Unknown`] or refused as an impossible fee. A transaction whose
+    /// fee is known without previous outputs adds no outpoint and spends no input budget.
     pub(crate) fn from_transactions(transactions: &[CanonicalTransactionFacts]) -> Option<Self> {
         let mut intra_block_outputs = HashMap::new();
         let mut non_coinbase_txs = Vec::new();
@@ -169,28 +205,39 @@ impl BlockFeeInputs {
     }
 
     /// Computes total paid fees collected by the block in zatoshis.
+    ///
+    /// Each transaction's fee is [`zinder_core::transaction_fee_zat`]'s. The total is `None`
+    /// when a previous output is unresolved or a transaction's facts give an impossible fee.
     pub(crate) fn compute_paid_fees(
         &self,
         lookup_external_zat: impl Fn(&TransparentOutPoint) -> Option<u64>,
     ) -> Option<u64> {
         let mut total_paid_fee_zat = 0_u64;
         for transaction in &self.non_coinbase_txs {
-            let mut input_sum_zat = 0_u64;
-            for outpoint in &transaction.spent_outpoints {
-                let prevout_zat = self
-                    .intra_block_outputs
-                    .get(outpoint)
-                    .copied()
-                    .or_else(|| lookup_external_zat(outpoint))?;
-                input_sum_zat = input_sum_zat.checked_add(prevout_zat)?;
-            }
-            let tx_fee_i128 = i128::from(input_sum_zat)
-                .checked_add(transaction.shielded_net_to_transparent_zat)?
-                .checked_sub(i128::from(transaction.transparent_output_sum_zat))?;
-            let tx_fee_zat = u64::try_from(tx_fee_i128).ok()?;
+            let tx_fee_zat = match transaction {
+                TxFeeInputs::Known { fee_zat } => *fee_zat,
+                TxFeeInputs::NeedsInputValues {
+                    spent_outpoints,
+                    pending,
+                } => {
+                    let input_values_zat = spent_outpoints.iter().map(|outpoint| {
+                        self.intra_block_outputs
+                            .get(outpoint)
+                            .copied()
+                            .or_else(|| lookup_external_zat(outpoint))
+                    });
+                    pending.fee_zat(input_values_zat).ok().flatten()?
+                }
+            };
             total_paid_fee_zat = total_paid_fee_zat.checked_add(tx_fee_zat)?;
         }
         Some(total_paid_fee_zat)
+    }
+
+    /// Returns whether every fee in the block is known without a previous
+    /// output, so its total spends no hydration budget.
+    const fn needs_no_input_values(&self) -> bool {
+        self.transparent_input_count == 0
     }
 
     fn estimated_total_bytes(&self) -> usize {
@@ -208,35 +255,35 @@ fn collect_non_coinbase_tx_fee_inputs(
     external_outpoints: &mut Vec<TransparentOutPoint>,
     transparent_input_count: &mut usize,
 ) -> Option<TxFeeInputs> {
-    if !transaction.public_facts.version.is_supported()
-        || !transaction.public_facts.unsupported_sections.is_empty()
-    {
-        return None;
-    }
-    let mut output_sum_zat = 0_u64;
-    for output in &transaction.transparent_outputs {
-        output_sum_zat = output_sum_zat.checked_add(output.value_zat)?;
-    }
+    let basis = TransactionFeeBasis::new(
+        &transaction.public_facts,
+        Some(transaction.intrinsic_value_balances),
+        transaction
+            .transparent_inputs
+            .iter()
+            .map(|input| input.spent_outpoint),
+        transaction
+            .transparent_outputs
+            .iter()
+            .map(|output| output.value_zat),
+    )
+    .ok()?;
+    let pending = match basis {
+        TransactionFeeBasis::Known { fee_zat } => return Some(TxFeeInputs::Known { fee_zat }),
+        TransactionFeeBasis::NeedsInputValues(pending) => pending,
+        TransactionFeeBasis::Unknown => return None,
+    };
     let mut spent_outpoints = Vec::with_capacity(transaction.transparent_inputs.len());
     for input in &transaction.transparent_inputs {
-        if input.spent_outpoint == TransparentOutPoint::COINBASE_SENTINEL {
-            return None;
-        }
         *transparent_input_count = transparent_input_count.saturating_add(1);
         if !intra_block_outputs.contains_key(&input.spent_outpoint) {
             external_outpoints.push(input.spent_outpoint);
         }
         spent_outpoints.push(input.spent_outpoint);
     }
-    let balances = transaction.intrinsic_value_balances;
-    let shielded_net_to_transparent_zat = i128::from(balances.sprout_zat)
-        .checked_add(i128::from(balances.sapling_zat))?
-        .checked_add(i128::from(balances.orchard_zat))?
-        .checked_add(i128::from(balances.ironwood_zat))?;
-    Some(TxFeeInputs {
+    Some(TxFeeInputs::NeedsInputValues {
         spent_outpoints,
-        transparent_output_sum_zat: output_sum_zat,
-        shielded_net_to_transparent_zat,
+        pending,
     })
 }
 
@@ -324,6 +371,7 @@ async fn hydrate_subbatch(
         .collect();
     let mut block_fee_inputs: Vec<Option<BlockFeeInputs>> = Vec::with_capacity(chunk_matched.len());
     block_fee_inputs.resize_with(chunk_matched.len(), || None);
+    let mut known_paid_fees: Vec<Option<u64>> = vec![None; chunk_matched.len()];
 
     let mut stream = reader.stream_block_replay_facts_at_heights(heights);
     let mut idx = 0usize;
@@ -343,12 +391,10 @@ async fn hydrate_subbatch(
             .into());
         }
         chunk_coinbases[idx] = encode_coinbase_summary(&facts)?;
-        if !budget.inputs_exhausted
-            && !budget.parents_exhausted
-            && let Some(fee_inputs) = BlockFeeInputs::from_transactions(&facts.transactions)
-            && budget.reserve_block_inputs(offset + idx, &fee_inputs)
-        {
-            block_fee_inputs[idx] = Some(fee_inputs);
+        match RetainedBlockFees::retain(&facts.transactions, offset + idx, budget) {
+            Some(RetainedBlockFees::Total(paid_fees)) => known_paid_fees[idx] = paid_fees,
+            Some(RetainedBlockFees::Inputs(fee_inputs)) => block_fee_inputs[idx] = Some(fee_inputs),
+            None => {}
         }
         idx += 1;
     }
@@ -362,9 +408,15 @@ async fn hydrate_subbatch(
     )
     .await?;
 
-    for ((_, _, _, summary), fee_inputs) in chunk_matched.iter_mut().zip(block_fee_inputs) {
-        summary.paid_fees_collected_zat = fee_inputs.as_ref().and_then(|inputs| {
-            inputs.compute_paid_fees(|outpoint| external_prevouts.get(outpoint).copied())
+    for (((_, _, _, summary), fee_inputs), known_paid_fees) in chunk_matched
+        .iter_mut()
+        .zip(block_fee_inputs)
+        .zip(known_paid_fees)
+    {
+        summary.paid_fees_collected_zat = known_paid_fees.or_else(|| {
+            fee_inputs.as_ref().and_then(|inputs| {
+                inputs.compute_paid_fees(|outpoint| external_prevouts.get(outpoint).copied())
+            })
         });
     }
     Ok(())
@@ -433,7 +485,10 @@ fn select_subbatch_parent_replays(
     let mut selected_parents = BTreeMap::new();
     let mut selected_outpoints = HashSet::new();
     for (idx, maybe_inputs) in block_fee_inputs.iter_mut().enumerate() {
-        let Some(fee_inputs) = maybe_inputs.as_ref() else {
+        let Some(fee_inputs) = maybe_inputs
+            .as_ref()
+            .filter(|fee_inputs| !fee_inputs.external_outpoints.is_empty())
+        else {
             continue;
         };
         let mut newly_needed_parents = BTreeMap::new();
@@ -497,9 +552,10 @@ mod tests {
 
     use parking_lot::RwLock;
     use zinder_core::{
-        LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
-        TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
+        LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+        TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+        TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
+        TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
     };
     use zinder_testkit::{
         ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,
@@ -549,7 +605,140 @@ mod tests {
             },
             is_coinbase,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         }
+    }
+
+    fn canonical_transaction(
+        transaction_id: TransactionId,
+        sapling_balance_zat: i64,
+        spent_outpoints: &[TransparentOutPoint],
+        output_values_zat: &[u64],
+    ) -> CanonicalTransactionFacts {
+        let mut public_facts = supported_public_facts(transaction_id, false);
+        public_facts.counts.transparent_input_count =
+            u32::try_from(spent_outpoints.len()).unwrap_or(u32::MAX);
+        public_facts.counts.transparent_output_count =
+            u32::try_from(output_values_zat.len()).unwrap_or(u32::MAX);
+        CanonicalTransactionFacts {
+            public_facts,
+            serialized_bytes_digest: SerializedBytesDigest::from_bytes([0; 32]),
+            intrinsic_value_balances: TransactionIntrinsicValueBalances::new(
+                0,
+                sapling_balance_zat,
+                0,
+                0,
+            ),
+            transparent_inputs: spent_outpoints
+                .iter()
+                .zip(0_u32..)
+                .map(|(outpoint, input_index)| TransparentInputFact::new(input_index, *outpoint))
+                .collect(),
+            transparent_outputs: output_values_zat
+                .iter()
+                .zip(0_u32..)
+                .map(|(output_zat, output_index)| {
+                    TransparentOutputFact::script(output_index, *output_zat, Vec::new())
+                })
+                .collect(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn known_fee_spends_no_previous_output_budget() -> Result<(), Box<dyn std::error::Error>> {
+        let shielded = canonical_transaction(
+            TransactionId::from_bytes([0x51; 32]),
+            15_000,
+            &[],
+            &[10_000],
+        );
+        let inputs = BlockFeeInputs::from_transactions(&[shielded])
+            .ok_or("a deshielding transaction has a known fee")?;
+        assert_eq!(inputs.transparent_input_count, 0);
+        assert_eq!(inputs.external_outpoints.len(), 0);
+        let lookups = std::cell::Cell::new(0_u32);
+        let paid_fees = inputs.compute_paid_fees(|_| {
+            lookups.set(lookups.get() + 1);
+            None
+        });
+        assert_eq!(paid_fees, Some(5_000));
+        assert_eq!(lookups.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn version_7_stated_fee_needs_none_of_its_previous_outputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut stated = canonical_transaction(
+            TransactionId::from_bytes([0x53; 32]),
+            0,
+            &[TransparentOutPoint::new(
+                TransactionId::from_bytes([0x54; 32]),
+                0,
+            )],
+            &[9_000],
+        );
+        stated.public_facts.version = TransactionVersion::V7;
+        stated.public_facts.explicit_fee_zat = Some(1_200);
+        let inputs = BlockFeeInputs::from_transactions(&[stated])
+            .ok_or("a version 7 transaction states its fee")?;
+        assert!(inputs.needs_no_input_values());
+        assert_eq!(inputs.external_outpoints.len(), 0);
+        let lookups = std::cell::Cell::new(0_u32);
+        let paid_fees = inputs.compute_paid_fees(|_| {
+            lookups.set(lookups.get() + 1);
+            None
+        });
+        assert_eq!(paid_fees, Some(1_200));
+        assert_eq!(lookups.get(), 0);
+        Ok(())
+    }
+
+    /// A block whose fees need no previous output keeps only its total, so its
+    /// output map is not retained and spends no hydration budget.
+    #[test]
+    fn known_fee_block_keeps_only_its_total() {
+        let deshielding = canonical_transaction(
+            TransactionId::from_bytes([0x55; 32]),
+            4_101_000,
+            &[],
+            &vec![1_000; 4_096],
+        );
+        let mut budget = FeeHydrationBudget {
+            remaining_bytes: 1,
+            ..FeeHydrationBudget::default()
+        };
+        assert!(matches!(
+            RetainedBlockFees::retain(&[deshielding], 0, &mut budget),
+            Some(RetainedBlockFees::Total(Some(5_000)))
+        ));
+        assert_eq!(budget.remaining_bytes, 1);
+        assert_eq!(budget.first_exhausted_index, None);
+
+        let spending = canonical_transaction(
+            TransactionId::from_bytes([0x56; 32]),
+            0,
+            &[TransparentOutPoint::new(
+                TransactionId::from_bytes([0x57; 32]),
+                0,
+            )],
+            &[9_000],
+        );
+        assert!(RetainedBlockFees::retain(&[spending], 1, &mut budget).is_none());
+        assert_eq!(budget.first_exhausted_index, Some(1));
+    }
+
+    #[test]
+    fn null_prevout_on_a_spending_transaction_leaves_the_block_total_unknown() {
+        let spending = canonical_transaction(
+            TransactionId::from_bytes([0x52; 32]),
+            0,
+            &[TransparentOutPoint::COINBASE_SENTINEL],
+            &[1],
+        );
+        assert!(BlockFeeInputs::from_transactions(&[spending]).is_none());
     }
 
     fn attach_spend_chain_step(mut chain: ChainFixture, step: SpendChainStep<'_>) -> ChainFixture {
@@ -562,10 +751,9 @@ mod tests {
             output_zat,
         } = step;
         let script = vec![0x76, 0xa9, 0x14];
-        let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let script_hash = TransparentLockHash::of_script_pub_key(&script);
         chain = chain
             .with_address_output_index(TransparentUnspentOutput::new(
-                script_hash,
                 script.clone(),
                 prev_outpoint,
                 input_zat,
@@ -589,7 +777,6 @@ mod tests {
                 prev_block.hash,
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                script_hash,
                 script,
                 TransparentOutPoint::new(spend_txid, 0),
                 output_zat,
@@ -757,6 +944,44 @@ mod tests {
         )
         .await?;
         assert_eq!(parent_fees, vec![Some(0), Some(10_000), None, None]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn known_fee_totals_survive_an_exhausted_budget() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = build_multi_block_fee_fixture()?;
+        // Block 3 needs a previous output from block 2; block 1 pays no fee
+        // that needs one.
+        for budget in [
+            FeeHydrationBudget {
+                remaining_inputs: 0,
+                ..FeeHydrationBudget::default()
+            },
+            FeeHydrationBudget {
+                remaining_parent_replays: 0,
+                ..FeeHydrationBudget::default()
+            },
+        ] {
+            let mut matched: Vec<_> = [fixture.headers[2], fixture.headers[0]]
+                .into_iter()
+                .map(|(height, hash, bits)| (height, hash, bits, empty_summary(height)))
+                .collect();
+            let mut budget = budget;
+            hydrate_coinbase_and_paid_fees_with_budget(
+                &fixture.canonical_store,
+                fixture.epoch,
+                &mut matched,
+                &mut budget,
+            )
+            .await?;
+            let paid_fees: Vec<_> = matched
+                .into_iter()
+                .map(|(_, _, _, summary)| summary.paid_fees_collected_zat)
+                .collect();
+            assert_eq!(paid_fees, vec![None, Some(0)]);
+            assert_eq!(budget.first_exhausted_index, Some(0));
+        }
         Ok(())
     }
 

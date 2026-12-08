@@ -17,9 +17,8 @@
 //! The exact address is logged by the test on startup.
 
 use eyre::{Result, eyre};
-use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt as _;
-use zinder_core::TransparentAddressScriptHash;
+use zinder_core::TransparentLockHash;
 use zinder_core::{BlockHeight, Network};
 use zinder_query::{WalletQueryApi, WalletServingQuery};
 use zinder_testkit::live::{init, require_live_for};
@@ -58,11 +57,9 @@ async fn transparent_address_unspent_outputs_surface_through_typed_wallet_query(
     let activations = fetch_live_network_upgrade_activations(&env).await?;
     let live = live_serving_pair(&env, &activations, tip_height).await?;
     let wallet_query = WalletServingQuery::from_serving_pair_slot(live.slot);
-    let mut hasher = Sha256::new();
-    hasher.update(test_key.address_script_bytes());
-    let address_script_hash = TransparentAddressScriptHash::from_bytes(hasher.finalize().into());
+    let lock_hash = TransparentLockHash::of_script_pub_key(&test_key.address_script_bytes());
     let outputs: Vec<_> = wallet_query
-        .transparent_addresses_unspent_outputs(vec![address_script_hash], BlockHeight::new(0), None)
+        .transparent_addresses_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
         .await?
         .collect::<Result<_, _>>()
         .await?;
@@ -72,7 +69,7 @@ async fn transparent_address_unspent_outputs_surface_through_typed_wallet_query(
         "expected at least one UTXO paid to {test_address}; ensure Zebra mines its coinbase to that address"
     );
     for utxo in &outputs {
-        assert_eq!(utxo.address_script_hash, address_script_hash);
+        assert_eq!(utxo.lock_hash(), lock_hash);
     }
     drop(live.store_fixture);
     Ok(())

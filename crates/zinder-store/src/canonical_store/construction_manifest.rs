@@ -15,7 +15,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zinder_core::{
-    BlockHeight, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier, ShieldedProtocol,
+    BlockHeight, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontier, ShieldedProtocol,
 };
 use zinder_rocksdb_bulk_load::{
     OrderedKeyValueEvidence, OrderedKeyValueEvidenceAccumulator, SstFileEvidence,
@@ -68,7 +69,7 @@ pub struct CanonicalConstructionManifestBinding {
 #[derive(Clone, Copy)]
 pub(super) struct ConstructionManifestDetails {
     pub(super) subtree_root_coverage: CanonicalSubtreeRootLoadCoverage,
-    pub(super) tree_state_checkpoint_policy: Option<ConstructionTreeStateCheckpointPolicy>,
+    pub(super) tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
 }
 
 /// One complete ordered family observation used by construction certification.
@@ -196,7 +197,7 @@ impl CanonicalConstructionManifestDraft {
     pub(super) const fn details(&self) -> ConstructionManifestDetails {
         ConstructionManifestDetails {
             subtree_root_coverage: self.subtree_evidence.coverage,
-            tree_state_checkpoint_policy: Some(self.tree_state_checkpoint_policy),
+            tree_state_checkpoint_policy: self.tree_state_checkpoint_policy,
         }
     }
 
@@ -445,8 +446,7 @@ struct PersistedConstructionManifest {
     format_version: u16,
     evidence_provenance: String,
     build_plan: PersistedBuildPlan,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tree_state_checkpoint_policy: Option<ConstructionTreeStateCheckpointPolicy>,
+    tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
     source_tip_checkpoint: PersistedCheckpoint,
     block_evidence: PersistedBlockEvidence,
     subtree_evidence: PersistedSubtreeEvidence,
@@ -467,7 +467,7 @@ impl PersistedConstructionManifest {
             format_version: CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION,
             evidence_provenance: draft.evidence_provenance.as_str().to_owned(),
             build_plan: PersistedBuildPlan::from_plan(&draft.build_plan),
-            tree_state_checkpoint_policy: Some(draft.tree_state_checkpoint_policy),
+            tree_state_checkpoint_policy: draft.tree_state_checkpoint_policy,
             source_tip_checkpoint: PersistedCheckpoint::from_checkpoint(&draft.source_checkpoint),
             block_evidence,
             subtree_evidence: PersistedSubtreeEvidence::from_evidence(draft.subtree_evidence),
@@ -515,8 +515,10 @@ impl PersistedConstructionManifest {
         }
         if self.block_evidence.block_count == 0
             || self.block_evidence.sequence_digest_version != 1
-            || self.block_evidence.block_digest_version != 1
-            || self.block_evidence.replay_format_version != 1
+            || self.block_evidence.block_digest_version
+                != CanonicalBlockFactsDigestVersion::CURRENT.value()
+            || self.block_evidence.replay_format_version
+                != CanonicalBlockReplayFormatVersion::CURRENT.value()
             || self.subtree_evidence.sequence_digest_version
                 != super::subtree_load::SUBTREE_ROOT_SEQUENCE_DIGEST_VERSION
         {
@@ -1296,7 +1298,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v2_store_authenticates_original_bytes_and_reports_unknown_policy()
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one published store exercises acceptance of bound bytes and both admission failures"
+    )]
+    fn ready_requires_checkpoint_policy_and_authenticates_original_manifest_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::super::{
             CanonicalReorgPolicy, CanonicalStoreBuildState, RocksDbCanonicalStore,
@@ -1319,18 +1325,14 @@ mod tests {
                 RawBlobRetention::None,
             )?,
         );
-        let (mut manifest, _) = read_construction_manifest(&path)?;
-        manifest.tree_state_checkpoint_policy = None;
-        // Use noncanonical whitespace so re-serializing before hashing would fail.
-        let legacy_bytes = serde_json::to_vec_pretty(&manifest)?;
-        let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_bytes)?;
-        assert!(legacy_json.get("tree_state_checkpoint_policy").is_none());
-        let original_digest = manifest_digest(&legacy_bytes);
+        let (manifest, _) = read_construction_manifest(&path)?;
+        let original_bytes = serde_json::to_vec_pretty(&manifest)?;
+        let original_digest = manifest_digest(&original_bytes);
         assert_ne!(
             original_digest,
             manifest_digest(&serde_json::to_vec(&manifest)?)
         );
-        fs::write(manifest_path(&path), &legacy_bytes)?;
+        fs::write(manifest_path(&path), &original_bytes)?;
 
         let options = Options::default();
         let db = DB::open_cf(&options, &path, DB::list_cf(&options, &path)?)?;
@@ -1365,17 +1367,35 @@ mod tests {
             )
         };
         let reopened = open()?;
-        assert_eq!(reopened.construction_tree_state_checkpoint_policy(), None);
+        assert_eq!(
+            reopened.construction_tree_state_checkpoint_policy(),
+            manifest.tree_state_checkpoint_policy,
+        );
         assert_eq!(
             reopened.ready_evidence().construction_manifest_sha256,
             original_digest
         );
-        assert_eq!(fs::read(manifest_path(&path))?, legacy_bytes);
+        assert_eq!(fs::read(manifest_path(&path))?, original_bytes);
         drop(reopened);
 
         fs::write(manifest_path(&path), serde_json::to_vec(&manifest)?)?;
         let error = open().err().ok_or("READY must reject different bytes")?;
         assert!(error.to_string().contains("digest differs from READY"));
+
+        let mut missing_policy = serde_json::to_value(&manifest)?;
+        let fields = missing_policy
+            .as_object_mut()
+            .ok_or("manifest must be an object")?;
+        assert!(fields.remove("tree_state_checkpoint_policy").is_some());
+        fs::write(manifest_path(&path), serde_json::to_vec(&missing_policy)?)?;
+        let error = open()
+            .err()
+            .ok_or("READY must require the checkpoint policy")?;
+        assert!(
+            error
+                .to_string()
+                .contains("missing field `tree_state_checkpoint_policy`")
+        );
         Ok(())
     }
 

@@ -10,6 +10,7 @@ use zinder_core::explorer_search::{
     SEARCH_QUERY_MAX_BYTES, SearchClassification, ShieldedReceiverKind,
     UnifiedAddressReceiverClassification, classify_search_input,
 };
+use zinder_core::wire::parse_post_quantum_lookup;
 
 const MAINNET_P2PKH: &str = "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs";
 const REGTEST_P2PKH: &str = "tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx";
@@ -181,4 +182,143 @@ fn unknown_garbage_classifies_as_unclassified() {
         candidates.as_slice(),
         [SearchClassification::Unclassified { .. }]
     ));
+}
+
+/// Shared post-quantum lookup vectors, as `post_quantum_lookup.rs` loads them.
+const LOOKUP_VECTORS_JSON: &str = include_str!("../fixtures/pq_ua_lookup_vectors.json");
+
+/// The address of the named regtest vector, and its canonical lookup string
+/// when it is a lookup string.
+fn regtest_lookup_vector(name: &str) -> Result<(String, Option<String>)> {
+    let vectors: serde_json::Value = serde_json::from_str(LOOKUP_VECTORS_JSON)?;
+    let case = vectors["cases"]
+        .as_array()
+        .ok_or_else(|| eyre!("cases is not an array"))?
+        .iter()
+        .find(|case| case["name"] == name && case["network"] == "regtest")
+        .ok_or_else(|| eyre!("no regtest vector {name}"))?;
+    let address = case["address"]
+        .as_str()
+        .ok_or_else(|| eyre!("{name}: address is not a string"))?;
+    Ok((
+        address.to_owned(),
+        case["canonical"].as_str().map(str::to_owned),
+    ))
+}
+
+/// A post-quantum lookup string is a transparent address candidate keyed by
+/// the lock hash the address reads take, in any accepted spelling.
+#[test]
+fn post_quantum_lookup_string_classifies_as_a_transparent_address() -> Result<()> {
+    let (_, canonical) = regtest_lookup_vector("pq_only")?;
+    let canonical = canonical.ok_or_else(|| eyre!("pq_only is a lookup string"))?;
+    for name in ["pq_only", "pq_only_uppercase", "pq_expiry_height"] {
+        let (address, _) = regtest_lookup_vector(name)?;
+        let lookup = parse_post_quantum_lookup(&address, Network::ZcashRegtest)?;
+        let candidates = classify_search_input(&format!(" {address}\n"), Network::ZcashRegtest);
+        let [SearchClassification::TransparentAddress(transparent)] = candidates.as_slice() else {
+            return Err(eyre!("{name}: {candidates:?}"));
+        };
+        assert_eq!(transparent.canonical_form, canonical, "{name}");
+        assert_eq!(transparent.lock_hash, lookup.lock_hash(), "{name}");
+        assert!(!transparent.is_p2pkh, "{name}");
+        assert_eq!(transparent.post_quantum.as_ref(), Some(&lookup), "{name}");
+    }
+    Ok(())
+}
+
+/// An Orchard receiver beside the post-quantum receiver is reported as the
+/// shielded part of the unified address, and the post-quantum part stays a
+/// routable transparent candidate.
+#[test]
+fn orchard_beside_post_quantum_reports_both_receivers() -> Result<()> {
+    let (address, _) = regtest_lookup_vector("orchard_and_pq")?;
+    let (_, post_quantum_only) = regtest_lookup_vector("pq_only")?;
+    let post_quantum_only = post_quantum_only.ok_or_else(|| eyre!("pq_only is a lookup string"))?;
+    let candidates = classify_search_input(&address, Network::ZcashRegtest);
+    let [
+        SearchClassification::TransparentAddress(transparent),
+        SearchClassification::UnifiedAddress(unified),
+    ] = candidates.as_slice()
+    else {
+        return Err(eyre!("{candidates:?}"));
+    };
+    assert_eq!(transparent.canonical_form, post_quantum_only);
+    assert!(transparent.post_quantum.is_some());
+    assert_eq!(unified.canonical_form, address);
+    assert_eq!(unified.network, Network::ZcashRegtest);
+    assert_eq!(unified.receivers.len(), 2);
+    assert!(
+        unified
+            .receivers
+            .contains(&UnifiedAddressReceiverClassification::PostQuantum(
+                transparent.clone()
+            ))
+    );
+    assert!(
+        unified
+            .receivers
+            .contains(&UnifiedAddressReceiverClassification::Shielded {
+                kind: ShieldedReceiverKind::Orchard,
+            })
+    );
+    Ok(())
+}
+
+/// An unrecognized receiver beside the post-quantum receiver is reported as
+/// unknown, and the post-quantum part stays a routable transparent candidate.
+#[test]
+fn unrecognized_receiver_beside_post_quantum_is_reported_as_unknown() -> Result<()> {
+    let (address, _) = regtest_lookup_vector("pq_and_unknown_receiver")?;
+    let (_, post_quantum_only) = regtest_lookup_vector("pq_only")?;
+    let post_quantum_only = post_quantum_only.ok_or_else(|| eyre!("pq_only is a lookup string"))?;
+    let candidates = classify_search_input(&address, Network::ZcashRegtest);
+    let [
+        SearchClassification::TransparentAddress(transparent),
+        SearchClassification::UnifiedAddress(unified),
+    ] = candidates.as_slice()
+    else {
+        return Err(eyre!("{candidates:?}"));
+    };
+    assert_eq!(transparent.canonical_form, post_quantum_only);
+    assert!(transparent.post_quantum.is_some());
+    assert_eq!(unified.canonical_form, address);
+    assert_eq!(
+        unified.receivers,
+        [
+            UnifiedAddressReceiverClassification::PostQuantum(transparent.clone()),
+            UnifiedAddressReceiverClassification::Unknown { typecode: 0x05 },
+        ]
+    );
+    Ok(())
+}
+
+/// A lookup string for another network, or one that breaks a lookup rule, is
+/// never a transparent candidate.
+#[test]
+fn refused_lookup_strings_are_not_transparent_candidates() -> Result<()> {
+    let (address, _) = regtest_lookup_vector("pq_only")?;
+    let candidates = classify_search_input(&address, Network::ZcashMainnet);
+    let [SearchClassification::Unclassified { hint }] = candidates.as_slice() else {
+        return Err(eyre!("{candidates:?}"));
+    };
+    assert!(hint.contains("different network"), "{hint}");
+
+    let mut mixed_case = address;
+    mixed_case.replace_range(..1, "T");
+    let candidates = classify_search_input(&mixed_case, Network::ZcashRegtest);
+    let [SearchClassification::Unclassified { hint }] = candidates.as_slice() else {
+        return Err(eyre!("{candidates:?}"));
+    };
+    assert!(hint.contains("post-quantum address prefix"), "{hint}");
+
+    let (address, _) = regtest_lookup_vector("pq_and_p2pkh")?;
+    let candidates = classify_search_input(&address, Network::ZcashRegtest);
+    assert!(
+        !candidates
+            .iter()
+            .any(|candidate| matches!(candidate, SearchClassification::TransparentAddress(_))),
+        "{candidates:?}"
+    );
+    Ok(())
 }

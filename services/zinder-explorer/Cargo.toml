@@ -48,10 +48,12 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "rt", "rt-multi-thread", "test-util", "time"] }
+tokio-postgres.workspace = true
 tokio-stream.workspace = true
 tonic = { workspace = true, features = ["transport"] }
 tonic-health.workspace = true
 tracing.workspace = true
+zebra-chain.workspace = true
 zinder-ingest.workspace = true
 zinder-materializer.workspace = true
 zinder-testkit.workspace = true

@@ -25,8 +25,8 @@ use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId,
     ChainTipMetadata, LockTime, Network, PrivacyShape, TransactionComponentCounts,
     TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
+    TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentInputFact,
+    TransparentLockHash, TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
     UnixTimestampMillis, ValuePoolBalance,
 };
 use zinder_materialized_views::{
@@ -327,7 +327,7 @@ fn block_at(
 struct UnspentOutput {
     outpoint: TransparentOutPoint,
     value_zat: u64,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     block_height: BlockHeight,
     block_hash: BlockHash,
 }
@@ -429,19 +429,18 @@ impl FixtureBlock {
         let mut outputs = Vec::new();
         for (output_index, value_zat) in (0_u32..).zip(output_values) {
             let script = random.address_script();
-            let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+            let lock_hash = TransparentLockHash::of_script_pub_key(&script);
             self.produced.push(UnspentOutput {
                 outpoint: TransparentOutPoint::new(transaction_id, output_index),
                 value_zat,
-                address_script_hash,
+                lock_hash,
                 block_height: self.height,
                 block_hash: self.block_hash,
             });
-            outputs.push(TransparentOutputFact::new(
+            outputs.push(TransparentOutputFact::script(
                 output_index,
                 value_zat,
                 script,
-                address_script_hash,
             ));
         }
         let is_coinbase = spent.is_none();
@@ -473,6 +472,7 @@ impl FixtureBlock {
                     orchard_anchor: None,
                     ironwood_value_balance_zat: None,
                     unsupported_sections: Vec::new(),
+                    explicit_fee_zat: None,
                 },
             )
             .with_transparent_facts(vec![input], outputs),
@@ -495,7 +495,7 @@ impl FixtureBlock {
                 self.height,
                 self.block_hash,
                 spent.value_zat,
-                spent.address_script_hash,
+                spent.lock_hash,
                 spent.block_height,
                 spent.block_hash,
             ),
@@ -516,6 +516,7 @@ impl FixtureBlock {
         let transparent_pool_zat = u64::from(self.height.value()) * COINBASE_VALUE_ZAT;
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: self.height,
                 block_hash: self.block_hash,
                 previous_block_hash,

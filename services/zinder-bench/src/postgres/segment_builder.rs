@@ -435,7 +435,10 @@ mod tests {
         CompactChainMetadata, SerializedBytesDigest, encode_canonical_block_replay,
     };
 
-    fn make_synthetic_prepared_block(height: u32, prev_hash: BlockHash) -> PreparedSettledBlock {
+    fn make_synthetic_prepared_block(
+        height: u32,
+        prev_hash: BlockHash,
+    ) -> Result<PreparedSettledBlock, BenchError> {
         let byte_seed = u8::try_from((height % 250) + 1).unwrap_or(1);
         let hash = BlockHash::from_bytes([byte_seed; 32]);
         let block_id = BlockId::new(BlockHeight::new(height), hash);
@@ -475,8 +478,9 @@ mod tests {
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::CURRENT,
-        );
-        PreparedSettledBlock {
+        )
+        .map_err(|error| BenchError::invalid_argument(error.to_string()))?;
+        Ok(PreparedSettledBlock {
             height: BlockHeight::new(height),
             block_hash: hash,
             previous_block_hash: prev_hash,
@@ -490,7 +494,7 @@ mod tests {
             tree_state_checkpoint: None,
             completed_subtree_roots: Vec::new(),
             pre_block_checkpoint: None,
-        }
+        })
     }
 
     #[test]
@@ -499,7 +503,7 @@ mod tests {
         let mut blocks = Vec::new();
         let mut prev = BlockHash::from_bytes([0_u8; 32]);
         for height in 1_u32..=6 {
-            let block = make_synthetic_prepared_block(height, prev);
+            let block = make_synthetic_prepared_block(height, prev)?;
             prev = block.block_hash;
             blocks.push(block);
         }

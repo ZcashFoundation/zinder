@@ -612,8 +612,8 @@ impl<'encoded> Decoder<'encoded> {
         &self,
         ready_evidence: &CanonicalStoreReadyEvidence,
     ) -> Result<(), CanonicalStoreError> {
-        if ready_evidence.block_digest_version != CanonicalBlockFactsDigestVersion::V1
-            || ready_evidence.replay_format_version != CanonicalBlockReplayFormatVersion::V1
+        if ready_evidence.block_digest_version != CanonicalBlockFactsDigestVersion::CURRENT
+            || ready_evidence.replay_format_version != CanonicalBlockReplayFormatVersion::CURRENT
             || ready_evidence.sequence_digest_version
                 != CanonicalBlockFactsSequenceDigestVersion::V1
             || ready_evidence.construction_manifest_version
@@ -864,20 +864,24 @@ mod tests {
             })?;
         assert!(error.to_string().contains("invalid chain position"));
 
-        let mut wrong_version = encoded;
         let block_digest_version = block_count + 8;
-        wrong_version[block_digest_version..block_digest_version + 2]
-            .copy_from_slice(&2_u16.to_le_bytes());
-        let error = decode_store_control(Path::new("canonical"), &wrong_version)
-            .err()
-            .ok_or_else(|| {
-                CanonicalStoreError::admission(Path::new("canonical"), "expected error")
-            })?;
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported canonical block facts digest version 2")
-        );
+        for (version, expected_error) in [
+            (1_u16, "unsupported canonical block facts digest version 1"),
+            (3_u16, "unsupported canonical block facts digest version 3"),
+        ] {
+            let mut wrong_version = encoded.clone();
+            wrong_version[block_digest_version..block_digest_version + 2]
+                .copy_from_slice(&version.to_le_bytes());
+            let error = decode_store_control(Path::new("canonical"), &wrong_version)
+                .err()
+                .ok_or_else(|| {
+                    CanonicalStoreError::admission(Path::new("canonical"), "expected error")
+                })?;
+            assert!(
+                error.to_string().contains(expected_error),
+                "digest version {version}: {error}"
+            );
+        }
         Ok(())
     }
 
@@ -948,10 +952,10 @@ mod tests {
             },
             {
                 let mut encoded = base.clone();
-                encoded[identity_end..identity_end + 2].copy_from_slice(&1_u16.to_le_bytes());
+                encoded[identity_end..identity_end + 2].copy_from_slice(&2_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 1 does not equal required version 2",
+                    "store schema version 2 does not equal required version 3",
                 )
             },
             {
@@ -959,7 +963,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&7_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 7 does not equal required version 2",
+                    "store schema version 7 does not equal required version 3",
                 )
             },
             {
@@ -1091,8 +1095,16 @@ mod tests {
         encoded.extend_from_slice(&1_u64.to_le_bytes());
         encoded.extend_from_slice(&1_u64.to_le_bytes());
         encoded.extend_from_slice(&2_u64.to_le_bytes());
-        encoded.extend_from_slice(&CanonicalBlockFactsDigestVersion::V1.value().to_le_bytes());
-        encoded.extend_from_slice(&CanonicalBlockReplayFormatVersion::V1.value().to_le_bytes());
+        encoded.extend_from_slice(
+            &CanonicalBlockFactsDigestVersion::CURRENT
+                .value()
+                .to_le_bytes(),
+        );
+        encoded.extend_from_slice(
+            &CanonicalBlockReplayFormatVersion::CURRENT
+                .value()
+                .to_le_bytes(),
+        );
         encoded.extend_from_slice(
             &CanonicalBlockFactsSequenceDigestVersion::V1
                 .value()
@@ -1178,8 +1190,8 @@ mod tests {
                 visible_epoch: ChainEpochId::new(1),
                 visible_event_sequence: 1,
                 visible_block_count: 2,
-                block_digest_version: CanonicalBlockFactsDigestVersion::V1,
-                replay_format_version: CanonicalBlockReplayFormatVersion::V1,
+                block_digest_version: CanonicalBlockFactsDigestVersion::CURRENT,
+                replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
                 sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
                 visible_sequence_digest: [3; 32],
                 visible_logical_replay_bytes: 1,

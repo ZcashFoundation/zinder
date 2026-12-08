@@ -185,6 +185,15 @@ pub enum CanonicalBlockConstructionError {
         source: zinder_core::CompactBlockArtifactError,
     },
 
+    /// The canonical replay encoder refused the block's facts, such as a
+    /// version 7 fact on an earlier transaction.
+    #[error("canonical block replay encoding refused the block facts: {source}")]
+    ReplayEncodingRefused {
+        /// Underlying replay encoding refusal.
+        #[from]
+        source: zinder_core::CanonicalBlockReplayEncodeError,
+    },
+
     /// Parsing typed transaction facts failed.
     #[error("transaction fact parse failed: {reason}")]
     TransactionFactsParseFailed {
@@ -447,7 +456,7 @@ pub(crate) fn prepare_canonical_block_for_retention(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::CURRENT,
-        ))
+        )?)
     })?;
 
     Ok(PreparedCanonicalBlock {
@@ -589,6 +598,8 @@ fn prepare_canonical_transactions_from_parsed(
             intrinsic_value_balances: fact_set.intrinsic_value_balances,
             transparent_inputs: fact_set.transparent_inputs,
             transparent_outputs: fact_set.transparent_outputs,
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         });
     }
 
@@ -915,16 +926,7 @@ fn compact_transactions(
             }
         })?;
         let mut scan_data = compact_transaction_data(transaction)?;
-        if !transaction.has_transparent_inputs() {
-            scan_data.fee_zat = derive_lightwalletd_compact_fee(
-                canonical_transaction.intrinsic_value_balances,
-                canonical_transaction
-                    .transparent_outputs
-                    .iter()
-                    .map(|output| output.value_zat),
-            )
-            .map(u64::from);
-        }
+        scan_data.fee_zat = derive_lightwalletd_compact_fee(canonical_transaction).map(u64::from);
         let compact_transaction = CompactTransaction {
             index,
             transaction_id: canonical_transaction.public_facts.transaction_id,

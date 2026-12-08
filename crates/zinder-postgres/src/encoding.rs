@@ -6,8 +6,8 @@ use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFacts, ChainEpoch, ChainEpochId, ChainTipMetadata,
     CommitmentTreeFrontier, CommitmentTreeFrontiers, ConsensusBranchId, FinalNoteCommitmentRoot,
     Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    NetworkUpgradeActivationsFingerprint, ShieldedProtocol, UnixTimestampMillis,
-    decode_canonical_block_replay,
+    NetworkUpgradeActivationsFingerprint, ShieldedProtocol, TransparentLock, TransparentOutputFact,
+    UnixTimestampMillis, decode_canonical_block_replay,
 };
 use zinder_segments::RawBlockTransactionSlice;
 use zinder_store::{
@@ -528,25 +528,15 @@ pub(crate) struct PersistedChainEventRecord {
     pub(crate) range_start: u32,
     pub(crate) range_end: u32,
     pub(crate) locator_entries: Vec<(u32, [u8; 32])>,
-    #[serde(default)]
     pub(crate) reverted_epoch_id: Option<u64>,
-    #[serde(default)]
     pub(crate) reverted_tip_height: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_tip_hash: Option<[u8; 32]>,
-    #[serde(default)]
     pub(crate) reverted_settled_height: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_settled_hash: Option<[u8; 32]>,
-    #[serde(default)]
     pub(crate) reverted_created_at_ms: Option<u64>,
-    #[serde(default)]
     pub(crate) reverted_sapling_size: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_orchard_size: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_ironwood_size: Option<u32>,
-    #[serde(default)]
     pub(crate) reverted_range_end: Option<u32>,
 }
 
@@ -600,19 +590,10 @@ impl PersistedChainEventRecord {
             EVENT_KIND_COMMITTED => ChainEvent::ChainCommitted {
                 committed: ChainEpochCommitted::new(epoch, range),
             },
-            EVENT_KIND_REVERTED => {
-                let rev_epoch =
-                    self.decode_reverted_epoch(ctx.network, ctx.artifact_schema_version);
-                let rev_end = self.reverted_range_end.unwrap_or(self.range_start);
-                let rev_range = zinder_core::BlockHeightRange::inclusive(
-                    BlockHeight::new(self.range_start),
-                    BlockHeight::new(rev_end),
-                );
-                ChainEvent::ChainReorged {
-                    reverted: ChainRangeReverted::new(rev_epoch, rev_range),
-                    committed: ChainEpochCommitted::new(epoch, range),
-                }
-            }
+            EVENT_KIND_REVERTED => ChainEvent::ChainReorged {
+                reverted: self.decode_reverted_range(ctx.network, ctx.artifact_schema_version)?,
+                committed: ChainEpochCommitted::new(epoch, range),
+            },
             other => {
                 return Err(PostgresStoreError::corrupt(
                     ArtifactFamily::BlockHeader,
@@ -651,39 +632,62 @@ impl PersistedChainEventRecord {
         }
     }
 
-    fn decode_reverted_epoch(
+    fn decode_reverted_range(
         &self,
         network: Network,
         artifact_schema_version: ArtifactSchemaVersion,
-    ) -> ChainEpoch {
-        ChainEpoch {
-            id: ChainEpochId::new(
-                self.reverted_epoch_id
-                    .unwrap_or_else(|| self.visible_epoch_id.saturating_sub(1)),
-            ),
+    ) -> Result<ChainRangeReverted, PostgresStoreError> {
+        let chain_epoch = ChainEpoch {
+            id: ChainEpochId::new(required_reverted(
+                self.reverted_epoch_id,
+                "reverted_epoch_id",
+            )?),
             network,
-            visible_tip_height: BlockHeight::new(
-                self.reverted_tip_height.unwrap_or(self.range_start),
-            ),
-            visible_tip_hash: BlockHash::from_bytes(self.reverted_tip_hash.unwrap_or([0; 32])),
-            settled_tip_height: BlockHeight::new(
-                self.reverted_settled_height
-                    .unwrap_or(self.settled_tip_height),
-            ),
-            settled_tip_hash: BlockHash::from_bytes(
-                self.reverted_settled_hash.unwrap_or(self.settled_tip_hash),
-            ),
+            visible_tip_height: BlockHeight::new(required_reverted(
+                self.reverted_tip_height,
+                "reverted_tip_height",
+            )?),
+            visible_tip_hash: BlockHash::from_bytes(required_reverted(
+                self.reverted_tip_hash,
+                "reverted_tip_hash",
+            )?),
+            settled_tip_height: BlockHeight::new(required_reverted(
+                self.reverted_settled_height,
+                "reverted_settled_height",
+            )?),
+            settled_tip_hash: BlockHash::from_bytes(required_reverted(
+                self.reverted_settled_hash,
+                "reverted_settled_hash",
+            )?),
             artifact_schema_version,
             tip_metadata: ChainTipMetadata::new(
-                self.reverted_sapling_size.unwrap_or(0),
-                self.reverted_orchard_size.unwrap_or(0),
-                self.reverted_ironwood_size.unwrap_or(0),
+                required_reverted(self.reverted_sapling_size, "reverted_sapling_size")?,
+                required_reverted(self.reverted_orchard_size, "reverted_orchard_size")?,
+                required_reverted(self.reverted_ironwood_size, "reverted_ironwood_size")?,
             ),
-            created_at: UnixTimestampMillis::new(
-                self.reverted_created_at_ms.unwrap_or(self.created_at_ms),
-            ),
-        }
+            created_at: UnixTimestampMillis::new(required_reverted(
+                self.reverted_created_at_ms,
+                "reverted_created_at_ms",
+            )?),
+        };
+        let block_range = zinder_core::BlockHeightRange::inclusive(
+            BlockHeight::new(self.range_start),
+            BlockHeight::new(required_reverted(
+                self.reverted_range_end,
+                "reverted_range_end",
+            )?),
+        );
+        Ok(ChainRangeReverted::new(chain_epoch, block_range))
     }
+}
+
+fn required_reverted<T>(field: Option<T>, name: &str) -> Result<T, PostgresStoreError> {
+    field.ok_or_else(|| {
+        PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!("reorg chain event lacks {name}"),
+        )
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -691,9 +695,73 @@ pub(crate) struct PersistedDisplacedSummary {
     pub(crate) block_hash: [u8; 32],
     pub(crate) header_bytes: Vec<u8>,
     pub(crate) transaction_ids: Vec<[u8; 32]>,
-    pub(crate) coinbase_outputs: Vec<(u32, u64, Vec<u8>)>,
+    pub(crate) coinbase_outputs: Vec<PersistedCoinbaseOutput>,
     pub(crate) displacement_epoch_id: u64,
     pub(crate) displaced_at_ms: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PersistedCoinbaseOutput {
+    output_index: u32,
+    value_zat: u64,
+    lock: PersistedCoinbaseLock,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PersistedCoinbaseLock {
+    Script {
+        script_pub_key: Vec<u8>,
+    },
+    PostQuantum {
+        format: u8,
+        scheme: u8,
+        commitment: [u8; 32],
+    },
+}
+
+impl From<&TransparentOutputFact> for PersistedCoinbaseOutput {
+    fn from(output: &TransparentOutputFact) -> Self {
+        let lock = match &output.lock {
+            TransparentLock::Script { script_pub_key, .. } => PersistedCoinbaseLock::Script {
+                script_pub_key: script_pub_key.clone(),
+            },
+            TransparentLock::PostQuantum {
+                format,
+                scheme,
+                commitment,
+            } => PersistedCoinbaseLock::PostQuantum {
+                format: *format,
+                scheme: *scheme,
+                commitment: *commitment,
+            },
+        };
+        Self {
+            output_index: output.output_index,
+            value_zat: output.value_zat,
+            lock,
+        }
+    }
+}
+
+impl From<PersistedCoinbaseOutput> for TransparentOutputFact {
+    fn from(output: PersistedCoinbaseOutput) -> Self {
+        let PersistedCoinbaseOutput {
+            output_index,
+            value_zat,
+            lock,
+        } = output;
+        match lock {
+            PersistedCoinbaseLock::Script { script_pub_key } => {
+                Self::script(output_index, value_zat, script_pub_key)
+            }
+            PersistedCoinbaseLock::PostQuantum {
+                format,
+                scheme,
+                commitment,
+            } => Self::post_quantum(output_index, value_zat, format, scheme, commitment),
+        }
+    }
 }
 
 pub(crate) type DisplacedFinalRootsTuple = (
@@ -732,4 +800,154 @@ pub(crate) fn decode_canonical_replay_for_block(
     decode_canonical_block_replay(bytes)
         .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
         .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REVERTED_FIELDS: [&str; 10] = [
+        "reverted_epoch_id",
+        "reverted_tip_height",
+        "reverted_tip_hash",
+        "reverted_settled_height",
+        "reverted_settled_hash",
+        "reverted_created_at_ms",
+        "reverted_sapling_size",
+        "reverted_orchard_size",
+        "reverted_ironwood_size",
+        "reverted_range_end",
+    ];
+
+    fn decode_context() -> ChainEventDecodeContext {
+        ChainEventDecodeContext {
+            network: Network::ZcashRegtest,
+            cursor_auth_key: [0x42; 32],
+            family: ChainEventStreamFamily::Visible,
+            artifact_schema_version: ArtifactSchemaVersion::new(1),
+        }
+    }
+
+    fn chain_event_record(event_kind: u8) -> PersistedChainEventRecord {
+        let reorged = event_kind == EVENT_KIND_REVERTED;
+        PersistedChainEventRecord {
+            event_kind,
+            visible_epoch_id: 8,
+            visible_tip_height: 12,
+            visible_tip_hash: [0x12; 32],
+            settled_tip_height: 2,
+            settled_tip_hash: [0x02; 32],
+            created_at_ms: 2_000,
+            sapling_tree_size: 20,
+            orchard_tree_size: 21,
+            ironwood_tree_size: 22,
+            range_start: 10,
+            range_end: 12,
+            locator_entries: vec![(12, [0x12; 32])],
+            reverted_epoch_id: reorged.then_some(7),
+            reverted_tip_height: reorged.then_some(11),
+            reverted_tip_hash: reorged.then_some([0x11; 32]),
+            reverted_settled_height: reorged.then_some(1),
+            reverted_settled_hash: reorged.then_some([0x01; 32]),
+            reverted_created_at_ms: reorged.then_some(1_000),
+            reverted_sapling_size: reorged.then_some(10),
+            reverted_orchard_size: reorged.then_some(11),
+            reverted_ironwood_size: reorged.then_some(12),
+            reverted_range_end: reorged.then_some(11),
+        }
+    }
+
+    fn test_failure(reason: impl Into<String>) -> PostgresStoreError {
+        PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, reason)
+    }
+
+    fn stored_record(event_kind: u8) -> Result<serde_json::Value, PostgresStoreError> {
+        serde_json::to_value(chain_event_record(event_kind))
+            .map_err(|err| test_failure(err.to_string()))
+    }
+
+    fn decode_stored(stored: &serde_json::Value) -> Result<ChainEventEnvelope, PostgresStoreError> {
+        let record = PersistedChainEventRecord::deserialize(stored)
+            .map_err(|err| test_failure(err.to_string()))?;
+        record.to_envelope(5, &decode_context())
+    }
+
+    #[test]
+    fn reorg_event_lacking_a_reverted_field_is_refused() -> Result<(), PostgresStoreError> {
+        for field in REVERTED_FIELDS {
+            for stored_as_null in [false, true] {
+                let mut stored = stored_record(EVENT_KIND_REVERTED)?;
+                let fields = stored
+                    .as_object_mut()
+                    .ok_or_else(|| test_failure("chain event record is not a JSON object"))?;
+                if stored_as_null {
+                    fields.insert(field.to_owned(), serde_json::Value::Null);
+                } else {
+                    fields.remove(field);
+                }
+
+                let decoded = decode_stored(&stored);
+
+                assert!(
+                    matches!(
+                        &decoded,
+                        Err(PostgresStoreError::ArtifactCorrupt { reason, .. })
+                            if reason == &format!("reorg chain event lacks {field}")
+                    ),
+                    "reorg event without {field} (stored as null: {stored_as_null}) decoded"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_reorg_event_decodes_its_reverted_epoch() -> Result<(), PostgresStoreError> {
+        let envelope = decode_stored(&stored_record(EVENT_KIND_REVERTED)?)?;
+
+        let ChainEvent::ChainReorged {
+            reverted,
+            committed,
+        } = envelope.event
+        else {
+            return Err(test_failure("reorg record did not decode as a reorg event"));
+        };
+        assert_eq!(reverted.chain_epoch.id, ChainEpochId::new(7));
+        assert_eq!(
+            reverted.chain_epoch.visible_tip_height,
+            BlockHeight::new(11)
+        );
+        assert_eq!(
+            reverted.chain_epoch.visible_tip_hash,
+            BlockHash::from_bytes([0x11; 32])
+        );
+        assert_eq!(reverted.chain_epoch.settled_tip_height, BlockHeight::new(1));
+        assert_eq!(
+            reverted.chain_epoch.settled_tip_hash,
+            BlockHash::from_bytes([0x01; 32])
+        );
+        assert_eq!(
+            reverted.chain_epoch.created_at,
+            UnixTimestampMillis::new(1_000)
+        );
+        assert_eq!(
+            reverted.chain_epoch.tip_metadata,
+            ChainTipMetadata::new(10, 11, 12)
+        );
+        assert_eq!(
+            reverted.block_range,
+            zinder_core::BlockHeightRange::inclusive(BlockHeight::new(10), BlockHeight::new(11))
+        );
+        assert_eq!(committed.chain_epoch.id, ChainEpochId::new(8));
+        Ok(())
+    }
+
+    #[test]
+    fn committed_event_decodes_without_reverted_fields() -> Result<(), PostgresStoreError> {
+        let envelope = decode_stored(&stored_record(EVENT_KIND_COMMITTED)?)?;
+
+        assert!(matches!(envelope.event, ChainEvent::ChainCommitted { .. }));
+        assert_eq!(envelope.chain_epoch.id, ChainEpochId::new(8));
+        Ok(())
+    }
 }

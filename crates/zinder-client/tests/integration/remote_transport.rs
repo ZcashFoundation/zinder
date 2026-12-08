@@ -261,6 +261,12 @@ async fn retry_enabled_reads_return_terminal_policies_after_one_attempt() -> eyr
             ErrorReason::DependencyNotConfigured,
             RetryPolicy::OperatorActionRequired,
         ),
+        // A forwarded lookup whose node cannot read a post-quantum lookup
+        // string.
+        (
+            ErrorReason::NodeCapabilityMissing,
+            RetryPolicy::OperatorActionRequired,
+        ),
     ] {
         let attempts = Arc::new(AtomicUsize::new(0));
         let (index, server) = scripted_retry_endpoint(

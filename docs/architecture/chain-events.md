@@ -121,10 +121,10 @@ recovery against the tip it then serves.
 
 Durable synthesized-reorg recovery across pruning was added in
 `contract_revision` 10, and the current `zinder-client` Rust SDK requires
-`contract_revision` 17 or later (`MIN_SUPPORTED_CONTRACT_REVISION = 17`). Before
+`contract_revision` 18 or later (`MIN_SUPPORTED_CONTRACT_REVISION = 18`). Before
 opening `ChainEvents`, `zinder-client` validates `ServerInfo` on the serving
-channel and rejects servers below revision 17 (including revisions 8, 9, and 16)
-with `FailedPrecondition` before subscribing. If the revision lookup times out
+channel and rejects servers below revision 18 with `FailedPrecondition` before
+subscribing. If the revision lookup times out
 or `ServerInfo` is unavailable, the SDK returns `ServiceUnavailable`.
 Reconnect with your last saved cursor.
 

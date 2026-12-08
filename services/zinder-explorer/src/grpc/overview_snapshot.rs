@@ -30,7 +30,7 @@ use zinder_materialized_views::{
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{
     EXPLORER_OVERVIEW_SNAPSHOT_V1, WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    WALLET_SNAPSHOT_MEMPOOL_V3,
+    WALLET_SNAPSHOT_MEMPOOL_V4,
 };
 use zinder_proto::v1::explorer::{
     BlockSummary, BlockSummaryRecord, OverviewFeeSummary, OverviewMempool, OverviewSnapshotRequest,
@@ -54,7 +54,7 @@ use super::freshness::{
 };
 use super::mempool::{MAX_MEMPOOL_SNAPSHOT_ENTRIES_PER_REQUEST, drain_wallet_mempool_snapshot};
 use super::mempool_event_counts::{clamp_window, read_mempool_event_counts};
-use super::transaction_history::decode_history_entry;
+use super::transaction_history::{decode_history_entry, join_projected_paid_fees};
 
 /// Range cap on `recent_blocks_limit`.
 const MIN_RECENT_BLOCKS_LIMIT: u32 = 1;
@@ -283,6 +283,9 @@ fn aggregate_fee_summary(records: &[BlockSummaryRecord], limit: u32) -> Overview
 
 /// Reads the newest transactions at or below `through_height`, the reported
 /// tip, which bounds the rows the reported chain vouches for.
+///
+/// Each row's paid fee joins the fee view in the same snapshot, as
+/// `TransactionHistory` does, so both methods report the same fee.
 fn read_recent_transactions(
     materialized_view_store: &MaterializedViewStore,
     through_height: u32,
@@ -294,13 +297,16 @@ fn read_recent_transactions(
     );
     let end_key = [0xFFu8; zinder_materialized_views::TRANSACTION_HISTORY_KEY_LEN];
     let cap = usize::try_from(limit).unwrap_or(MAX_RECENT_TRANSACTIONS_LIMIT as usize);
-    let rows = materialized_view_store
+    let snapshot = materialized_view_store.read_snapshot();
+    let rows = snapshot
         .range_iterate_consumer(TRANSACTION_HISTORY_COLUMN_FAMILY, &start_key, &end_key, cap)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let mut entries = Vec::with_capacity(rows.len());
     for (key, payload) in rows {
         entries.push(decode_history_entry(&key, &payload)?);
     }
+    join_projected_paid_fees(&snapshot, &mut entries)?;
+    drop(snapshot);
     Ok(entries)
 }
 
@@ -322,7 +328,7 @@ async fn aggregate_mempool_summary(
         wallet_client,
         MAX_MEMPOOL_SNAPSHOT_ENTRIES_PER_REQUEST,
         OverviewMempoolTotals::default,
-        |totals, entry| {
+        |totals, _chain_epoch, entry| {
             totals.transaction_count = totals.transaction_count.saturating_add(1);
             let entry_size = u64::try_from(entry.raw_transaction_bytes.len()).unwrap_or(u64::MAX);
             totals.total_size_bytes = totals.total_size_bytes.saturating_add(entry_size);
@@ -346,7 +352,7 @@ async fn aggregate_mempool_summary(
     .await
     {
         Ok(drained) => drained,
-        Err(status) if is_endpoint_capability_unavailable(&status, WALLET_SNAPSHOT_MEMPOOL_V3) => {
+        Err(status) if is_endpoint_capability_unavailable(&status, WALLET_SNAPSHOT_MEMPOOL_V4) => {
             return Ok(None);
         }
         Err(status) => return Err(status),
@@ -473,12 +479,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V3,
+            WALLET_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V3
+            WALLET_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -490,12 +496,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V3,
+            WALLET_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V3
+            WALLET_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -507,12 +513,12 @@ mod tests {
             "foreign.example",
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V3,
+            WALLET_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V3
+            WALLET_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -524,12 +530,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             ErrorReason::DependencyNotConfigured.as_str_name(),
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V3,
+            WALLET_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V3
+            WALLET_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -541,12 +547,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             ErrorReason::DependencyNotConfigured.as_str_name(),
-            WALLET_SNAPSHOT_MEMPOOL_V3,
+            WALLET_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V3
+            WALLET_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -563,7 +569,7 @@ mod tests {
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V3
+            WALLET_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -572,7 +578,7 @@ mod tests {
         let endpoint_reason = ErrorReason::EndpointCapabilityUnavailable.as_str_name();
         let mut details = ErrorDetails::with_precondition_failure_violation(
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V3,
+            WALLET_SNAPSHOT_MEMPOOL_V4,
             "test precondition",
         );
         details.add_precondition_failure_violation(
@@ -585,8 +591,57 @@ mod tests {
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V3
+            WALLET_SNAPSHOT_MEMPOOL_V4
         ));
+    }
+
+    #[test]
+    fn recent_transactions_report_the_fee_view_paid_fee() -> eyre::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let store = MaterializedViewStore::open_explorer_views(
+            tempdir.path(),
+            zinder_materialized_views::MaterializedViewStoreOptions {
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                ..zinder_materialized_views::MaterializedViewStoreOptions::default()
+            },
+        )?;
+        let height = BlockHeight::new(7);
+        let paying = zinder_core::TransactionId::from_bytes([0x71; 32]);
+        let coinbase = zinder_core::TransactionId::from_bytes([0x70; 32]);
+        for (position, transaction_id, is_coinbase) in [(0, coinbase, true), (1, paying, false)] {
+            let entry = TransactionHistoryEntry {
+                transaction_id: zinder_core::wire::encode_rpc_transaction_id_hex(transaction_id),
+                block_height: height.value(),
+                block_hash: "00".repeat(32),
+                is_coinbase,
+                ..TransactionHistoryEntry::default()
+            };
+            store.put_consumer(
+                TRANSACTION_HISTORY_COLUMN_FAMILY,
+                &zinder_materialized_views::TransactionHistoryConsumer::key_for_row(
+                    height, position,
+                ),
+                &entry.encode_to_vec(),
+            )?;
+        }
+        let fees = zinder_proto::v1::explorer::TransactionFeesRecord {
+            paid_fee_zat: Some(4_321),
+            ..Default::default()
+        };
+        store.put_consumer(
+            zinder_materialized_views::TRANSACTION_FEES_COLUMN_FAMILY,
+            &zinder_core::wire::encode_internal_transaction_id(paying),
+            &fees.encode_to_vec(),
+        )?;
+
+        let entries = read_recent_transactions(&store, height.value(), 10)?;
+        let mut paid_fees: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.is_coinbase, entry.paid_fee_zat))
+            .collect();
+        paid_fees.sort_unstable();
+        assert_eq!(paid_fees, [(false, Some(4_321)), (true, None)]);
+        Ok(())
     }
 
     #[test]
@@ -595,7 +650,7 @@ mod tests {
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V3
+            WALLET_SNAPSHOT_MEMPOOL_V4
         ));
     }
 }

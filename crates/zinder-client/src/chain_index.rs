@@ -11,7 +11,7 @@ use zinder_core::{
     CompactBlockNullifiers, CompactPool, MempoolEntry, MempoolEvictionReason,
     NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootArtifact,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
-    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
+    TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, TreeStateArtifact, TxStatus,
 };
 
@@ -289,8 +289,9 @@ impl CompactRangeQuery {
 /// Read parameters for [`ChainIndex::transparent_address_unspent_outputs`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressUnspentOutputsQuery {
-    /// SHA-256 of the transparent address scriptPubKey.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// Lock hash of the transparent address: a script address or a
+    /// post-quantum lookup string. See [`TransparentLockHash`].
+    pub lock_hash: TransparentLockHash,
     /// Wallet-birthday floor: minimum mined height to include.
     pub start_height: BlockHeight,
     /// Optional chain-epoch pin. `None` resolves against the live visible
@@ -313,8 +314,9 @@ define_opaque_cursor!(
 /// Read parameters for [`ChainIndex::transparent_address_tx_ids_in_range`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressTxIdsQuery {
-    /// SHA-256 of the transparent address scriptPubKey.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// Lock hash of the transparent address: a script address or a
+    /// post-quantum lookup string. See [`TransparentLockHash`].
+    pub lock_hash: TransparentLockHash,
     /// Inclusive minimum block height.
     pub start_height: BlockHeight,
     /// Inclusive maximum block height.
@@ -604,7 +606,7 @@ where
     /// Returns the confirmed balance across the selected addresses.
     pub async fn transparent_address_balances(
         &self,
-        addresses: &[TransparentAddressScriptHash],
+        addresses: &[TransparentLockHash],
     ) -> Result<TransparentAddressBalance, IndexerError> {
         self.index()
             .transparent_address_balances(addresses, Some(self.chain_epoch.id))
@@ -614,7 +616,7 @@ where
     /// Streams the complete unspent set for the selected addresses.
     pub async fn transparent_addresses_unspent_outputs(
         &self,
-        addresses: &[TransparentAddressScriptHash],
+        addresses: &[TransparentLockHash],
         start_height: BlockHeight,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
         self.index()
@@ -630,12 +632,12 @@ where
     /// epoch.
     pub async fn transparent_address_unspent_outputs(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
         self.index()
             .transparent_address_unspent_outputs(TransparentAddressUnspentOutputsQuery {
-                address_script_hash,
+                lock_hash,
                 start_height,
                 at_epoch_id: Some(self.chain_epoch.id),
             })
@@ -1199,33 +1201,33 @@ pub trait ChainIndex: Send + Sync + 'static {
 
     /// Returns the confirmed balance across a bounded address batch at one epoch.
     ///
-    /// Supply 1 to 256 script hashes. Duplicate addresses count once.
+    /// Supply 1 to 256 lock hashes. Duplicate addresses count once.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{ChainIndex, IndexerError, TransparentAddressScriptHash};
-    /// # async fn balances<T: ChainIndex>(index: &T, addresses: &[TransparentAddressScriptHash]) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, IndexerError, TransparentLockHash};
+    /// # async fn balances<T: ChainIndex>(index: &T, addresses: &[TransparentLockHash]) -> Result<(), IndexerError> {
     /// let snapshot = index.snapshot().await?;
     /// let balance = snapshot.transparent_address_balances(addresses).await?;
     /// # let _ = balance.confirmed_zat; Ok(()) }
     /// ```
     async fn transparent_address_balances(
         &self,
-        addresses: &[TransparentAddressScriptHash],
+        addresses: &[TransparentLockHash],
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressBalance, IndexerError>;
 
     /// Streams the complete unspent set across a bounded address batch at one epoch.
     ///
-    /// Supply 1 to 256 script hashes. Outputs are grouped by each distinct
+    /// Supply 1 to 256 lock hashes. Outputs are grouped by each distinct
     /// address in first-seen order. The mined height floor applies to every address.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{BlockHeight, ChainIndex, IndexerError, TransparentAddressScriptHash};
-    /// # async fn outputs<T: ChainIndex>(index: &T, addresses: &[TransparentAddressScriptHash]) -> Result<(), IndexerError> {
+    /// # use zinder_client::{BlockHeight, ChainIndex, IndexerError, TransparentLockHash};
+    /// # async fn outputs<T: ChainIndex>(index: &T, addresses: &[TransparentLockHash]) -> Result<(), IndexerError> {
     /// let snapshot = index.snapshot().await?;
     /// let _outputs = snapshot
     ///     .transparent_addresses_unspent_outputs(addresses, BlockHeight::new(1))
@@ -1234,7 +1236,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```
     async fn transparent_addresses_unspent_outputs(
         &self,
-        addresses: &[TransparentAddressScriptHash],
+        addresses: &[TransparentLockHash],
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError>;
@@ -1257,12 +1259,16 @@ pub trait ChainIndex: Send + Sync + 'static {
     ///
     /// ```no_run
     /// # use zinder_client::{
-    /// #     BlockHeight, ChainIndex, IndexerError, TransparentAddressScriptHash,
+    /// #     BlockHeight, ChainIndex, Network, TransparentLockHash,
     /// #     TransparentAddressUnspentOutputsQuery,
     /// # };
-    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # async fn demo<T: ChainIndex>(
+    /// #     client: &T,
+    /// #     address: &str,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// // `address` is a P2PKH or P2SH address, or a post-quantum lookup string.
     /// let query = TransparentAddressUnspentOutputsQuery {
-    ///     address_script_hash: TransparentAddressScriptHash::from_bytes([0u8; 32]),
+    ///     lock_hash: TransparentLockHash::of_address(address, Network::ZcashMainnet)?,
     ///     start_height: BlockHeight::new(0),
     ///     at_epoch_id: None,
     /// };
@@ -1285,12 +1291,12 @@ pub trait ChainIndex: Send + Sync + 'static {
     ///
     /// ```no_run
     /// # use zinder_client::{
-    /// #     BlockHeight, ChainIndex, IndexerError, TransparentAddressScriptHash,
+    /// #     BlockHeight, ChainIndex, IndexerError, TransparentLockHash,
     /// #     TransparentAddressTxIdsQuery,
     /// # };
     /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let query = TransparentAddressTxIdsQuery {
-    ///     address_script_hash: TransparentAddressScriptHash::from_bytes([0u8; 32]),
+    ///     lock_hash: TransparentLockHash::from_bytes([0u8; 32]),
     ///     start_height: BlockHeight::new(0),
     ///     end_height: BlockHeight::new(0),
     ///     max_entries: None,
@@ -1459,13 +1465,15 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// Streams chain events with a server-side address invalidation filter
     /// applied.
     ///
-    /// `address_filter` is a list of transparent t-addresses (canonical
-    /// Base58 form). An empty list disables filtering and delivers every
-    /// envelope. A non-empty list narrows commit envelopes to those whose
-    /// block range touches at least one of the supplied addresses; reorgs
-    /// always pass through regardless of filter. The cursor remains opaque;
-    /// clients re-derive per-address state from `compact_block_at` after
-    /// each received envelope.
+    /// `address_filter` is a list of transparent addresses: P2PKH or P2SH
+    /// addresses in base58check form, or post-quantum lookup strings. An
+    /// empty list disables filtering and delivers every envelope. A non-empty
+    /// list narrows commit envelopes to those whose block range touches at
+    /// least one of the supplied addresses; reorgs always pass through
+    /// regardless of filter. The cursor remains opaque. After each received
+    /// envelope, read the address again with the transparent-address methods,
+    /// such as [`ChainIndex::transparent_address_unspent_outputs`]: compact
+    /// blocks leave out post-quantum inputs and outputs.
     ///
     /// # Examples
     ///
@@ -1707,7 +1715,7 @@ mod tests {
 
         async fn transparent_address_balances(
             &self,
-            _addresses: &[TransparentAddressScriptHash],
+            _addresses: &[TransparentLockHash],
             _at_epoch_id: Option<ChainEpochId>,
         ) -> Result<TransparentAddressBalance, IndexerError> {
             Self::unsupported()
@@ -1715,7 +1723,7 @@ mod tests {
 
         async fn transparent_addresses_unspent_outputs(
             &self,
-            _addresses: &[TransparentAddressScriptHash],
+            _addresses: &[TransparentLockHash],
             _start_height: BlockHeight,
             _at_epoch_id: Option<ChainEpochId>,
         ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {

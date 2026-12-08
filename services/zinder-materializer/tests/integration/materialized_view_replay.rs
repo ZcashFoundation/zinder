@@ -858,7 +858,7 @@ async fn a_fresh_view_store_publishes_the_transparent_address_ranking_and_follow
         .entries
         .first()
         .ok_or("the fixture chain must rank at least one transparent address")?;
-    let summary = TransparentAddressRankingConsumer::summary(&view, top.address_script_hash)?
+    let summary = TransparentAddressRankingConsumer::summary(&view, top.lock_hash)?
         .ok_or("TransparentAddressActivity reads a summary for every ranked address")?;
     assert_eq!(summary, top.summary);
     assert!(summary.balance_zat > 0);

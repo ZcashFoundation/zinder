@@ -4,14 +4,16 @@
 use zinder_core::{
     BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts,
     CompactBlockArtifact, CompactTransaction, CompactTransparentInput, CompactTransparentOutput,
-    ConsensusBranchId, LockTime, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-    UnsupportedSection,
+    ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
+    TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
     wire::{
-        decode_address_script_hash, decode_internal_auth_digest, decode_internal_block_hash,
-        decode_internal_transaction_id, decode_internal_wtxid, encode_address_script_hash,
-        encode_internal_auth_digest, encode_internal_transaction_id, encode_internal_wtxid,
+        STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_internal_auth_digest,
+        decode_internal_block_hash, decode_internal_transaction_id, decode_internal_wtxid,
+        decode_stored_supported_transaction_version, encode_internal_auth_digest,
+        encode_internal_transaction_id, encode_internal_wtxid,
+        encode_stored_transaction_version_kind,
     },
 };
 
@@ -33,13 +35,25 @@ const SECTION_VERSION_V1: u16 = 1;
 
 const EXT_TAG_OPTIONAL_MASK: u16 = 0x8000;
 const EXT_TAG_EXPLICIT_TRANSPARENT_FACTS: u16 = 0x0001;
-const EXPLICIT_TRANSPARENT_FACTS_VERSION_V1: u8 = 1;
+const EXT_TAG_VERSION_7_FACTS: u16 = 0x0002;
+/// Explicit transparent facts whose outputs each carry a lock kind.
+const EXPLICIT_TRANSPARENT_FACTS_VERSION: u8 = 2;
+const VERSION_7_FACTS_VERSION_V1: u8 = 1;
+const OUTPUT_LOCK_SCRIPT: u8 = 0;
+const OUTPUT_LOCK_POST_QUANTUM: u8 = 1;
 const EXPLICIT_INPUT_BYTES: usize = 4 + 32 + 4;
-const MIN_EXPLICIT_OUTPUT_BYTES: usize = 4 + 8 + 4 + 32;
+const EXPLICIT_OUTPUT_HEADER_BYTES: usize = 4 + 8 + 1;
+const MIN_EXPLICIT_OUTPUT_BYTES: usize = EXPLICIT_OUTPUT_HEADER_BYTES + 4;
+const LOCKBOX_DEPOSIT_BYTES: usize = 4 + 8;
 const MAX_EXPLICIT_TRANSPARENT_INPUTS: usize =
     SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES / EXPLICIT_INPUT_BYTES;
-const MAX_EXPLICIT_TRANSPARENT_OUTPUTS: usize =
-    SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES / MIN_EXPLICIT_OUTPUT_BYTES;
+
+const SETTLED_EXPLICIT_FACTS_LIMITS: ExplicitTransparentFactsLimits =
+    ExplicitTransparentFactsLimits::new(
+        MAX_EXPLICIT_TRANSPARENT_INPUTS,
+        SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES / MIN_EXPLICIT_OUTPUT_BYTES,
+        SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES,
+    );
 
 /// Compact transparent transaction supplement stored in `ZSTSUP01` Tag 1.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,14 +96,61 @@ pub struct SupplementTxFeeAndBurn {
 /// Explicit transparent input and output facts stored in Tag-2 TLV `0x0001`.
 ///
 /// Populated only when [`CanonicalTransactionFacts`] transparent inputs or
-/// outputs diverge from the compact Tag-1 derivation (for example synthetic
-/// script hashes, explicit coinbase sentinels, or omitted compact metadata).
+/// outputs diverge from the compact Tag-1 derivation, for example when the
+/// transaction has post-quantum outputs or the explicit coinbase sentinel.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExplicitTransparentFacts {
     /// Ordered transparent input facts for the transaction.
     pub transparent_inputs: Vec<TransparentInputFact>,
     /// Ordered transparent output facts for the transaction.
     pub transparent_outputs: Vec<TransparentOutputFact>,
+}
+
+/// Item counts and script bytes allowed by the enclosing facts record.
+#[derive(Clone, Copy)]
+pub struct ExplicitTransparentFactsLimits {
+    input_count: usize,
+    output_count: usize,
+    script_bytes: usize,
+}
+
+impl ExplicitTransparentFactsLimits {
+    /// Sets the limits for decoding, framing, and sizing explicit facts.
+    #[must_use]
+    pub const fn new(max_inputs: usize, max_outputs: usize, max_script_bytes: usize) -> Self {
+        Self {
+            input_count: max_inputs,
+            output_count: max_outputs,
+            script_bytes: max_script_bytes,
+        }
+    }
+}
+
+/// Version 7 transaction facts that neither Tag 1 nor the explicit
+/// transparent facts carry, stored in Tag-2 TLV `0x0002`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Version7TransactionFacts {
+    /// Ordered post-quantum inputs. Each `input_index` is the position among
+    /// the post-quantum inputs.
+    pub post_quantum_inputs: Vec<TransparentInputFact>,
+    /// Lockbox deposits of a version 7 coinbase, in transaction order.
+    pub lockbox_deposits: Vec<LockboxDeposit>,
+}
+
+/// A version 7 rule a [`CanonicalTransactionSupplement`] breaks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Version7FactsViolation {
+    /// A post-quantum output on an earlier transaction version.
+    #[error("post-quantum output belongs to an earlier transaction version")]
+    PostQuantumOutputBeforeVersion7,
+    /// Version 7 facts on an earlier transaction version.
+    #[error("version 7 facts belong to an earlier transaction version")]
+    FactsBeforeVersion7,
+    /// Version 7 facts with neither a post-quantum input nor a lockbox
+    /// deposit, which a version 7 transaction without either never carries.
+    #[error("version 7 facts hold no post-quantum input or lockbox deposit")]
+    EmptyFacts,
 }
 
 /// Extensible per-transaction canonical supplement metadata stored in Tag 2.
@@ -105,13 +166,40 @@ pub struct CanonicalTransactionSupplement {
     pub intrinsic_value_balances: TransactionIntrinsicValueBalances,
     /// Explicit optional shielded anchors without all-zero sentinels.
     pub shielded_anchors: SupplementShieldedAnchors,
-    /// Exact [ZIP-317](https://zips.z.cash/zip-0317) logical action count when
-    /// all serialized transparent and shielded inputs to the formula are known.
-    pub zip317_logical_actions: Option<u32>,
     /// Transaction-derived fee and burn amounts.
     pub fee_and_burn: SupplementTxFeeAndBurn,
-    /// Explicit transparent facts when divergent from Tag 1 (`None` on real blocks).
+    /// Explicit transparent facts when divergent from Tag 1: synthetic
+    /// fixtures, or a transaction with a post-quantum output.
     pub explicit_transparent_facts: Option<ExplicitTransparentFacts>,
+    /// Post-quantum inputs and lockbox deposits, when the transaction has
+    /// either.
+    pub version_7_facts: Option<Version7TransactionFacts>,
+}
+
+impl CanonicalTransactionSupplement {
+    /// The version 7 rule these facts break, which every codec refuses to
+    /// encode.
+    #[must_use]
+    pub fn version_7_facts_violation(&self) -> Option<Version7FactsViolation> {
+        let is_version_7 = self.public_facts.version == TransactionVersion::V7;
+        if let Err(violation) = check_post_quantum_output_version(is_version_7)
+            && self
+                .explicit_transparent_facts
+                .as_ref()
+                .is_some_and(|explicit| has_post_quantum_output(&explicit.transparent_outputs))
+        {
+            return Some(violation);
+        }
+        match &self.version_7_facts {
+            Some(_) if !is_version_7 => Some(Version7FactsViolation::FactsBeforeVersion7),
+            Some(facts)
+                if facts.post_quantum_inputs.is_empty() && facts.lockbox_deposits.is_empty() =>
+            {
+                Some(Version7FactsViolation::EmptyFacts)
+            }
+            Some(_) | None => None,
+        }
+    }
 }
 
 /// Extensible per-block canonical supplement metadata stored in Tag 2.
@@ -319,6 +407,14 @@ fn reconstruct_tx_facts(
         intrinsic_value_balances: tx_sup.intrinsic_value_balances,
         transparent_inputs,
         transparent_outputs,
+        post_quantum_inputs: tx_sup
+            .version_7_facts
+            .as_ref()
+            .map_or_else(Vec::new, |facts| facts.post_quantum_inputs.clone()),
+        lockbox_deposits: tx_sup
+            .version_7_facts
+            .as_ref()
+            .map_or_else(Vec::new, |facts| facts.lockbox_deposits.clone()),
     })
 }
 
@@ -348,67 +444,6 @@ fn advance_compact_tx_lookup<'a>(
     } else {
         None
     }
-}
-
-const ZIP317_OUTPUT_DIVISOR: u64 = 34;
-
-const fn compact_size_len(len: u64) -> u64 {
-    if len < 253 {
-        1
-    } else if len <= 0xFFFF {
-        3
-    } else if len <= 0xFFFF_FFFF {
-        5
-    } else {
-        9
-    }
-}
-
-/// Computes exact ZIP-317 logical action count when no transparent inputs are
-/// present and all transparent output script lengths match `counts`.
-#[must_use]
-pub fn exact_zip317_logical_actions_from_outputs(
-    counts: TransactionComponentCounts,
-    output_scripts: impl IntoIterator<Item = usize>,
-) -> Option<u32> {
-    if counts.transparent_input_count != 0 {
-        return None;
-    }
-    let mut tx_out_total_size = 0_u64;
-    let mut observed_outputs = 0_u32;
-    for script_len in output_scripts {
-        observed_outputs = observed_outputs.checked_add(1)?;
-        let script_len_u64 = u64::try_from(script_len).ok()?;
-        let output_bytes = 8_u64
-            .checked_add(compact_size_len(script_len_u64))?
-            .checked_add(script_len_u64)?;
-        tx_out_total_size = tx_out_total_size.checked_add(output_bytes)?;
-    }
-    if observed_outputs != counts.transparent_output_count {
-        return None;
-    }
-    let transparent_actions = tx_out_total_size.div_ceil(ZIP317_OUTPUT_DIVISOR);
-    let sprout_actions = u64::from(counts.sprout_joinsplit_count).checked_mul(2)?;
-    let sapling_actions = u64::from(counts.sapling_spend_count.max(counts.sapling_output_count));
-    let total = transparent_actions
-        .checked_add(sprout_actions)?
-        .checked_add(sapling_actions)?
-        .checked_add(u64::from(counts.orchard_action_count))?
-        .checked_add(u64::from(counts.ironwood_action_count))?;
-    u32::try_from(total).ok()
-}
-
-fn exact_zip317_logical_actions_from_facts(tx_facts: &CanonicalTransactionFacts) -> Option<u32> {
-    if !tx_facts.transparent_inputs.is_empty() {
-        return None;
-    }
-    exact_zip317_logical_actions_from_outputs(
-        tx_facts.public_facts.counts,
-        tx_facts
-            .transparent_outputs
-            .iter()
-            .map(|out| out.script_pub_key.len()),
-    )
 }
 
 fn compact_tx_parts(
@@ -454,12 +489,17 @@ fn transaction_supplement_from_facts(
             ironwood: None,
             sapling: None,
         },
-        zip317_logical_actions: exact_zip317_logical_actions_from_facts(tx_facts),
         fee_and_burn: SupplementTxFeeAndBurn {
             fee_zat,
             burn_zat: None,
         },
         explicit_transparent_facts,
+        version_7_facts: (!tx_facts.post_quantum_inputs.is_empty()
+            || !tx_facts.lockbox_deposits.is_empty())
+        .then(|| Version7TransactionFacts {
+            post_quantum_inputs: tx_facts.post_quantum_inputs.clone(),
+            lockbox_deposits: tx_facts.lockbox_deposits.clone(),
+        }),
     })
 }
 
@@ -501,9 +541,7 @@ fn matches_derived_transparent_outputs(
         })?;
         if fact_out.output_index != expected_index
             || fact_out.value_zat != compact_out.value_zat
-            || fact_out.script_pub_key != compact_out.script_pub_key
-            || fact_out.address_script_hash
-                != TransparentAddressScriptHash::of_script_pub_key(&compact_out.script_pub_key)
+            || fact_out.script_pub_key() != Some(compact_out.script_pub_key.as_slice())
         {
             return Ok(false);
         }
@@ -542,11 +580,10 @@ fn derive_transparent_output_facts(
                 "transparent output index exceeds u32".to_owned(),
             )
         })?;
-        derived.push(TransparentOutputFact::new(
+        derived.push(TransparentOutputFact::script(
             output_index,
             compact_out.value_zat,
             compact_out.script_pub_key.clone(),
-            TransparentAddressScriptHash::of_script_pub_key(&compact_out.script_pub_key),
         ));
     }
     Ok(derived)
@@ -1034,96 +1071,280 @@ fn encode_tag2_tx(
     out: &mut Vec<u8>,
     tx: &CanonicalTransactionSupplement,
 ) -> Result<(), SettledSupplementSegmentError> {
+    if let Some(violation) = tx.version_7_facts_violation() {
+        return Err(SettledSupplementSegmentError::InvalidFormat(format!(
+            "Tag 2 {violation}"
+        )));
+    }
     out.extend_from_slice(&tx.tx_index.to_be_bytes());
     encode_public_facts(out, &tx.public_facts)?;
     out.extend_from_slice(&tx.serialized_bytes_digest.as_bytes());
     encode_intrinsic_balances(out, tx.intrinsic_value_balances);
     encode_shielded_anchors(out, tx.shielded_anchors);
-    encode_optional_u32(out, tx.zip317_logical_actions);
     encode_optional_u64(out, tx.fee_and_burn.fee_zat);
     encode_optional_u64(out, tx.fee_and_burn.burn_zat);
-    encode_tag2_tx_ext_tlvs(out, tx.explicit_transparent_facts.as_ref())
+    encode_tag2_tx_ext_tlvs(
+        out,
+        tx.explicit_transparent_facts.as_ref(),
+        tx.version_7_facts.as_ref(),
+    )
+}
+
+fn has_post_quantum_output(outputs: &[TransparentOutputFact]) -> bool {
+    outputs
+        .iter()
+        .any(|output| matches!(output.lock, TransparentLock::PostQuantum { .. }))
 }
 
 fn encode_tag2_tx_ext_tlvs(
     out: &mut Vec<u8>,
     explicit_transparent: Option<&ExplicitTransparentFacts>,
+    version_7_facts: Option<&Version7TransactionFacts>,
 ) -> Result<(), SettledSupplementSegmentError> {
-    let Some(explicit) = explicit_transparent else {
-        out.extend_from_slice(&0_u16.to_be_bytes());
-        return Ok(());
-    };
-    let payload = encode_explicit_transparent_facts(explicit)?;
-    let payload_len = u32::try_from(payload.len()).map_err(|_| {
-        SettledSupplementSegmentError::InvalidFormat(
-            "Tag 2 explicit transparent facts TLV exceeds u32".to_owned(),
-        )
+    let mut extensions = Vec::with_capacity(2);
+    if let Some(explicit) = explicit_transparent {
+        extensions.push((EXT_TAG_EXPLICIT_TRANSPARENT_FACTS, {
+            let mut payload =
+                Vec::with_capacity(explicit.encoded_len(SETTLED_EXPLICIT_FACTS_LIMITS)?);
+            explicit.encode_into(&mut payload, SETTLED_EXPLICIT_FACTS_LIMITS)?;
+            payload
+        }));
+    }
+    if let Some(facts) = version_7_facts {
+        extensions.push((EXT_TAG_VERSION_7_FACTS, encode_version_7_facts(facts)?));
+    }
+    let extension_count = u16::try_from(extensions.len()).map_err(|_| {
+        SettledSupplementSegmentError::InvalidFormat("Tag 2 ext TLV count overflow".to_owned())
     })?;
-    out.extend_from_slice(&1_u16.to_be_bytes());
-    out.extend_from_slice(&EXT_TAG_EXPLICIT_TRANSPARENT_FACTS.to_be_bytes());
-    out.extend_from_slice(&payload_len.to_be_bytes());
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(&extension_count.to_be_bytes());
+    for (tag, payload) in extensions {
+        let payload_len = u32::try_from(payload.len()).map_err(|_| {
+            SettledSupplementSegmentError::InvalidFormat("Tag 2 tx ext TLV exceeds u32".to_owned())
+        })?;
+        out.extend_from_slice(&tag.to_be_bytes());
+        out.extend_from_slice(&payload_len.to_be_bytes());
+        out.extend_from_slice(&payload);
+    }
     Ok(())
 }
 
-fn encode_explicit_transparent_facts(
-    explicit: &ExplicitTransparentFacts,
+fn encode_version_7_facts(
+    facts: &Version7TransactionFacts,
 ) -> Result<Vec<u8>, SettledSupplementSegmentError> {
-    if explicit.transparent_inputs.len() > MAX_EXPLICIT_TRANSPARENT_INPUTS {
+    let deposit_count = u32::try_from(facts.lockbox_deposits.len()).map_err(|_| {
+        SettledSupplementSegmentError::InvalidFormat(
+            "Tag 2 lockbox deposit count overflow".to_owned(),
+        )
+    })?;
+    let mut out = vec![VERSION_7_FACTS_VERSION_V1];
+    encode_input_facts(&mut out, &facts.post_quantum_inputs)?;
+    out.extend_from_slice(&deposit_count.to_be_bytes());
+    for deposit in &facts.lockbox_deposits {
+        out.extend_from_slice(&deposit.lockbox_id.to_be_bytes());
+        out.extend_from_slice(&deposit.amount_zat.to_be_bytes());
+    }
+    Ok(out)
+}
+
+fn encode_input_facts(
+    out: &mut Vec<u8>,
+    inputs: &[TransparentInputFact],
+) -> Result<(), SettledSupplementSegmentError> {
+    if inputs.len() > MAX_EXPLICIT_TRANSPARENT_INPUTS {
         return Err(SettledSupplementSegmentError::InvalidFormat(
             "Tag 2 explicit transparent input count exceeds bounds".to_owned(),
         ));
     }
-    if explicit.transparent_outputs.len() > MAX_EXPLICIT_TRANSPARENT_OUTPUTS {
-        return Err(SettledSupplementSegmentError::InvalidFormat(
-            "Tag 2 explicit transparent output count exceeds bounds".to_owned(),
-        ));
-    }
-    let input_count = u32::try_from(explicit.transparent_inputs.len()).map_err(|_| {
+    let input_count = u32::try_from(inputs.len()).map_err(|_| {
         SettledSupplementSegmentError::InvalidFormat(
             "Tag 2 explicit transparent input count overflow".to_owned(),
         )
     })?;
-    let output_count = u32::try_from(explicit.transparent_outputs.len()).map_err(|_| {
-        SettledSupplementSegmentError::InvalidFormat(
-            "Tag 2 explicit transparent output count overflow".to_owned(),
-        )
-    })?;
-    let input_bytes = explicit
-        .transparent_inputs
-        .len()
-        .saturating_mul(EXPLICIT_INPUT_BYTES);
-    let output_bytes = explicit
-        .transparent_outputs
-        .len()
-        .saturating_mul(MIN_EXPLICIT_OUTPUT_BYTES);
-    let capacity = 9_usize
-        .saturating_add(input_bytes)
-        .saturating_add(output_bytes);
-    let mut out = Vec::with_capacity(capacity);
-    out.push(EXPLICIT_TRANSPARENT_FACTS_VERSION_V1);
     out.extend_from_slice(&input_count.to_be_bytes());
-    for tx_in in &explicit.transparent_inputs {
+    for tx_in in inputs {
         out.extend_from_slice(&tx_in.input_index.to_be_bytes());
         out.extend_from_slice(&encode_internal_transaction_id(
             tx_in.spent_outpoint.transaction_id,
         ));
         out.extend_from_slice(&tx_in.spent_outpoint.output_index.to_be_bytes());
     }
-    out.extend_from_slice(&output_count.to_be_bytes());
-    for tx_out in &explicit.transparent_outputs {
-        out.extend_from_slice(&tx_out.output_index.to_be_bytes());
-        out.extend_from_slice(&tx_out.value_zat.to_be_bytes());
-        let script_len = u32::try_from(tx_out.script_pub_key.len()).map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat(
-                "Tag 2 explicit scriptPubKey length overflow".to_owned(),
-            )
-        })?;
-        out.extend_from_slice(&script_len.to_be_bytes());
-        out.extend_from_slice(&tx_out.script_pub_key);
-        out.extend_from_slice(&encode_address_script_hash(tx_out.address_script_hash));
+    Ok(())
+}
+
+impl ExplicitTransparentFacts {
+    /// Appends the versioned facts body to a record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a count or script exceeds the format limits.
+    pub fn encode_into(
+        &self,
+        out: &mut Vec<u8>,
+        limits: ExplicitTransparentFactsLimits,
+    ) -> Result<(), SettledSupplementSegmentError> {
+        let output_count = explicit_output_count(self.transparent_outputs.len(), limits)?;
+        if self.transparent_inputs.len() > limits.input_count {
+            return Err(SettledSupplementSegmentError::InvalidFormat(
+                "explicit transparent input count exceeds bounds".to_owned(),
+            ));
+        }
+        out.push(EXPLICIT_TRANSPARENT_FACTS_VERSION);
+        encode_input_facts(out, &self.transparent_inputs)?;
+        out.extend_from_slice(&output_count.to_be_bytes());
+        for tx_out in &self.transparent_outputs {
+            out.extend_from_slice(&tx_out.output_index.to_be_bytes());
+            out.extend_from_slice(&tx_out.value_zat.to_be_bytes());
+            match &tx_out.lock {
+                TransparentLock::Script { script_pub_key, .. } => {
+                    let script_len = explicit_script_len(script_pub_key.len(), limits)?;
+                    out.push(OUTPUT_LOCK_SCRIPT);
+                    out.extend_from_slice(&script_len.to_be_bytes());
+                    out.extend_from_slice(script_pub_key);
+                }
+                TransparentLock::PostQuantum {
+                    format,
+                    scheme,
+                    commitment,
+                } => {
+                    out.extend_from_slice(&[OUTPUT_LOCK_POST_QUANTUM, *format, *scheme]);
+                    out.extend_from_slice(commitment);
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(out)
+
+    /// Returns the encoded length of the versioned facts body.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the length overflows or a count or script exceeds
+    /// the enclosing format's limits.
+    pub fn encoded_len(
+        &self,
+        limits: ExplicitTransparentFactsLimits,
+    ) -> Result<usize, SettledSupplementSegmentError> {
+        let _ = explicit_output_count(self.transparent_outputs.len(), limits)?;
+        if self.transparent_inputs.len() > limits.input_count {
+            return Err(SettledSupplementSegmentError::InvalidFormat(
+                "explicit transparent input count exceeds bounds".to_owned(),
+            ));
+        }
+        let mut bytes = self
+            .transparent_inputs
+            .len()
+            .checked_mul(EXPLICIT_INPUT_BYTES)
+            .and_then(|input_bytes| input_bytes.checked_add(9))
+            .ok_or_else(explicit_facts_size_overflow)?;
+        for output in &self.transparent_outputs {
+            let lock_bytes = match &output.lock {
+                TransparentLock::Script { script_pub_key, .. } => {
+                    4 + explicit_script_len(script_pub_key.len(), limits)? as usize
+                }
+                TransparentLock::PostQuantum { .. } => 2 + 32,
+            };
+            bytes = bytes
+                .checked_add(EXPLICIT_OUTPUT_HEADER_BYTES)
+                .and_then(|bytes| bytes.checked_add(lock_bytes))
+                .ok_or_else(explicit_facts_size_overflow)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Reads one versioned facts body and advances the cursor past it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed bytes or a post-quantum output in a
+    /// transaction earlier than version 7.
+    pub fn decode_prefix(
+        cursor: &mut &[u8],
+        is_version_7: bool,
+        limits: ExplicitTransparentFactsLimits,
+    ) -> Result<Self, SettledSupplementSegmentError> {
+        read_explicit_transparent_facts_version(cursor)?;
+        let mut input_body = read_explicit_input_body(cursor, limits.input_count)?;
+        let transparent_inputs = decode_input_facts(&mut input_body)?;
+        let mut transparent_outputs = Vec::new();
+        visit_explicit_outputs(
+            cursor,
+            is_version_7,
+            limits,
+            |output_index, amount_zat, lock| {
+                let output = match lock {
+                    ExplicitOutputLock::Script(script) => {
+                        TransparentOutputFact::script(output_index, amount_zat, script)
+                    }
+                    ExplicitOutputLock::PostQuantum {
+                        format,
+                        scheme,
+                        commitment,
+                    } => TransparentOutputFact::post_quantum(
+                        output_index,
+                        amount_zat,
+                        format,
+                        scheme,
+                        commitment,
+                    ),
+                };
+                transparent_outputs.push(output);
+            },
+        )?;
+        Ok(Self {
+            transparent_inputs,
+            transparent_outputs,
+        })
+    }
+
+    /// Validates and skips one versioned facts body without allocating rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed bytes or a post-quantum output in a
+    /// transaction earlier than version 7.
+    pub fn skip_prefix(
+        cursor: &mut &[u8],
+        is_version_7: bool,
+        limits: ExplicitTransparentFactsLimits,
+    ) -> Result<(), SettledSupplementSegmentError> {
+        read_explicit_transparent_facts_version(cursor)?;
+        let _ = read_explicit_input_body(cursor, limits.input_count)?;
+        visit_explicit_outputs(cursor, is_version_7, limits, |_, _, _| {})
+    }
+}
+
+fn explicit_facts_size_overflow() -> SettledSupplementSegmentError {
+    SettledSupplementSegmentError::InvalidFormat(
+        "explicit transparent facts size overflow".to_owned(),
+    )
+}
+
+fn explicit_output_count(
+    count: usize,
+    limits: ExplicitTransparentFactsLimits,
+) -> Result<u32, SettledSupplementSegmentError> {
+    u32::try_from(count)
+        .ok()
+        .filter(|_| count <= limits.output_count)
+        .ok_or_else(|| {
+            SettledSupplementSegmentError::InvalidFormat(
+                "explicit transparent output count exceeds bounds".to_owned(),
+            )
+        })
+}
+
+fn explicit_script_len(
+    len: usize,
+    limits: ExplicitTransparentFactsLimits,
+) -> Result<u32, SettledSupplementSegmentError> {
+    u32::try_from(len)
+        .ok()
+        .filter(|_| len <= limits.script_bytes)
+        .ok_or_else(|| {
+            SettledSupplementSegmentError::InvalidFormat(
+                "explicit script_pub_key length exceeds bounds".to_owned(),
+            )
+        })
 }
 
 fn encode_public_facts(
@@ -1134,6 +1355,13 @@ fn encode_public_facts(
     encode_optional_fixed(out, facts.auth_digest.map(encode_internal_auth_digest));
     encode_optional_fixed(out, facts.wtxid.map(encode_internal_wtxid));
     encode_tx_version(out, facts.version);
+    if facts.version == TransactionVersion::V7 {
+        encode_optional_u64(out, facts.explicit_fee_zat);
+    } else if facts.explicit_fee_zat.is_some() {
+        return Err(SettledSupplementSegmentError::InvalidFormat(
+            "Tag 2 explicit fee requires a version 7 transaction".to_owned(),
+        ));
+    }
     encode_optional_u32(out, facts.consensus_branch_id.map(ConsensusBranchId::value));
     encode_lock_time(out, facts.lock_time);
     encode_optional_u32(out, facts.expiry_height.map(BlockHeight::value));
@@ -1147,21 +1375,14 @@ fn encode_public_facts(
 }
 
 fn encode_tx_version(out: &mut Vec<u8>, version: TransactionVersion) {
-    match version {
-        TransactionVersion::V1 => out.push(1),
-        TransactionVersion::V2 => out.push(2),
-        TransactionVersion::V3 => out.push(3),
-        TransactionVersion::V4 => out.push(4),
-        TransactionVersion::V5 => out.push(5),
-        TransactionVersion::V6 => out.push(6),
-        TransactionVersion::Unsupported {
-            effective_version,
-            version_group_id,
-        } => {
-            out.push(7);
-            out.extend_from_slice(&effective_version.to_be_bytes());
-            encode_optional_u32(out, version_group_id);
-        }
+    out.push(encode_stored_transaction_version_kind(version));
+    if let TransactionVersion::Unsupported {
+        effective_version,
+        version_group_id,
+    } = version
+    {
+        out.extend_from_slice(&effective_version.to_be_bytes());
+        encode_optional_u32(out, version_group_id);
     }
 }
 
@@ -1187,6 +1408,8 @@ fn encode_counts(out: &mut Vec<u8>, counts: TransactionComponentCounts) {
     out.extend_from_slice(&counts.orchard_action_count.to_be_bytes());
     out.extend_from_slice(&counts.ironwood_action_count.to_be_bytes());
     out.extend_from_slice(&counts.sprout_joinsplit_count.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_input_size_bytes.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_output_size_bytes.to_be_bytes());
 }
 
 const fn privacy_shape_code(shape: PrivacyShape) -> u8 {
@@ -1299,27 +1522,39 @@ fn decode_tag2_tx(
         sapling: read_optional_fixed::<32>(cursor, "Tag 2 sapling_anchor")?,
     };
     public_facts.orchard_anchor = shielded_anchors.orchard;
-    let zip317_logical_actions = read_optional_u32(cursor, "Tag 2 zip317_logical_actions")?;
     let fee_and_burn = SupplementTxFeeAndBurn {
         fee_zat: read_optional_u64(cursor, "Tag 2 fee_zat")?,
         burn_zat: read_optional_u64(cursor, "Tag 2 burn_zat")?,
     };
-    let explicit_transparent_facts = decode_tag2_tx_ext_tlvs(cursor)?;
+    let (explicit_transparent_facts, version_7_facts) =
+        decode_tag2_tx_ext_tlvs(cursor, public_facts.version == TransactionVersion::V7)?;
+    if version_7_facts.is_some() && public_facts.version != TransactionVersion::V7 {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+            "Tag 2 {}",
+            Version7FactsViolation::FactsBeforeVersion7
+        )));
+    }
     Ok(CanonicalTransactionSupplement {
         tx_index,
         public_facts,
         serialized_bytes_digest,
         intrinsic_value_balances,
         shielded_anchors,
-        zip317_logical_actions,
         fee_and_burn,
         explicit_transparent_facts,
+        version_7_facts,
     })
 }
 
+type Tag2TxExtensions = (
+    Option<ExplicitTransparentFacts>,
+    Option<Version7TransactionFacts>,
+);
+
 fn decode_tag2_tx_ext_tlvs(
     cursor: &mut &[u8],
-) -> Result<Option<ExplicitTransparentFacts>, SettledSupplementSegmentError> {
+    is_version_7: bool,
+) -> Result<Tag2TxExtensions, SettledSupplementSegmentError> {
     let count = usize::from(read_u16(cursor, "ext TLV count")?);
     let min_ext_bytes = 6_usize;
     if count > cursor.len() / min_ext_bytes {
@@ -1328,6 +1563,7 @@ fn decode_tag2_tx_ext_tlvs(
         ));
     }
     let mut explicit_transparent = None;
+    let mut version_7_facts = None;
     for _ in 0..count {
         let ext_tag = read_u16(cursor, "ext TLV tag")?;
         let ext_len = usize::try_from(read_u32(cursor, "ext TLV length")?).map_err(|_| {
@@ -1341,7 +1577,18 @@ fn decode_tag2_tx_ext_tlvs(
                         "duplicate Tag 2 tx explicit transparent facts TLV".to_owned(),
                     ));
                 }
-                explicit_transparent = Some(decode_explicit_transparent_facts(ext_payload)?);
+                explicit_transparent = Some(decode_explicit_transparent_facts(
+                    ext_payload,
+                    is_version_7,
+                )?);
+            }
+            EXT_TAG_VERSION_7_FACTS => {
+                if version_7_facts.is_some() {
+                    return Err(SettledSupplementSegmentError::PayloadIntegrity(
+                        "duplicate Tag 2 tx version 7 facts TLV".to_owned(),
+                    ));
+                }
+                version_7_facts = Some(decode_version_7_facts(ext_payload)?);
             }
             unknown if (unknown & EXT_TAG_OPTIONAL_MASK) != 0 => {}
             mandatory => {
@@ -1351,42 +1598,105 @@ fn decode_tag2_tx_ext_tlvs(
             }
         }
     }
-    Ok(explicit_transparent)
+    Ok((explicit_transparent, version_7_facts))
 }
 
+fn decode_version_7_facts(
+    payload: &[u8],
+) -> Result<Version7TransactionFacts, SettledSupplementSegmentError> {
+    let mut cursor = payload;
+    let version = read_u8(&mut cursor, "Tag 2 version 7 facts version")?;
+    if version != VERSION_7_FACTS_VERSION_V1 {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+            "unsupported Tag 2 version 7 facts version {version}"
+        )));
+    }
+    let mut input_body = read_explicit_input_body(&mut cursor, MAX_EXPLICIT_TRANSPARENT_INPUTS)?;
+    let post_quantum_inputs = decode_input_facts(&mut input_body)?;
+    let raw_count = read_u32(&mut cursor, "Tag 2 lockbox deposit count")?;
+    let deposit_count = usize::try_from(raw_count).map_err(|_| {
+        SettledSupplementSegmentError::PayloadIntegrity(
+            "Tag 2 lockbox deposit count overflow".to_owned(),
+        )
+    })?;
+    if deposit_count > cursor.len() / LOCKBOX_DEPOSIT_BYTES {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(
+            "Tag 2 lockbox deposit count exceeds bounds".to_owned(),
+        ));
+    }
+    let mut lockbox_deposits = Vec::with_capacity(deposit_count);
+    for _ in 0..deposit_count {
+        lockbox_deposits.push(LockboxDeposit::new(
+            read_u32(&mut cursor, "Tag 2 lockbox_id")?,
+            read_u64(&mut cursor, "Tag 2 lockbox amount_zat")?,
+        ));
+    }
+    reject_trailing_bytes(cursor, "Tag 2 version 7 facts")?;
+    if post_quantum_inputs.is_empty() && lockbox_deposits.is_empty() {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(
+            "Tag 2 version 7 facts TLV is empty".to_owned(),
+        ));
+    }
+    Ok(Version7TransactionFacts {
+        post_quantum_inputs,
+        lockbox_deposits,
+    })
+}
+
+/// Decodes explicit transparent facts. Only a version 7 transaction has a
+/// post-quantum output.
 fn decode_explicit_transparent_facts(
     payload: &[u8],
+    is_version_7: bool,
 ) -> Result<ExplicitTransparentFacts, SettledSupplementSegmentError> {
     let mut cursor = payload;
-    let version = read_u8(&mut cursor, "Tag 2 explicit transparent facts version")?;
-    if version != EXPLICIT_TRANSPARENT_FACTS_VERSION_V1 {
+    let facts = ExplicitTransparentFacts::decode_prefix(
+        &mut cursor,
+        is_version_7,
+        SETTLED_EXPLICIT_FACTS_LIMITS,
+    )?;
+    reject_trailing_bytes(cursor, "Tag 2 explicit transparent facts")?;
+    Ok(facts)
+}
+
+fn read_explicit_transparent_facts_version(
+    cursor: &mut &[u8],
+) -> Result<(), SettledSupplementSegmentError> {
+    let version = read_u8(cursor, "explicit transparent facts version")?;
+    if version != EXPLICIT_TRANSPARENT_FACTS_VERSION {
         return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
             "unsupported Tag 2 explicit transparent facts version {version}"
         )));
     }
-    let transparent_inputs = decode_explicit_transparent_inputs(&mut cursor)?;
-    let transparent_outputs = decode_explicit_transparent_outputs(&mut cursor)?;
-    reject_trailing_bytes(cursor, "Tag 2 explicit transparent facts")?;
-    Ok(ExplicitTransparentFacts {
-        transparent_inputs,
-        transparent_outputs,
-    })
+    Ok(())
 }
 
-fn decode_explicit_transparent_inputs(
-    cursor: &mut &[u8],
-) -> Result<Vec<TransparentInputFact>, SettledSupplementSegmentError> {
+fn read_explicit_input_body<'a>(
+    cursor: &mut &'a [u8],
+    max_count: usize,
+) -> Result<&'a [u8], SettledSupplementSegmentError> {
     let raw_count = read_u32(cursor, "Tag 2 explicit transparent input count")?;
     let count = usize::try_from(raw_count).map_err(|_| {
         SettledSupplementSegmentError::PayloadIntegrity(
             "Tag 2 explicit transparent input count overflow".to_owned(),
         )
     })?;
-    if count > MAX_EXPLICIT_TRANSPARENT_INPUTS || count > cursor.len() / EXPLICIT_INPUT_BYTES {
+    if count > max_count || count > cursor.len() / EXPLICIT_INPUT_BYTES {
         return Err(SettledSupplementSegmentError::PayloadIntegrity(
             "Tag 2 explicit transparent input count exceeds bounds".to_owned(),
         ));
     }
+    take_slice(
+        cursor,
+        count * EXPLICIT_INPUT_BYTES,
+        "explicit transparent inputs",
+    )
+}
+
+fn decode_input_facts(
+    cursor: &mut &[u8],
+) -> Result<Vec<TransparentInputFact>, SettledSupplementSegmentError> {
+    let count = cursor.len() / EXPLICIT_INPUT_BYTES;
     let mut inputs = Vec::with_capacity(count);
     for _ in 0..count {
         let input_index = read_u32(cursor, "Tag 2 explicit input_index")?;
@@ -1405,51 +1715,77 @@ fn decode_explicit_transparent_inputs(
     Ok(inputs)
 }
 
-fn decode_explicit_transparent_outputs(
+enum ExplicitOutputLock<'a> {
+    Script(&'a [u8]),
+    PostQuantum {
+        format: u8,
+        scheme: u8,
+        commitment: [u8; 32],
+    },
+}
+
+fn visit_explicit_outputs(
     cursor: &mut &[u8],
-) -> Result<Vec<TransparentOutputFact>, SettledSupplementSegmentError> {
-    let raw_count = read_u32(cursor, "Tag 2 explicit transparent output count")?;
-    let count = usize::try_from(raw_count).map_err(|_| {
-        SettledSupplementSegmentError::PayloadIntegrity(
-            "Tag 2 explicit transparent output count overflow".to_owned(),
-        )
-    })?;
-    if count > MAX_EXPLICIT_TRANSPARENT_OUTPUTS || count > cursor.len() / MIN_EXPLICIT_OUTPUT_BYTES
-    {
+    is_version_7: bool,
+    limits: ExplicitTransparentFactsLimits,
+    mut visit: impl FnMut(u32, u64, ExplicitOutputLock<'_>),
+) -> Result<(), SettledSupplementSegmentError> {
+    let count = read_u32(cursor, "explicit transparent output count")? as usize;
+    if count > limits.output_count || count > cursor.len() / MIN_EXPLICIT_OUTPUT_BYTES {
         return Err(SettledSupplementSegmentError::PayloadIntegrity(
-            "Tag 2 explicit transparent output count exceeds bounds".to_owned(),
+            "explicit transparent output count exceeds bounds".to_owned(),
         ));
     }
-    let mut outputs = Vec::with_capacity(count);
     for _ in 0..count {
-        let output_index = read_u32(cursor, "Tag 2 explicit output_index")?;
-        let amount_zat = read_u64(cursor, "Tag 2 explicit value_zat")?;
-        let raw_script_len = read_u32(cursor, "Tag 2 explicit script_pub_key length")?;
-        let script_len = usize::try_from(raw_script_len).map_err(|_| {
-            SettledSupplementSegmentError::PayloadIntegrity(
-                "Tag 2 explicit script_pub_key length overflow".to_owned(),
-            )
-        })?;
-        if script_len > SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(
-                "Tag 2 explicit script_pub_key length exceeds block bound".to_owned(),
-            ));
-        }
-        let script_slice = take_slice(cursor, script_len, "Tag 2 explicit script_pub_key")?;
-        let hash_bytes = read_array::<32>(cursor, "Tag 2 explicit address_script_hash")?;
-        let address_script_hash = decode_address_script_hash(&hash_bytes).map_err(|err| {
-            SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "invalid Tag 2 explicit address_script_hash: {err}"
-            ))
-        })?;
-        outputs.push(TransparentOutputFact::new(
-            output_index,
-            amount_zat,
-            script_slice.to_vec(),
-            address_script_hash,
-        ));
+        let output_index = read_u32(cursor, "explicit output_index")?;
+        let amount_zat = read_u64(cursor, "explicit value_zat")?;
+        let lock = read_explicit_output_lock(cursor, is_version_7, limits.script_bytes)?;
+        visit(output_index, amount_zat, lock);
     }
-    Ok(outputs)
+    Ok(())
+}
+
+fn read_explicit_output_lock<'a>(
+    cursor: &mut &'a [u8],
+    is_version_7: bool,
+    max_script_bytes: usize,
+) -> Result<ExplicitOutputLock<'a>, SettledSupplementSegmentError> {
+    match read_u8(cursor, "explicit output lock kind")? {
+        OUTPUT_LOCK_SCRIPT => {
+            let len = read_u32(cursor, "explicit script_pub_key length")? as usize;
+            if len > max_script_bytes {
+                return Err(SettledSupplementSegmentError::PayloadIntegrity(
+                    "explicit script_pub_key length exceeds bounds".to_owned(),
+                ));
+            }
+            Ok(ExplicitOutputLock::Script(take_slice(
+                cursor,
+                len,
+                "explicit script_pub_key",
+            )?))
+        }
+        OUTPUT_LOCK_POST_QUANTUM => {
+            check_post_quantum_output_version(is_version_7).map_err(|violation| {
+                SettledSupplementSegmentError::PayloadIntegrity(violation.to_string())
+            })?;
+            Ok(ExplicitOutputLock::PostQuantum {
+                format: read_u8(cursor, "post-quantum output format")?,
+                scheme: read_u8(cursor, "post-quantum output scheme")?,
+                commitment: read_array::<32>(cursor, "post-quantum output commitment")?,
+            })
+        }
+        kind => Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+            "unknown explicit output lock kind {kind}"
+        ))),
+    }
+}
+
+fn check_post_quantum_output_version(is_version_7: bool) -> Result<(), Version7FactsViolation> {
+    if is_version_7 {
+        Ok(())
+    } else {
+        Err(Version7FactsViolation::PostQuantumOutputBeforeVersion7)
+    }
 }
 
 fn decode_public_facts(
@@ -1478,6 +1814,11 @@ fn decode_public_facts(
         })
         .transpose()?;
     let version = decode_tx_version(cursor)?;
+    let explicit_fee_zat = if version == TransactionVersion::V7 {
+        read_optional_u64(cursor, "Tag 2 explicit_fee_zat")?
+    } else {
+        None
+    };
     let consensus_branch_id =
         read_optional_u32(cursor, "Tag 2 consensus_branch_id")?.map(ConsensusBranchId::new);
     let lock_time = decode_lock_time(cursor)?;
@@ -1505,27 +1846,25 @@ fn decode_public_facts(
         privacy_shape,
         is_coinbase,
         unsupported_sections,
+        explicit_fee_zat,
     })
 }
 
 fn decode_tx_version(
     cursor: &mut &[u8],
 ) -> Result<TransactionVersion, SettledSupplementSegmentError> {
-    match read_u8(cursor, "Tag 2 tx version kind")? {
-        1 => Ok(TransactionVersion::V1),
-        2 => Ok(TransactionVersion::V2),
-        3 => Ok(TransactionVersion::V3),
-        4 => Ok(TransactionVersion::V4),
-        5 => Ok(TransactionVersion::V5),
-        6 => Ok(TransactionVersion::V6),
-        7 => Ok(TransactionVersion::Unsupported {
+    let kind = read_u8(cursor, "Tag 2 tx version kind")?;
+    if kind == STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND {
+        return Ok(TransactionVersion::Unsupported {
             effective_version: read_u32(cursor, "Tag 2 unsupported effective_version")?,
             version_group_id: read_optional_u32(cursor, "Tag 2 unsupported version_group_id")?,
-        }),
-        kind => Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-            "unknown Tag 2 transaction version kind {kind}"
-        ))),
+        });
     }
+    decode_stored_supported_transaction_version(kind).ok_or_else(|| {
+        SettledSupplementSegmentError::PayloadIntegrity(format!(
+            "unknown Tag 2 transaction version kind {kind}"
+        ))
+    })
 }
 
 fn decode_lock_time(cursor: &mut &[u8]) -> Result<LockTime, SettledSupplementSegmentError> {
@@ -1548,7 +1887,7 @@ fn decode_lock_time(cursor: &mut &[u8]) -> Result<LockTime, SettledSupplementSeg
 fn decode_counts(
     cursor: &mut &[u8],
 ) -> Result<TransactionComponentCounts, SettledSupplementSegmentError> {
-    Ok(TransactionComponentCounts {
+    let counts = TransactionComponentCounts {
         transparent_input_count: read_u32(cursor, "Tag 2 transparent_input_count")?,
         transparent_output_count: read_u32(cursor, "Tag 2 transparent_output_count")?,
         sapling_spend_count: read_u32(cursor, "Tag 2 sapling_spend_count")?,
@@ -1556,7 +1895,15 @@ fn decode_counts(
         orchard_action_count: read_u32(cursor, "Tag 2 orchard_action_count")?,
         ironwood_action_count: read_u32(cursor, "Tag 2 ironwood_action_count")?,
         sprout_joinsplit_count: read_u32(cursor, "Tag 2 sprout_joinsplit_count")?,
-    })
+        transparent_input_size_bytes: read_u32(cursor, "Tag 2 transparent_input_size_bytes")?,
+        transparent_output_size_bytes: read_u32(cursor, "Tag 2 transparent_output_size_bytes")?,
+    };
+    if !counts.transparent_sizes_fit_counts() {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(
+            "Tag 2 transparent sizes cannot hold the counted inputs and outputs".to_owned(),
+        ));
+    }
+    Ok(counts)
 }
 
 fn decode_privacy_shape(code: u8) -> Result<PrivacyShape, SettledSupplementSegmentError> {

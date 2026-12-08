@@ -27,7 +27,10 @@ matched substrings of node messages broke whenever the wording changed.
    block, and every reader uses them. Readers do not re-parse on the normal
    path. Adding a public fact is a storage schema and API change. Raw
    transaction bytes are stored only as the deployment's raw-blob retention
-   allows.
+   allows. Canonical replay format 2 carries the facts that only version 7
+   transactions have: an explicit fee, post-quantum outputs and inputs, and
+   lockbox deposits. A post-quantum input or output counts as transparent in
+   the transaction's component counts and privacy shape.
 2. **Absence is explicit.** A read never fabricates zero for a missing fact
    and never calls the node to fill one. Read-time context such as
    confirmations, block time, and branch ID is computed from the same chain

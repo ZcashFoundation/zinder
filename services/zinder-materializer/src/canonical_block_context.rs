@@ -24,8 +24,8 @@ use std::{
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
     CanonicalBlockFacts, CanonicalTransactionFacts, CommitmentTreeAccumulator,
-    CompactBlockArtifact, NetworkUpgradeActivations, TransactionFactsArtifact, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionLocation, TransparentAddressScriptHash,
+    CompactBlockArtifact, Network, NetworkUpgradeActivations, TransactionFactsArtifact,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransparentLockHash,
     TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
     ValidatedCanonicalBlockReplay,
 };
@@ -261,10 +261,12 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
         };
         let transparent_spends = Arc::new(self.resolve_transparent_spends(&blocks)?);
         let intrinsic_value_balances = Arc::new(intrinsic_value_balances(&blocks));
+        let network = self.secondary.network();
         let mut contexts = Vec::with_capacity(blocks.len());
         for block in blocks {
             let height = block.block_header.height;
             contexts.push(block_commit_context(
+                network,
                 block,
                 roots.remove(&height),
                 &transparent_spends,
@@ -646,7 +648,7 @@ impl SpendRequest {
             self.block_height,
             self.block_hash,
             output.value_zat,
-            output.address_script_hash,
+            output.lock_hash,
             output.block_height,
             output.block_hash,
         )
@@ -657,7 +659,7 @@ impl SpendRequest {
 #[derive(Clone, Copy, Debug)]
 struct ProducedOutput {
     value_zat: u64,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     block_height: BlockHeight,
     block_hash: BlockHash,
 }
@@ -736,7 +738,7 @@ fn produced_output_entry(
         TransparentOutPoint::new(transaction_id, output.output_index),
         ProducedOutput {
             value_zat: output.value_zat,
-            address_script_hash: output.address_script_hash,
+            lock_hash: output.lock_hash(),
             block_height: block_header.height,
             block_hash: block_header.block_hash,
         },
@@ -834,6 +836,7 @@ fn intrinsic_value_balances(
 }
 
 fn block_commit_context(
+    network: Network,
     block: CanonicalBlockFacts,
     final_note_commitment_roots: Option<BlockFinalNoteCommitmentRoots>,
     transparent_spends: &Arc<HashMap<TransparentOutPoint, TransparentSpendFact>>,
@@ -843,6 +846,7 @@ fn block_commit_context(
     let transactions = transaction_facts(&block_header, block.transactions)?;
     Ok(BlockCommitContext::new(
         BlockCommitInput {
+            network,
             height: block_header.height,
             block_hash: block_header.block_hash,
             previous_block_hash: block_header.parent_hash,

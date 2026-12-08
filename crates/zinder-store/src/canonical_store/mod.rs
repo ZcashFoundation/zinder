@@ -143,12 +143,13 @@ pub use tree_state_verification::{
 pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
 /// Exact physical schema accepted by this canonical store implementation.
 ///
-/// Schema 2 binds the initial activation schedule, effective reorg window, and
-/// construction manifest in the control record, persisting settled history in
-/// external segment files (`settled_segment_index`) and unsealed tail blocks in
-/// `live_tail_block` and `live_tail_raw_block`. Store admission requires this
-/// exact layout.
-pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 2;
+/// The schema binds the initial activation schedule, effective reorg window,
+/// and construction manifest in the control record, persisting settled history
+/// in external segment files (`settled_segment_index`) and unsealed tail blocks
+/// in `live_tail_block` and `live_tail_raw_block`. Schema 3 adds the opaque
+/// mempool entry record, which schema 2 readers cannot decode. Store admission
+/// requires this exact layout.
+pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 3;
 /// Durable artifact schema version written by this binary.
 ///
 /// The current artifact contract includes structured compact blocks and shared
@@ -1203,6 +1204,12 @@ impl CanonicalStoreError {
         Self::DisplacedArchiveInvalid {
             reason: reason.into(),
         }
+    }
+}
+
+impl From<zinder_core::CanonicalBlockReplayEncodeError> for CanonicalStoreError {
+    fn from(error: zinder_core::CanonicalBlockReplayEncodeError) -> Self {
+        Self::block_replay_sequence(error.to_string())
     }
 }
 

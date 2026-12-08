@@ -169,8 +169,8 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use zinder_core::{
-        BlockHeight, MempoolEvictionReason, TransactionId, TransparentAddressScriptHash,
-        TransparentOutPoint, TransparentUnspentOutput, UnixTimestampMillis,
+        BlockHeight, MempoolEvictionReason, TransactionId, TransparentOutPoint,
+        TransparentUnspentOutput, UnixTimestampMillis,
     };
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::{
@@ -234,7 +234,6 @@ mod tests {
             .ok_or_else(|| eyre::eyre!("missing credit block"))?;
         let script = TransparentTestKey::from_seed(&[42; 32])?.address_script_bytes();
         let credit = TransparentUnspentOutput::new(
-            TransparentAddressScriptHash::of_script_pub_key(&script),
             script,
             TransparentOutPoint::new(TransactionId::from_bytes([1; 32]), 0),
             10,

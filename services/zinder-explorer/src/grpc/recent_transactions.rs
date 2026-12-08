@@ -12,13 +12,12 @@ use prost::Message as _;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 use zinder_core::wire::decode_rpc_transaction_id_hex;
-use zinder_core::{BlockHeight, PrivacyShape, TransactionId};
+use zinder_core::{BlockHeight, TransactionId};
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_RECENT_V1;
 use zinder_proto::v1::explorer::{
     RecentTransactionEntry, RecentTransactionsChunk, RecentTransactionsRequest,
 };
 use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
-use zinder_proto::wire::decode_privacy_shape;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
@@ -146,15 +145,10 @@ fn join_paid_fees(
     materialized_view_store: &MaterializedViewStore,
     entries: &mut [RecentTransactionEntry],
 ) -> Result<(), Status> {
-    let lookup_targets: Vec<(TransactionId, PrivacyShape)> = entries
+    let lookup_targets: Vec<TransactionId> = entries
         .iter()
         .filter(|entry| !entry.is_coinbase)
-        .map(|entry| {
-            let privacy_shape =
-                decode_privacy_shape(entry.privacy_shape).unwrap_or(PrivacyShape::Unclassified);
-            decode_rpc_transaction_id_hex(&entry.transaction_id)
-                .map(|transaction_id| (transaction_id, privacy_shape))
-        })
+        .map(|entry| decode_rpc_transaction_id_hex(&entry.transaction_id))
         .collect::<Result<_, _>>()
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     if lookup_targets.is_empty() {

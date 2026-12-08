@@ -36,6 +36,8 @@ tokio-stream.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 zebra-chain.workspace = true
+zakura_primitives = { workspace = true, features = ["backend-halo2", "std"] }
+zakura_protocol = { workspace = true, features = ["std"] }
 zcash_primitives = { workspace = true, features = ["std"] }
 zcash_protocol = { workspace = true, features = ["std"] }
 zcash_transparent.workspace = true

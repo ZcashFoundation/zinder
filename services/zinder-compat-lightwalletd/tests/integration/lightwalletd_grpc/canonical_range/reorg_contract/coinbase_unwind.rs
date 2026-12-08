@@ -9,7 +9,7 @@ use tonic::transport::Server;
 use zebra_chain::{parameters::NetworkKind, transparent::Address};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
-    BlockHeight, TransparentAddressScriptHash, TransparentOutPoint, TransparentUnspentOutput,
+    BlockHeight, TransparentOutPoint, TransparentUnspentOutput,
     wire::encode_internal_transaction_id,
 };
 use zinder_proto::compat::lightwalletd;
@@ -94,7 +94,6 @@ async fn a_replacement_at_the_window_removes_a_mature_coinbase_from_utxos_and_ba
     let block = fixture_block(&chain, height)?;
     let txid = super::coinbase_id(FORK);
     let chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-        TransparentAddressScriptHash::of_script_pub_key(&script),
         script.clone(),
         TransparentOutPoint::new(txid, 0),
         REWARD,

@@ -30,7 +30,7 @@ use zinder_query::{
     WalletServingPairSlot, WalletServingQuery, WalletServingReadPair, WalletServingReadiness,
 };
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessInput, ReadinessState};
-use zinder_source::{NodeAuth, ZebraJsonRpcSource, parse_transaction_public_facts};
+use zinder_source::{NodeAuth, ZebraJsonRpcSource, decode::decode_transaction};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
     ChainFixture, FixtureTransactionRows, IngestControlFixture, JsonRpcTestServer, P2pkhSpendArgs,
@@ -762,7 +762,7 @@ async fn get_transaction_follows_a_broadcast_and_mining_on_a_lagging_reader() ->
         .extend_blocks(nu7_height + 1)
         .with_raw_blob_retention(RawBlobRetention::All);
     let raw = nu7_fixture_transaction(&schedule, mined_height)?;
-    let facts = parse_transaction_public_facts(&raw, Some(mined_height), &schedule)?;
+    let facts = decode_transaction(&raw)?.public_facts(Some(mined_height), &schedule)?;
     assert_eq!(facts.version, zinder_core::TransactionVersion::V6);
     let id = facts.transaction_id;
     let mined_block = chain
@@ -2300,16 +2300,13 @@ fn lean_history_chain(
     block: zinder_core::BlockId,
     transactions: [(TransactionId, u8, bool); 3],
 ) -> Result<ChainFixture> {
-    use zinder_core::{
-        TransparentAddressScriptHash, TransparentOutPoint, TransparentUnspentOutput,
-    };
-    use zinder_source::parse_transparent_address;
+    use zinder_core::{TransparentOutPoint, TransparentUnspentOutput};
 
-    let script = parse_transparent_address(super::ADDRESS)?
+    let script = super::ADDRESS
+        .parse::<zebra_chain::transparent::Address>()?
         .script()
         .as_raw_bytes()
         .to_vec();
-    let hash = TransparentAddressScriptHash::of_script_pub_key(&script);
     let mut chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(1);
@@ -2323,7 +2320,6 @@ fn lean_history_chain(
         ));
         if matches_address {
             chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-                hash,
                 script.clone(),
                 TransparentOutPoint::new(id, 0),
                 1,

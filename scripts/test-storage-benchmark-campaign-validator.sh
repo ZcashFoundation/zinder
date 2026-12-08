@@ -52,19 +52,30 @@ check_lifecycle_pin() {
     fail "lifecycle validator pins $field to ${pinned:-<missing>}, producer requires $expected"
 }
 
+producer_current_version() {
+  local source="$repository_root/$1" impl="/^impl $2 [{]/,/^[}]/" variant
+  variant="$(sed -nE "$impl s/^[[:space:]]+pub const CURRENT: Self = Self::([A-Za-z0-9_]+);$/\\1/p" "$source")"
+  [[ -n "$variant" ]] || return 0
+  sed -nE "$impl s/^[[:space:]]+Self::${variant} => ([0-9]+),$/\\1/p" "$source"
+}
+
 projection_source=crates/zinder-wallet-projection/src/lib.rs
+canonical_schema="$(producer_store_version CANONICAL_STORE_SCHEMA_VERSION crates/zinder-store/src/canonical_store/mod.rs)"
 projection_schema="$(producer_store_version WALLET_PROJECTION_SCHEMA_VERSION "$projection_source")"
 wallet_schema="$(producer_store_version WALLET_ROCKSDB_SCHEMA_VERSION crates/zinder-wallet-rocksdb/src/store.rs)"
 if [[ "$wallet_schema" == "WALLET_PROJECTION_SCHEMA_VERSION" ]]; then
   wallet_schema="$projection_schema"
 fi
+value_encoding="$(producer_store_version WALLET_PROJECTION_VALUE_ENCODING_VERSION "$projection_source")"
+replay_format="$(producer_current_version crates/zinder-core/src/canonical_block_replay.rs CanonicalBlockReplayFormatVersion)"
+block_digest="$(producer_current_version crates/zinder-core/src/canonical_block_facts.rs CanonicalBlockFactsDigestVersion)"
 
-check_lifecycle_pin canonical_store_schema_version \
-  "$(producer_store_version CANONICAL_STORE_SCHEMA_VERSION crates/zinder-store/src/canonical_store/mod.rs)"
+check_lifecycle_pin canonical_store_schema_version "$canonical_schema"
 check_lifecycle_pin wallet_store_schema_version "$wallet_schema"
 check_lifecycle_pin wallet_projection_schema_version "$projection_schema"
-check_lifecycle_pin wallet_value_encoding_version \
-  "$(producer_store_version WALLET_PROJECTION_VALUE_ENCODING_VERSION "$projection_source")"
+check_lifecycle_pin wallet_value_encoding_version "$value_encoding"
+check_lifecycle_pin replay_format_version "$replay_format"
+check_lifecycle_pin block_digest_version "$block_digest"
 
 mutate_json_artifact() {
   local artifact_path="$1"
@@ -91,7 +102,12 @@ write_lifecycle_evidence() {
     --arg coverage "$coverage" \
     --argjson checkpoint_count "$checkpoint_count" \
     --arg publication_mode "$publication_mode" \
-    --argjson cold_validation_seconds "$cold_validation_seconds" '
+    --argjson cold_validation_seconds "$cold_validation_seconds" \
+    --argjson canonical_schema "$canonical_schema" \
+    --argjson wallet_schema "$wallet_schema" \
+    --argjson projection_schema "$projection_schema" \
+    --argjson value_encoding "$value_encoding" \
+    --argjson replay_format "$replay_format" '
     def canonical_budget: {
       block_cache_bytes: 536870912,
       max_wal_bytes: 268435456,
@@ -164,11 +180,11 @@ write_lifecycle_evidence() {
       },
       contracts: {
         canonical_store_identity: "canonical",
-        canonical_store_schema_version: 2,
+        canonical_store_schema_version: $canonical_schema,
         wallet_store_identity: "wallet",
-        wallet_store_schema_version: 4,
-        wallet_projection_schema_version: 4,
-        wallet_value_encoding_version: 3
+        wallet_store_schema_version: $wallet_schema,
+        wallet_projection_schema_version: $projection_schema,
+        wallet_value_encoding_version: $value_encoding
       },
       resource_limits: (
         {
@@ -234,9 +250,9 @@ write_lifecycle_evidence() {
           block_count: 205,
           transaction_count: 205,
           subtree_root_count: 0,
-          replay_format_version: 1,
+          replay_format_version: $replay_format,
           sequence_digest: {
-            block_digest_version: 1,
+            block_digest_version: 2,
             sequence_digest_version: 1,
             block_count: 205,
             sha256: ("e" * 64)
@@ -259,7 +275,7 @@ write_lifecycle_evidence() {
         source_tip: {height: 205, hash_hex: ("c" * 64)},
         source_event_sequence: 1,
         source_sequence_digest: {
-          block_digest_version: 1,
+          block_digest_version: 2,
           sequence_digest_version: 1,
           block_count: 205,
           sha256: ("e" * 64)
@@ -277,7 +293,7 @@ write_lifecycle_evidence() {
         utxo_summary: {
           utxo_count: 0,
           total_value_zat: 0,
-          commitment_scheme: "lthash16-chacha12",
+          commitment_scheme: "lthash16-chacha12-locks",
           commitment_accumulator_hex: ("00" * 2048),
           commitment_display_digest_hex: ("1" * 64)
         },
@@ -496,6 +512,7 @@ expect_lifecycle_rejected wrong-store-schema '.contracts.wallet_store_schema_ver
 expect_lifecycle_rejected wrong-commitment-scheme '.wallet_storage_ready.utxo_summary.commitment_scheme = "lthash16"'
 expect_lifecycle_rejected wrong-projection-schema '.contracts.wallet_projection_schema_version = 3'
 expect_lifecycle_rejected wrong-value-encoding '.contracts.wallet_value_encoding_version = 2'
+expect_lifecycle_rejected wrong-replay-format '.canonical_storage_ready.replay_format_version += 1'
 expect_lifecycle_rejected missing-block-hash-row-count 'del(.wallet_storage_ready.row_counts.block_hash_by_height_count)'
 expect_lifecycle_rejected wrong-block-hash-row-count '.wallet_storage_ready.row_counts.block_hash_by_height_count = 204'
 expect_lifecycle_rejected legacy-diagnostic-projection-engine '.storage_candidate.diagnostic_projection_engine = null'
@@ -582,7 +599,7 @@ cat >"$postgres_valid_report" <<'JSON'
     "contract_identity": "canonical-fixture",
     "fixture_format_version": 1,
     "canonical_block_facts_digest_evidence": {
-      "block_digest_version": 1,
+      "block_digest_version": 2,
       "sequence_digest_version": 1,
       "block_count": 10,
       "sequence_digest_sha256": "2222222222222222222222222222222222222222222222222222222222222222"

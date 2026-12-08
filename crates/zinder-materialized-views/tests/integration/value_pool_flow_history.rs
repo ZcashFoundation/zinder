@@ -47,6 +47,7 @@ fn transaction(height: BlockHeight, block_hash: BlockHash, index: u32) -> Transa
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         },
     )
 }
@@ -70,6 +71,7 @@ fn block(
         .collect();
     BlockCommitContext::new(
         BlockCommitInput {
+            network: zinder_core::Network::ZcashRegtest,
             height,
             block_hash,
             previous_block_hash: BlockHash::from_bytes([0; 32]),

@@ -16,7 +16,7 @@ use zinder_core::{
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlockNullifiers, CompactPool,
     MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction, MinedTransactionChainContext,
     NetworkUpgradeActivations, RawTransactionBytes, StandardFee, TransactionId,
-    TransparentAddressBalance, TransparentAddressScriptHash, TransparentAddressTxIndexArtifact,
+    TransparentAddressBalance, TransparentAddressTxIndexArtifact, TransparentLockHash,
     TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
@@ -188,7 +188,7 @@ fn validate_transparent_history_cursor_key(
     key: WalletAddressTransactionKey,
     request: &TransparentAddressTxIdsInRangeRequest,
 ) -> Result<(), QueryError> {
-    if key.address_script_hash() != request.address_script_hash {
+    if key.lock_hash() != request.lock_hash {
         return Err(QueryError::TransparentHistoryCursorInvalid {
             reason: "cursor address does not match request address",
         });
@@ -211,8 +211,7 @@ mod tests {
 
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network,
-        TransparentAddressScriptHash,
+        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransparentLockHash,
     };
     use zinder_testkit::{
         ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
@@ -274,7 +273,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let first_page_source = source_identity(1, 0x11);
         let replacement_pair_source = source_identity(1, 0x22);
-        let address = TransparentAddressScriptHash::from_bytes([0xa5; 32]);
+        let address = TransparentLockHash::from_bytes([0xa5; 32]);
         let first_page_after = WalletAddressTransactionKey::new(address, BlockHeight::new(12), 0);
         let second_page_after = WalletAddressTransactionKey::new(address, BlockHeight::new(13), 0);
         let first_page_cursor =
@@ -327,7 +326,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let source = source_identity(1, 0x11);
         let after = WalletAddressTransactionKey::new(
-            TransparentAddressScriptHash::from_bytes([0xa5; 32]),
+            TransparentLockHash::from_bytes([0xa5; 32]),
             BlockHeight::new(12),
             0,
         );
@@ -369,16 +368,16 @@ mod tests {
     #[test]
     fn transparent_history_continuation_must_match_its_request_scope() -> Result<(), Box<dyn Error>>
     {
-        let request_address = TransparentAddressScriptHash::from_bytes([0xa5; 32]);
+        let request_address = TransparentLockHash::from_bytes([0xa5; 32]);
         let request = TransparentAddressTxIdsInRangeRequest {
-            address_script_hash: request_address,
+            lock_hash: request_address,
             start_height: BlockHeight::new(10),
             end_height: BlockHeight::new(20),
             max_entries: std::num::NonZeroU32::MIN,
             from_cursor: None,
         };
         let other_address = WalletAddressTransactionKey::new(
-            TransparentAddressScriptHash::from_bytes([0xa6; 32]),
+            TransparentLockHash::from_bytes([0xa6; 32]),
             BlockHeight::new(12),
             0,
         );
@@ -1617,7 +1616,7 @@ where
 
     async fn transparent_addresses_unspent_outputs(
         &self,
-        mut addresses: Vec<TransparentAddressScriptHash>,
+        mut addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
@@ -1701,7 +1700,7 @@ where
                 let page = pair
                     .wallet()
                     .address_transaction_history_range_page(
-                        request.address_script_hash,
+                        request.lock_hash,
                         BlockHeightRange::inclusive(request.start_height, request.end_height),
                         after,
                         page_size,
@@ -1713,7 +1712,7 @@ where
                     .into_iter()
                     .map(|row| {
                         TransparentAddressTxIndexArtifact::new(
-                            request.address_script_hash,
+                            request.lock_hash,
                             row.key.block_height(),
                             row.key.tx_index_in_block(),
                             row.transaction_id,
@@ -1780,7 +1779,7 @@ where
 
     async fn transparent_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressBalance, QueryError> {
         serving_read::record("transparent_address_balance", None, async {

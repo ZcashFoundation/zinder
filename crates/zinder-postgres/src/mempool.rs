@@ -14,7 +14,7 @@ use zinder_store::{
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 use crate::encoding::{i64_to_u64, slice_to_array32, u64_to_i64};
-use crate::reader::store_generation_sql;
+use crate::reader::ready_store_generation;
 use crate::schema::validate_schema_name;
 
 /// Default bounded snapshot page byte cap (`3.5 MiB`), matching the gRPC mempool wire budget.
@@ -83,9 +83,8 @@ impl PostgresMempoolReader {
         let (key, store_generation) = pool
             .with_read_transaction("admitting postgres mempool reader metadata", move |txn| {
                 Box::pin(async move {
-                    let generation = store_generation_sql(&schema);
                     let sql = format!(
-                        "SELECT network, cursor_auth_key, schema_version, {generation} AS store_generation
+                        "SELECT network, cursor_auth_key, schema_version, canonical_identity
                          FROM {schema}.store_metadata WHERE id = 1 AND ready"
                     );
                     let row = txn
@@ -115,10 +114,7 @@ impl PostgresMempoolReader {
                     let raw_key: &[u8] = row.get(1);
                     let key =
                         slice_to_array32(raw_key, ArtifactFamily::BlockHeader, "cursor_auth_key")?;
-                    let generation: Option<&str> = row.get("store_generation");
-                    let generation = generation.ok_or_else(|| {
-                        PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, "READY store has no construction epoch")
-                    })?;
+                    let generation = ready_store_generation(&row)?;
                     Ok((txn, (key, Arc::from(generation))))
                 })
             })
@@ -766,7 +762,6 @@ async fn read_live_mempool_state(
 }
 
 fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
-    let generation = store_generation_sql(schema);
     let generation_param = key_param + 1;
     let wait_ms = MEMPOOL_TIP_TRANSITION_READ_WAIT.as_millis();
     format!(
@@ -781,7 +776,7 @@ fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
          FROM {schema}.store_metadata s \
          LEFT JOIN {schema}.mempool_writer_state m ON m.id = 1 \
          WHERE s.id = 1 AND s.ready \
-           AND s.cursor_auth_key = ${key_param} AND {generation} = ${generation_param}"
+           AND s.cursor_auth_key = ${key_param} AND s.canonical_identity = ${generation_param}"
     )
 }
 

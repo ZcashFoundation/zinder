@@ -2218,11 +2218,14 @@ mod tests {
                     privacy_shape: PrivacyShape::Unclassified,
                     is_coinbase: false,
                     unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+                    explicit_fee_zat: None,
                 },
                 serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[1, 2]),
                 intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: Vec::new(),
+                post_quantum_inputs: Vec::new(),
+                lockbox_deposits: Vec::new(),
             })
             .collect();
         let header = BlockHeaderArtifact::new(
@@ -2310,7 +2313,7 @@ mod tests {
         let blocks: Vec<SettledSegmentBlock> = fixtures
             .into_iter()
             .map(|(compact_block, facts)| SettledSegmentBlock {
-                block_digest: facts.digest(CanonicalBlockFactsDigestVersion::V1),
+                block_digest: facts.digest(CanonicalBlockFactsDigestVersion::CURRENT),
                 facts,
                 compact_block,
                 raw_block_bytes: None,

@@ -10,11 +10,11 @@
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 use zinder_core::wire::{
-    decode_address_script_hash, decode_height_key_ascending, encode_address_script_hash,
-    encode_rpc_transaction_id_hex,
+    decode_height_key_ascending, decode_transparent_lock_hash, encode_rpc_transaction_id_hex,
+    encode_transparent_lock_hash,
 };
-use zinder_core::{Network, TransparentAddressScriptHash};
-use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1;
+use zinder_core::{Network, TransparentLockHash};
+use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2;
 use zinder_proto::v1::explorer::{
     TransparentAddressDeltasEntry, TransparentAddressDeltasRecord, TransparentAddressDeltasRequest,
     TransparentAddressDeltasResponse,
@@ -29,7 +29,7 @@ use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, view_freshness_through,
 };
-use super::transparent_address_activity::address_lookup_to_script_hash;
+use super::transparent_address_activity::address_lookup_to_lock_hash;
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     MaterializedViewStore, TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILY,
@@ -63,7 +63,7 @@ pub(crate) async fn query_transparent_address_deltas(
     let address = inner
         .address
         .ok_or_else(|| ExplorerError::invalid_request("address selector is required"))?;
-    let script_hash = address_lookup_to_script_hash(&address, network)?;
+    let lock_hash = address_lookup_to_lock_hash(&address, network)?;
     let max_entries = clamp_max_entries(
         inner.max_entries,
         DEFAULT_TRANSPARENT_ADDRESS_DELTAS_ENTRIES,
@@ -72,7 +72,7 @@ pub(crate) async fn query_transparent_address_deltas(
     let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let fenced = view_freshness_through(
         materialized_view_store,
-        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
+        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
         chain_epoch,
         wallet_client,
         inner.end_height,
@@ -81,7 +81,7 @@ pub(crate) async fn query_transparent_address_deltas(
     let (entries, next_cursor) = scan_address_deltas(
         materialized_view_store,
         &DeltaScanParameters {
-            script_hash,
+            lock_hash,
             start_height: inner.start_height,
             end_height: fenced.read_through,
             max_entries,
@@ -98,7 +98,7 @@ pub(crate) async fn query_transparent_address_deltas(
 
 /// Bundled inputs to [`scan_address_deltas`].
 struct DeltaScanParameters<'a> {
-    script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     start_height: u32,
     end_height: u32,
     max_entries: u32,
@@ -109,7 +109,7 @@ fn scan_address_deltas(
     materialized_view_store: &MaterializedViewStore,
     parameters: &DeltaScanParameters<'_>,
 ) -> Result<(Vec<TransparentAddressDeltasEntry>, Vec<u8>), Status> {
-    let prefix = encode_address_script_hash(parameters.script_hash);
+    let prefix = encode_transparent_lock_hash(parameters.lock_hash);
     let ScanKeys {
         start_key,
         end_key,
@@ -137,9 +137,9 @@ fn scan_address_deltas(
         if resume_cursor.is_some_and(|cursor| key_array == cursor) {
             continue;
         }
-        let key_address = decode_address_script_hash(&key_array[0..ADDRESS_HASH_LEN])
+        let key_address = decode_transparent_lock_hash(&key_array[0..ADDRESS_HASH_LEN])
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
-        if key_address != parameters.script_hash {
+        if key_address != parameters.lock_hash {
             break;
         }
         let height = decode_row_height(&key_array)?;

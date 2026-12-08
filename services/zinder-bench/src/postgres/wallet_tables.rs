@@ -14,8 +14,8 @@ use tokio_postgres::Transaction;
 use tokio_postgres::binary_copy::BinaryCopyInWriter;
 use tokio_postgres::types::Type;
 use zinder_core::wire::{
-    decode_address_script_hash, decode_internal_transaction_id, encode_address_script_hash,
-    encode_internal_transaction_id,
+    decode_internal_transaction_id, decode_transparent_lock_hash, encode_internal_transaction_id,
+    encode_transparent_lock_hash,
 };
 use zinder_core::{BlockHeight, TransparentOutPoint};
 
@@ -54,7 +54,7 @@ pub struct OutputSpendEntry {
 /// One `wallet_address_tx_chunk` row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AddressTxChunk {
-    /// Address script hash in wire byte order.
+    /// Address lock hash in wire byte order.
     pub address_key: [u8; 32],
     /// Entries in `(height, tx_index)` order, at most [`WALLET_ADDRESS_TX_CHUNK_ENTRIES`].
     pub entries: Vec<AddressHistoryEntry>,
@@ -265,7 +265,7 @@ pub async fn copy_spend_staging(
                 &u32_to_i32(output.output_index, "output_index")?,
                 &u32_to_i32(spending_height.value(), "spending_height")?,
                 &encode_internal_transaction_id(spending_txid).as_slice(),
-                &encode_address_script_hash(output.script_hash).as_slice(),
+                &encode_transparent_lock_hash(output.script_hash).as_slice(),
                 &u32_to_i32(output.block_height.value(), "creating_height")?,
                 &output.zatoshis,
             ])
@@ -300,7 +300,7 @@ pub async fn copy_address_tx_staging(
         writer
             .as_mut()
             .write(&[
-                &encode_address_script_hash(row.script_hash).as_slice(),
+                &encode_transparent_lock_hash(row.script_hash).as_slice(),
                 &u32_to_i32(row.block_height.value(), "height")?,
                 &u32_to_i32(row.tx_index, "tx_index")?,
                 &encode_internal_transaction_id(row.txid).as_slice(),
@@ -339,7 +339,7 @@ pub async fn copy_unspent_outputs(
         writer
             .as_mut()
             .write(&[
-                &encode_address_script_hash(entry.script_hash).as_slice(),
+                &encode_transparent_lock_hash(entry.script_hash).as_slice(),
                 &encode_internal_transaction_id(outpoint.transaction_id).as_slice(),
                 &u32_to_i32(outpoint.output_index, "output_index")?,
                 &u32_to_i32(entry.block_height.value(), "creating_height")?,
@@ -378,7 +378,7 @@ impl UnspentColumns {
         for (outpoint, entry) in outputs {
             columns
                 .address_keys
-                .push(encode_address_script_hash(entry.script_hash));
+                .push(encode_transparent_lock_hash(entry.script_hash));
             columns
                 .txids
                 .push(encode_internal_transaction_id(outpoint.transaction_id));
@@ -580,7 +580,7 @@ async fn insert_live_address_history(
         .collect::<Result<Vec<_>, _>>()?;
     let address_keys: Vec<[u8; 32]> = rows
         .iter()
-        .map(|row| encode_address_script_hash(row.script_hash))
+        .map(|row| encode_transparent_lock_hash(row.script_hash))
         .collect();
     let txids: Vec<[u8; 32]> = rows
         .iter()
@@ -913,7 +913,7 @@ async fn take_spend_undo_above(
         .map_err(|err| postgres_error("rolling back wallet_live_spent_output undo", &err))?;
     rows.iter()
         .map(|row| {
-            let script_hash = decode_address_script_hash(row.get(0))
+            let script_hash = decode_transparent_lock_hash(row.get(0))
                 .map_err(|err| candidate_error(format!("invalid undo address_key: {err}")))?;
             let txid = decode_internal_transaction_id(row.get(1))
                 .map_err(|err| candidate_error(format!("invalid undo creating_txid: {err}")))?;

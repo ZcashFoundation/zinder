@@ -1824,15 +1824,15 @@ fn build_empty_live_block(
 ) -> Result<crate::CanonicalBuildBlock, Box<dyn std::error::Error>> {
     let block_hash = multi_epoch_block_hash(height.value())?;
     let parent_hash = multi_epoch_block_hash(height.value() - 1)?;
-    let mut block = canonical_block(height, block_hash, parent_hash, 1);
+    let mut block = canonical_block(height, block_hash, parent_hash, 1)?;
     block.facts.transactions.clear();
     block.facts.serialized_bytes_digest =
         zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]);
     block.replay_envelope = zinder_core::encode_canonical_block_replay(
         &block.facts,
-        zinder_core::CanonicalBlockReplayFormatVersion::V1,
-        zinder_core::CanonicalBlockFactsDigestVersion::V1,
-    );
+        zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
+        zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
     block.transaction_blobs.clear();
     block.block_blob = None;
     if include_checkpoint {
@@ -1929,7 +1929,7 @@ fn seed_multi_thousand_epoch_store(
             digest_builder.try_append(
                 block
                     .facts
-                    .digest(zinder_core::CanonicalBlockFactsDigestVersion::V1),
+                    .digest(zinder_core::CanonicalBlockFactsDigestVersion::CURRENT),
             )?;
             let visible_tip = BlockId::new(height, block.facts.block_header.block_hash);
             let replay_len = u64::try_from(block.replay_envelope.as_bytes().len())?;
@@ -3194,6 +3194,7 @@ fn boundary_public_facts(
         privacy_shape,
         is_coinbase: true,
         unsupported_sections: Vec::new(),
+        explicit_fee_zat: None,
     }
 }
 
@@ -3207,7 +3208,7 @@ fn boundary_tx_variant(
 ) {
     use zinder_core::{
         CompactSaplingSpend, CompactTransactionData, CompactTransparentOutput, PrivacyShape,
-        TransactionComponentCounts, TransparentAddressScriptHash, TransparentOutputFact,
+        TransactionComponentCounts, TransparentOutputFact,
     };
 
     match height_num % 3 {
@@ -3239,11 +3240,10 @@ fn boundary_tx_variant(
                 ..TransactionComponentCounts::EMPTY
             },
             PrivacyShape::TransparentOnly,
-            vec![TransparentOutputFact::new(
+            vec![TransparentOutputFact::script(
                 0,
                 10_000,
                 vec![0x76, 0xa9, 0x14, 0x88, 0xac],
-                TransparentAddressScriptHash::from_bytes([0x11; 32]),
             )],
         ),
         _ => (
@@ -3264,11 +3264,10 @@ fn boundary_tx_variant(
                 ..TransactionComponentCounts::EMPTY
             },
             PrivacyShape::Mixed,
-            vec![TransparentOutputFact::new(
+            vec![TransparentOutputFact::script(
                 0,
                 20_000,
                 vec![0x00, 0x14, 0x22],
-                TransparentAddressScriptHash::from_bytes([0x22; 32]),
             )],
         ),
     }
@@ -3294,13 +3293,21 @@ fn boundary_tx_and_facts(
             data: tx_data,
         },
         CanonicalTransactionFacts {
-            public_facts: boundary_public_facts(tx_id, height_num, counts, shape, 256),
+            public_facts: boundary_public_facts(
+                tx_id,
+                height_num,
+                zinder_testkit::with_fixture_transparent_sizes(counts),
+                shape,
+                256,
+            ),
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 &height_num.to_be_bytes(),
             ),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: Vec::new(),
             transparent_outputs: outputs,
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         },
     )
 }
@@ -3340,9 +3347,9 @@ fn boundary_build_block(
     };
     let replay_envelope = encode_canonical_block_replay(
         &facts,
-        CanonicalBlockReplayFormatVersion::V1,
-        CanonicalBlockFactsDigestVersion::V1,
-    );
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
     let checkpoint = with_checkpoint
         .then(|| {
             super::test_checkpoint_frontiers(activations, height).map(|frontiers| {

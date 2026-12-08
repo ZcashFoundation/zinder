@@ -19,7 +19,7 @@ async fn build_store(
 ) -> Result<Vec<String>> {
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let blocks = build_synthetic_chain(network, tip_height, 7, true);
+    let blocks = build_synthetic_chain(network, tip_height, 7, true)?;
     let hash_at = |height: u32| -> Result<BlockHash> {
         blocks
             .get(usize::try_from(height - 1)?)
@@ -119,7 +119,7 @@ async fn memory_sealed_construction_matches_live_tail_sealing() -> Result<()> {
 /// builder without publishing, as a writer crash during construction would.
 async fn abandon_construction(env: &PostgresTestEnv) -> Result<()> {
     let activations = sample_regtest_upgrade_activations();
-    let blocks = build_synthetic_chain(activations.network(), 23, 7, true);
+    let blocks = build_synthetic_chain(activations.network(), 23, 7, true)?;
     let tip_hash = blocks
         .last()
         .map(|block| block.facts.block_header.block_hash)
@@ -237,7 +237,7 @@ async fn begin_failing_construction(
     release: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<(PostgresCanonicalBuilder, Vec<CanonicalBuildBlock>, BlockId)> {
     let activations = sample_regtest_upgrade_activations();
-    let blocks = build_synthetic_chain(activations.network(), 23, 7, true);
+    let blocks = build_synthetic_chain(activations.network(), 23, 7, true)?;
     let hash_at = |height: u32| -> Result<BlockHash> {
         blocks
             .get(usize::try_from(height - 1)?)

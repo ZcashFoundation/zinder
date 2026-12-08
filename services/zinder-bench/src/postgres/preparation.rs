@@ -505,7 +505,9 @@ impl StreamingPrepareState {
             }
         }
         self.positioning.tree_sizes = CommitmentTreeSizes::from_tip_metadata(tip_metadata);
-        let facts_digest = block.facts.digest(CanonicalBlockFactsDigestVersion::V1);
+        let facts_digest = block
+            .facts
+            .digest(CanonicalBlockFactsDigestVersion::CURRENT);
         self.sequence_builder
             .try_append(facts_digest)
             .map_err(|err| candidate_error(format!("replay live-tail sequence digest: {err}")))?;
@@ -1029,7 +1031,9 @@ fn position_one(
     let encode_started = Instant::now();
     let prepared = finish_prepared_block(positioned, tree_state_checkpoint, context.full_blocks)?;
     timers.compact_block_encode += encode_started.elapsed();
-    let facts_digest = prepared.facts.digest(CanonicalBlockFactsDigestVersion::V1);
+    let facts_digest = prepared
+        .facts
+        .digest(CanonicalBlockFactsDigestVersion::CURRENT);
     Ok(PositionedOutcome {
         prepared,
         facts_digest,

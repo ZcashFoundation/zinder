@@ -18,8 +18,8 @@ use zinder_core::{
     BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainTipMetadata,
     CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactTransaction,
     CompactTransactionData, CompactTransparentOutput, MempoolEntry, MempoolObservation, Network,
-    RawTransactionBytes, TransactionComponentCounts, TransactionId, TransparentAddressScriptHash,
-    TransparentOutPoint, TransparentUnspentOutput, UnixTimestampMillis,
+    RawTransactionBytes, TransactionComponentCounts, TransactionId, TransparentOutPoint,
+    TransparentUnspentOutput, UnixTimestampMillis,
     wire::{encode_branch_id_hex, encode_internal_transaction_id},
 };
 use zinder_proto::compat::lightwalletd::{
@@ -102,12 +102,13 @@ async fn current_android_sdk_rpc_contract_uses_admitted_production_pair() -> eyr
         orchard_action_count: 0,
         ironwood_action_count: 0,
         sprout_joinsplit_count: 0,
+        transparent_input_size_bytes: 0,
+        transparent_output_size_bytes: 9 + u32::try_from(transparent_script.len())?,
     };
     let chain = base_chain
         .with_compact_block_artifact(compact_block)
         .with_transaction_rows(transaction_rows)
         .with_address_output_index(TransparentUnspentOutput::new(
-            TransparentAddressScriptHash::of_script_pub_key(&transparent_script),
             transparent_script,
             TransparentOutPoint::new(transaction_id, 0),
             42,

@@ -64,6 +64,20 @@ pub enum WalletProjectionContractError {
         /// The only schema version this release reads.
         supported: u16,
     },
+    /// A wallet store was built against a canonical store contract version
+    /// other than the one canonical stores carry.
+    #[error(
+        "wallet store was built against canonical {contract} version {recorded}, and canonical \
+         stores carry version {canonical}; rebuild the wallet store from the canonical store"
+    )]
+    CanonicalContractMismatch {
+        /// Canonical contract the version belongs to.
+        contract: &'static str,
+        /// Version the wallet store records.
+        recorded: u64,
+        /// Version canonical stores carry.
+        canonical: u64,
+    },
     /// A durable numeric discriminator is unsupported by version 1.
     #[error("{field} has unsupported encoded value {encoded}")]
     UnsupportedEncodedValue {
@@ -142,6 +156,14 @@ pub enum WalletProjectionContractError {
     /// Canonical facts repeat a transparent spend.
     #[error("canonical facts contain a duplicate transparent spend")]
     DuplicateSpend,
+    /// A post-quantum input names a script output, which only a script input
+    /// can spend.
+    #[error("a post-quantum input names a script output")]
+    PostQuantumInputSpendsScriptOutput,
+    /// A script input names a post-quantum output, which only a post-quantum
+    /// input can spend.
+    #[error("a script input names a post-quantum output")]
+    ScriptInputSpendsPostQuantumOutput,
     /// Canonical transaction or transparent fact order cannot fit its `u32` contract.
     #[error("canonical fact position exceeds the version-1 u32 index limit")]
     FactIndexOverflow,

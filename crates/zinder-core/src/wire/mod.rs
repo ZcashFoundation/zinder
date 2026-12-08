@@ -20,7 +20,8 @@
 //! [`encode_branch_id_hex`] drops the `_internal_`/`_rpc_` qualifier because
 //! consensus branch ids have a single canonical wire form (the `{:08x}`
 //! lowercase hex string used by lightwalletd and Zebra `getblockchaininfo`);
-//! there is no byte-order companion to disambiguate against. The single-form
+//! there is no byte-order companion to disambiguate against.
+//! [`encode_version_group_id_hex`] has the same single form. The single-form
 //! chain-name encoders ([`encode_bip70_chain_name`],
 //! [`encode_zinder_native_chain_name`]) follow the same pattern.
 //!
@@ -30,7 +31,6 @@
 //! forbidden patterns; the structural test at
 //! `crates/zinder-core/tests/wire_invariants.rs` enforces this.
 
-mod address_script_hash;
 mod auth_digest;
 mod block_hash;
 mod branch_id;
@@ -39,15 +39,15 @@ mod height_key;
 mod in_block_position;
 mod merkle_root;
 mod outpoint_key;
+mod post_quantum_lookup;
 mod transaction_fee;
 mod transaction_id;
+mod transparent_lock_hash;
 mod unix_seconds;
 mod utxo_set_commitment;
+mod version_group_id;
 mod wtxid;
 
-pub use address_script_hash::{
-    ADDRESS_SCRIPT_HASH_LEN, decode_address_script_hash, encode_address_script_hash,
-};
 pub use auth_digest::{
     decode_internal_auth_digest, decode_rpc_auth_digest_bytes, decode_rpc_auth_digest_hex,
     encode_internal_auth_digest, encode_rpc_auth_digest_hex,
@@ -69,16 +69,27 @@ pub use in_block_position::{
 };
 pub use merkle_root::{decode_rpc_merkle_root_hex, encode_rpc_merkle_root_hex};
 pub use outpoint_key::{OUTPOINT_KEY_LEN, decode_outpoint_key, encode_outpoint_key};
+pub use post_quantum_lookup::{
+    POST_QUANTUM_LOOKUP_FORMAT, POST_QUANTUM_LOOKUP_MAX_LEN, POST_QUANTUM_RECEIVER_TYPECODE,
+    PostQuantumLookup, PostQuantumLookupError, encode_post_quantum_lookup,
+    has_post_quantum_lookup_prefix, parse_post_quantum_lookup,
+};
 pub use transaction_fee::derive_lightwalletd_compact_fee;
 pub use transaction_id::{
     decode_internal_transaction_id, decode_rpc_transaction_id_bytes, decode_rpc_transaction_id_hex,
     encode_internal_transaction_id, encode_rpc_transaction_id_hex,
 };
+pub use transparent_lock_hash::{
+    TRANSPARENT_ADDRESS_TEXT_MAX_LEN, TRANSPARENT_LOCK_HASH_LEN, TransparentAddressError,
+    TransparentAddressTextError, TransparentAddressTextKind, decode_transparent_lock_hash,
+    encode_transparent_lock_hash, transparent_address_text_kind,
+};
 pub use unix_seconds::{UNIX_SECONDS_KEY_LEN, decode_unix_seconds, encode_unix_seconds};
 pub use utxo_set_commitment::{
     UTXO_SET_COMMITMENT_ENCODING_VERSION, UTXO_SET_COMMITMENT_PERSONAL, UtxoSetCommitmentElement,
-    encode_utxo_set_commitment_element,
+    UtxoSetCommitmentLock, encode_utxo_set_commitment_element,
 };
+pub use version_group_id::encode_version_group_id_hex;
 pub use wtxid::{
     decode_internal_wtxid, decode_rpc_wtxid_hex, encode_internal_wtxid, encode_rpc_wtxid_hex,
 };
@@ -126,3 +137,8 @@ pub enum WireDecodeError {
         input: String,
     },
 }
+
+pub use crate::canonical_block_replay::{
+    STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_stored_supported_transaction_version,
+    encode_stored_transaction_version_kind,
+};

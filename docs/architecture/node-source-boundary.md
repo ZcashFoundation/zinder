@@ -77,6 +77,78 @@ response exceeds `node.max_response_bytes`, or the node answers the batch with
 a single error, the source splits the height range in half and retries each
 half. It logs `source_chain_segment_split`.
 
+## Decoding blocks and transactions
+
+`zinder_source::decode` is the one decoder of record for consensus bytes.
+Ingest construction, following, and reorg replacement, the mempool, snapshot
+attestation, broadcast transaction ID recovery, Darkside fixtures, and the
+Cipherscan coinbase reader all decode through it.
+
+- `decode_block` returns a `DecodedBlock` only after the block's transaction
+  IDs hash to its header Merkle root with no ID repeated.
+- `decode_block_header` reads only the header, for a caller that needs a
+  block's identity.
+- `decode_transaction` refuses bytes after the transaction.
+  `decode_transaction_prefix` reads the transaction at the start of a longer
+  buffer, as a node's raw-transaction parser does.
+
+The decoded handles answer with `zinder-core` values, such as transaction IDs,
+block hashes, headers, compact transaction data, and public transaction facts.
+No decoding-library type appears in their signatures. A failure is a
+`DecodeError` that names one of these:
+
+- malformed bytes
+- an unsupported transaction format
+- an unknown consensus branch
+- a version 7 bundle type or bundle variant this build does not decode
+- a version 7 post-quantum output format and scheme pair this build does not
+  define
+- trailing bytes
+- a missing coinbase
+- a Merkle root mismatch
+- a repeated transaction ID
+
+The decoder chooses a library for each transaction from its header
+([ADR-0006](../adrs/0006-node-source-boundary.md) decision 4):
+
+| Transaction | Library |
+|---|---|
+| Version 7 | `zakura-primitives` |
+| Version 5 or 6 under a branch only `zakura-protocol` knows, such as NU8 | `zakura-primitives` |
+| Every other transaction | `zebra-chain` |
+
+Both libraries read the same version 5 and 6 bytes to the same facts.
+`decodes_consensus_branch` checks both libraries. For version 7, Zinder reads
+the ZIP 248 draft that Zakura `7.0.0-alpha.5` implements, with version group
+ID `0xFFFFFFF7` and post-quantum transparent input and output lists.
+
+`DecodeError::newer_protocol` identifies these refusals.
+
+- A version 5 or later transaction names a consensus branch neither library knows.
+- An Overwintered transaction uses a version above 7.
+- A version 7 transaction uses a different version group ID.
+- A version 7 transaction uses an inactive or unregistered bundle type, such as the ZIP 233 bundle, or a bundle variant other than 0.
+- A version 7 post-quantum output uses a format and scheme pair other than format 0, scheme 1 (Bonsai). The decoder identifies the pair only when replacing it with a defined pair lets the transaction decode. A transaction whose bytes still fail to decode is malformed.
+
+The version group and bundle registry are draft ZIP 248 choices.
+
+The decoder reads no byte past `MAX_BLOCK_BYTES` (2,000,000), the most a
+block holds, and classifies a refusal from the bytes before it. A block or
+transaction longer than that is malformed, even when its first bytes name a
+newer protocol.
+
+A version 7 transaction adds facts that earlier versions lack:
+
+- Post-quantum transparent outputs follow the script outputs in one output
+  index space. With `n` script outputs, the `j`-th post-quantum output has
+  index `n + j`. Its lock carries a format, a scheme, and a 32-byte
+  commitment instead of a script.
+- Post-quantum inputs spend outpoints. The decoder lists them apart from
+  script inputs.
+- The fee is explicit: the negated value of the fee bundle.
+- A coinbase states its height and its lockbox deposits in its coinbase
+  bundle.
+
 ## Transparent address lookups
 
 The source exposes the transparent address methods below. Light-wallet

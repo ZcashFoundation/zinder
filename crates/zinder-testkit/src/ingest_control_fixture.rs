@@ -16,8 +16,8 @@ use tonic::{Request, Response, Status, transport::Server};
 use zinder_core::{MempoolEntry, Network, wire::encode_zinder_native_chain_name};
 use zinder_proto::{
     capabilities::{
-        INGEST_CONTROL_MEMPOOL_EVENTS_V2, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3,
-        INGEST_CONTROL_MEMPOOL_TRANSACTION_V2, INGEST_CONTROL_SERVER_INFO_V1,
+        INGEST_CONTROL_MEMPOOL_EVENTS_V3, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
+        INGEST_CONTROL_MEMPOOL_TRANSACTION_V3, INGEST_CONTROL_SERVER_INFO_V1,
         INGEST_CONTROL_WRITER_STATUS_V1,
     },
     v1::{
@@ -229,9 +229,9 @@ impl IngestControl for IngestControlFixtureService {
                 capabilities: [
                     INGEST_CONTROL_SERVER_INFO_V1,
                     INGEST_CONTROL_WRITER_STATUS_V1,
-                    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3,
-                    INGEST_CONTROL_MEMPOOL_TRANSACTION_V2,
-                    INGEST_CONTROL_MEMPOOL_EVENTS_V2,
+                    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
+                    INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+                    INGEST_CONTROL_MEMPOOL_EVENTS_V3,
                 ]
                 .into_iter()
                 .map(str::to_owned)

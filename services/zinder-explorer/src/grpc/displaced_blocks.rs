@@ -20,21 +20,22 @@ use zinder_proto::capabilities::{
 };
 use zinder_proto::v1::explorer::{
     DisplacedBlockArchiveCoverage as WireCoverage, DisplacedBlockCanonicalCounterpart,
-    DisplacedBlockCoinbaseOutput, DisplacedBlockDetailRequest, DisplacedBlockDetailResponse,
-    DisplacedBlockHistoryEntry, DisplacedBlockHistoryRequest, DisplacedBlockHistoryResponse,
-    DisplacedBlockSummary,
+    DisplacedBlockDetailRequest, DisplacedBlockDetailResponse, DisplacedBlockHistoryEntry,
+    DisplacedBlockHistoryRequest, DisplacedBlockHistoryResponse, DisplacedBlockSummary,
 };
 use zinder_query::CanonicalReader;
 use zinder_store::{ArchivedDisplacedBlockSummary, DisplacedBlockCursor, chain_epoch_message};
 
 use super::canonical_read::{
-    ExplorerCanonicalSource, encode_canonical_counterpart, internal_storage_error,
+    ExplorerCanonicalSource, encode_canonical_counterpart,
+    encode_displaced_script_coinbase_outputs, internal_storage_error,
 };
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, optional_view_freshness,
 };
+use super::post_quantum_parts::encode_displaced_post_quantum_coinbase_outputs;
 
 const DEFAULT_DISPLACED_BLOCK_HISTORY_PAGE_SIZE: u32 = 64;
 const MAX_DISPLACED_BLOCK_HISTORY_PAGE_SIZE: u32 = 4_096;
@@ -278,7 +279,7 @@ struct DisplacedSummaryFields<'a> {
     block_hash: BlockHash,
     header: &'a zinder_core::BlockHeaderArtifact,
     transaction_ids: &'a [zinder_core::TransactionId],
-    coinbase_outputs: &'a [zinder_core::DisplacedBlockCoinbaseOutput],
+    coinbase_outputs: &'a [zinder_core::TransparentOutputFact],
     displacement_event_sequence: u64,
     displacement_epoch_id: u64,
     displaced_at_millis: u64,
@@ -322,15 +323,10 @@ fn encode_displaced_summary_fields(fields: &DisplacedSummaryFields<'_>) -> Displ
             .copied()
             .map(encode_rpc_transaction_id_hex)
             .collect(),
-        coinbase_outputs: fields
-            .coinbase_outputs
-            .iter()
-            .map(|output| DisplacedBlockCoinbaseOutput {
-                output_index: output.output_index,
-                value_zat: output.value_zat,
-                script_pub_key: output.script_pub_key.clone(),
-            })
-            .collect(),
+        coinbase_outputs: encode_displaced_script_coinbase_outputs(fields.coinbase_outputs),
+        post_quantum_coinbase_outputs: encode_displaced_post_quantum_coinbase_outputs(
+            fields.coinbase_outputs,
+        ),
         displacement_event_sequence: fields.displacement_event_sequence,
         displacement_epoch_id: fields.displacement_epoch_id,
         displaced_at_millis: fields.displaced_at_millis,
@@ -424,6 +420,40 @@ mod tests {
             displacement_epoch: ChainEpochId::new(seq),
             displaced_at: UnixTimestampMillis::new(1_750_000_000_000),
         }
+    }
+
+    #[test]
+    fn displaced_summaries_list_post_quantum_coinbase_outputs_with_their_lock() {
+        let mut block = synthetic_displaced_summary(5, 0x11, 10);
+        block.coinbase_outputs = vec![
+            zinder_core::TransparentOutputFact::script(0, 55, [0x51]),
+            zinder_core::TransparentOutputFact::post_quantum(1, 77, 1, 2, [0x5a; 32]),
+        ];
+
+        let summary = encode_displaced_block_summary(&block);
+
+        assert_eq!(
+            summary.coinbase_outputs,
+            [zinder_proto::v1::explorer::DisplacedBlockCoinbaseOutput {
+                output_index: 0,
+                value_zat: 55,
+                script_pub_key: vec![0x51],
+            }]
+        );
+        assert_eq!(
+            summary.post_quantum_coinbase_outputs,
+            [
+                zinder_proto::v1::explorer::DisplacedBlockPostQuantumCoinbaseOutput {
+                    output_index: 1,
+                    value_zat: 77,
+                    lock: Some(zinder_proto::wire::post_quantum_lock_message(
+                        1,
+                        2,
+                        &[0x5a; 32]
+                    )),
+                }
+            ]
+        );
     }
 
     #[test]
