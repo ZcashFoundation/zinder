@@ -14,10 +14,10 @@ use zebra_chain::{
 use zinder_core::{
     AuthDigest, BlockHeight, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
-    LockTime, LockboxDeposit, NetworkUpgradeActivations, TransactionComponentCounts, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
-    classify_privacy_shape,
+    LockTime, LockboxDeposit, NetworkUpgradeActivations, PostQuantumTransparentFacts,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+    TransparentOutputFact, UnsupportedSection, Wtxid, classify_privacy_shape,
 };
 
 use super::{
@@ -376,6 +376,19 @@ impl DecodedTransaction {
             post_quantum_inputs: Vec::new(),
             lockbox_deposits: Vec::new(),
         })
+    }
+
+    /// Reads a version 7 transaction's post-quantum outputs and the outpoints
+    /// its post-quantum inputs spend, which [`Self::compact_transaction_data`]
+    /// leaves out. Both lists are empty for any other transaction.
+    #[must_use]
+    pub fn post_quantum_transparent_facts(&self) -> PostQuantumTransparentFacts {
+        match &self.transaction {
+            LibraryTransaction::Zebra(_) => PostQuantumTransparentFacts::default(),
+            LibraryTransaction::Zakura(transaction) => {
+                zakura::post_quantum_transparent_facts(transaction)
+            }
+        }
     }
 
     /// Reads the wallet scan data: nullifiers, note commitments, ephemeral

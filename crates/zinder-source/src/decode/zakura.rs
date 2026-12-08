@@ -29,10 +29,10 @@ use zebra_chain::{
 use zinder_core::{
     AuthDigest, BlockHeight, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
-    LockTime, LockboxDeposit, TransactionComponentCounts, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentInputFact, TransparentLockHash, TransparentOutPoint, TransparentOutputFact, Wtxid,
-    classify_privacy_shape,
+    LockTime, LockboxDeposit, PostQuantumOutput, PostQuantumTransparentFacts,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLockHash,
+    TransparentOutPoint, TransparentOutputFact, Wtxid, classify_privacy_shape,
 };
 
 use super::{
@@ -668,6 +668,36 @@ fn transparent_inputs(
         ));
     }
     Ok(inputs)
+}
+
+/// Returns the post-quantum outputs in order, before they take their
+/// outpoint indexes, and the outpoints the post-quantum inputs spend.
+pub(super) fn post_quantum_transparent_facts(
+    transaction: &ZakuraTransaction,
+) -> PostQuantumTransparentFacts {
+    let Some(parts) = transaction.pq_parts() else {
+        return PostQuantumTransparentFacts::default();
+    };
+    PostQuantumTransparentFacts {
+        outputs: parts
+            .outputs()
+            .iter()
+            .map(|output| PostQuantumOutput {
+                value_zat: u64::from(output.value()),
+                format: output.format(),
+                scheme: output.scheme(),
+                commitment: *output.commitment(),
+            })
+            .collect(),
+        spent_outpoints: parts
+            .inputs()
+            .iter()
+            .map(|input| {
+                let prevout = input.prevout();
+                TransparentOutPoint::new(TransactionId::from_bytes(*prevout.hash()), prevout.n())
+            })
+            .collect(),
+    }
 }
 
 /// Returns the outpoints the post-quantum inputs spend, each numbered by its

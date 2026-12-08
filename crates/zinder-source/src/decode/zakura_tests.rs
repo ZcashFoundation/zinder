@@ -215,6 +215,52 @@ fn post_quantum_outputs_follow_the_legacy_outputs_in_one_index_space() -> Result
     Ok(())
 }
 
+/// The post-quantum facts a mempool entry takes are the post-quantum entries
+/// of the full fact set, in order, for every fixture transaction.
+#[test]
+fn post_quantum_transparent_facts_match_the_fact_set() -> Result<(), Box<dyn Error>> {
+    let activations = regtest_activations();
+    let mut checked = (0, 0);
+    for transaction in decoded_fixture_chain()? {
+        let fact_set = transaction.decoded.public_fact_set(None, &activations)?;
+        let facts = transaction.decoded.post_quantum_transparent_facts();
+
+        let script_output_count = transaction.oracle.script_outputs.len();
+        let numbered: Vec<_> = facts
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(position, output)| {
+                Ok(zinder_core::TransparentOutputFact {
+                    output_index: u32::try_from(script_output_count + position)?,
+                    value_zat: output.value_zat,
+                    lock: output.lock(),
+                })
+            })
+            .collect::<Result<_, Box<dyn Error>>>()?;
+        assert_eq!(
+            fact_set.transparent_outputs.get(script_output_count..),
+            Some(numbered.as_slice())
+        );
+        assert_eq!(
+            facts.spent_outpoints,
+            fact_set
+                .post_quantum_inputs
+                .iter()
+                .map(|input| input.spent_outpoint)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            facts.spent_outpoints,
+            transaction.oracle.post_quantum_inputs
+        );
+        checked.0 += facts.outputs.len();
+        checked.1 += facts.spent_outpoints.len();
+    }
+    assert_eq!(checked, (14, 8));
+    Ok(())
+}
+
 /// E7 at the facts level: the stated fee and the shared fee rule both give
 /// the node's fee.
 #[test]
