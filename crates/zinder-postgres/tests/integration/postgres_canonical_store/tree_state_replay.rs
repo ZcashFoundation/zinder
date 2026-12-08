@@ -11,7 +11,7 @@ fn commitment_block(
     parent: BlockHash,
     accumulator: &mut CommitmentTreeAccumulator,
 ) -> Result<CanonicalBuildBlock> {
-    let mut block = build_none_retention_block(height, 7, parent, None);
+    let mut block = build_none_retention_block(height, 7, parent, None)?;
     let header = &block.facts.block_header;
     let block_id = BlockId::new(header.height, header.block_hash);
     let time = block.compact_block.time();

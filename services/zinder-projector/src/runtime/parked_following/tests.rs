@@ -22,9 +22,8 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
 use zinder_core::{
     BlockHash, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    Network, TransactionComponentCounts, TransactionVersion, TransparentAddressScriptHash,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
-    encode_canonical_block_replay,
+    Network, TransactionComponentCounts, TransactionVersion, TransparentInputFact,
+    TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
 };
 use zinder_proto::v1::ingest::{
     AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
@@ -770,28 +769,22 @@ fn dense_canonical_block(
     height: u32,
     parent_hash: [u8; 32],
     block_hash: [u8; 32],
-) -> Result<CanonicalBuildBlock, zinder_core::CommitmentTreeFrontiersError> {
+) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
     let mut block = empty_canonical_block(height, parent_hash, block_hash)?;
     let outputs: Vec<TransparentOutputFact> = (0..DENSE_BLOCK_OUTPUTS)
         .map(|output_index| {
-            let mut address = [0xa0; 32];
-            address[..4].copy_from_slice(&output_index.to_le_bytes());
-            TransparentOutputFact::new(
-                output_index,
-                1_000,
-                vec![0x76, 0xa9],
-                TransparentAddressScriptHash::from_bytes(address),
-            )
+            TransparentOutputFact::script(output_index, 1_000, output_index.to_le_bytes())
         })
         .collect();
     if let Some(coinbase) = block.facts.transactions.first_mut() {
         coinbase.public_facts.version = TransactionVersion::V4;
         coinbase.public_facts.unsupported_sections = Vec::new();
-        coinbase.public_facts.counts = TransactionComponentCounts {
-            transparent_input_count: 1,
-            transparent_output_count: DENSE_BLOCK_OUTPUTS,
-            ..TransactionComponentCounts::EMPTY
-        };
+        coinbase.public_facts.counts =
+            zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
+                transparent_input_count: 1,
+                transparent_output_count: DENSE_BLOCK_OUTPUTS,
+                ..TransactionComponentCounts::EMPTY
+            });
         coinbase.transparent_inputs = vec![TransparentInputFact::new(
             0,
             TransparentOutPoint::COINBASE_SENTINEL,
@@ -800,9 +793,9 @@ fn dense_canonical_block(
     }
     block.replay_envelope = encode_canonical_block_replay(
         &block.facts,
-        CanonicalBlockReplayFormatVersion::V1,
-        CanonicalBlockFactsDigestVersion::V1,
-    );
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
     Ok(block)
 }
 

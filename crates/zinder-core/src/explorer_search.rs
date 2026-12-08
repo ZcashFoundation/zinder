@@ -23,9 +23,13 @@
 //! caller is expected to wrap the response in
 //! [`SEARCH_QUERY_MAX_BYTES`]-bounded transport limits as well.
 
-use crate::wire::decode_rpc_transaction_id_hex;
-use crate::{Network, TransparentAddressScriptHash};
-use zcash_address::unified::{Container as _, Receiver as UnifiedReceiver, Uitem};
+use crate::wire::{
+    POST_QUANTUM_RECEIVER_TYPECODE, PostQuantumLookup, PostQuantumLookupError,
+    TransparentAddressError, decode_rpc_transaction_id_hex, has_post_quantum_lookup_prefix,
+    parse_post_quantum_lookup,
+};
+use crate::{Network, TransparentLock, TransparentLockHash};
+use zcash_address::unified::{Container as _, Encoding as _, Receiver as UnifiedReceiver, Uitem};
 use zcash_address::{
     ConversionError, ParseError as ZcashAddressParseError, ToAddress, TryFromAddress, ZcashAddress,
     unified::Address as UnifiedAddressData,
@@ -71,8 +75,8 @@ pub enum SearchClassification {
         internal_bytes: [u8; 32],
     },
 
-    /// Transparent P2PKH or P2SH address that decoded against the
-    /// configured `network`.
+    /// Transparent P2PKH or P2SH address, or post-quantum lookup string,
+    /// that decoded against the configured `network`.
     TransparentAddress(TransparentAddressClassification),
 
     /// ZIP-320 TEX address. The classifier extracts the underlying P2PKH
@@ -111,18 +115,35 @@ pub enum SearchClassification {
     },
 }
 
-/// Structured transparent-address classification carried by both the
-/// transparent and TEX arms.
+/// Structured transparent-address classification carried by the
+/// transparent, TEX, and unified-receiver arms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransparentAddressClassification {
-    /// Canonical base58check form of the address.
+    /// Canonical base58check form of a script address, or the canonical
+    /// lookup string of a post-quantum key.
     pub canonical_form: String,
 
-    /// SHA-256 of the canonical scriptPubKey.
-    pub address_script_hash: TransparentAddressScriptHash,
+    /// Lock hash every transparent address read takes for this address.
+    pub lock_hash: TransparentLockHash,
 
-    /// `true` for P2PKH receivers; `false` for P2SH.
+    /// `true` for P2PKH receivers; `false` for P2SH and post-quantum keys.
     pub is_p2pkh: bool,
+
+    /// The post-quantum key a lookup string names; `None` for a script
+    /// address.
+    pub post_quantum: Option<PostQuantumLookup>,
+}
+
+impl TransparentAddressClassification {
+    /// Classifies the post-quantum key `lookup` names.
+    fn post_quantum(lookup: PostQuantumLookup) -> Self {
+        Self {
+            canonical_form: lookup.canonical().to_owned(),
+            lock_hash: lookup.lock_hash(),
+            is_p2pkh: false,
+            post_quantum: Some(lookup),
+        }
+    }
 }
 
 /// Structured TEX classification.
@@ -159,6 +180,11 @@ pub enum UnifiedAddressReceiverClassification {
     /// P2PKH or P2SH transparent receiver inside the UA. Routable for
     /// public history through the equivalent transparent-address page.
     Transparent(TransparentAddressClassification),
+
+    /// Post-quantum receiver of a `tu` address that is a post-quantum
+    /// lookup string. Routable for public history through the canonical
+    /// lookup string that names the key alone.
+    PostQuantum(TransparentAddressClassification),
 
     /// Sapling or Orchard shielded receiver. The handler routes this to
     /// `NotPubliclyIndexable` without any storage read.
@@ -220,7 +246,9 @@ pub fn classify_search_input(query: &str, network: Network) -> Vec<SearchClassif
         candidates.push(candidate);
     }
 
-    if let Some(address_classification) = classify_zcash_address(trimmed, network) {
+    if has_post_quantum_lookup_prefix(trimmed) {
+        candidates.extend(classify_post_quantum_address(trimmed, network));
+    } else if let Some(address_classification) = classify_zcash_address(trimmed, network) {
         candidates.push(address_classification);
     }
 
@@ -286,6 +314,120 @@ fn classify_zcash_address(query: &str, network: Network) -> Option<SearchClassif
                     .to_owned(),
             })
         }),
+    }
+}
+
+/// Classifies text with a `tu` prefix through the parser every address read
+/// uses, so a string the reads accept is a transparent address candidate.
+///
+/// A lookup string with an Orchard or unrecognized receiver beside its
+/// post-quantum receiver also yields the unified address with every receiver,
+/// so the shielded part is refused truthfully and an unrecognized one is
+/// reported as unknown. A valid `tu` address that is not a lookup string, such
+/// as one with a P2PKH receiver, is classified like any unified address.
+fn classify_post_quantum_address(query: &str, network: Network) -> Vec<SearchClassification> {
+    let lookup = match parse_post_quantum_lookup(query, network) {
+        Ok(lookup) => lookup,
+        Err(PostQuantumLookupError::WrongNetwork { .. }) => {
+            return vec![mismatched_network_classification(query)];
+        }
+        Err(
+            PostQuantumLookupError::TooLong { .. }
+            | PostQuantumLookupError::NotTransparentRevision2
+            | PostQuantumLookupError::NoPostQuantumReceiver
+            | PostQuantumLookupError::NotPermittedBesidePostQuantum { .. },
+        ) => return classify_zcash_address(query, network).into_iter().collect(),
+        Err(
+            error @ (PostQuantumLookupError::MixedCase
+            | PostQuantumLookupError::InvalidPadding
+            | PostQuantumLookupError::InvalidAddress { .. }
+            | PostQuantumLookupError::InvalidReceiverLength { .. }),
+        ) => {
+            return vec![SearchClassification::Unclassified {
+                hint: format!("input has a post-quantum address prefix but {error}"),
+            }];
+        }
+    };
+    let transparent = TransparentAddressClassification::post_quantum(lookup);
+    let unified = receivers_beside_post_quantum(query, &transparent).map(|receivers| {
+        SearchClassification::UnifiedAddress(UnifiedAddressClassification {
+            canonical_form: query.to_ascii_lowercase(),
+            network,
+            receivers,
+        })
+    });
+    let mut classifications = vec![SearchClassification::TransparentAddress(transparent)];
+    classifications.extend(unified);
+    classifications
+}
+
+/// Receivers of a lookup string in declared order, or `None` when the
+/// post-quantum receiver is its only one.
+///
+/// The lookup parser already accepted `query`, so its other receivers are
+/// Orchard or unrecognized ones.
+fn receivers_beside_post_quantum(
+    query: &str,
+    transparent: &TransparentAddressClassification,
+) -> Option<Vec<UnifiedAddressReceiverClassification>> {
+    let (_, _, unified) = UnifiedAddressData::decode(&query.to_ascii_lowercase()).ok()?;
+    let receivers: Vec<_> = unified
+        .items_as_parsed()
+        .iter()
+        .filter_map(|parsed_item| match parsed_item {
+            Uitem::Data(UnifiedReceiver::Unknown {
+                typecode: POST_QUANTUM_RECEIVER_TYPECODE,
+                ..
+            }) => Some(UnifiedAddressReceiverClassification::PostQuantum(
+                transparent.clone(),
+            )),
+            Uitem::Data(UnifiedReceiver::Orchard(_)) => {
+                Some(UnifiedAddressReceiverClassification::Shielded {
+                    kind: ShieldedReceiverKind::Orchard,
+                })
+            }
+            Uitem::Data(UnifiedReceiver::Unknown { typecode, .. }) => {
+                Some(UnifiedAddressReceiverClassification::Unknown {
+                    typecode: *typecode,
+                })
+            }
+            Uitem::Data(
+                UnifiedReceiver::P2pkh(_) | UnifiedReceiver::P2sh(_) | UnifiedReceiver::Sapling(_),
+            )
+            | Uitem::Metadata(_) => None,
+        })
+        .collect();
+    (receivers.len() > 1).then_some(receivers)
+}
+
+/// Returns the script lock of `address` when it is a P2PKH or P2SH address in
+/// base58check form on `network`.
+///
+/// The caller has already bounded the text and refused surrounding
+/// whitespace with [`crate::wire::transparent_address_text_kind`].
+pub(crate) fn script_address_lock(
+    address: &str,
+    network: Network,
+) -> Result<TransparentLock, TransparentAddressError> {
+    let malformed = |reason: String| TransparentAddressError::Malformed { reason };
+    let classified = ZcashAddress::try_from_encoded(address)
+        .map_err(|error| malformed(error.to_string()))?
+        .convert::<ClassifiedAddress>()
+        .map_err(|error| malformed(error.to_string()))?;
+    if !network_matches(classified.network_type(), network) {
+        return Err(TransparentAddressError::WrongNetwork { expected: network });
+    }
+    match classified {
+        ClassifiedAddress::P2pkh { hash160, .. } => {
+            Ok(TransparentLock::script(p2pkh_script_pub_key(hash160)))
+        }
+        ClassifiedAddress::P2sh { hash160, .. } => {
+            Ok(TransparentLock::script(p2sh_script_pub_key(hash160)))
+        }
+        ClassifiedAddress::Sprout { .. }
+        | ClassifiedAddress::Sapling { .. }
+        | ClassifiedAddress::Unified { .. }
+        | ClassifiedAddress::Tex { .. } => Err(TransparentAddressError::NotTransparent { network }),
     }
 }
 
@@ -374,6 +516,17 @@ impl TryFromAddress for ClassifiedAddress {
 }
 
 impl ClassifiedAddress {
+    const fn network_type(&self) -> ZcashNetworkType {
+        match self {
+            Self::Sprout { net, .. }
+            | Self::Sapling { net, .. }
+            | Self::Unified { net, .. }
+            | Self::P2pkh { net, .. }
+            | Self::P2sh { net, .. }
+            | Self::Tex { net, .. } => *net,
+        }
+    }
+
     fn into_classification(self, original: &str, network: Network) -> SearchClassification {
         match self {
             Self::Sprout { net, bytes } => {
@@ -486,10 +639,9 @@ fn transparent_classification_p2pkh(
 ) -> TransparentAddressClassification {
     TransparentAddressClassification {
         canonical_form,
-        address_script_hash: TransparentAddressScriptHash::of_script_pub_key(
-            &p2pkh_script_pub_key(hash160),
-        ),
+        lock_hash: TransparentLockHash::of_script_pub_key(&p2pkh_script_pub_key(hash160)),
         is_p2pkh: true,
+        post_quantum: None,
     }
 }
 
@@ -499,10 +651,9 @@ fn transparent_classification_p2sh(
 ) -> TransparentAddressClassification {
     TransparentAddressClassification {
         canonical_form,
-        address_script_hash: TransparentAddressScriptHash::of_script_pub_key(&p2sh_script_pub_key(
-            hash160,
-        )),
+        lock_hash: TransparentLockHash::of_script_pub_key(&p2sh_script_pub_key(hash160)),
         is_p2pkh: false,
+        post_quantum: None,
     }
 }
 

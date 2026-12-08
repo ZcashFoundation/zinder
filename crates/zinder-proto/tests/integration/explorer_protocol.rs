@@ -11,7 +11,7 @@ use zinder_proto::capabilities::{
     EXPLORER_MEMPOOL_SNAPSHOT_V1, EXPLORER_MIGRATION_COHORTS_V1,
     EXPLORER_MIGRATION_DENOMINATIONS_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
     EXPLORER_NETWORK_UPGRADE_STATUS_V1, EXPLORER_OVERVIEW_SNAPSHOT_V1,
-    EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
+    EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
 };
 use zinder_proto::v1::{explorer, wallet};
 
@@ -158,6 +158,7 @@ fn block_production_series_round_trips_coverage_header_and_coinbase() -> eyre::R
                     script_pub_key: vec![0x51],
                 }],
                 has_shielded_outputs: Some(true),
+                post_quantum_outputs: Vec::new(),
             }),
         }],
     };
@@ -335,6 +336,26 @@ fn transaction_detail_response_embeds_shared_wallet_location() -> eyre::Result<(
             .spending_transaction_id,
         "11".repeat(32)
     );
+    let post_quantum_input = &decoded.post_quantum_inputs[0];
+    assert_eq!(
+        post_quantum_input
+            .spent_outpoint
+            .as_ref()
+            .ok_or_else(|| eyre!("post-quantum input missing spent outpoint"))?
+            .output_index,
+        3
+    );
+    assert_eq!(post_quantum_input.value_zat, Some(70_000));
+    let post_quantum_output = &decoded.post_quantum_outputs[0];
+    assert_eq!(post_quantum_output.output_index, 5);
+    assert_eq!(post_quantum_output.value_zat, 66_000);
+    let lock = post_quantum_output
+        .lock
+        .as_ref()
+        .ok_or_else(|| eyre!("post-quantum output missing lock"))?;
+    assert_eq!((lock.format, lock.scheme), (0, 1));
+    assert_eq!(lock.commitment, [0x5a; 32]);
+    assert!(post_quantum_output.spent_by.is_none());
 
     Ok(())
 }
@@ -392,7 +413,66 @@ fn transaction_detail_response_fixture() -> explorer::TransactionDetailResponse 
             }),
         }],
         intrinsic_value_balances: None,
+        zip317_conventional_fee_zat: Some(15_000),
+        post_quantum_inputs: vec![explorer::PostQuantumInput {
+            input_index: 0,
+            spent_outpoint: Some(wallet::OutPoint {
+                transaction_id: "ef".repeat(32),
+                output_index: 3,
+            }),
+            value_zat: Some(70_000),
+        }],
+        post_quantum_outputs: vec![explorer::PostQuantumOutput {
+            output_index: 5,
+            value_zat: 66_000,
+            lock: Some(wallet::PostQuantumLock {
+                format: 0,
+                scheme: 1,
+                commitment: vec![0x5a; 32],
+            }),
+            spent_by: None,
+        }],
     }
+}
+
+#[test]
+fn transaction_detail_response_round_trips_both_fees() -> eyre::Result<()> {
+    let decoded = round_trip(&explorer::TransactionDetailResponse {
+        paid_fee_zat: Some(0),
+        ..transaction_detail_response_fixture()
+    })?;
+
+    assert_eq!(decoded.paid_fee_zat, Some(0));
+    assert_eq!(decoded.zip317_conventional_fee_zat, Some(15_000));
+
+    let without_fees = round_trip(&explorer::TransactionDetailResponse {
+        zip317_conventional_fee_zat: None,
+        ..transaction_detail_response_fixture()
+    })?;
+    assert_eq!(without_fees.paid_fee_zat, None);
+    assert_eq!(without_fees.zip317_conventional_fee_zat, None);
+    Ok(())
+}
+
+#[test]
+fn mempool_activity_entry_keeps_an_unknown_conventional_fee_distinct_from_zero() -> eyre::Result<()>
+{
+    let unknown = round_trip(&explorer::MempoolActivityEntry {
+        transaction_id: "ab".repeat(32),
+        zip317_conventional_fee_zat: None,
+        paid_fee_zat: Some(3_000),
+        ..Default::default()
+    })?;
+    let zero = round_trip(&explorer::MempoolActivityEntry {
+        transaction_id: "ab".repeat(32),
+        zip317_conventional_fee_zat: Some(0),
+        ..Default::default()
+    })?;
+
+    assert_eq!(unknown.zip317_conventional_fee_zat, None);
+    assert_eq!(unknown.paid_fee_zat, Some(3_000));
+    assert_eq!(zero.zip317_conventional_fee_zat, Some(0));
+    Ok(())
 }
 
 /// A missing canonical fact artifact remains absent from a block row.
@@ -493,6 +573,8 @@ fn block_transactions_response_fixture() -> explorer::BlockTransactionsResponse 
                     value_zat: Some(55_000),
                     script_pub_key: Some(vec![0x52]),
                 }],
+                post_quantum_outputs: Vec::new(),
+                post_quantum_inputs: Vec::new(),
             },
             explorer::BlockTransaction {
                 transaction_index: 1,
@@ -500,6 +582,8 @@ fn block_transactions_response_fixture() -> explorer::BlockTransactionsResponse 
                 public_facts: None,
                 transparent_outputs: Vec::new(),
                 transparent_inputs: Vec::new(),
+                post_quantum_outputs: Vec::new(),
+                post_quantum_inputs: Vec::new(),
             },
         ],
         final_note_commitment_roots: None,
@@ -561,6 +645,43 @@ fn mempool_activity_entry_round_trips_component_counts_and_transparent_total() -
 }
 
 #[test]
+fn logical_actions_round_trip_apart_from_component_counts() -> eyre::Result<()> {
+    // One multisig input larger than 150 bytes counts as two logical actions,
+    // which the component counts alone cannot show.
+    let counts = explorer::TransactionComponentCounts {
+        transparent_input_count: 1,
+        transparent_output_count: 1,
+        ..Default::default()
+    };
+    let entry = round_trip(&explorer::MempoolActivityEntry {
+        component_counts: Some(counts),
+        logical_actions: 2,
+        ..Default::default()
+    })?;
+    assert_eq!(
+        (entry.component_counts, entry.logical_actions),
+        (Some(counts), 2)
+    );
+
+    let recent = round_trip(&explorer::RecentTransactionEntry {
+        component_counts: Some(counts),
+        logical_actions: 2,
+        ..Default::default()
+    })?;
+    assert_eq!(
+        (recent.component_counts, recent.logical_actions),
+        (Some(counts), 2)
+    );
+
+    let fees = round_trip(&explorer::TransactionFeesRecord {
+        logical_actions: 2,
+        ..Default::default()
+    })?;
+    assert_eq!(fees.logical_actions, 2);
+    Ok(())
+}
+
+#[test]
 fn mempool_snapshot_round_trips_one_summary_and_page() -> eyre::Result<()> {
     let response = explorer::MempoolSnapshotResponse {
         freshness: Some(explorer::ExplorerFreshness {
@@ -574,10 +695,16 @@ fn mempool_snapshot_round_trips_one_summary_and_page() -> eyre::Result<()> {
                 shape: explorer::PrivacyShape::ShieldedOnly as i32,
                 count: 2,
             }],
-            version_distribution: vec![explorer::TransactionVersionCount {
-                kind: explorer::TransactionVersionKind::V6 as i32,
-                count: 2,
-            }],
+            version_distribution: vec![
+                explorer::TransactionVersionCount {
+                    kind: explorer::TransactionVersionKind::V6 as i32,
+                    count: 1,
+                },
+                explorer::TransactionVersionCount {
+                    kind: explorer::TransactionVersionKind::V7 as i32,
+                    count: 1,
+                },
+            ],
             oldest_entry_age_millis: 200,
             newest_entry_age_millis: 10,
         }),
@@ -595,6 +722,17 @@ fn mempool_snapshot_round_trips_one_summary_and_page() -> eyre::Result<()> {
     assert_eq!(summary.transaction_count, 2);
     assert_eq!(summary.total_size_bytes, 4_096);
     assert_eq!(summary.privacy_shape_distribution[0].count, 2);
+    assert_eq!(
+        summary
+            .version_distribution
+            .iter()
+            .map(explorer::TransactionVersionCount::kind)
+            .collect::<Vec<_>>(),
+        [
+            explorer::TransactionVersionKind::V6,
+            explorer::TransactionVersionKind::V7
+        ]
+    );
     assert_eq!(decoded.entries.len(), 1);
     assert_eq!(decoded.next_cursor, vec![0xAA; 12]);
     Ok(())
@@ -683,7 +821,7 @@ fn transparent_address_deltas_entry_round_trips_signed_values() -> eyre::Result<
 fn transparent_address_deltas_response_carries_freshness_and_cursor() -> eyre::Result<()> {
     let response = explorer::TransparentAddressDeltasResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1.to_owned(),
+            capability_version: EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2.to_owned(),
             ..Default::default()
         }),
         entries: vec![explorer::TransparentAddressDeltasEntry::default()],
@@ -698,7 +836,7 @@ fn transparent_address_deltas_response_carries_freshness_and_cursor() -> eyre::R
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
             .capability_version,
-        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1
+        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2
     );
     Ok(())
 }
@@ -923,6 +1061,86 @@ fn network_upgrade_status_response_round_trips_entries_and_active_pointer() -> e
             .capability_version,
         EXPLORER_NETWORK_UPGRADE_STATUS_V1
     );
+    Ok(())
+}
+
+#[test]
+fn search_candidates_round_trip_a_post_quantum_key() -> eyre::Result<()> {
+    let post_quantum = explorer::TransparentAddressMatch {
+        canonical_form: "turegtest1example".to_owned(),
+        lock_hash: vec![0x5a; 32],
+        is_p2pkh: false,
+        post_quantum: Some(wallet::PostQuantumLock {
+            format: 0,
+            scheme: 1,
+            commitment: vec![0x33; 32],
+        }),
+    };
+    let response = explorer::SearchResponse {
+        freshness: None,
+        candidates: vec![
+            explorer::SearchCandidate {
+                r#match: Some(explorer::search_candidate::Match::TransparentAddress(
+                    post_quantum.clone(),
+                )),
+                confidence: 1.0,
+            },
+            explorer::SearchCandidate {
+                r#match: Some(explorer::search_candidate::Match::UnifiedAddress(
+                    explorer::UnifiedAddressMatch {
+                        canonical_form: "turegtest1withorchard".to_owned(),
+                        network: "zcash-regtest".to_owned(),
+                        receivers: vec![explorer::UnifiedAddressReceiver {
+                            kind: explorer::UnifiedAddressReceiverKind::PostQuantum as i32,
+                            body: Some(explorer::unified_address_receiver::Body::Transparent(
+                                post_quantum,
+                            )),
+                        }],
+                    },
+                )),
+                confidence: 1.0,
+            },
+        ],
+    };
+    assert_eq!(round_trip(&response)?, response);
+    assert_eq!(
+        explorer::UnifiedAddressReceiverKind::PostQuantum.as_str_name(),
+        "UNIFIED_ADDRESS_RECEIVER_KIND_POST_QUANTUM"
+    );
+    Ok(())
+}
+
+#[test]
+fn displaced_blocks_round_trip_post_quantum_coinbase_outputs() -> eyre::Result<()> {
+    let post_quantum_output = explorer::DisplacedBlockPostQuantumCoinbaseOutput {
+        output_index: 1,
+        value_zat: 9_000,
+        lock: Some(wallet::PostQuantumLock {
+            format: 0,
+            scheme: 1,
+            commitment: vec![0x5a; 32],
+        }),
+    };
+    let script_output = explorer::DisplacedBlockCoinbaseOutput {
+        output_index: 0,
+        value_zat: 1_000,
+        script_pub_key: vec![0x51],
+    };
+    let entry = explorer::DisplacedBlockHistoryEntry {
+        block: Some(explorer::DisplacedBlockSummary {
+            block_height: 7,
+            coinbase_outputs: vec![script_output.clone()],
+            post_quantum_coinbase_outputs: vec![post_quantum_output.clone()],
+            ..Default::default()
+        }),
+        current_canonical_block: Some(explorer::DisplacedBlockCanonicalCounterpart {
+            block_height: 7,
+            coinbase_outputs: vec![script_output],
+            post_quantum_coinbase_outputs: vec![post_quantum_output],
+            ..Default::default()
+        }),
+    };
+    assert_eq!(round_trip(&entry)?, entry);
     Ok(())
 }
 

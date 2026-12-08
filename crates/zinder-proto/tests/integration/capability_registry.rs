@@ -9,7 +9,7 @@ use zinder_proto::capabilities::{
     AdvertisePolicy, CAPABILITIES, CapabilitySurface, EXPLORER_MEMPOOL_EVENT_COUNTS_V1,
     EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
     EXPLORER_VALUE_POOL_SUMMARY_V1, ExplorerReadiness, WALLET_READ_FULL_BLOCK_AT_V1,
-    WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_TRANSACTION_BY_ID_V2,
+    WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_TRANSACTION_BY_ID_V3,
     WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2, capabilities_for_surface,
 };
 
@@ -67,7 +67,7 @@ fn wallet_registry_records_requirements_without_resolving_runtime_support() {
         Some(AdvertisePolicy::RequiresTransactionBodies)
     );
     assert_eq!(
-        wallet_policy(WALLET_READ_TRANSACTION_BY_ID_V2),
+        wallet_policy(WALLET_READ_TRANSACTION_BY_ID_V3),
         Some(AdvertisePolicy::AlwaysOn)
     );
 }
@@ -153,7 +153,11 @@ fn explorer_value_pool_and_mempool_count_policies_require_runtime_support() {
 ///
 /// The strings stay out of the registry so no runtime can advertise them again
 /// by accident. ADR-0017 records the transparent ones, retired because no
-/// packaged consumer owned them, with the old-to-new mapping.
+/// packaged consumer owned them, with the old-to-new mapping. Those retired at
+/// contract revision 18 key a transparent coin by its untagged script hash and
+/// know no post-quantum key: the address reads, rankings, activity, deltas,
+/// and search, and every message that carries a mempool entry, which can now
+/// be opaque, or a spending input's index.
 const RETIRED_CAPABILITIES: &[&str] = &[
     "wallet.read.transparent_outputs_by_outpoint_v1",
     "wallet.read.transparent_spends_by_outpoint_v1",
@@ -169,15 +173,31 @@ const RETIRED_CAPABILITIES: &[&str] = &[
     "ingest.control.transparent_mempool_outputs_by_address_v1",
     "ingest.control.transparent_mempool_spends_by_outpoint_v1",
     "ingest.control.transparent_mempool_outputs_by_outpoint_v1",
+    "wallet.read.transaction_by_id_v2",
+    "wallet.snapshot.mempool_v3",
+    "wallet.events.mempool_v2",
+    "ingest.control.mempool_snapshot_v3",
+    "ingest.control.mempool_transaction_v2",
+    "ingest.control.mempool_events_v2",
+    "wallet.address.transparent_balances_v1",
+    "wallet.address.transparent_batch_unspent_outputs_v1",
+    "wallet.address.transparent_unspent_outputs_v1",
+    "wallet.address.transparent_history_v1",
+    "wallet.read.transparent_outpoint_spend_status_v1",
+    "explorer.transparent_address.ranking_v1",
+    "explorer.transparent_address.activity_v2",
+    "explorer.transparent_address.deltas_v1",
+    "explorer.transaction.detail_v4",
+    "explorer.search_v1",
 ];
 
 #[test]
-fn retired_transparent_capabilities_stay_out_of_the_registry() {
+fn retired_capabilities_stay_out_of_the_registry() {
     let registered: BTreeSet<&str> = CAPABILITIES.iter().map(|spec| spec.string).collect();
     for retired in RETIRED_CAPABILITIES {
         assert!(
             !registered.contains(retired),
-            "{retired} has no packaged consumer and must not be registered"
+            "{retired} is retired and must not be registered"
         );
     }
 }

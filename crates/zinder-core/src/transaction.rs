@@ -300,8 +300,14 @@ pub struct TransactionFactsArtifact {
     pub public_facts: TransactionPublicFacts,
     /// Ordered transparent inputs observed in the transaction.
     pub transparent_inputs: Vec<TransparentInputFact>,
-    /// Ordered transparent outputs observed in the transaction.
+    /// Ordered transparent outputs observed in the transaction, script and
+    /// post-quantum outputs alike.
     pub transparent_outputs: Vec<TransparentOutputFact>,
+    /// Ordered post-quantum inputs of a version 7 transaction.
+    ///
+    /// Each `input_index` is the position among the post-quantum inputs.
+    /// Empty for earlier transaction versions.
+    pub post_quantum_inputs: Vec<TransparentInputFact>,
 }
 
 impl TransactionFactsArtifact {
@@ -313,7 +319,18 @@ impl TransactionFactsArtifact {
             public_facts,
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
         }
+    }
+
+    /// Attaches the post-quantum inputs of a version 7 transaction.
+    #[must_use]
+    pub fn with_post_quantum_inputs(
+        mut self,
+        post_quantum_inputs: Vec<TransparentInputFact>,
+    ) -> Self {
+        self.post_quantum_inputs = post_quantum_inputs;
+        self
     }
 
     /// Attaches the transaction-local transparent facts parsed by ingest.
@@ -361,6 +378,31 @@ impl TransactionIntrinsicValueBalances {
             sapling_zat,
             orchard_zat,
             ironwood_zat,
+        }
+    }
+}
+
+/// Value a version 7 coinbase transaction deposits into one lockbox
+/// ([ZIP-248](https://zips.z.cash/zip-0248) coinbase bundle).
+///
+/// A lockbox holds value outside every spendable pool until a later
+/// consensus rule disburses it. Lockbox `0` is the NU6 deferred development
+/// fund pool.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LockboxDeposit {
+    /// Lockbox the value enters.
+    pub lockbox_id: u32,
+    /// Deposited value in zatoshis.
+    pub amount_zat: u64,
+}
+
+impl LockboxDeposit {
+    /// Creates a lockbox deposit.
+    #[must_use]
+    pub const fn new(lockbox_id: u32, amount_zat: u64) -> Self {
+        Self {
+            lockbox_id,
+            amount_zat,
         }
     }
 }

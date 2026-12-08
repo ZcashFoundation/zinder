@@ -145,7 +145,7 @@ async fn check_replica_admission(
             "SELECT pg_snapshot_xmin(pg_current_snapshot()) < $1::text::xid8",
             &[&opening_xmax],
         ).await?.get(0);
-        eyre::ensure!(xmin_held_back, "the unrelated transaction must hold back the old xmin gate");
+        eyre::ensure!(xmin_held_back, "the unrelated transaction must hold back the snapshot xmin");
 
         backend.send_replace(standby_addr);
         eyre::ensure!(

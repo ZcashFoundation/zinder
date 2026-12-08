@@ -1,14 +1,8 @@
 //! Node-sourced block values.
 
-use std::io::Cursor;
+use zinder_core::{BlockHash, BlockHeader, BlockHeight, Network};
 
-use zebra_chain::{
-    block::{Header as ZebraBlockHeader, merkle::Root as ZebraMerkleRoot},
-    serialization::ZcashDeserialize,
-};
-use zinder_core::{BlockHash, BlockHeader, BlockHeight, BlockId, Network};
-
-use crate::SourceError;
+use crate::{SourceError, decode::decode_block_header};
 
 /// Source block metadata observed before artifact construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,9 +50,7 @@ impl SourceBlockHeader {
 /// bytes.
 ///
 /// Returns the block-header read-model shape consumed by the wallet data
-/// plane. The typed `BlockHeader` is the public boundary; this
-/// function is the one place where Zebra's block-header structure is
-/// translated into Zinder vocabulary.
+/// plane, decoded by [`decode_block_header`].
 ///
 /// Only the header prefix is parsed: the full transaction list following
 /// the header is not deserialized. Hot-path callers (`transaction()`
@@ -68,31 +60,12 @@ pub fn block_header_from_raw_block_bytes(
     height: BlockHeight,
     raw_block_bytes: &[u8],
 ) -> Result<BlockHeader, SourceError> {
-    let mut cursor = Cursor::new(raw_block_bytes);
-    let header = ZebraBlockHeader::zcash_deserialize(&mut cursor).map_err(|source| {
+    let header = decode_block_header(raw_block_bytes).map_err(|source| {
         SourceError::RawBlockParseFailed {
             reason: source.to_string(),
         }
     })?;
-    let block_id = BlockId::new(height, BlockHash::from_bytes(header.hash().0));
-    let previous_block_hash = BlockHash::from_bytes(header.previous_block_hash.0);
-    let ZebraMerkleRoot(merkle_root_hash) = header.merkle_root;
-    let commitment_bytes = *header.commitment_bytes;
-    let block_time = header.time.timestamp();
-    let bits = u32::from_be_bytes(header.difficulty_threshold.bytes_in_display_order());
-    let nonce = *header.nonce;
-    let version = header.version;
-
-    Ok(BlockHeader::new(
-        block_id,
-        previous_block_hash,
-        merkle_root_hash,
-        commitment_bytes,
-        block_time,
-        bits,
-        nonce,
-        version,
-    ))
+    Ok(header.block_header(height))
 }
 
 /// Block data observed from an upstream node before canonical artifact construction.

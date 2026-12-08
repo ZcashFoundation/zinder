@@ -221,11 +221,11 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::scan_compact_nullifiers",
         ),
         (
-            WALLET_ADDRESS_TRANSPARENT_BALANCES_V1,
+            WALLET_ADDRESS_TRANSPARENT_BALANCES_V2,
             "ChainIndex::transparent_address_balances",
         ),
         (
-            WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
+            WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
             "ChainIndex::transparent_addresses_unspent_outputs",
         ),
         (
@@ -278,7 +278,7 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::subtree_roots_in_range",
         ),
         (
-            WALLET_READ_TRANSACTION_BY_ID_V2,
+            WALLET_READ_TRANSACTION_BY_ID_V3,
             "ChainIndex::transaction_by_id",
         ),
         (
@@ -303,18 +303,18 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::broadcast_transaction",
         ),
         (WALLET_EVENTS_CHAIN_V1, "ChainIndex::chain_events"),
-        (WALLET_SNAPSHOT_MEMPOOL_V3, "ChainIndex::mempool_snapshot"),
-        (WALLET_EVENTS_MEMPOOL_V2, "ChainIndex::mempool_events"),
+        (WALLET_SNAPSHOT_MEMPOOL_V4, "ChainIndex::mempool_snapshot"),
+        (WALLET_EVENTS_MEMPOOL_V3, "ChainIndex::mempool_events"),
         (
-            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
             "ChainIndex::transparent_address_unspent_outputs",
         ),
         (
-            WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
+            WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
             "ChainIndex::transparent_address_tx_ids_in_range",
         ),
         (
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
+            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
             "ChainIndex::transparent_outpoint_spend_status",
         ),
     ];

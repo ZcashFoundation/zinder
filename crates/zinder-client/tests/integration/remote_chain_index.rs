@@ -30,8 +30,8 @@ use zinder_client::{
     BlockHeight, BlockHeightRange, BlockId, Capability, CapabilityDescriptor, ChainEvent,
     ChainIndex, ConsensusBranchId, EventStreamStart, IndexerError,
     MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, Network, NetworkUpgradeActivation, OwnedChainSnapshot,
-    RemoteChainIndex, RemoteOpenOptions, RetryPolicy, TransactionId, TransparentAddressScriptHash,
-    TransparentAddressTxIdsQuery, TransparentOutPoint, TransparentOutpointSpendStatus,
+    RemoteChainIndex, RemoteOpenOptions, RetryPolicy, TransactionId, TransparentAddressTxIdsQuery,
+    TransparentInputKind, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
     TransparentUnspentOutput,
 };
 use zinder_core::TransparentSpendFact;
@@ -250,7 +250,7 @@ async fn remote_chain_index_returns_typed_network_upgrade_activations() -> eyre:
 async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resumable()
 -> eyre::Result<()> {
     let activations = Arc::new(sample_regtest_upgrade_activations());
-    let address_script_hash = TransparentAddressScriptHash::from_bytes([0x51; 32]);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&[0x51]);
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
     let indexed_blocks = chain_fixture.blocks().to_vec();
     let chain_fixture =
@@ -259,7 +259,6 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
             .enumerate()
             .fold(chain_fixture, |chain, (tx_index, block)| {
                 chain.with_address_output_index(TransparentUnspentOutput::new(
-                    address_script_hash,
                     vec![0x51],
                     TransparentOutPoint::new(
                         TransactionId::from_bytes(
@@ -306,7 +305,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
     assert!(!server_info.supports(Capability::Broadcast));
     let snapshot = OwnedChainSnapshot::capture(Arc::clone(&chain_index)).await?;
     let mut unspent_outputs = snapshot
-        .transparent_address_unspent_outputs(address_script_hash, BlockHeight::new(0))
+        .transparent_address_unspent_outputs(lock_hash, BlockHeight::new(0))
         .await?;
     let mut unspent_count = 0;
     while let Some(output) = unspent_outputs.next().await {
@@ -318,7 +317,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
 
     let mut first_page = snapshot
         .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
-            address_script_hash,
+            lock_hash,
             start_height: BlockHeight::new(0),
             end_height: BlockHeight::new(3),
             max_entries: Some(NonZeroU32::new(2).ok_or_else(|| eyre!("two is non-zero"))?),
@@ -348,7 +347,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
 
     let mut second_page = snapshot
         .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
-            address_script_hash,
+            lock_hash,
             start_height: BlockHeight::new(0),
             end_height: BlockHeight::new(3),
             max_entries: Some(NonZeroU32::new(2).ok_or_else(|| eyre!("two is non-zero"))?),
@@ -367,7 +366,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
 
     let mut empty_page = snapshot
         .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
-            address_script_hash: TransparentAddressScriptHash::from_bytes([0x52; 32]),
+            lock_hash: TransparentLockHash::from_bytes([0x52; 32]),
             start_height: BlockHeight::new(0),
             end_height: BlockHeight::new(3),
             max_entries: None,
@@ -379,7 +378,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
 
     let mut expired_page = chain_index
         .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
-            address_script_hash,
+            lock_hash,
             start_height: BlockHeight::new(0),
             end_height: BlockHeight::new(3),
             max_entries: None,
@@ -416,7 +415,7 @@ async fn outpoint_spend_status_splits_large_batches_at_one_snapshot_epoch() -> e
         .block_at(BlockHeight::new(2))
         .cloned()
         .ok_or_else(|| eyre!("fixture must contain height 2"))?;
-    let address_script_hash = TransparentAddressScriptHash::from_bytes([0x61; 32]);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&[0x61]);
     let creator = TransactionId::from_bytes([0x62; 32]);
     let spender = TransactionId::from_bytes([0x63; 32]);
     let unspent = TransparentOutPoint::new(creator, 0);
@@ -425,7 +424,6 @@ async fn outpoint_spend_status_splits_large_batches_at_one_snapshot_epoch() -> e
         .into_iter()
         .fold(chain_fixture, |chain, outpoint| {
             chain.with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
                 vec![0x61],
                 outpoint,
                 5_000,
@@ -441,7 +439,7 @@ async fn outpoint_spend_status_splits_large_batches_at_one_snapshot_epoch() -> e
             block_two.height,
             block_two.hash,
             5_000,
-            address_script_hash,
+            lock_hash,
             block_one.height,
             block_one.hash,
         ));
@@ -481,6 +479,7 @@ async fn outpoint_spend_status_splits_large_batches_at_one_snapshot_epoch() -> e
     let snapshot = OwnedChainSnapshot::capture(Arc::clone(&chain_index)).await?;
     let spent_by = TransparentOutpointSpendStatus::SpentBy {
         transaction_id: spender,
+        input_kind: TransparentInputKind::Script,
         input_index: 0,
         block: BlockId::new(block_two.height, block_two.hash),
     };
@@ -1292,7 +1291,7 @@ async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()>
         BlockHeight::new(1),
         BlockHeight::new(zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get() + 1),
     );
-    let address = TransparentAddressScriptHash::from_bytes([0x51; 32]);
+    let address = TransparentLockHash::from_bytes([0x51; 32]);
     let failures = [
         (
             index.scan_compact_blocks(descending.clone()).await.err(),
@@ -2183,47 +2182,48 @@ impl UnspentStreamFailure {
     fn script(
         self,
         epoch: zinder_client::ChainEpoch,
-        address: TransparentAddressScriptHash,
+        script_pub_key: &[u8],
     ) -> Vec<Result<wallet::TransparentUnspentOutputsChunk, Status>> {
         use wallet::transparent_unspent_outputs_chunk::Body;
 
         let header = wallet::TransparentUnspentOutputsChunk {
             body: Some(Body::Header(zinder_store::chain_view_message(epoch))),
         };
-        let output = |address: TransparentAddressScriptHash, height| {
-            wallet::TransparentUnspentOutputsChunk {
-                body: Some(Body::Item(wallet::TransparentUnspentOutput {
-                    address_script_hash: address.as_bytes().to_vec(),
-                    value_zat: 1000,
-                    block_height: height,
-                    block_hash: zinder_core::wire::encode_rpc_block_hash_hex(
-                        epoch.visible_tip_hash,
+        let output = |script_pub_key: Vec<u8>, height| wallet::TransparentUnspentOutputsChunk {
+            body: Some(Body::Item(wallet::TransparentUnspentOutput {
+                lock_hash: TransparentLockHash::of_script_pub_key(&script_pub_key)
+                    .as_bytes()
+                    .to_vec(),
+                value_zat: 1000,
+                block_height: height,
+                block_hash: zinder_core::wire::encode_rpc_block_hash_hex(epoch.visible_tip_hash),
+                outpoint: Some(wallet::OutPoint {
+                    transaction_id: zinder_core::wire::encode_rpc_transaction_id_hex(
+                        TransactionId::from_bytes([0x33; 32]),
                     ),
-                    outpoint: Some(wallet::OutPoint {
-                        transaction_id: zinder_core::wire::encode_rpc_transaction_id_hex(
-                            TransactionId::from_bytes([0x33; 32]),
-                        ),
-                        output_index: 0,
-                    }),
-                    script_pub_key: vec![0x51],
-                })),
-            }
+                    output_index: 0,
+                }),
+                lock: Some(wallet::transparent_unspent_output::Lock::ScriptPubKey(
+                    script_pub_key,
+                )),
+            })),
         };
-        let good_output = || Ok(output(address, 2));
+        let good_output = || Ok(output(script_pub_key.to_vec(), 2));
         match self {
             Self::MissingHeader => Vec::new(),
             Self::DuplicateHeader => vec![Ok(header.clone()), Ok(header), good_output()],
             Self::ItemBeforeHeader => vec![good_output(), Ok(header), good_output()],
-            Self::ForeignAddress => vec![
+            Self::ForeignAddress => vec![Ok(header), Ok(output(vec![0x99], 2)), good_output()],
+            Self::BeforeFloor => vec![
                 Ok(header),
-                Ok(output(
-                    TransparentAddressScriptHash::from_bytes([0x99; 32]),
-                    2,
-                )),
+                Ok(output(script_pub_key.to_vec(), 1)),
                 good_output(),
             ],
-            Self::BeforeFloor => vec![Ok(header), Ok(output(address, 1)), good_output()],
-            Self::AboveTip => vec![Ok(header), Ok(output(address, 3)), good_output()],
+            Self::AboveTip => vec![
+                Ok(header),
+                Ok(output(script_pub_key.to_vec(), 3)),
+                good_output(),
+            ],
             Self::Transport => vec![
                 Ok(header),
                 good_output(),
@@ -2282,7 +2282,8 @@ async fn public_unspent_streams_emit_each_failure_once() -> eyre::Result<()> {
         .extend_blocks(2)
         .chain_epoch(zinder_client::ChainEpochId::new(7))
         .ok_or_else(|| eyre!("missing fixture epoch"))?;
-    let address = TransparentAddressScriptHash::from_bytes([0x51; 32]);
+    // `UnspentStreamFailure::script` pays the valid outputs to script `0x51`.
+    let address = TransparentLockHash::of_script_pub_key(&[0x51]);
     for batch in [false, true] {
         for failure in [
             UnspentStreamFailure::MissingHeader,
@@ -2304,7 +2305,7 @@ async fn public_unspent_streams_emit_each_failure_once() -> eyre::Result<()> {
                     .await
                     .ok_or_else(|| eyre!("missing valid output"))??;
                 assert_eq!(output.chain_epoch, epoch);
-                assert_eq!(output.output.address_script_hash, address);
+                assert_eq!(output.output.lock_hash(), address);
                 assert_eq!(output.output.block_height, BlockHeight::new(2));
             }
             let error = stream
@@ -2328,13 +2329,13 @@ async fn open_scripted_unspent_stream(
     batch: bool,
     failure: UnspentStreamFailure,
     epoch: zinder_client::ChainEpoch,
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
 ) -> eyre::Result<zinder_client::TransparentAddressUnspentOutputsStream> {
     let revision = WalletRevision::WithCapabilities(
         zinder_proto::CONTRACT_REVISION,
-        &[zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1],
+        &[zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2],
     );
-    let script = failure.script(epoch, address);
+    let script = failure.script(epoch, &[0x51]);
     let endpoint = if batch {
         spawn_scripted_wallet_stream::<wallet::TransparentAddressesUnspentOutputsRequest, _>(
             "/zinder.v1.wallet.WalletQuery/TransparentAddressesUnspentOutputs",
@@ -2364,7 +2365,7 @@ async fn open_scripted_unspent_stream(
         index
             .transparent_address_unspent_outputs(
                 zinder_client::TransparentAddressUnspentOutputsQuery {
-                    address_script_hash: address,
+                    lock_hash: address,
                     start_height,
                     at_epoch_id,
                 },

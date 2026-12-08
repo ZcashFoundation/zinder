@@ -327,7 +327,7 @@ pub struct RocksDbCanonicalStore {
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     pub(super) cursor_auth_key: [u8; 32],
     pub(super) ready_evidence: CanonicalStoreReadyEvidence,
-    construction_tree_state_checkpoint_policy: Option<ConstructionTreeStateCheckpointPolicy>,
+    construction_tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
     pub(super) stored_set: super::CanonicalStoredSet,
     /// Serializes retained-event, projection-lease, and mempool-log lifecycle changes.
     ///
@@ -1090,12 +1090,10 @@ impl RocksDbCanonicalStore {
     }
 
     /// Returns the policy recorded in the authenticated construction manifest.
-    ///
-    /// A legacy manifest without this record returns `None`.
     #[must_use]
     pub const fn construction_tree_state_checkpoint_policy(
         &self,
-    ) -> Option<ConstructionTreeStateCheckpointPolicy> {
+    ) -> ConstructionTreeStateCheckpointPolicy {
         self.construction_tree_state_checkpoint_policy
     }
 
@@ -2150,7 +2148,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("schema version 7 does not equal required version 2"),
+                    .contains("schema version 7 does not equal required version 3"),
                 "{retention}: {error}"
             );
             assert_eq!(read_control(&path)?, control, "{retention}");
@@ -2258,7 +2256,7 @@ mod tests {
     #[test]
     fn contract_identity_and_schema_are_exact() {
         assert_eq!(CANONICAL_STORE_IDENTITY, "canonical");
-        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 2);
+        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 3);
     }
 
     fn read_control(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

@@ -339,21 +339,29 @@ impl WalletStoreControlRecord {
                 encoded: u64::from(network_id),
             }
         })?;
-        decoder.require_u16(
-            "required canonical store schema version",
-            REQUIRED_CANONICAL_STORE_SCHEMA_VERSION,
+        let canonical_store_schema = decoder.read_u16()?;
+        require_canonical_contract(
+            "store schema",
+            u64::from(canonical_store_schema),
+            u64::from(REQUIRED_CANONICAL_STORE_SCHEMA_VERSION),
         )?;
-        decoder.require_u32(
-            "required canonical replay format version",
-            REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
+        let canonical_replay_format = decoder.read_u32()?;
+        require_canonical_contract(
+            "replay format",
+            u64::from(canonical_replay_format),
+            u64::from(REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION),
         )?;
-        decoder.require_u16(
-            "required canonical facts digest version",
-            REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
+        let canonical_facts_digest = decoder.read_u16()?;
+        require_canonical_contract(
+            "facts digest",
+            u64::from(canonical_facts_digest),
+            u64::from(REQUIRED_CANONICAL_FACTS_DIGEST_VERSION),
         )?;
-        decoder.require_u16(
-            "required canonical sequence digest version",
-            REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
+        let canonical_sequence_digest = decoder.read_u16()?;
+        require_canonical_contract(
+            "sequence digest",
+            u64::from(canonical_sequence_digest),
+            u64::from(REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION),
         )?;
         let supported_reorg_depth = decoder.read_u32()?;
         let writer_generation = decoder.read_u64()?;
@@ -546,21 +554,6 @@ impl<'a> WalletControlDecoder<'a> {
         Ok(())
     }
 
-    fn require_u32(
-        &mut self,
-        field: &'static str,
-        expected: u32,
-    ) -> Result<(), WalletProjectionContractError> {
-        let encoded = self.read_u32()?;
-        if encoded != expected {
-            return Err(WalletProjectionContractError::UnsupportedEncodedValue {
-                field,
-                encoded: u64::from(encoded),
-            });
-        }
-        Ok(())
-    }
-
     fn read_u8(&mut self) -> Result<u8, WalletProjectionContractError> {
         Ok(self.read_array::<1>()?[0])
     }
@@ -612,6 +605,23 @@ impl<'a> WalletControlDecoder<'a> {
         }
         Ok(())
     }
+}
+
+/// Refuses a wallet store built against a canonical contract version other
+/// than the one canonical stores carry, which this release requires.
+const fn require_canonical_contract(
+    contract: &'static str,
+    recorded: u64,
+    canonical: u64,
+) -> Result<(), WalletProjectionContractError> {
+    if recorded != canonical {
+        return Err(WalletProjectionContractError::CanonicalContractMismatch {
+            contract,
+            recorded,
+            canonical,
+        });
+    }
+    Ok(())
 }
 
 fn encode_source_position(source_position: &WalletProjectionSourcePosition, bytes: &mut Vec<u8>) {
@@ -738,7 +748,7 @@ fn validate_row_evidence(
     if row_counts.transparent_unspent_output_count != utxo_summary.utxo_count {
         return Err(WalletProjectionContractError::ReadyUtxoCountMismatch);
     }
-    if utxo_summary.commitment.scheme() != UtxoSetCommitmentScheme::LtHash16ChaCha12 {
+    if utxo_summary.commitment.scheme() != UtxoSetCommitmentScheme::LtHash16ChaCha12Locks {
         return Err(WalletProjectionContractError::ReadyUtxoCommitmentSchemeMismatch);
     }
     Ok(())
@@ -766,7 +776,7 @@ mod tests {
         );
         for index in 0..block_count {
             let digest = CanonicalBlockFactsDigest::from_reference_encoding(
-                CanonicalBlockFactsDigestVersion::V1,
+                CanonicalBlockFactsDigestVersion::CURRENT,
                 &index.to_be_bytes(),
             );
             assert!(builder.try_append(digest).is_ok());
@@ -832,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn building_control_has_exact_version_four_bytes() {
+    fn building_control_has_exact_current_version_bytes() {
         let control = sample_control(WalletProjectionBuildState::Building(
             WalletProjectionBuildPlan::new(sample_source_position(0x0a0b_0c0d).tip),
         ));
@@ -843,12 +853,12 @@ mod tests {
             hex::encode(&encoded),
             concat!(
                 "77616c6c6574",
+                "0005",
                 "0004",
-                "0003",
                 "00000003",
+                "0003",
+                "00000002",
                 "0002",
-                "00000001",
-                "0001",
                 "0001",
                 "00000064",
                 "0102030405060708",
@@ -968,7 +978,10 @@ mod tests {
             .unwrap_or_else(|error| unreachable!("valid building control: {error}"));
 
         let schema_offset = WALLET_PROJECTION_STORE_IDENTITY.len();
-        for unsupported_schema in [3_u16, 5_u16] {
+        for unsupported_schema in [
+            WALLET_PROJECTION_SCHEMA_VERSION - 1,
+            WALLET_PROJECTION_SCHEMA_VERSION + 1,
+        ] {
             let mut wrong_schema = encoded.clone();
             wrong_schema[schema_offset..schema_offset + 2]
                 .copy_from_slice(&unsupported_schema.to_be_bytes());
@@ -984,7 +997,7 @@ mod tests {
         }
 
         let encoding_offset = schema_offset + 2;
-        for unsupported_encoding in [2_u16, 4_u16] {
+        for unsupported_encoding in [3_u16, 5_u16] {
             let mut wrong_encoding = encoded.clone();
             wrong_encoding[encoding_offset..encoding_offset + 2]
                 .copy_from_slice(&unsupported_encoding.to_be_bytes());
@@ -996,6 +1009,31 @@ mod tests {
                 })
             );
         }
+
+        // Earlier releases recorded replay format 1 and facts digest 1.
+        let replay_offset = encoding_offset + 2 + 4 + 2;
+        let mut earlier_replay = encoded.clone();
+        earlier_replay[replay_offset..replay_offset + 4].copy_from_slice(&1_u32.to_be_bytes());
+        assert_eq!(
+            WalletStoreControlRecord::decode(&earlier_replay),
+            Err(WalletProjectionContractError::CanonicalContractMismatch {
+                contract: "replay format",
+                recorded: 1,
+                canonical: 2,
+            })
+        );
+        let facts_digest_offset = replay_offset + 4;
+        let mut earlier_facts_digest = encoded.clone();
+        earlier_facts_digest[facts_digest_offset..facts_digest_offset + 2]
+            .copy_from_slice(&1_u16.to_be_bytes());
+        assert_eq!(
+            WalletStoreControlRecord::decode(&earlier_facts_digest),
+            Err(WalletProjectionContractError::CanonicalContractMismatch {
+                contract: "facts digest",
+                recorded: 1,
+                canonical: 2,
+            })
+        );
 
         let mut unknown_state = encoded.clone();
         let state_offset =

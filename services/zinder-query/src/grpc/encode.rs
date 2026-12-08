@@ -11,13 +11,14 @@ use zinder_core::{
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
     BroadcastUnknown, ChainEpoch, CompactBlockArtifact, MinedTransactionChainContext, Network,
     NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
-    TransactionLocation, TransparentAddressScriptHash, TransparentAddressTxIndexArtifact,
+    TransactionLocation, TransparentAddressTxIndexArtifact, TransparentLockHash,
     TransparentOutPoint, TransparentUnspentOutput, TxStatus,
     wire::{encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{ops, wallet};
 use zinder_proto::wire::{
     compact_block_message, mempool_entry_message, transparent_outpoint_spend_status_entry_message,
+    transparent_unspent_output_message,
 };
 use zinder_source::{
     TransparentAddressParseError, parse_transparent_address, transparent_address_matches_network,
@@ -29,7 +30,7 @@ use crate::{
     TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
 };
 pub(super) use zinder_store::chain_view_message as build_chain_view_message;
-use zinder_store::{ChainEventEncodeError, chain_event_envelope_message, outpoint_message};
+use zinder_store::{ChainEventEncodeError, chain_event_envelope_message};
 
 /// Encodes the configured node's advertised network-upgrade schedule.
 pub(super) fn build_network_upgrade_activations_response(
@@ -142,12 +143,13 @@ pub(super) fn build_transparent_outpoint_spend_status_response(
 }
 
 /// Resolves a `wallet::AddressLookup` oneof to the typed
-/// `TransparentAddressScriptHash`. String addresses are parsed against
-/// `network` and SHA-256-hashed; raw script-hash bytes are taken verbatim.
-pub fn address_lookup_to_script_hash(
+/// `TransparentLockHash`. String addresses are parsed against
+/// `network` and hashed into their lock hash; raw lock-hash bytes are taken
+/// verbatim.
+pub fn address_lookup_to_lock_hash(
     address: Option<wallet::AddressLookup>,
     network: Network,
-) -> Result<TransparentAddressScriptHash, QueryError> {
+) -> Result<TransparentLockHash, QueryError> {
     let lookup = address.ok_or(QueryError::InvalidAddress {
         reason: "address selector is required",
     })?;
@@ -155,19 +157,19 @@ pub fn address_lookup_to_script_hash(
         reason: "address selector is empty",
     })?;
     match selector {
-        wallet::address_lookup::Selector::ScriptHash(bytes) => {
+        wallet::address_lookup::Selector::LockHash(bytes) => {
             let hash_bytes: [u8; 32] =
                 bytes
                     .as_slice()
                     .try_into()
                     .map_err(|_| QueryError::InvalidAddress {
-                        reason: "script_hash must be 32 bytes",
+                        reason: "lock_hash must be 32 bytes",
                     })?;
-            Ok(TransparentAddressScriptHash::from_bytes(hash_bytes))
+            Ok(TransparentLockHash::from_bytes(hash_bytes))
         }
         wallet::address_lookup::Selector::Address(address_text) => {
             let address = parse_receivable_transparent_address(&address_text, network)?;
-            Ok(TransparentAddressScriptHash::of_script_pub_key(
+            Ok(TransparentLockHash::of_script_pub_key(
                 address.script().as_raw_bytes(),
             ))
         }
@@ -282,14 +284,7 @@ pub(super) fn build_transparent_unspent_output_message(
 ) -> wallet::TransparentUnspentOutputsChunk {
     wallet::TransparentUnspentOutputsChunk {
         body: Some(wallet::transparent_unspent_outputs_chunk::Body::Item(
-            wallet::TransparentUnspentOutput {
-                address_script_hash: output.address_script_hash.as_bytes().to_vec(),
-                script_pub_key: output.script_pub_key.clone(),
-                outpoint: Some(outpoint_message(&output.outpoint)),
-                value_zat: output.value_zat,
-                block_height: output.block_height.value(),
-                block_hash: encode_rpc_block_hash_hex(output.block_hash),
-            },
+            transparent_unspent_output_message(output),
         )),
     }
 }

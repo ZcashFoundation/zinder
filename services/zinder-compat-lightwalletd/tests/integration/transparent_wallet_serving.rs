@@ -28,9 +28,9 @@ use zinder_compat_lightwalletd::{
 use zinder_core::{
     BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, CompactBlockArtifact,
     ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransparentAddressScriptHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TransparentOutputFact,
-    TransparentUnspentOutput, wire::encode_branch_id_hex,
+    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TransparentOutputFact, TransparentUnspentOutput,
+    wire::encode_branch_id_hex,
 };
 use zinder_proto::{
     compat::lightwalletd::{
@@ -77,8 +77,6 @@ async fn production_pair_serves_transparent_utxo_contract_and_support_signal() -
     let secondary_address_text = address_b.to_string();
     let script_a = address_a.script().as_raw_bytes().to_vec();
     let script_b = address_b.script().as_raw_bytes().to_vec();
-    let hash_a = TransparentAddressScriptHash::of_script_pub_key(&script_a);
-    let hash_b = TransparentAddressScriptHash::of_script_pub_key(&script_b);
     let before_floor_id = TransactionId::from_bytes([0x10; 32]);
     let at_floor_id = TransactionId::from_bytes([0x20; 32]);
     let other_first_id = TransactionId::from_bytes([0x30; 32]);
@@ -125,7 +123,6 @@ async fn production_pair_serves_transparent_utxo_contract_and_support_signal() -
             b"other-second".to_vec(),
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            hash_a,
             script_a.clone(),
             TransparentOutPoint::new(before_floor_id, 0),
             10,
@@ -133,7 +130,6 @@ async fn production_pair_serves_transparent_utxo_contract_and_support_signal() -
             block_one.hash,
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            hash_a,
             script_a,
             TransparentOutPoint::new(at_floor_id, 0),
             20,
@@ -141,7 +137,6 @@ async fn production_pair_serves_transparent_utxo_contract_and_support_signal() -
             block_two.hash,
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            hash_b,
             script_b.clone(),
             TransparentOutPoint::new(other_first_id, 0),
             30,
@@ -149,7 +144,6 @@ async fn production_pair_serves_transparent_utxo_contract_and_support_signal() -
             block_two.hash,
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            hash_b,
             script_b,
             TransparentOutPoint::new(other_second_id, 0),
             40,
@@ -380,7 +374,6 @@ async fn production_pair_drains_both_transparent_history_rpcs_across_native_page
     let address = transparent_address(0x31);
     let address_text = address.to_string();
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -402,7 +395,6 @@ async fn production_pair_drains_both_transparent_history_rpcs_across_native_page
             history_transaction_bytes(u32::MAX),
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
             script.clone(),
             TransparentOutPoint::new(before_floor_id, 0),
             1,
@@ -420,7 +412,6 @@ async fn production_pair_drains_both_transparent_history_rpcs_across_native_page
                 history_transaction_bytes(index),
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
                 script.clone(),
                 TransparentOutPoint::new(transaction_id, 0),
                 1,
@@ -475,7 +466,6 @@ async fn taddress_history_resolves_open_and_oversized_ends_at_the_tip_like_light
     let address = transparent_address(0x36);
     let address_text = address.to_string();
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
     let mut chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -494,7 +484,6 @@ async fn taddress_history_resolves_open_and_oversized_ends_at_the_tip_like_light
                 history_transaction_bytes(height),
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
                 script.clone(),
                 TransparentOutPoint::new(transaction_id, 0),
                 1,
@@ -873,7 +862,6 @@ async fn wallet_utxo_pages_continue_past_the_response_row_limit() -> eyre::Resul
     const OUTPUTS_PER_HEIGHT: u32 = 50_001;
     let address = transparent_address(0x53);
     let script = address.script().as_raw_bytes().to_vec();
-    let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
     let mut chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -891,7 +879,7 @@ async fn wallet_utxo_pages_continue_past_the_response_row_limit() -> eyre::Resul
             history_transaction_bytes(height),
         );
         transaction.facts.transparent_outputs = (0..OUTPUTS_PER_HEIGHT)
-            .map(|index| TransparentOutputFact::new(index, 1, script.clone(), script_hash))
+            .map(|index| TransparentOutputFact::script(index, 1, script.clone()))
             .collect();
         transaction
             .facts
@@ -1299,15 +1287,9 @@ fn utxo_chain(
     addresses: &[ZebraTransparentAddress],
     outputs_per_height: u32,
 ) -> eyre::Result<ChainFixture> {
-    let scripts: Vec<_> = addresses
+    let scripts: Vec<Vec<u8>> = addresses
         .iter()
-        .map(|address| {
-            let script = address.script().as_raw_bytes().to_vec();
-            (
-                TransparentAddressScriptHash::of_script_pub_key(&script),
-                script,
-            )
-        })
+        .map(|address| address.script().as_raw_bytes().to_vec())
         .collect();
     let mut chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
@@ -1327,9 +1309,7 @@ fn utxo_chain(
         );
         transaction.facts.transparent_outputs = (0..outputs_per_height)
             .zip(scripts.iter().cycle())
-            .map(|(index, (script_hash, script))| {
-                TransparentOutputFact::new(index, 1, script.clone(), *script_hash)
-            })
+            .map(|(index, script)| TransparentOutputFact::script(index, 1, script.clone()))
             .collect();
         transaction
             .facts
@@ -1629,7 +1609,6 @@ async fn address_utxos_merge_several_addresses_in_chain_order() -> eyre::Result<
             .filter(|(paying, _, _)| *paying == transaction)
         {
             chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-                TransparentAddressScriptHash::of_script_pub_key(&script(address)),
                 script(address),
                 TransparentOutPoint::new(transaction_id, *output_index),
                 1,
@@ -1714,7 +1693,7 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
     let address = transparent_address(0x33);
     let address_text = address.to_string();
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+    let lock_hash = TransparentLockHash::of_script_pub_key(&script);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -1738,7 +1717,6 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
                 history_transaction_bytes(index),
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
                 script.clone(),
                 TransparentOutPoint::new(transaction_id, 0),
                 1,
@@ -1756,7 +1734,6 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
             history_transaction_bytes(1_001),
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
             script,
             TransparentOutPoint::new(at_floor_id, 0),
             1,
@@ -1769,7 +1746,7 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
     let page_size = NonZeroU16::new(1).ok_or_else(|| eyre::eyre!("page size must be non-zero"))?;
 
     let outputs = wallet_reader.address_unspent_outputs_page_from_height(
-        address_script_hash,
+        lock_hash,
         BlockHeight::new(2),
         None,
         page_size,
@@ -1782,7 +1759,7 @@ async fn production_pair_seeks_transparent_address_ranges_past_a_large_prefix() 
     assert_eq!(outputs.next_page_after, None);
 
     let history = wallet_reader.address_transaction_history_range_page(
-        address_script_hash,
+        lock_hash,
         BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(2)),
         None,
         page_size,
@@ -1815,7 +1792,6 @@ async fn production_history_maps_a_missing_canonical_blob_to_not_found() -> eyre
     let address = transparent_address(0x32);
     let address_text = address.to_string();
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
     let transaction_id = TransactionId::from_bytes([0x32; 32]);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
@@ -1833,7 +1809,6 @@ async fn production_history_maps_a_missing_canonical_blob_to_not_found() -> eyre
             b"present-before-fault-injection".to_vec(),
         ))
         .with_address_output_index(TransparentUnspentOutput::new(
-            address_script_hash,
             script,
             TransparentOutPoint::new(transaction_id, 0),
             1,
@@ -2036,7 +2011,6 @@ fn busy_addresses_fixture(
         let address =
             transparent_address(first_address_byte.wrapping_add(u8::try_from(address_offset)?));
         let script = address.script().as_raw_bytes().to_vec();
-        let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
         for output in 0..utxo_count {
             let (height, tx_index) = if output < first_height_outputs {
                 (1, address_offset * first_height_outputs + output)
@@ -2062,7 +2036,6 @@ fn busy_addresses_fixture(
                     history_transaction_bytes(index),
                 ))
                 .with_address_output_index(TransparentUnspentOutput::new(
-                    address_script_hash,
                     script.clone(),
                     TransparentOutPoint::new(transaction_id, 0),
                     1,
@@ -2085,7 +2058,6 @@ pub(super) fn many_utxo_fixture(
 ) -> eyre::Result<(WalletServingStoreFixture, String)> {
     let address = transparent_address(address_byte);
     let script = address.script().as_raw_bytes().to_vec();
-    let address_script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(2);
@@ -2105,7 +2077,6 @@ pub(super) fn many_utxo_fixture(
                 history_transaction_bytes(index),
             ))
             .with_address_output_index(TransparentUnspentOutput::new(
-                address_script_hash,
                 script.clone(),
                 TransparentOutPoint::new(transaction_id, 0),
                 1,
@@ -2309,19 +2280,14 @@ impl WalletProjectionReader for CountingWalletReader {
 
     async fn address_unspent_outputs_page_from_height(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<zinder_wallet_projection::WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<zinder_wallet_projection::WalletAddressUnspentOutputsPage, StorageReadError> {
         let page = self
             .wallet_reader
-            .address_unspent_outputs_page_from_height(
-                address_script_hash,
-                start_height,
-                after,
-                page_size,
-            )
+            .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
             .await?;
         self.unspent_output_reads.record(&page);
         Ok(page)
@@ -2329,7 +2295,7 @@ impl WalletProjectionReader for CountingWalletReader {
 
     async fn address_transaction_history_range_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
         after: Option<zinder_wallet_projection::WalletAddressTransactionKey>,
         page_size: NonZeroU16,
@@ -2339,18 +2305,13 @@ impl WalletProjectionReader for CountingWalletReader {
             gate.before_page().await;
         }
         self.wallet_reader
-            .address_transaction_history_range_page(
-                address_script_hash,
-                height_range,
-                after,
-                page_size,
-            )
+            .address_transaction_history_range_page(lock_hash, height_range, after, page_size)
             .await
     }
 
     async fn total_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
     ) -> Result<u64, StorageReadError> {
         self.wallet_reader.total_address_balance(addresses).await
     }

@@ -27,6 +27,7 @@ fn pools(amount_zat: u64) -> Vec<ValuePoolBalance> {
 fn block(height: u32, hash_byte: u8, time: i64, amount_zat: u64) -> BlockCommitContext {
     BlockCommitContext::new(
         BlockCommitInput {
+            network: zinder_core::Network::ZcashRegtest,
             height: BlockHeight::new(height),
             block_hash: BlockHash::from_bytes([hash_byte; 32]),
             previous_block_hash: BlockHash::from_bytes([0; 32]),

@@ -890,7 +890,7 @@ fn wallet_ready_summary(
         source_tip: block_id_summary(report.source_position.tip),
         source_event_sequence: report.source_position.event_sequence,
         source_sequence_digest: CanonicalBlockFactsSequenceDigestSummary::from_digest(
-            zinder_core::CanonicalBlockFactsDigestVersion::V1,
+            zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
             report.source_sequence_digest,
         ),
         wallet_projection_digest_hex: hex::encode(report.projection_digest.as_bytes()),
@@ -908,7 +908,9 @@ fn wallet_ready_summary(
             utxo_count: utxo_summary.utxo_count,
             total_value_zat: utxo_summary.total_value_zat,
             commitment_scheme: match utxo_summary.commitment.scheme() {
-                zinder_core::UtxoSetCommitmentScheme::LtHash16ChaCha12 => "lthash16-chacha12",
+                zinder_core::UtxoSetCommitmentScheme::LtHash16ChaCha12Locks => {
+                    "lthash16-chacha12-locks"
+                }
                 zinder_core::UtxoSetCommitmentScheme::Unspecified => "unspecified",
                 _ => "unknown",
             },

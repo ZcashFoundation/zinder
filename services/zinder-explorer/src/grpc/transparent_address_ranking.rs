@@ -4,19 +4,22 @@
 //! attaches the canonical wallet-plane epoch used for freshness reporting.
 
 use tonic::{Request, Response, Status};
+use zinder_core::TransparentLock;
 use zinder_materialized_views::{
     MaterializedViewStore, TransparentAddressRankingConsumer,
     TransparentAddressRankingCoverage as ProjectedTransparentAddressRankingCoverage,
     TransparentAddressRankingEntry as ProjectedTransparentAddressRankingEntry,
     TransparentAddressRankingPage,
 };
-use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1;
+use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2;
 use zinder_proto::v1::explorer::{
     TransparentAddressRankingCoverage, TransparentAddressRankingEntry,
     TransparentAddressRankingRequest, TransparentAddressRankingResponse,
     TransparentAddressScriptTypeSummary, TransparentScriptType,
+    transparent_address_ranking_entry::Lock,
 };
 use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
+use zinder_proto::wire::post_quantum_lock_message;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
@@ -54,7 +57,7 @@ pub(crate) async fn query_transparent_address_ranking(
         upstream_observation_cache,
         admitted_view_freshness(
             materialized_view_store,
-            EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
+            EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
             chain_epoch,
             wallet_client,
         )
@@ -93,6 +96,11 @@ fn map_page(
                 positive_address_count: metadata.p2sh.positive_address_count,
                 total_positive_balance_zat: metadata.p2sh.total_positive_balance_zat,
             },
+            TransparentAddressScriptTypeSummary {
+                script_type: TransparentScriptType::PostQuantum as i32,
+                positive_address_count: metadata.post_quantum.positive_address_count,
+                total_positive_balance_zat: metadata.post_quantum.total_positive_balance_zat,
+            },
         ],
     })
 }
@@ -101,12 +109,22 @@ fn map_entry(
     entry: ProjectedTransparentAddressRankingEntry,
 ) -> Result<TransparentAddressRankingEntry, Status> {
     let summary = entry.summary;
-    let script_pub_key = summary.script_pub_key.ok_or_else(|| {
-        ExplorerError::internal("ranked transparent-address summary has no script_pub_key")
-    })?;
+    let lock = match summary.lock {
+        Some(TransparentLock::Script { script_pub_key, .. }) => Lock::ScriptPubKey(script_pub_key),
+        Some(TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        }) => Lock::PostQuantum(post_quantum_lock_message(format, scheme, &commitment)),
+        None => {
+            return Err(
+                ExplorerError::internal("ranked transparent-address summary has no lock").into(),
+            );
+        }
+    };
     Ok(TransparentAddressRankingEntry {
         rank: entry.rank,
-        script_pub_key,
+        lock: Some(lock),
         balance_zat: summary.balance_zat,
         total_received_zat: Some(summary.total_received_zat),
         total_sent_zat: Some(summary.total_sent_zat),
@@ -160,7 +178,7 @@ mod tests {
         reason = "Unit test names describe the behavior under test."
     )]
 
-    use zinder_core::{BlockHeight, TransparentAddressScriptHash};
+    use zinder_core::{BlockHeight, TransparentLockHash};
     use zinder_materialized_views::{TransparentAddressRankingMetadata, TransparentAddressSummary};
 
     use super::*;
@@ -169,9 +187,9 @@ mod tests {
         TransparentAddressRankingPage {
             entries: vec![ProjectedTransparentAddressRankingEntry {
                 rank: 3,
-                address_script_hash: TransparentAddressScriptHash::from_bytes([7; 32]),
+                lock_hash: TransparentLockHash::from_bytes([7; 32]),
                 summary: TransparentAddressSummary {
-                    script_pub_key: Some(vec![0x76, 0xa9, 0x14]),
+                    lock: Some(TransparentLock::script(vec![0x76, 0xa9, 0x14])),
                     balance_zat: 90,
                     total_received_zat: 150,
                     total_sent_zat: 60,
@@ -193,8 +211,12 @@ mod tests {
                     total_positive_balance_zat: 700,
                 },
                 p2sh: zinder_materialized_views::TransparentAddressScriptTypeTotals {
-                    positive_address_count: 40,
-                    total_positive_balance_zat: 300,
+                    positive_address_count: 30,
+                    total_positive_balance_zat: 200,
+                },
+                post_quantum: zinder_materialized_views::TransparentAddressScriptTypeTotals {
+                    positive_address_count: 10,
+                    total_positive_balance_zat: 100,
                 },
                 coverage: ProjectedTransparentAddressRankingCoverage {
                     balance_complete_through_height: BlockHeight::new(200),
@@ -209,14 +231,17 @@ mod tests {
     #[test]
     fn ranking_page_mapping_preserves_order_aggregates_and_coverage() -> Result<(), Status> {
         let freshness = zinder_proto::v1::explorer::ExplorerFreshness {
-            capability_version: EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1.to_owned(),
+            capability_version: EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2.to_owned(),
             ..Default::default()
         };
         let response = map_page(ranking_page_fixture(), freshness)?;
 
         assert_eq!(response.entries.len(), 1);
         assert_eq!(response.entries[0].rank, 3);
-        assert_eq!(response.entries[0].script_pub_key, vec![0x76, 0xa9, 0x14]);
+        assert_eq!(
+            response.entries[0].lock,
+            Some(Lock::ScriptPubKey(vec![0x76, 0xa9, 0x14]))
+        );
         assert_eq!(response.entries[0].balance_zat, 90);
         assert_eq!(response.entries[0].total_received_zat, Some(150));
         assert_eq!(response.entries[0].total_sent_zat, Some(60));
@@ -233,7 +258,7 @@ mod tests {
         assert_eq!(response.total_positive_balance_zat, 1_000);
         assert_eq!(response.top_10_balance_zat, 600);
         assert_eq!(response.top_100_balance_zat, 950);
-        assert_eq!(response.script_type_summaries.len(), 2);
+        assert_eq!(response.script_type_summaries.len(), 3);
         assert_eq!(
             response.script_type_summaries[0],
             TransparentAddressScriptTypeSummary {
@@ -246,8 +271,16 @@ mod tests {
             response.script_type_summaries[1],
             TransparentAddressScriptTypeSummary {
                 script_type: TransparentScriptType::P2sh as i32,
-                positive_address_count: 40,
-                total_positive_balance_zat: 300,
+                positive_address_count: 30,
+                total_positive_balance_zat: 200,
+            }
+        );
+        assert_eq!(
+            response.script_type_summaries[2],
+            TransparentAddressScriptTypeSummary {
+                script_type: TransparentScriptType::PostQuantum as i32,
+                positive_address_count: 10,
+                total_positive_balance_zat: 100,
             }
         );
         assert_eq!(
@@ -279,12 +312,12 @@ mod tests {
     }
 
     #[test]
-    fn ranked_entry_without_a_script_fails_closed() -> Result<(), Status> {
+    fn ranked_entry_without_a_lock_fails_closed() -> Result<(), Status> {
         let result = map_entry(ProjectedTransparentAddressRankingEntry {
             rank: 1,
-            address_script_hash: TransparentAddressScriptHash::from_bytes([8; 32]),
+            lock_hash: TransparentLockHash::from_bytes([8; 32]),
             summary: TransparentAddressSummary {
-                script_pub_key: None,
+                lock: None,
                 balance_zat: 1,
                 total_received_zat: 1,
                 total_sent_zat: 0,
@@ -297,7 +330,7 @@ mod tests {
         });
 
         let Err(error) = result else {
-            return Err(Status::internal("ranked row without a script was accepted"));
+            return Err(Status::internal("ranked row without a lock was accepted"));
         };
         assert_eq!(error.code(), tonic::Code::Internal);
         Ok(())

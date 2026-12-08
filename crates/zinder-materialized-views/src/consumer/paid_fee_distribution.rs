@@ -1,14 +1,16 @@
 //! Exact positive miner-collected fee frequencies by block time and UTC day.
 //!
 //! This materialized view combines canonical transparent values with signed
-//! transaction-intrinsic shielded value balances. Missing inputs remain
-//! explicit unavailable counts; conventional fees are never substituted.
+//! transaction-intrinsic shielded value balances. A transaction whose exact
+//! fee is unknown, from a missing input or from facts that give an impossible
+//! fee, counts as unavailable; conventional fees are never substituted.
 
 use std::collections::HashMap;
 
 use zinder_core::{
     BlockHash, BlockHeight, TransactionFactsArtifact, TransactionId,
     TransactionIntrinsicValueBalances, TransparentOutPoint, TransparentSpendFact,
+    transaction_fee_zat,
 };
 use zinder_proto::capabilities::EXPLORER_PAID_FEE_DISTRIBUTION_V1;
 
@@ -46,11 +48,11 @@ pub const PAID_FEE_DISTRIBUTION_COLUMN_FAMILIES: &[&str] = &[
 pub const PAID_FEE_DISTRIBUTION_CONSUMER_NAME: MaterializedViewConsumerName =
     MaterializedViewConsumerName::from_static("paid_fee_distribution");
 
-/// Initial consumer-local schema. Existing materialized-view consumers are unaffected.
+/// On-disk schema declaration for the paid-fee distribution consumer.
 pub const PAID_FEE_DISTRIBUTION_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         PAID_FEE_DISTRIBUTION_CONSUMER_NAME,
-        1,
+        2,
         PAID_FEE_DISTRIBUTION_COLUMN_FAMILIES,
     );
 
@@ -106,7 +108,7 @@ pub struct PaidFeeDistribution {
 pub struct PaidFeeBlockTotal {
     /// Sum of every proven positive miner-collected transaction fee.
     pub paid_fee_zat: u64,
-    /// Non-coinbase transactions whose exact fee could not be proven.
+    /// Non-coinbase transactions whose exact fee is unknown.
     pub unavailable_transaction_count: u64,
 }
 
@@ -326,7 +328,7 @@ fn contribution_for_block(
             transaction,
             transparent_spends.as_deref(),
             intrinsic_value_balances.as_deref(),
-        )? {
+        ) {
             Some(0) => {}
             Some(fee) => contribution.record_fee(fee)?,
             None => contribution.record_unavailable()?,
@@ -335,56 +337,39 @@ fn contribution_for_block(
     Ok(contribution)
 }
 
+/// Returns the transaction's exact fee, or `None` when it is unknown.
+///
+/// Facts that give an impossible fee read as unknown, as they do on every
+/// per-transaction surface, so one transaction never stops the shared
+/// materializer batch.
 fn exact_paid_fee(
     transaction: &TransactionFactsArtifact,
     transparent_spends: Option<&HashMap<TransparentOutPoint, TransparentSpendFact>>,
     intrinsic_value_balances: Option<&HashMap<TransactionId, TransactionIntrinsicValueBalances>>,
-) -> Result<Option<u64>, PaidFeeDistributionConsumerError> {
+) -> Option<u64> {
     let transaction_id = transaction.location.transaction_id;
-    let Some(intrinsic_value_balances) =
-        intrinsic_value_balances.and_then(|balances| balances.get(&transaction_id))
-    else {
-        return Ok(None);
-    };
-
-    let mut fee_zat = 0_i128;
-    if !transaction.transparent_inputs.is_empty() {
-        let Some(transparent_spends) = transparent_spends else {
-            return Ok(None);
-        };
-        for input in &transaction.transparent_inputs {
-            let Some(spend) = transparent_spends.get(&input.spent_outpoint) else {
-                return Ok(None);
-            };
-            fee_zat = fee_zat
-                .checked_add(i128::from(spend.spent_value_zat))
-                .ok_or(PaidFeeDistributionConsumerError::FeeArithmeticOverflow {
-                    transaction_id,
-                })?;
-        }
-    }
-    for output in &transaction.transparent_outputs {
-        fee_zat = fee_zat
-            .checked_sub(i128::from(output.value_zat))
-            .ok_or(PaidFeeDistributionConsumerError::FeeArithmeticOverflow { transaction_id })?;
-    }
-    for shielded_value_balance_zat in [
-        intrinsic_value_balances.sprout_zat,
-        intrinsic_value_balances.sapling_zat,
-        intrinsic_value_balances.orchard_zat,
-        intrinsic_value_balances.ironwood_zat,
-    ] {
-        fee_zat = fee_zat
-            .checked_add(i128::from(shielded_value_balance_zat))
-            .ok_or(PaidFeeDistributionConsumerError::FeeArithmeticOverflow { transaction_id })?;
-    }
-
-    u64::try_from(fee_zat)
-        .map(Some)
-        .map_err(|_| PaidFeeDistributionConsumerError::InvalidPaidFee {
-            transaction_id,
-            fee_zat,
-        })
+    transaction_fee_zat(
+        &transaction.public_facts,
+        intrinsic_value_balances.and_then(|balances| balances.get(&transaction_id).copied()),
+        transaction
+            .transparent_inputs
+            .iter()
+            .chain(&transaction.post_quantum_inputs)
+            .map(|input| {
+                (
+                    input.spent_outpoint,
+                    transparent_spends
+                        .and_then(|spends| spends.get(&input.spent_outpoint))
+                        .map(|spend| spend.spent_value_zat),
+                )
+            }),
+        transaction
+            .transparent_outputs
+            .iter()
+            .map(|output| output.value_zat),
+    )
+    .ok()
+    .flatten()
 }
 
 fn coverage_store_error(fault: CoverageFault) -> MaterializedViewStoreError {
@@ -474,20 +459,6 @@ impl From<RollupFault> for PaidFeeDistributionConsumerError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PaidFeeDistributionConsumerError {
-    /// Checked fee arithmetic exceeded the internal accumulator.
-    #[error("paid-fee arithmetic overflowed for transaction {transaction_id:?}")]
-    FeeArithmeticOverflow {
-        /// Transaction whose facts overflowed.
-        transaction_id: TransactionId,
-    },
-    /// Complete canonical facts produced a negative or out-of-range fee.
-    #[error("invalid paid fee {fee_zat} for transaction {transaction_id:?}")]
-    InvalidPaidFee {
-        /// Transaction whose facts were inconsistent.
-        transaction_id: TransactionId,
-        /// Signed aggregate that could not be represented as a fee.
-        fee_zat: i128,
-    },
     /// A query did not specify a non-empty half-open range.
     #[error("paid-fee time range must be non-empty: [{start}, {end})")]
     InvalidTimeRange {
@@ -618,8 +589,8 @@ mod tests {
     use zinder_core::{
         LockTime, PrivacyShape, TransactionComponentCounts, TransactionFactsArtifact,
         TransactionId, TransactionIntrinsicValueBalances, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
-        TransparentInputFact, TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLockHash,
+        TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
     };
     use zinder_store::RocksDbResourceBudget;
 
@@ -660,6 +631,7 @@ mod tests {
                 orchard_anchor: None,
                 ironwood_value_balance_zat: None,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
         )
     }
@@ -696,6 +668,7 @@ mod tests {
             .collect();
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height,
                 block_hash: hash,
                 previous_block_hash: block_hash(hash_seed.wrapping_sub(1)),
@@ -745,15 +718,15 @@ mod tests {
                 orchard_anchor: None,
                 ironwood_value_balance_zat: None,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
         )
         .with_transparent_facts(
             vec![TransparentInputFact::new(0, spent_outpoint)],
-            vec![TransparentOutputFact::new(
+            vec![TransparentOutputFact::script(
                 0,
                 transparent_output_value_zat,
                 b"script".to_vec(),
-                TransparentAddressScriptHash::from_bytes([10; 32]),
             )],
         );
         let transparent_spends = HashMap::from([(
@@ -766,7 +739,7 @@ mod tests {
                 height,
                 canonical_block_hash,
                 transparent_input_value_zat,
-                TransparentAddressScriptHash::from_bytes([11; 32]),
+                TransparentLockHash::from_bytes([11; 32]),
                 BlockHeight::new(50),
                 block_hash(6),
             ),
@@ -846,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_fee_combines_transparent_and_all_intrinsic_balances() -> TestResult {
+    fn exact_fee_combines_transparent_and_all_intrinsic_balances() {
         let (transaction, transparent_spends) = transparent_transaction(50_000, 40_000);
         let intrinsic_value_balances = HashMap::from([(
             transaction.location.transaction_id,
@@ -858,14 +831,13 @@ mod tests {
                 &transaction,
                 Some(&transparent_spends),
                 Some(&intrinsic_value_balances),
-            )?,
+            ),
             Some(40_000)
         );
-        Ok(())
     }
 
     #[test]
-    fn missing_prevout_or_intrinsic_for_transparent_only_is_unavailable() -> TestResult {
+    fn missing_prevout_or_intrinsic_for_transparent_only_is_unavailable() {
         let (transaction, _transparent_spends) = transparent_transaction(50_000, 40_000);
         assert_eq!(
             transaction.public_facts.privacy_shape,
@@ -877,11 +849,10 @@ mod tests {
         )]);
 
         assert_eq!(
-            exact_paid_fee(&transaction, None, Some(&intrinsic_value_balances))?,
+            exact_paid_fee(&transaction, None, Some(&intrinsic_value_balances)),
             None
         );
-        assert_eq!(exact_paid_fee(&transaction, None, None)?, None);
-        Ok(())
+        assert_eq!(exact_paid_fee(&transaction, None, None), None);
     }
 
     #[test]
@@ -898,6 +869,7 @@ mod tests {
         let (transaction, transparent_spends) = transparent_transaction(50_000, 40_000);
         let block = BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: BlockHeight::new(100),
                 block_hash: block_hash(7),
                 previous_block_hash: block_hash(6),
@@ -919,24 +891,33 @@ mod tests {
     }
 
     #[test]
-    fn complete_facts_with_negative_fee_fail_closed() {
+    fn impossible_fee_counts_as_unavailable() -> TestResult {
         let (transaction, transparent_spends) = transparent_transaction(10_000, 40_000);
         let intrinsic_value_balances = HashMap::from([(
             transaction.location.transaction_id,
             TransactionIntrinsicValueBalances::default(),
         )]);
+        let block = BlockCommitContext::new(
+            BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
+                height: BlockHeight::new(100),
+                block_hash: block_hash(7),
+                previous_block_hash: block_hash(6),
+                block_time_unix_seconds: 10,
+                block_size_bytes: 0,
+                transactions: vec![transaction],
+                final_note_commitment_roots: None,
+            },
+            TransparentSpendFacts::from_map(Arc::new(transparent_spends)),
+        )
+        .with_transaction_intrinsic_value_balances(
+            TransactionIntrinsicValueBalanceFacts::from_map(Arc::new(intrinsic_value_balances)),
+        );
 
-        assert!(matches!(
-            exact_paid_fee(
-                &transaction,
-                Some(&transparent_spends),
-                Some(&intrinsic_value_balances),
-            ),
-            Err(PaidFeeDistributionConsumerError::InvalidPaidFee {
-                fee_zat: -30_000,
-                ..
-            })
-        ));
+        let contribution = contribution_for_block(&block)?;
+        assert_eq!(contribution.frequencies, BTreeMap::new());
+        assert_eq!(contribution.unavailable_transaction_count, 1);
+        Ok(())
     }
 
     #[test]
@@ -945,6 +926,7 @@ mod tests {
         coinbase.public_facts.is_coinbase = true;
         let block = BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: BlockHeight::new(100),
                 block_hash: block_hash(1),
                 previous_block_hash: block_hash(0),

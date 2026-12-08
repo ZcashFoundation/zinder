@@ -88,6 +88,12 @@ impl From<zinder_segments::SettledRawBlockSegmentError> for SettledSegmentsError
     }
 }
 
+impl From<zinder_core::CanonicalBlockReplayEncodeError> for SettledSegmentsError {
+    fn from(error: zinder_core::CanonicalBlockReplayEncodeError) -> Self {
+        Self::InvalidFormat(error.to_string())
+    }
+}
+
 impl From<SettledSegmentsError> for super::CanonicalStoreError {
     fn from(error: SettledSegmentsError) -> Self {
         Self::SettledSegment {
@@ -103,6 +109,10 @@ pub(in crate::canonical_store) struct ByteReader<'a> {
 impl<'a> ByteReader<'a> {
     pub(in crate::canonical_store) const fn new(bytes: &'a [u8]) -> Self {
         Self { rest: bytes }
+    }
+
+    pub(in crate::canonical_store) const fn remaining_mut(&mut self) -> &mut &'a [u8] {
+        &mut self.rest
     }
 
     pub(in crate::canonical_store) fn read_slice(

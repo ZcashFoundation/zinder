@@ -36,8 +36,8 @@ use zinder_core::{
     NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
     TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
     TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-    TransactionVersion, TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint,
-    TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
+    TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
+    UnixTimestampMillis, encode_canonical_block_replay,
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::MaterializedViewRead;
@@ -53,8 +53,8 @@ use zinder_materializer::{
     MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
 };
 use zinder_proto::capabilities::{
-    EXPLORER_TRANSACTION_HISTORY_V2, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V2,
-    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_SNAPSHOT_MEMPOOL_V3,
+    EXPLORER_TRANSACTION_HISTORY_V2, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V3,
+    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_SNAPSHOT_MEMPOOL_V4,
 };
 use zinder_proto::v1::explorer::{ServerInfoRequest, explorer_query_client::ExplorerQueryClient};
 use zinder_proto::v1::wallet::{
@@ -74,6 +74,7 @@ use zinder_store::{
 use zinder_testkit::{
     IngestControlFixture, WalletServingStoreFixture,
     open_test_materialized_view_store_for_canonical, sample_regtest_upgrade_activations,
+    with_fixture_transparent_sizes,
 };
 
 const TEST_REORG_WINDOW: u32 = 4;
@@ -357,9 +358,9 @@ impl WalletQuery for TestWalletQuery {
         if let Some(descriptor) = response.info.as_mut().and_then(|srv| srv.common.as_mut()) {
             for extra in [
                 WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-                WALLET_SNAPSHOT_MEMPOOL_V3,
+                WALLET_SNAPSHOT_MEMPOOL_V4,
                 WALLET_EVENTS_CHAIN_V1,
-                WALLET_EVENTS_MEMPOOL_V2,
+                WALLET_EVENTS_MEMPOOL_V3,
             ] {
                 if !descriptor.capabilities.iter().any(|cap| cap == extra) {
                     descriptor.capabilities.push(extra.to_owned());
@@ -489,8 +490,7 @@ fn p2pkh_output_fact(
     pubkey_hash: [u8; 20],
 ) -> TransparentOutputFact {
     let script_pub_key = p2pkh_script(pubkey_hash);
-    let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script_pub_key);
-    TransparentOutputFact::new(output_index, zatoshis, script_pub_key, script_hash)
+    TransparentOutputFact::script(output_index, zatoshis, script_pub_key)
 }
 
 fn make_coinbase_spec(height: u32, reward_zat: u64, pubkey_hash: [u8; 20]) -> Result<BuiltTxSpec> {
@@ -506,17 +506,18 @@ fn make_coinbase_spec(height: u32, reward_zat: u64, pubkey_hash: [u8; 20]) -> Re
             lock_time: LockTime::Height(BlockHeight::new(0)),
             expiry_height: None,
             size_bytes: u32::try_from(raw_bytes.len())?,
-            counts: TransactionComponentCounts {
+            counts: with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 transparent_output_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
             privacy_shape: PrivacyShape::Coinbase,
             is_coinbase: true,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&raw_bytes),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
@@ -525,6 +526,8 @@ fn make_coinbase_spec(height: u32, reward_zat: u64, pubkey_hash: [u8; 20]) -> Re
             TransparentOutPoint::COINBASE_SENTINEL,
         )],
         transparent_outputs: vec![p2pkh_output_fact(0, reward_zat, pubkey_hash)],
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     };
     Ok(BuiltTxSpec { raw_bytes, facts })
 }
@@ -547,17 +550,18 @@ fn make_spend_spec(
             lock_time: LockTime::Height(BlockHeight::new(0)),
             expiry_height: None,
             size_bytes: u32::try_from(raw_bytes.len())?,
-            counts: TransactionComponentCounts {
+            counts: with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 transparent_output_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
             privacy_shape: PrivacyShape::TransparentOnly,
             is_coinbase: false,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&raw_bytes),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
@@ -566,6 +570,8 @@ fn make_spend_spec(
             TransparentOutPoint::new(prev_txid, prev_vout),
         )],
         transparent_outputs: vec![p2pkh_output_fact(0, output_zat, recipient_hash)],
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     };
     Ok(BuiltTxSpec { raw_bytes, facts })
 }
@@ -598,11 +604,14 @@ fn make_orchard_spec(orchard_action_count: u32) -> Result<BuiltTxSpec> {
             privacy_shape: PrivacyShape::ShieldedOnly,
             is_coinbase: false,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&raw_bytes),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
         transparent_inputs: Vec::new(),
         transparent_outputs: Vec::new(),
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     };
     Ok(BuiltTxSpec { raw_bytes, facts })
 }
@@ -806,9 +815,9 @@ fn assemble_block(
     let facts = assemble_canonical_facts(&blueprint, split.facts, block_len);
     let replay_envelope = encode_canonical_block_replay(
         &facts,
-        CanonicalBlockReplayFormatVersion::V1,
-        CanonicalBlockFactsDigestVersion::V1,
-    );
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
     let final_roots = build_final_note_roots(height, block_hash, &committed.frontiers);
     let build_block = CanonicalBuildBlock {
         facts,
@@ -830,6 +839,7 @@ fn assemble_block(
     };
     let commit_context = BlockCommitContext::new(
         BlockCommitInput {
+            network: zinder_core::Network::ZcashRegtest,
             height,
             block_hash,
             previous_block_hash: parent_hash,
@@ -850,6 +860,7 @@ fn assemble_block(
 fn clone_commit_context(ctx: &BlockCommitContext) -> BlockCommitContext {
     BlockCommitContext::new(
         BlockCommitInput {
+            network: ctx.network,
             height: ctx.height,
             block_hash: ctx.block_hash,
             previous_block_hash: ctx.previous_block_hash,

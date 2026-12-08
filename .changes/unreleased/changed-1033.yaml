@@ -1,0 +1,10 @@
+kind: changed
+body: |-
+  Canonical schema 3 for RocksDB and PostgreSQL stores post-quantum locks, lockbox deposits, and version 7 transaction fees. Replay, the facts digest, and explicit transparent facts use version 2. Wallet and canonical address indexes use tagged lock hashes. Stored mempool entries encode decoded facts as one optional payload. Conventional fee derivation counts serialized transparent sizes and applies the network's marginal fee at the transaction's height.
+
+  Rebuild the canonical store, wallet projection, and Explorer materialized views in clean paths. Keep the matching previous stores or a matching backup for rollback.
+time: 2026-12-07T19:16:32.273078411Z
+custom:
+    Bump: minor
+    PR: "1033"
+    Upgrade: canonical-layout

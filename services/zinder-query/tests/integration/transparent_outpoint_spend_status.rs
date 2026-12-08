@@ -17,10 +17,10 @@ use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, Network,
-    TransactionId, TransparentAddressScriptHash, TransparentOutPoint,
+    TransactionId, TransparentInputKind, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentSpendFact, TransparentUnspentOutput,
 };
-use zinder_proto::capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1;
+use zinder_proto::capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2;
 use zinder_proto::v1::{
     ops,
     wallet::{self, wallet_query_server::WalletQuery as WalletQueryService},
@@ -73,7 +73,7 @@ fn spend_chain_created_at(creation_height: BlockHeight) -> eyre::Result<SpendCha
         .block_at(spend_height)
         .cloned()
         .ok_or_else(|| eyre!("fixture must contain the spend height"))?;
-    let address = TransparentAddressScriptHash::of_script_pub_key(SCRIPT_PUB_KEY);
+    let address = TransparentLockHash::of_script_pub_key(SCRIPT_PUB_KEY);
     let creator = TransactionId::from_bytes([0x10; 32]);
     let spender = TransactionId::from_bytes([0x20; 32]);
     let unspent = TransparentOutPoint::new(creator, 0);
@@ -82,7 +82,6 @@ fn spend_chain_created_at(creation_height: BlockHeight) -> eyre::Result<SpendCha
     let created_in_block_two = TransparentOutPoint::new(spender, 0);
     let output = |outpoint: TransparentOutPoint, block: &zinder_testkit::FixtureBlock| {
         TransparentUnspentOutput::new(
-            address,
             SCRIPT_PUB_KEY.to_vec(),
             outpoint,
             1_000,
@@ -131,6 +130,7 @@ fn spend_chain_created_at(creation_height: BlockHeight) -> eyre::Result<SpendCha
 fn spent_by(spend_chain: &SpendChain, input_index: u32) -> TransparentOutpointSpendStatus {
     TransparentOutpointSpendStatus::SpentBy {
         transaction_id: spend_chain.spender,
+        input_kind: TransparentInputKind::Script,
         input_index,
         block: spend_chain.spend_block,
     }
@@ -458,41 +458,31 @@ impl WalletProjectionReader for RecordingWalletReader {
 
     async fn address_unspent_outputs_page_from_height(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressUnspentOutputsPage, StorageReadError> {
         self.inner
-            .address_unspent_outputs_page_from_height(
-                address_script_hash,
-                start_height,
-                after,
-                page_size,
-            )
+            .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
             .await
     }
 
     async fn address_transaction_history_range_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
         after: Option<WalletAddressTransactionKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressTransactionHistoryPage, StorageReadError> {
         self.inner
-            .address_transaction_history_range_page(
-                address_script_hash,
-                height_range,
-                after,
-                page_size,
-            )
+            .address_transaction_history_range_page(lock_hash, height_range, after, page_size)
             .await
     }
 
     async fn total_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
     ) -> Result<u64, StorageReadError> {
         self.inner.total_address_balance(addresses).await
     }
@@ -525,7 +515,7 @@ async fn native_endpoint_advertises_and_serves_spend_status_over_grpc() -> eyre:
         server_info
             .capabilities
             .iter()
-            .any(|capability| capability == WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1)
+            .any(|capability| capability == WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2)
     );
     let outpoints = [spend_chain.spent_by_input_one, spend_chain.unspent];
 

@@ -23,8 +23,7 @@ use zinder_core::{
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
     CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
     Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransactionLocation, TransparentAddressScriptHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus,
+    TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -1061,14 +1060,14 @@ impl WalletProjectionReader for RocksDbWalletReader {
 
     async fn address_unspent_outputs_page_from_height(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressUnspentOutputsPage, StorageReadError> {
         self.read(move |secondary| {
             secondary.address_unspent_outputs_page_from_height(
-                address_script_hash,
+                lock_hash,
                 start_height,
                 after,
                 page_size,
@@ -1079,14 +1078,14 @@ impl WalletProjectionReader for RocksDbWalletReader {
 
     async fn address_transaction_history_range_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
         after: Option<WalletAddressTransactionKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressTransactionHistoryPage, StorageReadError> {
         self.read(move |secondary| {
             secondary.address_transaction_history_range_page(
-                address_script_hash,
+                lock_hash,
                 height_range,
                 after,
                 page_size,
@@ -1097,7 +1096,7 @@ impl WalletProjectionReader for RocksDbWalletReader {
 
     async fn total_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
     ) -> Result<u64, StorageReadError> {
         self.read(move |secondary| {
             addresses.into_iter().try_fold(0_u64, |total, address| {
@@ -1141,6 +1140,7 @@ fn outpoint_spend_status(
         TransparentOutpointSpendStatus::NotFound,
         |spent| TransparentOutpointSpendStatus::SpentBy {
             transaction_id: spent.spent_at.transaction_id,
+            input_kind: spent.input_kind,
             input_index: spent.input_index,
             block: spent.spent_at.block,
         },

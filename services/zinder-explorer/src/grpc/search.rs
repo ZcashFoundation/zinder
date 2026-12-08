@@ -14,6 +14,7 @@
 //! `Block { height }` candidates against the live tip.
 
 use tonic::{Request, Response, Status};
+use zinder_core::Network;
 use zinder_core::explorer_reasons::{
     SHIELDED_RECEIVER_IN_UNIFIED, SHIELDED_RECEIVER_MAINNET_NO_HISTORY,
     SHIELDED_RECEIVER_TESTNET_NO_HISTORY, TEX_TRANSPARENT_SOURCE_ONLY,
@@ -25,8 +26,8 @@ use zinder_core::explorer_search::{
     TransparentAddressClassification, UnifiedAddressClassification,
     UnifiedAddressReceiverClassification, classify_search_input,
 };
-use zinder_core::{Network, wire::encode_zinder_native_chain_name};
-use zinder_proto::capabilities::EXPLORER_SEARCH_V1;
+use zinder_core::wire::{encode_transparent_lock_hash, encode_zinder_native_chain_name};
+use zinder_proto::capabilities::EXPLORER_SEARCH_V2;
 use zinder_proto::v1::explorer::{
     BlockMatch, ExplorerFreshness, NotPubliclyIndexable, NotPubliclyIndexableReason,
     SearchCandidate, SearchRequest, SearchResponse, ShieldedAddressMatch, TexAddressMatch,
@@ -38,6 +39,7 @@ use zinder_proto::v1::wallet::{
     self, BlockSelector, block_selector, transaction_location,
     wallet_query_client::WalletQueryClient,
 };
+use zinder_proto::wire::post_quantum_lock_message;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
@@ -97,9 +99,8 @@ async fn project_classification(
             let has_transparent = classification.receivers.iter().any(|receiver| {
                 matches!(
                     receiver,
-                    zinder_core::explorer_search::UnifiedAddressReceiverClassification::Transparent(
-                        _
-                    )
+                    UnifiedAddressReceiverClassification::Transparent(_)
+                        | UnifiedAddressReceiverClassification::PostQuantum(_)
                 )
             });
             let mut candidates = vec![candidate_with_match(
@@ -278,8 +279,11 @@ fn build_transaction_match(
 fn transparent_match(classification: &TransparentAddressClassification) -> TransparentAddressMatch {
     TransparentAddressMatch {
         canonical_form: classification.canonical_form.clone(),
-        address_script_hash: classification.address_script_hash.as_bytes().to_vec(),
+        lock_hash: encode_transparent_lock_hash(classification.lock_hash).to_vec(),
         is_p2pkh: classification.is_p2pkh,
+        post_quantum: classification.post_quantum.as_ref().map(|lookup| {
+            post_quantum_lock_message(lookup.format(), lookup.scheme(), lookup.commitment())
+        }),
     }
 }
 
@@ -318,6 +322,14 @@ fn unified_receiver(receiver: UnifiedAddressReceiverClassification) -> UnifiedAd
             };
             UnifiedAddressReceiver {
                 kind: kind as i32,
+                body: Some(unified_address_receiver::Body::Transparent(
+                    transparent_match(&classification),
+                )),
+            }
+        }
+        UnifiedAddressReceiverClassification::PostQuantum(classification) => {
+            UnifiedAddressReceiver {
+                kind: UnifiedAddressReceiverKind::PostQuantum as i32,
                 body: Some(unified_address_receiver::Body::Transparent(
                     transparent_match(&classification),
                 )),
@@ -393,7 +405,7 @@ async fn build_freshness(
     let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     Ok(optional_view_freshness(
         materialized_view_store,
-        EXPLORER_SEARCH_V1,
+        EXPLORER_SEARCH_V2,
         Some(chain_epoch),
         0,
     ))

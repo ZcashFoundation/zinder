@@ -1425,14 +1425,14 @@ mod tests {
             FIRST_RETAINED,
             PREDECESSOR.hash,
             first_retained_frontiers.tip_metadata(),
-        );
+        )?;
         first.tree_state_checkpoint = Some(CommitmentTreeCheckpoint::new(
             FIRST_RETAINED,
             FIRST_RETAINED.height.value(),
             first_retained_frontiers,
         ));
         let tip_metadata = tip_frontiers.tip_metadata();
-        let mut tip = complete_prefix_test_block(BUILD_TIP, FIRST_RETAINED.hash, tip_metadata);
+        let mut tip = complete_prefix_test_block(BUILD_TIP, FIRST_RETAINED.hash, tip_metadata)?;
         tip.tree_state_checkpoint = Some(CommitmentTreeCheckpoint::new(
             BUILD_TIP,
             BUILD_TIP.height.value(),
@@ -1449,7 +1449,7 @@ mod tests {
         block_id: BlockId,
         parent_hash: BlockHash,
         tip_metadata: ChainTipMetadata,
-    ) -> CanonicalBuildBlock {
+    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 block_id.height,
@@ -1468,10 +1468,10 @@ mod tests {
         };
         let replay_envelope = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        );
-        CanonicalBuildBlock {
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?;
+        Ok(CanonicalBuildBlock {
             compact_block: CompactBlockArtifact::empty(
                 block_id,
                 parent_hash,
@@ -1488,7 +1488,7 @@ mod tests {
             transaction_blobs: Vec::new(),
             block_blob: None,
             facts,
-        }
+        })
     }
 
     fn completed_sapling_tip_frontiers()

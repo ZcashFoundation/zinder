@@ -1,14 +1,16 @@
 //! Protobuf codec for persisted mempool event envelopes.
 //!
-//! A mempool entry record embeds its first-seen chain epoch and its structured
-//! compact transaction data, so this module also owns those sub-record codecs.
+//! A mempool entry record embeds its first-seen chain epoch, its structured
+//! compact transaction data, and a version 7 transaction's post-quantum
+//! outputs and spends, so this module also owns those sub-record codecs.
 
 use prost::Message;
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransactionData,
     CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolEvictionReason,
-    Network, RawTransactionBytes, TransactionId, UnixTimestampMillis,
+    MempoolTransactionData, Network, PostQuantumOutput, PostQuantumTransparentFacts,
+    RawTransactionBytes, TransactionId, TransparentOutPoint, UnixTimestampMillis,
 };
 
 use crate::{
@@ -241,11 +243,38 @@ fn mempool_entry_record(entry: &MempoolEntry) -> MempoolEntryRecord {
             .auth_digest()
             .map_or_else(Vec::new, |digest| digest.as_bytes().to_vec()),
         raw_transaction_bytes: entry.raw_transaction_bytes().as_slice().to_vec(),
-        compact_transaction_data: Some(compact_transaction_data_record(
-            entry.compact_transaction_data(),
-        )),
         first_seen_unix_millis: entry.first_seen_unix_millis().value(),
         first_seen_chain_epoch: Some(chain_epoch_record(&entry.first_seen_chain_epoch())),
+        decoded: entry.decoded().map(decoded_mempool_record),
+    }
+}
+
+fn decoded_mempool_record(
+    decoded: &zinder_core::DecodedMempoolTransaction,
+) -> DecodedMempoolRecord {
+    let post_quantum = decoded.post_quantum();
+    DecodedMempoolRecord {
+        compact_transaction_data: Some(compact_transaction_data_record(
+            decoded.compact_transaction_data(),
+        )),
+        post_quantum_outputs: post_quantum
+            .outputs
+            .iter()
+            .map(|output| PostQuantumOutputRecord {
+                value_zat: output.value_zat,
+                format: u32::from(output.format),
+                scheme: u32::from(output.scheme),
+                commitment: output.commitment.to_vec(),
+            })
+            .collect(),
+        post_quantum_spent_outpoints: post_quantum
+            .spent_outpoints
+            .iter()
+            .map(|outpoint| CompactTransparentInputRecord {
+                previous_transaction_id: outpoint.transaction_id.as_bytes().to_vec(),
+                previous_output_index: outpoint.output_index,
+            })
+            .collect(),
     }
 }
 
@@ -280,35 +309,103 @@ fn decode_mempool_entry_record(
         key,
         &record.transaction_id,
     )?;
-    let compact_transaction_data = decode_compact_transaction_data_record(
-        ArtifactFamily::MempoolEvent,
-        key,
-        record
+    let observation = zinder_core::MempoolObservation {
+        first_seen_unix_millis: UnixTimestampMillis::new(record.first_seen_unix_millis),
+        first_seen_chain_epoch: decode_chain_epoch_record(
+            ArtifactFamily::MempoolEvent,
+            key,
+            &chain_epoch_record,
+        )?,
+    };
+    let raw_transaction_bytes = RawTransactionBytes::new(record.raw_transaction_bytes);
+    let Some(decoded) = record.decoded else {
+        return Ok(MempoolEntry::opaque(
+            transaction_id,
+            auth_digest,
+            raw_transaction_bytes,
+            observation,
+        ));
+    };
+    let compact_transaction_data_record =
+        decoded
             .compact_transaction_data
             .ok_or_else(|| StoreError::ArtifactCorrupt {
                 family: ArtifactFamily::MempoolEvent,
                 key: key.clone().into(),
-                reason: "mempool entry record is missing compact transaction data",
-            })?,
+                reason: "decoded mempool entry is missing compact transaction data",
+            })?;
+    let post_quantum = decode_post_quantum_records(
+        key,
+        decoded.post_quantum_outputs,
+        decoded.post_quantum_spent_outpoints,
     )?;
     MempoolEntry::new(
         transaction_id,
         auth_digest,
-        RawTransactionBytes::new(record.raw_transaction_bytes),
-        compact_transaction_data,
-        zinder_core::MempoolObservation {
-            first_seen_unix_millis: UnixTimestampMillis::new(record.first_seen_unix_millis),
-            first_seen_chain_epoch: decode_chain_epoch_record(
+        raw_transaction_bytes,
+        MempoolTransactionData {
+            compact_transaction_data: decode_compact_transaction_data_record(
                 ArtifactFamily::MempoolEvent,
                 key,
-                &chain_epoch_record,
+                compact_transaction_data_record,
             )?,
+            post_quantum,
         },
+        observation,
     )
     .map_err(|_| StoreError::ArtifactCorrupt {
         family: ArtifactFamily::MempoolEvent,
         key: key.clone().into(),
         reason: "mempool entry transparent output count exceeds u32::MAX",
+    })
+}
+
+fn decode_post_quantum_records(
+    key: &StoreKey,
+    outputs: Vec<PostQuantumOutputRecord>,
+    spent_outpoints: Vec<CompactTransparentInputRecord>,
+) -> Result<PostQuantumTransparentFacts, StoreError> {
+    let family = ArtifactFamily::MempoolEvent;
+    let byte = |number: u32, reason| {
+        u8::try_from(number).map_err(|_| StoreError::ArtifactCorrupt {
+            family,
+            key: key.clone().into(),
+            reason,
+        })
+    };
+    let outputs = outputs
+        .into_iter()
+        .map(|output| {
+            Ok(PostQuantumOutput {
+                value_zat: output.value_zat,
+                format: byte(output.format, "post-quantum output format must fit a byte")?,
+                scheme: byte(output.scheme, "post-quantum output scheme must fit a byte")?,
+                commitment: decode_compact_fixed(
+                    family,
+                    key,
+                    output.commitment,
+                    "post-quantum output commitment must be 32 bytes",
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let spent_outpoints = spent_outpoints
+        .into_iter()
+        .map(|outpoint| {
+            Ok(TransparentOutPoint::new(
+                TransactionId::from_bytes(decode_compact_fixed(
+                    family,
+                    key,
+                    outpoint.previous_transaction_id,
+                    "post-quantum spent transaction id must be 32 bytes",
+                )?),
+                outpoint.previous_output_index,
+            ))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    Ok(PostQuantumTransparentFacts {
+        outputs,
+        spent_outpoints,
     })
 }
 
@@ -525,7 +622,7 @@ pub(super) fn decode_compact_fixed<const N: usize>(
     })
 }
 
-pub(super) fn chain_epoch_record(chain_epoch: &ChainEpoch) -> ChainEpochRecord {
+fn chain_epoch_record(chain_epoch: &ChainEpoch) -> ChainEpochRecord {
     ChainEpochRecord {
         chain_epoch: chain_epoch.id.value(),
         network_id: chain_epoch.network.id(),
@@ -533,7 +630,6 @@ pub(super) fn chain_epoch_record(chain_epoch: &ChainEpoch) -> ChainEpochRecord {
         tip_hash: chain_epoch.visible_tip_hash.as_bytes().to_vec(),
         settled_tip_height: chain_epoch.settled_tip_height.value(),
         settled_tip_hash: chain_epoch.settled_tip_hash.as_bytes().to_vec(),
-        artifact_schema_version: u32::from(chain_epoch.artifact_schema_version.value()),
         sapling_commitment_tree_size: chain_epoch.tip_metadata.sapling_commitment_tree_size,
         orchard_commitment_tree_size: chain_epoch.tip_metadata.orchard_commitment_tree_size,
         ironwood_commitment_tree_size: chain_epoch.tip_metadata.ironwood_commitment_tree_size,
@@ -541,7 +637,7 @@ pub(super) fn chain_epoch_record(chain_epoch: &ChainEpoch) -> ChainEpochRecord {
     }
 }
 
-pub(super) fn decode_chain_epoch_record(
+fn decode_chain_epoch_record(
     family: ArtifactFamily,
     key: &StoreKey,
     record: &ChainEpochRecord,
@@ -560,9 +656,6 @@ pub(super) fn decode_chain_epoch_record(
         visible_tip_hash: decode_block_hash(family, key, &record.tip_hash)?,
         settled_tip_height: BlockHeight::new(record.settled_tip_height),
         settled_tip_hash: decode_block_hash(family, key, &record.settled_tip_hash)?,
-        // An epoch reports the artifact schema version of this binary, as a
-        // canonical epoch does. The saved version is ignored, because events
-        // written by earlier releases saved the store layout version there.
         artifact_schema_version: CURRENT_ARTIFACT_SCHEMA_VERSION,
         tip_metadata: ChainTipMetadata::new(
             record.sapling_commitment_tree_size,
@@ -603,7 +696,7 @@ pub(super) fn decode_transaction_id_for_family(
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(super) struct ChainEpochRecord {
+struct ChainEpochRecord {
     #[prost(uint64, tag = "1")]
     chain_epoch: u64,
     #[prost(uint32, tag = "2")]
@@ -616,8 +709,6 @@ pub(super) struct ChainEpochRecord {
     settled_tip_height: u32,
     #[prost(bytes, tag = "6")]
     settled_tip_hash: Vec<u8>,
-    #[prost(uint32, tag = "7")]
-    artifact_schema_version: u32,
     #[prost(uint64, tag = "8")]
     created_at_millis: u64,
     #[prost(uint32, tag = "9")]
@@ -724,12 +815,35 @@ struct MempoolEntryRecord {
     auth_digest: Vec<u8>,
     #[prost(bytes, tag = "3")]
     raw_transaction_bytes: Vec<u8>,
+    /// Decoded transaction facts. Absence denotes an opaque entry.
     #[prost(message, optional, tag = "4")]
-    compact_transaction_data: Option<CompactTransactionDataRecord>,
+    decoded: Option<DecodedMempoolRecord>,
     #[prost(uint64, tag = "5")]
     first_seen_unix_millis: u64,
     #[prost(message, optional, tag = "6")]
     first_seen_chain_epoch: Option<ChainEpochRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct DecodedMempoolRecord {
+    #[prost(message, optional, tag = "1")]
+    compact_transaction_data: Option<CompactTransactionDataRecord>,
+    #[prost(message, repeated, tag = "2")]
+    post_quantum_outputs: Vec<PostQuantumOutputRecord>,
+    #[prost(message, repeated, tag = "3")]
+    post_quantum_spent_outpoints: Vec<CompactTransparentInputRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PostQuantumOutputRecord {
+    #[prost(uint64, tag = "1")]
+    value_zat: u64,
+    #[prost(uint32, tag = "2")]
+    format: u32,
+    #[prost(uint32, tag = "3")]
+    scheme: u32,
+    #[prost(bytes, tag = "4")]
+    commitment: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -754,36 +868,32 @@ struct MempoolMinedRecord {
 mod tests {
     use std::fmt::Write as _;
 
-    use zinder_core::ArtifactSchemaVersion;
-
     use super::*;
 
     const GOLDEN_NETWORK: Network = Network::ZcashRegtest;
     const GOLDEN_CURSOR_AUTH_KEY: [u8; 32] = [0x5a; 32];
 
     // Exact bytes persisted in the canonical mempool event column family.
-    // Existing stores must keep decoding them, so any difference here is a
-    // durable format change.
     const GOLDEN_ADDED_ENVELOPE_HEX: &str = "\
-        080310d8d495ffbc311ac705080112c2050a20212121212121212121212121212121212121212121\
-        21212121212121212121211220222222222222222222222222222222222222222222222222222222\
-        22222222221a040500008022910408e80712220a2031313131313131313131313131313131313131\
-        313131313131313131313131311a7a0a203232323232323232323232323232323232323232323232\
-        32323232323232323212203333333333333333333333333333333333333333333333333333333333\
-        3333331a343434343434343434343434343434343434343434343434343434343434343434343434\
-        3434343434343434343434343434343434229c010a20414141414141414141414141414141414141\
-        41414141414141414141414141411220424242424242424242424242424242424242424242424242\
-        42424242424242421a20434343434343434343434343434343434343434343434343434343434343\
-        43432234444444444444444444444444444444444444444444444444444444444444444444444444\
-        444444444444444444444444444444442a9c010a2051515151515151515151515151515151515151\
-        51515151515151515151515151122052525252525252525252525252525252525252525252525252\
-        525252525252521a2053535353535353535353535353535353535353535353535353535353535353\
-        53223454545454545454545454545454545454545454545454545454545454545454545454545454\
-        54545454545454545454545454545432240a20616161616161616161616161616161616161616161\
-        616161616161616161616110023a0808d08603120276a928f4d395ffbc31325b0807100318782220\
-        11111111111111111111111111111111111111111111111111111111111111112814322012121212\
-        1212121212121212121212121212121212121212121212121212121238074080d095ffbc31480150\
-        025803";
+        080310d8d495ffbc311ac805080112c3050a202121212121212121212121212121212121212121\
+        212121212121212121212121122022222222222222222222222222222222222222222222222222\
+        222222222222221a04050000802294040a910408e80712220a2031313131313131313131313131\
+        313131313131313131313131313131313131311a7a0a2032323232323232323232323232323232\
+        323232323232323232323232323232321220333333333333333333333333333333333333333333\
+        33333333333333333333331a343434343434343434343434343434343434343434343434343434\
+        3434343434343434343434343434343434343434343434343434229c010a204141414141414141\
+        414141414141414141414141414141414141414141414141122042424242424242424242424242\
+        424242424242424242424242424242424242421a20434343434343434343434343434343434343\
+        434343434343434343434343434322344444444444444444444444444444444444444444444444\
+        44444444444444444444444444444444444444444444444444444444442a9c010a205151515151\
+        515151515151515151515151515151515151515151515151515151122052525252525252525252\
+        525252525252525252525252525252525252525252521a20535353535353535353535353535353\
+        535353535353535353535353535353535322345454545454545454545454545454545454545454\
+        545454545454545454545454545454545454545454545454545454545454545432240a20616161\
+        616161616161616161616161616161616161616161616161616161616110023a0808d086031202\
+        76a928f4d395ffbc31325908071003187822201111111111111111111111111111111111111111\
+        111111111111111111111111281432201212121212121212121212121212121212121212121212\
+        1212121212121212124080d095ffbc31480150025803";
     const GOLDEN_INVALIDATED_ENVELOPE_HEX: &str = "\
         080410bcd595ffbc311a2808021a240a207171717171717171717171717171717171717171717171\
         7171717171717171711003";
@@ -791,28 +901,28 @@ mod tests {
         080510a0d695ffbc311a4a080322460a208181818181818181818181818181818181818181818181\
         81818181818181818110791a20828282828282828282828282828282828282828282828282828282\
         8282828282";
+    // An opaque added event omits the decoded payload.
+    const GOLDEN_OPAQUE_ADDED_ENVELOPE_HEX: &str = "\
+        080610b6d795ffbc311ab201080112ad010a209191919191919191919191919191919191919191\
+        919191919191919191919191122092929292929292929292929292929292929292929292929292\
+        929292929292921a0508000080ff2884d795ffbc31325908071003187822201111111111111111\
+        111111111111111111111111111111111111111111111111281432201212121212121212121212\
+        1212121212121212121212121212121212121212124080d095ffbc31480150025803";
 
     #[test]
     fn mempool_event_envelope_bytes_match_persisted_contract()
     -> Result<(), Box<dyn std::error::Error>> {
-        // The golden added event was saved with the store layout version (7)
-        // in its first-seen epoch, as events written before the artifact
-        // schema version rule were; it decodes with the current version.
-        let added = |artifact_schema_version| {
-            golden_envelope(
-                3,
-                1_700_000_000_600,
-                MempoolEvent::Added {
-                    entry: golden_added_entry(artifact_schema_version)?,
-                },
-            )
-        };
-        let cases = [(
-            added(ArtifactSchemaVersion::new(7))?,
-            GOLDEN_ADDED_ENVELOPE_HEX,
-            added(CURRENT_ARTIFACT_SCHEMA_VERSION)?,
-        )];
-        let unchanged = [
+        let cases = [
+            (
+                golden_envelope(
+                    3,
+                    1_700_000_000_600,
+                    MempoolEvent::Added {
+                        entry: golden_added_entry()?,
+                    },
+                )?,
+                GOLDEN_ADDED_ENVELOPE_HEX,
+            ),
             (
                 golden_envelope(
                     4,
@@ -837,13 +947,7 @@ mod tests {
                 GOLDEN_MINED_ENVELOPE_HEX,
             ),
         ];
-        let cases = cases.into_iter().chain(
-            unchanged
-                .into_iter()
-                .map(|(envelope, expected_hex)| (envelope.clone(), expected_hex, envelope)),
-        );
-
-        for (envelope, expected_hex, expected_decoded) in cases {
+        for (envelope, expected_hex) in cases {
             let encoded = encode_mempool_event_envelope(&envelope)?;
             assert_eq!(
                 lower_hex(&encoded)?,
@@ -857,25 +961,160 @@ mod tests {
                 GOLDEN_NETWORK,
                 GOLDEN_CURSOR_AUTH_KEY,
             )?;
-            assert_eq!(decoded, expected_decoded);
+            assert_eq!(decoded, envelope);
         }
         Ok(())
     }
 
-    fn golden_added_entry(
-        artifact_schema_version: ArtifactSchemaVersion,
-    ) -> Result<MempoolEntry, Box<dyn std::error::Error>> {
-        let first_seen_chain_epoch = ChainEpoch {
+    #[test]
+    fn opaque_mempool_entry_round_trips_through_event_and_row_codecs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let opaque_entry = MempoolEntry::opaque(
+            TransactionId::from_bytes([0x91; 32]),
+            Some(AuthDigest::from_bytes([0x92; 32])),
+            RawTransactionBytes::new(vec![0x08, 0x00, 0x00, 0x80, 0xff]),
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_900),
+                first_seen_chain_epoch: golden_chain_epoch(),
+            },
+        );
+        let envelope = golden_envelope(
+            6,
+            1_700_000_000_950,
+            MempoolEvent::Added {
+                entry: opaque_entry.clone(),
+            },
+        )?;
+
+        let encoded = encode_mempool_event_envelope(&envelope)?;
+        assert_eq!(lower_hex(&encoded)?, GOLDEN_OPAQUE_ADDED_ENVELOPE_HEX);
+        let decoded = decode_mempool_event_envelope(
+            &StoreKey::mempool_event(envelope.event_sequence),
+            &encoded,
+            GOLDEN_NETWORK,
+            GOLDEN_CURSOR_AUTH_KEY,
+        )?;
+        assert_eq!(decoded, envelope);
+
+        let row_bytes = encode_mempool_entry(&opaque_entry);
+        let decoded_row = decode_mempool_entry(&row_bytes)?;
+        assert!(decoded_row.is_opaque());
+        assert_eq!(decoded_row, opaque_entry);
+
+        let decoded_entry = golden_added_entry()?;
+        assert_eq!(
+            decode_mempool_entry(&encode_mempool_entry(&decoded_entry))?,
+            decoded_entry
+        );
+        Ok(())
+    }
+
+    // A decoded added event with two post-quantum outputs and one spend.
+    const GOLDEN_POST_QUANTUM_ADDED_ENVELOPE_HEX: &str = "\
+        080710e8d795ffbc311abc02080112b7020a20a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\
+        a1a1a1a1a1a1a1a1a1a1a1a11220a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2\
+        a2a2a2a2a2a2a21a04070000802288010a0c08b0093a0708a09c01120151122808b0ea01180122\
+        20b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1122808c0b802\
+        18012220b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b21a240a\
+        20c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1100328ded795\
+        ffbc31325908071003187822201111111111111111111111111111111111111111111111111111\
+        111111111111281432201212121212121212121212121212121212121212121212121212121212\
+        1212124080d095ffbc31480150025803";
+
+    #[test]
+    fn post_quantum_mempool_entry_round_trips_through_event_and_row_codecs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let entry = golden_post_quantum_entry()?;
+        let envelope = golden_envelope(
+            7,
+            1_700_000_001_000,
+            MempoolEvent::Added {
+                entry: entry.clone(),
+            },
+        )?;
+
+        let encoded = encode_mempool_event_envelope(&envelope)?;
+        assert_eq!(lower_hex(&encoded)?, GOLDEN_POST_QUANTUM_ADDED_ENVELOPE_HEX);
+        let decoded = decode_mempool_event_envelope(
+            &StoreKey::mempool_event(envelope.event_sequence),
+            &encoded,
+            GOLDEN_NETWORK,
+            GOLDEN_CURSOR_AUTH_KEY,
+        )?;
+        assert_eq!(decoded, envelope);
+
+        let decoded_row = decode_mempool_entry(&encode_mempool_entry(&entry))?;
+        assert_eq!(decoded_row, entry);
+        assert_eq!(
+            decoded_row
+                .decoded()
+                .map(|decoded| decoded.transparent_outputs().len()),
+            Some(3)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_quantum_mempool_entry_records_that_cannot_hold_their_facts_are_corrupt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let record = mempool_entry_record(&golden_post_quantum_entry()?);
+        let mut wide_format = record.clone();
+        let decoded = wide_format
+            .decoded
+            .as_mut()
+            .ok_or("missing decoded payload")?;
+        decoded.post_quantum_outputs[0].format = 256;
+
+        let mut short_commitment = record.clone();
+        let decoded = short_commitment
+            .decoded
+            .as_mut()
+            .ok_or("missing decoded payload")?;
+        decoded.post_quantum_outputs[0].commitment.pop();
+
+        let mut short_spent_transaction_id = record.clone();
+        let decoded = short_spent_transaction_id
+            .decoded
+            .as_mut()
+            .ok_or("missing decoded payload")?;
+        decoded.post_quantum_spent_outpoints[0]
+            .previous_transaction_id
+            .pop();
+
+        let mut missing_compact_data = record;
+        let decoded = missing_compact_data
+            .decoded
+            .as_mut()
+            .ok_or("missing decoded payload")?;
+        decoded.compact_transaction_data = None;
+
+        for corrupt in [
+            wide_format,
+            short_commitment,
+            short_spent_transaction_id,
+            missing_compact_data,
+        ] {
+            assert!(decode_mempool_entry(&corrupt.encode_to_vec()).is_err());
+        }
+        Ok(())
+    }
+
+    fn golden_chain_epoch() -> ChainEpoch {
+        ChainEpoch {
             id: ChainEpochId::new(7),
             network: GOLDEN_NETWORK,
             visible_tip_height: BlockHeight::new(120),
             visible_tip_hash: BlockHash::from_bytes([0x11; 32]),
             settled_tip_height: BlockHeight::new(20),
             settled_tip_hash: BlockHash::from_bytes([0x12; 32]),
-            artifact_schema_version,
+            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA_VERSION,
             tip_metadata: ChainTipMetadata::new(1, 2, 3),
             created_at: UnixTimestampMillis::new(1_700_000_000_000),
-        };
+        }
+    }
+
+    fn golden_added_entry() -> Result<MempoolEntry, Box<dyn std::error::Error>> {
+        let first_seen_chain_epoch = golden_chain_epoch();
         let shielded_action = |seed: u8| CompactShieldedAction {
             nullifier: [seed; 32],
             commitment: [seed.wrapping_add(1); 32],
@@ -910,6 +1149,48 @@ mod tests {
             zinder_core::MempoolObservation {
                 first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_500),
                 first_seen_chain_epoch,
+            },
+        )?)
+    }
+
+    fn golden_post_quantum_entry() -> Result<MempoolEntry, Box<dyn std::error::Error>> {
+        Ok(MempoolEntry::new(
+            TransactionId::from_bytes([0xa1; 32]),
+            Some(AuthDigest::from_bytes([0xa2; 32])),
+            RawTransactionBytes::new(vec![0x07, 0x00, 0x00, 0x80]),
+            MempoolTransactionData {
+                compact_transaction_data: CompactTransactionData {
+                    fee_zat: Some(1_200),
+                    transparent_outputs: vec![CompactTransparentOutput {
+                        value_zat: 20_000,
+                        script_pub_key: vec![0x51],
+                    }],
+                    ..CompactTransactionData::default()
+                },
+                post_quantum: PostQuantumTransparentFacts {
+                    outputs: vec![
+                        PostQuantumOutput {
+                            value_zat: 30_000,
+                            format: 0,
+                            scheme: 1,
+                            commitment: [0xb1; 32],
+                        },
+                        PostQuantumOutput {
+                            value_zat: 40_000,
+                            format: 0,
+                            scheme: 1,
+                            commitment: [0xb2; 32],
+                        },
+                    ],
+                    spent_outpoints: vec![TransparentOutPoint::new(
+                        TransactionId::from_bytes([0xc1; 32]),
+                        3,
+                    )],
+                },
+            },
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_990),
+                first_seen_chain_epoch: golden_chain_epoch(),
             },
         )?)
     }

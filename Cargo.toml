@@ -42,6 +42,9 @@ blake2b_simd = "1.0.5"
 chacha20 = { version = "0.10.2", default-features = false, features = ["cipher"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base16ct = "1.0.0"
+# Bech32m and F4Jumble encode post-quantum lookup strings; keep them on the
+# versions `zcash_address` uses.
+bech32 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 # Zinder uses the scalar engines; avoid Base64 0.23's default `simd-unsafe` feature.
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 bytes = "1.12.2"
@@ -50,6 +53,7 @@ color-eyre = { version = "0.6.5", default-features = false, features = ["track-c
 composefs-ioctls = "0.10.0"
 const-hex = "1.20.0"
 eyre = "0.6.14"
+f4jumble = { version = "0.1.2", default-features = false, features = ["alloc"] }
 flate2 = "1.1.11"
 fs-verity = "0.2.0"
 fastrand = "2.5.0"
@@ -137,6 +141,12 @@ zcash_primitives = { version = "0.31.1", default-features = false }
 zcash_protocol = { version = "0.11.0", default-features = false }
 zcash_transparent = { version = "0.11.1", default-features = false }
 zebra-chain = "17.0.0"
+# Zakura's published fork of the librustzcash stack. Only
+# `zinder_source::decode` uses it, for transactions zebra-chain cannot decode.
+# The renamed packages keep the librustzcash library names, so callers import
+# them under these `zakura_*` names.
+zakura_primitives = { package = "zakura-primitives", version = "=7.0.0-alpha.5", default-features = false }
+zakura_protocol = { package = "zakura-protocol", version = "=7.0.0-alpha.5", default-features = false }
 zip32 = "0.3.0"
 zstd = "0.14"
 zinder-core = { version = "0.35.0", path = "crates/zinder-core" }

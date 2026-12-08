@@ -41,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::Code;
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, Network, TransactionId, TransparentAddressScriptHash,
+    BlockHeight, BlockHeightRange, Network, TransactionId, TransparentLockHash,
     TransparentOutPoint, TransparentOutpointSpendStatus, TransparentUnspentOutput,
 };
 use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
@@ -304,13 +304,12 @@ const STALLED_CLIENT_STREAM_WINDOW_BYTES: u32 = 65_535;
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_an_unspent_output_stream_stops_its_storage_reads_and_releases_its_pair()
 -> Result<()> {
-    let address = TransparentAddressScriptHash::of_script_pub_key(&[0x51]);
+    let address = TransparentLockHash::of_script_pub_key(&[0x51]);
     let page_size = u32::from(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE.get());
     // More pages than the client's flow-control window, the server's send
     // buffer, and the stream's own buffer can absorb together.
     let page_count = 6;
-    let (server_addr, served) =
-        spawn_unspent_output_server(address, page_count * page_size).await?;
+    let (server_addr, served) = spawn_unspent_output_server(page_count * page_size).await?;
     // A small flow-control window keeps a client that stops reading from
     // absorbing the whole stream, so the server must hold the rest.
     let channel = tonic::transport::Endpoint::from_shared(server_addr)?
@@ -321,7 +320,7 @@ async fn cancelling_an_unspent_output_stream_stops_its_storage_reads_and_release
     let mut stream = client
         .transparent_address_unspent_outputs(wallet::TransparentAddressUnspentOutputsRequest {
             address: Some(wallet::AddressLookup {
-                selector: Some(wallet::address_lookup::Selector::ScriptHash(
+                selector: Some(wallet::address_lookup::Selector::LockHash(
                     address.as_bytes().to_vec(),
                 )),
             }),
@@ -382,12 +381,9 @@ impl ServedPair {
     }
 }
 
-/// Serves a store whose block 1 creates `output_count` outputs for `address`,
-/// counting the unspent-output pages the server reads.
-async fn spawn_unspent_output_server(
-    address: TransparentAddressScriptHash,
-    output_count: u32,
-) -> Result<(String, ServedPair)> {
+/// Serves a store whose block 1 creates `output_count` outputs under one
+/// script, counting the unspent-output pages the server reads.
+async fn spawn_unspent_output_server(output_count: u32) -> Result<(String, ServedPair)> {
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let mut chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
     let block = chain_fixture
@@ -397,7 +393,6 @@ async fn spawn_unspent_output_server(
     let creator = TransactionId::from_bytes([0x10; 32]);
     for output_index in 0..output_count {
         chain_fixture = chain_fixture.with_address_output_index(TransparentUnspentOutput::new(
-            address,
             vec![0x51],
             TransparentOutPoint::new(creator, output_index),
             1_000,
@@ -455,42 +450,32 @@ impl WalletProjectionReader for CountingWalletReader {
 
     async fn address_unspent_outputs_page_from_height(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         start_height: BlockHeight,
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressUnspentOutputsPage, StorageReadError> {
         self.page_reads.fetch_add(1, Ordering::AcqRel);
         self.inner
-            .address_unspent_outputs_page_from_height(
-                address_script_hash,
-                start_height,
-                after,
-                page_size,
-            )
+            .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
             .await
     }
 
     async fn address_transaction_history_range_page(
         &self,
-        address_script_hash: TransparentAddressScriptHash,
+        lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
         after: Option<WalletAddressTransactionKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressTransactionHistoryPage, StorageReadError> {
         self.inner
-            .address_transaction_history_range_page(
-                address_script_hash,
-                height_range,
-                after,
-                page_size,
-            )
+            .address_transaction_history_range_page(lock_hash, height_range, after, page_size)
             .await
     }
 
     async fn total_address_balance(
         &self,
-        addresses: Vec<TransparentAddressScriptHash>,
+        addresses: Vec<TransparentLockHash>,
     ) -> Result<u64, StorageReadError> {
         self.inner.total_address_balance(addresses).await
     }

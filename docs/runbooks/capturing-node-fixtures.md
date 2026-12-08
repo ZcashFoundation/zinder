@@ -98,3 +98,43 @@ shielding spends use fresh randomness.
    `services/zinder-ingest/tests/integration/fixture_block.rs` at the new
    files, delete the old ones, and update the tested versions in
    [Upgrading the node](upgrading-the-node.md).
+
+## Refresh the NU8 draft fixture
+
+Advance the Zakura decoder pins in `Cargo.toml` and `Cargo.lock` together
+with a capture from a Zakura node that implements the same draft. The
+[node source boundary](../architecture/node-source-boundary.md#decoding-blocks-and-transactions)
+lists the version group and refusal rules.
+
+1. Regenerate
+   `services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json`.
+   Record the node revision, features, and activation heights in its
+   provenance. Capture raw blocks and decoded node answers with script and
+   post-quantum funding and spends, including address results on the original
+   and replacement branches. Preserve the large post-quantum spend case.
+2. Update the draft reader and its refusal tests in
+   `crates/zinder-source/src/decode/zakura.rs` and
+   `crates/zinder-source/src/decode/zakura_tests.rs` if the draft changes.
+   Check the branch and format expectations in
+   `crates/zinder-core/src/wire/version_group_id.rs` and
+   `crates/zinder-source/src/decode/error.rs`. Check the draft reference in
+   `crates/zinder-source/src/decode.rs` and
+   [the node source boundary](../architecture/node-source-boundary.md#decoding-blocks-and-transactions).
+   If the group ID, branch, or bundle encoding changes, review the pending
+   transaction fixtures in `services/zinder-ingest/src/mempool/entry.rs` and
+   `services/zinder-ingest/src/runtime/postgres_ingest_tests.rs`.
+3. Check the independent wire walk in
+   `crates/zinder-testkit/src/nu8_regtest_chain.rs` against the new
+   transaction header and bundle layout.
+4. If the receiver encoding changes, update
+   `crates/zinder-core/src/wire/post_quantum_lookup.rs`,
+   `crates/zinder-core/tests/fixtures/pq_ua_lookup_vectors.json`, and
+   `crates/zinder-core/tests/integration/post_quantum_lookup.rs`.
+5. Run the fixture consumers.
+
+   ```bash
+   cargo nextest run --profile=ci \
+     -p zinder-testkit -p zinder-source -p zinder-core -p zinder-ingest \
+     -p zinder-query -p zinder-explorer -p zinder-materializer \
+     -p zinder-compat-cipherscan -p zinder-client
+   ```

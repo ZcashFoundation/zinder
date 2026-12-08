@@ -40,7 +40,14 @@ require_single_runtime_pin Zakura \
   'docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6' \
   '(docker\.io/)?zakuracore/zakura:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'
 
-workspace_tree="$(cargo tree --workspace --locked --prefix none)"
+# Zakura's fork of the librustzcash stack, which only `zinder_source::decode`
+# uses, brings its own versions of shared crates such as
+# `incrementalmerkletree`. Its types never reach the `zebra-chain` boundary, so
+# the cohort check leaves out every crate only that stack reaches.
+workspace_tree="$(
+  cargo tree --workspace --locked --prefix none \
+    --prune zakura-primitives --prune zakura-protocol
+)"
 zebra_tree="$(cargo tree -p zebra-chain --locked --prefix none)"
 
 resolved_versions() {

@@ -139,6 +139,10 @@ pub mod lock_time {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LockTimeUnlocked {}
 /// Component counts feeding the privacy classifier and the wire surface.
+///
+/// The counts carry no serialized sizes, and ZIP 317 counts transparent inputs
+/// and outputs by size, so a transaction's logical actions cannot be derived
+/// from them. Read the `logical_actions` field beside them instead.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransactionComponentCounts {
@@ -157,12 +161,10 @@ pub struct TransactionComponentCounts {
     #[prost(uint32, tag = "7")]
     pub ironwood_action_count: u32,
 }
-/// Single typed value carrying every public fact the explorer renders for a
-/// transaction.
+/// Scalar public facts the explorer renders for a transaction.
 ///
-/// Parsed once by `zinder_source::parse_transaction_public_facts` from raw
-/// transaction bytes plus the node-discovered network upgrade table per
-/// [ADR-0018](../../../../../docs/adrs/0018-transaction-facts-status-and-broadcast.md).
+/// The node source decoder derives these facts from the serialized
+/// transaction and the network upgrade table.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransactionPublicFacts {
@@ -265,6 +267,42 @@ pub struct TransparentOutput {
     #[prost(message, optional, tag = "3")]
     pub spent_by: ::core::option::Option<super::wallet::TransparentSpend>,
 }
+/// One post-quantum input of a version 7 transaction.
+///
+/// A post-quantum input spends a post-quantum output and has no script.
+/// `input_index` counts within the transaction's post-quantum inputs, the list
+/// the draft lightwalletd protocol names `pqVin`. `value_zat` is the spent
+/// output's value when the fee view resolved it; absence must not be
+/// interpreted as zero.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PostQuantumInput {
+    #[prost(uint32, tag = "1")]
+    pub input_index: u32,
+    #[prost(message, optional, tag = "2")]
+    pub spent_outpoint: ::core::option::Option<super::wallet::OutPoint>,
+    #[prost(uint64, optional, tag = "3")]
+    pub value_zat: ::core::option::Option<u64>,
+}
+/// One post-quantum output of a version 7 transaction.
+///
+/// `output_index` continues the transaction's output index space after its
+/// script outputs, so it is also the output's outpoint index. The draft
+/// lightwalletd protocol names this list `pqVout`. `spent_by` follows the rules
+/// of `TransparentOutput.spent_by`, and its `input_index` counts within the
+/// spending transaction's post-quantum inputs.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PostQuantumOutput {
+    #[prost(uint32, tag = "1")]
+    pub output_index: u32,
+    #[prost(uint64, tag = "2")]
+    pub value_zat: u64,
+    #[prost(message, optional, tag = "3")]
+    pub lock: ::core::option::Option<super::wallet::PostQuantumLock>,
+    #[prost(message, optional, tag = "4")]
+    pub spent_by: ::core::option::Option<super::wallet::TransparentSpend>,
+}
 /// `ExplorerQuery.TransactionDetail` request.
 ///
 /// `at_epoch_id` optionally pins the read to a specific chain epoch so the
@@ -295,13 +333,28 @@ pub struct TransactionDetailRequest {
 /// bytes plus projected fee rows. Each entry combines input identity and
 /// optional prevout resolution so callers do not have to correlate parallel
 /// arrays. Library compositions with a canonical secondary may merge values and
-/// scripts recovered from retained parent facts. `prevout_resolution_status`
-/// and `paid_fee_zat` remain fee materialized-view fields advertised by
-/// `EXPLORER_TRANSACTION_FEES_V1`.
-/// `paid_fee_zat` additionally requires `facts.privacy_shape ==  TRANSPARENT_ONLY`; shielded and unclassified transactions omit it because
-/// canonical facts do not retain the value balances needed to prove their
-/// actual fee. Consumers fall back to
-/// `TransactionPublicFacts.counts.zip317_conventional_fee_zat` when absent.
+/// scripts recovered from retained parent facts.
+///
+/// `paid_fee_zat` is the fee the transaction paid: its transparent input
+/// values plus its Sprout, Sapling, Orchard, and Ironwood value balances, minus
+/// its transparent output values. A version 7 transaction states its fee, and
+/// the explorer reports that fee from the transaction alone, mined or pending,
+/// whatever the fee view holds. For another mined transaction the fee and
+/// `prevout_resolution_status` come from the fee materialized view advertised by
+/// `EXPLORER_TRANSACTION_FEES_V1`, which sets the fee once every transparent
+/// input's previous output is resolved, for every privacy shape. For another
+/// mempool transaction the explorer derives it from the transaction alone and
+/// resolves no previous output, so it is present only when the transaction has
+/// no transparent inputs. Coinbase transactions never carry it.
+///
+/// `zip317_conventional_fee_zat` is the ZIP 317 conventional fee for the
+/// transaction's shape: the marginal fee at the mined block height, or at the
+/// next block height for a mempool transaction, times its logical actions,
+/// with the ZIP 317 grace floor. Transparent inputs and outputs count by
+/// serialized size: one action per started 150 bytes of inputs or 34 bytes of
+/// outputs, whichever is larger. It is absent for a coinbase and for a
+/// transaction whose version or sections Zinder does not model. It is the fee
+/// a wallet should attach, not the fee the transaction paid.
 ///
 /// `transparent_inputs` and `transparent_outputs` are ordered public facts for
 /// mined and mempool transactions. Mined inputs may carry retained parent values
@@ -342,6 +395,16 @@ pub struct TransactionDetailResponse {
     pub intrinsic_value_balances: ::core::option::Option<
         TransactionIntrinsicValueBalances,
     >,
+    #[prost(uint64, optional, tag = "11")]
+    pub zip317_conventional_fee_zat: ::core::option::Option<u64>,
+    /// Post-quantum inputs of a version 7 transaction, in input order.
+    #[prost(message, repeated, tag = "12")]
+    pub post_quantum_inputs: ::prost::alloc::vec::Vec<PostQuantumInput>,
+    /// Post-quantum outputs of a version 7 transaction, in output order. The
+    /// `transparent_outputs.spent_by` unavailable field also covers their
+    /// `spent_by`.
+    #[prost(message, repeated, tag = "13")]
+    pub post_quantum_outputs: ::prost::alloc::vec::Vec<PostQuantumOutput>,
 }
 /// Compact summary of one canonical block.
 ///
@@ -375,16 +438,17 @@ pub struct BlockSummary {
     /// renders block size without re-fetching the block.
     #[prost(uint64, tag = "6")]
     pub total_size_bytes: u64,
-    /// Sum of `zip317_conventional_fee_zat` across every non-coinbase
-    /// transaction in the block. ZIP-317 conventional floor; the actual
-    /// paid-fee sum is in `paid_fees_collected_zat` and only populated when
-    /// the `TransactionFeesConsumer` has resolved every transparent input.
+    /// Sum of the ZIP 317 conventional fee, at this block's height, across
+    /// every non-coinbase transaction whose logical actions Zinder can count.
+    /// This is what wallets should have attached, not what they paid; the paid
+    /// sum is `paid_fees_collected_zat`.
     #[prost(uint64, tag = "7")]
     pub fees_collected_zat: u64,
-    /// Sum of actual paid fees across every non-coinbase transaction, when
-    /// every transparent input could be resolved through the wallet plane's
-    /// prevout index. Absent when at least one transaction is missing prevout
-    /// values; consumers fall back to `fees_collected_zat`.
+    /// Sum of the fees the block's non-coinbase transactions paid, each their
+    /// transparent input values plus shielded value balances minus transparent
+    /// output values. Absent when any transaction's fee is unknown, such as when
+    /// a previous output could not be resolved; consumers fall back to
+    /// `fees_collected_zat`.
     #[prost(uint64, optional, tag = "8")]
     pub paid_fees_collected_zat: ::core::option::Option<u64>,
     /// Sum of transparent coinbase outputs, in zatoshis. Shielded coinbase
@@ -432,15 +496,16 @@ pub struct BlockSummaryRecord {
     /// Reference: Zcash protocol spec term `\rpcByteOrder`.
     #[prost(string, repeated, tag = "2")]
     pub transaction_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Number of non-coinbase transactions in this block.
+    /// Number of non-coinbase transactions in this block whose ZIP 317
+    /// conventional fee Zinder can price.
     #[prost(uint32, tag = "3")]
     pub fee_transaction_count: u32,
-    /// Smallest ZIP-317 conventional fee floor among non-coinbase transactions,
-    /// zero when the block has no non-coinbase transactions.
+    /// Smallest ZIP-317 conventional fee among those transactions, zero when
+    /// there are none.
     #[prost(uint64, tag = "4")]
     pub min_zip317_conventional_fee_zat: u64,
-    /// Largest ZIP-317 conventional fee floor among non-coinbase transactions,
-    /// zero when the block has no non-coinbase transactions.
+    /// Largest ZIP-317 conventional fee among those transactions, zero when
+    /// there are none.
     #[prost(uint64, tag = "5")]
     pub max_zip317_conventional_fee_zat: u64,
 }
@@ -509,6 +574,9 @@ pub struct CoinbaseTransactionSummary {
     /// complete classification. Shielded values and receivers remain encrypted.
     #[prost(bool, optional, tag = "3")]
     pub has_shielded_outputs: ::core::option::Option<bool>,
+    /// Post-quantum coinbase outputs, in output order, without `spent_by`.
+    #[prost(message, repeated, tag = "4")]
+    pub post_quantum_outputs: ::prost::alloc::vec::Vec<PostQuantumOutput>,
 }
 /// `ExplorerQuery.BlockProductionSeries` request.
 ///
@@ -778,6 +846,14 @@ pub struct BlockTransaction {
     /// at the product edge.
     #[prost(message, repeated, tag = "6")]
     pub transparent_inputs: ::prost::alloc::vec::Vec<TransparentInput>,
+    /// Post-quantum outputs of a version 7 transaction, in output order, without
+    /// `spent_by`.
+    #[prost(message, repeated, tag = "7")]
+    pub post_quantum_outputs: ::prost::alloc::vec::Vec<PostQuantumOutput>,
+    /// Post-quantum inputs of a version 7 transaction, in input order, with the
+    /// retained value of each spent output.
+    #[prost(message, repeated, tag = "8")]
+    pub post_quantum_inputs: ::prost::alloc::vec::Vec<PostQuantumInput>,
 }
 /// `ExplorerQuery.BlockTransactions` response.
 ///
@@ -873,24 +949,33 @@ pub struct TransactionMatch {
     #[prost(string, tag = "4")]
     pub mined_block_hash: ::prost::alloc::string::String,
 }
-/// Transparent (P2PKH or P2SH) address candidate.
+/// Transparent address candidate: a P2PKH or P2SH address, or a post-quantum
+/// lookup string.
 ///
 /// The classifier verifies that the input parses as a valid Zcash
-/// transparent address on the configured network; existence of on-chain
-/// history is not asserted.
+/// transparent address on the configured network, through the same parser
+/// the transparent address reads use; existence of on-chain history is not
+/// asserted.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransparentAddressMatch {
-    /// Canonical base58check form of the address.
+    /// Canonical base58check form of a script address, or the canonical
+    /// lookup string of a post-quantum key: lowercase, holding the
+    /// post-quantum receiver alone.
     #[prost(string, tag = "1")]
     pub canonical_form: ::prost::alloc::string::String,
-    /// SHA-256 of the canonical scriptPubKey, in 32-byte form. Matches the
-    /// `script_hash` selector accepted by every transparent-address request.
+    /// Transparent lock hash, in 32-byte form: of the canonical scriptPubKey
+    /// for a script address, or of the post-quantum lock for a lookup string.
+    /// Matches the `lock_hash` selector accepted by every transparent-address
+    /// request.
     #[prost(bytes = "vec", tag = "2")]
-    pub address_script_hash: ::prost::alloc::vec::Vec<u8>,
-    /// True for P2PKH; false for P2SH.
+    pub lock_hash: ::prost::alloc::vec::Vec<u8>,
+    /// True for P2PKH; false for P2SH and post-quantum keys.
     #[prost(bool, tag = "3")]
     pub is_p2pkh: bool,
+    /// The post-quantum key a lookup string names; unset for a script address.
+    #[prost(message, optional, tag = "4")]
+    pub post_quantum: ::core::option::Option<super::wallet::PostQuantumLock>,
 }
 /// ZIP-320 TEX address candidate.
 ///
@@ -922,9 +1007,12 @@ pub struct TexAddressMatch {
 /// ZIP-316 unified address candidate.
 ///
 /// The classifier decodes the receiver typecodes and surfaces each
-/// receiver as its own routing hint; transparent receivers carry a
-/// `TransparentAddressMatch`, while shielded receivers carry the typed
-/// `NotPubliclyIndexable` refusal.
+/// receiver as its own routing hint; transparent and post-quantum receivers
+/// carry a `TransparentAddressMatch`, while shielded receivers carry the
+/// typed `NotPubliclyIndexable` refusal. A post-quantum lookup string with an
+/// Orchard or unrecognized receiver beside its post-quantum receiver produces
+/// this candidate after its `TransparentAddressMatch`; a lookup string without
+/// one produces only the `TransparentAddressMatch`.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UnifiedAddressMatch {
@@ -1183,9 +1271,8 @@ pub struct MempoolSummaryRequest {}
 ///
 /// Aggregates the current mempool snapshot into a single page-friendly
 /// shape: total counts, byte size, privacy-shape distribution, version
-/// distribution, and freshness extremes. The handler parses every entry
-/// via `zinder_source::parse_transaction_public_facts` so the shape and
-/// version classifiers stay in lockstep with `TransactionDetail`.
+/// distribution, and freshness extremes. The summary uses the same
+/// transaction facts as `TransactionDetail`.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MempoolSummaryResponse {
@@ -1299,19 +1386,23 @@ pub struct MempoolActivityEntry {
     /// Coarse transaction version classification.
     #[prost(message, optional, tag = "5")]
     pub version: ::core::option::Option<TransactionVersion>,
-    /// ZIP-317 conventional fee floor for this entry, in zatoshis. Always
-    /// populated.
-    #[prost(uint64, tag = "6")]
-    pub zip317_conventional_fee_zat: u64,
-    /// Actual paid fee, in zatoshis. Populated when the explorer advertises
-    /// `EXPLORER_TRANSACTION_FEES_V1` and the wallet plane's mempool prevout
-    /// index resolved every transparent input for this entry. Absent
-    /// otherwise; consumers fall back to `zip317_conventional_fee_zat`.
+    /// ZIP-317 conventional fee for this entry at the next block height, in
+    /// zatoshis. Absent when Zinder cannot count the entry's logical actions or
+    /// the snapshot carries no tip.
+    #[prost(uint64, optional, tag = "6")]
+    pub zip317_conventional_fee_zat: ::core::option::Option<u64>,
+    /// Fee the entry pays, in zatoshis: transparent input values plus shielded
+    /// value balances minus transparent output values. The mempool surface does
+    /// not resolve previous outputs, so this is present only when the fee needs
+    /// no previous-output value: a version 7 entry, which states its fee, or an
+    /// entry without transparent inputs. Consumers fall back to
+    /// `zip317_conventional_fee_zat`.
     #[prost(uint64, optional, tag = "7")]
     pub paid_fee_zat: ::core::option::Option<u64>,
-    /// ZIP-317 logical-action count for this entry. The fee floor formula's
-    /// input; surfaced separately so consumers can render fee-per-action
-    /// without re-deriving from the component counts.
+    /// ZIP-317 logical-action count for this entry, the fee floor formula's
+    /// input. Transparent inputs and outputs count by serialized size, which
+    /// `component_counts` does not carry, so consumers cannot derive this count
+    /// from them.
     #[prost(uint32, tag = "8")]
     pub logical_actions: u32,
     /// Parsed transaction component counts. These are derived from the live
@@ -1319,9 +1410,9 @@ pub struct MempoolActivityEntry {
     /// materialized view is involved.
     #[prost(message, optional, tag = "9")]
     pub component_counts: ::core::option::Option<TransactionComponentCounts>,
-    /// Sum of every transparent output created by this transaction, in
-    /// zatoshis. Shielded output values are encrypted and are deliberately not
-    /// included.
+    /// Sum of every transparent output created by this transaction, script and
+    /// post-quantum, in zatoshis. Shielded output values are encrypted and are
+    /// deliberately not included.
     #[prost(uint64, tag = "10")]
     pub transparent_output_total_zat: u64,
 }
@@ -1454,16 +1545,21 @@ pub struct TransparentAddressActivityEntry {
     #[prost(bool, tag = "15")]
     pub input_facts_complete: bool,
 }
-/// Current balance and lifetime facts for one transparent script hash.
+/// Current balance and lifetime facts for one transparent lock hash.
 ///
 /// Lifetime fields are absent for a valid address with no retained history.
-/// `script_pub_key` is absent when the request supplied only a script hash and
-/// neither snapshot nor tail facts retained the corresponding raw script.
+/// The address's lock is `script_pub_key` for a script address and
+/// `post_quantum` for a post-quantum key. Both are absent when the request
+/// supplied only a lock hash and neither snapshot nor tail facts retained the
+/// corresponding lock.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransparentAddressSummary {
     #[prost(bytes = "vec", optional, tag = "1")]
     pub script_pub_key: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// Lock of a post-quantum address.
+    #[prost(message, optional, tag = "8")]
+    pub post_quantum: ::core::option::Option<super::wallet::PostQuantumLock>,
     #[prost(uint64, tag = "2")]
     pub balance_zat: u64,
     #[prost(uint64, optional, tag = "3")]
@@ -1579,7 +1675,7 @@ pub struct TransparentAddressDeltasResponse {
 ///
 /// Storage-only: never returned directly on the wire. Encoded into the
 /// `transparent_address_deltas` column family value bytes; the key carries
-/// `(address_script_hash, ascending_height, in_block_position, kind, index)`.
+/// `(lock_hash, ascending_height, in_block_position, kind, index)`.
 /// The handler projects this onto `TransparentAddressDeltasEntry`, pulling
 /// the height from the key.
 #[allow(clippy::all)]
@@ -1610,10 +1706,10 @@ pub struct FeeSummaryRequest {
 }
 /// `ExplorerQuery.FeeSummary` response.
 ///
-/// The fee fields are ZIP-317 conventional fee floors, not miner-collected
-/// fees. Computing actual fees requires prevout resolution and is
-/// intentionally out of scope for `v1`; the conventional-fee floor is the
-/// minimum a wallet should attach to a transaction with the given shape.
+/// The fee fields are ZIP-317 conventional fees, each priced at its block's
+/// height, not miner-collected fees. The conventional fee is what a wallet
+/// should attach to a transaction of the given shape;
+/// `BlockSummary.paid_fees_collected_zat` carries the paid totals.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FeeSummaryResponse {
@@ -1622,8 +1718,9 @@ pub struct FeeSummaryResponse {
     /// Number of canonical blocks the response aggregated.
     #[prost(uint32, tag = "2")]
     pub block_count: u32,
-    /// Number of non-coinbase transactions across the aggregated range.
-    /// Coinbase transactions are excluded because they have no fee.
+    /// Number of non-coinbase transactions across the aggregated range whose
+    /// conventional fee Zinder can price. Coinbase transactions are excluded
+    /// because they have no fee.
     #[prost(uint32, tag = "3")]
     pub transaction_count: u32,
     /// Sum of `zip317_conventional_fee_zat` across every non-coinbase
@@ -2069,7 +2166,7 @@ pub struct TransactionComponentSummaryResponse {
 /// `ExplorerQuery.TransparentAddressRanking` request.
 ///
 /// Offset is a rank offset in the response's deterministic
-/// `(balance descending, script hash ascending)` order. The server caps limit;
+/// `(balance descending, lock hash ascending)` order. The server caps limit;
 /// callers must not assume an unbounded page.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2079,17 +2176,16 @@ pub struct TransparentAddressRankingRequest {
     #[prost(uint64, tag = "2")]
     pub offset: u64,
 }
-/// One positive-balance standard transparent script in rank order.
+/// One positive-balance transparent address in rank order: a standard P2PKH
+/// or P2SH script, or a post-quantum key.
 ///
 /// Address string encoding remains an edge concern because it depends on the
-/// target network. The native surface returns the canonical raw script.
+/// target network. The native surface returns the canonical lock.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransparentAddressRankingEntry {
     #[prost(uint64, tag = "1")]
     pub rank: u64,
-    #[prost(bytes = "vec", tag = "2")]
-    pub script_pub_key: ::prost::alloc::vec::Vec<u8>,
     #[prost(uint64, tag = "3")]
     pub balance_zat: u64,
     #[prost(uint64, optional, tag = "4")]
@@ -2102,6 +2198,23 @@ pub struct TransparentAddressRankingEntry {
     pub first_seen_unix_seconds: ::core::option::Option<i64>,
     #[prost(int64, optional, tag = "8")]
     pub last_seen_unix_seconds: ::core::option::Option<i64>,
+    /// What spending the address's coins must satisfy. Exactly one arm is set.
+    #[prost(oneof = "transparent_address_ranking_entry::Lock", tags = "2, 9")]
+    pub lock: ::core::option::Option<transparent_address_ranking_entry::Lock>,
+}
+/// Nested message and enum types in `TransparentAddressRankingEntry`.
+pub mod transparent_address_ranking_entry {
+    /// What spending the address's coins must satisfy. Exactly one arm is set.
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Lock {
+        /// Raw scriptPubKey of a P2PKH or P2SH address.
+        #[prost(bytes, tag = "2")]
+        ScriptPubKey(::prost::alloc::vec::Vec<u8>),
+        /// Lock of a post-quantum address.
+        #[prost(message, tag = "9")]
+        PostQuantum(super::super::wallet::PostQuantumLock),
+    }
 }
 /// Recovery coverage for transparent-address ranking and lifetime facts.
 #[allow(clippy::all)]
@@ -2116,7 +2229,7 @@ pub struct TransparentAddressRankingCoverage {
     #[prost(bool, tag = "4")]
     pub lifetime_statistics_complete: bool,
 }
-/// Positive-address count and balance for one standard script template.
+/// Positive-address count and balance for one kind of transparent address.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransparentAddressScriptTypeSummary {
@@ -2603,7 +2716,7 @@ pub struct NetworkUpgradeStatusResponse {
 ///
 /// Storage-only: never returned directly on the wire. Encoded into the
 /// `transparent_address_activity` column family value bytes; the key
-/// carries `(address_script_hash, reverse_height, in_block_position)`.
+/// carries `(lock_hash, reverse_height, in_block_position)`.
 /// The handler projects this onto the wire `TransparentAddressActivityEntry`
 /// shape and pulls the height + timestamp it already knows from the key.
 #[allow(clippy::all)]
@@ -2637,17 +2750,20 @@ pub struct TransparentAddressActivityRecord {
 ///
 /// Storage-only: never returned directly on the wire. The
 /// `TransactionDetail` handler reads this record and projects the values
-/// onto `TransactionDetailResponse`; the `RecentTransactions` handler reads
-/// it to populate the per-entry `paid_fee_zat`. One record per non-
+/// onto `TransactionDetailResponse`; the `RecentTransactions`,
+/// `TransactionHistory`, and `OverviewSnapshot` handlers read it to populate
+/// the per-entry `paid_fee_zat`. One record per non-
 /// coinbase transaction the consumer has indexed; the key is the canonical
 /// 32-byte transaction id.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TransactionFeesRecord {
-    /// Paid fee in zatoshis (`sum(transparent_input_value) -  sum(transparent_output_value)`). Set only for fully resolved
-    /// transparent-only transactions. Shielded and unclassified transactions
-    /// leave it unset because canonical facts do not retain the value balances
-    /// required to distinguish shielded transfers from the actual paid fee.
+    /// Paid fee in zatoshis: the transparent input values plus the Sprout,
+    /// Sapling, Orchard, and Ironwood value balances, minus the transparent
+    /// output values. Set for a version 7 transaction to the fee it states, and
+    /// for another transaction when every transparent input's previous output
+    /// is resolved and the transaction's value balances are known, whatever its
+    /// privacy shape.
     #[prost(uint64, optional, tag = "1")]
     pub paid_fee_zat: ::core::option::Option<u64>,
     /// Status of the prevout resolution that produced `paid_fee_zat`.
@@ -2658,11 +2774,15 @@ pub struct TransactionFeesRecord {
     /// do not appear in this column family).
     #[prost(message, repeated, tag = "3")]
     pub transparent_inputs: ::prost::alloc::vec::Vec<TransparentInputValueRecord>,
-    /// ZIP-317 logical-action count, mirrored from the parsed component
-    /// counts so the mempool path can populate `MempoolActivityEntry.logical_actions`
-    /// without re-parsing.
+    /// ZIP-317 logical-action count, computed from the parsed component counts
+    /// and transparent serialized sizes so the mempool path can populate
+    /// `MempoolActivityEntry.logical_actions` without re-parsing.
     #[prost(uint32, tag = "4")]
     pub logical_actions: u32,
+    /// Per-input post-quantum prevout values of a version 7 transaction,
+    /// indexed by post-quantum input position.
+    #[prost(message, repeated, tag = "5")]
+    pub post_quantum_inputs: ::prost::alloc::vec::Vec<TransparentInputValueRecord>,
 }
 /// `ExplorerQuery.RecentTransactions` request.
 ///
@@ -2694,8 +2814,10 @@ pub struct RecentTransactionsChunk {
 /// One row in the `recent_transactions` materialized view.
 ///
 /// Denormalized to keep a recent-transactions panel renderable from one
-/// streaming RPC. `zip317_conventional_fee_zat` is unset for coinbase rows;
-/// `paid_fee_zat` is set only when every transparent prevout was resolved.
+/// streaming RPC. `zip317_conventional_fee_zat` is priced at the row's block
+/// height and unset for coinbase rows and for transactions whose logical
+/// actions Zinder cannot count; `paid_fee_zat` is set only when every
+/// transparent prevout was resolved.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RecentTransactionEntry {
@@ -2721,7 +2843,9 @@ pub struct RecentTransactionEntry {
     pub zip317_conventional_fee_zat: ::core::option::Option<u64>,
     #[prost(uint64, optional, tag = "10")]
     pub paid_fee_zat: ::core::option::Option<u64>,
-    /// ZIP-317 logical-action count before applying the fee layer's grace floor.
+    /// ZIP-317 logical-action count before applying the fee layer's grace
+    /// floor. Transparent inputs and outputs count by serialized size, so the
+    /// count cannot be derived from `component_counts`.
     #[prost(uint32, tag = "11")]
     pub logical_actions: u32,
 }
@@ -2883,11 +3007,10 @@ pub struct TransactionHistoryEntry {
     pub zip317_conventional_fee_zat: ::core::option::Option<u64>,
     #[prost(uint64, optional, tag = "10")]
     pub paid_fee_zat: ::core::option::Option<u64>,
-    /// ZIP-317 logical-action count for the transaction. Always set,
-    /// including for coinbase (which contributes a single transparent
-    /// output and therefore logical_actions = 1 after the GRACE_ACTIONS
-    /// floor is applied at the fee layer, but the unfloored count here is
-    /// the raw shape value).
+    /// ZIP-317 logical-action count for the transaction before the fee
+    /// layer's grace floor. Always set, including for a coinbase. Transparent
+    /// inputs and outputs count by serialized size, so the count cannot be
+    /// derived from `component_counts`.
     #[prost(uint32, tag = "11")]
     pub logical_actions: u32,
     /// Canonical zero-based position inside the block.
@@ -3010,8 +3133,27 @@ pub struct DisplacedBlockCoinbaseOutput {
     #[prost(bytes = "vec", tag = "3")]
     pub script_pub_key: ::prost::alloc::vec::Vec<u8>,
 }
+/// One post-quantum coinbase payout retained with a displaced block.
+///
+/// `output_index` continues the coinbase's output index space after its script
+/// outputs. The lock is exposed instead of a lookup string, for the same reason
+/// `DisplacedBlockCoinbaseOutput` exposes the raw script.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DisplacedBlockPostQuantumCoinbaseOutput {
+    #[prost(uint32, tag = "1")]
+    pub output_index: u32,
+    #[prost(uint64, tag = "2")]
+    pub value_zat: u64,
+    #[prost(message, optional, tag = "3")]
+    pub lock: ::core::option::Option<super::wallet::PostQuantumLock>,
+}
 /// Product-neutral facts captured when a previously canonical block is
 /// displaced by an accepted replacement branch.
+///
+/// `coinbase_outputs` lists the coinbase's script outputs and
+/// `post_quantum_coinbase_outputs` its post-quantum outputs, each in output
+/// order.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DisplacedBlockSummary {
@@ -3037,6 +3179,10 @@ pub struct DisplacedBlockSummary {
     pub displacement_epoch_id: u64,
     #[prost(uint64, tag = "11")]
     pub displaced_at_millis: u64,
+    #[prost(message, repeated, tag = "12")]
+    pub post_quantum_coinbase_outputs: ::prost::alloc::vec::Vec<
+        DisplacedBlockPostQuantumCoinbaseOutput,
+    >,
 }
 /// Current canonical block facts compared with one displaced block at the same
 /// height.
@@ -3063,6 +3209,10 @@ pub struct DisplacedBlockCanonicalCounterpart {
     pub transaction_count: u32,
     #[prost(message, repeated, tag = "8")]
     pub coinbase_outputs: ::prost::alloc::vec::Vec<DisplacedBlockCoinbaseOutput>,
+    #[prost(message, repeated, tag = "9")]
+    pub post_quantum_coinbase_outputs: ::prost::alloc::vec::Vec<
+        DisplacedBlockPostQuantumCoinbaseOutput,
+    >,
 }
 /// One displaced block and the canonical block currently visible at its former
 /// height, both resolved against the response freshness epoch.
@@ -3217,7 +3367,7 @@ pub struct OverviewSnapshotResponse {
     pub tip_block_time_unix_seconds: i64,
     /// Mempool snapshot (counts and freshness extremes) at the bundle's
     /// observation instant. Absent when the wallet query structurally lacks
-    /// `wallet.snapshot.mempool_v3`; `freshness.unavailable` then contains the
+    /// `wallet.snapshot.mempool_v4`; `freshness.unavailable` then contains the
     /// field path `mempool`.
     #[prost(message, optional, tag = "3")]
     pub mempool: ::core::option::Option<OverviewMempool>,
@@ -3300,9 +3450,10 @@ pub struct OverviewMempoolEvents {
 }
 /// Fee-summary sub-field of `OverviewSnapshotResponse`.
 ///
-/// Mirrors `FeeSummaryResponse`. The values aggregate ZIP-317
-/// conventional-fee floors across non-coinbase transactions in the last
-/// `block_count` blocks ending at the snapshot's tip.
+/// Mirrors `FeeSummaryResponse`. The values aggregate ZIP-317 conventional
+/// fees, each priced at its block's height, across the non-coinbase
+/// transactions Zinder can price in the last `block_count` blocks ending at
+/// the snapshot's tip.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OverviewFeeSummary {
@@ -3313,7 +3464,7 @@ pub struct OverviewFeeSummary {
     #[prost(uint32, tag = "1")]
     pub block_count: u32,
     /// Number of non-coinbase transactions in the aggregate. Zero when the
-    /// window contains only coinbases.
+    /// window holds no transaction Zinder can price.
     #[prost(uint32, tag = "2")]
     pub transaction_count: u32,
     /// Sum of `zip317_conventional_fee_zat` across the window. Zero when
@@ -3402,6 +3553,7 @@ pub enum TransactionVersionKind {
     V5 = 5,
     Unsupported = 6,
     V6 = 7,
+    V7 = 8,
 }
 impl TransactionVersionKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3418,6 +3570,7 @@ impl TransactionVersionKind {
             Self::V5 => "TRANSACTION_VERSION_KIND_V5",
             Self::Unsupported => "TRANSACTION_VERSION_KIND_UNSUPPORTED",
             Self::V6 => "TRANSACTION_VERSION_KIND_V6",
+            Self::V7 => "TRANSACTION_VERSION_KIND_V7",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3431,6 +3584,7 @@ impl TransactionVersionKind {
             "TRANSACTION_VERSION_KIND_V5" => Some(Self::V5),
             "TRANSACTION_VERSION_KIND_UNSUPPORTED" => Some(Self::Unsupported),
             "TRANSACTION_VERSION_KIND_V6" => Some(Self::V6),
+            "TRANSACTION_VERSION_KIND_V7" => Some(Self::V7),
             _ => None,
         }
     }
@@ -3659,6 +3813,11 @@ pub enum UnifiedAddressReceiverKind {
     /// body carries a `NotPubliclyIndexable` shape with
     /// `UNAVAILABLE_PARSER_VERSION_UNSUPPORTED` semantics.
     Unknown = 5,
+    /// Post-quantum receiver (provisional typecode 0x04) of a `tu` address
+    /// that is a post-quantum lookup string. The receiver body carries a
+    /// `TransparentAddressMatch` whose `canonical_form` is the lookup string
+    /// naming that key alone.
+    PostQuantum = 6,
 }
 impl UnifiedAddressReceiverKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3673,6 +3832,7 @@ impl UnifiedAddressReceiverKind {
             Self::Sapling => "UNIFIED_ADDRESS_RECEIVER_KIND_SAPLING",
             Self::Orchard => "UNIFIED_ADDRESS_RECEIVER_KIND_ORCHARD",
             Self::Unknown => "UNIFIED_ADDRESS_RECEIVER_KIND_UNKNOWN",
+            Self::PostQuantum => "UNIFIED_ADDRESS_RECEIVER_KIND_POST_QUANTUM",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3684,11 +3844,13 @@ impl UnifiedAddressReceiverKind {
             "UNIFIED_ADDRESS_RECEIVER_KIND_SAPLING" => Some(Self::Sapling),
             "UNIFIED_ADDRESS_RECEIVER_KIND_ORCHARD" => Some(Self::Orchard),
             "UNIFIED_ADDRESS_RECEIVER_KIND_UNKNOWN" => Some(Self::Unknown),
+            "UNIFIED_ADDRESS_RECEIVER_KIND_POST_QUANTUM" => Some(Self::PostQuantum),
             _ => None,
         }
     }
 }
-/// Standard transparent script template represented by a ranking aggregate.
+/// Kind of transparent address a ranking aggregate represents: a standard
+/// script template or a post-quantum key.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -3696,6 +3858,7 @@ pub enum TransparentScriptType {
     Unspecified = 0,
     P2pkh = 1,
     P2sh = 2,
+    PostQuantum = 3,
 }
 impl TransparentScriptType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3707,6 +3870,7 @@ impl TransparentScriptType {
             Self::Unspecified => "TRANSPARENT_SCRIPT_TYPE_UNSPECIFIED",
             Self::P2pkh => "TRANSPARENT_SCRIPT_TYPE_P2PKH",
             Self::P2sh => "TRANSPARENT_SCRIPT_TYPE_P2SH",
+            Self::PostQuantum => "TRANSPARENT_SCRIPT_TYPE_POST_QUANTUM",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3715,6 +3879,7 @@ impl TransparentScriptType {
             "TRANSPARENT_SCRIPT_TYPE_UNSPECIFIED" => Some(Self::Unspecified),
             "TRANSPARENT_SCRIPT_TYPE_P2PKH" => Some(Self::P2pkh),
             "TRANSPARENT_SCRIPT_TYPE_P2SH" => Some(Self::P2sh),
+            "TRANSPARENT_SCRIPT_TYPE_POST_QUANTUM" => Some(Self::PostQuantum),
             _ => None,
         }
     }
@@ -4045,7 +4210,7 @@ pub mod explorer_query_client {
             self.inner.unary(req, path, codec).await
         }
         /// Returns a typed read model for one transaction. Capability:
-        /// `explorer.transaction.detail_v4`.
+        /// `explorer.transaction.detail_v5`.
         pub async fn transaction_detail(
             &mut self,
             request: impl tonic::IntoRequest<super::TransactionDetailRequest>,
@@ -4234,9 +4399,9 @@ pub mod explorer_query_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Returns positive standard transparent scripts in deterministic balance
-        /// order with optional lifetime activity facts. Capability:
-        /// `explorer.transparent_address.ranking_v1`.
+        /// Returns positive-balance transparent addresses, standard scripts and
+        /// post-quantum keys, in deterministic balance order with optional lifetime
+        /// activity facts. Capability: `explorer.transparent_address.ranking_v2`.
         pub async fn transparent_address_ranking(
             &mut self,
             request: impl tonic::IntoRequest<super::TransparentAddressRankingRequest>,
@@ -4329,7 +4494,7 @@ pub mod explorer_query_client {
         /// [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
         /// Shielded receivers, viewing keys, and shielded receivers inside
         /// unified addresses route to the typed `NotPubliclyIndexable` arm and
-        /// never reach a storage read. Capability: `explorer.search_v1`.
+        /// never reach a storage read. Capability: `explorer.search_v2`.
         pub async fn search(
             &mut self,
             request: impl tonic::IntoRequest<super::SearchRequest>,
@@ -4484,7 +4649,7 @@ pub mod explorer_query_client {
         /// no per-address mempool read; pending activity comes from filtering
         /// `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
         /// `transparent_outputs` and `transparent_spends`. Capability:
-        /// `explorer.transparent_address.activity_v2`.
+        /// `explorer.transparent_address.activity_v3`.
         pub async fn transparent_address_activity(
             &mut self,
             request: impl tonic::IntoRequest<super::TransparentAddressActivityRequest>,
@@ -4519,7 +4684,7 @@ pub mod explorer_query_client {
         /// Materialized by `TransparentAddressDeltasConsumer`. The per-transaction
         /// net folds these same events; this surface emits each received output and
         /// each resolved spend individually. Capability:
-        /// `explorer.transparent_address.deltas_v1`.
+        /// `explorer.transparent_address.deltas_v2`.
         pub async fn transparent_address_deltas(
             &mut self,
             request: impl tonic::IntoRequest<super::TransparentAddressDeltasRequest>,
@@ -5254,7 +5419,7 @@ pub mod explorer_query_server {
             tonic::Status,
         >;
         /// Returns a typed read model for one transaction. Capability:
-        /// `explorer.transaction.detail_v4`.
+        /// `explorer.transaction.detail_v5`.
         async fn transaction_detail(
             &self,
             request: tonic::Request<super::TransactionDetailRequest>,
@@ -5311,9 +5476,9 @@ pub mod explorer_query_server {
             tonic::Response<super::TransactionComponentSummaryResponse>,
             tonic::Status,
         >;
-        /// Returns positive standard transparent scripts in deterministic balance
-        /// order with optional lifetime activity facts. Capability:
-        /// `explorer.transparent_address.ranking_v1`.
+        /// Returns positive-balance transparent addresses, standard scripts and
+        /// post-quantum keys, in deterministic balance order with optional lifetime
+        /// activity facts. Capability: `explorer.transparent_address.ranking_v2`.
         async fn transparent_address_ranking(
             &self,
             request: tonic::Request<super::TransparentAddressRankingRequest>,
@@ -5343,7 +5508,7 @@ pub mod explorer_query_server {
         /// [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
         /// Shielded receivers, viewing keys, and shielded receivers inside
         /// unified addresses route to the typed `NotPubliclyIndexable` arm and
-        /// never reach a storage read. Capability: `explorer.search_v1`.
+        /// never reach a storage read. Capability: `explorer.search_v2`.
         async fn search(
             &self,
             request: tonic::Request<super::SearchRequest>,
@@ -5396,7 +5561,7 @@ pub mod explorer_query_server {
         /// no per-address mempool read; pending activity comes from filtering
         /// `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
         /// `transparent_outputs` and `transparent_spends`. Capability:
-        /// `explorer.transparent_address.activity_v2`.
+        /// `explorer.transparent_address.activity_v3`.
         async fn transparent_address_activity(
             &self,
             request: tonic::Request<super::TransparentAddressActivityRequest>,
@@ -5409,7 +5574,7 @@ pub mod explorer_query_server {
         /// Materialized by `TransparentAddressDeltasConsumer`. The per-transaction
         /// net folds these same events; this surface emits each received output and
         /// each resolved spend individually. Capability:
-        /// `explorer.transparent_address.deltas_v1`.
+        /// `explorer.transparent_address.deltas_v2`.
         async fn transparent_address_deltas(
             &self,
             request: tonic::Request<super::TransparentAddressDeltasRequest>,

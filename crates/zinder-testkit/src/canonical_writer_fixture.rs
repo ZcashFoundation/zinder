@@ -198,7 +198,7 @@ impl CanonicalWriterFixture {
             baseline.chain.network() == network_upgrade_activations.network(),
             "chain fixture and network-upgrade activations must use the same network"
         );
-        let artifacts = FixtureChainArtifacts::new(baseline.chain);
+        let artifacts = FixtureChainArtifacts::new(baseline.chain)?;
         let tip_height = baseline
             .tip_height
             .or_else(|| artifacts.chain.tip_height())
@@ -329,7 +329,7 @@ impl CanonicalWriterFixture {
         chain: &ChainFixture,
         settled_tip: BlockId,
     ) -> eyre::Result<CanonicalEventFence> {
-        self.append_fixture_block(&FixtureChainArtifacts::new(chain), settled_tip)
+        self.append_fixture_block(&FixtureChainArtifacts::new(chain)?, settled_tip)
     }
 
     /// Appends each remaining block as a separate event, settling it at commit.
@@ -338,7 +338,7 @@ impl CanonicalWriterFixture {
     ///
     /// Returns an error when the writer rejects an append or a block cannot be built.
     pub fn append_settled_blocks(&mut self, chain: &ChainFixture) -> eyre::Result<()> {
-        let artifacts = FixtureChainArtifacts::new(chain);
+        let artifacts = FixtureChainArtifacts::new(chain)?;
         let tip = self.canonical_primary()?.event_fence().visible_tip();
         for block in artifacts
             .chain
@@ -415,7 +415,7 @@ impl CanonicalWriterFixture {
     ) -> eyre::Result<CanonicalEventFence> {
         let canonical_primary = self.take_canonical_primary()?;
         let expected_fence = canonical_primary.event_fence();
-        let artifacts = FixtureChainArtifacts::new(replacement_chain);
+        let artifacts = FixtureChainArtifacts::new(replacement_chain)?;
         let parent_height = BlockHeight::new(
             first_replaced_height
                 .value()
@@ -622,14 +622,14 @@ struct FixtureChainArtifacts {
 }
 
 impl FixtureChainArtifacts {
-    fn new(chain: &ChainFixture) -> Self {
+    fn new(chain: &ChainFixture) -> eyre::Result<Self> {
         let chain = chain.clone().with_canonical_genesis_parent();
-        Self {
+        Ok(Self {
             transaction_rows: chain.canonical_transaction_rows(),
-            replay_envelopes: chain.block_replay_envelopes(),
+            replay_envelopes: chain.block_replay_envelopes()?,
             compact_blocks: chain.compact_block_artifacts(),
             chain,
-        }
+        })
     }
 
     fn block_index(&self, height: BlockHeight) -> eyre::Result<usize> {

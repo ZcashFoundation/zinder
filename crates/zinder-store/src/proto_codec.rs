@@ -4,15 +4,14 @@ use prost::Message;
 use thiserror::Error;
 use zinder_core::wire::{
     decode_rpc_block_hash_hex, decode_rpc_transaction_id_hex, decode_zinder_native_chain_name,
-    encode_internal_transaction_id, encode_rpc_auth_digest_hex, encode_rpc_block_hash_hex,
-    encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
+    encode_internal_transaction_id, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
+    encode_zinder_native_chain_name,
 };
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
     CompactBlockArtifact, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, MempoolEntry, MempoolEvictionReason, TransactionId,
-    TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint, TransparentSpendEntry,
-    UnixTimestampMillis,
+    TransparentOutPoint, TransparentSpendEntry, UnixTimestampMillis,
 };
 use zinder_proto::v1::wallet;
 
@@ -90,30 +89,12 @@ fn chain_range_reverted_message(reverted: ChainRangeReverted) -> wallet::ChainRa
 }
 
 /// Encodes a mempool entry into the wallet protocol message.
+///
+/// An opaque entry omits `compact_transaction_data` and carries no transparent
+/// outputs or spends.
 #[must_use]
 pub fn mempool_entry_message(entry: &MempoolEntry) -> wallet::MempoolEntry {
-    wallet::MempoolEntry {
-        transaction_id: encode_rpc_transaction_id_hex(entry.transaction_id()),
-        auth_digest: entry
-            .auth_digest()
-            .map_or_default(encode_rpc_auth_digest_hex),
-        raw_transaction_bytes: entry.raw_transaction_bytes().as_slice().into(),
-        compact_transaction_data: Some(compact_transaction_data_message(
-            entry.compact_transaction_data(),
-        )),
-        first_seen_unix_millis: entry.first_seen_unix_millis().value(),
-        first_seen_chain_epoch: Some(chain_epoch_message(entry.first_seen_chain_epoch())),
-        transparent_outputs: entry
-            .transparent_outputs()
-            .iter()
-            .map(transparent_mempool_output_message)
-            .collect(),
-        transparent_spends: entry
-            .transparent_spends()
-            .iter()
-            .map(transparent_mempool_spend_message)
-            .collect(),
-    }
+    zinder_proto::wire::mempool_entry_message(entry)
 }
 
 /// Encodes one structured compact block for the native wallet protocol.
@@ -453,30 +434,6 @@ pub fn event_stream_start_message(start: &EventStreamStartPosition) -> wallet::E
     };
     wallet::EventStreamStart {
         position: Some(position),
-    }
-}
-
-/// Encodes a [`TransparentMempoolOutput`] into the wallet protocol message.
-fn transparent_mempool_output_message(
-    transparent_output: &TransparentMempoolOutput,
-) -> wallet::TransparentMempoolOutput {
-    wallet::TransparentMempoolOutput {
-        address_script_hash: transparent_output.address_script_hash.as_bytes().into(),
-        script_pub_key: transparent_output.script_pub_key.clone(),
-        outpoint: Some(outpoint_message(&transparent_output.outpoint)),
-        value_zat: transparent_output.value_zat,
-    }
-}
-
-/// Encodes a [`TransparentMempoolSpend`] into the wallet protocol message.
-fn transparent_mempool_spend_message(
-    transparent_spend: &TransparentMempoolSpend,
-) -> wallet::TransparentMempoolSpend {
-    wallet::TransparentMempoolSpend {
-        spent_outpoint: Some(outpoint_message(&transparent_spend.spent_outpoint)),
-        spending_transaction_id: encode_rpc_transaction_id_hex(
-            transparent_spend.spending_transaction_id,
-        ),
     }
 }
 

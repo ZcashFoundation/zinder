@@ -125,8 +125,12 @@ impl MempoolIndex {
                 if state.entries.contains_key(&entry.transaction_id()) {
                     return Ok(MempoolIndexPreflight::NoChange);
                 }
+                // An opaque entry has no decoded outpoints to collide.
+                let Some(decoded) = entry.decoded() else {
+                    return Ok(MempoolIndexPreflight::Apply);
+                };
                 let mut output_outpoints = HashSet::new();
-                for output in entry.transparent_outputs() {
+                for output in decoded.transparent_outputs() {
                     if !output_outpoints.insert(output.outpoint) {
                         return Err(MempoolIndexInvariantError::DuplicateOutput {
                             outpoint: output.outpoint,
@@ -139,7 +143,7 @@ impl MempoolIndex {
                     }
                 }
                 let mut spent_outpoints = HashSet::new();
-                for spend in entry.transparent_spends() {
+                for spend in decoded.transparent_spends() {
                     if !spent_outpoints.insert(spend.spent_outpoint) {
                         return Err(MempoolIndexInvariantError::DuplicateSpend {
                             outpoint: spend.spent_outpoint,
@@ -375,12 +379,15 @@ const fn u32_to_usize(count: u32) -> usize {
 }
 
 fn index_secondary_overlays(state: &mut MempoolIndexState, entry: &MempoolEntry) {
-    for transparent_output in entry.transparent_outputs() {
+    let Some(decoded) = entry.decoded() else {
+        return;
+    };
+    for transparent_output in decoded.transparent_outputs() {
         state
             .live_output_outpoints
             .insert(transparent_output.outpoint);
     }
-    for transparent_spend in entry.transparent_spends() {
+    for transparent_spend in decoded.transparent_spends() {
         state
             .live_spent_outpoints
             .insert(transparent_spend.spent_outpoint);
@@ -388,12 +395,15 @@ fn index_secondary_overlays(state: &mut MempoolIndexState, entry: &MempoolEntry)
 }
 
 fn unindex_secondary_overlays(state: &mut MempoolIndexState, entry: &MempoolEntry) {
-    for transparent_output in entry.transparent_outputs() {
+    let Some(decoded) = entry.decoded() else {
+        return;
+    };
+    for transparent_output in decoded.transparent_outputs() {
         state
             .live_output_outpoints
             .remove(&transparent_output.outpoint);
     }
-    for transparent_spend in entry.transparent_spends() {
+    for transparent_spend in decoded.transparent_spends() {
         state
             .live_spent_outpoints
             .remove(&transparent_spend.spent_outpoint);

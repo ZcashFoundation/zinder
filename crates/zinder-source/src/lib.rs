@@ -2,7 +2,10 @@
 //!
 //! This crate normalizes upstream node observations into source-domain values. It
 //! does not decide canonical chain state and does not build durable artifacts.
+//! Its [`decode`] module is the workspace's one decoder of serialized blocks
+//! and transactions.
 
+pub mod decode;
 mod diagnostic_redaction;
 mod json_rpc_mempool;
 mod mempool_source;
@@ -28,6 +31,7 @@ mod zebra_indexer_mempool;
 mod zebra_json_rpc;
 mod zebra_ready_endpoint;
 
+pub use decode::TransactionPublicFactSet;
 pub use diagnostic_redaction::{REDACTED_UNTRUSTED_TEXT, redact_diagnostic, redact_untrusted_text};
 pub use json_rpc_mempool::{
     DEFAULT_MEMPOOL_POLL_INTERVAL, JsonRpcMempoolSource, JsonRpcMempoolSourceOptions,
@@ -65,8 +69,7 @@ pub use source_chain_update::{
 pub use source_error::{SourceError, SourceFailureClass};
 pub use source_subtree_root::{SourceSubtreeRoot, SourceSubtreeRoots};
 pub use source_transaction::{
-    TransactionPublicFactSet, parse_transaction_public_fact_set, parse_transaction_public_facts,
-    transaction_component_counts, transaction_public_fact_set_from_parsed,
+    parse_transaction_public_fact_set, transaction_public_fact_set_from_parsed,
 };
 pub use source_transparent_address::{
     MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES, SourceTransparentAddressBalance,
@@ -74,7 +77,8 @@ pub use source_transparent_address::{
     TransparentAddressLookupError, TransparentAddressRowLimit,
 };
 pub use transparent_address::{
-    MAX_TRANSPARENT_ADDRESS_TEXT_BYTES, TransparentAddressParseError, parse_transparent_address,
+    MAX_TRANSPARENT_ADDRESS_TEXT_BYTES, TransparentAddressParseError, TransparentReceiver,
+    TransparentReceiverParseError, parse_transparent_address, parse_transparent_receiver,
     transparent_address_matches_network,
 };
 pub use transport::{

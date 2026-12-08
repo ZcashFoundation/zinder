@@ -90,7 +90,7 @@ pub struct RocksDbCanonicalSecondary {
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     history_predecessor_digest: [u8; 32],
     pub(super) ready_evidence: CanonicalStoreReadyEvidence,
-    construction_tree_state_checkpoint_policy: Option<ConstructionTreeStateCheckpointPolicy>,
+    construction_tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
     pub(super) stored_set: super::CanonicalStoredSet,
     pub(super) cursor_auth_key: [u8; 32],
     pub(super) activation_schedule: Option<CanonicalActivationSchedule>,
@@ -928,12 +928,10 @@ impl RocksDbCanonicalSecondary {
     }
 
     /// Returns the policy recorded in the authenticated construction manifest.
-    ///
-    /// A legacy manifest without this record returns `None`.
     #[must_use]
     pub const fn construction_tree_state_checkpoint_policy(
         &self,
-    ) -> Option<ConstructionTreeStateCheckpointPolicy> {
+    ) -> ConstructionTreeStateCheckpointPolicy {
         self.construction_tree_state_checkpoint_policy
     }
 

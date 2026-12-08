@@ -145,7 +145,7 @@ kills a mutant in the crate that owns the mutated file.
 Append `--list` to the mutation command to inspect the selected functions and
 mutations. CI splits them across four shards with a 90-minute timeout per
 shard. A GitHub-hosted run took 56 minutes for 130 mutants with `--jobs 3`,
-and the selection lists 567 mutants, about 142 per shard. If a shard
+and the selection lists 695 mutants, about 174 per shard. If a shard
 approaches the timeout, increase the workflow matrix and the `--shard`
 denominator together. Use `--shard 0/4` to run one shard locally.
 
@@ -166,8 +166,14 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-store/src/canonical_store/tree_state_replay.rs \
   --file crates/zinder-store/src/canonical_store/tree_state_densification.rs \
   --file crates/zinder-core/src/network_upgrade_activations.rs \
+  --file crates/zinder-core/src/wire/transaction_fee.rs \
+  --file crates/zinder-core/src/transaction_fee.rs \
+  --file crates/zinder-core/src/transaction_public_facts.rs \
+  --file crates/zinder-core/src/canonical_block_replay.rs \
   --file crates/zinder-source/src/source_block.rs \
-  --file crates/zinder-source/src/source_transaction.rs \
+  --file crates/zinder-source/src/decode/block.rs \
+  --file crates/zinder-source/src/decode/transaction.rs \
+  --file crates/zinder-source/src/decode/zakura.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
   --file crates/zinder-segments/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
@@ -178,6 +184,10 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-core/src/utxo_set_commitment.rs \
   --file crates/zinder-wallet-projection/src/digest.rs \
   --file crates/zinder-core/src/lthash16.rs \
+  --file crates/zinder-core/src/wire/transparent_lock_hash.rs \
+  --file crates/zinder-core/src/wire/post_quantum_lookup.rs \
+  --file crates/zinder-wallet-projection/src/rows.rs \
+  --file crates/zinder-wallet-rocksdb/src/transition.rs \
   --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
   --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
   --re 'variable_value_sort\.rs:.*\b(next_record|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
@@ -186,9 +196,15 @@ cargo mutants --workspace --all-features --cap-lints true \
   --re 'accumulator_hashing\.rs:.*\b(append_row|insert_unspent_output|settle|make_room|submit|spawn|drain|combine|push_row|push_unspent_output|hash_partial|HashingWorkers::start)\b' \
   --re 'zinder-wallet-rocksdb/src/store\.rs:.*\b(hash_prefix_key_ranges|HashPrefixKeyRange|fold_hash_prefix_ranges|HashPrefixRangeTotals|scan_range_count|primary_output_scan_range_count|address_transaction_scan_range_count|read_back_primary_output_rows|scan_primary_output_range|read_back_address_transaction_rows|scan_address_transaction_range|AddressTransactionTotals|PrimaryOutputTotals|PrimaryScanRange|SharedExpectedReorgUndoSuffix|spawn_validation_scan)\b' \
   --re '(utxo_set_commitment|zinder-wallet-projection/src/digest)\.rs:.*\b(combine|fold_lanes)\b' \
-  --re '(artifact_builder|source_transaction)\.rs:.*\b(parse_source_block|bytes_consumed|validate_transaction_byte_layout|validate_transaction_merkle_root|transaction_identifiers|witnessed_transaction_identifiers)\b' \
+  --re 'decode/(block|transaction)\.rs:.*\b(parse_block|bytes_consumed|verify_transaction_merkle_root|transaction_identifiers|witnessed_transaction_identifiers|transaction_component_counts|serialized_size|compact_transaction_data|compact_sapling_outputs|compact_orchard_actions|compact_note_ciphertext_prefix)\b' \
+  --re 'decode/zakura\.rs:.*\b(backend_for|check_transaction_rules|is_null_outpoint|admits_transaction_version|knows_consensus_branch|minimum_transaction_size|refusal|undecoded_bundle|undefined_post_quantum_pair|post_quantum_pair_offsets|transparent_sizes|compact_transaction_data)\b' \
+  --re 'transaction_public_facts\.rs:.*\b(logical_actions|transparent_sizes_fit_counts)\b|canonical_block_replay\.rs:.*\bcheck_format_facts\b' \
+  --re 'transaction_fee\.rs:.*\b(derive_lightwalletd_compact_fee|transaction_fee_zat|TransactionFeeBasis::new|TransactionFeeBasis::fee_zat|PendingTransactionFee::fee_zat|reads_value_flow|settled_fee_zat|zip317_fee_reduction_height|zip317_marginal_fee_zat|zip317_fee_for_logical_actions_zat|zip317_conventional_fee_zat)\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
   --re 'lthash16\.rs:.*\bexpand_lthash16_element\b' \
-  --re 'canonical_event_history|validate_live_settled_tip|validate_live_block_extension|validate_replacement_blocks|verify_auth_tag|from_raw_block_bytes|compact_sapling_outputs|compact_orchard_actions|compact_note_ciphertext_prefix|matching_fingerprint_prefix_len|preserves_through|next_activation_schedule|validate_activation_expectation|read_bound|validate_open_store_control|raise_reorg_policy|decode_reorg_policy_trailer|read_stored_final_note_commitment_roots_in_range|decode_stored_tree_state_roots|decode_checked_stored_roots|resolve_stored_roots_headers|framed_tree_size|skip_framed_node|read_tree_state_checkpoint_at|lookup_tree_state|find_tree_state|replay_tree_state|refuse_unadmitted_activations|reconstruct|required_seed_height|replay_compact_blocks|append_compact_block_commitments|requires_checkpoint|after_seed|scan_tree_state_strides|stride_ending_at_satisfied|next_tree_state_stride|first_seed_at_or_above|stride_satisfies|stored_heights_through_end|stored_tree_sizes|densify_tree_state_stride|replay_stride|append_stored_block|commitment_count|recorded_tree_sizes|commit_tree_state_stride|StoredStrideRows::read|StoredStrideRows::at|ReplayedTrees::append_block|ReplayedTrees::canonical_block_time|ReplayedTrees::checkpoint'
+  --re 'transparent_lock_hash\.rs:.*\b(of_script_pub_key|of_post_quantum|of_address|transparent_address_text_kind|from_lookup_error|classify_long_script_text)\b' \
+  --re 'post_quantum_lookup\.rs:.*\b(has_post_quantum_lookup_prefix|parse_post_quantum_lookup|other_unified_hrps|decode_unified_hrp|post_quantum_receiver)\b' \
+  --re 'rows\.rs:.*\bcheck_spending_input_kind\b|transition\.rs:.*\b(apply_block_rows|spending_inputs)\b|projection_load\.rs:.*\binto_tracked_output\b' \
+  --re 'canonical_event_history|validate_live_settled_tip|validate_live_block_extension|validate_replacement_blocks|verify_auth_tag|from_raw_block_bytes|matching_fingerprint_prefix_len|preserves_through|next_activation_schedule|validate_activation_expectation|read_bound|validate_open_store_control|raise_reorg_policy|decode_reorg_policy_trailer|read_stored_final_note_commitment_roots_in_range|decode_stored_tree_state_roots|decode_checked_stored_roots|resolve_stored_roots_headers|framed_tree_size|skip_framed_node|read_tree_state_checkpoint_at|lookup_tree_state|find_tree_state|replay_tree_state|refuse_unadmitted_activations|reconstruct|required_seed_height|replay_compact_blocks|append_compact_block_commitments|requires_checkpoint|after_seed|scan_tree_state_strides|stride_ending_at_satisfied|next_tree_state_stride|first_seed_at_or_above|stride_satisfies|stored_heights_through_end|stored_tree_sizes|densify_tree_state_stride|replay_stride|append_stored_block|commitment_count|recorded_tree_sizes|commit_tree_state_stride|StoredStrideRows::read|StoredStrideRows::at|ReplayedTrees::append_block|ReplayedTrees::canonical_block_time|ReplayedTrees::checkpoint'
 ```
 
 ## Run one test or one tier
@@ -1041,10 +1057,10 @@ the JSON reports on failure. Timing is recorded without a latency threshold.
 
 ## Specialized procedures
 
-### Canonical schema v2 admission
+### Canonical schema admission
 
 Run the canonical-store tests after changing construction, admission, or
-persisted rows. The control-record tests check exact schema v2 bytes for
+persisted rows. The control-record tests check exact schema bytes for
 every retention policy. The store-open tests check that admission
 refuses unsupported schema markers without rewriting store control. The
 publication crash tests check that the initial schedule and READY control
@@ -1407,8 +1423,8 @@ wallet.read.compact_block_range_v3
 wallet.read.wide_compact_block_range_v1
 wallet.read.compact_nullifier_range_v1
 wallet.read.standard_fee_v1
-wallet.address.transparent_balances_v1
-wallet.address.transparent_batch_unspent_outputs_v1
+wallet.address.transparent_balances_v2
+wallet.address.transparent_batch_unspent_outputs_v2
 wallet.read.compact_block_ironwood_v2
 wallet.read.full_block_at_v1
 wallet.read.full_block_range_v1
@@ -1416,21 +1432,21 @@ wallet.read.tree_state_at_height_v2
 wallet.read.latest_tree_state_checkpoint_v2
 wallet.read.subtree_roots_in_range_v1
 wallet.read.subtree_roots_ironwood_v1
-wallet.read.transaction_by_id_v2
+wallet.read.transaction_by_id_v3
 wallet.read.transaction_bytes_v1
 wallet.read.transaction_bytes_v2
 wallet.read.server_info_v2
 wallet.read.network_upgrade_activations_v1
 wallet.broadcast.transaction_v1
 wallet.events.chain_v1
-wallet.snapshot.mempool_v3
-wallet.events.mempool_v2
+wallet.snapshot.mempool_v4
+wallet.events.mempool_v3
 wallet.read.chain_value_pools_at_tip_v1
-wallet.address.transparent_unspent_outputs_v1
-wallet.address.transparent_history_v1
-wallet.read.transparent_outpoint_spend_status_v1
+wallet.address.transparent_unspent_outputs_v2
+wallet.address.transparent_history_v2
+wallet.read.transparent_outpoint_spend_status_v2
 explorer.server_info_v1
-explorer.transaction.detail_v4
+explorer.transaction.detail_v5
 explorer.block.summary_v1
 explorer.block.production_series_v2
 explorer.block.production_time_range_v1
@@ -1438,14 +1454,14 @@ explorer.block.detail_v1
 explorer.block.transactions_v2
 explorer.block.final_note_commitment_roots_v1
 explorer.block.activity_distribution_v1
-explorer.search_v1
+explorer.search_v2
 explorer.commitment_root.search_v1
 explorer.commitment_root.displaced_matches_v1
 explorer.mempool.summary_v1
 explorer.mempool.snapshot_v1
 explorer.mempool.activity_v1
-explorer.transparent_address.activity_v2
-explorer.transparent_address.deltas_v1
+explorer.transparent_address.activity_v3
+explorer.transparent_address.deltas_v2
 explorer.fee.summary_v1
 explorer.fee.conventional_distribution_v1
 explorer.fee.paid_distribution_v1
@@ -1467,7 +1483,7 @@ explorer.transaction.recent_v1
 explorer.transaction.history_v2
 explorer.transaction.intrinsic_value_balances_v1
 explorer.transaction.component_summary_v2
-explorer.transparent_address.ranking_v1
+explorer.transparent_address.ranking_v2
 explorer.overview.snapshot_v1
 explorer.migration.overview_v1
 explorer.migration.cohorts_v1

@@ -9,6 +9,12 @@
 //!   input spending one of the address's outputs: `-spent_value_zat` at
 //!   `(txid, input_index, height)`.
 //!
+//! An address is a lock hash, so a post-quantum key is an address like a
+//! script. Its outputs are received like script outputs, and the post-quantum
+//! inputs of a version 7 transaction spend them. Only an input of the matching
+//! kind spends an output, so a script input's index and a post-quantum input's
+//! index never name events of the same address.
+//!
 //! [`address_value_events`] is the one place this attribution is computed.
 //! [`TransparentAddressDeltasConsumer`](super::transparent_address_deltas)
 //! persists each event; [`TransparentAddressActivityConsumer`](super::transparent_address_activity)
@@ -19,7 +25,7 @@
 use std::collections::HashMap;
 
 use zinder_core::wire::encode_internal_transaction_id;
-use zinder_core::{TransparentAddressScriptHash, TransparentOutPoint, TransparentSpendFact};
+use zinder_core::{TransparentLockHash, TransparentOutPoint, TransparentSpendFact};
 use zinder_proto::wire::{TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE};
 
 use crate::consumer::BlockCommitContext;
@@ -55,7 +61,7 @@ impl AddressValueEventKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AddressValueEvent {
     /// Address the event credits or debits.
-    pub address_script_hash: TransparentAddressScriptHash,
+    pub lock_hash: TransparentLockHash,
     /// Block-local index of the transaction producing the event.
     pub in_block_position: u32,
     /// Output index for a receive, input index for a spend.
@@ -83,10 +89,11 @@ impl AddressValueEvent {
 /// Decomposes one block's transparent activity into per-address value events.
 ///
 /// Returns the events in canonical `(in_block_position, kind, event_index)`
-/// traversal order. Output events are always exact. Spend events are emitted
-/// only for inputs whose prevout resolved through `transparent_spends`; an
-/// unresolved input (or hydration disabled entirely) produces no event rather
-/// than a wrong number. Coinbase inputs are never resolvable and are skipped.
+/// traversal order, script inputs before post-quantum inputs. Output events
+/// are always exact. Spend events are emitted only for inputs whose prevout
+/// resolved through `transparent_spends`; an unresolved input (or hydration
+/// disabled entirely) produces no event rather than a wrong number. Coinbase
+/// inputs are never resolvable and are skipped.
 #[must_use]
 pub(crate) fn address_value_events(
     block: &BlockCommitContext,
@@ -99,7 +106,7 @@ pub(crate) fn address_value_events(
 
         for output in &transaction.transparent_outputs {
             events.push(AddressValueEvent {
-                address_script_hash: output.address_script_hash,
+                lock_hash: output.lock_hash(),
                 in_block_position,
                 event_index: output.output_index,
                 value_zat: output.value_zat,
@@ -114,12 +121,16 @@ pub(crate) fn address_value_events(
         let Some(spends_by_outpoint) = transparent_spends else {
             continue;
         };
-        for input in &transaction.transparent_inputs {
+        let inputs = transaction
+            .transparent_inputs
+            .iter()
+            .chain(&transaction.post_quantum_inputs);
+        for input in inputs {
             let Some(spend) = spends_by_outpoint.get(&input.spent_outpoint) else {
                 continue;
             };
             events.push(AddressValueEvent {
-                address_script_hash: spend.spent_address_script_hash,
+                lock_hash: spend.spent_output_lock_hash,
                 in_block_position,
                 event_index: input.input_index,
                 value_zat: spend.spent_value_zat,
@@ -154,8 +165,8 @@ mod tests {
     use zinder_core::{
         BlockHash, BlockHeight, LockTime, PrivacyShape, TransactionComponentCounts,
         TransactionFactsArtifact, TransactionId, TransactionLocation, TransactionPublicFacts,
-        TransactionVersion, TransparentAddressScriptHash, TransparentInputFact,
-        TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
+        TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
+        TransparentOutputFact, TransparentSpendFact,
     };
 
     use super::{AddressValueEvent, AddressValueEventKind, address_value_events};
@@ -163,10 +174,13 @@ mod tests {
         BlockCommitContext, BlockCommitInput, TransparentSpendFacts,
     };
 
-    const ADDRESS_A: TransparentAddressScriptHash =
-        TransparentAddressScriptHash::from_bytes([7; 32]);
-    const ADDRESS_B: TransparentAddressScriptHash =
-        TransparentAddressScriptHash::from_bytes([9; 32]);
+    fn address_a() -> TransparentLockHash {
+        TransparentLockHash::of_script_pub_key(b"a")
+    }
+
+    fn address_b() -> TransparentLockHash {
+        TransparentLockHash::of_script_pub_key(b"b")
+    }
 
     fn transaction_id(seed: u8) -> TransactionId {
         TransactionId::from_bytes([seed; 32])
@@ -189,11 +203,13 @@ mod tests {
             privacy_shape: PrivacyShape::Unclassified,
             is_coinbase,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         }
     }
 
     fn block_with(transactions: Vec<TransactionFactsArtifact>) -> BlockCommitContext {
         let payload = BlockCommitInput {
+            network: zinder_core::Network::ZcashRegtest,
             height: BlockHeight::new(100),
             block_hash: BlockHash::from_bytes([1; 32]),
             previous_block_hash: BlockHash::from_bytes([0; 32]),
@@ -216,12 +232,7 @@ mod tests {
         let transaction = TransactionFactsArtifact::new(location, public_facts(1, false))
             .with_transparent_facts(
                 Vec::new(),
-                vec![TransparentOutputFact::new(
-                    2,
-                    5_000,
-                    b"script".to_vec(),
-                    ADDRESS_A,
-                )],
+                vec![TransparentOutputFact::script(2, 5_000, b"a")],
             );
         let block = block_with(vec![transaction]);
 
@@ -229,10 +240,70 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         let event = events[0];
-        assert_eq!(event.address_script_hash, ADDRESS_A);
+        assert_eq!(event.lock_hash, address_a());
         assert_eq!(event.event_index, 2);
         assert_eq!(event.kind, AddressValueEventKind::Received);
         assert_eq!(event.signed_value_zat(), Some(5_000));
+    }
+
+    #[test]
+    fn post_quantum_coins_are_received_and_spent_under_their_key() {
+        let post_quantum = TransparentOutputFact::post_quantum(1, 7_000, 1, 1, [0x5a; 32]);
+        let post_quantum_key = post_quantum.lock_hash();
+        let funding = TransactionFactsArtifact::new(
+            TransactionLocation::new(
+                transaction_id(4),
+                BlockHeight::new(100),
+                BlockHash::from_bytes([1; 32]),
+                1,
+            ),
+            public_facts(4, false),
+        )
+        .with_transparent_facts(
+            Vec::new(),
+            vec![TransparentOutputFact::script(0, 5_000, b"a"), post_quantum],
+        );
+        let spent_outpoint = TransparentOutPoint::new(transaction_id(8), 2);
+        let spending = TransactionFactsArtifact::new(
+            TransactionLocation::new(
+                transaction_id(5),
+                BlockHeight::new(100),
+                BlockHash::from_bytes([1; 32]),
+                2,
+            ),
+            public_facts(5, false),
+        )
+        .with_post_quantum_inputs(vec![TransparentInputFact::new(0, spent_outpoint)]);
+        let block = block_with(vec![funding, spending]);
+        let spends = HashMap::from([(
+            spent_outpoint,
+            TransparentSpendFact::new(
+                spent_outpoint,
+                0,
+                transaction_id(5),
+                2,
+                BlockHeight::new(100),
+                BlockHash::from_bytes([1; 32]),
+                3_000,
+                address_b(),
+                BlockHeight::new(50),
+                BlockHash::from_bytes([2; 32]),
+            ),
+        )]);
+
+        let events = address_value_events(&block, Some(&spends));
+
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (event.lock_hash, event.event_index, event.signed_value_zat()))
+                .collect::<Vec<_>>(),
+            [
+                (address_a(), 0, Some(5_000)),
+                (post_quantum_key, 1, Some(7_000)),
+                (address_b(), 0, Some(-3_000)),
+            ]
+        );
     }
 
     #[test]
@@ -262,7 +333,7 @@ mod tests {
                 BlockHeight::new(100),
                 BlockHash::from_bytes([1; 32]),
                 4_000,
-                ADDRESS_A,
+                address_a(),
                 BlockHeight::new(50),
                 BlockHash::from_bytes([2; 32]),
             ),
@@ -272,7 +343,7 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         let event = events[0];
-        assert_eq!(event.address_script_hash, ADDRESS_A);
+        assert_eq!(event.lock_hash, address_a());
         assert_eq!(event.event_index, 3);
         assert_eq!(event.kind, AddressValueEventKind::Spent);
         assert_eq!(event.signed_value_zat(), Some(-4_000));
@@ -312,8 +383,8 @@ mod tests {
             .with_transparent_facts(
                 vec![TransparentInputFact::new(0, received_outpoint)],
                 vec![
-                    TransparentOutputFact::new(0, 9_000, b"a".to_vec(), ADDRESS_A),
-                    TransparentOutputFact::new(1, 1_000, b"b".to_vec(), ADDRESS_B),
+                    TransparentOutputFact::script(0, 9_000, b"a"),
+                    TransparentOutputFact::script(1, 1_000, b"b"),
                 ],
             );
         let block = block_with(vec![transaction]);
@@ -329,7 +400,7 @@ mod tests {
                 BlockHeight::new(100),
                 BlockHash::from_bytes([1; 32]),
                 6_000,
-                ADDRESS_A,
+                address_a(),
                 BlockHeight::new(40),
                 BlockHash::from_bytes([3; 32]),
             ),
@@ -338,12 +409,12 @@ mod tests {
         let events = address_value_events(&block, Some(&spends));
         let net_a: i64 = events
             .iter()
-            .filter(|event| event.address_script_hash == ADDRESS_A)
+            .filter(|event| event.lock_hash == address_a())
             .filter_map(AddressValueEvent::signed_value_zat)
             .sum();
         let net_b: i64 = events
             .iter()
-            .filter(|event| event.address_script_hash == ADDRESS_B)
+            .filter(|event| event.lock_hash == address_b())
             .filter_map(AddressValueEvent::signed_value_zat)
             .sum();
 

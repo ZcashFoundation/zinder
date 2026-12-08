@@ -427,6 +427,7 @@ mod tests {
         let block_hash = BlockHash::from_bytes([height.to_le_bytes()[0]; 32]);
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: block_height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes(

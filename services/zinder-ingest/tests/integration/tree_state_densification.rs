@@ -696,7 +696,7 @@ async fn a_changed_commitment_budget_rescans_and_records_progress_under_the_new_
     harness.with_primary(|primary| {
         assert_eq!(
             primary.construction_tree_state_checkpoint_policy(),
-            Some(ConstructionTreeStateCheckpointPolicy::CadenceAndTip)
+            ConstructionTreeStateCheckpointPolicy::CadenceAndTip
         );
         Ok(())
     })?;

@@ -4,9 +4,9 @@ use std::num::NonZeroU16;
 
 use eyre::{ensure, eyre};
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, Network, TransactionId, TransparentAddressScriptHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TransparentSpendFact,
-    TransparentUnspentOutput,
+    BlockHeight, BlockHeightRange, BlockId, Network, TransactionId, TransparentInputKind,
+    TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    TransparentSpendFact, TransparentUnspentOutput,
 };
 use zinder_query::{CanonicalReader, SpendStatusReadEnd, WalletProjectionReader};
 use zinder_store::RawBlobRetention;
@@ -73,13 +73,13 @@ pub(crate) async fn unspent_output_pages_are_bounded_and_resume<H: WalletReaderH
             "page size {page_size}"
         );
         for output in &outputs {
-            assert_eq!(output.address_script_hash, address);
-            assert_eq!(output.script_pub_key, SCRIPT_PUB_KEY);
+            assert_eq!(output.lock_hash(), address);
+            assert_eq!(output.lock, TransparentLock::script(SCRIPT_PUB_KEY));
             assert_eq!(output.value_zat, OUTPUT_ZAT);
         }
     }
 
-    let unknown = TransparentAddressScriptHash::of_script_pub_key(&[0x53]);
+    let unknown = TransparentLockHash::of_script_pub_key(&[0x53]);
     let page = wallet
         .address_unspent_outputs_page_from_height(
             unknown,
@@ -150,7 +150,7 @@ pub(crate) async fn transaction_history_pages_stay_in_their_range<H: WalletReade
         }
     }
     for transaction in &history {
-        assert_eq!(transaction.key.address_script_hash(), address);
+        assert_eq!(transaction.key.lock_hash(), address);
     }
     let touched = history
         .iter()
@@ -203,8 +203,8 @@ pub(crate) async fn address_balances_sum_and_count_an_absent_address_as_zero<
     let mut harness = published::<H>(&wallet_chain.chain)?;
     let wallet = harness.wallet_reader()?;
     let address = address();
-    let other = TransparentAddressScriptHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
-    let absent = TransparentAddressScriptHash::of_script_pub_key(&[0x53]);
+    let other = TransparentLockHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
+    let absent = TransparentLockHash::of_script_pub_key(&[0x53]);
     let address_balance = OUTPUT_ZAT * u64::try_from(wallet_chain.unspent_outpoints().len())?;
 
     assert_eq!(
@@ -425,6 +425,7 @@ impl WalletChain {
     fn spent_status(&self) -> TransparentOutpointSpendStatus {
         TransparentOutpointSpendStatus::SpentBy {
             transaction_id: self.spender,
+            input_kind: TransparentInputKind::Script,
             input_index: 0,
             block: self.block_two,
         }
@@ -443,8 +444,6 @@ fn wallet_chain() -> eyre::Result<WalletChain> {
         .extend_blocks(2);
     let block_one = fixture_block(&chain, 1)?;
     let block_two = fixture_block(&chain, 2)?;
-    let address = address();
-    let other = TransparentAddressScriptHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
     let mut chain = chain.with_transaction_rows(FixtureTransactionRows::coinbase(
         transaction_id(0x2c, 0),
         block_two.height,
@@ -463,7 +462,7 @@ fn wallet_chain() -> eyre::Result<WalletChain> {
                 index,
                 format!("wallet-conformance-block-one-{index}").into_bytes(),
             ))
-            .with_address_output_index(output(address, SCRIPT_PUB_KEY, creator, &block_one));
+            .with_address_output_index(output(SCRIPT_PUB_KEY, creator, &block_one));
         block_one_creations.push(TransparentOutPoint::new(creator, 0));
     }
     let other_creator = transaction_id(0x30, 0);
@@ -475,12 +474,7 @@ fn wallet_chain() -> eyre::Result<WalletChain> {
             BLOCK_ONE_OUTPUTS,
             b"wallet-conformance-other-owner".to_vec(),
         ))
-        .with_address_output_index(output(
-            other,
-            OTHER_SCRIPT_PUB_KEY,
-            other_creator,
-            &block_one,
-        ));
+        .with_address_output_index(output(OTHER_SCRIPT_PUB_KEY, other_creator, &block_one));
 
     let spent = block_one_creations[1];
     let mut block_two_creations = Vec::new();
@@ -494,7 +488,7 @@ fn wallet_chain() -> eyre::Result<WalletChain> {
                 index + 1,
                 format!("wallet-conformance-block-two-{index}").into_bytes(),
             ))
-            .with_address_output_index(output(address, SCRIPT_PUB_KEY, creator, &block_two));
+            .with_address_output_index(output(SCRIPT_PUB_KEY, creator, &block_two));
         block_two_creations.push(TransparentOutPoint::new(creator, 0));
     }
     let spender = transaction_id(0x20, 0);
@@ -506,7 +500,7 @@ fn wallet_chain() -> eyre::Result<WalletChain> {
         block_two.height,
         block_two.hash,
         OUTPUT_ZAT,
-        address,
+        address(),
         block_one.height,
         block_one.hash,
     ));
@@ -533,7 +527,7 @@ fn published<H: WalletReaderHarness>(chain: &ChainFixture) -> eyre::Result<H> {
 /// `page_size` at a time, checking each page's bound and continuation.
 async fn all_unspent_outputs(
     wallet: &impl WalletProjectionReader,
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     start_height: BlockHeight,
     page_size: usize,
 ) -> eyre::Result<Vec<zinder_wallet_projection::WalletUnspentOutput>> {
@@ -564,7 +558,7 @@ async fn all_unspent_outputs(
 /// a time, checking each page's bound and continuation.
 async fn all_history(
     wallet: &impl WalletProjectionReader,
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     height_range: BlockHeightRange,
     page_size: usize,
 ) -> eyre::Result<Vec<zinder_wallet_projection::WalletAddressTransaction>> {
@@ -591,18 +585,16 @@ async fn all_history(
     }
 }
 
-fn address() -> TransparentAddressScriptHash {
-    TransparentAddressScriptHash::of_script_pub_key(SCRIPT_PUB_KEY)
+fn address() -> TransparentLockHash {
+    TransparentLockHash::of_script_pub_key(SCRIPT_PUB_KEY)
 }
 
 fn output(
-    address: TransparentAddressScriptHash,
     script_pub_key: &[u8],
     creator: TransactionId,
     block: &FixtureBlock,
 ) -> TransparentUnspentOutput {
     TransparentUnspentOutput::new(
-        address,
         script_pub_key.to_vec(),
         TransparentOutPoint::new(creator, 0),
         OUTPUT_ZAT,

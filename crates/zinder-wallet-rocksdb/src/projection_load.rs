@@ -18,7 +18,7 @@ use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsDigest, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, Network,
-    TransactionId, ValidatedCanonicalBlockReplay,
+    TransactionId, TransparentInputKind, ValidatedCanonicalBlockReplay,
 };
 use zinder_rocksdb_bulk_load::{
     BulkLoadError, OrderedSstWriter, ShardedKeyPrefixSorter, ShardedKeyPrefixWriter,
@@ -37,6 +37,7 @@ use zinder_wallet_projection::{
     WalletStoredTransactionPosition, WalletUtxoSetSummary,
 };
 
+use crate::transition::spending_inputs;
 use crate::{
     RocksDbWalletError, WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
     WalletSstWriteDurations,
@@ -61,6 +62,7 @@ const SPEND_TRAILER_BYTES: usize = 44;
 const BLOCK_HASH_CHUNK_RECORD_BYTES: usize = 36;
 const OUTPUT_EVENT_TAG: u8 = 0;
 const SPEND_EVENT_TAG: u8 = 1;
+const POST_QUANTUM_SPEND_EVENT_TAG: u8 = 2;
 
 /// Default height span scanned by each parallel canonical-scan chunk.
 pub(crate) const DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS: NonZeroU32 = match NonZeroU32::new(4_096) {
@@ -373,6 +375,7 @@ pub(crate) struct PreparedWalletProjectionLoad {
 #[derive(Clone, Copy)]
 struct StagedSpend {
     spent_at: WalletStoredTransactionPosition,
+    input_kind: TransparentInputKind,
     input_index: u32,
 }
 
@@ -1287,22 +1290,16 @@ fn stage_block_transactions(
             tx_index_in_block,
             block.height,
         );
-        for (input_position, input) in transaction.transparent_inputs.iter().enumerate() {
-            let expected_input_index = u32::try_from(input_position)
-                .map_err(|_| WalletProjectionContractError::FactIndexOverflow)?;
-            if input.input_index != expected_input_index {
-                return Err(WalletProjectionContractError::FactIndexMismatch.into());
-            }
-            if input.spent_outpoint.is_coinbase_sentinel() {
-                continue;
-            }
-            let outpoint_key = WalletOutpointKey::new(input.spent_outpoint);
+        for spending in spending_inputs(transaction) {
+            let (input_kind, input) = spending?;
+            let (tag, trailer) = encode_spend_event(StagedSpend {
+                spent_at: transaction_position,
+                input_kind,
+                input_index: input.input_index,
+            });
             sink.push(
-                outpoint_event_key(outpoint_key, SPEND_EVENT_TAG),
-                &encode_spend_trailer(StagedSpend {
-                    spent_at: transaction_position,
-                    input_index: input.input_index,
-                }),
+                outpoint_event_key(WalletOutpointKey::new(input.spent_outpoint), tag),
+                &trailer,
             )?;
             counters.staged_spends = increment(counters.staged_spends)?;
         }
@@ -1319,9 +1316,8 @@ fn stage_block_transactions(
             let outpoint_key = WalletOutpointKey::new(outpoint);
             let wallet_output = StoredWalletUnspentOutput::new(
                 outpoint,
-                output.address_script_hash,
+                output.lock.clone(),
                 output.value_zat,
-                output.script_pub_key.clone(),
                 transaction_position,
             )?;
             sink.push(
@@ -2430,9 +2426,8 @@ fn drain_outpoint_events(
             return Ok(false);
         }
         let outpoint_key = WalletOutpointKey::decode(&first.key[..36])?;
-        let mut output = None;
-        let mut spend = None;
-        accept_outpoint_event(&first.key, &first.encoded_value, &mut output, &mut spend)?;
+        let mut events = OutpointEvents::default();
+        accept_outpoint_event(&first.key, &first.encoded_value, &mut events)?;
         loop {
             let next = sorted.next_record()?;
             let Some(next_record) = next else {
@@ -2443,16 +2438,12 @@ fn drain_outpoint_events(
                 pending = Some(next_record);
                 break;
             }
-            accept_outpoint_event(
-                &next_record.key,
-                &next_record.encoded_value,
-                &mut output,
-                &mut spend,
-            )?;
+            accept_outpoint_event(&next_record.key, &next_record.encoded_value, &mut events)?;
         }
-        let output = output.ok_or(WalletProjectionContractError::MissingTransparentPredecessor)?;
+        let (output, spend) = events.into_tracked_output()?;
+        let lock_hash = output.lock_hash();
         stage_address_transaction(
-            output.address_script_hash,
+            lock_hash,
             output.created_at,
             targets.address_transaction_writer,
         )?;
@@ -2460,10 +2451,10 @@ fn drain_outpoint_events(
             if !precedes(output.created_at, spend.spent_at) {
                 return Err(WalletProjectionContractError::MissingTransparentPredecessor.into());
             }
-            write_spent_output(outpoint_key, &output, spend, targets)?;
+            write_spent_output(outpoint_key, lock_hash, spend, targets)?;
         } else {
             let address_key = WalletAddressUnspentOutputKey::from_parts(
-                output.address_script_hash,
+                lock_hash,
                 output.created_at.block_height,
                 output.outpoint,
             );
@@ -2492,13 +2483,14 @@ fn drain_outpoint_events(
 
 fn write_spent_output(
     outpoint_key: WalletOutpointKey,
-    output: &StoredWalletUnspentOutput,
+    lock_hash: zinder_core::TransparentLockHash,
     spend: StagedSpend,
     targets: &mut OutpointDrainTargets<'_, '_, '_>,
 ) -> Result<(), RocksDbWalletError> {
-    let spent_output = StoredWalletSpentOutput::new(spend.spent_at, spend.input_index);
+    let spent_output =
+        StoredWalletSpentOutput::new(spend.spent_at, spend.input_kind, spend.input_index);
     stage_address_transaction(
-        output.address_script_hash,
+        lock_hash,
         spent_output.spent_at,
         targets.address_transaction_writer,
     )?;
@@ -2514,35 +2506,58 @@ fn write_spent_output(
     Ok(())
 }
 
+/// Every staged event for one outpoint.
+#[derive(Default)]
+struct OutpointEvents {
+    output: Option<StoredWalletUnspentOutput>,
+    spend: Option<StagedSpend>,
+}
+
+impl OutpointEvents {
+    /// The output and its spend, after checking that the spend has a
+    /// predecessor of the lock kind its input can spend.
+    fn into_tracked_output(
+        self,
+    ) -> Result<(StoredWalletUnspentOutput, Option<StagedSpend>), RocksDbWalletError> {
+        let Some(output) = self.output else {
+            return Err(WalletProjectionContractError::MissingTransparentPredecessor.into());
+        };
+        if let Some(spend) = self.spend {
+            output.check_spending_input_kind(spend.input_kind)?;
+        }
+        Ok((output, self.spend))
+    }
+}
+
 fn accept_outpoint_event(
     key: &[u8; OUTPOINT_EVENT_KEY_BYTES],
     encoded_value: &[u8],
-    output: &mut Option<StoredWalletUnspentOutput>,
-    spend: &mut Option<StagedSpend>,
+    events: &mut OutpointEvents,
 ) -> Result<(), RocksDbWalletError> {
     let outpoint_key = WalletOutpointKey::decode(&key[..36])?;
-    match key[36] {
+    let input_kind = match key[36] {
         OUTPUT_EVENT_TAG => {
-            if output.is_some() {
+            if events.output.is_some() {
                 return Err(WalletProjectionContractError::DuplicateOutput.into());
             }
-            *output = Some(StoredWalletUnspentOutput::decode_value(
+            events.output = Some(StoredWalletUnspentOutput::decode_value(
                 outpoint_key,
                 encoded_value,
             )?);
+            return Ok(());
         }
-        SPEND_EVENT_TAG => {
-            if spend.is_some() {
-                return Err(WalletProjectionContractError::DuplicateSpend.into());
-            }
-            *spend = Some(decode_spend_trailer(encoded_value)?);
-        }
+        SPEND_EVENT_TAG => TransparentInputKind::Script,
+        POST_QUANTUM_SPEND_EVENT_TAG => TransparentInputKind::PostQuantum,
         _ => {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "outpoint event sort contains an unsupported tag",
             });
         }
+    };
+    if events.spend.is_some() {
+        return Err(WalletProjectionContractError::DuplicateSpend.into());
     }
+    events.spend = Some(decode_spend_trailer(input_kind, encoded_value)?);
     Ok(())
 }
 
@@ -2580,7 +2595,7 @@ fn drain_address_index(
             });
         }
         let address_key = WalletAddressUnspentOutputKey::decode(&record.key)?;
-        let address = address_key.address_script_hash();
+        let address = address_key.lock_hash();
         if current_address.is_some_and(|current| current != address) {
             write_balance(
                 current_address.ok_or(WalletProjectionContractError::AddressBalanceUnderflow)?,
@@ -2622,7 +2637,7 @@ fn drain_address_index(
 }
 
 fn write_balance(
-    address: zinder_core::TransparentAddressScriptHash,
+    address: zinder_core::TransparentLockHash,
     balance_zat: u64,
     writer: &mut TimedSstWriter<'_>,
     accumulators: &mut ConstructionAccumulators,
@@ -2632,7 +2647,7 @@ fn write_balance(
         return Ok(());
     }
     let balance = WalletAddressBalance {
-        address_script_hash: address,
+        lock_hash: address,
         balance_zat,
     };
     append_row(
@@ -2691,12 +2706,12 @@ fn drain_address_transactions(
 }
 
 fn stage_address_transaction(
-    address_script_hash: zinder_core::TransparentAddressScriptHash,
+    lock_hash: zinder_core::TransparentLockHash,
     position: WalletStoredTransactionPosition,
     tx_writer: &mut ShardedKeyPrefixWriter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
 ) -> Result<(), RocksDbWalletError> {
     let key = WalletAddressTransactionKey::new(
-        address_script_hash,
+        lock_hash,
         position.block_height,
         position.tx_index_in_block,
     );
@@ -2873,16 +2888,24 @@ fn outpoint_event_key(key: WalletOutpointKey, tag: u8) -> [u8; OUTPOINT_EVENT_KE
     encoded
 }
 
-fn encode_spend_trailer(spend: StagedSpend) -> [u8; SPEND_TRAILER_BYTES] {
+/// Event tag and trailer of a staged spend. The tag names the input list.
+fn encode_spend_event(spend: StagedSpend) -> (u8, [u8; SPEND_TRAILER_BYTES]) {
+    let tag = match spend.input_kind {
+        TransparentInputKind::Script => SPEND_EVENT_TAG,
+        TransparentInputKind::PostQuantum => POST_QUANTUM_SPEND_EVENT_TAG,
+    };
     let mut encoded = [0; SPEND_TRAILER_BYTES];
     encoded[..32].copy_from_slice(&spend.spent_at.transaction_id.as_bytes());
     encoded[32..36].copy_from_slice(&spend.input_index.to_be_bytes());
     encoded[36..40].copy_from_slice(&spend.spent_at.tx_index_in_block.to_be_bytes());
     encoded[40..44].copy_from_slice(&spend.spent_at.block_height.value().to_be_bytes());
-    encoded
+    (tag, encoded)
 }
 
-fn decode_spend_trailer(encoded: &[u8]) -> Result<StagedSpend, RocksDbWalletError> {
+fn decode_spend_trailer(
+    input_kind: TransparentInputKind,
+    encoded: &[u8],
+) -> Result<StagedSpend, RocksDbWalletError> {
     let encoded: [u8; SPEND_TRAILER_BYTES] =
         encoded
             .try_into()
@@ -2903,6 +2926,7 @@ fn decode_spend_trailer(encoded: &[u8]) -> Result<StagedSpend, RocksDbWalletErro
             u32::from_be_bytes(tx_index),
             BlockHeight::new(u32::from_be_bytes(height)),
         ),
+        input_kind,
         input_index: u32::from_be_bytes(input_index),
     })
 }
@@ -2927,9 +2951,8 @@ mod tests {
         BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, LockTime, PrivacyShape,
         SerializedBytesDigest, TransactionComponentCounts, TransactionIntrinsicValueBalances,
-        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
-        TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-        decode_canonical_block_replay, encode_canonical_block_replay,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+        TransparentOutputFact, decode_canonical_block_replay, encode_canonical_block_replay,
     };
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::RocksDbResourceBudget;
@@ -3022,7 +3045,6 @@ mod tests {
     fn external_loader_rejects_duplicate_output_and_spend_keys() -> Result<(), Box<dyn Error>> {
         let temporary = TempDir::new()?;
         let options = test_column_family_options();
-        let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
         let transaction = TransactionId::from_bytes([0xb1; 32]);
         let outpoint = TransparentOutPoint::new(transaction, 0);
         let duplicate_outputs = vec![block_facts(
@@ -3033,12 +3055,12 @@ mod tests {
                 transaction_facts(
                     transaction,
                     Vec::new(),
-                    vec![TransparentOutputFact::new(0, 1, [0x51], address)],
+                    vec![TransparentOutputFact::script(0, 1, [0x51])],
                 ),
                 transaction_facts(
                     transaction,
                     Vec::new(),
-                    vec![TransparentOutputFact::new(0, 1, [0x51], address)],
+                    vec![TransparentOutputFact::script(0, 1, [0x51])],
                 ),
             ],
         )];
@@ -3062,7 +3084,7 @@ mod tests {
                 vec![transaction_facts(
                     transaction,
                     Vec::new(),
-                    vec![TransparentOutputFact::new(0, 1, [0x51], address)],
+                    vec![TransparentOutputFact::script(0, 1, [0x51])],
                 )],
             ),
             block_facts(
@@ -3134,12 +3156,7 @@ mod tests {
                 transaction_facts(
                     later_transaction,
                     Vec::new(),
-                    vec![TransparentOutputFact::new(
-                        0,
-                        1,
-                        [0x51],
-                        TransparentAddressScriptHash::from_bytes([0xa1; 32]),
-                    )],
+                    vec![TransparentOutputFact::script(0, 1, [0x51])],
                 ),
             ],
         )];
@@ -3155,7 +3172,6 @@ mod tests {
     fn external_loader_preserves_zero_only_and_mixed_zero_balances() -> Result<(), Box<dyn Error>> {
         let temporary = TempDir::new()?;
         let options = test_column_family_options();
-        let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
         let zero_blocks = vec![block_facts(
             1,
             [0; 32],
@@ -3163,7 +3179,7 @@ mod tests {
             vec![transaction_facts(
                 TransactionId::from_bytes([0xb1; 32]),
                 Vec::new(),
-                vec![TransparentOutputFact::new(0, 0, [0x51], address)],
+                vec![TransparentOutputFact::script(0, 0, [0x51])],
             )],
         )];
         let zero = write_projection_ssts(
@@ -3189,8 +3205,8 @@ mod tests {
                 TransactionId::from_bytes([0xb2; 32]),
                 Vec::new(),
                 vec![
-                    TransparentOutputFact::new(0, 0, [0x51], address),
-                    TransparentOutputFact::new(1, 7, [0x52], address),
+                    TransparentOutputFact::script(0, 0, [0x51]),
+                    TransparentOutputFact::script(1, 7, [0x51]),
                 ],
             )],
         )];
@@ -3223,7 +3239,6 @@ mod tests {
     fn external_loader_merges_multiple_outpoint_runs() -> Result<(), Box<dyn Error>> {
         let temporary = TempDir::new()?;
         let options = test_column_family_options();
-        let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
         let blocks = vec![block_facts(
             1,
             [0; 32],
@@ -3232,9 +3247,9 @@ mod tests {
                 TransactionId::from_bytes([0xb1; 32]),
                 Vec::new(),
                 vec![
-                    TransparentOutputFact::new(0, 1, [0x51], address),
-                    TransparentOutputFact::new(1, 2, [0x52], address),
-                    TransparentOutputFact::new(2, 3, [0x53], address),
+                    TransparentOutputFact::script(0, 1, [0x51]),
+                    TransparentOutputFact::script(1, 2, [0x51]),
+                    TransparentOutputFact::script(2, 3, [0x51]),
                 ],
             )],
         )];
@@ -3261,8 +3276,6 @@ mod tests {
     /// Three blocks whose outputs go to two addresses, with spends of
     /// outputs from earlier blocks.
     fn three_block_spend_chain() -> Vec<CanonicalBlockFacts> {
-        let first = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
-        let second = TransparentAddressScriptHash::from_bytes([0xa2; 32]);
         let funding = TransactionId::from_bytes([0xb1; 32]);
         let change = TransactionId::from_bytes([0xb2; 32]);
         vec![
@@ -3274,9 +3287,9 @@ mod tests {
                     funding,
                     Vec::new(),
                     vec![
-                        TransparentOutputFact::new(0, 10, [0x51], first),
-                        TransparentOutputFact::new(1, 20, [0x52, 0x53], second),
-                        TransparentOutputFact::new(2, 30, [0x54], first),
+                        TransparentOutputFact::script(0, 10, [0x51]),
+                        TransparentOutputFact::script(1, 20, [0x52, 0x53]),
+                        TransparentOutputFact::script(2, 30, [0x51]),
                     ],
                 )],
             ),
@@ -3291,8 +3304,8 @@ mod tests {
                         TransparentOutPoint::new(funding, 0),
                     )],
                     vec![
-                        TransparentOutputFact::new(0, 4, [0x55], second),
-                        TransparentOutputFact::new(1, 6, [0x56], first),
+                        TransparentOutputFact::script(0, 4, [0x52, 0x53]),
+                        TransparentOutputFact::script(1, 6, [0x51]),
                     ],
                 )],
             ),
@@ -3306,7 +3319,7 @@ mod tests {
                         TransparentInputFact::new(0, TransparentOutPoint::new(funding, 1)),
                         TransparentInputFact::new(1, TransparentOutPoint::new(change, 0)),
                     ],
-                    vec![TransparentOutputFact::new(0, 24, [0x57], first)],
+                    vec![TransparentOutputFact::script(0, 24, [0x51])],
                 )],
             ),
         ]
@@ -3370,12 +3383,7 @@ mod tests {
             vec![transaction_facts(
                 TransactionId::from_bytes([0xb1; 32]),
                 Vec::new(),
-                vec![TransparentOutputFact::new(
-                    0,
-                    1,
-                    [0x51],
-                    TransparentAddressScriptHash::from_bytes([0xa1; 32]),
-                )],
+                vec![TransparentOutputFact::script(0, 1, [0x51])],
             )],
         )];
         let memory_result = write_projection_ssts(
@@ -3496,9 +3504,9 @@ mod tests {
             .map(|facts| {
                 let envelope = encode_canonical_block_replay(
                     facts,
-                    CanonicalBlockReplayFormatVersion::V1,
-                    CanonicalBlockFactsDigestVersion::V1,
-                );
+                    CanonicalBlockReplayFormatVersion::CURRENT,
+                    CanonicalBlockFactsDigestVersion::CURRENT,
+                )?;
                 decode_canonical_block_replay(envelope.as_bytes())
                     .map_err(|error| Box::new(error) as Box<dyn Error>)
             })
@@ -3560,11 +3568,11 @@ mod tests {
         transparent_inputs: Vec<TransparentInputFact>,
         transparent_outputs: Vec<TransparentOutputFact>,
     ) -> CanonicalTransactionFacts {
-        let counts = TransactionComponentCounts {
+        let counts = zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
             transparent_input_count: u32::try_from(transparent_inputs.len()).unwrap_or(u32::MAX),
             transparent_output_count: u32::try_from(transparent_outputs.len()).unwrap_or(u32::MAX),
             ..TransactionComponentCounts::EMPTY
-        };
+        });
         CanonicalTransactionFacts {
             public_facts: TransactionPublicFacts {
                 transaction_id,
@@ -3582,6 +3590,7 @@ mod tests {
                 privacy_shape: PrivacyShape::Unclassified,
                 is_coinbase: false,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 &transaction_id.as_bytes(),
@@ -3589,6 +3598,8 @@ mod tests {
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs,
             transparent_outputs,
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 
@@ -3681,9 +3692,10 @@ mod tests {
             });
             let replay_envelope = encode_canonical_block_replay(
                 facts,
-                CanonicalBlockReplayFormatVersion::V1,
-                CanonicalBlockFactsDigestVersion::V1,
-            );
+                CanonicalBlockReplayFormatVersion::CURRENT,
+                CanonicalBlockFactsDigestVersion::CURRENT,
+            )
+            .map_err(std::io::Error::other)?;
             Ok::<_, std::io::Error>(CanonicalBuildBlock {
                 facts: facts.clone(),
                 replay_envelope,
@@ -3722,20 +3734,17 @@ mod tests {
             tx_id_bytes[0] = u8::try_from(height).unwrap_or(0);
             tx_id_bytes[1] = 0x10;
             let tx_id = TransactionId::from_bytes(tx_id_bytes);
-            let mut address_bytes = [0_u8; 32];
-            address_bytes[0] = u8::try_from(height % 4).unwrap_or(0);
-            let address = TransparentAddressScriptHash::from_bytes(address_bytes);
+            let script = [0x76, 0xa9, u8::try_from(height % 4).unwrap_or(0)];
             let mut coinbase = transaction_facts(
                 tx_id,
                 vec![TransparentInputFact::new(
                     0,
                     TransparentOutPoint::COINBASE_SENTINEL,
                 )],
-                vec![TransparentOutputFact::new(
+                vec![TransparentOutputFact::script(
                     0,
                     1_000 * u64::from(height),
-                    vec![0x76, 0xa9],
-                    address,
+                    script,
                 )],
             );
             coinbase.public_facts.is_coinbase = true;
@@ -3752,11 +3761,10 @@ mod tests {
                 let spend_tx = transaction_facts(
                     spend_tx_id,
                     vec![TransparentInputFact::new(0, spent)],
-                    vec![TransparentOutputFact::new(
+                    vec![TransparentOutputFact::script(
                         0,
                         500 * u64::from(height),
                         vec![0x51],
-                        TransparentAddressScriptHash::from_bytes([0xbb; 32]),
                     )],
                 );
                 transactions.push(spend_tx);
@@ -4059,7 +4067,11 @@ mod tests {
         // Give one settled output a 100 KiB script: exceeds one 64 KiB shard
         // (256 KiB / 4 workers) while fitting well inside the 256 KiB global
         // outpoint-sort memory limit that the serial path accepts.
-        blocks[2].transactions[0].transparent_outputs[0].script_pub_key = vec![0x6a_u8; 100 * 1024];
+        if let zinder_core::TransparentLock::Script { script_pub_key, .. } =
+            &mut blocks[2].transactions[0].transparent_outputs[0].lock
+        {
+            *script_pub_key = vec![0x6a_u8; 100 * 1024];
+        }
         let canonical =
             build_ready_test_canonical_store(&temporary.path().join("canonical"), &blocks, 12, 5)?;
         let ready = canonical.ready_evidence();
@@ -4121,7 +4133,6 @@ mod tests {
 
         let temporary = TempDir::new()?;
         let options = test_column_family_options();
-        let address = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
         let funding = TransactionId::from_bytes([0xb1; 32]);
         let spending = TransactionId::from_bytes([0xb2; 32]);
         // Every created output is spent before the tip, so `address_index_sorter`
@@ -4135,7 +4146,7 @@ mod tests {
                 vec![transaction_facts(
                     funding,
                     Vec::new(),
-                    vec![TransparentOutputFact::new(0, 10, [0x51], address)],
+                    vec![TransparentOutputFact::script(0, 10, [0x51])],
                 )],
             ),
             block_facts(
@@ -4318,9 +4329,9 @@ mod tests {
     }
 
     fn sharded_parity_test_blocks() -> Vec<CanonicalBlockFacts> {
-        let addr_low = TransparentAddressScriptHash::from_bytes([0x05; 32]);
-        let addr_mid = TransparentAddressScriptHash::from_bytes([0x80; 32]);
-        let addr_high = TransparentAddressScriptHash::from_bytes([0xf8; 32]);
+        let low_script = [0x52];
+        let mid_script = [0x53];
+        let high_script = [0x51];
         let tx_low = TransactionId::from_bytes([0x01; 32]);
         let tx_mid = TransactionId::from_bytes([0x82; 32]);
         let tx_high = TransactionId::from_bytes([0xfe; 32]);
@@ -4336,14 +4347,14 @@ mod tests {
                         tx_low,
                         Vec::new(),
                         vec![
-                            TransparentOutputFact::new(0, 100, [0x51], addr_low),
-                            TransparentOutputFact::new(1, 200, [0x52], addr_high),
+                            TransparentOutputFact::script(0, 100, low_script),
+                            TransparentOutputFact::script(1, 200, high_script),
                         ],
                     ),
                     transaction_facts(
                         tx_high,
                         Vec::new(),
-                        vec![TransparentOutputFact::new(0, 300, [0x53], addr_mid)],
+                        vec![TransparentOutputFact::script(0, 300, mid_script)],
                     ),
                 ],
             ),
@@ -4357,7 +4368,7 @@ mod tests {
                         0,
                         TransparentOutPoint::new(tx_low, 0),
                     )],
-                    vec![TransparentOutputFact::new(0, 90, [0x54], addr_mid)],
+                    vec![TransparentOutputFact::script(0, 90, mid_script)],
                 )],
             ),
             block_facts(
@@ -4367,7 +4378,7 @@ mod tests {
                 vec![transaction_facts(
                     tx_late,
                     Vec::new(),
-                    vec![TransparentOutputFact::new(0, 50, [0x55], addr_high)],
+                    vec![TransparentOutputFact::script(0, 50, high_script)],
                 )],
             ),
             block_facts(
@@ -4380,7 +4391,7 @@ mod tests {
                         0,
                         TransparentOutPoint::new(tx_high, 0),
                     )],
-                    vec![TransparentOutputFact::new(0, 290, [0x56], addr_low)],
+                    vec![TransparentOutputFact::script(0, 290, low_script)],
                 )],
             ),
         ]
@@ -4623,17 +4634,14 @@ mod tests {
             let mut tx_bytes = [0_u8; 32];
             tx_bytes[0] = low.wrapping_mul(7);
             tx_bytes[1] = low;
-            let mut addr_bytes = [0_u8; 32];
-            addr_bytes[0] = low.wrapping_mul(11);
-            addr_bytes[1] = 0x50_u8.wrapping_add(low);
+            let script = [0x51, low];
             txs.push(transaction_facts(
                 TransactionId::from_bytes(tx_bytes),
                 Vec::new(),
-                vec![TransparentOutputFact::new(
+                vec![TransparentOutputFact::script(
                     0,
                     100 + u64::from(low),
-                    [0x51],
-                    TransparentAddressScriptHash::from_bytes(addr_bytes),
+                    script,
                 )],
             ));
         }

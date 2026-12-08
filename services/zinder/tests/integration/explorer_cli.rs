@@ -25,7 +25,7 @@ use zinder_core::{BlockHeight, Network, wire::encode_rpc_block_hash_hex};
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, BlockSummaryConsumer};
 use zinder_proto::{
     capabilities::{
-        EXPLORER_BLOCK_SUMMARY_V1, EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_TRANSACTION_DETAIL_V4,
+        EXPLORER_BLOCK_SUMMARY_V1, EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_TRANSACTION_DETAIL_V5,
         EXPLORER_TRANSACTION_FEES_V1,
     },
     v1::explorer::{
@@ -262,7 +262,7 @@ async fn runtime_starts_without_materialized_view_store_and_omits_materialized_v
         !common
             .capabilities
             .iter()
-            .any(|capability| capability == EXPLORER_TRANSACTION_DETAIL_V4),
+            .any(|capability| capability == EXPLORER_TRANSACTION_DETAIL_V5),
         "{:?}",
         common.capabilities
     );

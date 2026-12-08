@@ -40,7 +40,7 @@ The view store is a separate RocksDB instance at `<storage.path>/materialized-vi
 
 ## Consumer contract
 
-Most views implement `BlockKeyedConsumer`. It applies and reverts one `BlockCommitContext`, which carries the block's identity, time, parsed transaction facts, and resolved spends. The host builds each context once and shares it across consumers. `MaterializedViewConsumer` is the event-level interface for views that need only the chain event, and `MaterializedViewMempoolConsumer` is the interface for views fed by mempool events.
+Most views implement `BlockKeyedConsumer`. It applies and reverts one `BlockCommitContext`, which carries the block's network, identity, time, parsed transaction facts, and resolved spends. The host builds each context once and shares it across consumers. `MaterializedViewConsumer` is the event-level interface for views that need only the chain event, and `MaterializedViewMempoolConsumer` is the interface for views fed by mempool events.
 
 Each consumer declares a `MaterializedViewConsumerSchema`:
 
@@ -52,7 +52,7 @@ Each consumer declares a `MaterializedViewConsumerSchema`:
 These rules keep every view rebuildable and reorg-safe:
 
 - One write batch holds a consumer's rows, its view state, and its cursor advance or transition record. A crash cannot publish a cursor past the rows it describes; process-abort tests reopen a store at every batch boundary. The store does not sync each batch to disk, so a host power loss can lose the newest batches; replay derives them again from their recorded progress, but power-loss durability is not tested.
-- Persisted keys use codecs from `zinder-core::wire` for heights, positions, timestamps, script hashes, and outpoints.
+- Persisted keys use codecs from `zinder-core::wire` for heights, positions, timestamps, lock hashes, and outpoints.
 - Reverting a block deletes exactly the rows it wrote. Height-prefixed layouts use range deletes. Other layouts keep a per-height undo index, retained for one reorg window. A revert that finds any consumer's undo entry missing fails the whole write, so no consumer's rows, state, or cursor moves.
 - A reorg leaves the same bytes as a fresh apply of the replacement chain, however blocks were batched. A conformance test checks this for every registered chain-event consumer except the reorg-incident log, which records the reorg itself.
 

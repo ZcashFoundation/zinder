@@ -39,8 +39,12 @@ different sets can share both.
 3. **Wallet spend status comes from the wallet projection.** Its unspent rows
    decide whether an output is spent, and its spent rows name the spender.
    Both are read from one serving pair at one chain epoch, so a response never
-   mixes epochs and never reports a spent output without its spender. One
-   request carries 1 to 1,024 outpoints; the Rust client splits longer
+   mixes epochs and never reports a spent output without its spender. The
+   projection tracks post-quantum outputs like script outputs. A version 7
+   transaction lists its script inputs and its post-quantum inputs
+   separately, so a spent row names the spender's input list and the index
+   within it, and an input that names an output of the other lock kind fails
+   the projection. One request carries 1 to 1,024 outpoints; the Rust client splits longer
    batches at one pinned epoch. `not_found` is returned only when the store
    holds history from height 1. Otherwise a miss fails with
    `CANONICAL_HISTORY_UNAVAILABLE`, the same rule as a transaction lookup
@@ -62,11 +66,17 @@ different sets can share both.
    output is removed by subtraction, so each wallet transition updates the
    commitment in the same write as its rows. Cold validation recomputes it
    and refuses admission on a mismatch. The commitment covers every unspent
-   output, including unspendable scripts. It is admission evidence and is not
-   served on the wire.
+   output, including unspendable scripts and post-quantum outputs. It is
+   admission evidence and is not served on the wire.
 
-   Commitment scheme 1 is `LtHash16ChaCha12`. The root is an unkeyed 44-byte BLAKE2b hash of
-   the element with the personalization `ZinderUtxoRoot_1`. Its first 32
+   Commitment scheme 2 is `LtHash16ChaCha12Locks`. Its element holds the
+   network, the encoding version 2, the outpoint, the value, the lock, and
+   the creation height. The lock starts with a tag byte: `0x00` and the
+   length-prefixed script for a script output, or `0x01`, the format, the
+   scheme, and the 32-byte commitment for a post-quantum output, so no script
+   encodes like a post-quantum lock. `zinder_core::wire::utxo_set_commitment`
+   owns the exact byte layout. The root is an unkeyed 44-byte BLAKE2b hash of
+   the element with the personalization `ZinderUtxoRoot_2`. Its first 32
    bytes are the key and its last 12 bytes the nonce of ChaCha12 in the
    RFC 8439 state layout. The 32 keystream blocks at counters 0 through 31
    are the lanes. The wallet row digest uses the same expansion with its own
@@ -167,6 +177,9 @@ Method responses and pinning rules are in
 
 ## Revision history
 
+- 2026-12-06. Decision 3 tracks post-quantum coins and names the spender's
+  input list. Decision 6 replaces scheme 1 with scheme 2, whose element
+  carries a tagged lock so post-quantum outputs join the commitment.
 - 2026-11-24. Decision 6 assigns scheme 1 to BLAKE2b and ChaCha12 for the schema v1 cutover.
 
 - 2026-11-23. Decision 2 names the source of `GetTaddressBalance` in

@@ -152,7 +152,7 @@ jq -e \
     and (.hash_hex | hex_bytes(32));
   def sequence_digest:
     exact_keys(["block_count", "block_digest_version", "sequence_digest_version", "sha256"])
-    and .block_digest_version == 1
+    and .block_digest_version == 2
     and .sequence_digest_version == 1
     and (.block_count | positive_integer)
     and (.sha256 | hex_bytes(32));
@@ -463,11 +463,11 @@ jq -e \
           "wallet_value_encoding_version"
         ])
       and .canonical_store_identity == "canonical"
-      and .canonical_store_schema_version == 2
+      and .canonical_store_schema_version == 3
       and .wallet_store_identity == "wallet"
-      and .wallet_store_schema_version == 4
-      and .wallet_projection_schema_version == 4
-      and .wallet_value_encoding_version == 3)
+      and .wallet_store_schema_version == 5
+      and .wallet_projection_schema_version == 5
+      and .wallet_value_encoding_version == 4)
     and ((.resource_limits
       | exact_keys(
           [
@@ -628,7 +628,7 @@ jq -e \
           )
       )
       and (.subtree_root_count | nonnegative_integer)
-      and .replay_format_version == 1
+      and .replay_format_version == 2
       and (.sequence_digest | sequence_digest)
       and .sequence_digest.block_count == .block_count
       and (.logical_replay_bytes | positive_integer)
@@ -691,7 +691,7 @@ jq -e \
         and .utxo_count == $report.wallet_storage_ready.row_counts.transparent_unspent_output_count
         and (.total_value_zat | nonnegative_integer)
         and .commitment_scheme
-          == "lthash16-chacha12"
+          == "lthash16-chacha12-locks"
         and (.commitment_accumulator_hex | hex_bytes(2048))
         and (.commitment_display_digest_hex | hex_bytes(32)))
       and .scanned_block_count == $report.canonical_storage_ready.block_count

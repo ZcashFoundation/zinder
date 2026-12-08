@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpochId,
+    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigestVersion,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    CanonicalBlockReplayFormatVersion, ChainEpochId,
     MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES, Network, UtxoSetCommitmentScheme,
     wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
 };
@@ -854,12 +855,12 @@ fn decode_ready_evidence(
     ready: zinder_proto::v1::ingest::CanonicalOwnerCheckpointReadyEvidence,
 ) -> Result<DecodedCanonicalReadyEvidence, StateBundleError> {
     require_manifest_value(
-        ready.block_digest_version == 1,
-        "canonical block digest version must be exactly 1",
+        ready.block_digest_version == u32::from(CanonicalBlockFactsDigestVersion::CURRENT.value()),
+        "canonical block digest version must be the current version",
     )?;
     require_manifest_value(
-        ready.replay_format_version == 1,
-        "canonical replay format version must be exactly 1",
+        ready.replay_format_version == CanonicalBlockReplayFormatVersion::CURRENT.value(),
+        "canonical replay format version must be the current version",
     )?;
     require_manifest_value(
         ready.construction_manifest_version
@@ -1260,12 +1261,12 @@ impl CanonicalCheckpointManifest {
             "canonical visible block count does not match the shared sequence digest",
         )?;
         require_manifest_value(
-            self.block_digest_version == 1,
-            "canonical block digest version must be 1",
+            self.block_digest_version == CanonicalBlockFactsDigestVersion::CURRENT.value(),
+            "canonical block digest version must be the current version",
         )?;
         require_manifest_value(
-            self.replay_format_version == 1,
-            "canonical replay format version must be 1",
+            self.replay_format_version == CanonicalBlockReplayFormatVersion::CURRENT.value(),
+            "canonical replay format version must be the current version",
         )?;
         self.settled_sequence_digest
             .validate("canonical settled sequence digest")?;
@@ -1590,7 +1591,7 @@ impl WalletCheckpointManifest {
             &self.utxo_commitment_sha256,
             "wallet UTXO commitment SHA-256",
         )?;
-        let supported_scheme = UtxoSetCommitmentScheme::LtHash16ChaCha12.id();
+        let supported_scheme = UtxoSetCommitmentScheme::LtHash16ChaCha12Locks.id();
         if self.utxo_commitment_scheme != supported_scheme {
             return Err(StateBundleError::manifest_contract(format!(
                 "wallet checkpoint uses UTXO commitment scheme {}, and this release reads only \
@@ -2289,18 +2290,18 @@ pub(crate) mod tests {
         for (pointer, unsupported, observed) in [
             (
                 "/wallet_checkpoint/schema_version",
-                3_u16,
-                "wallet schema version 3",
+                4_u16,
+                "wallet schema version 4",
             ),
             (
                 "/wallet_checkpoint/schema_version",
-                5_u16,
-                "wallet schema version 5",
+                6_u16,
+                "wallet schema version 6",
             ),
             (
                 "/wallet_checkpoint/utxo_commitment_scheme",
-                2_u16,
-                "UTXO commitment scheme 2",
+                1_u16,
+                "UTXO commitment scheme 1",
             ),
         ] {
             let mut stale = valid.clone();
@@ -2396,7 +2397,7 @@ pub(crate) mod tests {
     fn checkpoint_evidence_names_the_unsupported_wallet_schema_and_the_rebuild()
     -> Result<(), Box<dyn std::error::Error>> {
         let admitted = sample_wallet_admission(7)?;
-        for unsupported_schema in [3_u16, 5_u16] {
+        for unsupported_schema in [4_u16, 6_u16] {
             let message = WalletAdmission::from_ready(
                 Network::ZcashRegtest,
                 &admitted.ready,
@@ -2479,9 +2480,9 @@ pub(crate) mod tests {
                 "/canonical_checkpoint/build_plan/history_predecessor/block_id/hash",
                 Value::String(hex::encode([0x99; 32])),
             ),
-            ("/wallet_checkpoint/schema_version", Value::from(3)),
-            ("/wallet_checkpoint/schema_version", Value::from(5)),
-            ("/wallet_checkpoint/utxo_commitment_scheme", Value::from(2)),
+            ("/wallet_checkpoint/schema_version", Value::from(4)),
+            ("/wallet_checkpoint/schema_version", Value::from(6)),
+            ("/wallet_checkpoint/utxo_commitment_scheme", Value::from(1)),
             (
                 "/wallet_checkpoint/database_identity_sha256",
                 Value::String("not-a-sha256".to_owned()),
@@ -2877,8 +2878,8 @@ pub(crate) mod tests {
             visible_epoch: sequence,
             visible_event_sequence: sequence,
             visible_block_count: sequence,
-            block_digest_version: 1,
-            replay_format_version: 1,
+            block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value(),
+            replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT.value(),
             visible_sequence_digest: digest,
             visible_logical_replay_bytes: sequence * 100,
             settled_tip,

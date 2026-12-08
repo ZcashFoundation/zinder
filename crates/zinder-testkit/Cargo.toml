@@ -15,6 +15,7 @@ publish.workspace = true
 async-trait.workspace = true
 color-eyre.workspace = true
 eyre.workspace = true
+hex.workspace = true
 incrementalmerkletree = { workspace = true, features = ["legacy-api"] }
 orchard.workspace = true
 parking_lot.workspace = true
@@ -49,7 +50,6 @@ zinder-wallet-rocksdb.workspace = true
 zip32.workspace = true
 
 [dev-dependencies]
-hex.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 tokio-stream.workspace = true
 

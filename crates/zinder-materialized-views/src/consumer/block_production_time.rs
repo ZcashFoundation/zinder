@@ -1014,10 +1014,12 @@ mod tests {
                 orchard_anchor: None,
                 ironwood_value_balance_zat: None,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
         );
         BlockCommitContext::new(
             BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height,
                 block_hash,
                 previous_block_hash: hash(hash_seed.wrapping_sub(1)),

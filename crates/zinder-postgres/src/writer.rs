@@ -21,10 +21,11 @@ use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
     EVENT_KIND_COMMITTED, EVENT_KIND_REVERTED, PersistedActivationJournal,
-    PersistedChainEventRecord, PersistedDisplacedDetail, PersistedDisplacedSummary,
-    decode_frontiers_bytes, decode_raw_blob_retention, encode_block_header_bytes,
-    encode_chain_tip_metadata_bytes, encode_frontiers_bytes, encode_raw_blob_retention, i64_to_u32,
-    i64_to_u64, protocol_to_i16, slice_to_array32, u32_to_i32, u64_to_i64,
+    PersistedChainEventRecord, PersistedCoinbaseOutput, PersistedDisplacedDetail,
+    PersistedDisplacedSummary, decode_frontiers_bytes, decode_raw_blob_retention,
+    encode_block_header_bytes, encode_chain_tip_metadata_bytes, encode_frontiers_bytes,
+    encode_raw_blob_retention, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32,
+    u32_to_i32, u64_to_i64,
 };
 use crate::schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, validate_schema_name,
@@ -2147,12 +2148,13 @@ fn encode_displaced_row_payloads(
             f.final_note_commitment_roots(BlockId::new(height, BlockHash::from_bytes(block_hash)))
         });
 
-    let coinbase_outputs = facts.transactions.first().map_or_else(Vec::new, |cb| {
-        cb.transparent_outputs
-            .iter()
-            .map(|out| (out.output_index, out.value_zat, out.script_pub_key.clone()))
-            .collect()
-    });
+    let coinbase_outputs = facts
+        .transactions
+        .first()
+        .into_iter()
+        .flat_map(|coinbase| &coinbase.transparent_outputs)
+        .map(PersistedCoinbaseOutput::from)
+        .collect();
     let tx_ids = facts
         .transactions
         .iter()

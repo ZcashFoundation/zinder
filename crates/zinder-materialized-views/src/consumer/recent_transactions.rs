@@ -15,7 +15,7 @@ use zinder_core::wire::{
     encode_height_key_descending, encode_in_block_position, encode_rpc_block_hash_hex,
     encode_rpc_transaction_id_hex,
 };
-use zinder_core::{BlockHeight, TransactionFactsArtifact};
+use zinder_core::{BlockHeight, TransactionFactsArtifact, zip317_conventional_fee_zat};
 use zinder_proto::v1::explorer::{
     RecentTransactionEntry, TransactionComponentCounts as WireComponentCounts,
 };
@@ -37,7 +37,7 @@ pub const RECENT_TRANSACTIONS_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const RECENT_TRANSACTIONS_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         RECENT_TRANSACTIONS_CONSUMER_NAME,
-        1,
+        2,
         &[RECENT_TRANSACTIONS_COLUMN_FAMILY],
     );
 
@@ -104,11 +104,8 @@ impl BlockKeyedConsumer for RecentTransactionsConsumer {
             let logical_actions = counts.logical_actions();
             let privacy_shape = facts.privacy_shape;
             let size_bytes = facts.size_bytes;
-            let zip317_conventional_fee_zat = if is_coinbase {
-                None
-            } else {
-                Some(counts.zip317_conventional_fee_zat())
-            };
+            let zip317_conventional_fee_zat =
+                zip317_conventional_fee_zat(facts, block.network, block.height);
             let entry = RecentTransactionEntry {
                 transaction_id: encode_rpc_transaction_id_hex(facts.transaction_id),
                 block_height: block.height.value(),
@@ -205,6 +202,7 @@ mod tests {
                 privacy_shape: PrivacyShape::Unclassified,
                 is_coinbase: false,
                 unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
             },
         )
     }

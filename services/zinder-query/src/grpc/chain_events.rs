@@ -19,14 +19,14 @@ use futures_util::{Stream, future::Either, stream::try_unfold};
 use tokio_stream::wrappers::ReceiverStream;
 
 use tokio::sync::mpsc;
-use zinder_core::{BlockHeight, Network, TransparentAddressScriptHash};
+use zinder_core::{BlockHeight, Network, TransparentLockHash};
 use zinder_proto::v1::wallet;
 use zinder_runtime::{Readiness, ReadinessCause, not_ready_status};
 use zinder_store::{ChainEventStreamResume, run_event_stream};
 
 use crate::{
     QueryError, TransparentAddressTxIdsInRangeRequest, WalletQueryApi,
-    grpc::encode::{address_lookup_to_script_hash, build_chain_events_response},
+    grpc::encode::{address_lookup_to_lock_hash, build_chain_events_response},
 };
 
 /// Maximum addresses a single `chain_events.address_filter` may carry.
@@ -38,9 +38,9 @@ use crate::{
 pub(super) const MAX_CHAIN_EVENTS_ADDRESS_FILTER: usize = 256;
 
 /// Decodes the raw address strings in [`wallet::ChainEventsRequest::address_filter`]
-/// into typed script hashes.
+/// into typed lock hashes.
 ///
-/// Reuses [`address_lookup_to_script_hash`] so the parsing rules match every
+/// Reuses [`address_lookup_to_lock_hash`] so the parsing rules match every
 /// other transparent-address-accepting RPC (Base58 t-address with network
 /// validation, network-mismatch rejection).
 ///
@@ -52,7 +52,7 @@ pub(super) const MAX_CHAIN_EVENTS_ADDRESS_FILTER: usize = 256;
 pub(super) fn decode_address_filter(
     raw_addresses: Vec<String>,
     network: Network,
-) -> Result<Vec<TransparentAddressScriptHash>, QueryError> {
+) -> Result<Vec<TransparentLockHash>, QueryError> {
     if raw_addresses.len() > MAX_CHAIN_EVENTS_ADDRESS_FILTER {
         return Err(QueryError::InvalidAddress {
             reason: "chain_events address_filter exceeds the per-request cap",
@@ -63,7 +63,7 @@ pub(super) fn decode_address_filter(
         let lookup = wallet::AddressLookup {
             selector: Some(wallet::address_lookup::Selector::Address(raw)),
         };
-        out.push(address_lookup_to_script_hash(Some(lookup), network)?);
+        out.push(address_lookup_to_lock_hash(Some(lookup), network)?);
     }
     Ok(out)
 }
@@ -73,7 +73,7 @@ pub(super) fn decode_address_filter(
 pub(super) fn chain_event_stream<Q>(
     query_api: Q,
     resume: ChainEventStreamResume,
-    address_filter: Vec<TransparentAddressScriptHash>,
+    address_filter: Vec<TransparentLockHash>,
     traffic_readiness: Option<Readiness>,
 ) -> impl Stream<Item = Result<wallet::ChainEventEnvelope, tonic::Status>>
 where
@@ -134,7 +134,7 @@ fn writer_halt_status(readiness: &Readiness) -> Option<tonic::Status> {
 /// through the M4 transparent-address tx-history index.
 async fn envelope_passes_filter<Q: WalletQueryApi + ?Sized>(
     query_api: &Q,
-    filter: &[TransparentAddressScriptHash],
+    filter: &[TransparentLockHash],
     envelope: &wallet::ChainEventEnvelope,
 ) -> Result<bool, QueryError> {
     let Some(event) = envelope.event.as_ref() else {
@@ -167,12 +167,12 @@ async fn envelope_passes_filter<Q: WalletQueryApi + ?Sized>(
 /// index. Returns true on first artifact; bounded to a single-entry page.
 async fn address_touched_in_range<Q: WalletQueryApi + ?Sized>(
     query_api: &Q,
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     start_height: BlockHeight,
     end_height: BlockHeight,
 ) -> Result<bool, QueryError> {
     let request = TransparentAddressTxIdsInRangeRequest {
-        address_script_hash: address,
+        lock_hash: address,
         start_height,
         end_height,
         max_entries: NonZeroU32::MIN,
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn empty_filter_decodes_to_empty_vec() -> Result<(), QueryError> {
         let filter = decode_address_filter(Vec::new(), Network::ZcashRegtest)?;
-        assert_eq!(filter, [] as [zinder_core::TransparentAddressScriptHash; 0]);
+        assert_eq!(filter, [] as [zinder_core::TransparentLockHash; 0]);
         Ok(())
     }
 

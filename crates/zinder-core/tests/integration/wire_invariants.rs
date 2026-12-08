@@ -55,6 +55,7 @@ const WIRE_HASH_FIELD_NAMES: &[&str] = &[
     "completing_block_hash",
     "parent_hash",
     "spending_transaction_id",
+    "lock_hash",
 ];
 
 /// Suffixes that turn a wire-boundary `.as_bytes()` into a proto-field emission.
@@ -258,7 +259,7 @@ fn network_to_wire_string_match_lives_only_in_wire_module() -> Result<()> {
 
 #[test]
 fn utxo_set_commitment_personal_lives_only_in_wire_module() -> Result<()> {
-    const PERSONAL_TAG_LITERAL: &str = "ZinderUtxoRoot_1";
+    const PERSONAL_TAG_LITERAL: &str = "ZinderUtxoRoot_2";
     const PERSONAL_ALLOWLIST: &[&str] = &["crates/zinder-core/src/wire/utxo_set_commitment.rs"];
 
     let root = workspace_root()?;

@@ -138,7 +138,7 @@ impl NativeWalletEndpointCapabilities {
             ordered: Arc::clone(&self.ordered),
             forwarded_transaction_bytes: (self
                 .ordered
-                .contains(&capabilities::WALLET_READ_TRANSACTION_BY_ID_V2)
+                .contains(&capabilities::WALLET_READ_TRANSACTION_BY_ID_V3)
                 && !self
                     .ordered
                     .contains(&capabilities::WALLET_READ_TRANSACTION_BYTES_V2))
@@ -156,9 +156,9 @@ impl NativeWalletEndpointCapabilities {
     ) -> Self {
         Self::from_predicate(|capability| {
             let transaction_lookup_supported =
-                ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V2);
+                ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V3);
             Self::wallet_serving_pair_supports(capability, raw_blob_retention)
-                || (capability == capabilities::WALLET_READ_TRANSACTION_BY_ID_V2
+                || (capability == capabilities::WALLET_READ_TRANSACTION_BY_ID_V3
                     && transaction_lookup_supported)
                 || (matches!(
                     capability,
@@ -166,10 +166,10 @@ impl NativeWalletEndpointCapabilities {
                         | capabilities::WALLET_READ_TRANSACTION_BYTES_V2
                 ) && transaction_lookup_supported
                     && raw_blob_retention.retains_transaction_blobs())
-                || (capability == capabilities::WALLET_SNAPSHOT_MEMPOOL_V3
-                    && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3))
-                || (capability == capabilities::WALLET_EVENTS_MEMPOOL_V2
-                    && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V2))
+                || (capability == capabilities::WALLET_SNAPSHOT_MEMPOOL_V4
+                    && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4))
+                || (capability == capabilities::WALLET_EVENTS_MEMPOOL_V3
+                    && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V3))
         })
     }
 
@@ -196,11 +196,11 @@ impl NativeWalletEndpointCapabilities {
                 | capabilities::WALLET_READ_SERVER_INFO_V2
                 | capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
                 | capabilities::WALLET_EVENTS_CHAIN_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V1
-                | capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1
+                | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2
+                | capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2
+                | capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2
+                | capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2
+                | capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2
         );
         implemented_without_optional_evidence
             || (matches!(

@@ -18,7 +18,9 @@ use tonic_types::StatusExt as _;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations,
-    wire::{encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
+    wire::{
+        encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
+    },
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::{
@@ -43,7 +45,7 @@ use zinder_proto::{
         },
     },
 };
-use zinder_source::parse_transaction_public_facts;
+use zinder_source::decode::decode_transaction;
 use zinder_testkit::ChainFixture;
 
 const NINE_KIB_SCRIPT_BYTES: usize = 9 * 1_024;
@@ -51,6 +53,69 @@ const PAGE_ONE_ENTRIES: u32 = 250;
 const PAGE_TWO_ENTRIES: u32 = 250;
 const PAGE_THREE_ENTRIES: u32 = 100;
 const TOTAL_BYTE_SPLIT_ENTRIES: u32 = PAGE_ONE_ENTRIES + PAGE_TWO_ENTRIES + PAGE_THREE_ENTRIES;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_mempool_walk_skips_an_opaque_page_and_counts_it_against_the_budget() -> Result<()>
+{
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let first = build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?;
+    let last = build_wallet_entries(1, 1, 1_750_000_002_000, &activations)?;
+    let opaque = wallet::MempoolEntry {
+        transaction_id: "ef".repeat(32),
+        raw_transaction_bytes: vec![0xFF],
+        first_seen_unix_millis: 1_750_000_001_000,
+        ..Default::default()
+    };
+    let expected_ids = globally_sorted_txids(&[&first, &last]);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(first, vec![opaque], last);
+    let requested = wallet.recorded_max_entries.clone();
+    let (mut client, guard) = spawn_explorer_over_scripted_wallet(wallet).await?;
+
+    let summary = client
+        .mempool_summary(MempoolSummaryRequest::default())
+        .await?
+        .into_inner();
+    assert_eq!(summary.transaction_count, 2);
+
+    let snapshot = client
+        .mempool_snapshot(MempoolSnapshotRequest {
+            max_entries: 3,
+            from_cursor: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        snapshot
+            .entries
+            .into_iter()
+            .map(|row| row.transaction_id)
+            .collect::<Vec<_>>(),
+        expected_ids,
+    );
+
+    let activity = client
+        .mempool_activity(MempoolActivityRequest {
+            max_entries: 3,
+            from_cursor: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        activity
+            .entries
+            .into_iter()
+            .map(|row| row.transaction_id)
+            .collect::<Vec<_>>(),
+        expected_ids,
+    );
+    assert_eq!(
+        requested.lock().await.as_slice(),
+        &[4_096, 4_095, 4_094].repeat(3)
+    );
+
+    guard.shutdown().await;
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn explorer_drains_byte_split_wallet_mempool_across_overview_summary_snapshot_and_activity()
@@ -264,6 +329,75 @@ async fn explorer_restarts_on_mid_walk_epoch_change_and_rejects_stalled_or_churn
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn explorer_prices_every_snapshot_page_at_the_block_after_the_walk_epoch_tip() -> Result<()> {
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashMainnet);
+    let pages = [
+        build_grace_floor_wallet_entries(0, 3, 1_750_000_000_000, &activations)?,
+        build_grace_floor_wallet_entries(3, 2, 1_750_000_010_000, &activations)?,
+    ];
+    // Mainnet lowers the marginal fee from 5,000 to 1,000 zatoshis per
+    // logical action at height 3,590,000. A tip that moves between pages
+    // restarts the walk, so every page is priced at the tip it ends on.
+    let cases = [
+        (
+            "tip 3,589,998",
+            ScriptedWalletQuery::mainnet_pages(3_589_998, pages.clone()),
+            10_000,
+        ),
+        (
+            "tip 3,589,999",
+            ScriptedWalletQuery::mainnet_pages(3_589_999, pages.clone()),
+            2_000,
+        ),
+        (
+            "tip advancing after the first page",
+            ScriptedWalletQuery::mainnet_tip_advancing_after_first_page(pages),
+            2_000,
+        ),
+    ];
+
+    for (case, wallet_service, fee_zat) in cases {
+        let (mut client, guard) = spawn_explorer_on(
+            Network::ZcashMainnet,
+            wallet_service,
+            tempfile::tempdir()?,
+            |adapter| adapter,
+        )
+        .await?;
+        let snapshot = client
+            .mempool_snapshot(MempoolSnapshotRequest {
+                max_entries: 10,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let activity = client
+            .mempool_activity(MempoolActivityRequest {
+                max_entries: 10,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        guard.shutdown().await;
+
+        for (surface, entries) in [
+            ("snapshot", &snapshot.entries),
+            ("activity", &activity.entries),
+        ] {
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| entry.zip317_conventional_fee_zat)
+                    .collect::<Vec<_>>(),
+                [Some(fee_zat); 5],
+                "{surface} at {case}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn explorer_preserves_point_in_time_membership_across_same_epoch_updates() -> Result<()> {
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
     let initial = build_wallet_entries(0, 2, 1_750_000_000_000, &activations)?;
@@ -435,6 +569,16 @@ enum WalletSnapshotBehavior {
     FixedError(Status),
     PerpetualEpochMismatch(Vec<wallet::MempoolEntry>),
     StalledEmptyCursor,
+    MainnetPages {
+        visible_tip_height: u32,
+        pages: [Vec<wallet::MempoolEntry>; 2],
+    },
+    /// Mainnet pages whose visible tip moves from 3,589,998 to 3,589,999
+    /// once the second page has been served.
+    MainnetTipAdvancesAfterFirstPage {
+        advanced: Arc<AtomicBool>,
+        pages: [Vec<wallet::MempoolEntry>; 2],
+    },
 }
 
 /// Runs inside one scripted wallet call, as the named method answers.
@@ -556,6 +700,30 @@ impl ScriptedWalletQuery {
         match &self.during_call {
             Some((hooked, hook)) if *hooked == method => hook().map_err(Status::internal),
             Some(_) | None => Ok(()),
+        }
+    }
+
+    fn mainnet_pages(visible_tip_height: u32, pages: [Vec<wallet::MempoolEntry>; 2]) -> Self {
+        Self::with_behavior(WalletSnapshotBehavior::MainnetPages {
+            visible_tip_height,
+            pages,
+        })
+    }
+
+    fn mainnet_tip_advancing_after_first_page(pages: [Vec<wallet::MempoolEntry>; 2]) -> Self {
+        Self::with_behavior(WalletSnapshotBehavior::MainnetTipAdvancesAfterFirstPage {
+            advanced: Arc::new(AtomicBool::new(false)),
+            pages,
+        })
+    }
+
+    fn with_behavior(behavior: WalletSnapshotBehavior) -> Self {
+        Self {
+            behavior,
+            recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
+            during_call: None,
+            reported_tip: test_block_tip(),
+            stalls_epoch_pins: false,
         }
     }
 
@@ -854,8 +1022,64 @@ impl ScriptedWalletQuery {
             WalletSnapshotBehavior::StalledEmptyCursor => {
                 Ok(snapshot_response(1, Vec::new(), vec![9]))
             }
+            WalletSnapshotBehavior::MainnetPages {
+                visible_tip_height,
+                pages,
+            } => serve_mainnet_pages(pages, from_cursor, |_| *visible_tip_height),
+            WalletSnapshotBehavior::MainnetTipAdvancesAfterFirstPage { advanced, pages } => {
+                serve_mainnet_pages(pages, from_cursor, |page| {
+                    if page == 1 {
+                        advanced.store(true, Ordering::SeqCst);
+                    }
+                    if advanced.load(Ordering::SeqCst) {
+                        3_589_999
+                    } else {
+                        3_589_998
+                    }
+                })
+            }
         }
     }
+}
+
+/// Serves two Mainnet pages, each at the visible tip `tip_for_page` names for
+/// its page number.
+fn serve_mainnet_pages(
+    pages: &[Vec<wallet::MempoolEntry>; 2],
+    from_cursor: &[u8],
+    tip_for_page: impl FnOnce(usize) -> u32,
+) -> Result<WalletMempoolSnapshotResponse, Status> {
+    let (page, next_cursor) = match from_cursor {
+        [] => (0, vec![1]),
+        [1] => (1, Vec::new()),
+        other => {
+            return Err(Status::invalid_argument(format!(
+                "unexpected cursor {other:?}"
+            )));
+        }
+    };
+    let tip = wallet::BlockTip {
+        height: tip_for_page(page),
+        hash: "22".repeat(32),
+    };
+    Ok(WalletMempoolSnapshotResponse {
+        chain_view: Some(wallet::ChainView {
+            chain_epoch: Some(wallet::ChainEpoch {
+                chain_epoch_id: u64::from(tip.height),
+                network_name: encode_zinder_native_chain_name(Network::ZcashMainnet).to_owned(),
+                visible_tip: Some(tip.clone()),
+                settled_tip: Some(tip.clone()),
+                artifact_schema_version: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        events_resume_cursor: Vec::new(),
+        snapshot_age_millis: 25,
+        entries: pages[page].clone(),
+        next_cursor,
+        source_tip: Some(tip),
+    })
 }
 
 fn serve_three_pages(
@@ -1803,8 +2027,20 @@ async fn spawn_explorer_over_views(
     .await
 }
 
-/// Serves `wallet_service` and an Explorer over it, configured by `configure`.
+/// Serves `wallet_service` and a Regtest Explorer over it, configured by
+/// `configure`.
 async fn spawn_explorer(
+    wallet_service: ScriptedWalletQuery,
+    tempdir: tempfile::TempDir,
+    configure: impl FnOnce(ExplorerQueryGrpcAdapter) -> ExplorerQueryGrpcAdapter,
+) -> Result<(ExplorerQueryClient<Channel>, RunningServers)> {
+    spawn_explorer_on(Network::ZcashRegtest, wallet_service, tempdir, configure).await
+}
+
+/// Serves `wallet_service` and an Explorer for `network` over it, configured
+/// by `configure`.
+async fn spawn_explorer_on(
+    network: Network,
     wallet_service: ScriptedWalletQuery,
     tempdir: tempfile::TempDir,
     configure: impl FnOnce(ExplorerQueryGrpcAdapter) -> ExplorerQueryGrpcAdapter,
@@ -1821,7 +2057,7 @@ async fn spawn_explorer(
     let explorer_listener = TcpListener::bind("127.0.0.1:0").await?;
     let explorer_addr = explorer_listener.local_addr()?;
     let adapter = configure(ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
-        network: Network::ZcashRegtest,
+        network,
     }))
     .with_wallet_query_endpoint(format!("http://{wallet_addr}"))
     .with_prevout_resolution_online(true);
@@ -1999,7 +2235,7 @@ fn build_wallet_entries(
     for offset in 0..count {
         let sequence = start_sequence + offset;
         let raw_transaction_bytes = synthetic_raw_transaction(sequence, NINE_KIB_SCRIPT_BYTES)?;
-        let facts = parse_transaction_public_facts(&raw_transaction_bytes, None, activations)?;
+        let facts = decode_transaction(&raw_transaction_bytes)?.public_facts(None, activations)?;
         let _parsed = Transaction::zcash_deserialize(raw_transaction_bytes.as_slice())?;
         entries.push(wallet::MempoolEntry {
             transaction_id: encode_rpc_transaction_id_hex(facts.transaction_id),
@@ -2013,6 +2249,44 @@ fn build_wallet_entries(
         });
     }
     Ok(entries)
+}
+
+/// Builds entries whose transaction spends one input with an empty script
+/// into one output, which ZIP 317 bills at its two-action grace floor.
+fn build_grace_floor_wallet_entries(
+    start_sequence: u32,
+    count: u32,
+    base_first_seen_millis: u64,
+    activations: &NetworkUpgradeActivations,
+) -> Result<Vec<wallet::MempoolEntry>> {
+    (0..count)
+        .map(|offset| {
+            let sequence = start_sequence + offset;
+            let mut raw_transaction_bytes = vec![1, 0, 0, 0, 1];
+            let mut prev_hash = [0xD4_u8; 32];
+            prev_hash[..4].copy_from_slice(&sequence.to_le_bytes());
+            raw_transaction_bytes.extend_from_slice(&prev_hash);
+            raw_transaction_bytes.extend_from_slice(&sequence.to_le_bytes());
+            raw_transaction_bytes.push(0);
+            raw_transaction_bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+            raw_transaction_bytes.push(1);
+            raw_transaction_bytes.extend_from_slice(&5_000_u64.to_le_bytes());
+            raw_transaction_bytes.extend_from_slice(&[1, 0x51]);
+            raw_transaction_bytes.extend_from_slice(&0_u32.to_le_bytes());
+            let facts =
+                decode_transaction(&raw_transaction_bytes)?.public_facts(None, activations)?;
+            Ok(wallet::MempoolEntry {
+                transaction_id: encode_rpc_transaction_id_hex(facts.transaction_id),
+                auth_digest: String::new(),
+                raw_transaction_bytes,
+                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                first_seen_unix_millis: base_first_seen_millis + u64::from(offset),
+                first_seen_chain_epoch: None,
+                transparent_outputs: Vec::new(),
+                transparent_spends: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 fn synthetic_raw_transaction(sequence: u32, unlock_len: usize) -> Result<Vec<u8>> {

@@ -1,6 +1,6 @@
 //! Shared engine-neutral canonical read source and projection helpers for `ExplorerQuery`.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
@@ -8,7 +8,7 @@ use prost::Message as _;
 use tonic::Status;
 use zinder_core::{
     BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, TransactionIntrinsicValueBalances,
+    ChainEpochId, TransactionIntrinsicValueBalances, TransparentOutputFact,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{
@@ -23,6 +23,9 @@ use zinder_query::{CanonicalReader, RocksDbLockedCanonicalReader, StorageReadErr
 use zinder_store::{CanonicalStoreError, RocksDbCanonicalSecondary};
 
 use super::error::ExplorerError;
+use super::post_quantum_parts::{
+    encode_displaced_post_quantum_coinbase_outputs, encode_post_quantum_outputs,
+};
 
 /// Shared lock-protected `RocksDB` canonical secondary handle.
 pub(crate) type SharedCanonicalSecondary = Arc<RwLock<RocksDbCanonicalSecondary>>;
@@ -384,12 +387,15 @@ pub(crate) fn encode_coinbase_summary(
         )
         .into());
     }
+    // Post-quantum outputs have no script; `post_quantum_outputs` lists them.
     let transparent_outputs = coinbase
         .transparent_outputs
         .iter()
-        .map(|output| wallet::TransparentOutput {
-            value_zat: output.value_zat,
-            script_pub_key: output.script_pub_key.clone(),
+        .filter_map(|output| {
+            Some(wallet::TransparentOutput {
+                value_zat: output.value_zat,
+                script_pub_key: output.script_pub_key()?.to_vec(),
+            })
         })
         .collect();
     let has_shielded_outputs = (coinbase.public_facts.version.is_supported()
@@ -399,6 +405,11 @@ pub(crate) fn encode_coinbase_summary(
         transaction_id: encode_rpc_transaction_id_hex(coinbase.public_facts.transaction_id),
         transparent_outputs,
         has_shielded_outputs,
+        post_quantum_outputs: encode_post_quantum_outputs(
+            coinbase.public_facts.transaction_id,
+            &coinbase.transparent_outputs,
+            &HashMap::new(),
+        ),
     }))
 }
 
@@ -417,15 +428,6 @@ pub(crate) fn encode_canonical_counterpart(
     }
     let transaction_count = u32::try_from(facts.transactions.len())
         .map_err(|_| ExplorerError::internal("canonical block transaction count exceeds u32"))?;
-    let coinbase_outputs = coinbase
-        .transparent_outputs
-        .iter()
-        .map(|output| DisplacedBlockCoinbaseOutput {
-            output_index: output.output_index,
-            value_zat: output.value_zat,
-            script_pub_key: output.script_pub_key.clone(),
-        })
-        .collect();
     Ok(DisplacedBlockCanonicalCounterpart {
         block_height: facts.block_header.height.value(),
         block_hash: encode_rpc_block_hash_hex(facts.block_header.block_hash),
@@ -434,8 +436,28 @@ pub(crate) fn encode_canonical_counterpart(
         total_size_bytes: facts.block_header.block_size_bytes,
         difficulty_bits: facts.block_header.bits,
         transaction_count,
-        coinbase_outputs,
+        coinbase_outputs: encode_displaced_script_coinbase_outputs(&coinbase.transparent_outputs),
+        post_quantum_coinbase_outputs: encode_displaced_post_quantum_coinbase_outputs(
+            &coinbase.transparent_outputs,
+        ),
     })
+}
+
+/// Encodes the script outputs among a coinbase's `outputs` for a displaced
+/// block or its canonical counterpart.
+pub(super) fn encode_displaced_script_coinbase_outputs(
+    outputs: &[TransparentOutputFact],
+) -> Vec<DisplacedBlockCoinbaseOutput> {
+    outputs
+        .iter()
+        .filter_map(|output| {
+            Some(DisplacedBlockCoinbaseOutput {
+                output_index: output.output_index,
+                value_zat: output.value_zat,
+                script_pub_key: output.script_pub_key()?.to_vec(),
+            })
+        })
+        .collect()
 }
 
 /// Encodes domain `TransactionIntrinsicValueBalances` into its protobuf shape.
@@ -465,6 +487,91 @@ mod tests {
     };
 
     use super::*;
+
+    fn post_quantum_coinbase_block() -> CanonicalBlockFacts {
+        let transaction_id = TransactionId::from_bytes([0x81; 32]);
+        let script_pub_key = vec![0x51];
+        CanonicalBlockFacts {
+            block_header: zinder_core::BlockHeaderArtifact::new(
+                BlockHeight::new(110),
+                zinder_core::BlockHash::from_bytes([0x11; 32]),
+                zinder_core::BlockHash::from_bytes([0x10; 32]),
+                [0; 32],
+                [0; 32],
+                0,
+                0,
+                [0; 32],
+                4,
+                0,
+            ),
+            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]),
+            transactions: vec![zinder_core::CanonicalTransactionFacts {
+                public_facts: zinder_core::TransactionPublicFacts {
+                    is_coinbase: true,
+                    ..zinder_testkit::synthetic_transaction_public_facts(transaction_id, 0)
+                },
+                serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(
+                    &[],
+                ),
+                intrinsic_value_balances: zinder_core::TransactionIntrinsicValueBalances::default(),
+                transparent_inputs: Vec::new(),
+                transparent_outputs: vec![
+                    zinder_core::TransparentOutputFact::post_quantum(0, 9_000, 1, 1, [0x5a; 32]),
+                    zinder_core::TransparentOutputFact::script(1, 1_000, script_pub_key),
+                ],
+                post_quantum_inputs: Vec::new(),
+                lockbox_deposits: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn post_quantum_coinbase_outputs_are_listed_apart_from_script_outputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let block = post_quantum_coinbase_block();
+
+        let summary = encode_coinbase_summary(&block)?.ok_or("the block has a coinbase")?;
+        assert_eq!(
+            summary
+                .transparent_outputs
+                .iter()
+                .map(|output| (output.value_zat, output.script_pub_key.clone()))
+                .collect::<Vec<_>>(),
+            [(1_000, vec![0x51])]
+        );
+        assert_eq!(
+            summary
+                .post_quantum_outputs
+                .iter()
+                .map(|output| (output.output_index, output.value_zat))
+                .collect::<Vec<_>>(),
+            [(0, 9_000)]
+        );
+        let counterpart = encode_canonical_counterpart(&block)?;
+        assert_eq!(
+            counterpart
+                .coinbase_outputs
+                .iter()
+                .map(|output| output.output_index)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            counterpart.post_quantum_coinbase_outputs,
+            [
+                zinder_proto::v1::explorer::DisplacedBlockPostQuantumCoinbaseOutput {
+                    output_index: 0,
+                    value_zat: 9_000,
+                    lock: Some(zinder_proto::wire::post_quantum_lock_message(
+                        1,
+                        1,
+                        &[0x5a; 32]
+                    )),
+                }
+            ]
+        );
+        Ok(())
+    }
 
     fn chain_with_coinbase_at_tip(base: ChainFixture, tx_byte: u8) -> Result<ChainFixture, String> {
         let height = base.tip_height().ok_or("missing tip height")?;

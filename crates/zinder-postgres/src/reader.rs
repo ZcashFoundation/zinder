@@ -473,11 +473,10 @@ impl PostgresCanonicalSnapshot {
     }
 
     /// Reads the fee for this pinned tip while its publishing writer's lease
-    /// is live. Older schemas without the optional table return `None`.
+    /// is live.
     pub async fn published_standard_fee(&self) -> Result<Option<StandardFee>, PostgresStoreError> {
         let schema = self.shared.pool.schema_name();
         let epoch = self.chain_epoch;
-        let generation = store_generation_sql(schema);
         let sql = format!(
             "SELECT fee.standard_fee_zatoshis, fee.estimator_version
              FROM (VALUES (1::smallint)) AS singleton(id)
@@ -486,7 +485,8 @@ impl PostgresCanonicalSnapshot {
                  FROM {schema}.canonical_standard_fee s
                  JOIN {schema}.store_metadata m USING (id)
                  JOIN {schema}.canonical_writer_fence f USING (id)
-                 WHERE m.ready AND {generation} = $4 AND s.epoch_id = m.visible_epoch_id AND s.epoch_id = $1
+                 WHERE m.ready AND m.canonical_identity = $4
+                   AND s.epoch_id = m.visible_epoch_id AND s.epoch_id = $1
                    AND s.tip_height = m.visible_tip_height AND s.tip_height = $2
                    AND s.tip_hash = m.visible_tip_hash AND s.tip_hash = $3
                    AND s.lease_term = f.lease_term AND f.lease_expires_at > statement_timestamp()
@@ -506,15 +506,7 @@ impl PostgresCanonicalSnapshot {
                     (&self.shared.admission.generation.as_ref(), Type::TEXT),
                 ],
             )
-            .await;
-        let rows = match rows {
-            Err(PostgresStoreError::Sql {
-                code: Some(code), ..
-            }) if code == "42P01" => {
-                return Ok(None);
-            }
-            other => other?,
-        };
+            .await?;
         Ok(rows.first().and_then(|row| {
             let fee = u64::try_from(row.try_get::<_, Option<i64>>(0).ok()??).ok()?;
             let version = u32::try_from(row.try_get::<_, Option<i64>>(1).ok()??).ok()?;
@@ -2363,16 +2355,6 @@ struct AdmittedStoreState {
     fence_status: PostgresWriterFenceStatus,
 }
 
-pub(crate) fn store_generation_sql(schema: &str) -> String {
-    // Epoch 1 is immutable and recreated at publication. Its transaction ID
-    // distinguishes rebuilds by older writers that do not rotate the identity.
-    format!(
-        "canonical_identity || ':' || (
-            SELECT xmin::text FROM {schema}.chain_epoch WHERE epoch_id = 1
-        )"
-    )
-}
-
 #[derive(Clone)]
 enum CatalogRead {
     Skip,
@@ -2381,7 +2363,6 @@ enum CatalogRead {
 }
 
 fn admission_metadata_sql(schema: &str) -> String {
-    let generation = store_generation_sql(schema);
     format!(
         "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
             history_first_height, history_predecessor_height, history_predecessor_hash, \
@@ -2394,7 +2375,7 @@ fn admission_metadata_sql(schema: &str) -> String {
             sequence_digest_version, sequence_block_count, sequence_digest, \
             history_predecessor_timestamp, history_predecessor_seed, \
             (SELECT COALESCE(MAX(end_height), -1) FROM {schema}.settled_segment_catalog) \
-                AS sealed_tip, {generation} AS store_generation, \
+                AS sealed_tip, canonical_identity, \
             CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_last_wal_replay_lsn() \
                  ELSE pg_catalog.pg_current_wal_insert_lsn() END::text AS admission_lsn, \
             pg_catalog.pg_is_in_recovery() AS on_standby, \
@@ -2543,8 +2524,7 @@ async fn confirm_standby_replacement(
                 .map_err(|err| PostgresStoreError::sql("checking standby replay position", &err))?
                 .get(0);
             let sql = format!(
-                "SELECT {} AS store_generation FROM {schema}.store_metadata WHERE id = 1 AND ready",
-                store_generation_sql(&schema),
+                "SELECT canonical_identity FROM {schema}.store_metadata WHERE id = 1 AND ready",
             );
             if !behind
                 && let Some(row) = txn
@@ -2563,12 +2543,12 @@ async fn confirm_standby_replacement(
     .await
 }
 
-fn ready_store_generation(row: &Row) -> Result<&str, PostgresStoreError> {
-    row.get::<_, Option<&str>>("store_generation")
+pub(crate) fn ready_store_generation(row: &Row) -> Result<&str, PostgresStoreError> {
+    row.get::<_, Option<&str>>("canonical_identity")
         .ok_or_else(|| {
             PostgresStoreError::corrupt(
                 ArtifactFamily::BlockHeader,
-                "READY store has no construction epoch",
+                "ready store has no construction identity",
             )
         })
 }
@@ -2926,11 +2906,10 @@ struct SnapshotPin {
 }
 
 fn snapshot_pin_sql(schema: &str) -> String {
-    let generation = store_generation_sql(schema);
     format!(
         "SELECT (SELECT block_hash FROM {schema}.block_header WHERE height = $1)
                     AS observed_tip_hash,
-                {generation} AS observed_store_generation,
+                metadata.canonical_identity AS observed_store_generation,
                 visible_tip_height AS published_tip_height
          FROM (SELECT 1::smallint AS id) expected
          LEFT JOIN {schema}.store_metadata metadata ON metadata.id = expected.id AND metadata.ready"

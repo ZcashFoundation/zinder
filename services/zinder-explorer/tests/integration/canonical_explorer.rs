@@ -28,8 +28,8 @@ use zinder_core::{
     NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
     TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
     TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-    TransactionVersion, TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint,
-    TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
+    TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
+    UnixTimestampMillis, encode_canonical_block_replay,
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::{
@@ -235,8 +235,7 @@ fn p2pkh_output_fact(
     pubkey_hash: [u8; 20],
 ) -> TransparentOutputFact {
     let script_pub_key = p2pkh_script(pubkey_hash);
-    let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script_pub_key);
-    TransparentOutputFact::new(output_index, zatoshis, script_pub_key, script_hash)
+    TransparentOutputFact::script(output_index, zatoshis, script_pub_key)
 }
 
 fn make_coinbase_spec(height: u32, reward_zat: u64, pubkey_hash: [u8; 20]) -> Result<BuiltTxSpec> {
@@ -252,17 +251,18 @@ fn make_coinbase_spec(height: u32, reward_zat: u64, pubkey_hash: [u8; 20]) -> Re
             lock_time: LockTime::Height(BlockHeight::new(0)),
             expiry_height: None,
             size_bytes: u32::try_from(raw_bytes.len())?,
-            counts: TransactionComponentCounts {
+            counts: zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 transparent_output_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
             privacy_shape: PrivacyShape::Coinbase,
             is_coinbase: true,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&raw_bytes),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
@@ -271,6 +271,8 @@ fn make_coinbase_spec(height: u32, reward_zat: u64, pubkey_hash: [u8; 20]) -> Re
             TransparentOutPoint::COINBASE_SENTINEL,
         )],
         transparent_outputs: vec![p2pkh_output_fact(0, reward_zat, pubkey_hash)],
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     };
     Ok(BuiltTxSpec { raw_bytes, facts })
 }
@@ -293,17 +295,18 @@ fn make_spend_spec(
             lock_time: LockTime::Height(BlockHeight::new(0)),
             expiry_height: None,
             size_bytes: u32::try_from(raw_bytes.len())?,
-            counts: TransactionComponentCounts {
+            counts: zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 transparent_output_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
             privacy_shape: PrivacyShape::TransparentOnly,
             is_coinbase: false,
             unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&raw_bytes),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
@@ -312,6 +315,8 @@ fn make_spend_spec(
             TransparentOutPoint::new(prev_txid, prev_vout),
         )],
         transparent_outputs: vec![p2pkh_output_fact(0, output_zat, recipient_hash)],
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     };
     Ok(BuiltTxSpec { raw_bytes, facts })
 }
@@ -361,6 +366,8 @@ fn make_sprout_spend_spec(
         intrinsic_value_balances: parsed.intrinsic_value_balances,
         transparent_inputs: parsed.transparent_inputs,
         transparent_outputs: parsed.transparent_outputs,
+        post_quantum_inputs: Vec::new(),
+        lockbox_deposits: Vec::new(),
     };
     Ok(BuiltTxSpec { raw_bytes, facts })
 }
@@ -564,9 +571,9 @@ fn assemble_block(
     let facts = build_canonical_block_facts(&blueprint, split.facts)?;
     let replay_envelope = encode_canonical_block_replay(
         &facts,
-        CanonicalBlockReplayFormatVersion::V1,
-        CanonicalBlockFactsDigestVersion::V1,
-    );
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
     let final_roots = build_final_note_roots(height, block_hash, &committed.frontiers);
     let block_len = u64::try_from(blueprint.raw_block_bytes.len())?;
     let build_block = CanonicalBuildBlock {
@@ -589,6 +596,7 @@ fn assemble_block(
     };
     let commit_context = BlockCommitContext::new(
         BlockCommitInput {
+            network: zinder_core::Network::ZcashRegtest,
             height,
             block_hash,
             previous_block_hash: parent_hash,
@@ -609,6 +617,7 @@ fn assemble_block(
 fn clone_commit_context(ctx: &BlockCommitContext) -> BlockCommitContext {
     BlockCommitContext::new(
         BlockCommitInput {
+            network: ctx.network,
             height: ctx.height,
             block_hash: ctx.block_hash,
             previous_block_hash: ctx.previous_block_hash,
@@ -1565,7 +1574,8 @@ async fn epoch_pinned_read_epochs(
     fixture: &ChainFixtureBundle,
     at_epoch_id: Option<u64>,
 ) -> Vec<(&'static str, std::result::Result<Option<u64>, Status>)> {
-    let script_hash: [u8; 32] = Sha256::digest(&fixture.tx_b1_script).into();
+    let script_hash: [u8; 32] =
+        zinder_core::TransparentLockHash::of_script_pub_key(&fixture.tx_b1_script).as_bytes();
     vec![
         (
             "BlockDetail by height",
@@ -1605,7 +1615,7 @@ async fn epoch_pinned_read_epochs(
             client
                 .transparent_address_deltas(TransparentAddressDeltasRequest {
                     address: Some(AddressLookup {
-                        selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+                        selector: Some(address_lookup::Selector::LockHash(script_hash.to_vec())),
                     }),
                     start_height: 0,
                     end_height: 3,
@@ -1922,7 +1932,8 @@ async fn views_behind_a_longer_replacing_branch_serve_no_recent_transactions() -
     // block 2 the views end on.
     let (lagging_canonical, mv_secondary) =
         open_explorer_secondaries(&canonical_path, secondary_dir.path())?;
-    let script_hash: [u8; 32] = Sha256::digest(&baseline.tx_b1_script).into();
+    let script_hash: [u8; 32] =
+        zinder_core::TransparentLockHash::of_script_pub_key(&baseline.tx_b1_script).as_bytes();
     let (canonical_primary, _, _, tx_b2_spend_id) =
         commit_reorg_block2(&mut baseline, &activations, canonical_primary)?;
     let (canonical_primary, _) = commit_append_block3(
@@ -2021,7 +2032,7 @@ async fn assert_view_reads_refuse_the_displaced_branch(
     let deltas = client
         .transparent_address_deltas(TransparentAddressDeltasRequest {
             address: Some(AddressLookup {
-                selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+                selector: Some(address_lookup::Selector::LockHash(script_hash.to_vec())),
             }),
             start_height: 0,
             end_height: 3,

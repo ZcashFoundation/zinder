@@ -164,7 +164,7 @@ fn build_synthetic_block(
     salt: u8,
     parent_hash: BlockHash,
     include_raw: bool,
-) -> CanonicalBuildBlock {
+) -> Result<CanonicalBuildBlock> {
     let height = BlockHeight::new(height_val);
     let block_hash = synthetic_hash(height_val, salt);
     let tx_id = make_tx_id(height_val, salt);
@@ -205,9 +205,9 @@ fn build_synthetic_block(
     };
     let replay_envelope = encode_canonical_block_replay(
         &facts,
-        CanonicalBlockReplayFormatVersion::V1,
-        CanonicalBlockFactsDigestVersion::V1,
-    );
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
     let block_time = height_val.saturating_add(1_700_000_000);
     let compact_block = CompactBlockArtifact::empty(
         BlockId::new(height, block_hash),
@@ -219,7 +219,7 @@ fn build_synthetic_block(
             ironwood_commitment_tree_size: 0,
         },
     );
-    CanonicalBuildBlock {
+    Ok(CanonicalBuildBlock {
         compact_block,
         replay_envelope,
         tip_metadata: ChainTipMetadata::new(0, 0, 0),
@@ -239,7 +239,7 @@ fn build_synthetic_block(
         block_blob: include_raw
             .then(|| BlockBlobArtifact::new(height, block_hash, parent_hash, raw_block)),
         facts,
-    }
+    })
 }
 
 struct CanonicalTransactionFactsBuilder;
@@ -269,6 +269,7 @@ impl CanonicalTransactionFactsBuilder {
                 privacy_shape: PrivacyShape::Unclassified,
                 is_coinbase: false,
                 unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
+                explicit_fee_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 raw_transaction_bytes,
@@ -276,6 +277,8 @@ impl CanonicalTransactionFactsBuilder {
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
         }
     }
 }
@@ -285,15 +288,15 @@ fn build_synthetic_chain(
     tip_height: u32,
     salt: u8,
     include_raw: bool,
-) -> Vec<CanonicalBuildBlock> {
+) -> Result<Vec<CanonicalBuildBlock>> {
     let mut blocks = Vec::with_capacity(usize::try_from(tip_height).unwrap_or(0));
     let mut parent = network.genesis_hash();
     for h in 1..=tip_height {
-        let block = build_synthetic_block(h, salt, parent, include_raw);
+        let block = build_synthetic_block(h, salt, parent, include_raw)?;
         parent = block.facts.block_header.block_hash;
         blocks.push(block);
     }
-    blocks
+    Ok(blocks)
 }
 
 async fn build_fee_test_writer(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
@@ -305,7 +308,7 @@ async fn build_fee_test_writer_with_config(
     mut config: PostgresWriterConfig,
 ) -> Result<PostgresCanonicalWriter> {
     let activations = sample_regtest_upgrade_activations();
-    let blocks = build_synthetic_chain(activations.network(), 2, 1, false);
+    let blocks = build_synthetic_chain(activations.network(), 2, 1, false)?;
     let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
     let plan = CanonicalStoreBuildPlan::complete(
         &activations,
@@ -527,7 +530,7 @@ async fn cold_baseline_seals_external_segments_and_serves_settled_and_live_reads
     let network = activations.network();
     assert!(!probe_ready_store(&env.read_pool_config(), network).await?);
 
-    let blocks = build_synthetic_chain(network, 5, 1, true);
+    let blocks = build_synthetic_chain(network, 5, 1, true)?;
     let build_tip = BlockId::new(
         BlockHeight::new(5),
         blocks
@@ -590,6 +593,86 @@ async fn cold_baseline_seals_external_segments_and_serves_settled_and_live_reads
 
     verify_ready_node_admission_summary(&env, &activations, build_tip, settled_tip).await?;
     verify_settled_and_live_reads(&snapshot, &reader).await?;
+    env.cleanup().await
+}
+
+/// Gives every transaction of `block` the facts only a version 7 transaction
+/// has: an explicit fee, a post-quantum output and input, and a lockbox
+/// deposit.
+fn with_version_7_facts(mut block: CanonicalBuildBlock) -> Result<CanonicalBuildBlock> {
+    for transaction in &mut block.facts.transactions {
+        transaction.public_facts.version = TransactionVersion::V7;
+        transaction.public_facts.unsupported_sections = Vec::new();
+        transaction.public_facts.explicit_fee_zat = Some(21_200);
+        transaction.transparent_outputs = vec![zinder_core::TransparentOutputFact::post_quantum(
+            0, 9_000, 1, 1, [0x5a; 32],
+        )];
+        transaction.post_quantum_inputs = vec![zinder_core::TransparentInputFact::new(
+            0,
+            zinder_core::TransparentOutPoint::new(
+                zinder_core::TransactionId::from_bytes([0x99; 32]),
+                1,
+            ),
+        )];
+        transaction.lockbox_deposits = vec![zinder_core::LockboxDeposit::new(0, 12_720)];
+    }
+    block.replay_envelope = encode_canonical_block_replay(
+        &block.facts,
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
+    Ok(block)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn version_7_facts_round_trip_through_settled_segments_and_the_live_tail() -> Result<()> {
+    let env = PostgresTestEnv::setup("version7").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let blocks = build_synthetic_chain(network, 5, 1, true)?
+        .into_iter()
+        .map(|block| match block.facts.block_header.height.value() {
+            2 | 5 => with_version_7_facts(block),
+            _ => Ok(block),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let expected = [&blocks[1], &blocks[4]].map(|block| Some(block.facts.clone()));
+    let build_tip = BlockId::new(BlockHeight::new(5), blocks[4].facts.block_header.block_hash);
+    let settled_tip = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("builder-version7", 4, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+    let settled_in_live_tail = env
+        .count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height <= 4")
+        .await?;
+    assert_eq!(settled_in_live_tail, 0);
+
+    let (_reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+    let read = snapshot
+        .block_replay_facts_batch(&[BlockHeight::new(2), BlockHeight::new(5)])
+        .await?;
+
+    assert_eq!(read, expected);
     env.cleanup().await
 }
 
@@ -819,7 +902,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
     let env = PostgresTestEnv::setup("reorg").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let initial = build_synthetic_chain(network, 3, 1, false);
+    let initial = build_synthetic_chain(network, 3, 1, false)?;
     let build_tip = BlockId::new(
         BlockHeight::new(3),
         initial[2].facts.block_header.block_hash,
@@ -857,7 +940,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
         .await?;
 
     verify_withdrawal_timestamp(&env, &mp_writer).await?;
-    let block4 = build_synthetic_block(4, 1, build_tip.hash, false);
+    let block4 = build_synthetic_block(4, 1, build_tip.hash, false)?;
     let block4_hash = block4.facts.block_header.block_hash;
     writer
         .commit_live_append(
@@ -894,6 +977,117 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
     .await?;
     assert_uncertified_reorg_hides_mempool(&env, &reader.mempool_reader(), pending_txid).await?;
     env.cleanup().await
+}
+
+/// A displaced block's archive preserves output order across lock kinds.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_displaced_mixed_coinbase_reads_back_every_output_in_order() -> Result<()> {
+    let env = PostgresTestEnv::setup("mixedcoinbase").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let initial = build_synthetic_chain(network, 3, 1, true)?;
+    let build_tip = BlockId::new(
+        BlockHeight::new(3),
+        initial[2].facts.block_header.block_hash,
+    );
+    let settled_tip = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-mixedcoinbase", 1, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (mut writer, _fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            &activations,
+        )
+        .await?;
+
+    let block4 = with_mixed_coinbase(build_synthetic_block(4, 1, build_tip.hash, true)?)?;
+    let block4_hash = block4.facts.block_header.block_hash;
+    let expected = block4
+        .facts
+        .transactions
+        .first()
+        .ok_or_else(|| eyre!("block 4 has no coinbase"))?
+        .transparent_outputs
+        .clone();
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: block4,
+                subtree_roots: Vec::new(),
+                settled_tip,
+                created_at: UnixTimestampMillis::new(1_700_000_000_001),
+            },
+            &activations,
+        )
+        .await?;
+    let fork_4 = build_synthetic_block(4, 9, build_tip.hash, true)?;
+    let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, true)?;
+    writer
+        .commit_live_replacement(
+            BlockHeight::new(4),
+            vec![(fork_4, Vec::new()), (fork_5, Vec::new())],
+            &activations,
+            UnixTimestampMillis::new(1_700_000_002_000),
+        )
+        .await?;
+
+    let (_reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+    let page = snapshot
+        .displaced_block_summary_page(None, NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN))
+        .await?;
+    let summary = page
+        .blocks
+        .iter()
+        .find(|summary| summary.block_hash == block4_hash)
+        .ok_or_else(|| eyre!("block 4 has no displaced summary"))?;
+    assert_eq!(summary.coinbase_outputs, expected);
+    let detail = snapshot
+        .displaced_block_by_hash(block4_hash)
+        .await?
+        .ok_or_else(|| eyre!("block 4 has no displaced detail"))?;
+    assert_eq!(detail.coinbase_outputs, expected);
+    env.cleanup().await
+}
+
+fn with_mixed_coinbase(mut block: CanonicalBuildBlock) -> Result<CanonicalBuildBlock> {
+    let coinbase = block
+        .facts
+        .transactions
+        .first_mut()
+        .ok_or_else(|| eyre!("the block has no transaction"))?;
+    coinbase.public_facts.is_coinbase = true;
+    coinbase.public_facts.version = TransactionVersion::V7;
+    coinbase.public_facts.unsupported_sections = Vec::new();
+    coinbase.transparent_outputs = vec![
+        zinder_core::TransparentOutputFact::script(0, 1_000, vec![0x76, 0xa9, 0x14, 0x01]),
+        zinder_core::TransparentOutputFact::post_quantum(1, 2_000, 1, 1, [0x5a; 32]),
+        zinder_core::TransparentOutputFact::script(2, 3_000, vec![0xa9, 0x14, 0x02, 0x87]),
+        zinder_core::TransparentOutputFact::post_quantum(3, 4_000, 2, 3, [0x6b; 32]),
+    ];
+    block.replay_envelope = encode_canonical_block_replay(
+        &block.facts,
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
+    Ok(block)
 }
 
 async fn verify_withdrawal_timestamp(
@@ -1049,9 +1243,9 @@ async fn verify_reorg_displaced_archive_and_cursor(
     let cached_height = BlockHeight::new(3);
     assert!(old_snap.compact_block_at(cached_height).await?.is_some());
     assert!(old_snap.block_headers_at(&[cached_height]).await?[0].is_some());
-    let fork_3 = build_synthetic_block(3, 9, settled_hash, false);
-    let fork_4 = build_synthetic_block(4, 9, fork_3.facts.block_header.block_hash, false);
-    let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, false);
+    let fork_3 = build_synthetic_block(3, 9, settled_hash, false)?;
+    let fork_4 = build_synthetic_block(4, 9, fork_3.facts.block_header.block_hash, false)?;
+    let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, false)?;
     writer
         .commit_live_replacement(
             BlockHeight::new(3),
@@ -1126,7 +1320,7 @@ async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() ->
     let env = PostgresTestEnv::setup("fence").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let initial = build_synthetic_chain(network, 2, 1, false);
+    let initial = build_synthetic_chain(network, 2, 1, false)?;
     let build_tip = BlockId::new(
         BlockHeight::new(2),
         initial[1].facts.block_header.block_hash,
@@ -1266,53 +1460,10 @@ async fn writer_release_has_a_deadline_when_postgres_holds_the_fence_row() -> Re
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn writer_adds_mempool_certification_timestamps_to_an_existing_store() -> Result<()> {
-    let env = PostgresTestEnv::setup("certification_columns").await?;
-    let writer = build_fee_test_writer(&env).await?;
-    writer.release_lease().await?;
-    let (client, connection) =
-        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
-    let driver = tokio::spawn(connection);
-    client
-        .batch_execute(&format!(
-            "ALTER TABLE {schema}.store_metadata DROP COLUMN visible_tip_published_at; \
-             ALTER TABLE {schema}.mempool_writer_state DROP COLUMN certification_lost_at;",
-            schema = env.schema_name
-        ))
-        .await?;
-    drop(client);
-    driver.abort();
-
-    let activations = sample_regtest_upgrade_activations();
-    let reopened = PostgresCanonicalWriter::open_ready(
-        env.writer_config("reopen", 3, Duration::from_secs(60)),
-        activations.network(),
-        RawBlobRetention::None,
-        CanonicalReorgPolicy::new(10)?,
-        &activations,
-    )
-    .await?;
-    assert_eq!(
-        env.count_query(
-            "SELECT COUNT(*) FROM pg_attribute WHERE NOT attisdropped AND ( \
-               (attrelid = '{schema}.store_metadata'::regclass \
-                  AND attname = 'visible_tip_published_at') \
-               OR (attrelid = '{schema}.mempool_writer_state'::regclass \
-                  AND attname = 'certification_lost_at'))"
-        )
-        .await?,
-        2
-    );
-    reopened.release_lease().await?;
-    env.cleanup().await
-}
-
-#[tokio::test]
-#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
     let env = PostgresTestEnv::setup("truncate_reset").await?;
     let activations = sample_regtest_upgrade_activations();
-    let blocks = build_synthetic_chain(activations.network(), 2, 1, false);
+    let blocks = build_synthetic_chain(activations.network(), 2, 1, false)?;
     let plan = CanonicalStoreBuildPlan::complete(
         &activations,
         0,
@@ -1362,7 +1513,7 @@ async fn stale_construction_probe_preserves_the_published_baseline() -> Result<(
     let env = PostgresTestEnv::setup("stale_probe").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let blocks = build_synthetic_chain(network, 2, 1, false);
+    let blocks = build_synthetic_chain(network, 2, 1, false)?;
     let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
     let reorg = CanonicalReorgPolicy::new(10)?;
     let plan =
@@ -1419,7 +1570,7 @@ async fn failed_publication_and_ready_admission_release_the_writer_lease() -> Re
     let env = PostgresTestEnv::setup("admission_release").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let blocks = build_synthetic_chain(network, 2, 1, false);
+    let blocks = build_synthetic_chain(network, 2, 1, false)?;
     let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
     let reorg = CanonicalReorgPolicy::new(10)?;
     let plan =
@@ -1477,7 +1628,7 @@ async fn failed_publication_and_ready_admission_release_the_writer_lease() -> Re
 async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()> {
     let env = PostgresTestEnv::setup("truncate_grant").await?;
     let activations = sample_regtest_upgrade_activations();
-    let blocks = build_synthetic_chain(activations.network(), 2, 1, false);
+    let blocks = build_synthetic_chain(activations.network(), 2, 1, false)?;
     let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
     let plan = CanonicalStoreBuildPlan::complete(
         &activations,
@@ -1559,7 +1710,7 @@ async fn open_mempool_store(
 )> {
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let initial = build_synthetic_chain(network, 2, 1, false);
+    let initial = build_synthetic_chain(network, 2, 1, false)?;
     let build_tip = BlockId::new(
         BlockHeight::new(2),
         initial[1].facts.block_header.block_hash,
@@ -1590,6 +1741,175 @@ async fn open_mempool_store(
     let (reader, snap, _) =
         PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
     Ok((writer, reader, snap.chain_epoch()))
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn opaque_mempool_entry_reads_as_pending_until_mined() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_opaque").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let initial = build_synthetic_chain(network, 2, 1, false)?;
+    let build_tip = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-mp-opaque", 2, Duration::from_secs(5)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(
+            build_tip,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            &activations,
+        )
+        .await?;
+    let (reader, snap, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let mut mp_writer = writer.open_mempool_writer().await?;
+    let mp_reader = reader.mempool_reader();
+    verify_opaque_mempool_entry(&mut mp_writer, &mp_reader, snap.chain_epoch()).await?;
+    env.cleanup().await
+}
+
+/// An opaque row reads as pending, not absent, and a mined removal deletes it.
+async fn verify_opaque_mempool_entry(
+    mp_writer: &mut zinder_postgres::PostgresMempoolWriter,
+    mp_reader: &zinder_postgres::PostgresMempoolReader,
+    epoch: zinder_core::ChainEpoch,
+) -> Result<()> {
+    let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+    let opaque = MempoolEntry::opaque(
+        zinder_core::TransactionId::from_bytes([0xEE; 32]),
+        None,
+        RawTransactionBytes::new(vec![0xFF; 64]),
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_900),
+            first_seen_chain_epoch: epoch,
+        },
+    );
+    let entries = vec![make_mempool_entry(1, 64, epoch)?, opaque.clone()];
+    mp_writer
+        .replace_snapshot(
+            &entries,
+            &[],
+            UnixTimestampMillis::new(1_700_000_001_000),
+            tip,
+        )
+        .await?;
+
+    let PostgresMempoolTransactionLookup::Pending(pending) = mp_reader
+        .transaction_lookup(opaque.transaction_id())
+        .await?
+    else {
+        return Err(eyre!("an opaque entry must read as pending"));
+    };
+    assert_eq!(*pending, opaque);
+    let page = mp_reader
+        .snapshot_page(
+            None,
+            NonZeroU32::MIN.saturating_add(9),
+            DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+        )
+        .await?;
+    assert_eq!(
+        page.entries
+            .iter()
+            .filter(|entry| entry.is_opaque())
+            .count(),
+        1
+    );
+
+    let decoded = make_mempool_entry(0xEE, 96, epoch)?;
+    verify_opaque_entry_replacement(mp_writer, mp_reader, &entries, &decoded).await?;
+
+    let delta = PostgresMempoolDelta {
+        added: Vec::new(),
+        invalidated: Vec::new(),
+        mined: vec![(
+            decoded.transaction_id(),
+            tip,
+            UnixTimestampMillis::new(1_700_000_002_000),
+        )],
+    };
+    mp_writer.apply_delta(&delta, 100).await?;
+    assert!(matches!(
+        mp_reader
+            .transaction_lookup(decoded.transaction_id())
+            .await?,
+        PostgresMempoolTransactionLookup::Absent { .. }
+    ));
+    Ok(())
+}
+
+/// A decoded addition replaces an opaque entry once and keeps its first observation.
+///
+/// Repeating live entries appends no event, and after the replacement
+/// repeating the opaque form changes nothing.
+async fn verify_opaque_entry_replacement(
+    mp_writer: &mut zinder_postgres::PostgresMempoolWriter,
+    mp_reader: &zinder_postgres::PostgresMempoolReader,
+    live_entries: &[MempoolEntry],
+    decoded: &MempoolEntry,
+) -> Result<()> {
+    let event_count = || async {
+        Ok::<_, eyre::Report>(
+            mp_reader
+                .events_after(None, NonZeroU32::new(64).unwrap_or(NonZeroU32::MIN))
+                .await?
+                .len(),
+        )
+    };
+    let opaque_observation = live_entries
+        .iter()
+        .find(|entry| entry.transaction_id() == decoded.transaction_id())
+        .map(MempoolEntry::observation)
+        .ok_or_else(|| eyre!("the decoded entry must replace a live opaque entry"))?;
+    let observed_at = UnixTimestampMillis::new(1_700_000_001_500);
+    let repeat = PostgresMempoolDelta {
+        added: live_entries
+            .iter()
+            .map(|entry| (entry.clone(), observed_at))
+            .collect(),
+        invalidated: Vec::new(),
+        mined: Vec::new(),
+    };
+    let before = event_count().await?;
+    mp_writer.apply_delta(&repeat, 100).await?;
+    assert_eq!(event_count().await?, before);
+
+    let replacement = PostgresMempoolDelta {
+        added: vec![(decoded.clone(), observed_at)],
+        invalidated: Vec::new(),
+        mined: Vec::new(),
+    };
+    mp_writer.apply_delta(&replacement, 100).await?;
+    assert_eq!(event_count().await?, before + 1);
+    let PostgresMempoolTransactionLookup::Pending(pending) = mp_reader
+        .transaction_lookup(decoded.transaction_id())
+        .await?
+    else {
+        return Err(eyre!("a replaced entry must read as pending"));
+    };
+    assert_eq!(
+        *pending,
+        decoded.clone().with_observation(opaque_observation)
+    );
+
+    mp_writer.apply_delta(&repeat, 100).await?;
+    assert_eq!(event_count().await?, before + 1);
+    Ok(())
 }
 
 async fn verify_mempool_lifecycle(
@@ -1787,6 +2107,8 @@ async fn verify_snapshot_walk_survives_inserts(
         added_txids
     );
 
+    // Adding a transaction that is already live changes nothing, so the
+    // snapshot walk stays valid; removing one expires it.
     writer
         .apply_delta(
             &PostgresMempoolDelta {
@@ -1928,7 +2250,7 @@ async fn fixed_tip_confirmation_rejects_different_partial_frontier() -> Result<(
     let env = PostgresTestEnv::setup("frontier").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut block = build_synthetic_block(1, 1, network.genesis_hash(), false);
+    let mut block = build_synthetic_block(1, 1, network.genesis_hash(), false)?;
     let height = block.facts.block_header.height;
     let tip = BlockId::new(height, block.facts.block_header.block_hash);
     let time = block.compact_block.time();
@@ -1977,8 +2299,8 @@ fn build_none_retention_block(
     salt: u8,
     parent_hash: BlockHash,
     checkpoint_frontiers: Option<CommitmentTreeFrontiers>,
-) -> CanonicalBuildBlock {
-    let mut blk = build_synthetic_block(height_val, salt, parent_hash, true);
+) -> Result<CanonicalBuildBlock> {
+    let mut blk = build_synthetic_block(height_val, salt, parent_hash, true)?;
     blk.block_blob = None;
     blk.transaction_blobs.clear();
     blk.tree_state_checkpoint = checkpoint_frontiers.map(|frontiers| {
@@ -1991,7 +2313,7 @@ fn build_none_retention_block(
             frontiers,
         )
     });
-    blk
+    Ok(blk)
 }
 
 fn empty_frontiers_after_height(
@@ -2026,7 +2348,7 @@ async fn none_retention_preserves_tx_digests_and_replays_early_tree_state() -> R
             5 => Some(cp5.clone()),
             _ => None,
         };
-        let blk = build_none_retention_block(h, 7, parent, cp);
+        let blk = build_none_retention_block(h, 7, parent, cp)?;
         parent = blk.facts.block_header.block_hash;
         blocks.push(blk);
     }
@@ -2053,7 +2375,7 @@ async fn none_retention_preserves_tx_digests_and_replays_early_tree_state() -> R
             &activations,
         )
         .await?;
-    let blk6 = build_none_retention_block(6, 7, parent, Some(cp6));
+    let blk6 = build_none_retention_block(6, 7, parent, Some(cp6))?;
     writer
         .commit_live_append(
             LiveAppendCommit {
@@ -2194,7 +2516,7 @@ async fn run_precreated_schema_construction(
     limited_url: SecretString,
 ) -> Result<()> {
     let activations = sample_regtest_upgrade_activations();
-    let initial = build_synthetic_chain(activations.network(), 2, 3, false);
+    let initial = build_synthetic_chain(activations.network(), 2, 3, false)?;
     let tip = BlockId::new(
         BlockHeight::new(2),
         initial[1].facts.block_header.block_hash,
@@ -2231,7 +2553,7 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
     let env = PostgresTestEnv::setup("buffered_sealing").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 11, 11, false);
+    let mut blocks = build_synthetic_chain(network, 11, 11, false)?;
     let blk4_id = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
     let blk5_id = BlockId::new(BlockHeight::new(5), blocks[4].facts.block_header.block_hash);
     let initial: Vec<_> = blocks.drain(0..3).collect();
@@ -2309,7 +2631,7 @@ async fn tail_prune_shrinks_after_timeout_and_drains_a_backlog_after_reopen() ->
     let env = PostgresTestEnv::setup("prune_backlog").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 10, 11, false);
+    let mut blocks = build_synthetic_chain(network, 10, 11, false)?;
     let initial: Vec<_> = blocks.drain(..3).collect();
     let tip3 = BlockId::new(
         BlockHeight::new(3),
@@ -2381,7 +2703,7 @@ async fn timing_out_a_prune_leaves_a_short_lease_usable_for_the_next_append() ->
     let env = PostgresTestEnv::setup("short_prune_lease").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 5, 11, false);
+    let mut blocks = build_synthetic_chain(network, 5, 11, false)?;
     let initial: Vec<_> = blocks.drain(..3).collect();
     let tip = BlockId::new(
         BlockHeight::new(3),
@@ -2429,7 +2751,7 @@ async fn timing_out_a_prune_leaves_a_short_lease_usable_for_the_next_append() ->
 async fn live_tail_remains_bounded_when_only_single_row_prunes_fit() -> Result<()> {
     let env = PostgresTestEnv::setup("single_row_prunes").await?;
     let activations = sample_regtest_upgrade_activations();
-    let mut blocks = build_synthetic_chain(activations.network(), 36, 11, false);
+    let mut blocks = build_synthetic_chain(activations.network(), 36, 11, false)?;
     let initial: Vec<_> = blocks.drain(..3).collect();
     let mut visible = BlockId::new(
         BlockHeight::new(3),
@@ -2804,7 +3126,7 @@ impl SegmentBlobStore for SegmentRangeProbe {
 async fn build_prefetch_baseline(env: &PostgresTestEnv) -> Result<(Network, Vec<SegmentBlobKey>)> {
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 8, 21, false);
+    let mut blocks = build_synthetic_chain(network, 8, 21, false)?;
     for block in &mut blocks {
         let compact = &block.compact_block;
         let txid = make_tx_id(compact.height().value(), 21);
@@ -2829,9 +3151,9 @@ async fn build_prefetch_baseline(env: &PostgresTestEnv) -> Result<(Network, Vec<
         block.facts.transactions.push(facts);
         block.replay_envelope = encode_canonical_block_replay(
             &block.facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        );
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?;
     }
     let tip = BlockId::new(BlockHeight::new(8), blocks[7].facts.block_header.block_hash);
     let plan = CanonicalStoreBuildPlan::complete(
@@ -2970,9 +3292,7 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);
     let meta = format!("{}.store_metadata", env.schema_name);
-    let legacy_identity = format!("UPDATE {meta} SET canonical_identity = 'canonical'");
     let _ = rebuild_catalog_fixture(&env, 8, 21, 2, CURSOR_AUTH_KEY).await?;
-    client.batch_execute(&legacy_identity).await?;
     let (mut reader, mut opening, _) =
         PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
     assert_historical_range_hash(&opening, 21).await?;
@@ -2991,9 +3311,6 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
 
     for (tip, salt) in [(8, 21), (8, 22), (6, 23), (10, 24)] {
         let _ = rebuild_catalog_fixture(&env, tip, salt, 1, CURSOR_AUTH_KEY).await?;
-        if salt == 21 {
-            client.batch_execute(&legacy_identity).await?;
-        }
         assert_snapshot_reads_invalidated(&opening).await;
         assert!(matches!(
             reader.refresh_snapshot().await,
@@ -3204,7 +3521,7 @@ async fn rebuild_catalog_fixture(
         ).await?;
     }
     let activations = sample_regtest_upgrade_activations();
-    let blocks = build_synthetic_chain(activations.network(), tip, salt, false);
+    let blocks = build_synthetic_chain(activations.network(), tip, salt, false)?;
     let last = blocks.last().ok_or_else(|| eyre!("missing fixture tip"))?;
     let tip = BlockId::new(
         last.facts.block_header.height,
@@ -3288,7 +3605,10 @@ async fn assert_snapshot_reads_invalidated(snapshot: &zinder_postgres::PostgresC
     ));
     assert!(matches!(
         snapshot.validate_pin().await,
-        Err(PostgresStoreError::SnapshotInvalidated { .. })
+        Err(PostgresStoreError::SnapshotInvalidated {
+            reason: zinder_postgres::PostgresSnapshotInvalidation::StoreGenerationChanged,
+            ..
+        })
     ));
     assert!(matches!(
         snapshot.stored_tree_state_at(tip).await,

@@ -36,9 +36,10 @@ pub enum UtxoSetCommitmentScheme {
     /// wire decoder maps an unset enum onto.
     Unspecified,
     /// Componentwise `u16`-lane homomorphic hash over the full transparent
-    /// unspent set. Each element encoding is expanded by a `BLAKE2b` root that
-    /// keys `ChaCha12`.
-    LtHash16ChaCha12,
+    /// unspent set, script and post-quantum outputs alike. Each element
+    /// encoding names its output's lock and is expanded by a `BLAKE2b` root
+    /// that keys `ChaCha12`.
+    LtHash16ChaCha12Locks,
 }
 
 impl UtxoSetCommitmentScheme {
@@ -47,7 +48,7 @@ impl UtxoSetCommitmentScheme {
     pub const fn id(self) -> u32 {
         match self {
             Self::Unspecified => 0,
-            Self::LtHash16ChaCha12 => 1,
+            Self::LtHash16ChaCha12Locks => 2,
         }
     }
 
@@ -56,7 +57,7 @@ impl UtxoSetCommitmentScheme {
     pub const fn from_id(scheme_id: u32) -> Option<Self> {
         match scheme_id {
             0 => Some(Self::Unspecified),
-            1 => Some(Self::LtHash16ChaCha12),
+            2 => Some(Self::LtHash16ChaCha12Locks),
             _ => None,
         }
     }
@@ -80,14 +81,14 @@ impl Default for TransparentUtxoSetCommitment {
 
 impl TransparentUtxoSetCommitment {
     /// Returns the empty commitment: the all-zero accumulator under
-    /// [`UtxoSetCommitmentScheme::LtHash16ChaCha12`].
+    /// [`UtxoSetCommitmentScheme::LtHash16ChaCha12Locks`].
     ///
     /// Folding zero elements leaves the accumulator at this value, so an empty
     /// unspent set and a freshly constructed commitment compare equal.
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            scheme: UtxoSetCommitmentScheme::LtHash16ChaCha12,
+            scheme: UtxoSetCommitmentScheme::LtHash16ChaCha12Locks,
             accumulator: Box::new([0u8; UTXO_SET_COMMITMENT_LEN]),
         }
     }
@@ -144,12 +145,12 @@ impl TransparentUtxoSetCommitment {
     /// Commitments folded on separate threads over disjoint parts of a set
     /// combine into the commitment of the whole set.
     ///
-    /// Both commitments must be [`UtxoSetCommitmentScheme::LtHash16ChaCha12`], the
+    /// Both commitments must be [`UtxoSetCommitmentScheme::LtHash16ChaCha12Locks`], the
     /// scheme this lane sum belongs to. Otherwise this returns an error and
     /// leaves `self` unchanged.
     pub fn combine(&mut self, other: &Self) -> Result<(), UtxoSetCommitmentSchemeMismatch> {
-        if self.scheme != UtxoSetCommitmentScheme::LtHash16ChaCha12
-            || other.scheme != UtxoSetCommitmentScheme::LtHash16ChaCha12
+        if self.scheme != UtxoSetCommitmentScheme::LtHash16ChaCha12Locks
+            || other.scheme != UtxoSetCommitmentScheme::LtHash16ChaCha12Locks
         {
             return Err(UtxoSetCommitmentSchemeMismatch {
                 target: self.scheme,
@@ -186,10 +187,10 @@ impl TransparentUtxoSetCommitment {
 }
 
 /// Two UTXO set commitments that cannot be combined, because at least one of
-/// them is not an [`UtxoSetCommitmentScheme::LtHash16ChaCha12`] commitment.
+/// them is not an [`UtxoSetCommitmentScheme::LtHash16ChaCha12Locks`] commitment.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error(
-    "cannot combine a {added:?} UTXO set commitment into a {target:?} one; both must be LtHash16ChaCha12"
+    "cannot combine a {added:?} UTXO set commitment into a {target:?} one; both must be LtHash16ChaCha12Locks"
 )]
 pub struct UtxoSetCommitmentSchemeMismatch {
     /// Scheme of the commitment being added to.
@@ -218,6 +219,7 @@ fn fold_lanes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::UtxoSetCommitmentLock;
     use crate::{BlockHeight, TransactionId, TransparentOutPoint};
 
     /// Number of `u16` lanes in the accumulator.
@@ -250,7 +252,7 @@ mod tests {
                     self.output_index,
                 ),
                 value_zat: self.value_zat,
-                script_pub_key: &self.script,
+                lock: UtxoSetCommitmentLock::Script(&self.script),
                 block_height: BlockHeight::new(self.height),
             });
         }
@@ -265,7 +267,7 @@ mod tests {
         );
         assert_eq!(
             commitment.scheme(),
-            UtxoSetCommitmentScheme::LtHash16ChaCha12
+            UtxoSetCommitmentScheme::LtHash16ChaCha12Locks
         );
     }
 
@@ -278,7 +280,7 @@ mod tests {
             network_id: 1,
             outpoint,
             value_zat: 12_345,
-            script_pub_key: &script,
+            lock: UtxoSetCommitmentLock::Script(&script),
             block_height: BlockHeight::new(900),
         };
         commitment.insert(&lthash_element);
@@ -395,7 +397,7 @@ mod tests {
         assert_eq!(
             lthash.combine(&unspecified),
             Err(UtxoSetCommitmentSchemeMismatch {
-                target: UtxoSetCommitmentScheme::LtHash16ChaCha12,
+                target: UtxoSetCommitmentScheme::LtHash16ChaCha12Locks,
                 added: UtxoSetCommitmentScheme::Unspecified,
             })
         );
@@ -405,13 +407,13 @@ mod tests {
         assert_eq!(target, unspecified);
     }
 
-    /// Checks a digest from an independent implementation.
+    /// Checks digests from an independent implementation.
     ///
-    /// `reference_expansion.py` in the accumulator scheme evidence computed it
-    /// with Python's standard `hashlib.blake2b` and its own `ChaCha12`.
+    /// `reference_expansion.py` in the accumulator scheme evidence, with the
+    /// lock-tagged element encoding, computed them with Python's standard
+    /// `hashlib.blake2b` and its own `ChaCha12`.
     #[test]
     fn display_digest_matches_reference_for_known_set() {
-        let mut commitment = TransparentUtxoSetCommitment::empty();
         let script = {
             let mut script = vec![0x76, 0xa9, 0x14];
             script.extend(std::iter::repeat_n(0xab, 20));
@@ -422,17 +424,35 @@ mod tests {
         for (index, byte) in txid.iter_mut().enumerate() {
             *byte = u8::try_from(index).unwrap_or(0);
         }
-        commitment.insert(&UtxoSetCommitmentElement {
+        let outpoint = TransparentOutPoint::new(TransactionId::from_bytes(txid), 2);
+        let mut script_commitment = TransparentUtxoSetCommitment::empty();
+        script_commitment.insert(&UtxoSetCommitmentElement {
             network_id: 1,
-            outpoint: TransparentOutPoint::new(TransactionId::from_bytes(txid), 2),
+            outpoint,
             value_zat: 50_000,
-            script_pub_key: &script,
+            lock: UtxoSetCommitmentLock::Script(&script),
             block_height: BlockHeight::new(419_200),
         });
-        let expected =
-            hex::decode("2aba63e2c2490a0a06c5cc94295ff8d096c32c7b0dcb575d55721f0d88756579")
-                .unwrap_or_default();
-        assert_eq!(commitment.display_digest().to_vec(), expected);
+        assert_eq!(
+            hex::encode(script_commitment.display_digest()),
+            "c8028657b8d439fa068314aecf766247560cebd81bb939d0a8d42deec815a251"
+        );
+        let mut post_quantum_commitment = TransparentUtxoSetCommitment::empty();
+        post_quantum_commitment.insert(&UtxoSetCommitmentElement {
+            network_id: 3,
+            outpoint,
+            value_zat: 10_000_000,
+            lock: UtxoSetCommitmentLock::PostQuantum {
+                format: 0,
+                scheme: 1,
+                commitment: &[0x5c; 32],
+            },
+            block_height: BlockHeight::new(111),
+        });
+        assert_eq!(
+            hex::encode(post_quantum_commitment.display_digest()),
+            "d37a40fbffec4045703239181940ad4b5c3ddbfdb401a7f6ef548dd610cdf87f"
+        );
     }
 
     #[test]
@@ -441,12 +461,12 @@ mod tests {
             UtxoSetCommitmentScheme::from_id(0),
             Some(UtxoSetCommitmentScheme::Unspecified)
         );
-        assert_eq!(UtxoSetCommitmentScheme::from_id(2), None);
+        assert_eq!(UtxoSetCommitmentScheme::from_id(1), None);
         assert_eq!(
-            UtxoSetCommitmentScheme::from_id(1),
-            Some(UtxoSetCommitmentScheme::LtHash16ChaCha12)
+            UtxoSetCommitmentScheme::from_id(2),
+            Some(UtxoSetCommitmentScheme::LtHash16ChaCha12Locks)
         );
         assert_eq!(UtxoSetCommitmentScheme::from_id(3), None);
-        assert_eq!(UtxoSetCommitmentScheme::LtHash16ChaCha12.id(), 1);
+        assert_eq!(UtxoSetCommitmentScheme::LtHash16ChaCha12Locks.id(), 2);
     }
 }

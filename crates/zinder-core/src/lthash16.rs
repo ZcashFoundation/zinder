@@ -293,24 +293,24 @@ mod tests {
             &crate::wire::UTXO_SET_COMMITMENT_PERSONAL,
             0,
             concat!(
-                "1011c9452d9090f342cfc2722939349a981c16a87dcfc423acf85af12d44f023",
-                "4e651dd9d90f84fb02e631eabb345f72447eef0eafc147a6c853a498a1add52a",
+                "13827a75d088466acae443556339ba22ec26b790e222fc81a35d4893cf4d3c59",
+                "35025b1a2e2c1475a77835525ae4051b41ca2e045933143e4750cf199f5a6fd6",
             ),
             concat!(
-                "ece69665d65fd378a41017ad3daef7b46d858eb243d1ef93e186116bdbe3bd49",
-                "81ff93dcf9694ada33d5ca86b14bd7a3120a5429e7c083386c3cb91fa53b92f5",
+                "c6bcd0c4a2c70f96a06f727c7d90cd1a6e7f34b770f5fc984d5e1384eb572b13",
+                "2f69a4d4ed290beb6a068d4158b5be8d6fd40d6668e56f1c73bbd579bdc01302",
             ),
         ),
         (
             &crate::wire::UTXO_SET_COMMITMENT_PERSONAL,
             256,
             concat!(
-                "64015994948166acdbcfdb53e875a5888534edab0fa992d1ec2841d71f3b035e",
-                "d0b2c303e5523e7dad4a75b9b36253b9dd11a7b08f86007c58f157e1a071793a",
+                "e77ef3f5d9fb416eed72e27f177e98a17e43615c077c7cf8cc8df1cbb55f1348",
+                "e49b7c215f1ddcc2fc6471e3cace0d88df9c78d6d134c45062b91e8b653d2583",
             ),
             concat!(
-                "514b8f8052a2eb7ad31aa31dd1afd1b56499b58372ab94f96796e425c34dede4",
-                "fbae0babc41f258c866d42ae77cfdcb463a4294955004b580216f8a7c0349fdf",
+                "068648fe48844c0333acfbd6734048ba5d4fb383d0a22a0d99c1de98652e87cf",
+                "70f50f907f5ded7c47cc601c06667dbd3e437eb79bc959bcfef9ac49c1f4b9a0",
             ),
         ),
     ];

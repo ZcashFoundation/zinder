@@ -18,7 +18,7 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 use zinder_core::{
-    BlockHeight, ChainEpoch, Network, TransactionId, TransparentAddressScriptHash,
+    BlockHeight, ChainEpoch, Network, TransactionId, TransparentLockHash,
     explorer_reasons::WALLET_QUERY_CAPABILITY_NOT_SUPPORTED,
     wire::{
         decode_rpc_transaction_id_hex, encode_internal_transaction_id, encode_rpc_block_hash_hex,
@@ -35,8 +35,8 @@ use zinder_materialized_views::{
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_SUMMARY_V1,
     EXPLORER_CHAIN_REORG_HISTORY_V1, EXPLORER_MEMPOOL_EVENT_COUNTS_V1,
-    EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_DETAIL_V4,
-    EXPLORER_TRANSACTION_FEES_V1, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
+    EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_DETAIL_V5,
+    EXPLORER_TRANSACTION_FEES_V1, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_SUMMARY_V1,
 };
 use zinder_proto::v1::explorer::{
@@ -160,7 +160,7 @@ async fn explorer_query_failed_precondition_without_wallet_query_endpoint() -> R
         !common
             .capabilities
             .iter()
-            .any(|advertised| { advertised == EXPLORER_TRANSACTION_DETAIL_V4 }),
+            .any(|advertised| { advertised == EXPLORER_TRANSACTION_DETAIL_V5 }),
         "transaction_detail capability must not advertise without a wallet_query_endpoint",
     );
     assert_mempool_counts_error(
@@ -1346,7 +1346,7 @@ struct SeedDelta {
 /// at commit time.
 fn seed_transparent_address_deltas(
     materialized_view_store: &MaterializedViewStore,
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     deltas: &[SeedDelta],
 ) -> Result<()> {
     for delta in deltas {
@@ -1377,7 +1377,7 @@ fn seed_transparent_address_deltas(
 /// Opens a primary materialized-view store seeded with the given address deltas, then
 /// returns a caught-up secondary handle for the explorer to read.
 fn seeded_deltas_materialized_view_store(
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     deltas: &[SeedDelta],
 ) -> Result<SeededMaterializedViewStore> {
     let tempdir = tempfile::tempdir()?;
@@ -1412,7 +1412,7 @@ fn seeded_deltas_materialized_view_store(
 }
 
 fn deltas_request(
-    address: TransparentAddressScriptHash,
+    address: TransparentLockHash,
     start_height: u32,
     end_height: u32,
     max_entries: u32,
@@ -1420,7 +1420,7 @@ fn deltas_request(
 ) -> TransparentAddressDeltasRequest {
     TransparentAddressDeltasRequest {
         address: Some(AddressLookup {
-            selector: Some(AddressSelector::ScriptHash(address.as_bytes().to_vec())),
+            selector: Some(AddressSelector::LockHash(address.as_bytes().to_vec())),
         }),
         start_height,
         end_height,
@@ -1430,8 +1430,7 @@ fn deltas_request(
     }
 }
 
-const DELTAS_TEST_ADDRESS: TransparentAddressScriptHash =
-    TransparentAddressScriptHash::from_bytes([42; 32]);
+const DELTAS_TEST_ADDRESS: TransparentLockHash = TransparentLockHash::from_bytes([42; 32]);
 
 /// The fixture seeds two receives and one spend; the spend at height 12 nets
 /// the second receive to zero so the activity sum is unambiguous.
@@ -1503,7 +1502,7 @@ async fn explorer_query_serves_transparent_address_deltas_ascending() -> Result<
         .info
         .and_then(|info| info.common)
         .ok_or_else(|| eyre!("explorer info missing common ops.ServerInfo"))?;
-    assert_advertises_capability(&common.capabilities, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1);
+    assert_advertises_capability(&common.capabilities, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2);
 
     let entries = client
         .transparent_address_deltas(deltas_request(DELTAS_TEST_ADDRESS, 0, 100, 0, Vec::new()))

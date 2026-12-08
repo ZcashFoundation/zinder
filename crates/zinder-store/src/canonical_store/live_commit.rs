@@ -515,7 +515,11 @@ fn advance_visible_sequence(
     let mut digest_builder =
         CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(admitted_prefix);
     digest_builder
-        .try_append(block.facts.digest(CanonicalBlockFactsDigestVersion::V1))
+        .try_append(
+            block
+                .facts
+                .digest(CanonicalBlockFactsDigestVersion::CURRENT),
+        )
         .map_err(|source| CanonicalStoreError::live_commit(source.to_string()))?;
     let visible_digest = digest_builder.finish();
     let replay_bytes = u64::try_from(block.replay_envelope.as_bytes().len())
@@ -671,7 +675,11 @@ fn advance_settled_sequence_checkpoint(
             checkpoint.sequence_digest(),
         );
         digest_builder
-            .try_append(block.facts.digest(CanonicalBlockFactsDigestVersion::V1))
+            .try_append(
+                block
+                    .facts
+                    .digest(CanonicalBlockFactsDigestVersion::CURRENT),
+            )
             .map_err(|source| CanonicalStoreError::live_commit(source.to_string()))?;
         let retained_block_count = checkpoint
             .retained_block_count()

@@ -6,10 +6,10 @@ use rust_rocksdb::{DB, ReadOptions, WriteBatch};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
     BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
-    DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedBlockCoinbaseOutput,
-    DisplacedRootArchiveCoverage, DisplacedRootCandidate, FinalNoteCommitmentRoot,
-    SerializedBytesDigest, ShieldedProtocol, TransactionId, UnixTimestampMillis,
-    decode_canonical_block_replay, encode_canonical_block_replay,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
+    DisplacedRootCandidate, FinalNoteCommitmentRoot, SerializedBytesDigest, ShieldedProtocol,
+    TransactionId, TransparentOutputFact, UnixTimestampMillis, decode_canonical_block_replay,
+    encode_canonical_block_replay,
 };
 
 use super::{
@@ -317,9 +317,9 @@ fn validate_displaced_write_block(
     let facts = replay.facts();
     let canonical = encode_canonical_block_replay(
         facts,
-        CanonicalBlockReplayFormatVersion::V1,
-        CanonicalBlockFactsDigestVersion::V1,
-    );
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
     if canonical.as_bytes() != displaced.replay_bytes
         || facts.block_header.height != displaced.block_id.height
         || facts.block_header.block_hash != displaced.block_id.hash
@@ -412,8 +412,9 @@ pub struct ArchivedDisplacedBlockSummary {
     pub header: BlockHeaderArtifact,
     /// Transaction identifiers in block order.
     pub transaction_ids: Vec<TransactionId>,
-    /// Transparent payout outputs from the coinbase transaction, in output order.
-    pub coinbase_outputs: Vec<DisplacedBlockCoinbaseOutput>,
+    /// Every output of the coinbase transaction, in output order: script
+    /// outputs first, then post-quantum outputs.
+    pub coinbase_outputs: Vec<TransparentOutputFact>,
     /// Chain event that displaced this block.
     pub displacement_event_sequence: u64,
     /// Epoch made visible by the displacement event.
@@ -578,7 +579,7 @@ struct ValidatedArchiveRecord<'a> {
     position: ArchivePosition,
     header: BlockHeaderArtifact,
     transaction_ids: Vec<TransactionId>,
-    coinbase_outputs: Vec<DisplacedBlockCoinbaseOutput>,
+    coinbase_outputs: Vec<TransparentOutputFact>,
     record: BorrowedArchiveRecord<'a>,
 }
 
@@ -1598,9 +1599,9 @@ fn validate_borrowed_record_with_context<'a>(
     let facts = replay.facts();
     let canonical = encode_canonical_block_replay(
         facts,
-        CanonicalBlockReplayFormatVersion::V1,
-        CanonicalBlockFactsDigestVersion::V1,
-    );
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )?;
     if canonical.as_bytes() != record.replay_bytes {
         return Err(CanonicalStoreError::displaced_archive(
             "archive replay is not the exact canonical encoding",
@@ -1665,22 +1666,11 @@ fn extract_validated_archive_record<'a>(
             "archive canonical replay must have tx[0] as its unique coinbase",
         ));
     }
-    let coinbase_outputs = coinbase
-        .transparent_outputs
-        .iter()
-        .map(|output| {
-            DisplacedBlockCoinbaseOutput::new(
-                output.output_index,
-                output.value_zat,
-                output.script_pub_key.clone(),
-            )
-        })
-        .collect();
     Ok(ValidatedArchiveRecord {
         position,
         header: facts.block_header.clone(),
         transaction_ids,
-        coinbase_outputs,
+        coinbase_outputs: coinbase.transparent_outputs.clone(),
         record,
     })
 }

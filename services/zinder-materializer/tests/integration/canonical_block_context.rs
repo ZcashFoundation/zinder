@@ -390,8 +390,8 @@ async fn cross_block_transparent_spends_resolve_from_the_producing_block()
     assert_eq!(spend.block_hash, spending_block.hash);
     assert_eq!(spend.spent_value_zat, coinbase_output_value_zat(produced)?);
     assert_eq!(
-        spend.spent_address_script_hash,
-        coinbase_output_script_hash(produced)?
+        spend.spent_output_lock_hash,
+        coinbase_output_lock_hash(produced)?
     );
     assert_eq!(spend.spent_block_height, BlockHeight::new(1));
     assert_eq!(spend.spent_block_hash, produced.hash);
@@ -1623,10 +1623,14 @@ fn coinbase_output_value_zat(source_block: &SourceBlock) -> Result<u64, Box<dyn 
     Ok(coinbase_output(source_block)?.value_zat)
 }
 
-fn coinbase_output_script_hash(
+fn coinbase_output_lock_hash(
     source_block: &SourceBlock,
-) -> Result<zinder_core::TransparentAddressScriptHash, Box<dyn Error>> {
-    Ok(coinbase_output(source_block)?.address_script_hash)
+) -> Result<zinder_core::TransparentLockHash, Box<dyn Error>> {
+    let output = coinbase_output(source_block)?;
+    if output.lock.is_post_quantum() {
+        return Err("the fixture coinbase output must be locked by a script".into());
+    }
+    Ok(output.lock_hash())
 }
 
 fn coinbase_output(

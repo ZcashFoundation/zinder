@@ -68,21 +68,27 @@ directories under the writer's control while processes may be running. See
 
 ## Rebuild a refused wallet store
 
-Zinder opens wallet stores and backups written with schema 4. A schema refusal leaves the existing store on disk.
+Zinder opens wallet stores and backups written with schema 5 from a canonical store with facts digest version 2. A refusal leaves the existing store on disk.
 
 | Opened by | Message |
 | --- | --- |
-| Projector or reader opening a `wallet.path` written under another schema, such as schema 3 | `wallet store uses projection schema version 3, and this release reads only version 4; rebuild the wallet store from the canonical store` |
-| `zinder backup verify` or `restore` of a backup written under another schema, such as schema 3 | `wallet checkpoint uses wallet schema version 3, and this release reads only version 4; rebuild the wallet store from the canonical store and capture a new state bundle` |
+| Projector or reader opening a `wallet.path` written under another schema, such as schema 4 | `wallet store uses projection schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store` |
+| Projector or reader opening a `wallet.path` built against another canonical contract, such as facts digest version 1 | `wallet store was built against canonical facts digest version 1, and canonical stores carry version 2; rebuild the wallet store from the canonical store` |
+| `zinder backup verify` or `restore` of a backup written under another schema, such as schema 4 | `wallet checkpoint uses wallet schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store and capture a new state bundle` |
 
 To rebuild:
 
 1. Stop every process that opens the wallet store: `zinder serve` or `zinder index`, or the standalone `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd`.
 2. Move the `wallet.path` directory aside, or remove it; with `--data-dir`, that is its `wallet` directory. Do not leave an empty directory in its place: the projector opens any existing `wallet.path` as a wallet store and fails. Keep the canonical store.
-3. Start the writers. The projector builds a schema-4 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
+3. Start the writers. The projector builds a schema-5 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
 4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A backup restores only with a release that reads its schema.
 
-Rolling back works the same way: a release that reads another schema refuses a schema-4 wallet store with the same message, naming version 4. Stop it, move the `wallet.path` directory aside or remove it, and start the earlier release to rebuild, or restore a backup of its own schema with that release. Moving the directory aside keeps the schema-4 store for a later upgrade.
+To roll back across the canonical schema 2 to 3 upgrade, stop all Zinder
+processes and restore the earlier release's compatible canonical store and
+projections together. If you have no matching set, start the earlier release
+with fresh paths for the canonical store, wallet projection, and any Explorer
+materialized views so it can rebuild them together. You can keep the newer
+stores in their own paths for a later upgrade.
 
 ## Problems
 

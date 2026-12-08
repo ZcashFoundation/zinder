@@ -55,6 +55,7 @@ fn public_facts(
         privacy_shape: PrivacyShape::Unclassified,
         is_coinbase: false,
         unsupported_sections: Vec::new(),
+        explicit_fee_zat: None,
     }
 }
 
@@ -96,6 +97,7 @@ fn balance_transaction(
 fn block(height: u32, transactions: Vec<TransactionFactsArtifact>) -> BlockCommitContext {
     BlockCommitContext::new(
         BlockCommitInput {
+            network: zinder_core::Network::ZcashRegtest,
             height: BlockHeight::new(height),
             block_hash: BlockHash::from_bytes([0xAB; 32]),
             previous_block_hash: BlockHash::from_bytes([0xCD; 32]),

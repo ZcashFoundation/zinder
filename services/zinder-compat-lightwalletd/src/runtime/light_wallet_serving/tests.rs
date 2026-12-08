@@ -199,7 +199,7 @@ impl CanonicalControl for MutableCanonicalControl {
 fn lifecycle_build_block(
     block: &zinder_testkit::FixtureBlock,
     activations: &NetworkUpgradeActivations,
-) -> Result<CanonicalBuildBlock, zinder_core::CommitmentTreeFrontiersError> {
+) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
     let facts = CanonicalBlockFacts {
         block_header: block.block_header_artifact(),
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
@@ -210,9 +210,9 @@ fn lifecycle_build_block(
     Ok(CanonicalBuildBlock {
         replay_envelope: encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
-        ),
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?,
         compact_block: block.compact_block_artifact(),
         tip_metadata: ChainTipMetadata::new(0, 0, 0),
         tree_state_checkpoint: Some(CommitmentTreeCheckpoint::new(

@@ -933,6 +933,7 @@ mod tests {
         let block_height = BlockHeight::new(height);
         zinder_materialized_views::BlockCommitContext::new(
             zinder_materialized_views::BlockCommitInput {
+                network: zinder_core::Network::ZcashRegtest,
                 height: block_height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes(
