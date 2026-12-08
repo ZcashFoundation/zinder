@@ -1521,17 +1521,30 @@ mod tests {
 
     #[test]
     fn format_1_payload_carrying_transparent_sizes_is_refused() -> Result<()> {
-        assert!(matches!(
-            encode_canonical_block_replay(
-                &rich_block_facts(),
-                CanonicalBlockReplayFormatVersion::V1,
-                CanonicalBlockFactsDigestVersion::CURRENT,
-            ),
-            Err(CanonicalBlockReplayEncodeError::InconsistentField {
-                field: "payload.transactions.public_facts.counts",
-                reason: "a format 1 payload carries transparent sizes",
-            })
-        ));
+        // Either size alone is refused.
+        let only_input_size = |counts: &mut TransactionComponentCounts| {
+            counts.transparent_output_size_bytes = 0;
+        };
+        let only_output_size = |counts: &mut TransactionComponentCounts| {
+            counts.transparent_input_size_bytes = 0;
+        };
+        for keep_one_size in [only_input_size, only_output_size] {
+            let mut facts = rich_block_facts();
+            for transaction in &mut facts.transactions {
+                keep_one_size(&mut transaction.public_facts.counts);
+            }
+            assert!(matches!(
+                encode_canonical_block_replay(
+                    &facts,
+                    CanonicalBlockReplayFormatVersion::V1,
+                    CanonicalBlockFactsDigestVersion::CURRENT,
+                ),
+                Err(CanonicalBlockReplayEncodeError::InconsistentField {
+                    field: "payload.transactions.public_facts.counts",
+                    reason: "a format 1 payload carries transparent sizes",
+                })
+            ));
+        }
 
         // The format 2 bytes, labelled format 1.
         let encoding = encode_canonical_block_replay(
