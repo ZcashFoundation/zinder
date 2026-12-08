@@ -8626,12 +8626,11 @@ fn cipherscan_mempool_transaction_type(privacy_shape: i32) -> &'static str {
     }
 }
 
-/// Explains a pending transaction whose format this Zinder build cannot
-/// decode.
-const OPAQUE_MEMPOOL_TRANSACTION_UNAVAILABLE: &str = "This Zinder build cannot decode the pending transaction's format, so its details are unavailable until Zinder is upgraded. /api/tx/:txid/raw serves its raw bytes.";
+/// Explains a pending transaction that ingest keeps as an opaque entry.
+const OPAQUE_MEMPOOL_TRANSACTION_UNAVAILABLE: &str = "Zinder keeps this pending transaction opaque, either because this build cannot decode its format or because it has too many inputs or outputs to list, so this build does not describe it. /api/tx/:txid/raw serves its raw bytes.";
 
 /// The response `/api/tx/:txid` and `/api/mempool/tx/:txid` give for a
-/// pending transaction whose format this Zinder build cannot decode.
+/// pending transaction that ingest keeps as an opaque entry.
 fn opaque_mempool_transaction_response(
     transaction_id: &str,
     mempool: &wallet::MempoolEntry,
@@ -8641,8 +8640,8 @@ fn opaque_mempool_transaction_response(
         json!({
             "success": false,
             "source": CIPHERSCAN_ADAPTER_SOURCE,
-            "code": "transaction_format_unsupported",
-            "error": "The pending transaction's format is not supported by this Zinder build",
+            "code": "pending_transaction_opaque",
+            "error": "Zinder keeps this pending transaction opaque",
             "txid": transaction_id,
             "inMempool": true,
             "status": "mempool",

@@ -2257,7 +2257,7 @@ async fn transaction_routes_answer_pending_transactions_consistently() -> Result
         let (status, opaque) =
             get_status_json(&client, &format!("{base}/{route}/{opaque_id}")).await?;
         assert_eq!(status, 501, "{route}: {opaque}");
-        assert_eq!(opaque["code"], json!("transaction_format_unsupported"));
+        assert_eq!(opaque["code"], json!("pending_transaction_opaque"));
         assert_eq!(opaque["txid"], json!(opaque_id));
         assert_eq!(opaque["inMempool"], json!(true));
         assert_eq!(opaque["status"], json!("mempool"));

@@ -113,14 +113,14 @@ A version 7 coinbase states its height and miner data in a coinbase bundle inste
 
 `/api/tx/:txid` serves a pending transaction like a mined one, with `status` `mempool`, `mempoolTime`, and no block fields. `/api/mempool/tx/:txid` answers HTTP 200 with `inMempool: false` for a transaction that is not pending.
 
-A pending transaction whose format this Zinder build cannot decode is an [opaque mempool entry](wallet-data-plane.md#opaque-mempool-entries). The Explorer has no facts for it, so both routes answer HTTP 501 with this body:
+Ingest keeps a pending transaction as an [opaque mempool entry](wallet-data-plane.md#opaque-mempool-entries) when its format is newer than this Zinder build decodes, or when it has too many inputs or outputs to list. The Explorer has no facts for an opaque entry, so both routes answer HTTP 501 with this body:
 
 ```json
 {
   "success": false,
   "source": "zinder-compat-cipherscan",
-  "code": "transaction_format_unsupported",
-  "error": "The pending transaction's format is not supported by this Zinder build",
+  "code": "pending_transaction_opaque",
+  "error": "Zinder keeps this pending transaction opaque",
   "txid": "<txid>",
   "inMempool": true,
   "status": "mempool",

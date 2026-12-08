@@ -392,11 +392,11 @@ fn resolve_facts_and_location(
             )
         }
         wire_location::Location::InMempool(mempool) => {
-            // The transaction is pending, but ingest could not decode its
-            // bytes, so the explorer has no facts to describe it with.
+            // The transaction is pending, but ingest kept it opaque, so the
+            // explorer has no facts to describe it with.
             if mempool.compact_transaction_data.is_none() {
                 return Err(ExplorerError::unsatisfied_precondition(
-                    "pending transaction bytes are opaque to this indexer build",
+                    "the indexer keeps this pending transaction opaque",
                 )
                 .into());
             }
