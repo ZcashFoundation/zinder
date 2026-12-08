@@ -1116,27 +1116,37 @@ collect_compact_blocks() {
         ironwood: (.ironwoodActions | length)}' >"$work/lightwalletd-compact.jsonl"
 }
 
+# Definitions the fee checks share: `zat` reads an optional uint64 string, and
+# `compact_fee` maps a stated fee to the fee the compact surfaces serve. Their
+# fee fields are uint32, so ingest leaves out a fee of 2^32 zatoshis or more:
+# WalletQuery serves no fee_zat and CompactTxStreamer serves fee 0.
+fee_definitions='
+  def zat: if . == null then null else tonumber end;
+  def compact_fee: if . != null and . < 4294967296 then . else null end;
+'
+
 # E7 (mined): each non-coinbase version 7 transaction's fee equals the
-# negated fee bundle delta the node reports, at every mined fee surface. Both
-# compact surfaces omit a transaction with no compact parts, such as one that
-# only spends and creates post-quantum coins.
+# negated fee bundle delta the node reports, at every mined fee surface, within
+# the range a compact surface can serve. Both compact surfaces omit a
+# transaction with no compact parts, such as one that only spends and creates
+# post-quantum coins.
 check_e7_mined() {
   local lines total
   total=$(jq -s '[.[] | select(.version == 7 and .index > 0)] | length * 3' "$work/v7-transactions.jsonl")
   lines=$(jq -rn --slurpfile txs "$work/v7-transactions.jsonl" --slurpfile reads "$work/transaction-reads.json" \
-    --slurpfile native "$work/native-compact.jsonl" --slurpfile lwd "$work/lightwalletd-compact.jsonl" '
-    def zat: if . == null then null else tonumber end;
+    --slurpfile native "$work/native-compact.jsonl" --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
+    "$fee_definitions"'
     INDEX($native[]; .txid_b64) as $n | INDEX($lwd[]; .txid_b64) as $l | $reads[0] as $r
     | $txs[] | select(.version == 7 and .index > 0)
-    | (if .fee_delta == null then null else -.fee_delta end) as $fee
+    | (if .fee_delta == null then null else -.fee_delta end) as $fee | ($fee | compact_fee) as $compact_fee
     | (if $n[.txid_b64] == null then
          (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
-       elif ($n[.txid_b64].fee | zat) != $fee then
+       elif ($n[.txid_b64].fee | zat) != $compact_fee then
          "\(.txid): WalletQuery.CompactBlocksInRange fee_zat \($n[.txid_b64].fee), node fee \($fee)"
        else empty end),
       (if $l[.txid_b64] == null then
          (if .compact > 0 then "\(.txid): CompactTxStreamer.GetBlockRange omits it" else empty end)
-       elif $l[.txid_b64].fee != $fee then
+       elif ($l[.txid_b64].fee // 0) != ($compact_fee // 0) then
          "\(.txid): CompactTxStreamer.GetBlockRange fee \($l[.txid_b64].fee), node fee \($fee)"
        else empty end),
       (($r[.txid].detail.paidFeeZat // null | zat) as $paid
@@ -1283,7 +1293,7 @@ check_mempool_surfaces() {
     --slurpfile activity "$work/mempool-activity.json" --slurpfile lwd "$work/mempool-lightwalletd.json"
     --slurpfile reads "$work/mempool-reads.json")
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
-  local prelude='def zat: if . == null then null else tonumber end;
+  local prelude="$fee_definitions"'
     INDEX($snap[0].entries[]; .transactionId) as $s | INDEX($activity[0].entries[]; .transactionId) as $e
     | INDEX($lwd[0][]; .txid) as $l | $reads[0] as $r | $txs[] | select(.version == 7)'
   # E8: served decoded, with the node's bytes, from every mempool surface.
@@ -1308,10 +1318,10 @@ check_mempool_surfaces() {
          "\(.txid): CompactTxStreamer.GetMempoolTx does not list it" else empty end)')
   tally E8 $((total * 5)) "$lines"
   # E7: the pending fee equals the fee `getrawmempool true` reports, which
-  # equals the fee the mined copy stated. The compact fee fields are uint32.
+  # equals the fee the mined copy stated.
   lines=$(jq -rn "${inputs[@]}" --argjson mempool "$mempool" "$prelude"'
     | ($mempool[.txid].fee // null | if . == null then null else (. * 100000000 | round) end) as $fee
-    | (if $fee != null and $fee < 4294967296 then $fee else null end) as $compact_fee
+    | ($fee | compact_fee) as $compact_fee
     | (if $fee == null then "\(.txid): node getrawmempool reports no fee"
        elif $fee != -.fee_delta then "\(.txid): node getrawmempool fee \($fee), mined fee bundle \(-.fee_delta)"
        else empty end),

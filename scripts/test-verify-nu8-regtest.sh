@@ -252,4 +252,28 @@ long_chain_tally=$(
 [[ "$long_chain_tally" == "E2 2002" ]] \
   || fail "compare_chain did not read a 1,001-block chain in bounded requests: $(head -3 <<<"$long_chain_tally")"
 
+# The compact fee fields are uint32, so a version 7 fee of 2^32 zatoshis or
+# more is absent from both compact surfaces, while Explorer serves the full fee.
+e7_mined_mismatches() {
+  local explorer_fee=$1
+  (
+    work="$fixture_root/e7-mined"
+    mkdir -p "$work"
+    echo '{"txid":"a","txid_b64":"YQ==","version":7,"index":1,"fee_delta":-4294967296,"compact":1}' \
+      >"$work/v7-transactions.jsonl"
+    echo '{"txid_b64":"YQ==","fee":null}' >"$work/native-compact.jsonl"
+    echo '{"txid_b64":"YQ==","fee":0}' >"$work/lightwalletd-compact.jsonl"
+    jq -nc --arg fee "$explorer_fee" '{a: {detail: {paidFeeZat: $fee}}}' >"$work/transaction-reads.json"
+    eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+    tally() { printf '%s' "$3"; }
+    note() { :; }
+    eval "$(extract_function check_e7_mined)"
+    check_e7_mined
+  )
+}
+mismatches=$(e7_mined_mismatches 4294967296)
+[[ -z "$mismatches" ]] || fail "E7 rejected a fee outside the compact uint32 range: $mismatches"
+grep -q '^a: ExplorerQuery.TransactionDetail paid_fee_zat 0, node fee 4294967296$' \
+  <<<"$(e7_mined_mismatches 0)" || fail "E7 no longer compares Explorer's paid fee with the full fee"
+
 echo "verify-nu8-regtest checks passed"
