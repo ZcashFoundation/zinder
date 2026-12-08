@@ -238,20 +238,30 @@ decode, ingest reads no blocks, so it cannot tell a corrupt block in the newer
 format from a valid one. Both hold the writer.
 
 While it holds, ingest commits nothing at or above the held block, reports
-`upgrade_not_decodable` with the block's height and consensus branch, and
-logs `canonical_upgrade_not_decodable`. A RocksDB writer keeps its control API
-open and applies control commands, mempool and maintenance writes included,
-and every `CanonicalControl.WriterStatus` answer carries the held block. A
+`upgrade_not_decodable` with the block's height and consensus branch, and logs
+`canonical_upgrade_not_decodable`. A RocksDB writer keeps its control API open
+and applies control commands, mempool and maintenance writes included, and
+every `CanonicalControl.WriterStatus` answer carries the held block. A
 PostgreSQL writer keeps renewing its lease and records the held block in the
 `canonical_writer_park` table, in the same transaction as its lease check. The
 record outlives the writer: a writer that starts on a store with a recorded
-hold holds below it from its first iteration. Every 30 seconds ingest reads
-the node's tip and the block at its own tip again, and never the held block
-unless the hold is on a version 7 draft.
-A reorganization onto a branch that leaves the visible tip replaces it with
-that branch's blocks below the held block. When that branch's first new block
-is at or above the held block, ingest holds with an unconfirmed tip, so
-readers refuse traffic rather than serve the abandoned branch.
+hold holds below it from its first iteration. The exception is a hold an
+earlier release recorded because an upgrade table activated a consensus branch
+it could not decode. When this release decodes that branch, the writer clears
+the record when it starts and reads the node's block at that height itself.
+Every 30 seconds ingest reads the node's tip and the block at its own tip
+again, and never the held block unless the hold is on a version 7 draft.
+
+A held writer whose node still builds on the visible tip reports that tip as
+confirmed, including right after a restart, so readers keep serving below the
+held block. A reorganization onto a branch that leaves the visible tip
+replaces it with that branch's blocks below the held block. When that branch's
+first new block is at or above the held block, ingest holds with an
+unconfirmed tip, so readers refuse traffic rather than serve the abandoned
+branch. When ingest cannot decode a block of that branch during the
+replacement, it holds below that block with an unconfirmed tip and, without
+waiting for the next recheck, replaces the visible tip with the branch's
+blocks below it.
 
 A node outage or a sync wait does not lift the hold. They report their own
 cause while they last, and the held block stays in writer status and in the

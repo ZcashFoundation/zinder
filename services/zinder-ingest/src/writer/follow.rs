@@ -928,9 +928,7 @@ where
                 tip_confirmation: confirmation,
                 recheck_now,
             } => {
-                if let Some(confirmation) = confirmation {
-                    tip_confirmation = confirmation;
-                }
+                tip_confirmation = confirmation;
                 upgrade_park.hold(
                     upgrade,
                     follower.readiness,
@@ -1384,11 +1382,16 @@ where
 /// upgrade this build cannot decode, which an upgrade table corroborates,
 /// into a hold.
 ///
-/// The refusal leaves the store untouched. When the corroborating table now
-/// names the upgrade, the next iteration runs at once, commits the decodable
-/// part of the node's branch below it, and holds there. A refused
-/// transaction format, which no table names, waits one recheck interval,
-/// because the next iteration reads the refused block again.
+/// The refusal leaves the store untouched. A refused block the node appends
+/// to the visible tip confirms that tip. A refusal inside a replacement
+/// leaves it unconfirmed, because the node abandoned it.
+///
+/// When the corroborating table now names the upgrade, or the refusal came
+/// inside a replacement, the next iteration runs at once, commits the
+/// decodable part of the node's branch below the refused block, and holds
+/// there. A refused transaction format on the appended block, which no table
+/// names, waits one recheck interval, because the next iteration reads the
+/// refused block again.
 async fn read_or_park_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
@@ -1397,7 +1400,9 @@ async fn read_or_park_follow_iteration<Source>(
 where
     Source: NodeSource,
 {
-    let error = match read_follow_iteration(store, follower, upgrade_park).await {
+    let mut tip_evidence = TipConfirmation::Unconfirmed;
+    let error = match read_follow_iteration(store, follower, upgrade_park, &mut tip_evidence).await
+    {
         Ok(iteration) => return Ok(iteration),
         Err(error) => error,
     };
@@ -1408,12 +1413,10 @@ where
         (follower.config.request_timeout, follower.cancel),
     )
     .await?;
-    let recheck_now = upgrade.named_by_schedule();
+    let recheck_now = upgrade.named_by_schedule() || tip_evidence == TipConfirmation::Unconfirmed;
     Ok(FollowIteration::UpgradeNotDecodable {
         upgrade,
-        // The next iteration finds whether the node still holds the visible
-        // tip, as it would after any node reorg.
-        tip_confirmation: None,
+        tip_confirmation: tip_evidence,
         recheck_now,
     })
 }
@@ -1426,11 +1429,11 @@ enum FollowIteration {
     /// writer holds at its visible tip.
     UpgradeNotDecodable {
         upgrade: UndecodableUpgrade,
-        /// Whether the node's best chain still holds the visible tip, or
-        /// `None` when the iteration did not check.
-        tip_confirmation: Option<TipConfirmation>,
+        /// Whether the node's best chain still holds the visible tip.
+        tip_confirmation: TipConfirmation,
         /// Whether the follower checks again at once rather than after its
-        /// recheck interval, because a refusal taught it the upgrade.
+        /// recheck interval, because a refusal taught it the upgrade or
+        /// stopped a replacement that the next iteration bounds below it.
         recheck_now: bool,
     },
     AtTip {
@@ -1455,6 +1458,7 @@ async fn read_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     upgrade_park: &UpgradePark,
+    tip_evidence: &mut TipConfirmation,
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
     Source: NodeSource,
@@ -1477,7 +1481,14 @@ where
         );
     }
     if let Some(boundary) = boundary.filter(|boundary| local_tip.height >= boundary.height) {
-        return hold_at_upgrade(store, follower, anchor, observed_tip, boundary).await;
+        return hold_at_upgrade(
+            store,
+            follower,
+            anchor,
+            observed_tip,
+            (boundary, replacement_boundary),
+        )
+        .await;
     }
     if observed_tip.height < local_tip.height
         || (observed_tip.height == local_tip.height && observed_tip.hash != local_tip.hash)
@@ -1507,7 +1518,14 @@ where
             source_tip: observed_tip,
         })?;
     if let Some(boundary) = boundary.filter(|boundary| next_height >= boundary.height) {
-        return hold_at_upgrade(store, follower, anchor, observed_tip, boundary).await;
+        return hold_at_upgrade(
+            store,
+            follower,
+            anchor,
+            observed_tip,
+            (boundary, replacement_boundary),
+        )
+        .await;
     }
     let settled_tip = next_append_settled_tip(store, &anchor, next_height)?;
     let source_block = source_request(
@@ -1529,6 +1547,9 @@ where
         )
         .await;
     }
+    // The node's block at the next height extends the visible tip, so a
+    // refusal of that block holds with the tip confirmed.
+    *tip_evidence = TipConfirmation::Confirmed;
     let source_checkpoint = source_request(
         config.request_timeout,
         cancel,
@@ -1581,14 +1602,14 @@ where
 /// the node's best chain is known to hold the visible tip.
 ///
 /// A node that abandoned the visible tip is followed by a replacement that
-/// stops below `boundary`, or by a hold with an unconfirmed tip when the
-/// fork lies at or above it.
+/// stops below `replacement_boundary`, or by a hold with an unconfirmed tip
+/// when the fork lies at or above it.
 async fn hold_at_upgrade<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     anchor: CanonicalAppendAnchor,
     observed_tip: BlockId,
-    boundary: UndecodableActivation,
+    (boundary, replacement_boundary): (UndecodableActivation, Option<UndecodableActivation>),
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
     Source: NodeSource,
@@ -1611,7 +1632,7 @@ where
     if holds_visible_tip {
         return Ok(FollowIteration::UpgradeNotDecodable {
             upgrade: UndecodableUpgrade::scheduled(boundary),
-            tip_confirmation: Some(TipConfirmation::Confirmed),
+            tip_confirmation: TipConfirmation::Confirmed,
             recheck_now: false,
         });
     }
@@ -1622,7 +1643,7 @@ where
         follower.config.clone(),
         follower.cancel,
         anchor,
-        (observed_tip, None, Some(boundary)),
+        (observed_tip, None, replacement_boundary),
     )
     .await
 }
@@ -1771,7 +1792,7 @@ where
         // above the undecodable upgrade, so nothing it serves can replace it.
         return Ok(FollowIteration::UpgradeNotDecodable {
             upgrade: UndecodableUpgrade::scheduled(boundary),
-            tip_confirmation: Some(TipConfirmation::Unconfirmed),
+            tip_confirmation: TipConfirmation::Unconfirmed,
             recheck_now: false,
         });
     }

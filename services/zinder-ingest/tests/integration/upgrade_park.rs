@@ -5,6 +5,8 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
+use tonic::service::Interceptor as _;
+use tonic_types::StatusExt as _;
 use zebra_chain::{
     block::Block as ZebraBlock,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
@@ -24,7 +26,10 @@ use zinder_proto::v1::{
     },
     ops::UpgradeNotDecodableDetail,
 };
-use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause, ReadinessReport};
+use zinder_runtime::{
+    ComposedReadiness, Readiness, ReadinessCause, ReadinessReport, ReadinessState,
+    TrafficReadinessInterceptor, WalletRpcMetricsLayer, WriterAttestation,
+};
 use zinder_source::{SourceBlock, decode::DecodeError};
 use zinder_store::RocksDbCanonicalStore;
 use zinder_testkit::{Nu8RegtestChain, sample_regtest_upgrade_activations};
@@ -500,6 +505,8 @@ async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
 
         let readiness = ComposedReadiness::new(Readiness::default(), &[]);
         let cancel = CancellationToken::new();
+        let (canonical, commands) = canonical_control_channel();
+        let control = control_adapter(canonical, &readiness, temporary.path());
         let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel))
             .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
         let drive = async {
@@ -509,13 +516,20 @@ async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
             .await?;
             tokio::time::sleep(RECHECK_INTERVAL * 5).await;
             let reads_while_held = upgrade_block_reads(&source);
+            let status = control
+                .writer_status(tonic::Request::new(CanonicalWriterStatusRequest {}))
+                .await?
+                .into_inner();
             source.replace_chain(honest.clone(), checkpoints.clone(), UPGRADE_HEIGHT);
             let resumed = report_once(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
-            Ok::<_, Box<dyn std::error::Error>>((held, reads_while_held, resumed))
+            Ok::<_, Box<dyn std::error::Error>>((held, reads_while_held, status, resumed))
         };
-        let (driven, writer_exit) = tokio::join!(drive, follow_canonical_tip(store, follower));
+        let (driven, writer_exit) = tokio::join!(
+            drive,
+            follow_canonical_tip_with_control(store, follower, commands),
+        );
         let store = writer_exit?;
-        let (held, reads_while_held, resumed) = driven?;
+        let (held, reads_while_held, status, resumed) = driven?;
 
         assert_eq!(
             held.cause.upgrade_not_decodable_detail(),
@@ -534,6 +548,10 @@ async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
             (1..=8).contains(&reads_while_held),
             "{reads_while_held} reads of the refused block"
         );
+        assert!(
+            !status.tip_unconfirmed,
+            "the refused block's parent is the visible tip, so the node's best chain holds it"
+        );
         assert_eq!(resumed.cause, ReadinessCause::Ready);
         assert_eq!(readiness.writer_upgrade_park(), None);
         assert_eq!(
@@ -541,6 +559,120 @@ async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
             block_id(&honest, UPGRADE_HEIGHT.value())?
         );
     }
+    Ok(())
+}
+
+/// A writer restarted while it holds below a refused block lets readers
+/// serve the history below that block, and refuses only the calls that
+/// answer with the chain tip.
+///
+/// A writer starts with its visible tip unconfirmed. The node's block above
+/// that tip names it as parent, so the refusal of that block confirms the
+/// tip, and a reader that attests the writer's status admits traffic with
+/// the hold recorded.
+#[tokio::test]
+async fn a_writer_restarted_below_a_refused_block_lets_readers_serve_below_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let honest = parseable_multi_block_chain()?;
+    let checkpoints = checkpoints_for_parseable_chain(&honest, &activations)?;
+    let temporary = tempdir()?;
+    let (source, store) =
+        source_and_store_at_height_two(&honest, &activations, temporary.path()).await?;
+    source.serve_upgrade_schedule(schedule_activating(
+        &activations,
+        NU8_BRANCH,
+        UPGRADE_HEIGHT,
+    )?);
+    source.replace_chain(
+        with_coinbase_header(
+            &honest,
+            UPGRADE_HEIGHT,
+            [VERSION_7_HEADER, 0x8787_A320, NU8_BRANCH],
+        )?,
+        checkpoints,
+        UPGRADE_HEIGHT,
+    );
+
+    let first_readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let first_cancel = CancellationToken::new();
+    let first = follower_to(
+        &source,
+        &activations,
+        UPGRADE_HEIGHT,
+        (&first_readiness, &first_cancel),
+    );
+    let stop_once_held = async {
+        let held = report_once(&first_readiness, |cause| {
+            matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
+        })
+        .await;
+        first_cancel.cancel();
+        held
+    };
+    let (first_held, first_exit) = tokio::join!(stop_once_held, follow_canonical_tip(store, first));
+    first_held?;
+    let store = first_exit?;
+
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let (canonical, commands) = canonical_control_channel();
+    let control = control_adapter(canonical, &readiness, temporary.path());
+    let restarted = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel));
+    let drive = async {
+        let status =
+            writer_status_once(&control, |status| status.upgrade_not_decodable.is_some()).await;
+        cancel.cancel();
+        status
+    };
+    let (status, writer_exit) = tokio::join!(
+        drive,
+        follow_canonical_tip_with_control(store, restarted, commands),
+    );
+    let status = status?;
+    writer_exit?;
+
+    let draft_park = UpgradeNotDecodableDetail {
+        height: UPGRADE_HEIGHT.value(),
+        consensus_branch_id: NU8_BRANCH,
+        transaction_version: Some(7),
+    };
+    assert_eq!(status.upgrade_not_decodable, Some(draft_park));
+    assert!(!status.tip_unconfirmed);
+    assert_reader_serves_below_the_hold(&status, draft_park)
+}
+
+/// Checks that a reader at height 2 that attests `status` serves history
+/// and refuses a tip call with `upgrade_not_decodable`.
+fn assert_reader_serves_below_the_hold(
+    status: &CanonicalWriterStatusResponse,
+    hold: UpgradeNotDecodableDetail,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reader = ComposedReadiness::new(Readiness::default(), &[]);
+    let mut attestation = WriterAttestation::new(Network::ZcashRegtest, Duration::from_secs(60))
+        .publishing_upgrade_park_to(reader.clone());
+    assert_eq!(attestation.observe(status, Some(2)), None);
+    reader.publish_admission(ReadinessState::ready(Some(2)));
+    let report = reader.runtime_readiness().report();
+    assert!(report.is_ready, "{:?}", report.cause);
+    assert_eq!(report.upgrade_hold, Some(hold));
+    TrafficReadinessInterceptor::new(reader.runtime_readiness())
+        .call(tonic::Request::new(()))
+        .map_err(|refusal| format!("a history read was refused: {refusal:?}"))?;
+    let tip_refusal = reader
+        .runtime_readiness()
+        .admit_chain_tip_answer(WalletRpcMetricsLayer::Lightwalletd, "GetLatestBlock")
+        .err()
+        .ok_or("a tip read must be refused while the writer holds")?;
+    assert_eq!(tip_refusal.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        tip_refusal
+            .get_error_details()
+            .error_info()
+            .and_then(|error_info| error_info.metadata.get("readiness_cause").cloned())
+            .as_deref(),
+        Some("upgrade_not_decodable")
+    );
     Ok(())
 }
 
@@ -673,7 +805,9 @@ async fn an_undefined_post_quantum_scheme_under_nu8_holds_the_writer_below_it()
 /// block below it and holds there.
 ///
 /// No upgrade table names the refused block, so the hold it teaches bounds
-/// the replacement that the next recheck prepares.
+/// the replacement that the next iteration prepares. That iteration runs at
+/// once, not after the hour-long recheck interval, and until it commits, the
+/// writer reports the abandoned branch's tip as unconfirmed.
 #[tokio::test]
 async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -697,15 +831,6 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
     .await?;
     let fork = forked_parseable_chain(&original, UPGRADE_HEIGHT.value(), 4, 43)?;
     source.serve_upgrade_schedule(schedule_activating(&activations, NU8_BRANCH, draft_height)?);
-    source.replace_chain(
-        with_coinbase_header(
-            &fork,
-            draft_height,
-            [VERSION_7_HEADER, 0x8787_A320, NU8_BRANCH],
-        )?,
-        checkpoints_for_parseable_chain(&fork, &activations)?,
-        draft_height,
-    );
 
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
@@ -718,27 +843,37 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
         BlockHeight::new(5),
         (&readiness, &cancel),
     )
-    .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
-    let drive = async {
-        let status = writer_status_once(&control, |status| {
-            status
-                .fence
-                .as_ref()
-                .is_some_and(|fence| fence.visible_tip_height == UPGRADE_HEIGHT.value())
-        })
-        .await?;
+    .with_upgrade_park_recheck_interval(Duration::from_secs(3_600));
+    let observe = async {
+        // The writer confirms the visible tip on the original branch first.
+        writer_status_once(&control, |status| !status.tip_unconfirmed).await?;
+        source.replace_chain(
+            with_coinbase_header(
+                &fork,
+                draft_height,
+                [VERSION_7_HEADER, 0x8787_A320, NU8_BRANCH],
+            )?,
+            checkpoints_for_parseable_chain(&fork, &activations)?,
+            draft_height,
+        );
+        let (status, held_on_abandoned_tip) =
+            status_once_replaced(&control, draft_height, UPGRADE_HEIGHT).await?;
         let held = report_once(&readiness, |cause| {
             matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
         })
         .await?;
+        Ok::<_, Box<dyn std::error::Error>>((held, status, held_on_abandoned_tip))
+    };
+    let drive = async {
+        let observed = observe.await;
         cancel.cancel();
-        Ok::<_, Box<dyn std::error::Error>>((held, status))
+        observed
     };
     let (driven, writer_exit) = tokio::join!(
         drive,
         follow_canonical_tip_with_control(store, follower, commands),
     );
-    let (held, status) = driven?;
+    let (held, status, held_on_abandoned_tip) = driven?;
     let store = writer_exit?;
 
     let draft_park = UpgradeNotDecodableDetail {
@@ -748,6 +883,10 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
     };
     assert_eq!(held.cause.upgrade_not_decodable_detail(), Some(draft_park));
     assert_eq!(status.upgrade_not_decodable, Some(draft_park));
+    assert!(
+        held_on_abandoned_tip.iter().all(|unconfirmed| *unconfirmed),
+        "a hold on the abandoned branch reported its tip as confirmed: {held_on_abandoned_tip:?}"
+    );
     let replaced_tip = block_id(&fork, UPGRADE_HEIGHT.value())?;
     assert_ne!(replaced_tip, block_id(&original, UPGRADE_HEIGHT.value())?);
     assert_eq!(store.event_fence().visible_tip(), replaced_tip);
@@ -990,11 +1129,35 @@ fn upgrade_block_reads(source: &RecordingParseableSource) -> usize {
         .count()
 }
 
+/// Waits for the first writer status whose visible tip is at
+/// `replaced_height`.
+///
+/// It returns that status with `tip_unconfirmed` of each earlier status that
+/// reported a hold with the visible tip still at `abandoned_height`.
+async fn status_once_replaced(
+    control: &CanonicalControlGrpcAdapter,
+    abandoned_height: BlockHeight,
+    replaced_height: BlockHeight,
+) -> Result<(CanonicalWriterStatusResponse, Vec<bool>), Box<dyn std::error::Error>> {
+    let mut held_on_abandoned_tip = Vec::new();
+    let status = writer_status_once(control, |status| {
+        let visible_height = status.fence.as_ref().map(|fence| fence.visible_tip_height);
+        if status.upgrade_not_decodable.is_some()
+            && visible_height == Some(abandoned_height.value())
+        {
+            held_on_abandoned_tip.push(status.tip_unconfirmed);
+        }
+        visible_height == Some(replaced_height.value())
+    })
+    .await?;
+    Ok((status, held_on_abandoned_tip))
+}
+
 /// Waits for the first writer status, read through the control endpoint,
 /// that satisfies `accepts`.
 async fn writer_status_once(
     control: &CanonicalControlGrpcAdapter,
-    accepts: impl Fn(&CanonicalWriterStatusResponse) -> bool,
+    mut accepts: impl FnMut(&CanonicalWriterStatusResponse) -> bool,
 ) -> Result<CanonicalWriterStatusResponse, Box<dyn std::error::Error>> {
     let deadline = tokio::time::Instant::now() + READINESS_DEADLINE;
     loop {

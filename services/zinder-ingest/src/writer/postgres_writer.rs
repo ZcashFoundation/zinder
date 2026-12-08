@@ -703,15 +703,22 @@ impl PostgresFollowState {
             stored_park: writer.upgrade_park().await?,
             stored_park_is_ours: false,
         };
+        let Some(park) = state.stored_park else {
+            return Ok(state);
+        };
+        let recorded = recorded_upgrade(park);
+        if park.transaction_version.is_none() && !recorded.named_by_schedule() {
+            // An earlier build recorded a hold on a consensus branch that this
+            // build decodes. Kept, it would bound every replacement below its
+            // height without any upgrade table able to end it.
+            clear_stored_postgres_park(writer, &mut state).await?;
+            return Ok(state);
+        }
         // A hold an earlier writer recorded stays in force until this writer
         // commits past it or finds the block decodable.
-        if let Some(park) = state.stored_park {
-            state.upgrade_park.hold(
-                recorded_upgrade(park),
-                readiness,
-                writer.event_fence().visible_tip(),
-            );
-        }
+        state
+            .upgrade_park
+            .hold(recorded, readiness, writer.event_fence().visible_tip());
         Ok(state)
     }
 }
@@ -860,11 +867,11 @@ enum PostgresStep {
     /// The writer holds below an upgrade this build cannot decode.
     Held {
         upgrade: UndecodableUpgrade,
-        /// Whether the node abandoned the visible tip at or above the
-        /// upgrade, or `None` when the iteration did not check.
-        tip_unconfirmed: Option<bool>,
+        /// Whether the node abandoned the visible tip.
+        tip_unconfirmed: bool,
         /// Whether the writer checks again at once rather than after its
-        /// recheck interval, because a refusal taught it the upgrade.
+        /// recheck interval, because a refusal taught it the upgrade or
+        /// stopped a replacement that the next iteration bounds below it.
         recheck_now: bool,
     },
 }
@@ -873,9 +880,10 @@ enum PostgresStep {
 /// or above which an upgrade table activates a consensus branch this build
 /// cannot decode.
 ///
-/// A hold is recorded in the store for PostgreSQL readers and waits one
-/// recheck interval. It ends only once the writer commits a block at or
-/// above the held height, or no upgrade table reaches it any longer.
+/// A hold is recorded in the store for PostgreSQL readers and, unless it
+/// asks for an immediate recheck, waits one recheck interval. It ends only
+/// once the writer commits a block at or above the held height, or no
+/// upgrade table reaches it any longer.
 async fn step_or_park_postgres_follow_iteration(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
@@ -905,8 +913,8 @@ async fn step_or_park_postgres_follow_iteration(
         (state, activations, readiness, cancel, epoch_tx),
     )
     .await;
-    let (upgrade, tip_unconfirmed, recheck_now) = match stepped {
-        Ok(PostgresStep::Continue) => {
+    let (upgrade, tip_unconfirmed, recheck_now) = match stepped? {
+        PostgresStep::Continue => {
             if state
                 .upgrade_park
                 .release_after_commit(readiness, writer.event_fence().visible_tip())
@@ -915,29 +923,12 @@ async fn step_or_park_postgres_follow_iteration(
             }
             return Ok(true);
         }
-        Ok(PostgresStep::Stopped) => return Ok(false),
-        Ok(PostgresStep::Held {
+        PostgresStep::Stopped => return Ok(false),
+        PostgresStep::Held {
             upgrade,
             tip_unconfirmed,
             recheck_now,
-        }) => (upgrade, tip_unconfirmed, recheck_now),
-        // The refusal left the store untouched. When the corroborating table
-        // now names the upgrade, the next iteration runs at once and commits
-        // the decodable part of the node's branch below it; a refused
-        // transaction format waits one recheck interval, because the next
-        // iteration reads the refused block again. Any other failure, a
-        // failed node read included, goes to the caller's recovery.
-        Err(error) => {
-            let upgrade = classify_preparation_failure(
-                error,
-                &state.upgrade_schedules,
-                nodes,
-                (config.request_timeout, cancel),
-            )
-            .await?;
-            let recheck_now = upgrade.named_by_schedule();
-            (upgrade, None, recheck_now)
-        }
+        } => (upgrade, tip_unconfirmed, recheck_now),
     };
     hold_postgres_upgrade_park(writer, (upgrade, tip_unconfirmed), state, readiness).await?;
     if recheck_now {
@@ -960,7 +951,7 @@ async fn step_or_park_postgres_follow_iteration(
 /// fence, stops the writer rather than leaving readers without the hold.
 async fn hold_postgres_upgrade_park(
     writer: &PostgresCanonicalWriter,
-    (upgrade, tip_unconfirmed): (UndecodableUpgrade, Option<bool>),
+    (upgrade, tip_unconfirmed): (UndecodableUpgrade, bool),
     state: &mut PostgresFollowState,
     readiness: &ComposedReadiness,
 ) -> Result<(), CanonicalFollowError> {
@@ -974,11 +965,7 @@ async fn hold_postgres_upgrade_park(
         height: held.height,
         consensus_branch_id: held.consensus_branch_id,
         transaction_version: held.transaction_version,
-        tip_unconfirmed: tip_unconfirmed.unwrap_or_else(|| {
-            state
-                .stored_park
-                .is_some_and(|stored| stored.tip_unconfirmed)
-        }),
+        tip_unconfirmed,
     };
     if state.stored_park_is_ours && state.stored_park == Some(park) {
         return Ok(());
@@ -1074,15 +1061,61 @@ async fn step_postgres_follow_iteration(
         )
         .await;
     }
-    commit_postgres_live_append(
+    if let Err(error) = commit_postgres_live_append(
         writer,
         nodes,
         source_block,
         observed_tip,
         (state, config, activations, readiness, cancel, epoch_tx),
     )
-    .await?;
+    .await
+    {
+        // The refused block's parent is the visible tip, so the node's best
+        // chain holds it.
+        return hold_on_postgres_refusal(
+            error,
+            false,
+            state,
+            nodes,
+            (config.request_timeout, cancel),
+        )
+        .await;
+    }
     Ok(PostgresStep::Continue)
+}
+
+/// Holds below the undecodable upgrade that `error`, a decoder refusal an
+/// upgrade table corroborates, names, and returns any other failure, a
+/// failed node read included, for the caller to recover from.
+///
+/// The refusal left the store untouched. `tip_unconfirmed` says whether the
+/// refused block lies on a node branch that abandoned the visible tip. The
+/// next iteration runs at once when an upgrade table now names the upgrade,
+/// or when the refusal came inside a replacement, because that iteration
+/// commits the decodable part of the node's branch below the refused block.
+/// A refused transaction format on the block appended to the visible tip
+/// waits one recheck interval, because the next iteration reads that block
+/// again.
+async fn hold_on_postgres_refusal(
+    error: CanonicalFollowError,
+    tip_unconfirmed: bool,
+    state: &PostgresFollowState,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    (request_timeout, cancel): (Duration, &CancellationToken),
+) -> Result<PostgresStep, CanonicalFollowError> {
+    let upgrade = classify_preparation_failure(
+        error,
+        &state.upgrade_schedules,
+        nodes,
+        (request_timeout, cancel),
+    )
+    .await?;
+    let recheck_now = upgrade.named_by_schedule() || tip_unconfirmed;
+    Ok(PostgresStep::Held {
+        upgrade,
+        tip_unconfirmed,
+        recheck_now,
+    })
 }
 
 async fn wait_postgres_poll(
@@ -1107,8 +1140,10 @@ async fn wait_postgres_poll(
 }
 
 /// Holds below `boundary` without reading any block at or above it, once
-/// the node's best chain is known to hold the visible tip; otherwise follows
-/// the node's branch below `boundary`.
+/// the node's best chain is known to hold the visible tip.
+///
+/// Otherwise it follows the node's branch below `boundary`, or below a lower
+/// hold on a refused transaction format or bundle.
 async fn hold_postgres_at_upgrade(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
@@ -1140,15 +1175,16 @@ async fn hold_postgres_at_upgrade(
     if holds_visible_tip {
         return Ok(PostgresStep::Held {
             upgrade: UndecodableUpgrade::scheduled(boundary),
-            tip_unconfirmed: Some(false),
+            tip_unconfirmed: false,
             recheck_now: false,
         });
     }
+    let replacement_boundary = state.upgrade_park.replacement_bound(Some(boundary));
     follow_postgres_replacement(
         writer,
         nodes,
         config,
-        (observed_tip, None, Some(boundary)),
+        (observed_tip, None, replacement_boundary),
         (state, activations, readiness, cancel, epoch_tx),
     )
     .await
@@ -1173,15 +1209,30 @@ async fn follow_postgres_replacement(
         &watch::Sender<ChainEpoch>,
     ),
 ) -> Result<PostgresStep, CanonicalFollowError> {
-    match apply_postgres_replacement(
+    let replaced = match apply_postgres_replacement(
         writer,
         nodes,
         config,
         (activations, cancel),
         (observed_tip, prefetched, boundary),
     )
-    .await?
+    .await
     {
+        Ok(replaced) => replaced,
+        // The refused block lies on the node's branch, which abandoned the
+        // visible tip.
+        Err(error) => {
+            return hold_on_postgres_refusal(
+                error,
+                true,
+                state,
+                nodes,
+                (config.request_timeout, cancel),
+            )
+            .await;
+        }
+    };
+    match replaced {
         PostgresReplacement::Committed(tip_checkpoint) => {
             state.tip_checkpoint = tip_checkpoint;
             publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
@@ -1190,7 +1241,7 @@ async fn follow_postgres_replacement(
         }
         PostgresReplacement::ForkAtOrAbove(boundary) => Ok(PostgresStep::Held {
             upgrade: UndecodableUpgrade::scheduled(boundary),
-            tip_unconfirmed: Some(true),
+            tip_unconfirmed: true,
             recheck_now: false,
         }),
     }

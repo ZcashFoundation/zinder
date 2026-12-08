@@ -62,7 +62,7 @@ A node outage or restart does not end the hold, and a PostgreSQL deployment keep
 To resume:
 
 1. Upgrade Zinder to a release that decodes the upgrade, following the release notes. Run the same release across every runtime.
-2. Restart ingest and then the readers, as in [Upgrade the node](#upgrade-the-node). Ingest admits the node's table and follows on from the held block. No store rebuild is needed.
+2. Restart ingest and then the readers, as in [Upgrade the node](#upgrade-the-node). Ingest admits the node's table and follows on from the held block. A PostgreSQL writer clears a hold recorded for the upgrade's consensus branch when it starts, and a hold on a version 7 draft once it commits the held block. No store rebuild is needed.
 3. Confirm `upgrade_hold` and the `upgrade_not_decodable` cause clear on every `/readyz` and `zinder_readiness_upgrade_not_decodable_height` returns to 0.
 
 Ingest reads the node's upgrade table again every 30 seconds. If the node drops the upgrade, ingest resumes on its own, logs `canonical_upgrade_park_released`, and the cause clears.
