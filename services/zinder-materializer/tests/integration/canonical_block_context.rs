@@ -65,6 +65,8 @@ use crate::common::construction_fixture::{
     chained_source_block, pool_commitments, shielded_transactions,
 };
 
+mod nu8_chain;
+
 const CHAIN_TIP_HEIGHT: u32 = 4;
 const SAPLING_BLOCK_HEIGHT: u32 = 2;
 const SPENDING_BLOCK_HEIGHT: u32 = 3;

@@ -1,0 +1,362 @@
+//! Hydration over the Zakura NU8 Regtest fixture chain, which mines version 7
+//! coinbases, post-quantum coins, and post-quantum spends.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::sync::Arc;
+
+use tempfile::TempDir;
+use zinder_materialized_views::{
+    MaterializedViewConsumerSchema, MaterializedViewStore, MaterializedViewStoreOptions,
+    TRANSACTION_FEES_SCHEMA, TRANSPARENT_ADDRESS_RANKING_SCHEMA, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+    TransactionFeesConsumer, TransparentAddressRankingConsumer, TransparentOutpointSpendConsumer,
+};
+use zinder_proto::v1::explorer::PrevoutResolutionStatus;
+use zinder_source::parse_transparent_receiver;
+use zinder_store::RocksDbResourceBudget;
+
+use zinder_core::{
+    BlockHeight, BlockHeightRange, Network, TransactionId, TransparentOutPoint,
+    TransparentSpendFact,
+};
+use zinder_materializer::{CanonicalBlockContextReader, MaterializerError};
+use zinder_source::decode::decode_block;
+use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8ChainState, Nu8RegtestChain, Nu8TransactionOracle};
+
+use super::CanonicalHarness;
+
+/// Block whose second transaction pays a post-quantum coin at output 1 and a
+/// script output at output 0.
+const FUNDING_HEIGHT: BlockHeight = BlockHeight::new(111);
+/// Block whose second transaction spends the post-quantum coin.
+const POST_QUANTUM_SPEND_HEIGHT: BlockHeight = BlockHeight::new(112);
+/// Block whose second transaction is a version 5 script spend.
+const SCRIPT_SPEND_HEIGHT: BlockHeight = BlockHeight::new(113);
+
+fn funding_transaction(chain: &Nu8RegtestChain) -> Result<TransactionId, Box<dyn Error>> {
+    Ok(chain
+        .oracles(FUNDING_HEIGHT)
+        .get(1)
+        .ok_or("block 111 has no spend")?
+        .transaction_id)
+}
+
+/// Reads `range` through a reader with no prevout cache, so every producer
+/// below the range comes from canonical history.
+fn hydrate(
+    harness: &CanonicalHarness,
+    chain: &Nu8RegtestChain,
+    range: BlockHeightRange,
+) -> Result<
+    std::collections::HashMap<
+        BlockHeight,
+        std::sync::Arc<zinder_materialized_views::BlockCommitContext>,
+    >,
+    MaterializerError,
+> {
+    CanonicalBlockContextReader::new(harness.secondary(), chain.activations())
+        .read_block_commit_contexts(range)
+}
+
+#[tokio::test]
+async fn every_nu8_block_hydrates_alone_and_within_the_whole_chain() -> Result<(), Box<dyn Error>> {
+    let chain = Nu8RegtestChain::load()?;
+    let harness =
+        CanonicalHarness::publish_chain(chain.source_blocks().clone(), chain.activations()).await?;
+    let tip = chain.tip()?.height;
+    let whole = hydrate(
+        &harness,
+        &chain,
+        BlockHeightRange::inclusive(BlockHeight::new(1), tip),
+    )?;
+    // One spend map serves every block of a hydrated range.
+    let whole_spends = whole
+        .get(&tip)
+        .and_then(|context| context.transparent_spends())
+        .ok_or("the range must carry hydrated spends")?;
+
+    for height in NU8_ACTIVATION_HEIGHT.value()..=tip.value() {
+        let height = BlockHeight::new(height);
+        let alone = hydrate(
+            &harness,
+            &chain,
+            BlockHeightRange::inclusive(height, height),
+        )?;
+        let context = alone.get(&height).ok_or("the block must hydrate")?;
+        let block_spends = context
+            .transparent_spends()
+            .ok_or("the block must carry hydrated spends")?;
+        for outpoint in chain.oracles(height).iter().flat_map(|oracle| {
+            oracle
+                .script_inputs
+                .iter()
+                .chain(&oracle.post_quantum_inputs)
+        }) {
+            let spend = block_spends
+                .get(outpoint)
+                .ok_or("a block hydrated alone must resolve every input it spends")?;
+            assert_eq!(whole_spends.get(outpoint), Some(spend));
+        }
+        assert_eq!(context.transactions.len(), chain.oracles(height).len());
+        for (transaction, oracle) in context.transactions.iter().zip(chain.oracles(height)) {
+            assert_eq!(
+                transaction.public_facts.transaction_id,
+                oracle.transaction_id
+            );
+            assert_eq!(
+                transaction.public_facts.explicit_fee_zat,
+                oracle.explicit_fee_zat
+            );
+        }
+    }
+    assert_post_quantum_inputs_resolve(&chain, &whole_spends)?;
+    Ok(())
+}
+
+/// Every transaction of the fixture chain, as the node recorded it.
+fn every_oracle(
+    chain: &Nu8RegtestChain,
+) -> Result<impl Iterator<Item = &Nu8TransactionOracle> + Clone, Box<dyn Error>> {
+    let tip = chain.tip()?.height.value();
+    Ok((1..=tip).flat_map(|height| chain.oracles(BlockHeight::new(height))))
+}
+
+/// The value of every post-quantum coin the fixture chain creates.
+fn post_quantum_coin_values(
+    chain: &Nu8RegtestChain,
+) -> Result<HashMap<TransparentOutPoint, u64>, Box<dyn Error>> {
+    Ok(every_oracle(chain)?
+        .flat_map(|oracle| {
+            oracle.post_quantum_outputs.iter().map(|output| {
+                (
+                    TransparentOutPoint::new(oracle.transaction_id, output.output_index),
+                    output.value_zat,
+                )
+            })
+        })
+        .collect())
+}
+
+/// Every post-quantum input resolves to the value of the post-quantum coin it
+/// names, as the node recorded it.
+fn assert_post_quantum_inputs_resolve(
+    chain: &Nu8RegtestChain,
+    spends: &HashMap<TransparentOutPoint, TransparentSpendFact>,
+) -> Result<(), Box<dyn Error>> {
+    let coin_values = post_quantum_coin_values(chain)?;
+    let mut resolved = 0;
+    for oracle in every_oracle(chain)? {
+        for outpoint in &oracle.post_quantum_inputs {
+            let spend = spends
+                .get(outpoint)
+                .ok_or("every post-quantum input must resolve")?;
+            assert_eq!(Some(&spend.spent_value_zat), coin_values.get(outpoint));
+            assert_eq!(spend.spending_transaction_id, oracle.transaction_id);
+            resolved += 1;
+        }
+    }
+    assert_ne!(resolved, 0, "the fixture spends post-quantum coins");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_post_quantum_input_naming_a_script_output_fails_hydration() -> Result<(), Box<dyn Error>>
+{
+    let chain = Nu8RegtestChain::load()?;
+    let funding = funding_transaction(&chain)?;
+    let forged = chain.with_renamed_outpoint(
+        POST_QUANTUM_SPEND_HEIGHT,
+        1,
+        TransparentOutPoint::new(funding, 1),
+        TransparentOutPoint::new(funding, 0),
+    )?;
+    let harness =
+        CanonicalHarness::publish_chain(forged.source_blocks().clone(), forged.activations())
+            .await?;
+
+    for first_height in [POST_QUANTUM_SPEND_HEIGHT, BlockHeight::new(1)] {
+        let range = BlockHeightRange::inclusive(first_height, POST_QUANTUM_SPEND_HEIGHT);
+        let error = hydrate(&harness, &forged, range)
+            .err()
+            .ok_or("hydration must refuse the forged spend")?;
+        assert!(
+            matches!(
+                &error,
+                MaterializerError::TransparentPrevoutUnresolved {
+                    transaction_id,
+                    output_index: 0,
+                    reason,
+                } if *transaction_id == funding && reason.contains("names a script output")
+            ),
+            "{error:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_script_input_naming_a_post_quantum_coin_fails_hydration() -> Result<(), Box<dyn Error>> {
+    let chain = Nu8RegtestChain::load()?;
+    let funding = funding_transaction(&chain)?;
+    let script_spend = decode_block(
+        &chain
+            .source_blocks()
+            .get(&SCRIPT_SPEND_HEIGHT)
+            .ok_or("the fixture has block 113")?
+            .raw_block_bytes,
+    )?
+    .transactions()
+    .get(1)
+    .ok_or("block 113 has a spend")?
+    .public_fact_set(Some(SCRIPT_SPEND_HEIGHT), chain.activations())?;
+    let spent = script_spend
+        .transparent_inputs
+        .first()
+        .ok_or("the spend has a script input")?
+        .spent_outpoint;
+    let forged = chain.with_renamed_outpoint(
+        SCRIPT_SPEND_HEIGHT,
+        1,
+        spent,
+        TransparentOutPoint::new(funding, 1),
+    )?;
+    let harness =
+        CanonicalHarness::publish_chain(forged.source_blocks().clone(), forged.activations())
+            .await?;
+
+    for first_height in [SCRIPT_SPEND_HEIGHT, BlockHeight::new(1)] {
+        let range = BlockHeightRange::inclusive(first_height, SCRIPT_SPEND_HEIGHT);
+        let error = hydrate(&harness, &forged, range)
+            .err()
+            .ok_or("hydration must refuse the forged spend")?;
+        assert!(
+            matches!(
+                &error,
+                MaterializerError::TransparentPrevoutUnresolved {
+                    transaction_id,
+                    output_index: 1,
+                    reason,
+                } if *transaction_id == funding && reason.contains("post-quantum coin")
+            ),
+            "{error:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Explorer views replayed over the whole fixture chain match the node.
+///
+/// Each fee record resolves every post-quantum input to the node's coin value,
+/// the outpoint spend view names each post-quantum coin's spender, and the
+/// address summaries hold the node's balance and received total for every
+/// captured address, script and post-quantum alike.
+#[tokio::test]
+async fn explorer_views_over_the_nu8_chain_match_the_node() -> Result<(), Box<dyn Error>> {
+    let chain = Nu8RegtestChain::load()?;
+    let harness =
+        CanonicalHarness::publish_chain(chain.source_blocks().clone(), chain.activations()).await?;
+    let directory = TempDir::new()?;
+    let view = MaterializedViewStore::open(
+        directory.path(),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: NU8_VIEW_CONSUMERS,
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: None,
+        },
+    )?;
+    let mut tailer = harness.tailer(&view, "nu8-views")?;
+    tailer.activations = Arc::new(chain.activations().clone());
+    tailer.catch_up()?;
+
+    assert_fee_records_resolve_post_quantum_inputs(&chain, &view)?;
+    assert_post_quantum_spenders_are_recorded(&chain, &view)?;
+    let capture = chain.address_capture(Nu8ChainState::Final)?;
+    let mut post_quantum_balance_zat = 0;
+    for (address, answer) in &capture.answers {
+        let receiver = parse_transparent_receiver(address, Network::ZcashRegtest)?;
+        let Some(summary) =
+            TransparentAddressRankingConsumer::summary(&view, receiver.lock_hash())?
+        else {
+            // The node never saw a coin for this address, so neither may the view.
+            assert_eq!(answer.received_zat, 0, "{address} has no summary");
+            assert!(answer.transaction_ids.is_empty(), "{address}");
+            continue;
+        };
+        assert_eq!(summary.balance_zat, answer.balance_zat, "{address}");
+        assert_eq!(summary.total_received_zat, answer.received_zat, "{address}");
+        assert_eq!(summary.lock, Some(receiver.lock()), "{address}");
+        if receiver.is_post_quantum() {
+            post_quantum_balance_zat += answer.balance_zat;
+        }
+    }
+    let metadata = TransparentAddressRankingConsumer::active_metadata(&view)?
+        .ok_or("the ranking must be active")?;
+    assert_ne!(
+        post_quantum_balance_zat, 0,
+        "the capture holds post-quantum coins"
+    );
+    assert_eq!(
+        metadata.post_quantum.total_positive_balance_zat,
+        post_quantum_balance_zat
+    );
+    Ok(())
+}
+
+const NU8_VIEW_CONSUMERS: &[MaterializedViewConsumerSchema] = &[
+    TRANSACTION_FEES_SCHEMA,
+    TRANSPARENT_ADDRESS_RANKING_SCHEMA,
+    TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+];
+
+fn assert_fee_records_resolve_post_quantum_inputs(
+    chain: &Nu8RegtestChain,
+    view: &MaterializedViewStore,
+) -> Result<(), Box<dyn Error>> {
+    let coin_values = post_quantum_coin_values(chain)?;
+    for oracle in every_oracle(chain)?.filter(|oracle| !oracle.is_coinbase) {
+        let record = TransactionFeesConsumer::read_fees_record(view, oracle.transaction_id)?
+            .ok_or_else(|| format!("{:?} has no fee record", oracle.transaction_id))?;
+        assert_eq!(
+            record.prevout_resolution_status,
+            PrevoutResolutionStatus::Resolved as i32,
+            "{:?}",
+            oracle.transaction_id
+        );
+        if oracle.version == 7 {
+            assert_eq!(record.paid_fee_zat, oracle.explicit_fee_zat);
+        }
+        let values: Vec<_> = record
+            .post_quantum_inputs
+            .iter()
+            .map(|input| input.value_zat)
+            .collect();
+        let expected: Vec<_> = oracle
+            .post_quantum_inputs
+            .iter()
+            .map(|outpoint| coin_values.get(outpoint).copied())
+            .collect();
+        assert_eq!(values, expected, "{:?}", oracle.transaction_id);
+    }
+    Ok(())
+}
+
+fn assert_post_quantum_spenders_are_recorded(
+    chain: &Nu8RegtestChain,
+    view: &MaterializedViewStore,
+) -> Result<(), Box<dyn Error>> {
+    for oracle in every_oracle(chain)? {
+        let spends = TransparentOutpointSpendConsumer::read_spends_by_outpoints(
+            &view.read_snapshot(),
+            &oracle.post_quantum_inputs,
+        )?;
+        for (input_index, outpoint) in oracle.post_quantum_inputs.iter().enumerate() {
+            let spend = spends
+                .get(outpoint)
+                .ok_or_else(|| format!("{outpoint:?} has no recorded spender"))?;
+            assert_eq!(spend.spending_transaction_id, oracle.transaction_id);
+            assert_eq!(usize::try_from(spend.input_index)?, input_index);
+        }
+    }
+    Ok(())
+}

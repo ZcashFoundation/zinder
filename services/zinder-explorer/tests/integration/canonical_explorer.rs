@@ -4,7 +4,7 @@
     reason = "Integration tests exercise ExplorerQuery canonical RPCs end-to-end."
 )]
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::Path, sync::Arc};
 
 use eyre::{Result, eyre};
 use parking_lot::RwLock;
@@ -38,9 +38,6 @@ use zinder_materialized_views::{
     CommitmentRootSearchConsumer, ConventionalFeeDistributionBackfillCoverage,
     ConventionalFeeDistributionConsumer, MaterializedViewStore, MaterializedViewStoreOptions,
     TransparentSpendFacts,
-};
-use zinder_materializer::{
-    MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
 };
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{
@@ -80,6 +77,9 @@ use zinder_testkit::{
 };
 
 mod ahead_views;
+use super::nu8_store::build_tailer;
+
+mod nu8_chain;
 mod retained_epoch;
 mod wallet_query_tip;
 
@@ -631,24 +631,6 @@ fn clone_commit_context(ctx: &BlockCommitContext) -> BlockCommitContext {
     )
 }
 
-fn build_tailer(
-    canonical: Arc<RwLock<RocksDbCanonicalSecondary>>,
-    materialized_view_store: MaterializedViewStore,
-    activations: Arc<NetworkUpgradeActivations>,
-) -> MaterializedViewTailer {
-    MaterializedViewTailer {
-        canonical,
-        materialized_view_store,
-        config: MaterializedViewReplayConfig::DEFAULT,
-        activations,
-        reorg_window_blocks: TEST_REORG_WINDOW,
-        chain_event_retention_window: Some(Duration::from_hours(168)),
-        cursor_at_risk_warning: Duration::from_hours(24),
-        prevout_caches: ReplayPrevoutCaches::default(),
-        volume_space_guard: None,
-    }
-}
-
 fn seed_two_baseline_blocks(
     mv_primary: &MaterializedViewStore,
     b1: BlockCommitContext,
@@ -832,6 +814,7 @@ fn publish_baseline_store(
         Arc::clone(&tail_canonical),
         mv_primary.clone(),
         Arc::new(activations.clone()),
+        TEST_REORG_WINDOW,
     )
     .catch_up()?;
     seed_two_baseline_blocks(&mv_primary, b1_mv, b2_old_mv)?;
@@ -965,6 +948,7 @@ fn apply_live_reorg_and_append(
         Arc::clone(&baseline.tail_canonical),
         baseline.mv_primary.clone(),
         Arc::new(activations.clone()),
+        TEST_REORG_WINDOW,
     )
     .catch_up()?;
     Ok(ReorgOutput {
@@ -2183,6 +2167,7 @@ fn append_block3_with_shared_root(
         Arc::clone(&baseline.tail_canonical),
         baseline.mv_primary.clone(),
         Arc::new(activations.clone()),
+        TEST_REORG_WINDOW,
     )
     .catch_up()?;
     CommitmentRootSearchConsumer::new()

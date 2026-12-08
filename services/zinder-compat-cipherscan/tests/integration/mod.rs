@@ -5,3 +5,6 @@
 
 mod cipherscan_canonical_end_to_end;
 mod wallet_upgrade_hold;
+
+#[path = "../../../zinder-explorer/tests/common/nu8_store.rs"]
+mod nu8_store;
