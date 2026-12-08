@@ -141,3 +141,12 @@ lists the version group and refusal rules.
      -p zinder-query -p zinder-explorer -p zinder-materializer \
      -p zinder-compat-cipherscan -p zinder-client
    ```
+
+6. Check the independent Python lookup encoder and decoded-node comparisons
+   in `scripts/verify-nu8-regtest.sh` and their cases in
+   `scripts/test-verify-nu8-regtest.sh`. Check the fee bundle reader in
+   `services/zinder-ingest/tests/common/nu8_comparison.rs` and its stub
+   response in `services/zinder-ingest/tests/integration/nu8_comparison.rs`.
+   Run `scripts/test-verify-nu8-regtest.sh` and the
+   [live NU8 verification](testing.md#nu8-regtest-verification) with the
+   same draft node.

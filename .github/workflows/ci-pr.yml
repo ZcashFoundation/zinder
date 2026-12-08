@@ -502,6 +502,9 @@ jobs:
           python3 scripts/test-observability-rules.py
           python3 scripts/test-metric-names.py
 
+      - name: Test NU8 verification script guards
+        run: scripts/test-verify-nu8-regtest.sh
+
       - name: Test wallet round-trip contracts
         run: |
           python3 -B scripts/wallet-clients/test-wallet-roundtrip.py
