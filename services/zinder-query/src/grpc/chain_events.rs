@@ -41,8 +41,8 @@ pub(super) const MAX_CHAIN_EVENTS_ADDRESS_FILTER: usize = 256;
 /// into typed lock hashes.
 ///
 /// Reuses [`address_lookup_to_lock_hash`] so the parsing rules match every
-/// other transparent-address-accepting RPC (Base58 t-address with network
-/// validation, network-mismatch rejection).
+/// other transparent-address-accepting RPC (a base58check address or a
+/// post-quantum lookup string, with network-mismatch rejection).
 ///
 /// # Errors
 ///

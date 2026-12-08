@@ -7,8 +7,7 @@ use prost::Message as _;
 use tokio::net::TcpListener;
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Request, transport::Server};
-use tonic_types::StatusExt as _;
+use tonic::{Request, transport::Server};
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_core::{
     AuthDigest, BlockId, Network, NetworkUpgradeActivations, RawTransactionBytes, TransactionId,
@@ -19,24 +18,20 @@ use zinder_ingest::{
     LiveMempoolOwner, canonical_control_channel, follow_canonical_tip_with_control,
     mempool_ready_channel, run_live_mempool_owner,
 };
-use zinder_proto::{
-    ZINDER_ERROR_DOMAIN,
-    v1::{
-        ops::ErrorReason,
-        wallet::{
-            self, MempoolEventsRequest, MempoolSnapshotRequest, mempool_event_envelope,
-            wallet_query_client::WalletQueryClient,
-        },
-    },
+use zinder_proto::v1::wallet::{
+    self, MempoolEventsRequest, MempoolSnapshotRequest, mempool_event_envelope,
+    wallet_query_client::WalletQueryClient,
 };
 use zinder_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
     WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_source::MempoolSourceEntry;
+use zinder_source::{MempoolSourceEntry, decode::decode_transaction};
 use zinder_store::{EventStreamStartPosition, RocksDbCanonicalStore, event_stream_start_message};
-use zinder_testkit::{MockMempoolSource, MockMempoolSourceControl, WalletServingStoreFixture};
+use zinder_testkit::{
+    MockMempoolSource, MockMempoolSourceControl, Nu8RegtestChain, WalletServingStoreFixture,
+};
 
 use super::canonical_follow::{
     RecordingParseableSource, follower_fixture_at_its_node_tip,
@@ -49,7 +44,6 @@ const TONIC_DEFAULT_MAX_DECODING_MESSAGE_BYTES: usize = 4 * 1_024 * 1_024;
 const LARGE_SNAPSHOT_ENTRY_COUNT: u32 = 600;
 const NINE_KIB_SCRIPT_BYTES: usize = 9 * 1_024;
 const NEAR_TWO_MIB_UNLOCK_SCRIPT_BYTES: usize = 1_950_000;
-const OVERSIZED_LOCK_SCRIPT_BYTES: usize = 1_500_000;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_query_mempool_snapshot_pages_past_four_mib_and_anchors_events() -> TestOutcome<()> {
@@ -121,94 +115,52 @@ async fn wallet_query_mempool_snapshot_serves_near_two_mib_single_entry_pages() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wallet_query_mempool_snapshot_rejects_oversized_entry_with_typed_reason() -> TestOutcome<()>
-{
-    let oversized = synthetic_source_entry(99, 32, OVERSIZED_LOCK_SCRIPT_BYTES)?;
-    with_live_wallet_grpc(vec![oversized], |mut client, _feed| async move {
-        let status = client
-            .mempool_snapshot(Request::new(MempoolSnapshotRequest {
-                max_entries: 1_024,
-                from_cursor: Vec::new(),
-            }))
-            .await
-            .err()
-            .ok_or_else(|| eyre!("an entry whose encoded response exceeds 4 MiB must fail"))?;
-        assert_unsupported_wallet_encoding_status(&status)?;
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn wallet_query_mempool_snapshot_flushes_preceding_entry_before_oversized_page_failure()
+async fn wallet_query_mempool_snapshot_serves_an_entry_exceeding_the_page_budget_as_opaque()
 -> TestOutcome<()> {
-    let (normal_entry, oversized_entry) = ordered_normal_then_oversized_entries()?;
+    let normal_entry = synthetic_source_entry(1, NINE_KIB_SCRIPT_BYTES, 25)?;
+    let oversized_bytes = Nu8RegtestChain::load()?.with_extra_post_quantum_outputs(25_000)?;
+    let transaction = decode_transaction(&oversized_bytes)?;
+    let oversized_entry = MempoolSourceEntry {
+        transaction_id: transaction.transaction_id(),
+        auth_digest: transaction.auth_digest(),
+        raw_transaction_bytes: RawTransactionBytes::new(oversized_bytes),
+        observed_at_unix_millis: UnixTimestampMillis::now(),
+    };
     let expected_normal_id = normal_entry.transaction_id;
+    let expected_opaque_id = oversized_entry.transaction_id;
+    let expected_opaque_raw_bytes = oversized_entry.raw_transaction_bytes.as_slice().to_vec();
 
     with_live_wallet_grpc(
         vec![normal_entry, oversized_entry],
         |mut client, _feed| async move {
-            let first_page = client
+            let page = client
                 .mempool_snapshot(Request::new(MempoolSnapshotRequest {
                     max_entries: 1_024,
                     from_cursor: Vec::new(),
                 }))
                 .await?
                 .into_inner();
-            assert!(
-                first_page.encoded_len() <= CANONICAL_WRITER_MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES
-            );
-            assert_eq!(first_page.entries.len(), 1);
-            assert_eq!(
-                decode_rpc_transaction_id_hex(&first_page.entries[0].transaction_id)?,
-                expected_normal_id
-            );
-            assert_ne!(first_page.next_cursor, [] as [u8; 0]);
+            assert!(page.encoded_len() <= CANONICAL_WRITER_MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES);
+            assert_eq!(page.entries.len(), 2);
 
-            let second_status = client
-                .mempool_snapshot(Request::new(MempoolSnapshotRequest {
-                    max_entries: 1_024,
-                    from_cursor: first_page.next_cursor,
-                }))
-                .await
-                .err()
-                .ok_or_else(|| eyre!("second snapshot page at oversized entry must fail"))?;
-            assert_unsupported_wallet_encoding_status(&second_status)?;
+            let [normal, opaque] = [expected_normal_id, expected_opaque_id].map(|transaction_id| {
+                page.entries.iter().find(|entry| {
+                    decode_rpc_transaction_id_hex(&entry.transaction_id)
+                        .is_ok_and(|entry_id| entry_id == transaction_id)
+                })
+            });
+            let normal = normal.ok_or_else(|| eyre!("the snapshot must serve the normal entry"))?;
+            let opaque = opaque.ok_or_else(|| eyre!("the snapshot must serve the large entry"))?;
+            assert!(normal.compact_transaction_data.is_some());
+            assert_ne!(normal.transparent_outputs, []);
+            assert!(opaque.compact_transaction_data.is_none());
+            assert_eq!(opaque.transparent_outputs, []);
+            assert_eq!(opaque.transparent_spends, []);
+            assert_eq!(opaque.raw_transaction_bytes, expected_opaque_raw_bytes);
             Ok(())
         },
     )
     .await
-}
-
-fn assert_unsupported_wallet_encoding_status(status: &tonic::Status) -> TestOutcome<()> {
-    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
-    let details = status.get_error_details();
-    let error_detail = details
-        .error_info()
-        .ok_or_else(|| eyre!("oversized mempool entry refusal must carry ErrorInfo"))?;
-    assert_eq!(error_detail.domain, ZINDER_ERROR_DOMAIN);
-    assert_eq!(
-        error_detail.reason,
-        ErrorReason::UnsupportedWalletEncoding.as_str_name()
-    );
-    Ok(())
-}
-
-fn ordered_normal_then_oversized_entries() -> TestOutcome<(MempoolSourceEntry, MempoolSourceEntry)>
-{
-    let oversized = synthetic_source_entry(99, 32, OVERSIZED_LOCK_SCRIPT_BYTES)?;
-    for sequence in 1..1_000 {
-        if sequence == 99 {
-            continue;
-        }
-        let candidate = synthetic_source_entry(sequence, NINE_KIB_SCRIPT_BYTES, 25)?;
-        if candidate.transaction_id < oversized.transaction_id {
-            return Ok((candidate, oversized));
-        }
-    }
-    Err(eyre!(
-        "failed to synthesize a normal mempool entry ordered before the oversized entry"
-    ))
 }
 
 struct SnapshotWalkSummary {

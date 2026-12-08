@@ -6,10 +6,10 @@ reports node failures. It is for operators choosing and configuring a node and
 for contributors changing the `zinder-source` crate.
 
 `zinder-source` is the only code that talks to a node. It owns the transport,
-authentication, node response types, capability discovery, and the parsing of
-block and transaction bytes with Zebra's consensus primitives. It returns
-Zinder types and typed `SourceError` values. The caller decides whether to
-retry, switch nodes, or exit. Storage code reads local stores. Light-wallet
+authentication, node response types, capability discovery, and the decoding of
+block and transaction bytes. It returns Zinder types and typed `SourceError`
+values. The caller decides whether to retry, switch nodes, or exit. Storage
+code reads local stores. Light-wallet
 handlers use `zinder-source` for the node-backed methods described in
 [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#runtime-serving-selection). See
 [ADR-0006](../adrs/0006-node-source-boundary.md).
@@ -149,6 +149,23 @@ A version 7 transaction adds facts that earlier versions lack:
 - A coinbase states its height and its lockbox deposits in its coinbase
   bundle.
 
+The `decoder_containment` integration test in `zinder-source` reads each
+workspace member's production code: its `src/` tree and `build.rs`, less the
+items compiled only for tests. It fails in four cases:
+
+- Production code outside `zinder_source::decode` names a decode type or
+  decode function from a parsing library: `zebra-chain`, `zcash_primitives`,
+  `zcash_transparent`, `orchard`, `sapling-crypto`, or Zakura's fork.
+- Production code names another item from a parsing library that the test's
+  allowlist does not list for that file with its reason, such as deriving a
+  transparent address from a script or encoding a commitment tree. An
+  allowlist entry that no file still needs also fails.
+- A crate lists `zinder-testkit` or `zinder-bench` as a normal dependency.
+  They build test blocks and benchmark forks, so they are the only crates that
+  decode outside the decode module.
+- Code outside the decode module, production or test, lists or names
+  `zakura-primitives` or `zakura-protocol`.
+
 ## Transparent address lookups
 
 The source exposes the transparent address methods below. Light-wallet
@@ -164,10 +181,14 @@ calculates confirmed balances from the verified outputs.
 | `fetch_transparent_address_utxo_page` | `getaddressutxos` | A chain-ordered prefix, including extra rows the node supplied, whether it covers every match, and the tip the node answered at |
 
 Every method takes a `TransparentAddressLookup`: 1 to 10,000 distinct
-addresses of the source's network. TEX addresses are refused, because the
-index holds the P2PKH address a TEX address encodes; Zebra refuses one and
-Zakura matches nothing for it. Zebra 7.3.0 and Zakura 1.9.1 answer
-differently, and the source gives both the same result:
+receivers of the source's network. A receiver is a P2PKH or P2SH address, or
+a post-quantum key named by its [lookup string](wallet-data-plane.md#transparent-address-data).
+The source sends each receiver's canonical text: the `Base58Check` address,
+or the lowercase lookup string that holds the post-quantum receiver alone.
+TEX addresses are refused, because the index holds the P2PKH address a TEX
+address encodes; Zebra refuses one and Zakura matches nothing for it. Zebra
+7.3.0 and Zakura 1.9.1 answer differently, and the source gives both the
+same result:
 
 - **Row limit.** One answer holds at most 100,000 rows. Zebra refuses a
   larger `getaddresstxids` answer, and a larger `getaddressutxos` answer when
@@ -218,9 +239,14 @@ differently, and the source gives both the same result:
   way.
 
 The source checks every unspent-output row the node returns, including the
-rows it drops below the start height or past a prefix. A row must name an
-address of the lookup and carry a P2PKH or P2SH script that pays that
-address, the address both nodes' indexes derive from the script. Rows must
+rows it drops below the start height or past a prefix. A row must name a
+receiver of the lookup. A row for an address must carry a P2PKH or P2SH
+script that pays that address, the address both nodes' indexes derive from
+the script. A row for a post-quantum key names its lookup string and carries
+an empty script, because a post-quantum coin has no script; Zakura indexes
+post-quantum coins this way, and Zebra 7.3.0 has none to index. Each
+`SourceTransparentUnspentOutput` returns its receiver, and `lock()` gives the
+address's script or the post-quantum lock. Rows must
 be in chain order: by height, with each transaction's outputs together and
 in increasing index order, so no outpoint repeats. Any other row is reported
 as `SourceProtocolMismatch`, as is an answer of another shape, such as a
@@ -237,6 +263,14 @@ A Zakura node in pruned storage mode with checkpoint sync stops maintaining its
 transparent indexes and refuses `getaddressbalance`, `getaddresstxids`, and
 `getaddressutxos`. The source reports that refusal, and a node without the
 methods, as `TransparentAddressIndexesUnavailable`.
+
+Both nodes answer an address they cannot parse with code -5. The source
+validates every address before it forwards a lookup, so this refusal means the
+node does not support that kind of address, such as a post-quantum lookup
+string sent to Zebra 7.1.0. The source reports it as
+`TransparentAddressUnreadableByNode`. Like `TransparentAddressIndexesUnavailable`,
+it is classed `capability_missing`, because retrying the same node cannot
+succeed.
 
 For address history, `fetch_mined_transaction_bytes` reads the serialized bytes
 and mined block from one verbose `getrawtransaction` reply. It checks the

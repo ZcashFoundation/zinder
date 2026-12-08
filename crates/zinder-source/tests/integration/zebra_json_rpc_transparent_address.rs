@@ -11,11 +11,12 @@ use zebra_chain::parameters::NetworkKind as ZebraNetworkKind;
 use zebra_chain::transparent::Address as ZebraTransparentAddress;
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, Network, TransactionId, TransparentOutPoint,
-    wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex},
+    wire::{decode_rpc_block_hash_hex, encode_post_quantum_lookup, encode_rpc_block_hash_hex},
 };
 use zinder_source::{
     CookieSource, NodeAuth, SourceError, SourceFailureClass, SourceTransparentAddressBalance,
-    TransparentAddressLookup, TransparentAddressRowLimit, ZebraJsonRpcSource,
+    TransparentAddressLookup, TransparentAddressRowLimit, TransparentReceiver, ZebraJsonRpcSource,
+    parse_transparent_receiver,
 };
 use zinder_testkit::{JsonRpcStub, JsonRpcTestServer, RpcReply, method};
 
@@ -642,14 +643,20 @@ async fn transparent_address_utxo_prefix_sends_its_bounds_and_decodes_rows() -> 
     );
     assert_eq!(utxos.len(), 2);
     let first = utxos.first().ok_or_else(|| eyre!("expected an output"))?;
-    assert_eq!(first.address, testnet_address(1));
+    assert_eq!(
+        first.receiver,
+        TransparentReceiver::Script(testnet_address(1))
+    );
     assert_eq!(
         first.outpoint,
         TransparentOutPoint::new(transaction_id(6), 0)
     );
     assert_eq!(first.value_zat, 1_004);
     assert_eq!(first.block_height, BlockHeight::new(4));
-    assert_eq!(hex::encode(&first.script_pub_key), p2pkh_script_hex());
+    assert_eq!(
+        first.receiver.script_pub_key().map(hex::encode),
+        Some(p2pkh_script_hex())
+    );
     Ok(())
 }
 
@@ -806,6 +813,64 @@ async fn transparent_address_lookups_on_a_node_without_indexes_are_capability_mi
         assert_eq!(
             error.upstream_classification(),
             SourceFailureClass::CapabilityMissing
+        );
+        assert!(error.is_node_capability_missing());
+    }
+    Ok(())
+}
+
+/// Zebra 7.1.0's answer to an address it cannot parse, here a post-quantum
+/// lookup string (`LegacyCode::InvalidAddressOrKey`).
+const NODE_UNPARSED_ADDRESS_REFUSAL: &str = "parse error: invalid Bech32 encoding";
+
+#[tokio::test]
+async fn a_post_quantum_lookup_on_a_node_that_cannot_read_it_is_capability_missing()
+-> eyre::Result<()> {
+    let refusal = || RpcReply::error_with_code(-5, NODE_UNPARSED_ADDRESS_REFUSAL);
+    let server = start_node([
+        method("getbestblockheightandhash").reply(tip_reply(10)),
+        method("getaddressbalance").reply(refusal()),
+        method("getaddresstxids").reply(refusal()),
+        method("getaddressutxos").reply(refusal()),
+    ])?;
+    let source = regtest_source(server.url())?;
+    let lookup_text = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x5a; 32]);
+    let lookup = TransparentAddressLookup::new(
+        Network::ZcashRegtest,
+        [parse_transparent_receiver(
+            &lookup_text,
+            Network::ZcashRegtest,
+        )?],
+    )?;
+
+    let errors = [
+        source
+            .fetch_transparent_address_balance(&lookup)
+            .await
+            .err(),
+        source
+            .fetch_transparent_address_transaction_ids(
+                &lookup,
+                BlockHeight::new(1),
+                BlockHeight::new(10),
+                CHAIN_BLOCK,
+            )
+            .await
+            .err(),
+        source
+            .fetch_transparent_address_utxos(&lookup, BlockHeight::new(0))
+            .await
+            .err(),
+    ];
+
+    for error in errors {
+        let error = error.ok_or_else(|| eyre!("expected an unreadable address refusal"))?;
+        assert!(
+            matches!(
+                error,
+                SourceError::TransparentAddressUnreadableByNode { .. }
+            ),
+            "unexpected error {error:?}"
         );
         assert!(error.is_node_capability_missing());
     }

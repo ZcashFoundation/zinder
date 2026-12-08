@@ -123,6 +123,19 @@ impl TransparentReceiver {
     pub const fn is_post_quantum(&self) -> bool {
         matches!(self, Self::PostQuantum(_))
     }
+
+    /// Returns true when the receiver is valid on `network`.
+    pub(crate) fn matches_network(&self, network: Network) -> bool {
+        match self {
+            Self::Script(address) => {
+                transparent_address_matches_network(address.network_kind(), network)
+            }
+            // The canonical string encodes the network it was parsed for.
+            Self::PostQuantum(lookup) => {
+                parse_post_quantum_lookup(lookup.canonical(), network).is_ok()
+            }
+        }
+    }
 }
 
 impl From<ZebraTransparentAddress> for TransparentReceiver {

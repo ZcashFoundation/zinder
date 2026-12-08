@@ -33,7 +33,6 @@ tokio-util.workspace = true
 toml.workspace = true
 tonic = { workspace = true, features = ["server", "transport"] }
 tracing.workspace = true
-zebra-chain.workspace = true
 zinder-core.workspace = true
 zinder-postgres.workspace = true
 zinder-proto.workspace = true
@@ -65,6 +64,9 @@ tokio-util.workspace = true
 tonic.workspace = true
 tonic-types.workspace = true
 zcash_primitives.workspace = true
+zebra-chain.workspace = true
 zinder-client.workspace = true
 zinder-query.workspace = true
 zinder-testkit.workspace = true
+zinder-wallet-projection.workspace = true
+zinder-wallet-rocksdb.workspace = true

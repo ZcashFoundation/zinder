@@ -74,8 +74,8 @@ pub use forwarded_read::{
 pub use grpc::{
     DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, WALLET_QUERY_FIELD_LIMITS,
     WalletEndpointMetadata, WalletQueryGrpcAdapter, address_lookup_to_lock_hash,
-    compact_blocks_in_range_header, compact_blocks_in_range_item,
-    parse_receivable_transparent_address, status_from_query_error,
+    compact_blocks_in_range_header, compact_blocks_in_range_item, parse_transparent_lock,
+    parse_transparent_lookup, status_from_query_error,
 };
 pub use ingest_control::{
     AdmittedIngestControl, IngestControlAdmissionError, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
@@ -461,7 +461,8 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// [`QueryError::TransparentOutpointCountOutOfRange`] before reading
     /// storage. `NotFound` is a proven absence from height 1 through the
     /// visible tip; a store whose history starts after a checkpoint answers a
-    /// miss with [`QueryError::CanonicalHistoryUnavailable`] instead.
+    /// miss with [`QueryError::CanonicalHistoryUnavailable`] instead. Script
+    /// and post-quantum outputs are answered alike.
     async fn transparent_outpoint_spend_status(
         &self,
         outpoints: Vec<TransparentOutPoint>,
@@ -1858,6 +1859,9 @@ mod error_reason_tests {
                 protocol: ShieldedProtocol::Sapling,
                 start_index: zinder_core::SubtreeRootIndex::new(0),
                 reason: "probe".to_owned(),
+            },
+            SourceError::TransparentAddressUnreadableByNode {
+                reason: "parse error: invalid Bech32 encoding".to_owned(),
             },
         ] {
             let error = QueryError::Node(source_error);

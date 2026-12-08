@@ -7,14 +7,10 @@
 //! every serving mode to one rule.
 
 use eyre::eyre;
-use zinder_core::{BlockHeight, StandardFee};
-
-/// The ZIP 317 marginal fee before Revision 2, in zatoshis per logical action.
-pub const ZIP_317_REVISION_1_MARGINAL_FEE_ZAT: u64 = 5_000;
-
-/// The ZIP 317 marginal fee from Revision 2
-/// ([ZIP 2009](https://zips.z.cash/zip-2009)), in zatoshis per logical action.
-pub const ZIP_317_REVISION_2_MARGINAL_FEE_ZAT: u64 = 1_000;
+use zinder_core::{
+    BlockHeight, StandardFee, ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT,
+    ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT,
+};
 
 /// How a `GetStandardFee` answer on a Regtest chain relates to the wallet
 /// schedule for ZIP 317 Revision 2.
@@ -60,9 +56,13 @@ pub fn classify_regtest_standard_fee(
     }
     let at_or_above_nu7 = next_block_height >= nu7_activation_height;
     match (at_or_above_nu7, fee.fee_zat()) {
-        (true, ZIP_317_REVISION_2_MARGINAL_FEE_ZAT)
-        | (false, ZIP_317_REVISION_1_MARGINAL_FEE_ZAT) => Ok(RegtestStandardFee::WalletSchedule),
-        (false, ZIP_317_REVISION_2_MARGINAL_FEE_ZAT) => Ok(RegtestStandardFee::Revision2BeforeNu7),
+        (true, ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT)
+        | (false, ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT) => {
+            Ok(RegtestStandardFee::WalletSchedule)
+        }
+        (false, ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT) => {
+            Ok(RegtestStandardFee::Revision2BeforeNu7)
+        }
         (_, fee_zat) => Err(eyre!(
             "GetStandardFee reported {fee_zat} zatoshis per logical action for a block at height {}; \
              NU7 activates at {}; ZIP 317 Revision 2 is 1,000 from NU7 on Regtest",

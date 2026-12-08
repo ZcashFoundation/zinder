@@ -11,7 +11,6 @@ use tokio::{
     sync::{Mutex, watch},
     time::Instant,
 };
-use zebra_chain::{serialization::ZcashDeserializeInto as _, transaction::Transaction};
 use zinder_core::{
     BlockHeight, BroadcastAccepted, BroadcastRejected, BroadcastRejectionReason, ChainEpochId,
     ConsensusBranchId, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
@@ -20,6 +19,7 @@ use zinder_core::{
 use zinder_source::{
     BroadcastNodeProbe, NodeCapability, NodeSet, NodeSetSwitch, NodeTarget, SourceError,
     SourceFailureClass, TransactionBroadcaster, ZebraJsonRpcSource,
+    decode::decode_transaction_prefix,
 };
 use zinder_store::{CanonicalActivationSchedule, CanonicalEventFence};
 
@@ -581,11 +581,10 @@ async fn submitted_transaction_id(raw_transaction: RawTransactionBytes) -> Optio
     let reservation = BroadcastReservation::current();
     tokio::task::spawn_blocking(move || {
         let _reservation = reservation;
-        raw_transaction
-            .as_slice()
-            .zcash_deserialize_into::<Transaction>()
+        // Bytes after the transaction do not prevent recovering its id.
+        decode_transaction_prefix(raw_transaction.as_slice())
             .ok()
-            .map(|transaction| TransactionId::from_bytes(transaction.hash().0))
+            .map(|transaction| transaction.transaction_id())
     })
     .await
     .ok()

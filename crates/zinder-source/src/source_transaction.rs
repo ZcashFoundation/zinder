@@ -3,7 +3,6 @@
 //! Byte-oriented entry points that decode one serialized transaction through
 //! [`crate::decode`] and return its public facts in Zinder vocabulary.
 
-use zebra_chain::transaction::Transaction as ZebraTransaction;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations};
 
 use crate::{
@@ -47,31 +46,6 @@ fn transaction_source_error(error: DecodeError) -> SourceError {
             reason: other.to_string(),
         },
     }
-}
-
-/// Builds scalar and ordered transparent facts from an already parsed
-/// transaction.
-///
-/// Canonical block preparation uses this entry point so it can share the
-/// block parser's transaction values instead of serializing and deserializing
-/// every transaction again. `serialized_size_bytes` must be the length of the
-/// bytes the parser consumed for `transaction`; the facts record it as the
-/// transaction's size. Byte-oriented callers should continue to use
-/// [`parse_transaction_public_fact_set`], which parses the bytes and checks
-/// that the parse consumes all of them.
-pub fn transaction_public_fact_set_from_parsed(
-    transaction: &ZebraTransaction,
-    serialized_size_bytes: usize,
-    mined_height: Option<BlockHeight>,
-    activations: &NetworkUpgradeActivations,
-) -> Result<TransactionPublicFactSet, SourceError> {
-    crate::decode::zebra_public_fact_set(
-        transaction,
-        serialized_size_bytes,
-        mined_height,
-        activations,
-    )
-    .map_err(transaction_source_error)
 }
 
 #[cfg(test)]

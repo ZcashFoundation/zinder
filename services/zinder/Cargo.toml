@@ -40,7 +40,6 @@ tonic-reflection.workspace = true
 tower-http = { workspace = true, features = ["cors"] }
 tower.workspace = true
 tracing.workspace = true
-zebra-chain.workspace = true
 zinder-compat-cipherscan.workspace = true
 zinder-compat-lightwalletd.workspace = true
 zinder-core.workspace = true
@@ -53,6 +52,7 @@ zinder-projector.workspace = true
 zinder-proto.workspace = true
 zinder-query.workspace = true
 zinder-runtime.workspace = true
+zinder-source.workspace = true
 zinder-store.workspace = true
 zinder-wallet-rocksdb.workspace = true
 
@@ -75,7 +75,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tonic-health.workspace = true
 tonic-types.workspace = true
-zinder-source.workspace = true
+zebra-chain.workspace = true
 zinder-testkit.workspace = true
 zinder-wallet-projection.workspace = true
 
