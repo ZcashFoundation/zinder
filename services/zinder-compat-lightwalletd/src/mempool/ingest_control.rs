@@ -2,22 +2,20 @@
 //! private `IngestControl` gRPC.
 //!
 //! The compatibility binary is colocated with `zinder-projector` and the writer's
-//! `IngestControl` endpoint. The wirings here connect on demand so a transient
-//! writer outage does not require restarting the compat process.
+//! `IngestControl` endpoint. A transient writer outage does not require
+//! restarting the compat process.
 //!
 //! ## Connection lifecycle and fan-out
 //!
-//! Each [`IngestControlMempoolSurface`] instance dials a single HTTP/2 channel
-//! to the writer the first time a method is invoked, caches it in a
-//! [`LazyZinderGrpcChannel`], and reuses it for every subsequent
-//! [`IngestControlMempoolSurface::mempool_snapshot_page`] /
+//! Each [`IngestControlMempoolSurface`] reads over the HTTP/2 channel of the
+//! [`AdmittedIngestControl`] the process admitted at startup, and reuses it
+//! for every [`IngestControlMempoolSurface::mempool_snapshot_page`] /
 //! [`IngestControlMempoolSurface::mempool_events`] call. Tonic's `Channel`
-//! handles transparent HTTP/2 reconnect, so a transient writer outage does
-//! not require restarting the compat process.
+//! handles transparent HTTP/2 reconnect.
 //!
-//! Every surface method shares the wallet ingest-control bound across the
-//! first dial and its RPC. Unary calls are bounded end to end; the event
-//! stream bounds only its establishment so a healthy stream can stay open.
+//! Every surface method bounds its RPC by the wallet ingest-control request
+//! timeout. Unary calls are bounded end to end; the event stream bounds only
+//! its establishment so a healthy stream can stay open.
 //!
 //! With N concurrent lightwalletd `GetMempoolStream` clients there are N
 //! concurrent `IngestControl` `MempoolEvents` subscriptions multiplexed over
@@ -54,10 +52,10 @@ use zinder_proto::{
     },
     wire::TransactionAbsence,
 };
-use zinder_query::{WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request};
-use zinder_runtime::{
-    AuthenticatedChannel, BearerToken, LazyZinderGrpcChannel, connect_zinder_grpc,
+use zinder_query::{
+    AdmittedIngestControl, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request,
 };
+use zinder_runtime::AuthenticatedChannel;
 use zinder_store::{
     EventStreamStartPosition, StreamCursorTokenV1, event_stream_start_message,
     mempool_entry_from_message, mempool_event_envelope_from_message,
@@ -81,70 +79,36 @@ const TIP_PUBLISHER_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 /// Mempool read surface backed by an `IngestControl` gRPC endpoint.
 #[derive(Clone)]
 pub struct IngestControlMempoolSurface {
-    endpoint: String,
-    channel: LazyZinderGrpcChannel,
+    channel: AuthenticatedChannel,
     request_timeout: Duration,
 }
 
 impl std::fmt::Debug for IngestControlMempoolSurface {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The channel shows the endpoint with its credentials redacted, so the
-        // raw `endpoint` stays out.
         formatter
             .debug_struct("IngestControlMempoolSurface")
-            .field("channel", &self.channel)
             .field("request_timeout", &self.request_timeout)
             .finish_non_exhaustive()
     }
 }
 
 impl IngestControlMempoolSurface {
-    /// Creates a mempool surface that dials the writer's `IngestControl`
-    /// endpoint on first use and caches the channel for the surface's
-    /// lifetime.
+    /// Creates a mempool surface that reads over the channel of an admitted
+    /// ingest control, whose contract revision and mempool capabilities match
+    /// this build.
     #[must_use]
-    pub fn new(endpoint: String) -> Self {
+    pub fn admitted(ingest_control: &AdmittedIngestControl) -> Self {
         Self {
-            channel: LazyZinderGrpcChannel::new(endpoint.clone(), None),
-            endpoint,
+            channel: ingest_control.channel(),
             request_timeout: WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
         }
     }
 
-    /// Wires a shared-secret bearer token onto every outbound request. The
-    /// token is attached as an `authorization: Bearer <token>` metadata
-    /// header by the underlying gRPC interceptor.
-    #[must_use]
-    pub fn with_bearer_token(mut self, bearer_token: BearerToken) -> Self {
-        self.channel = LazyZinderGrpcChannel::new(self.endpoint.clone(), Some(bearer_token));
-        self
-    }
-
-    /// Returns an `IngestControl` client backed by the surface's cached
-    /// HTTP/2 channel.
-    ///
-    /// The first calls share one dial to the writer; subsequent calls reuse
-    /// the cached [`AuthenticatedChannel`] (cheap clone, transparent HTTP/2
-    /// reconnect).
-    async fn ingest_control_client(
-        &self,
-    ) -> Result<AuthenticatedIngestControlClient, MempoolSurfaceError> {
-        let channel =
-            self.channel
-                .channel()
-                .await
-                .map_err(|error| MempoolSurfaceError::Unavailable {
-                    reason: error.to_string(),
-                })?;
-        Ok(IngestControlClient::new(channel))
+    fn ingest_control_client(&self) -> AuthenticatedIngestControlClient {
+        IngestControlClient::new(self.channel.clone())
     }
 
     /// Runs `operation` under the surface's request timeout.
-    ///
-    /// The bound covers [`Self::ingest_control_client`] as well as the RPC.
-    /// Concurrent callers share one dial, which the transport's connect
-    /// timeout bounds, so whichever bound is shorter ends a caller's wait. A
-    /// failed dial leaves nothing cached, so the next call dials again.
     async fn bounded<T>(
         &self,
         operation_name: &str,
@@ -170,7 +134,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
     ) -> Result<MempoolSnapshotPage, MempoolSurfaceError> {
         let response = self
             .bounded("snapshot", async {
-                let mut client = self.ingest_control_client().await?;
+                let mut client = self.ingest_control_client();
                 client
                     .mempool_snapshot(wallet_ingest_control_request(
                         wallet::MempoolSnapshotRequest {
@@ -252,7 +216,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
         );
         let response = self
             .bounded("event stream", async {
-                let mut client = self.ingest_control_client().await?;
+                let mut client = self.ingest_control_client();
                 client
                     .mempool_events(zinder_query::wallet_mempool_events_request(
                         wallet::MempoolEventsRequest {
@@ -275,7 +239,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
     ) -> Result<MempoolTransactionLookup, MempoolSurfaceError> {
         let rpc_outcome = self
             .bounded("transaction lookup", async {
-                let mut client = self.ingest_control_client().await?;
+                let mut client = self.ingest_control_client();
                 Ok(client
                     .mempool_transaction(wallet_ingest_control_request(MempoolTransactionRequest {
                         transaction_id: encode_rpc_transaction_id_hex(transaction_id),
@@ -455,49 +419,37 @@ impl TipChangeWatcher for WatchTipChangeWatcher {
 
 /// Spawns a task that consumes retained and live
 /// `IngestControl.VisibleChainEvents` and publishes committed event sequences
-/// to a `watch::Sender<u64>`.
+/// to a `watch::Sender<u64>` over the admitted ingest-control channel.
 ///
 /// Returns a watcher view over the same channel. Drop the
 /// [`tokio::task::JoinHandle`] to detach, or await it for symmetric
 /// shutdown.
 #[must_use = "drop the handle to detach the publisher or await it for symmetric shutdown"]
 pub fn spawn_ingest_control_tip_change_publisher(
-    endpoint: String,
-    bearer_token: Option<BearerToken>,
+    ingest_control: &AdmittedIngestControl,
     cancel: CancellationToken,
 ) -> (Arc<dyn TipChangeWatcher>, tokio::task::JoinHandle<()>) {
     let (tip_sender, tip_receiver) = watch::channel(0_u64);
     let watcher = Arc::new(WatchTipChangeWatcher::new(tip_receiver));
+    let channel = ingest_control.channel();
     let handle = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => return,
-                () = run_ingest_control_tip_change_session(endpoint.clone(), bearer_token.as_ref(), &tip_sender) => {
-                    tokio::time::sleep(TIP_PUBLISHER_RECONNECT_BACKOFF).await;
-                }
-            }
-        }
+        while cancel
+            .run_until_cancelled(async {
+                run_ingest_control_tip_change_session(channel.clone(), &tip_sender).await;
+                tokio::time::sleep(TIP_PUBLISHER_RECONNECT_BACKOFF).await;
+            })
+            .await
+            .is_some()
+        {}
     });
     (watcher, handle)
 }
 
 async fn run_ingest_control_tip_change_session(
-    endpoint: String,
-    bearer_token: Option<&BearerToken>,
+    channel: AuthenticatedChannel,
     tip_sender: &watch::Sender<u64>,
 ) {
-    let mut client = match connect_authenticated_ingest_control(&endpoint, bearer_token).await {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::debug!(
-                target: "zinder::compat_lightwalletd",
-                event = "tip_change_publisher_connect_failed",
-                error = %error,
-                "tip-change publisher could not connect to ingest-control; will retry"
-            );
-            return;
-        }
-    };
+    let mut client = IngestControlClient::new(channel);
     let response_outcome = client
         .visible_chain_events(Request::new(event_stream_start_message(
             &EventStreamStartPosition::EarliestRetained,
@@ -541,56 +493,71 @@ async fn run_ingest_control_tip_change_session(
     }
 }
 
-async fn connect_authenticated_ingest_control(
-    endpoint: &str,
-    bearer_token: Option<&BearerToken>,
-) -> Result<AuthenticatedIngestControlClient, MempoolSurfaceError> {
-    let channel = connect_zinder_grpc(endpoint, bearer_token)
-        .await
-        .map_err(|error| MempoolSurfaceError::Unavailable {
-            reason: error.to_string(),
-        })?;
-    Ok(IngestControlClient::new(channel))
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
 
     use tokio::net::TcpListener;
-    use zinder_runtime::DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT;
+    use zinder_runtime::connect_zinder_grpc;
 
     use super::*;
 
-    #[test]
-    fn debug_output_redacts_endpoint_credentials() -> Result<(), Box<dyn std::error::Error>> {
-        let surface = IngestControlMempoolSurface::new(
-            "https://reader:hunter2@ingest.internal:9100/?token=s3cret".to_owned(),
-        )
-        .with_bearer_token(<BearerToken as std::str::FromStr>::from_str(
-            "bearer-s3cret",
-        )?);
-
-        let debug = format!("{surface:?}");
-
-        assert!(
-            !debug.contains("hunter2") && !debug.contains("s3cret"),
-            "{debug}"
+    /// An admitted surface reads over the admitted channel, and a lookup of
+    /// an opaque entry reports the transaction pending with its raw bytes.
+    #[tokio::test]
+    async fn admitted_surface_reports_an_opaque_entry_pending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let control =
+            zinder_testkit::IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
+        let opaque = zinder_core::MempoolEntry::opaque(
+            TransactionId::from_bytes([0xEE; 32]),
+            None,
+            zinder_core::RawTransactionBytes::new(vec![0xFF; 16]),
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: zinder_core::UnixTimestampMillis::new(1_700_000_000_000),
+                first_seen_chain_epoch: zinder_core::ChainEpoch {
+                    id: ChainEpochId::new(7),
+                    network: zinder_core::Network::ZcashRegtest,
+                    visible_tip_height: BlockHeight::new(1),
+                    visible_tip_hash: zinder_core::BlockHash::from_bytes([0x42; 32]),
+                    settled_tip_height: BlockHeight::new(1),
+                    settled_tip_hash: zinder_core::BlockHash::from_bytes([0x42; 32]),
+                    artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
+                    tip_metadata: zinder_core::ChainTipMetadata::empty(),
+                    created_at: zinder_core::UnixTimestampMillis::new(1_700_000_000_000),
+                },
+            },
         );
-        assert!(debug.contains("ingest.internal:9100"), "{debug}");
+        control.set_mempool_entries(std::slice::from_ref(&opaque));
+        let ingest_control = AdmittedIngestControl::connect(
+            control.endpoint(),
+            None,
+            zinder_core::Network::ZcashRegtest,
+        )
+        .await?;
+        let surface = IngestControlMempoolSurface::admitted(&ingest_control);
+
+        let MempoolTransactionLookup::Pending(entry) =
+            surface.mempool_transaction(opaque.transaction_id()).await?
+        else {
+            return Err("an opaque entry must read as pending".into());
+        };
+        assert!(entry.is_opaque());
+        assert_eq!(
+            entry.raw_transaction_bytes(),
+            opaque.raw_transaction_bytes()
+        );
         Ok(())
     }
 
-    /// A writer that accepts TCP but never answers HTTP/2 must not hold a
-    /// mempool lookup past the request bound.
+    /// A writer that stops answering after admission must not hold a mempool
+    /// lookup past the request bound.
     #[tokio::test]
     async fn mempool_transaction_is_unavailable_when_the_writer_never_answers()
     -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
-        let mut surface = IngestControlMempoolSurface::new(endpoint);
+        let control = IdleIngestControl::spawn().await?;
         let request_timeout = Duration::from_millis(200);
-        surface.request_timeout = request_timeout;
+        let surface = control.surface(request_timeout).await?;
 
         let started_at = Instant::now();
         let lookup = tokio::time::timeout(
@@ -608,72 +575,68 @@ mod tests {
             elapsed >= request_timeout && elapsed < Duration::from_secs(2),
             "lookup took {elapsed:?}"
         );
-        drop(listener);
+        control.shutdown().await;
         Ok(())
     }
 
-    /// A writer that accepts TCP but never completes the TLS handshake must
-    /// fail the first dial within the transport's connect timeout.
-    #[tokio::test(start_paused = true)]
-    async fn mempool_transaction_is_unavailable_when_the_dial_stalls()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let surface =
-            IngestControlMempoolSurface::new(format!("https://{}", listener.local_addr()?));
-
-        let lookup = tokio::time::timeout(
-            DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT + Duration::from_secs(1),
-            surface.mempool_transaction(TransactionId::from_bytes([7; 32])),
-        )
-        .await?;
-
-        let Err(MempoolSurfaceError::Unavailable { reason }) = lookup else {
-            return Err(format!("stalled dial must be unavailable, got {lookup:?}").into());
-        };
-        assert!(
-            reason.contains("dial did not complete"),
-            "unexpected reason: {reason}"
-        );
-        drop(listener);
-        Ok(())
+    /// An ingest control whose mempool lookup never answers and whose event
+    /// stream stays idle, reporting when the stream's subscriber goes away.
+    struct IdleIngestControl {
+        endpoint: String,
+        events_released: tokio::sync::oneshot::Receiver<()>,
+        cancel: CancellationToken,
+        server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     }
 
-    /// Concurrent first lookups share one dial, so a stalled writer fails all
-    /// of them within one connect timeout instead of one timeout per caller.
-    #[tokio::test(start_paused = true)]
-    async fn concurrent_first_lookups_share_one_dial() -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let surface =
-            IngestControlMempoolSurface::new(format!("https://{}", listener.local_addr()?));
-        let transaction_id = TransactionId::from_bytes([7; 32]);
-
-        let started_at = tokio::time::Instant::now();
-        let (first, second, third) = tokio::join!(
-            surface.mempool_transaction(transaction_id),
-            surface.mempool_transaction(transaction_id),
-            surface.mempool_transaction(transaction_id),
-        );
-        let elapsed = started_at.elapsed();
-
-        let lookups: [_; 3] = (first, second, third).into();
-        for lookup in lookups {
-            let Err(MempoolSurfaceError::Unavailable { reason }) = lookup else {
-                return Err(format!("stalled dial must be unavailable, got {lookup:?}").into());
+    impl IdleIngestControl {
+        async fn spawn() -> Result<Self, Box<dyn std::error::Error>> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = format!("http://{}", listener.local_addr()?);
+            let (closed_sender, events_released) = tokio::sync::oneshot::channel();
+            let service = IdleIngestControlServer {
+                closed_sender: parking_lot::Mutex::new(Some(closed_sender)),
             };
-            assert!(
-                reason.contains("dial did not complete"),
-                "unexpected reason: {reason}"
-            );
+            let cancel = CancellationToken::new();
+            let shutdown_signal = cancel.clone();
+            let server = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        zinder_proto::v1::ingest::ingest_control_server::IngestControlServer::new(
+                            service,
+                        ),
+                    )
+                    .serve_with_incoming_shutdown(
+                        tokio_stream::wrappers::TcpListenerStream::new(listener),
+                        shutdown_signal.cancelled_owned(),
+                    )
+                    .await
+            });
+            Ok(Self {
+                endpoint,
+                events_released,
+                cancel,
+                server,
+            })
         }
-        assert!(
-            elapsed < DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT + Duration::from_secs(1),
-            "lookups waited {elapsed:?}, longer than one dial"
-        );
-        drop(listener);
-        Ok(())
+
+        /// A surface over a channel to this control, as admission leaves it.
+        async fn surface(
+            &self,
+            request_timeout: Duration,
+        ) -> Result<IngestControlMempoolSurface, Box<dyn std::error::Error>> {
+            Ok(IngestControlMempoolSurface {
+                channel: connect_zinder_grpc(&self.endpoint, None).await?,
+                request_timeout,
+            })
+        }
+
+        async fn shutdown(self) {
+            self.cancel.cancel();
+            let _ = self.server.await;
+        }
     }
 
-    struct IdleMempoolEventsServer {
+    struct IdleIngestControlServer {
         closed_sender: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     }
 
@@ -701,7 +664,7 @@ mod tests {
     }
 
     #[tonic::async_trait]
-    impl zinder_proto::v1::ingest::ingest_control_server::IngestControl for IdleMempoolEventsServer {
+    impl zinder_proto::v1::ingest::ingest_control_server::IngestControl for IdleIngestControlServer {
         type VisibleChainEventsStream = std::pin::Pin<
             Box<
                 dyn tokio_stream::Stream<Item = Result<wallet::ChainEventEnvelope, tonic::Status>>
@@ -749,7 +712,7 @@ mod tests {
             &self,
             _request: Request<MempoolTransactionRequest>,
         ) -> Result<tonic::Response<wallet::TransactionStatusResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented("unused in unit test"))
+            std::future::pending().await
         }
 
         async fn mempool_events(
@@ -773,29 +736,10 @@ mod tests {
     #[tokio::test]
     async fn dropping_mempool_events_stream_releases_idle_ingest_control_subscription()
     -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
-        let (closed_sender, closed_receiver) = tokio::sync::oneshot::channel();
-        let service = IdleMempoolEventsServer {
-            closed_sender: parking_lot::Mutex::new(Some(closed_sender)),
-        };
-        let server_cancel = CancellationToken::new();
-        let shutdown_signal = server_cancel.clone();
-        let server = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(
-                    zinder_proto::v1::ingest::ingest_control_server::IngestControlServer::new(
-                        service,
-                    ),
-                )
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
-                    shutdown_signal.cancelled_owned(),
-                )
-                .await
-        });
-
-        let surface = IngestControlMempoolSurface::new(endpoint);
+        let mut control = IdleIngestControl::spawn().await?;
+        let surface = control
+            .surface(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT)
+            .await?;
         let mut events = surface.mempool_events(None).await?;
         let pending_poll = tokio::time::timeout(
             Duration::from_millis(50),
@@ -807,9 +751,8 @@ mod tests {
         drop(events);
 
         let release_outcome =
-            tokio::time::timeout(Duration::from_millis(500), closed_receiver).await;
-        server_cancel.cancel();
-        let _ = server.await;
+            tokio::time::timeout(Duration::from_millis(500), &mut control.events_released).await;
+        control.shutdown().await;
         release_outcome??;
         Ok(())
     }

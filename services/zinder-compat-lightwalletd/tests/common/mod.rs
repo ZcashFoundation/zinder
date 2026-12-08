@@ -6,6 +6,22 @@ pub(crate) use canonical_control::{MutableCanonicalControl, writer_status_for_fe
 
 pub(crate) mod wallet_handshake;
 
+/// The production mempool surface over the Regtest ingest control at
+/// `endpoint`, admitted as the compatibility runtime admits it.
+pub(crate) async fn admitted_mempool_surface(
+    endpoint: &str,
+) -> eyre::Result<std::sync::Arc<zinder_compat_lightwalletd::IngestControlMempoolSurface>> {
+    let ingest_control = zinder_query::AdmittedIngestControl::connect(
+        endpoint,
+        None,
+        zinder_core::Network::ZcashRegtest,
+    )
+    .await?;
+    Ok(std::sync::Arc::new(
+        zinder_compat_lightwalletd::IngestControlMempoolSurface::admitted(&ingest_control),
+    ))
+}
+
 #[allow(
     dead_code,
     reason = "shared by integration and perf tests that serve canonical reads through light-wallet mode"

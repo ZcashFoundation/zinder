@@ -130,7 +130,8 @@ impl NodeChain {
 
     fn address_stubs(self: &Arc<Self>) -> Result<[JsonRpcStub; 2]> {
         let script = hex::encode(
-            zinder_source::parse_transparent_address(ADDRESS)?
+            ADDRESS
+                .parse::<zebra_chain::transparent::Address>()?
                 .script()
                 .as_raw_bytes(),
         );
@@ -657,7 +658,8 @@ fn catch_up_node_stubs(
     utxo_reply_notify: &Arc<Notify>,
 ) -> Result<[JsonRpcStub; 2]> {
     let script = hex::encode(
-        zinder_source::parse_transparent_address(ADDRESS)?
+        ADDRESS
+            .parse::<zebra_chain::transparent::Address>()?
             .script()
             .as_raw_bytes(),
     );

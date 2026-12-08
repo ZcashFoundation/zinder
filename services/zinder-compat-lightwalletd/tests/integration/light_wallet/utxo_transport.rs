@@ -100,7 +100,9 @@ fn block_ordered_outputs(script: &[u8]) -> impl Iterator<Item = GetAddressUtxosR
 async fn with_client(
     check: impl AsyncFnOnce(CompactTxStreamerClient<Channel>, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let script = zinder_source::parse_transparent_address(ADDRESS)?.script();
+    let script = ADDRESS
+        .parse::<zebra_chain::transparent::Address>()?
+        .script();
     let fixture = fixture(script.as_raw_bytes())?;
     with_fixture_client(fixture, async |client| {
         check(client, script.as_raw_bytes()).await

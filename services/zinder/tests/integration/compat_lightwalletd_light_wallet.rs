@@ -172,7 +172,8 @@ async fn light_wallet_profile_serves_canonical_and_forwarded_reads_from_the_bina
     let primary = writer.canonical_primary()?;
     assert_eq!(primary.raw_blob_retention(), RawBlobRetention::None);
     let script = hex::encode(
-        zinder_source::parse_transparent_address(ADDRESS)?
+        ADDRESS
+            .parse::<zebra_chain::transparent::Address>()?
             .script()
             .as_raw_bytes(),
     );

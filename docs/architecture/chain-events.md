@@ -134,7 +134,8 @@ because a settled stream never carries a reorg.
 ## Filter by transparent address
 
 `ChainEventsRequest.address_filter` takes up to 256 transparent addresses for
-the request's network. It is a hint to skip quiet blocks, not a per-address
+the request's network, each a P2PKH or P2SH address or a post-quantum lookup
+string. It is a hint to skip quiet blocks, not a per-address
 feed:
 
 - With an empty filter, the stream delivers every event.
@@ -145,8 +146,10 @@ feed:
 
 While your subscription is open, the server scans past every examined event,
 including a full page of quiet blocks. Delivered events keep their original
-cursors, so you can reconnect with a different filter. After a hint, the client still reads the address or block data it
-needs.
+cursors, so you can reconnect with a different filter. After a hint, read the
+address again through the transparent address methods. Compact blocks leave out
+post-quantum inputs and outputs, so a wallet that rebuilds address state from
+them misses post-quantum coins.
 
 ## Retention
 
