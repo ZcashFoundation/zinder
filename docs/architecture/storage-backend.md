@@ -186,9 +186,10 @@ presplit deterministically):
   `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
   stores a version 7 transaction's explicit fee, and its per-transaction
   extension `0x0002` holds that transaction's post-quantum inputs and lockbox
-  deposits. Each explicit transparent output starts with a lock-kind byte: a
-  script output then records its `scriptPubKey`, and a post-quantum output
-  records the lock's format, scheme, and 32-byte commitment. A reader rejects
+  deposits. Each explicit transparent output starts with a 4-byte output
+  index and an 8-byte value, both big-endian. The lock encoding starts with a
+  lock-kind byte, followed by either a length-prefixed `scriptPubKey` or the
+  post-quantum lock's format, scheme, and 32-byte commitment. A reader rejects
   a post-quantum output or these version 7 facts on an earlier transaction
   version. Together with
   `ZSHRNG02` `Slab 0`, `splice_compact_block_wire` yields byte-identical
