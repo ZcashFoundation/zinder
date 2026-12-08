@@ -798,7 +798,9 @@ ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232 \
 ```
 
 The script prints one line per outcome from E1 to E15, each `pass`, `fail`,
-or `not run`, and exits 1 when any outcome fails. A `documented gap` line
+or `not run`, and exits 1 when any outcome fails. A request that fails, or an
+answer the script cannot read, is a mismatch for the check that sent it, never
+an empty answer. A `documented gap` line
 follows an outcome when the chain exercises a documented limit, such as
 post-quantum parts that compact blocks leave out; it never fails the run.
 Each mismatch prints as it happens and is also written to

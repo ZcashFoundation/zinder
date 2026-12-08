@@ -142,7 +142,7 @@ readiness() {
   (
     ops_port=1 zinder_pid=12345 answer=$1
     kill() { return 0; }
-    curl() { printf '%s' "$answer"; }
+    curl() { [[ "$answer" != unanswered ]] || return 7; printf '%s' "$answer"; }
     eval "$(extract_function readiness_problem)"
     readiness_problem
   )
@@ -157,6 +157,7 @@ role='{"role":"query","state":"ready","ready":true,"required":true}'
   || fail "a role holding for an upgrade passed readiness"
 [[ "$(readiness 'not json')" == "an unreadable /readyz answer: not json" ]] \
   || fail "an unreadable /readyz answer passed readiness"
+[[ "$(readiness unanswered)" == "no /readyz answer" ]] || fail "a failed /readyz request passed readiness"
 
 # A request longer than one command-line argument may hold reaches the node.
 stub_bin="$fixture_root/bin"
@@ -192,6 +193,14 @@ sent=$(
     2>/dev/null
 ) || true
 [[ "$sent" == 2000 ]] || fail "grpc did not send a ${#long_body}-character body (sent: ${sent:-nothing})"
+
+# A comparison that cannot read its answers prints one more mismatch line, so
+# a failed or malformed answer fails its check instead of passing it. Every
+# check below compares through it.
+eval "$(extract_function compared)"
+[[ "$(compared answers jq -rn '"a mismatch"')" == "a mismatch" ]] || fail "compared changed a comparison's lines"
+[[ "$(compared answers jq -r .x <<<'not json' 2>/dev/null)" == "answers: the comparison could not read its answers" ]] \
+  || fail "compared passed a comparison that could not read its answers"
 
 # Every post-quantum output the node chain has must appear in the Explorer
 # answer; one the answer omits is a mismatch.
@@ -733,7 +742,7 @@ displaced_blocks() {
     }
     # The populated archive answers two pages of one entry each.
     explorer() {
-      [[ "$1" == DisplacedBlockHistory ]] || return 1
+      [[ "$1" == DisplacedBlockHistory && "$mode" != failing ]] || return 1
       local cursor entries="[]" next="" more=false
       cursor=$(jq -r '.cursor // ""' <<<"$2")
       if [[ "$mode" == populated ]]; then
@@ -763,6 +772,8 @@ displaced_blocks() {
 [[ "$(displaced_blocks empty)" == "E15 2" ]] || fail "E15 did not pass an empty archive: $(displaced_blocks empty)"
 grep -q '^displaced block a5 at 5: ExplorerQuery.DisplacedBlockHistory ' <<<"$(displaced_blocks populated 1)" \
   || fail "E15 accepted an archived coinbase that differs from the node's"
+[[ "$(displaced_blocks failing)" == "mismatch E15 ExplorerQuery.DisplacedBlockHistory failed; see grpc-errors.log
+E15 2" ]] || fail "E15 did not report an archive read that failed: $(displaced_blocks failing)"
 
 # Records every outcome a check reports, one line each.
 record_outcomes() {
@@ -829,20 +840,40 @@ passed E2" ]] || fail "E2 rejected versions 4, 5, 6, and 7: $(e2_outcome populat
 grep -q '^mismatch E2 the chain does not hold versions 4 before NU8, 5, 6, and 7 after NU8' <<<"$(e2_outcome empty)" \
   || fail "E2 passed a chain without the versions it compares: $(e2_outcome empty)"
 
+# A block range or block detail read that fails is a mismatch for each block
+# it leaves out, and the failed range read is reported as such.
+unread_chain=$(
+  work="$fixture_root/unread-chain"
+  mkdir -p "$work"
+  printf '{"height":1,"hash":"h1","raw_b64":"r1","txs":[{"txid":"t1"}]}\n' >"$work/chain.jsonl"
+  wallet() { return 1; }
+  explorer() { return 1; }
+  record_outcomes
+  for function in in_batches wallet_range wallet_block_range compare_chain; do
+    eval "$(extract_function "$function")"
+  done
+  compare_chain E2 "$work/chain.jsonl"
+)
+[[ "$unread_chain" == "mismatch E2 WalletQuery.FullBlocksInRange from 1 to 1 failed; see grpc-errors.log
+tally E2 2
+height 1: WalletQuery.FullBlocksInRange omitted the block
+height 1: ExplorerQuery.BlockDetail failed" ]] || fail "E2 did not report block reads that failed: $unread_chain"
+
 # The mined compact surfaces are read from WalletQuery.CompactBlocksInRange
 # and CompactTxStreamer.GetBlockRange as grpcurl prints them, and E11 compares
 # them with the node chain: a script spend with post-quantum and Ironwood
 # parts passes, and a chain with no transaction after NU8 fails only the
 # check that some transaction holds both.
 e11_outcome() {
+  local mode=$1
   (
-    work="$fixture_root/e11-$1"
+    work="$fixture_root/e11-$mode"
     mkdir -p "$work"
     activation=2
     snapshot="$work/chain.jsonl"
     all_pools='["TRANSPARENT"]'
     script='{"n": 0, "value": 3, "script": "76a9", "address": "tmA", "script_b64": "dqk="}'
-    if [[ "$1" == populated ]]; then
+    if [[ "$mode" != empty ]]; then
       snapshot_block 2 h2 "[{\"txid_b64\": \"Yw==\", \"version\": 7, \"vout\": [$script]},
         {\"txid_b64\": \"dA==\", \"version\": 7, \"vin\": [{\"txid\": \"70\", \"vout\": 1, \"txid_b64\": \"cA==\"}],
          \"vout\": [$script], \"pqvout\": [{\"n\": 1, \"value\": 5}], \"ironwood\": 2}]" >"$snapshot"
@@ -850,7 +881,7 @@ e11_outcome() {
       : >"$snapshot"
     fi
     wallet_range() {
-      [[ "$1" == CompactBlocksInRange ]] || return 1
+      [[ "$1" == CompactBlocksInRange && "$mode" != failing ]] || return 1
       echo '{"header": {"chainEpoch": {}}}'
       [[ -s "$snapshot" ]] || return 0
       jq -c '{item: {height, blockHash: .hash, previousBlockHash: "p", time: 1, chainMetadata: {},
@@ -862,7 +893,7 @@ e11_outcome() {
         "$snapshot"
     }
     lightwalletd() {
-      [[ "$1" == GetBlockRange ]] || return 1
+      [[ "$1" == GetBlockRange && "$mode" != failing ]] || return 1
       [[ -s "$snapshot" ]] || return 0
       jq -c '{protoVersion: 1, height: (.height | tostring), hash: .hash_b64, prevHash: "", time: 1, header: "",
         vtx: [.txs[] | {index: (.index | tostring), txid: .txid_b64, fee: 0, spends: [], outputs: [], actions: [],
@@ -883,6 +914,12 @@ passed E11" ]] || fail "E11 rejected compact blocks that match the node: $(e11_o
 [[ "$(e11_outcome empty)" == "tally E11 0
 mismatch E11 no transaction after NU8 holds both post-quantum parts and Ironwood actions" ]] \
   || fail "E11 did not report a chain without post-quantum and Ironwood parts: $(e11_outcome empty)"
+for surface in WalletQuery.CompactBlocksInRange CompactTxStreamer.GetBlockRange; do
+  for id in E7 E11; do
+    grep -qx "mismatch $id $surface from 2 to 2 failed; see grpc-errors.log" <<<"$(e11_outcome failing)" \
+      || fail "$id did not report a $surface read that failed: $(e11_outcome failing)"
+  done
+done
 
 # Checks over transactions the node chain does not hold count nothing and
 # report nothing, so their outcome depends only on the checks that do run.
@@ -939,6 +976,8 @@ for service in WalletQuery ExplorerQuery IngestControl; do
     || grep -q "^$service does not advertise" <<<"$no_server_info" \
     || fail "E12 accepted a $service without capabilities: $no_server_info"
 done
+grep -qx 'WalletQuery.ServerInfo failed' <<<"$no_server_info" \
+  || fail "E12 did not report a WalletQuery.ServerInfo read that failed: $no_server_info"
 
 # The checks below share one node chain after NU8 activates at 2: block 2
 # pays its coinbase to tmC and a script output to tmA and a post-quantum
@@ -1007,7 +1046,9 @@ for preimage in sys.argv[1:]:
 # paged method, then the spend status of each post-quantum outpoint. MODE
 # `populated` serves the chain above, `empty` an address history with
 # nothing in it, and `first-page` the chain above with an Explorer activity
-# read that ends after its first page.
+# read that ends after its first page. `node-fails` and `zinder-fails` fail
+# every node or WalletQuery read, and `malformed` serves an unspent output
+# value that is not a number.
 address_checkpoint() {
   local mode=$1
   (
@@ -1039,6 +1080,7 @@ address_checkpoint() {
     node_tip() { echo "3 h3"; }
     snapshot_node_chain() { cp "$chain" "$1"; }
     rpc() {
+      [[ "$mode" != node-fails ]] || return 1
       jq -c --arg method "$1" --argjson params "$2" '.[$params[0].addresses[0]] as $t
         | if $method == "getaddressbalance" then {balance: $t.balance, received: $t.received}
           elif $method == "getaddressutxos" then [$t.utxos[] | {address: $t.record.address, txid,
@@ -1050,7 +1092,8 @@ address_checkpoint() {
     lock_fields='if .kind == "post_quantum" then {postQuantum: .lock, scriptPubKey: ""}
       else {scriptPubKey: .script_b64, postQuantum: null} end'
     wallet() {
-      jq -c --arg method "$1" --argjson view "$view" --slurpfile truth "$work/truth.json" "
+      [[ "$mode" != zinder-fails ]] || return 1
+      jq -c --arg method "$1" --arg mode "$mode" --argjson view "$view" --slurpfile truth "$work/truth.json" "
         def lock_fields: $lock_fields;"'
         $truth[0] as $by_address
         | if $method == "TransparentAddressBalances" then .addresses[0] as $s
@@ -1058,7 +1101,8 @@ address_checkpoint() {
             | {chainView: $view, confirmedZat: (.balance | tostring)}
           elif $method == "TransparentAddressUnspentOutputs" then $by_address[.address.address] as $t
             | {header: $view}, ($t.utxos[] | {item: ({outpoint: {transactionId: .txid, outputIndex: .index},
-                valueZat: (.value | tostring), blockHeight: .height, blockHash: .hash,
+                valueZat: (if $mode == "malformed" then "x" else .value | tostring end),
+                blockHeight: .height, blockHash: .hash,
                 lockHash: $t.record.lock_hash} + ($t.record | lock_fields))})
           elif $method == "TransparentAddressTxIdsInRange" then $by_address[.address.address] as $t
             | ((.from_cursor // "0") | tonumber) as $k
@@ -1133,6 +1177,16 @@ tally E4 0
 tally E4 0" ]] || fail "an address checkpoint rejected empty address histories: $(address_checkpoint empty)"
 [[ "$(address_checkpoint first-page | grep -c ': ExplorerQuery.TransparentAddressActivity entries ')" == 3 ]] \
   || fail "an address checkpoint compared only the first Explorer activity page: $(address_checkpoint first-page)"
+node_fails=$(address_checkpoint node-fails 2>/dev/null)
+[[ "$(grep -c '^mismatch E5 final .*: a node address read failed, so its checks did not run$' <<<"$node_fails")" == 3 ]] \
+  || fail "an address checkpoint passed node address reads that failed: $node_fails"
+zinder_fails=$(address_checkpoint zinder-fails)
+[[ "$(grep -c '^mismatch E5 final .*: a read failed after 0s: {}$' <<<"$zinder_fails")" == 3 ]] \
+  || fail "an address checkpoint passed WalletQuery address reads that failed: $zinder_fails"
+grep -q '^a1:1: WalletQuery.TransparentOutpointSpendStatus {"notAtNodeTip":null}, node: spent' <<<"$zinder_fails" \
+  || fail "an address checkpoint passed a spend status read that failed: $zinder_fails"
+grep -qx 'final tmA: the comparison could not read its answers' <<<"$(address_checkpoint malformed 2>/dev/null)" \
+  || fail "an address checkpoint passed an answer it could not read: $(address_checkpoint malformed 2>/dev/null)"
 
 # E4 compares each mined transaction with post-quantum parts as WalletQuery and
 # ExplorerQuery serve it: here the funding and the spend of a post-quantum coin.
@@ -1166,10 +1220,38 @@ e4_populated=$(
 [[ "$e4_populated" == "tally E4 12
 passed E4" ]] || fail "E4 rejected a post-quantum funding and spend served as the node holds them: $e4_populated"
 
+# A transaction read that fails leaves nothing to compare, which fails E4 for
+# each transaction instead of passing it.
+e4_unread=$(
+  work="$fixture_root/e4-unread"
+  mkdir -p "$work"
+  snapshot="$work/chain.jsonl"
+  address_chain "$snapshot"
+  jq -c '.height as $h | .txs[] | select(.version == 7) | . + {height: $h}' "$snapshot" \
+    >"$work/v7-transactions.jsonl"
+  wallet() { return 1; }
+  explorer() { return 1; }
+  record_outcomes
+  for function in read_transactions check_e4 check_e4_spent_values; do
+    eval "$(extract_function "$function")"
+  done
+  jq -r .txid "$work/v7-transactions.jsonl" | read_transactions "$work/transaction-reads.json"
+  check_e4
+  check_e4_spent_values
+)
+[[ "$e4_unread" == "tally E4 12
+a1: WalletQuery.Transaction does not report it mined
+a1: ExplorerQuery.TransactionDetail failed
+b1: WalletQuery.Transaction does not report it mined
+b1: ExplorerQuery.TransactionDetail failed
+mismatch E4 ExplorerQuery.TransactionDetail resolves the spent value of none of 1 post-quantum inputs" ]] \
+  || fail "E4 did not report transaction reads that failed: $e4_unread"
+
 # E6 finds the post-quantum coins that blocks from FROM on spend, and checks
 # WalletQuery's status of each against the node: spent by its original
 # spender on the original branch, unspent again on the replacement branch.
-# REPORTED is the status WalletQuery reports.
+# REPORTED is the status WalletQuery reports, or `failing` for a read that
+# fails.
 reorganized_outcome() {
   local from=$1 want=$2 reported=${3:-$2}
   (
@@ -1182,7 +1264,7 @@ reorganized_outcome() {
     snapshot_node_chain() { address_chain "$1"; }
     node_tip() { echo "3 h3"; }
     wallet() {
-      [[ "$1" == TransparentOutpointSpendStatus ]] || return 1
+      [[ "$1" == TransparentOutpointSpendStatus && "$reported" != failing ]] || return 1
       jq -c --arg reported "$reported" '{chainView: {chainEpoch: {visibleTip: {height: 3, hash: "h3"}}},
         entries: [.outpoints[] | if $reported == "unspent" then {unspent: {}} else {spentBy: {
           spendingTransactionId: "b1", inputIndex: 0, block: {height: 3, blockHash: "h3"},
@@ -1207,6 +1289,20 @@ done
 grep -q '^deep a1:1: WalletQuery.TransparentOutpointSpendStatus .*node: unspent again' \
   <<<"$(reorganized_outcome 3 unspent spent)" \
   || fail "E6 accepted a coin still spent after the replacement branch: $(reorganized_outcome 3 unspent spent)"
+for want in spent unspent; do
+  grep -q '^deep a1:1: WalletQuery.TransparentOutpointSpendStatus {"notAtNodeTip":null}' \
+    <<<"$(reorganized_outcome 3 "$want" failing)" \
+    || fail "E6 passed a spend status read that failed: $(reorganized_outcome 3 "$want" failing)"
+done
+if (
+  work="$fixture_root/e6-unread" activation=2
+  mkdir -p "$work"
+  snapshot_node_chain() { return 1; }
+  eval "$(extract_function reorganized_spends)"
+  reorganized_spends 3 >/dev/null
+); then
+  fail "reorganized_spends reported spends from a node chain read that failed"
+fi
 
 # E8, E7, and E11 compare each pending version 7 transaction as every mempool
 # surface lists it, including the fee the node reports for it.
@@ -1248,6 +1344,48 @@ pending_surfaces=$(
 tally E7 6
 tally E11 1" ]] || fail "the mempool checks rejected a pending transaction every surface serves: $pending_surfaces"
 
+# A mempool surface read that fails is an E8 mismatch, not an empty mempool.
+pending_unread=$(
+  work="$fixture_root/pending-unread"
+  mkdir -p "$work"
+  all_pools='["TRANSPARENT"]'
+  wallet() { return 1; }
+  explorer() { return 1; }
+  lightwalletd() { return 1; }
+  record_outcomes
+  for function in pages read_mempool_surfaces check_mempool_surfaces; do
+    eval "$(extract_function "$function")"
+  done
+  check_mempool_surfaces "$work/node-mempool.json"
+)
+[[ "$pending_unread" == "mismatch E8 a mempool surface read failed while the resubmitted transactions were pending" ]] \
+  || fail "the mempool checks passed mempool reads that failed: $pending_unread"
+
+# After the next block mines the resubmitted transactions, each must be in the
+# node's block and reported mined there by WalletQuery.Transaction. MODE
+# `failing` fails every WalletQuery read, and `unmined` stands for a node block
+# read that failed.
+mined_again() {
+  local mode=$1
+  (
+    work="$fixture_root/mined-again-$mode"
+    mkdir -p "$work"
+    printf '{"txid":"a1"}\n{"txid":"b1"}\n' >"$work/resubmitted.jsonl"
+    wallet() {
+      [[ "$1" == Transaction && "$mode" != failing ]] || return 1
+      echo '{"location": {"mined": {"location": {"blockHeight": 5, "blockHash": "h5"}}}}'
+    }
+    eval "$(extract_function mined_again_mismatches)"
+    mined_again_mismatches 5 h5 "$([[ "$mode" == unmined ]] || echo '["c5", "a1", "b1"]')"
+  )
+}
+[[ -z "$(mined_again populated)" ]] || fail "E8 rejected transactions mined as the node holds them: $(mined_again populated)"
+[[ "$(mined_again failing)" == "a1: WalletQuery.Transaction failed after mining
+b1: WalletQuery.Transaction failed after mining" ]] \
+  || fail "E8 passed WalletQuery.Transaction reads that failed: $(mined_again failing)"
+[[ "$(mined_again unmined)" == "a1: the node did not mine it into block 5
+b1: the node did not mine it into block 5" ]] || fail "E8 passed a node block read that failed: $(mined_again unmined)"
+
 # E11 expects every lightwalletd address method to refuse a post-quantum
 # lookup string; one that answers, even with nothing, fails.
 refusal_outcome() {
@@ -1258,6 +1396,7 @@ refusal_outcome() {
     cp "$collected" "$work/addresses.jsonl"
     compat_port=1 postgres_active=""
     lightwalletd_at() {
+      [[ "$refusal" != unanswered ]] || { echo >&2 "Failed to dial target host"; return 1; }
       [[ "$refusal" == Unimplemented ]] || return 0
       printf 'ERROR:\n  Code: Unimplemented\n  Message: post-quantum lookup strings are not served\n' >&2
       return 66
@@ -1272,6 +1411,8 @@ refusal_outcome() {
   || fail "E11 did not accept six refusals: $(refusal_outcome Unimplemented)"
 [[ "$(refusal_outcome OK | grep -c '^mismatch E11 RocksDB Get.* turegtest1.*: status OK, expected Unimplemented$')" == 6 ]] \
   || fail "E11 accepted lightwalletd answers for a post-quantum lookup string: $(refusal_outcome OK)"
+[[ "$(refusal_outcome unanswered | grep -c '^mismatch E11 RocksDB Get.* turegtest1.*: status , expected Unimplemented$')" \
+  == 6 ]] || fail "E11 accepted lightwalletd calls that got no answer: $(refusal_outcome unanswered)"
 
 # E13 expects ExplorerQuery.Search to name each compared address as one
 # transparent address with its lock hash.
@@ -1282,7 +1423,8 @@ search_outcome() {
     mkdir -p "$work"
     if [[ "$answers" == none ]]; then : >"$work/addresses.jsonl"; else cp "$collected" "$work/addresses.jsonl"; fi
     explorer() {
-      [[ "$1" == Search ]] || return 1
+      [[ "$1" == Search && "$answers" != failing ]] || return 1
+      [[ "$answers" != malformed ]] || { echo 'not json'; return; }
       [[ "$answers" == populated ]] || { echo '{"candidates": []}'; return; }
       jq -c --arg q "$(jq -r .query <<<"$2")" 'select(.address == $q) | {candidates: [{transparentAddress: {
         canonicalForm: .address, lockHash: .lock_hash, isP2pkh: (.kind == "script"),
@@ -1298,11 +1440,19 @@ search_outcome() {
 [[ "$(search_outcome none)" == "tally E13 0" ]] || fail "E13 reported a run without addresses: $(search_outcome none)"
 [[ "$(search_outcome empty | grep -c 'ExplorerQuery.Search transparent_address candidates \[\], expected')" == 3 ]] \
   || fail "E13 accepted search answers without candidates: $(search_outcome empty)"
+for answers in failing malformed; do
+  [[ "$(search_outcome "$answers" 2>/dev/null | grep -c ': ExplorerQuery.Search failed; see grpc-errors.log$')" == 3 ]] \
+    || fail "E13 passed $answers search reads: $(search_outcome "$answers" 2>/dev/null)"
+done
 
 # E14 compares the Cipherscan rich list, read page by page, and the transparent
 # supply breakdown with the node's balances. Without a wallet endpoint that
 # serves chain value pools, the breakdown is a documented gap and only the
-# rich list is compared.
+# rich list is compared. MODE `populated` and `empty` answer every read;
+# `rich-list-fails` fails the second rich-list page, `rich-list-malformed`
+# answers the documented gap and a rich list that is not a page,
+# `breakdown-unreadable` answers the breakdown with an HTML error page, and
+# `node-fails` fails the node's balance reads.
 supply_outcome() {
   local mode=$1
   (
@@ -1310,39 +1460,53 @@ supply_outcome() {
     mkdir -p "$work"
     timeout_secs=0
     chain="$work/chain.jsonl"
-    if [[ "$mode" == populated ]]; then
+    node_pool=15
+    if [[ "$mode" == empty || "$mode" == rich-list-malformed ]]; then
+      snapshot_block 2 h2 '[{"txid": "c2"}]' >"$chain"
+      node_pool=0
+    else
       address_chain "$chain"
       snapshot_block 4 h4 '[{"txid": "c4", "vout": [{"n": 0, "value": 6, "script": "a914", "address": "t2B"}]}]' \
         >>"$chain"
-    else
-      snapshot_block 2 h2 '[{"txid": "c2"}]' >"$chain"
     fi
     rpc() {
       case "$1" in
         getblockcount) echo 4 ;;
         getblockchaininfo)
-          jq -nc --argjson pool "$([[ "$mode" == populated ]] && echo 15 || echo 0)" \
+          jq -nc --argjson pool "$node_pool" \
             '{valuePools: [{id: "sprout", chainValueZat: 0}, {id: "transparent", chainValueZat: $pool}]}' ;;
-        getaddressbalance) jq -c '{balance: ({tmA: 4, t2B: 6}[.[0].addresses[0]] // 0)}' <<<"$2" ;;
+        getaddressbalance)
+          [[ "$mode" != node-fails ]] || return 1
+          jq -c '{balance: ({tmA: 4, t2B: 6}[.[0].addresses[0]] // 0)}' <<<"$2" ;;
         *) return 1 ;;
       esac
     }
+    # Cipherscan answers an HTTP error with a body, which the script's curl
+    # prints before it fails.
     cipherscan() {
       case "$mode $1" in
-        "populated /api/supply/transparent-breakdown")
+        "empty /api/supply/transparent-breakdown" | "rich-list-malformed /api/supply/transparent-breakdown")
+          echo '{"code": "upstream_error", "error": "no endpoint serves wallet.read.chain_value_pools_at_tip_v1"}'
+          return 22 ;;
+        "breakdown-unreadable /api/supply/transparent-breakdown")
+          echo '<html>502 Bad Gateway</html>'
+          return 22 ;;
+        *" /api/supply/transparent-breakdown")
           echo '{"coverage": {"rankingHeight": 4, "valuePoolHeight": 4}, "addressTypes": [
             {"type": "P2PKH", "addressCount": 1, "totalBalance": 0.00000004},
             {"type": "P2SH", "addressCount": 1, "totalBalance": 0.00000006},
             {"type": "PostQuantum", "addressCount": 0, "totalBalance": 0}],
             "transparentTotal": 0.00000015, "indexedStandardTotal": 0.0000001,
             "unattributedTransparent": 0.00000005}' ;;
-        "empty /api/supply/transparent-breakdown")
-          echo '{"code": "upstream_error", "error": "no endpoint serves wallet.read.chain_value_pools_at_tip_v1"}' ;;
-        "populated /api/rich-list?limit=500&offset=0")
-          echo '{"addresses": [{"address": "t2B", "balance": 0.00000006}], "pagination": {"hasNext": true}}' ;;
-        "populated /api/rich-list?limit=500&offset=500")
-          echo '{"addresses": [{"address": "tmA", "balance": 0.00000004}], "pagination": {"hasNext": false}}' ;;
         "empty /api/rich-list?limit=500&offset=0") echo '{"addresses": [], "pagination": {"hasNext": false}}' ;;
+        "rich-list-malformed /api/rich-list?limit=500&offset=0") echo '{"error": "not ready"}' ;;
+        "rich-list-fails /api/rich-list?limit=500&offset=500")
+          echo '{"error": "internal"}'
+          return 22 ;;
+        *" /api/rich-list?limit=500&offset=0")
+          echo '{"addresses": [{"address": "t2B", "balance": 0.00000006}], "pagination": {"hasNext": true}}' ;;
+        *" /api/rich-list?limit=500&offset=500")
+          echo '{"addresses": [{"address": "tmA", "balance": 0.00000004}], "pagination": {"hasNext": false}}' ;;
         *) return 1 ;;
       esac
     }
@@ -1360,21 +1524,43 @@ supply_outcome() {
   )
 }
 [[ "$(supply_outcome populated)" == "passed E14
-tally E14 10" ]] || fail "E14 rejected a supply that matches the node: $(supply_outcome populated)"
+tally E14 5
+tally E14 6" ]] || fail "E14 rejected a supply that matches the node: $(supply_outcome populated)"
 [[ "$(supply_outcome empty)" == "gap E14
-tally E14 2" ]] || fail "E14 did not compare an empty rich list beside the documented gap: $(supply_outcome empty)"
+tally E14 3" ]] || fail "E14 did not compare an empty rich list beside the documented gap: $(supply_outcome empty)"
+[[ "$(supply_outcome rich-list-fails)" == "passed E14
+tally E14 5
+tmA: /api/rich-list leaves it out, node getaddressbalance 4
+/api/rich-list offset 500 failed: {\"error\": \"internal\"}
+tally E14 6" ]] || fail "E14 passed a rich-list page that failed: $(supply_outcome rich-list-fails)"
+[[ "$(supply_outcome rich-list-malformed)" == "gap E14
+tally E14 3
+/api/rich-list offset 0 answered something other than a page: {\"error\": \"not ready\"}" ]] \
+  || fail "E14 passed a rich-list answer that is not a page: $(supply_outcome rich-list-malformed)"
+[[ "$(supply_outcome breakdown-unreadable 2>/dev/null)" == "mismatch E14 /api/supply/transparent-breakdown did not answer at the node tip 4: <html>502 Bad Gateway</html>
+tally E14 5
+tally E14 6
+/api/supply/transparent-breakdown: the comparison could not read its answers" ]] \
+  || fail "E14 passed a breakdown it could not read: $(supply_outcome breakdown-unreadable 2>/dev/null)"
+[[ "$(supply_outcome node-fails 2>/dev/null)" \
+  == "mismatch E14 the node's address balances could not be read, so the supply checks did not run" ]] \
+  || fail "E14 passed node balance reads that failed: $(supply_outcome node-fails 2>/dev/null)"
 
 # Zinder must serve the node's network upgrade schedule; an empty schedule
-# aborts the run.
+# aborts the run, and so does a schedule read that fails on either side, even
+# when both fail alike.
 schedule_outcome() {
   local served=$1
   (
+    work="$fixture_root/schedule-$served"
+    mkdir -p "$work"
     rpc() {
+      [[ "$served" != unanswered ]] || return 1
       echo '{"upgrades": {"5ba81b19": {"name": "Overwinter", "activationheight": 1, "status": "active"},
         "42e13092": {"name": "NU8", "activationheight": 2, "status": "active"}}}'
     }
     wallet() {
-      [[ "$1" == NetworkUpgradeActivations ]] || return 1
+      [[ "$1" == NetworkUpgradeActivations && "$served" != zinder-fails && "$served" != unanswered ]] || return 1
       if [[ "$served" == populated ]]; then
         jq -nc --argjson nu8 $((16#42e13092)) --argjson overwinter $((16#5ba81b19)) '{activations: [
           {name: "NU8", consensusBranchId: $nu8, activationHeight: 2},
@@ -1392,6 +1578,10 @@ grep -q '^Zinder and the node agree on the upgrade schedule: \[{"name":"Overwint
   || fail "the schedule check rejected a matching schedule: $(schedule_outcome populated)"
 grep -q '^abort: Zinder serves upgrade schedule \[\] but the node reports' <<<"$(schedule_outcome empty || true)" \
   || fail "the schedule check accepted an empty schedule: $(schedule_outcome empty || true)"
+[[ "$(schedule_outcome zinder-fails || true)" == "abort: WalletQuery.NetworkUpgradeActivations failed; see grpc-errors.log" ]] \
+  || fail "the schedule check accepted a schedule read that failed: $(schedule_outcome zinder-fails || true)"
+[[ "$(schedule_outcome unanswered || true)" == "abort: the node's upgrade schedule could not be read" ]] \
+  || fail "the schedule check accepted two schedule reads that failed: $(schedule_outcome unanswered || true)"
 
 # Zinder reaches a tip only when WalletQuery, CompactTxStreamer, and
 # ExplorerQuery all serve it and ExplorerQuery serves nothing above it.

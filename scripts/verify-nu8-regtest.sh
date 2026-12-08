@@ -320,7 +320,8 @@ ingest_control() {
   grpc "$ingest_port" "$proto" zinder/v1/ingest/ingest.proto "zinder.v1.ingest.IngestControl/$1" "$2" \
     "authorization: Bearer $ingest_control_token"
 }
-cipherscan() { curl -sS --max-time 60 "http://127.0.0.1:$cipherscan_port$1"; }
+# An HTTP error status fails the request, and its body still prints.
+cipherscan() { curl -sS --fail-with-body --max-time 60 "http://127.0.0.1:$cipherscan_port$1"; }
 # lightwalletd PORT METHOD BODY
 lightwalletd_at() {
   grpc "$1" "$proto/compat/lightwalletd" service.proto "cash.z.wallet.sdk.rpc.CompactTxStreamer/$2" "$3"
@@ -375,7 +376,16 @@ tally() {
     mismatch "$id" "$line"
     count=$((count + 1))
   done <<<"$lines"
-  passed "$id" $((total - count))
+  (( count >= total )) || passed "$id" $((total - count))
+}
+# compared CONTEXT COMMAND [ARG...] prints the mismatch lines that COMMAND
+# prints, and one more when COMMAND fails. A comparison that cannot read its
+# answers, such as jq given a failed or malformed one, then fails its check
+# instead of printing nothing and passing it.
+compared() {
+  local context=$1
+  shift
+  "$@" || echo "$context: the comparison could not read its answers"
 }
 note() { notes[$1]="${notes[$1]:+${notes[$1]}; }$2"; }
 # Records behavior the documentation states as a known limit. It never fails.
@@ -633,14 +643,17 @@ compare_chain() {
   to=$(jq -s 'map(.height) | max' "$snapshot")
   wallet_range FullBlocksInRange "$from" "$to" 2>>"$work/grpc-errors.log" \
     | jq -c 'select(.fullBlock != null) | .fullBlock
-      | {height, hash: .blockHash, parent: .parentBlockHash, raw: .payloadBytes}' >"$work/full-blocks.jsonl" || true
+      | {height, hash: .blockHash, parent: .parentBlockHash, raw: .payloadBytes}' >"$work/full-blocks.jsonl" \
+    || mismatch "$id" "WalletQuery.FullBlocksInRange from $from to $to failed; see grpc-errors.log"
   for ((height = from; height <= to; height++)); do
     explorer BlockDetail "{\"block_height\":$height}" \
       | jq -c --argjson h "$height" '{height: $h, hash: .summary.blockHash, txids: .transactionIds}' \
       || jq -nc --argjson h "$height" '{height: $h, error: true}'
   done >"$work/explorer-blocks.jsonl" 2>>"$work/grpc-errors.log"
-  lines=$(jq -rn --slurpfile node "$snapshot" --slurpfile full "$work/full-blocks.jsonl" \
-    --slurpfile detail "$work/explorer-blocks.jsonl" --argjson from "$from" '
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "blocks $from to $to" jq -rn --slurpfile node "$snapshot" \
+    --slurpfile full "$work/full-blocks.jsonl" --slurpfile detail "$work/explorer-blocks.jsonl" \
+    --argjson from "$from" '
     INDEX($full[]; .height) as $f | INDEX($detail[]; .height) as $d | INDEX($node[]; .height) as $n
     | $node[] | select(.height >= $from) | .height as $h | ($h | tostring) as $k | [.txs[].txid] as $ids
     | (if $f[$k] == null then "height \($h): WalletQuery.FullBlocksInRange omitted the block"
@@ -682,9 +695,10 @@ check_activation_schedule() {
     def hex2int: ascii_downcase | explode
       | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end));
     [.upgrades | to_entries[] | {name: .value.name, branch: (.key | hex2int), height: .value.activationheight}]
-    | sort_by(.height, .name)')
-  zinder=$(wallet NetworkUpgradeActivations '{}' | jq -c '
-    [.activations[] | {name, branch: .consensusBranchId, height: .activationHeight}] | sort_by(.height, .name)')
+    | sort_by(.height, .name)') && [[ -n "$node" ]] || abort "the node's upgrade schedule could not be read"
+  zinder=$(wallet NetworkUpgradeActivations '{}' 2>>"$work/grpc-errors.log" | jq -c '
+    [.activations[] | {name, branch: .consensusBranchId, height: .activationHeight}] | sort_by(.height, .name)') \
+    && [[ -n "$zinder" ]] || abort "WalletQuery.NetworkUpgradeActivations failed; see grpc-errors.log"
   if [[ "$node" != "$zinder" ]]; then
     abort "Zinder serves upgrade schedule $zinder but the node reports $node"
   fi
@@ -733,7 +747,7 @@ collect_addresses() {
 refresh_node_view() {
   local dir=$1
   mkdir -p "$dir"
-  snapshot_node_chain "$dir/chain.jsonl" "$activation"
+  snapshot_node_chain "$dir/chain.jsonl" "$activation" || return 1
   jq -n --slurpfile below "$work/node-blocks-below.jsonl" --slurpfile above "$dir/chain.jsonl" '
     {heights: ([$below[], $above[]] | map({key: (.height | tostring), value: .hash}) | from_entries),
      txs: ([$below[] | .height as $h | .hash as $b | .tx | to_entries[]
@@ -922,13 +936,16 @@ check_addresses() {
   dir="$work/checkpoints/$label"
   read -r tip hash <<<"$(node_tip)"
   tip_json=$(jq -nc --argjson h "$tip" --arg b "$hash" '{height: $h, hash: $b}')
-  refresh_node_view "$dir"
+  refresh_node_view "$dir" || mismatch "$id" "$label: the node chain from $activation to $tip could not be read"
   [[ -z "$postgres_active" ]] || wait_for_postgres_tip "$id" "$tip" "$hash" || true
   : >"$dir/addresses.jsonl"
   while read -r record; do
     address=$(jq -r .address <<<"$record")
     kind=$(jq -r .kind <<<"$record")
-    node_address "$address" "$activation" "$tip" >"$dir/node.json"
+    if ! node_address "$address" "$activation" "$tip" >"$dir/node.json"; then
+      mismatch "$id" "$label $address: a node address read failed, so its checks did not run"
+      continue
+    fi
     deadline=$((SECONDS + timeout_secs))
     while :; do
       zinder_address "$record" "$tip" >"$dir/zinder.json" 2>>"$work/grpc-errors.log" \
@@ -949,7 +966,8 @@ check_addresses() {
       mismatch "$id" "$label $address: $stale after ${timeout_secs}s: $(head -c 2000 "$dir/zinder.json")"
       continue
     fi
-    lines=$(jq -r --slurpfile n "$dir/node.json" --slurpfile z "$dir/zinder.json" --slurpfile i "$dir/index.json" \
+    lines=$(compared "$label $address" jq -r --slurpfile n "$dir/node.json" --slurpfile z "$dir/zinder.json" \
+      --slurpfile i "$dir/index.json" \
       "\$n[0] as \$node | \$z[0] as \$zinder | \$i[0] as \$index | $compare_address_program" <<<"$record")
     tally "$id" 6 "$lines"
     count=$((count + 1))
@@ -968,7 +986,8 @@ check_addresses() {
         mismatch "$target" "$label $composition $address: a CompactTxStreamer address read failed; see grpc-errors.log"
         continue
       fi
-      lines=$(jq -r --slurpfile n "$dir/node.json" --slurpfile l "$dir/lwd.json" --slurpfile maps "$dir/map.json" \
+      lines=$(compared "$label $composition $address" jq -r --slurpfile n "$dir/node.json" \
+        --slurpfile l "$dir/lwd.json" --slurpfile maps "$dir/map.json" \
         --slurpfile i "$dir/index.json" --arg label "$label $composition" \
         "\$n[0] as \$node | \$l[0] as \$lwd | \$maps[0] as \$m | \$i[0] as \$index | $compare_lightwalletd_program" \
         <<<"$record")
@@ -1005,18 +1024,20 @@ check_spend_status() {
         status: (if ($mined | index($t)) == null then "not_found"
                  elif ($unspent | index($k)) != null then "unspent" else "spent" end),
         spender: $spends[$k]}]' >"$expected"
-  lines=$(jq -r '.[] | select((.status == "spent") != (.spender != null))
+  lines=$(compared "$label node spend statuses" jq -r '.[] | select((.status == "spent") != (.spender != null))
     | "\(.key): node getaddressutxos says \(.status), but its chain \(if .spender then "spends it in \(.spender.txid)" else "holds no input that spends it" end)"' \
     "$expected")
   tally "$id" "$(jq 'length' "$expected")" "$lines"
   outpoint_spend_statuses "$expected" >"$dir/spend-answers.json"
-  lines=$(spend_status_mismatches "$expected" "$dir/spend-answers.json")
+  lines=$(compared "$label WalletQuery.TransparentOutpointSpendStatus" \
+    spend_status_mismatches "$expected" "$dir/spend-answers.json")
   tally "$id" "$(jq 'length' "$expected")" "$lines"
   # Explorer detail of every mined transaction with post-quantum outputs.
   for txid in $(jq -r '.[] | select(.status != "not_found") | .txid' "$expected" | sort -u); do
     post_quantum_detail "$txid"
   done >"$dir/details.jsonl"
-  lines=$(post_quantum_detail_mismatches "$expected" "$dir/details.jsonl")
+  lines=$(compared "$label ExplorerQuery.TransactionDetail" \
+    post_quantum_detail_mismatches "$expected" "$dir/details.jsonl")
   total=$(jq '[.[] | select(.status != "not_found")] | length' "$expected")
   tally "$id" "$total" "$lines"
   jq -c '.[]' "$expected" >"$dir/spend-status.jsonl"
@@ -1166,8 +1187,9 @@ check_e4() {
   local lines total
   total=$(jq -s '[.[] | select((.pqvin | length) + (.pqvout | length) > 0)] | length * 6' \
     "$work/v7-transactions.jsonl")
-  lines=$(jq -rn --slurpfile txs "$work/v7-transactions.jsonl" --slurpfile reads "$work/transaction-reads.json" \
-    --slurpfile chain "$snapshot" '
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "mined post-quantum transactions" jq -rn --slurpfile txs "$work/v7-transactions.jsonl" \
+    --slurpfile reads "$work/transaction-reads.json" --slurpfile chain "$snapshot" '
     $reads[0] as $r
     | ([$chain[].txs[] | .txid as $t | .pqvout[] | {key: "\($t):\(.n)", value: .value}] | from_entries) as $values
     | $txs[] | select((.pqvin | length) + (.pqvout | length) > 0) | . as $tx
@@ -1226,21 +1248,28 @@ check_e4_spent_values() {
   note E4 "$resolved of $inputs post-quantum input values resolved"
 }
 
-# Reads the mined compact surfaces from the activation to the tip.
+# Reads the mined compact surfaces from the activation to the tip. A read that
+# fails is a mismatch under E7 and E11, which compare them.
 collect_compact_blocks() {
-  local tip=$1
-  wallet_range CompactBlocksInRange "$activation" "$tip" \
+  local tip=$1 id
+  wallet_range CompactBlocksInRange "$activation" "$tip" 2>>"$work/grpc-errors.log" \
     | jq -c 'select(.item != null) | .item as $b | $b.transactions[]
       | {txid_b64: .transactionId, height: $b.height, fee: .data.feeZat,
          vin: [.data.transparentInputs[] | {txid_b64: .previousTransactionId, vout: .previousOutputIndex}],
          vout: [.data.transparentOutputs[] | {value: (.valueZat | tonumber), script_b64: .scriptPubKey}],
-         ironwood: (.data.ironwoodActions | length)}' >"$work/native-compact.jsonl"
+         ironwood: (.data.ironwoodActions | length)}' >"$work/native-compact.jsonl" \
+    || for id in E7 E11; do
+      mismatch "$id" "WalletQuery.CompactBlocksInRange from $activation to $tip failed; see grpc-errors.log"
+    done
   lightwalletd GetBlockRange "{\"start\":{\"height\":$activation},\"end\":{\"height\":$tip},
-      \"poolTypes\":$all_pools}" \
+      \"poolTypes\":$all_pools}" 2>>"$work/grpc-errors.log" \
     | jq -c '(.height | tonumber) as $h | .vtx[] | {txid_b64: .txid, height: $h, fee,
         vin: [.vin[] | {txid_b64: .prevoutTxid, vout: .prevoutIndex}],
         vout: [.vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}],
-        ironwood: (.ironwoodActions | length)}' >"$work/lightwalletd-compact.jsonl"
+        ironwood: (.ironwoodActions | length)}' >"$work/lightwalletd-compact.jsonl" \
+    || for id in E7 E11; do
+      mismatch "$id" "CompactTxStreamer.GetBlockRange from $activation to $tip failed; see grpc-errors.log"
+    done
 }
 
 # Definitions the fee checks share: `zat` reads an optional uint64 string, and
@@ -1260,8 +1289,10 @@ fee_definitions='
 check_e7_mined() {
   local lines total
   total=$(jq -s '[.[] | select(.version == 7 and .index > 0)] | length * 4' "$work/v7-transactions.jsonl")
-  lines=$(jq -rn --slurpfile txs "$work/v7-transactions.jsonl" --slurpfile reads "$work/transaction-reads.json" \
-    --slurpfile native "$work/native-compact.jsonl" --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "mined version 7 fees" jq -rn --slurpfile txs "$work/v7-transactions.jsonl" \
+    --slurpfile reads "$work/transaction-reads.json" --slurpfile native "$work/native-compact.jsonl" \
+    --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
     "$fee_definitions"'
     INDEX($native[]; .txid_b64) as $n | INDEX($lwd[]; .txid_b64) as $l | $reads[0] as $r
     | $txs[] | select(.version == 7 and .index > 0)
@@ -1293,7 +1324,9 @@ check_e7_mined() {
 check_e11() {
   local lines total both
   total=$(jq -s --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] | length * 5' "$snapshot")
-  lines=$(jq -rn --slurpfile node "$snapshot" --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "mined compact blocks" jq -rn --slurpfile node "$snapshot" \
+    --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
     --slurpfile native "$work/native-compact.jsonl" --argjson a "$activation" '
     INDEX($lwd[]; .txid_b64) as $l | INDEX($native[]; .txid_b64) as $n
     | $node[] | select(.height >= $a) | .txs[] | ($l[.txid_b64] // null) as $z | ($n[.txid_b64] // null) as $w
@@ -1443,7 +1476,8 @@ check_mempool_surfaces() {
     INDEX($snap[0].entries[]; .transactionId) as $s | INDEX($activity[0].entries[]; .transactionId) as $e
     | INDEX($lwd[0][]; .txid) as $l | $reads[0] as $r | $txs[] | select(.version == 7)'
   # E8: served decoded, with the node's bytes, from every mempool surface.
-  lines=$(jq -rn "${inputs[@]}" "$prelude"'
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "pending version 7 transactions" jq -rn "${inputs[@]}" "$prelude"'
     | (if $s[.txid] == null then "\(.txid): WalletQuery.MempoolSnapshot does not list it"
        elif $s[.txid].compactTransactionData == null then "\(.txid): WalletQuery.MempoolSnapshot entry is opaque"
        elif $s[.txid].rawTransactionBytes != .hex_b64 then "\(.txid): WalletQuery.MempoolSnapshot bytes differ from the node"
@@ -1465,7 +1499,8 @@ check_mempool_surfaces() {
   tally E8 $((total * 5)) "$lines"
   # E7: the pending fee equals the fee `getrawmempool true` reports, which
   # equals the fee the mined copy stated.
-  lines=$(jq -rn "${inputs[@]}" --slurpfile mempool "$mempool" "$prelude"'
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "pending version 7 fees" jq -rn "${inputs[@]}" --slurpfile mempool "$mempool" "$prelude"'
     | ($mempool[0][.txid].fee // null | if . == null then null else (. * 100000000 | round) end) as $fee
     | ($fee | compact_fee) as $compact_fee
     | (if $fee == null then "\(.txid): node getrawmempool reports no fee"
@@ -1487,7 +1522,8 @@ check_mempool_surfaces() {
   tally E7 $((total * 5 + listed)) "$lines"
   note E7 "pending version 7 transactions: $total at five surfaces, $listed of them also listed by GetMempoolTx; every pending fee surface serves the stated fee"
   # E11: the pending CompactTx carries only the script outputs.
-  lines=$(jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "pending CompactTx outputs" jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
     | ([$l[.txid_b64].vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
     | if $vout != [.vout[] | {value, script_b64}] then
         "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout | length) and pqvout \(.pqvout | length)"
@@ -1517,11 +1553,30 @@ e8_replacement_height() {
   fi
 }
 
+# Prints one line for each resubmitted transaction that the node's block TIP,
+# with hash HASH and the transaction IDs in the JSON array MINED, does not hold,
+# or that WalletQuery.Transaction does not report mined there. A read that
+# fails is such a line.
+mined_again_mismatches() {
+  local tip=$1 hash=$2 mined=$3 txid
+  while read -r txid; do
+    if ! jq -e --arg t "$txid" 'index($t)' <<<"$mined" >/dev/null 2>&1; then
+      echo "$txid: the node did not mine it into block $tip"
+      continue
+    fi
+    wallet Transaction "{\"transaction_id\":\"$txid\"}" 2>&1 | jq -r --arg t "$txid" --arg h "$hash" \
+      --argjson height "$tip" '(.location.mined.location // null) as $m
+      | if $m == null or $m.blockHeight != $height or $m.blockHash != $h then
+          "\($t): WalletQuery.Transaction location \(.location // .), node mined it at \($height) \($h)"
+        else empty end' 2>/dev/null || echo "$txid: WalletQuery.Transaction failed after mining"
+  done < <(jq -r .txid "$work/resubmitted.jsonl")
+}
+
 # E8: the newest blocks holding non-coinbase version 7 transactions are
 # replaced by empty blocks, their transactions are resubmitted and served from
 # the mempool, and they leave the mempool when the next block mines them.
 check_e8() {
-  local tip hash height block_hash pending mempool mined lines txid
+  local tip hash height block_hash pending mempool mined lines
   read -r tip hash <<<"$(node_tip)"
   if ! height=$(e8_replacement_height "$tip"); then
     mismatch E8 "the node chain from NU8 to $tip could not be read"
@@ -1532,7 +1587,8 @@ check_e8() {
     return
   fi
   block_hash=$(block_hash_at "$height")
-  snapshot_node_chain "$work/e8-blocks.jsonl" "$height" "$tip"
+  snapshot_node_chain "$work/e8-blocks.jsonl" "$height" "$tip" \
+    || { mismatch E8 "the node blocks $height to $tip could not be read"; return; }
   jq -c '.height as $h | .txs[1:][] | . + {height: $h}' "$work/e8-blocks.jsonl" >"$work/resubmitted.jsonl"
   echo "replacing blocks $height to $tip with $((tip - height + 1)) new blocks and resubmitting their $(jq -s length "$work/resubmitted.jsonl") transactions"
   invalidate "$block_hash"
@@ -1564,17 +1620,7 @@ check_e8() {
   passed E8
   if wait_for_mempool absent "$work/resubmitted.jsonl"; then passed E8; else
     mismatch E8 "a mempool surface still lists a mined transaction after ${timeout_secs}s"; fi
-  lines=$(while read -r txid; do
-    if ! jq -e --arg t "$txid" 'index($t)' <<<"$mined" >/dev/null; then
-      echo "$txid: the node did not mine it into block $tip"
-      continue
-    fi
-    wallet Transaction "{\"transaction_id\":\"$txid\"}" 2>&1 | jq -r --arg t "$txid" --arg h "$hash" \
-      --argjson height "$tip" '(.location.mined.location // null) as $m
-      | if $m == null or $m.blockHeight != $height or $m.blockHash != $h then
-          "\($t): WalletQuery.Transaction location \(.location // .), node mined it at \($height) \($h)"
-        else empty end' 2>/dev/null || echo "$txid: WalletQuery.Transaction failed after mining"
-  done < <(jq -r .txid "$work/resubmitted.jsonl"))
+  lines=$(mined_again_mismatches "$tip" "$hash" "$mined")
   tally E8 "$(jq -s length "$work/resubmitted.jsonl")" "$lines"
   [[ -z "$postgres_active" ]] || wait_for_postgres_tip E8 "$tip" "$hash" || true
   check_addresses E5 e8-mined
@@ -1593,7 +1639,7 @@ check_e8() {
 # that a block below FROM created, with the input that spends each.
 reorganized_spends() {
   local from=$1
-  snapshot_node_chain "$work/reorg-range.jsonl" "$activation"
+  snapshot_node_chain "$work/reorg-range.jsonl" "$activation" || return 1
   jq -sc --argjson f "$from" '
     [.[] | select(.height < $f) | .txs[].txid] as $older
     | [.[] | select(.height >= $f) | .height as $h | .hash as $b | .txs[] | .txid as $t | .pqvin | to_entries[]
@@ -1613,7 +1659,8 @@ check_reorganized_spends() {
   jq -sc '[.[] | select(.record.kind == "post_quantum") | .node.utxos[] | "\(.txid):\(.index)"]' \
     "$last_checkpoint/addresses.jsonl" >"$work/reorg-unspent.json"
   outpoint_spend_statuses "$spends" >"$work/reorg-answers.json"
-  lines=$(jq -rn --slurpfile s "$spends" --slurpfile z "$work/reorg-answers.json" \
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "$label reorganized spends" jq -rn --slurpfile s "$spends" --slurpfile z "$work/reorg-answers.json" \
     --slurpfile u "$work/reorg-unspent.json" --arg want "$want" --arg label "$label" '
     $s[0] as $s | $u[0] as $u | range(0; $s | length) as $i | $s[$i] as $e | ($z[0][$i] // {}) as $g
     | (($u | index($e.key)) != null) as $node_unspent
@@ -1640,7 +1687,10 @@ reorg_round() {
   height=$((tip - depth + 1))
   original=$(block_hash_at "$height")
   spends="$work/reorg-$label-spends.json"
-  reorganized_spends "$height" >"$spends"
+  if ! reorganized_spends "$height" >"$spends"; then
+    mismatch E6 "$label: the node chain from $activation could not be read, so no spend is checked"
+    echo '[]' >"$spends"
+  fi
   echo "$label reorg: replacing blocks $height to $tip with $((depth + 1)) new blocks;" \
     "it reorganizes out the spend of $(jq -c 'map(.key)' "$spends")"
   if [[ "$label" == deep && "$(jq length "$spends")" == 0 ]]; then
@@ -1650,7 +1700,8 @@ reorg_round() {
   rpc generate "[$((depth + 1))]" >/dev/null
   follow_node E6 "$label, on the replacement branch"
   check_ready E6 "$label, on the replacement branch"
-  snapshot_node_chain "$work/node-$label-replacement.jsonl" $((height - 1))
+  snapshot_node_chain "$work/node-$label-replacement.jsonl" $((height - 1)) \
+    || mismatch E6 "$label: the node chain on the replacement branch could not be read"
   compare_chain E6 "$work/node-$label-replacement.jsonl"
   check_addresses E6 "$label-replacement"
   check_reorganized_spends "$label, on the replacement branch" unspent "$spends"
@@ -1664,7 +1715,8 @@ reorg_round() {
     || mismatch E6 "$label: the node returned to $now $now_hash, not the original tip $tip $tip_hash"
   follow_node E6 "$label, back on the shorter original branch"
   check_ready E6 "$label, back on the original branch"
-  snapshot_node_chain "$work/node-$label-original.jsonl" $((height - 1))
+  snapshot_node_chain "$work/node-$label-original.jsonl" $((height - 1)) \
+    || mismatch E6 "$label: the node chain on the original branch could not be read"
   compare_chain E6 "$work/node-$label-original.jsonl"
   check_addresses E6 "$label-original"
   check_reorganized_spends "$label, back on the original branch" spent "$spends"
@@ -1694,7 +1746,7 @@ check_e6() {
   done
   [[ -n "$deep" ]] || deep=3
   reorg_round deep "$deep"
-  snapshot_node_chain "$work/node-chain-final.jsonl"
+  snapshot_node_chain "$work/node-chain-final.jsonl" || mismatch E6 "the final node chain could not be read"
   compare_chain E6 "$work/node-chain-final.jsonl"
   note E6 "reorgs of 1 and $deep blocks, each to a longer branch and back to a shorter one, with every address compared at each of the six steps; $reorganized_spend_count post-quantum coins unspent again while their spend was reorganized out and spent again on the original branch"
 }
@@ -1715,7 +1767,8 @@ check_capabilities() {
     ingest_control ServerInfo '{}' | jq -c '{service: "IngestControl", info: .serverInfo}' \
       || echo '{"service":"IngestControl"}'
   } >"$work/server-info.jsonl" 2>>"$work/grpc-errors.log"
-  lines=$(jq -rn --slurpfile infos "$work/server-info.jsonl" '
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared ServerInfo jq -rn --slurpfile infos "$work/server-info.jsonl" '
     {WalletQuery: {
        current: ["wallet.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2",
          "wallet.snapshot.mempool_v4", "wallet.events.mempool_v3"],
@@ -1751,17 +1804,19 @@ check_search() {
   local record answer lines
   : >"$work/search.jsonl"
   while read -r record; do
-    answer=$(explorer Search "$(jq -c '{query: .address}' <<<"$record")" 2>>"$work/grpc-errors.log") \
-      || answer='{}'
+    answer=$(explorer Search "$(jq -c '{query: .address}' <<<"$record")" 2>>"$work/grpc-errors.log" \
+      | jq -c .) && [[ -n "$answer" ]] || answer='{"failed": true}'
     jq -c --argjson r "$record" '{record: $r, answer: .}' <<<"$answer" >>"$work/search.jsonl"
   done <"$work/addresses.jsonl"
-  lines=$(jq -r '.record as $r
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared ExplorerQuery.Search jq -r '.record as $r
     | [(.answer.candidates // [])[] | .transparentAddress // empty
        | {canonicalForm, lockHash, isP2pkh, postQuantum}] as $got
     | [{canonicalForm: $r.address, lockHash: $r.lock_hash,
         isP2pkh: ($r.kind == "script" and ($r.address | startswith("tm"))),
         postQuantum: (if $r.kind == "post_quantum" then $r.lock else null end)}] as $want
-    | if $got != $want then
+    | if .answer.failed then "\($r.address): ExplorerQuery.Search failed; see grpc-errors.log"
+      elif $got != $want then
         "\($r.address): ExplorerQuery.Search transparent_address candidates \($got), expected \($want)"
       else empty end' "$work/search.jsonl")
   tally E13 "$(jq -s length "$work/search.jsonl")" "$lines"
@@ -1770,7 +1825,8 @@ check_search() {
 
 # Writes every address the node chain CHAIN pays to FILE, one JSON line each,
 # with its type and the node's getaddressbalance balance: script addresses and
-# post-quantum keys of format 0 by their lookup string.
+# post-quantum keys of format 0 by their lookup string. It fails when a balance
+# read fails.
 node_paid_addresses() {
   local chain=$1 out=$2 keys address balance
   keys=$(jq -r '.txs[].pqvout[] | select(.format == 0) | "\(.scheme) \(.commitment)"' "$chain" | sort -u)
@@ -1779,7 +1835,7 @@ node_paid_addresses() {
     [[ -z "$keys" ]] || python3 -I -c "$pq_lookup_program" turegtest <<<"$keys"
   } | while read -r address; do
     balance=$(rpc getaddressbalance "$(jq -nc --arg a "$address" '[{addresses: [$a]}]')" | jq .balance) \
-      || balance=null
+      && [[ -n "$balance" ]] || return 1
     jq -nc --arg a "$address" --argjson b "$balance" '{address: $a, balance: $b,
       type: (if ($a | startswith("turegtest1")) then "PostQuantum"
              elif ($a | startswith("t2")) then "P2SH" else "P2PKH" end)}'
@@ -1795,7 +1851,7 @@ cipherscan_supply_definitions='
 '
 
 # The jq program that compares the Cipherscan rich-list pages ($pages) with the
-# node's balances ($node). One check per funded address, then two.
+# node's balances ($node). One check per funded address, then three.
 # shellcheck disable=SC2016 # a jq program, not a shell expansion
 compare_rich_list_program="$cipherscan_supply_definitions"'
   funded as $funded
@@ -1809,7 +1865,8 @@ compare_rich_list_program="$cipherscan_supply_definitions"'
     ([$ranked[] | select(.address | IN($funded[].address) | not)]
       | if length > 0 then "/api/rich-list ranks \(.), which the node reports no balance for" else empty end),
     ([$pages[] | (.unavailable // [])[]]
-      | if length > 0 then "/api/rich-list reports unavailable fields: \(.)" else empty end)
+      | if length > 0 then "/api/rich-list reports unavailable fields: \(.)" else empty end),
+    ([$pages[] | .failed // empty] | if length > 0 then "/api/rich-list \(join("; "))" else empty end)
 '
 
 # The jq program that compares the Cipherscan transparent supply breakdown
@@ -1839,14 +1896,23 @@ compare_breakdown_program="$cipherscan_supply_definitions"'
        else empty end)
 '
 
-# Writes every Cipherscan rich-list page to FILE, one JSON line each.
+# Writes every Cipherscan rich-list page to FILE, one JSON line each. A read
+# that fails or answers something other than a page ends the list with a
+# {failed} line, which the comparison reports.
 fetch_rich_list() {
   local out=$1 offset=0 page
   : >"$out"
   while :; do
-    page=$(cipherscan "/api/rich-list?limit=500&offset=$offset" 2>>"$work/cipherscan/errors.log") || page='{}'
-    jq -c . <<<"$page" >>"$out" 2>/dev/null || echo '{}' >>"$out"
-    jq -e '.pagination.hasNext == true' <<<"$page" >/dev/null 2>&1 || break
+    if ! page=$(cipherscan "/api/rich-list?limit=500&offset=$offset" 2>>"$work/cipherscan/errors.log"); then
+      jq -nc --arg p "offset $offset failed: $(head -c 300 <<<"$page")" '{failed: $p}' >>"$out"
+      return
+    fi
+    if ! jq -ce 'select(type == "object" and (.addresses | type) == "array")' <<<"$page" >>"$out" 2>/dev/null; then
+      jq -nc --arg p "offset $offset answered something other than a page: $(head -c 300 <<<"$page")" \
+        '{failed: $p}' >>"$out"
+      return
+    fi
+    jq -e '.pagination.hasNext == true' <<<"$page" >/dev/null || break
     offset=$((offset + 500))
   done
 }
@@ -1887,7 +1953,10 @@ check_cipherscan_supply() {
   local chain=$1 dir="$work/cipherscan" tip pool deadline lines funded
   mkdir -p "$dir"
   tip=$(rpc getblockcount)
-  node_paid_addresses "$chain" "$dir/node-balances.jsonl"
+  if ! node_paid_addresses "$chain" "$dir/node-balances.jsonl"; then
+    mismatch E14 "the node's address balances could not be read, so the supply checks did not run"
+    return
+  fi
   funded=$(jq -s '[.[] | select(.balance > 0)] | length' "$dir/node-balances.jsonl")
   pool=$(rpc getblockchaininfo | jq '[.valuePools[] | select(.id == "transparent")][0].chainValueZat')
   deadline=$((SECONDS + timeout_secs))
@@ -1895,23 +1964,23 @@ check_cipherscan_supply() {
     documented_gap E14 "/api/supply/transparent-breakdown answers 502 because no wallet endpoint in this composition serves wallet.read.chain_value_pools_at_tip_v1"
     while :; do
       fetch_rich_list "$dir/rich-list.jsonl"
-      lines=$(rich_list_mismatches "$dir")
+      lines=$(compared /api/rich-list rich_list_mismatches "$dir")
       if [[ -z "$lines" ]] || (( SECONDS >= deadline )); then break; fi
       sleep 1
     done
-    tally E14 $((funded + 2)) "$lines"
+    tally E14 $((funded + 3)) "$lines"
   else
     if jq -e --argjson t "$tip" '.coverage.rankingHeight == $t' "$dir/breakdown.json" >/dev/null 2>&1; then
       passed E14
     else
       mismatch E14 "/api/supply/transparent-breakdown did not answer at the node tip $tip: $(head -c 500 "$dir/breakdown.json")"
     fi
-    jq -e . "$dir/breakdown.json" >/dev/null 2>&1 || echo '{}' >"$dir/breakdown.json"
     fetch_rich_list "$dir/rich-list.jsonl"
-    lines=$(rich_list_mismatches "$dir"
-      jq -rn --slurpfile node "$dir/node-balances.jsonl" --slurpfile b "$dir/breakdown.json" \
-        --argjson pool "$pool" "$compare_breakdown_program")
-    tally E14 $((funded + 8)) "$lines"
+    lines=$(compared /api/rich-list rich_list_mismatches "$dir")
+    tally E14 $((funded + 3)) "$lines"
+    lines=$(compared /api/supply/transparent-breakdown jq -rn --slurpfile node "$dir/node-balances.jsonl" \
+      --slurpfile b "$dir/breakdown.json" --argjson pool "$pool" "$compare_breakdown_program")
+    tally E14 6 "$lines"
   fi
   note E14 "$(jq -sr '[.[] | select(.balance > 0)] | "\(length) funded addresses at the tip, \([.[] | select(.type == "PostQuantum")] | length) of them post-quantum holding \([.[] | select(.type == "PostQuantum") | .balance] | add // 0) zat"' "$dir/node-balances.jsonl"); node transparent pool $pool zat"
 }
@@ -1962,7 +2031,8 @@ check_displaced_blocks() {
     mismatch E15 "ExplorerQuery.DisplacedBlockHistory failed; see grpc-errors.log"
   fi
   count=$(jq -s length "$work/displaced.jsonl")
-  lines=$(jq -rn --slurpfile seen "$work/node-blocks-seen.jsonl" --slurpfile final "$final" \
+  lines=$(compared ExplorerQuery.DisplacedBlockHistory jq -rn --slurpfile seen "$work/node-blocks-seen.jsonl" \
+    --slurpfile final "$final" \
     --slurpfile archived "$work/displaced.jsonl" --slurpfile infos "$work/server-info.jsonl" \
     "$compare_displaced_program")
   tally E15 $((2 * count + 2)) "$lines"
@@ -1982,7 +2052,7 @@ activation=$(jq -r '[.upgrades[] | select(.name == "NU8")][0].activationheight /
 read -r start_tip start_hash <<<"$(node_tip)"
 echo "NU8 activates at $activation; node tip $start_tip $start_hash"
 snapshot="$work/node-chain.jsonl"
-snapshot_node_chain "$snapshot"
+snapshot_node_chain "$snapshot" || abort "the node chain could not be read"
 check_e1
 collect_addresses
 # Blocks below NU8 never change during the run; index them once.
