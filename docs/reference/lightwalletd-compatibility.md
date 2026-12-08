@@ -574,8 +574,10 @@ The compatibility integration test holds a quiet stream open for 40 seconds. It 
 With PostgreSQL, opening a snapshot for `GetMempoolTx` or `GetMempoolStream` can
 wait for an active writer to certify the visible tip within the
 [certification window](#gettransaction). If the window expires before
-certification, the reader returns `UNAVAILABLE`. It also refuses reads with an expired writer lease,
-an expired snapshot continuation, or an uncertified reorg tip.
+certification, the reader returns `UNAVAILABLE`. After a reorg, the reader
+requires certification at the replacement tip before serving its mempool.
+The reader also refuses reads with an expired writer lease or an expired
+snapshot continuation.
 
 ### `GetMempoolTx`
 

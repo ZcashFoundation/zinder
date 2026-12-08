@@ -13,7 +13,7 @@ use zinder_store::{
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
-use crate::encoding::{EVENT_KIND_REVERTED, i64_to_u64, slice_to_array32, u64_to_i64};
+use crate::encoding::{i64_to_u64, slice_to_array32, u64_to_i64};
 use crate::reader::store_generation_sql;
 use crate::schema::validate_schema_name;
 
@@ -296,7 +296,7 @@ impl PostgresMempoolReader {
                  AND event.event_sequence = state.latest_sequence AND state.latest_sequence > 0
              UNION ALL
              SELECT pending.transaction_id, pending.entry_bytes,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
              FROM state CROSS JOIN LATERAL (
                  SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx
                  WHERE state.alive AND state.network = $3 AND state.certified
@@ -714,7 +714,6 @@ struct LiveMempoolState {
     visible_epoch_id: ChainEpochId,
     snapshot_epoch: u64,
     certified: bool,
-    tip_reverted: bool,
     latest_sequence: u64,
     oldest_retained_sequence: u64,
     age_ms: u64,
@@ -735,8 +734,6 @@ impl LiveMempoolState {
         }
         if self.certified {
             Ok(())
-        } else if self.tip_reverted {
-            Err(PostgresStoreError::MempoolUnavailable)
         } else {
             Err(PostgresStoreError::MempoolTipCertificationPending)
         }
@@ -779,12 +776,6 @@ fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
                 s.visible_epoch_id, m.snapshot_epoch, \
                 COALESCE(m.certified_tip_height = s.visible_tip_height \
                     AND m.certified_tip_hash = s.visible_tip_hash, FALSE) AS certified, \
-                CASE WHEN (m.certified_tip_height, m.certified_tip_hash) \
-                               IS DISTINCT FROM (s.visible_tip_height, s.visible_tip_hash) \
-                     THEN EXISTS (SELECT 1 FROM {schema}.chain_event chain \
-                                  WHERE chain.event_sequence = s.visible_event_sequence \
-                                    AND chain.event_kind = {EVENT_KIND_REVERTED}) \
-                     ELSE FALSE END AS tip_reverted, \
                 LEAST({wait_ms}, GREATEST(0, {wait_ms} - 1000 * EXTRACT(EPOCH FROM (clock_timestamp() \
                     - GREATEST(m.certification_lost_at, s.visible_tip_published_at)))))::INT8 AS tip_wait_remaining_ms \
          FROM {schema}.store_metadata s \
@@ -859,7 +850,6 @@ fn decode_live_mempool_state(
             "snapshot_epoch",
         )?,
         certified: row.get(offset + 7),
-        tip_reverted: row.get(offset + 8),
         latest_sequence,
         oldest_retained_sequence,
         age_ms,
