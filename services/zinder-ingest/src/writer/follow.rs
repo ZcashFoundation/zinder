@@ -492,9 +492,15 @@ pub enum CanonicalFollowError {
     /// The shared recovery classifier rejected a source-shaped failure.
     #[error("source-shaped canonical follower failure was classified as fatal")]
     SourceRecoveryRejected,
-    /// Block-local canonical preparation rejected the source payload.
-    #[error(transparent)]
-    BlockConstruction(#[from] CanonicalBlockConstructionError),
+    /// Block-local canonical preparation or positioning rejected the source payload.
+    #[error("canonical block preparation failed at height {}", height.value())]
+    BlockConstruction {
+        /// Height of the rejected block.
+        height: BlockHeight,
+        /// Exact preparation failure.
+        #[source]
+        source: CanonicalBlockConstructionError,
+    },
     /// Shared canonical preparation rejected the compact block artifacts.
     #[error(transparent)]
     CanonicalPreparation(#[from] CanonicalConstructionError),
@@ -1961,7 +1967,8 @@ pub(crate) fn prepare_live_block(
         source_block,
         network_upgrade_activations,
         raw_blob_retention,
-    )?;
+    )
+    .map_err(|source| CanonicalFollowError::BlockConstruction { height, source })?;
     let commitments = compact_block_commitments(&prepared)?;
     let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
         predecessor_checkpoint.block_id.height,
@@ -1979,7 +1986,8 @@ pub(crate) fn prepare_live_block(
         .map_err(|source| CanonicalFollowError::CommitmentTreeState { height, source })?;
     let mut running_tree_sizes =
         CommitmentTreeSizes::from_tip_metadata(predecessor_checkpoint.tip_metadata());
-    let positioned = position_canonical_block(prepared, &mut running_tree_sizes)?;
+    let positioned = position_canonical_block(prepared, &mut running_tree_sizes)
+        .map_err(|source| CanonicalFollowError::BlockConstruction { height, source })?;
     let accumulated_tip_metadata = accumulator.tip_metadata();
     if positioned.tip_metadata != accumulated_tip_metadata {
         return Err(CanonicalFollowError::CommitmentTreePositionMismatch {
