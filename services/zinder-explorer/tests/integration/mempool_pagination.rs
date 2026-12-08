@@ -53,6 +53,69 @@ const PAGE_THREE_ENTRIES: u32 = 100;
 const TOTAL_BYTE_SPLIT_ENTRIES: u32 = PAGE_ONE_ENTRIES + PAGE_TWO_ENTRIES + PAGE_THREE_ENTRIES;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn explorer_mempool_walk_skips_an_opaque_page_and_counts_it_against_the_budget() -> Result<()>
+{
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let first = build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?;
+    let last = build_wallet_entries(1, 1, 1_750_000_002_000, &activations)?;
+    let opaque = wallet::MempoolEntry {
+        transaction_id: "ef".repeat(32),
+        raw_transaction_bytes: vec![0xFF],
+        first_seen_unix_millis: 1_750_000_001_000,
+        ..Default::default()
+    };
+    let expected_ids = globally_sorted_txids(&[&first, &last]);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(first, vec![opaque], last);
+    let requested = wallet.recorded_max_entries.clone();
+    let (mut client, guard) = spawn_explorer_over_scripted_wallet(wallet).await?;
+
+    let summary = client
+        .mempool_summary(MempoolSummaryRequest::default())
+        .await?
+        .into_inner();
+    assert_eq!(summary.transaction_count, 2);
+
+    let snapshot = client
+        .mempool_snapshot(MempoolSnapshotRequest {
+            max_entries: 3,
+            from_cursor: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        snapshot
+            .entries
+            .into_iter()
+            .map(|row| row.transaction_id)
+            .collect::<Vec<_>>(),
+        expected_ids,
+    );
+
+    let activity = client
+        .mempool_activity(MempoolActivityRequest {
+            max_entries: 3,
+            from_cursor: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        activity
+            .entries
+            .into_iter()
+            .map(|row| row.transaction_id)
+            .collect::<Vec<_>>(),
+        expected_ids,
+    );
+    assert_eq!(
+        requested.lock().await.as_slice(),
+        &[4_096, 4_095, 4_094].repeat(3)
+    );
+
+    guard.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn explorer_drains_byte_split_wallet_mempool_across_overview_summary_snapshot_and_activity()
 -> Result<()> {
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
