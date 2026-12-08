@@ -441,42 +441,50 @@ fn upgrade_test_node(
     tip_height: u32,
 ) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
     use serde_json::json;
-    use zinder_core::{ConsensusBranchId, Network, wire::encode_branch_id_hex};
+    use zinder_core::{BlockHeight, ConsensusBranchId, Network};
     use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
-    let mut upgrades: serde_json::Map<_, _> = activations
-        .activations()
-        .iter()
-        .map(|activation| {
-            (
-                encode_branch_id_hex(activation.branch_id),
-                json!({
-                    "name": activation.name,
-                    "activationheight": activation.activation_height.value(),
-                }),
-            )
-        })
-        .collect();
-    if let Some(height) = unknown_at {
-        upgrades.insert(
-            encode_branch_id_hex(ConsensusBranchId::new(UPGRADE_TEST_BRANCH)),
-            json!({"name": "Unknown", "activationheight": height}),
-        );
-    }
+    let advertised = match unknown_at {
+        Some(height) => activating(
+            activations,
+            ConsensusBranchId::new(UPGRADE_TEST_BRANCH),
+            BlockHeight::new(height),
+        )?,
+        None => activations.clone(),
+    };
     let tip_hash = if tip_height == 1 {
         Network::ZcashRegtest.genesis_hash().as_bytes()
     } else {
         [7; 32]
     };
     let genesis = hex::encode(zinder_testkit::regtest_genesis_block_bytes()?);
-    let blockchain_info = json!({"upgrades": upgrades});
+    let blockchain_info = RpcReply::blockchain_info(json!({}), &advertised)?;
     let tip = json!({"height": tip_height, "hash": tip_hash.to_vec()});
     JsonRpcTestServer::start([
-        method("getblockchaininfo").reply_with(move |_| RpcReply::result(blockchain_info.clone())),
+        method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
         method("getbestblockheightandhash").reply_with(move |_| RpcReply::result(tip.clone())),
         method("getblock")
             .reply_with(move |_| RpcReply::result(serde_json::Value::String(genesis.clone()))),
     ])
+}
+
+/// `activations` with `branch_id` activating at `height` after every upgrade
+/// at or below it.
+fn activating(
+    activations: &zinder_core::NetworkUpgradeActivations,
+    branch_id: zinder_core::ConsensusBranchId,
+    height: zinder_core::BlockHeight,
+) -> eyre::Result<zinder_core::NetworkUpgradeActivations> {
+    let mut entries = activations.activations().to_vec();
+    entries.push(zinder_core::NetworkUpgradeActivation {
+        branch_id,
+        activation_height: height,
+        name: format!("{:08x}", branch_id.value()),
+    });
+    Ok(zinder_core::NetworkUpgradeActivations::new(
+        activations.network(),
+        entries,
+    )?)
 }
 
 /// Runs the fixture's writer against `nodes` until `reached` holds, then
