@@ -27,7 +27,7 @@ use zinder_proto::v1::{
 use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause, ReadinessReport};
 use zinder_source::{SourceBlock, decode::DecodeError};
 use zinder_store::RocksDbCanonicalStore;
-use zinder_testkit::sample_regtest_upgrade_activations;
+use zinder_testkit::{Nu8RegtestChain, sample_regtest_upgrade_activations};
 
 use super::canonical_follow::{
     RecordingParseableSource, SourceCall, block_id, checkpoints_for_parseable_chain,
@@ -607,6 +607,64 @@ async fn an_undecoded_bundle_under_nu8_holds_the_writer_below_it()
             block_id(&honest, UPGRADE_HEIGHT.value())?
         );
     }
+    Ok(())
+}
+
+/// A version 7 transaction under NU8 that locks a post-quantum output under
+/// a format and scheme pair this build does not define holds the writer
+/// below its block, as an undecoded bundle does.
+#[tokio::test]
+async fn an_undefined_post_quantum_scheme_under_nu8_holds_the_writer_below_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let undefined_scheme = Nu8RegtestChain::load()?.with_post_quantum_output_pair(0, 2)?;
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let honest = parseable_multi_block_chain()?;
+    let checkpoints = checkpoints_for_parseable_chain(&honest, &activations)?;
+    let temporary = tempdir()?;
+    let (source, store) =
+        source_and_store_at_height_two(&honest, &activations, temporary.path()).await?;
+    source.serve_upgrade_schedule(schedule_activating(
+        &activations,
+        NU8_BRANCH,
+        UPGRADE_HEIGHT,
+    )?);
+    source.replace_chain(
+        with_coinbase(&honest, UPGRADE_HEIGHT, |_| Ok(undefined_scheme))?,
+        checkpoints.clone(),
+        UPGRADE_HEIGHT,
+    );
+
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel))
+        .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
+    let drive = async {
+        let held = report_once(&readiness, |cause| {
+            matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
+        })
+        .await?;
+        source.replace_chain(honest.clone(), checkpoints.clone(), UPGRADE_HEIGHT);
+        let resumed = report_once(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
+        Ok::<_, Box<dyn std::error::Error>>((held, resumed))
+    };
+    let (driven, writer_exit) = tokio::join!(drive, follow_canonical_tip(store, follower));
+    let store = writer_exit?;
+    let (held, resumed) = driven?;
+
+    assert_eq!(
+        held.cause.upgrade_not_decodable_detail(),
+        Some(UpgradeNotDecodableDetail {
+            height: UPGRADE_HEIGHT.value(),
+            consensus_branch_id: NU8_BRANCH,
+            transaction_version: Some(7),
+        })
+    );
+    assert_eq!(held.current_height, Some(2));
+    assert_eq!(resumed.cause, ReadinessCause::Ready);
+    assert_eq!(
+        store.event_fence().visible_tip(),
+        block_id(&honest, UPGRADE_HEIGHT.value())?
+    );
     Ok(())
 }
 

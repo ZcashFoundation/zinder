@@ -17,11 +17,12 @@
 //! branch must be that same branch. Every other refusal, a corrupt block or a
 //! node bug included, keeps failing the writer.
 //!
-//! A refused transaction format or version 7 bundle under a branch this build
-//! decodes holds the writer too, when that branch admits the version. ZIP 248
-//! has fixed neither the version 7 version group ID nor its bundle registry,
-//! so a node can mine version 7 under NU8 in a draft this build does not
-//! decode. No upgrade table names such a hold, so the writer reads the
+//! A refused transaction format, version 7 bundle, or post-quantum output
+//! format and scheme under a branch this build decodes holds the writer too,
+//! when that branch admits the version. ZIP 248 has fixed neither the version
+//! 7 version group ID nor its bundle registry, and only one post-quantum
+//! scheme is defined, so a node can mine version 7 under NU8 in a draft this
+//! build does not decode. No upgrade table names such a hold, so the writer reads the
 //! refused block again on each recheck, and only a commit at or above it ends
 //! the hold.
 
@@ -52,8 +53,9 @@ use crate::{
 /// upgrade, without loading the node while the hold lasts.
 pub const DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
-/// The transaction version that carries bundles, the only one whose bundles
-/// a decoder refusal can name (ZIP 248).
+/// The transaction version that carries bundles and post-quantum outputs, the
+/// only one whose bundles or output schemes a decoder refusal can name
+/// (ZIP 248).
 const BUNDLED_TRANSACTION_VERSION: u32 = 7;
 
 /// The lowest height at which an upgrade table activates a consensus branch
@@ -304,10 +306,11 @@ where
 ///
 /// When `activations` activates a consensus branch this build does not
 /// decode at `height`, the refusal must name that branch, a transaction
-/// format, or a bundle this build does not decode. Under a branch this build
-/// decodes, the refusal must name a transaction format or bundle whose
-/// version that branch admits, such as version 7 under NU8 in a draft this
-/// build does not decode.
+/// format, a bundle, or a post-quantum output scheme this build does not
+/// decode. Under a branch this build decodes, the refusal must name a
+/// transaction format, bundle, or post-quantum output scheme whose version
+/// that branch admits, such as version 7 under NU8 in a draft this build does
+/// not decode.
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "NewerProtocol is non_exhaustive in zinder-source; a kind this crate does not know is never corroborated"
@@ -322,9 +325,9 @@ fn corroborate(
     let transaction_version = match newer_protocol {
         NewerProtocol::ConsensusBranch { branch_id } if branch_id == active.value() => None,
         NewerProtocol::TransactionVersion { version, .. } => Some(version),
-        NewerProtocol::BundleType { .. } | NewerProtocol::BundleVariant { .. } => {
-            Some(BUNDLED_TRANSACTION_VERSION)
-        }
+        NewerProtocol::BundleType { .. }
+        | NewerProtocol::BundleVariant { .. }
+        | NewerProtocol::PostQuantumScheme { .. } => Some(BUNDLED_TRANSACTION_VERSION),
         _ => return None,
     };
     if decodes_consensus_branch(active.value())
@@ -793,6 +796,42 @@ mod tests {
             // A branch that does not admit version 7 carries no bundle.
             assert_eq!(classify(&refused, &nu7_active), None, "{named}");
         }
+        Ok(())
+    }
+
+    /// A version 7 post-quantum output under a format and scheme pair this
+    /// build does not define parks where NU8 is active, like an undecoded
+    /// bundle, and names the pair in its reason.
+    #[test]
+    fn an_undefined_post_quantum_scheme_under_nu8_parks() -> Result<(), String> {
+        let nu8_active = activations(&[(NU7_BRANCH, 1), (NU8_BRANCH, 10)])?;
+        let nu7_active = activations(&[(SAPLING_BRANCH, 1), (NU7_BRANCH, 10)])?;
+        let refused = refusal(DecodeError::UnsupportedPostQuantumScheme {
+            format: 0,
+            scheme: 2,
+            reason: "PQ output format and scheme are not defined".to_owned(),
+        });
+        let upgrade = classify(&refused, &nu8_active)
+            .ok_or("an undefined post-quantum scheme under NU8 must park")?;
+        assert_eq!(
+            upgrade.detail(),
+            UpgradeNotDecodableDetail {
+                height: 10,
+                consensus_branch_id: NU8_BRANCH,
+                transaction_version: Some(7),
+            }
+        );
+        assert!(!upgrade.named_by_schedule());
+        assert!(
+            upgrade
+                .reason
+                .contains("(post-quantum output format 0, scheme 2)"),
+            "{}",
+            upgrade.reason
+        );
+        // A branch that does not admit version 7 carries no post-quantum
+        // output.
+        assert_eq!(classify(&refused, &nu7_active), None);
         Ok(())
     }
 
