@@ -1347,7 +1347,7 @@ mod tests {
         let encoding = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
 
         assert_eq!(encoding.block_height(), facts.block_header.height);
@@ -1368,11 +1368,13 @@ mod tests {
 
         // This digest is the durable V1 byte contract. A semantic or wire
         // change requires a new replay format version, not an updated V1 hash.
+        // The envelope records its facts digest version, so only a new facts
+        // digest version moves it.
         assert_eq!(
             actual_digest,
             [
-                55, 49, 240, 201, 216, 130, 48, 9, 248, 65, 39, 226, 208, 214, 104, 109, 57, 242,
-                130, 77, 131, 102, 81, 211, 83, 188, 0, 195, 52, 61, 76, 31,
+                38, 178, 33, 0, 65, 142, 83, 164, 97, 82, 140, 24, 36, 240, 130, 176, 183, 235,
+                148, 58, 57, 0, 168, 230, 157, 125, 18, 134, 41, 46, 84, 33,
             ]
         );
         Ok(())
@@ -1384,12 +1386,12 @@ mod tests {
         let encoding = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let direct = ValidatedCanonicalBlockReplay::from_authenticated_facts(
             facts.clone(),
             CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         );
         assert_eq!(
             direct.format_version(),
@@ -1462,7 +1464,7 @@ mod tests {
         let encoding = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let replay = decode_canonical_block_replay(encoding.as_bytes())?;
 
@@ -1628,17 +1630,13 @@ mod tests {
     }
 
     #[test]
-    fn transparent_sizes_change_only_the_version_2_digest() {
+    fn transparent_sizes_change_the_reference_digest() {
         let sized = rich_block_facts();
         let unsized_facts = format_1_block_facts();
 
-        assert_eq!(
-            sized.digest(CanonicalBlockFactsDigestVersion::V1),
-            unsized_facts.digest(CanonicalBlockFactsDigestVersion::V1)
-        );
         assert_ne!(
-            sized.digest(CanonicalBlockFactsDigestVersion::V2),
-            unsized_facts.digest(CanonicalBlockFactsDigestVersion::V2)
+            sized.digest(CanonicalBlockFactsDigestVersion::CURRENT),
+            unsized_facts.digest(CanonicalBlockFactsDigestVersion::CURRENT)
         );
     }
 
@@ -1664,7 +1662,7 @@ mod tests {
             encode_canonical_block_replay(
                 &facts,
                 CanonicalBlockReplayFormatVersion::V1,
-                CanonicalBlockFactsDigestVersion::V1,
+                CanonicalBlockFactsDigestVersion::CURRENT,
             ),
             Err(CanonicalBlockReplayEncodeError::InconsistentField {
                 field: "payload.transactions",
@@ -1676,7 +1674,7 @@ mod tests {
         let encoding = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::V2,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let mut envelope = CanonicalBlockReplayEnvelopeRecord::decode(encoding.as_bytes())?;
         envelope.format_version = CanonicalBlockReplayFormatVersion::V1.value();
@@ -1702,7 +1700,7 @@ mod tests {
             encode_canonical_block_replay(
                 &earlier,
                 CanonicalBlockReplayFormatVersion::V2,
-                CanonicalBlockFactsDigestVersion::V1,
+                CanonicalBlockFactsDigestVersion::CURRENT,
             ),
             Err(CanonicalBlockReplayEncodeError::InconsistentField {
                 field: "payload.transactions",
@@ -1772,8 +1770,8 @@ mod tests {
         }
 
         assert_ne!(
-            lockbox_only.digest(CanonicalBlockFactsDigestVersion::V1),
-            legacy.digest(CanonicalBlockFactsDigestVersion::V1)
+            lockbox_only.digest(CanonicalBlockFactsDigestVersion::CURRENT),
+            legacy.digest(CanonicalBlockFactsDigestVersion::CURRENT)
         );
     }
 
@@ -1963,7 +1961,7 @@ mod tests {
         Ok(encode_canonical_block_replay(
             &format_1_block_facts(),
             CanonicalBlockReplayFormatVersion::V1,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?)
     }
 

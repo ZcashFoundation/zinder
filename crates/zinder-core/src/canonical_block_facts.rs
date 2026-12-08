@@ -19,7 +19,8 @@ const SEQUENCE_DIGEST_DOMAIN: &[u8] = b"zinder:canonical-block-facts:ordered-seq
 ///
 /// This version is independent of physical `RocksDB` or Postgres schemas. A new
 /// variant means at least one field, tag, byte order, or sequence rule changed;
-/// existing variants retain their exact encoding forever.
+/// existing variants retain their exact encoding forever, and a retired number
+/// is never reused.
 ///
 /// A fact that only a later transaction version has, such as an explicit fee
 /// or a post-quantum input, is encoded under its own tag only when present.
@@ -28,10 +29,9 @@ const SEQUENCE_DIGEST_DOMAIN: &[u8] = b"zinder:canonical-block-facts:ordered-seq
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum CanonicalBlockFactsDigestVersion {
-    /// Initial fact-only tagged encoding.
-    V1,
-    /// The version 1 encoding plus each transaction's transparent input and
-    /// output serialized sizes, which version 1 leaves out.
+    /// Tagged fact encoding that records each transaction's transparent input
+    /// and output serialized sizes. Version 1 left the sizes out and is refused
+    /// as unsupported.
     V2,
 }
 
@@ -43,16 +43,7 @@ impl CanonicalBlockFactsDigestVersion {
     #[must_use]
     pub const fn value(self) -> u16 {
         match self {
-            Self::V1 => 1,
             Self::V2 => 2,
-        }
-    }
-
-    /// Returns whether this version encodes the transparent serialized sizes.
-    const fn encodes_transparent_sizes(self) -> bool {
-        match self {
-            Self::V1 => false,
-            Self::V2 => true,
         }
     }
 }
@@ -69,7 +60,6 @@ impl TryFrom<u16> for CanonicalBlockFactsDigestVersion {
 
     fn try_from(encoded_version: u16) -> Result<Self, Self::Error> {
         match encoded_version {
-            1 => Ok(Self::V1),
             2 => Ok(Self::V2),
             _ => Err(UnsupportedCanonicalBlockFactsDigestVersion { encoded_version }),
         }
@@ -174,7 +164,7 @@ impl CanonicalBlockFactsDigest {
         reference_encoding: &[u8],
     ) -> Self {
         let bytes = match version {
-            CanonicalBlockFactsDigestVersion::V1 | CanonicalBlockFactsDigestVersion::V2 => {
+            CanonicalBlockFactsDigestVersion::V2 => {
                 sha256_domain_and_bytes(BLOCK_DIGEST_DOMAIN, reference_encoding)
             }
         };
@@ -421,9 +411,7 @@ impl CanonicalBlockFacts {
         version: CanonicalBlockFactsDigestVersion,
     ) -> CanonicalBlockFactsReferenceEncoding {
         let bytes = match version {
-            CanonicalBlockFactsDigestVersion::V1 | CanonicalBlockFactsDigestVersion::V2 => {
-                tagged_reference_encoding(self, version)
-            }
+            CanonicalBlockFactsDigestVersion::V2 => tagged_reference_encoding(self, version),
         };
         CanonicalBlockFactsReferenceEncoding { version, bytes }
     }
@@ -454,9 +442,7 @@ fn tagged_reference_encoding(
     fields.field(3, &serialized_bytes_digest.as_bytes());
     fields.field(
         4,
-        &encode_sequence(transactions, |transaction| {
-            encode_canonical_transaction_facts(transaction, version)
-        }),
+        &encode_sequence(transactions, encode_canonical_transaction_facts),
     );
     fields.into_bytes()
 }
@@ -488,10 +474,7 @@ fn encode_block_header(header: &BlockHeaderArtifact) -> Vec<u8> {
     fields.into_bytes()
 }
 
-fn encode_canonical_transaction_facts(
-    facts: &CanonicalTransactionFacts,
-    version: CanonicalBlockFactsDigestVersion,
-) -> Vec<u8> {
+fn encode_canonical_transaction_facts(facts: &CanonicalTransactionFacts) -> Vec<u8> {
     let CanonicalTransactionFacts {
         public_facts,
         serialized_bytes_digest,
@@ -502,7 +485,7 @@ fn encode_canonical_transaction_facts(
         lockbox_deposits,
     } = facts;
     let mut fields = TaggedFactsEncoder::new();
-    fields.field(1, &encode_transaction_public_facts(public_facts, version));
+    fields.field(1, &encode_transaction_public_facts(public_facts));
     fields.field(
         2,
         &encode_intrinsic_value_balances(intrinsic_value_balances),
@@ -542,10 +525,7 @@ fn encode_lockbox_deposit(deposit: &LockboxDeposit) -> Vec<u8> {
     fields.into_bytes()
 }
 
-fn encode_transaction_public_facts(
-    facts: &TransactionPublicFacts,
-    digest_version: CanonicalBlockFactsDigestVersion,
-) -> Vec<u8> {
+fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
     let TransactionPublicFacts {
         transaction_id,
         auth_digest,
@@ -585,7 +565,7 @@ fn encode_transaction_public_facts(
         &encode_optional_u32((*expiry_height).map(crate::BlockHeight::value)),
     );
     fields.field(8, &size_bytes.to_le_bytes());
-    fields.field(9, &encode_transaction_counts(*counts, digest_version));
+    fields.field(9, &encode_transaction_counts(*counts));
     fields.field(10, &encode_optional_i64(*orchard_value_balance_zat));
     fields.field(11, &encode_optional_bytes(*orchard_anchor));
     fields.field(12, &encode_optional_i64(*ironwood_value_balance_zat));
@@ -643,10 +623,7 @@ fn encode_lock_time(lock_time: LockTime) -> Vec<u8> {
     fields.into_bytes()
 }
 
-fn encode_transaction_counts(
-    counts: TransactionComponentCounts,
-    digest_version: CanonicalBlockFactsDigestVersion,
-) -> Vec<u8> {
+fn encode_transaction_counts(counts: TransactionComponentCounts) -> Vec<u8> {
     let TransactionComponentCounts {
         transparent_input_count,
         transparent_output_count,
@@ -666,10 +643,8 @@ fn encode_transaction_counts(
     fields.field(5, &orchard_action_count.to_le_bytes());
     fields.field(6, &ironwood_action_count.to_le_bytes());
     fields.field(7, &sprout_joinsplit_count.to_le_bytes());
-    if digest_version.encodes_transparent_sizes() {
-        fields.field(8, &transparent_input_size_bytes.to_le_bytes());
-        fields.field(9, &transparent_output_size_bytes.to_le_bytes());
-    }
+    fields.field(8, &transparent_input_size_bytes.to_le_bytes());
+    fields.field(9, &transparent_output_size_bytes.to_le_bytes());
     fields.into_bytes()
 }
 
@@ -886,14 +861,11 @@ mod tests {
     #[test]
     fn persisted_digest_versions_fail_closed_when_unknown() {
         assert_eq!(
-            CanonicalBlockFactsDigestVersion::try_from(1),
-            Ok(CanonicalBlockFactsDigestVersion::V1)
-        );
-        assert_eq!(
             CanonicalBlockFactsDigestVersion::try_from(2),
             Ok(CanonicalBlockFactsDigestVersion::V2)
         );
         assert!(CanonicalBlockFactsDigestVersion::try_from(0).is_err());
+        assert!(CanonicalBlockFactsDigestVersion::try_from(1).is_err());
         assert!(CanonicalBlockFactsDigestVersion::try_from(3).is_err());
         assert_eq!(
             CanonicalBlockFactsSequenceDigestVersion::try_from(1),
@@ -913,7 +885,7 @@ mod tests {
         };
         let before_append = builder.clone().finish();
         let digest = CanonicalBlockFactsDigest {
-            version: CanonicalBlockFactsDigestVersion::V1,
+            version: CanonicalBlockFactsDigestVersion::CURRENT,
             bytes: [0xA5; 32],
         };
 
@@ -928,11 +900,11 @@ mod tests {
     fn sequence_digest_v1_matches_known_answers_and_resumes_at_every_split() {
         let version = CanonicalBlockFactsSequenceDigestVersion::V1;
         let first = CanonicalBlockFactsDigest::from_reference_encoding(
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::V2,
             b"first",
         );
         let second = CanonicalBlockFactsDigest::from_reference_encoding(
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::V2,
             b"second",
         );
         let digests = [first, second];
@@ -944,13 +916,13 @@ mod tests {
         assert!(known_answer_builder.try_append(first).is_ok());
         assert_eq!(
             hex::encode(known_answer_builder.clone().finish().as_bytes()),
-            "7c6ba3c2a4c9742dfcd137cd0f4f67aada0595b59d53b366e34c3089e4845d92"
+            "563acf2fc7a4b33975a5d534cf683db38adbac875574c8779891bebb8b9785e7"
         );
         assert!(known_answer_builder.try_append(second).is_ok());
         let complete_digest = known_answer_builder.finish();
         assert_eq!(
             hex::encode(complete_digest.as_bytes()),
-            "617127199fc8e94e21802af628b3680834442e4d9ad269bd3c0391851e4aac04"
+            "6fbcd4a9f5d9b942bcb3beaac083e4193cc252ca53807d3f79f0311eb50b3a86"
         );
 
         for split in 0..=digests.len() {

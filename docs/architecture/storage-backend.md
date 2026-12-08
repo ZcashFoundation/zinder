@@ -103,11 +103,11 @@ refuses to write one. A format 2 payload also fails when a transaction's
 transparent sizes cannot hold its counted inputs and outputs: each size is zero
 without any, and otherwise at least 41 bytes per input and 9 bytes per output.
 
-The facts digest, `CanonicalBlockFactsDigestVersion::V2`
-(`CanonicalBlockFactsDigestVersion::CURRENT`), encodes the transparent sizes.
-`V1` leaves them out and is otherwise the same encoding. Both versions encode
-each version 7 fact under its own tag only when present, so version 7 facts
-never change an earlier transaction's digest.
+The facts digest, `CanonicalBlockFactsDigestVersion::V2`, encodes the
+transparent sizes. It encodes each version 7 fact under its own tag only when
+present, so version 7 facts never change an earlier transaction's digest.
+Version 1 left the sizes out, and a store or replay envelope that records it
+is refused.
 
 RocksDB applies these codecs per data column family:
 

@@ -866,10 +866,7 @@ mod tests {
 
         let block_digest_version = block_count + 8;
         for (version, expected_error) in [
-            (
-                1_u16,
-                "ready store control has an unsupported contract version",
-            ),
+            (1_u16, "unsupported canonical block facts digest version 1"),
             (3_u16, "unsupported canonical block facts digest version 3"),
         ] {
             let mut wrong_version = encoded.clone();

@@ -410,62 +410,6 @@ fn historical_fixture_blocks_keep_known_facts_and_compact_block_bytes() -> Resul
     Ok(())
 }
 
-/// Version 1 digests leave the transparent serialized sizes out, so every
-/// captured block keeps the version 1 answer it had before version 2.
-#[test]
-fn historical_fixture_blocks_keep_version_1_facts_digests() -> Result<(), Box<dyn Error>> {
-    let mut observed = Vec::with_capacity(HISTORICAL_FIXTURES.len());
-    for (network, fixture_json) in HISTORICAL_FIXTURES {
-        let source_block = fixture_source_block_from(network, fixture_json)?;
-        let block = build_positioned_block_for_test(&source_block)?;
-        observed.push((
-            source_block.height.value(),
-            hex::encode(
-                block
-                    .facts
-                    .digest(CanonicalBlockFactsDigestVersion::V1)
-                    .as_bytes(),
-            ),
-        ));
-    }
-
-    assert_eq!(
-        observed,
-        [
-            (
-                1,
-                "76474516b2f4184e9f434750ed6970ed8eac53e5fbb698e1959dcc6c33c5456f".to_owned(),
-            ),
-            (
-                603,
-                "86cb193efe15992d994f9813e061d8f3b247fd86980d50a2585ee1137a0d3f70".to_owned(),
-            ),
-            (
-                1_842_432,
-                "9b04c3c83f7a00b6abab9f25f64506e8b0b6e8f0d46d073824b461029fc050b3".to_owned(),
-            ),
-            (
-                1_842_462,
-                "867c271ea799a896212975f9b764898c8d00166df7f27f5ddba7743c77999be3".to_owned(),
-            ),
-            (
-                111,
-                "e481073ef183c7b8c3bf280db3a49cbe1880f20a4d4ac03e17b5900d20eba8e1".to_owned(),
-            ),
-            (
-                132,
-                "a297f129efc982f882b190abb53f4c41be89edbddac406fef181c66ac497e32c".to_owned(),
-            ),
-            (
-                162,
-                "bcb8860eed4f36d5570ce2dfbd683edac5be5c6a4405d0493c322b9e757ea305".to_owned(),
-            ),
-        ]
-    );
-
-    Ok(())
-}
-
 /// Known answers for Mainnet blocks with Sprout `JoinSplit`s and a Sapling spend,
 /// which the other captured fixtures do not contain.
 #[test]
