@@ -569,7 +569,7 @@ fn replacement_visible_sequence(
                 replacement
                     .block
                     .facts
-                    .digest(CanonicalBlockFactsDigestVersion::V1),
+                    .digest(CanonicalBlockFactsDigestVersion::CURRENT),
             )
             .map_err(|source| CanonicalStoreError::live_commit(source.to_string()))?;
         count = count.checked_add(1).ok_or_else(|| {
@@ -609,7 +609,7 @@ fn capture_displaced_blocks(
             let replay_bytes = encode_canonical_block_replay(
                 validated.replay.facts(),
                 CanonicalBlockReplayFormatVersion::CURRENT,
-                CanonicalBlockFactsDigestVersion::V1,
+                CanonicalBlockFactsDigestVersion::CURRENT,
             )?
             .into_bytes();
             let block_id = BlockId::new(height, validated.replay.facts().block_header.block_hash);

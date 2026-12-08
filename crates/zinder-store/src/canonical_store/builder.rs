@@ -3654,8 +3654,11 @@ mod tests {
         let mut expected_sequence_digest = CanonicalBlockFactsSequenceDigestBuilder::new(
             CanonicalBlockFactsSequenceDigestVersion::V1,
         );
-        expected_sequence_digest
-            .try_append(reference.facts.digest(CanonicalBlockFactsDigestVersion::V1))?;
+        expected_sequence_digest.try_append(
+            reference
+                .facts
+                .digest(CanonicalBlockFactsDigestVersion::CURRENT),
+        )?;
 
         let evidence = store.bulk_load_blocks(
             &testnet_activations()?,
@@ -4514,7 +4517,7 @@ mod tests {
         encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )
     }
 
@@ -4542,7 +4545,7 @@ mod tests {
         let replay_envelope = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(crate::CanonicalBuildBlock {
             compact_block: CompactBlockArtifact::empty(
@@ -4624,7 +4627,7 @@ mod tests {
         block.replay_envelope = encode_canonical_block_replay(
             &block.facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(block)
     }
@@ -4647,7 +4650,7 @@ mod tests {
         block.replay_envelope = encode_canonical_block_replay(
             &block.facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(block)
     }
@@ -4790,7 +4793,7 @@ mod tests {
         let replay = encode_canonical_block_replay(
             &block.facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?
         .into_bytes();
         let raw_block_bytes = block
@@ -4820,7 +4823,7 @@ mod tests {
         Ok(encode_canonical_block_replay(
             &block.facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?
         .into_bytes())
     }
@@ -4840,7 +4843,7 @@ mod tests {
         Ok(encode_canonical_block_replay(
             &block.facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?
         .into_bytes())
     }

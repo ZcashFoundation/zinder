@@ -6844,6 +6844,8 @@ fn mixed_pool_transaction_rows(
         orchard_action_count: 1,
         ironwood_action_count: 1,
         sprout_joinsplit_count: 0,
+        transparent_input_size_bytes: 0,
+        transparent_output_size_bytes: 0,
     };
     rows
 }

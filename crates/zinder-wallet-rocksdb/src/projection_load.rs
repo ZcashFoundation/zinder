@@ -3506,7 +3506,7 @@ mod tests {
                 let envelope = encode_canonical_block_replay(
                     facts,
                     CanonicalBlockReplayFormatVersion::CURRENT,
-                    CanonicalBlockFactsDigestVersion::V1,
+                    CanonicalBlockFactsDigestVersion::CURRENT,
                 )?;
                 decode_canonical_block_replay(envelope.as_bytes())
                     .map_err(|error| Box::new(error) as Box<dyn Error>)
@@ -3569,11 +3569,11 @@ mod tests {
         transparent_inputs: Vec<TransparentInputFact>,
         transparent_outputs: Vec<TransparentOutputFact>,
     ) -> CanonicalTransactionFacts {
-        let counts = TransactionComponentCounts {
+        let counts = zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
             transparent_input_count: u32::try_from(transparent_inputs.len()).unwrap_or(u32::MAX),
             transparent_output_count: u32::try_from(transparent_outputs.len()).unwrap_or(u32::MAX),
             ..TransactionComponentCounts::EMPTY
-        };
+        });
         CanonicalTransactionFacts {
             public_facts: TransactionPublicFacts {
                 transaction_id,
@@ -3694,7 +3694,7 @@ mod tests {
             let replay_envelope = encode_canonical_block_replay(
                 facts,
                 CanonicalBlockReplayFormatVersion::CURRENT,
-                CanonicalBlockFactsDigestVersion::V1,
+                CanonicalBlockFactsDigestVersion::CURRENT,
             )
             .map_err(std::io::Error::other)?;
             Ok::<_, std::io::Error>(CanonicalBuildBlock {

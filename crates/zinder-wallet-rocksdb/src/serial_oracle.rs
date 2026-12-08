@@ -255,7 +255,8 @@ impl WalletProjectionSerialOracle {
             CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(
                 source_sequence_digest_before,
             );
-        source_sequence_digest.try_append(facts.digest(CanonicalBlockFactsDigestVersion::V1))?;
+        source_sequence_digest
+            .try_append(facts.digest(CanonicalBlockFactsDigestVersion::CURRENT))?;
         let source_sequence_digest_after = source_sequence_digest.finish();
         let mut created_outpoints = Vec::new();
         let mut created_outpoint_keys = BTreeSet::new();

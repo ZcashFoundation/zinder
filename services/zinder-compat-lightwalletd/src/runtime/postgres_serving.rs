@@ -1192,7 +1192,7 @@ mod tests {
             replay_envelope: zinder_core::encode_canonical_block_replay(
                 &facts,
                 zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
-                zinder_core::CanonicalBlockFactsDigestVersion::V1,
+                zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
             )?,
             compact_block: zinder_core::CompactBlockArtifact::empty(
                 tip,

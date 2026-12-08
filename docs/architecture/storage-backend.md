@@ -90,14 +90,24 @@ the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
 
 Each block's `CanonicalBlockFacts` travel in a replay envelope of format 2
-(`CanonicalBlockReplayFormatVersion::CURRENT`). Format 2 carries the facts of
-version 7 transactions: the explicit fee, post-quantum outputs and inputs, and
-lockbox deposits. A block without a version 7 transaction has the same
-payload bytes in formats 1 and 2. A format 1 payload that holds a version 7
-transaction fails to decode, and the encoder refuses to write one. The
-`CanonicalBlockFactsDigestVersion::V1` digest encodes each version 7 fact
-under its own tag only when present, so every earlier transaction keeps its
-digest.
+(`CanonicalBlockReplayFormatVersion::CURRENT`). Format 2 adds two kinds of
+facts to format 1:
+
+- the facts of version 7 transactions: the explicit fee, post-quantum outputs
+  and inputs, and lockbox deposits;
+- each transaction's transparent input and output serialized sizes, which
+  ZIP 317 divides by 150 and 34 bytes to count transparent logical actions.
+
+A format 1 payload that holds either kind fails to decode, and the encoder
+refuses to write one. A format 2 payload also fails when a transaction's
+transparent sizes cannot hold its counted inputs and outputs: each size is zero
+without any, and otherwise at least 41 bytes per input and 9 bytes per output.
+
+The facts digest, `CanonicalBlockFactsDigestVersion::V2`
+(`CanonicalBlockFactsDigestVersion::CURRENT`), encodes the transparent sizes.
+`V1` leaves them out and is otherwise the same encoding. Both versions encode
+each version 7 fact under its own tag only when present, so version 7 facts
+never change an earlier transaction's digest.
 
 RocksDB applies these codecs per data column family:
 
@@ -169,8 +179,8 @@ presplit deterministically):
   `16`-block `Zstd` level-3 (or uncompressed) compressed chunks of per-block
   tagged sections: Tag `1` compact transparent supplement (`tx.index`, `txid`,
   `fee_zat`, `vin`, `vout`) and Tag `2` extensible canonical block/tx metadata
-  (ZIP 229/258/248/226/270/272 fields, explicit anchors,
-  `zip317_logical_actions`, `paid_fee`, and `burn_zat`), with `O(index)`
+  (ZIP 229/258/248/226/270/272 fields, transparent serialized sizes,
+  explicit anchors, `paid_fee`, and `burn_zat`), with `O(index)`
   `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
   stores a version 7 transaction's explicit fee, and its per-transaction
   extension `0x0002` holds that transaction's post-quantum inputs and lockbox

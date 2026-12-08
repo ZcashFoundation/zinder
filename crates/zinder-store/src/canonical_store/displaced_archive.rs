@@ -318,7 +318,7 @@ fn validate_displaced_write_block(
     let canonical = encode_canonical_block_replay(
         facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     if canonical.as_bytes() != displaced.replay_bytes
         || facts.block_header.height != displaced.block_id.height
@@ -1603,7 +1603,7 @@ fn validate_borrowed_record_with_context<'a>(
     let canonical = encode_canonical_block_replay(
         facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     if canonical.as_bytes() != record.replay_bytes {
         return Err(CanonicalStoreError::displaced_archive(

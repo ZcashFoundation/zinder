@@ -145,6 +145,10 @@ const CIPHERSCAN_ADAPTER_SOURCE: &str = "zinder-compat-cipherscan";
 const FEE_SUMMARY_WINDOW_BLOCKS: u32 = 256;
 const ZIP317_MARGINAL_FEE_ZAT: i64 = 5_000;
 const ZIP317_GRACE_ACTIONS: u32 = 2;
+/// ZIP 317 `p2pkh_standard_input_size`, in bytes.
+const ZIP317_P2PKH_STANDARD_INPUT_SIZE: u32 = 150;
+/// ZIP 317 `p2pkh_standard_output_size`, in bytes.
+const ZIP317_P2PKH_STANDARD_OUTPUT_SIZE: u32 = 34;
 const ZIP317_SIMPLE_TX_FEE_ZAT: i64 = 10_000;
 const ZIP317_TYPICAL_SHIELDED_TX_FEE_ZAT: i64 = 15_000;
 const ZIP317_COMPLEX_TX_FEE_ZAT: i64 = 25_000;
@@ -7564,6 +7568,9 @@ fn cipherscan_transaction_detail_fee(
         };
     }
 
+    // ExplorerQuery counts carry no serialized sizes, so each transparent
+    // input and output is sized at the ZIP 317 standard, which counts it as
+    // one logical action.
     let conventional_fee_zat = facts.counts.as_ref().map(|counts| {
         let logical_actions = CoreTransactionComponentCounts {
             transparent_input_count: counts.transparent_input_count,
@@ -7573,6 +7580,12 @@ fn cipherscan_transaction_detail_fee(
             orchard_action_count: counts.orchard_action_count,
             sprout_joinsplit_count: counts.sprout_joinsplit_count,
             ironwood_action_count: counts.ironwood_action_count,
+            transparent_input_size_bytes: counts
+                .transparent_input_count
+                .saturating_mul(ZIP317_P2PKH_STANDARD_INPUT_SIZE),
+            transparent_output_size_bytes: counts
+                .transparent_output_count
+                .saturating_mul(ZIP317_P2PKH_STANDARD_OUTPUT_SIZE),
         }
         .logical_actions();
         ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT
@@ -15374,6 +15387,8 @@ mod tests {
             orchard_action_count: 1,
             ironwood_action_count: 3,
             sprout_joinsplit_count: 0,
+            transparent_input_size_bytes: 6 * 148,
+            transparent_output_size_bytes: 2 * 34,
         };
 
         let transaction = mempool_added_json(&facts, &entry);

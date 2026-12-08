@@ -252,11 +252,11 @@ fn make_coinbase_spec(height: u32, reward_zat: u64, pubkey_hash: [u8; 20]) -> Re
             lock_time: LockTime::Height(BlockHeight::new(0)),
             expiry_height: None,
             size_bytes: u32::try_from(raw_bytes.len())?,
-            counts: TransactionComponentCounts {
+            counts: zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 transparent_output_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
@@ -296,11 +296,11 @@ fn make_spend_spec(
             lock_time: LockTime::Height(BlockHeight::new(0)),
             expiry_height: None,
             size_bytes: u32::try_from(raw_bytes.len())?,
-            counts: TransactionComponentCounts {
+            counts: zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 transparent_output_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
@@ -573,7 +573,7 @@ fn assemble_block(
     let replay_envelope = encode_canonical_block_replay(
         &facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     let final_roots = build_final_note_roots(height, block_hash, &committed.frontiers);
     let block_len = u64::try_from(blueprint.raw_block_bytes.len())?;

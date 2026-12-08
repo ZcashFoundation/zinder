@@ -1437,7 +1437,7 @@ mod tests {
         let replay_envelope = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let tree_state_checkpoint = (height.value() >= 2)
             .then(|| {

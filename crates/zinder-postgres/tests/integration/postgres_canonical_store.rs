@@ -206,7 +206,7 @@ fn build_synthetic_block(
     let replay_envelope = encode_canonical_block_replay(
         &facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     let block_time = height_val.saturating_add(1_700_000_000);
     let compact_block = CompactBlockArtifact::empty(
@@ -619,7 +619,7 @@ fn with_version_7_facts(mut block: CanonicalBuildBlock) -> Result<CanonicalBuild
     block.replay_envelope = encode_canonical_block_replay(
         &block.facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     Ok(block)
 }
@@ -3036,7 +3036,7 @@ async fn build_prefetch_baseline(env: &PostgresTestEnv) -> Result<(Network, Vec<
         block.replay_envelope = encode_canonical_block_replay(
             &block.facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
     }
     let tip = BlockId::new(BlockHeight::new(8), blocks[7].facts.block_header.block_hash);

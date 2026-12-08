@@ -15,8 +15,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockReplayFormatVersion, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontier, ShieldedProtocol,
+    BlockHeight, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontier, ShieldedProtocol,
 };
 use zinder_rocksdb_bulk_load::{
     OrderedKeyValueEvidence, OrderedKeyValueEvidenceAccumulator, SstFileEvidence,
@@ -516,7 +516,8 @@ impl PersistedConstructionManifest {
         }
         if self.block_evidence.block_count == 0
             || self.block_evidence.sequence_digest_version != 1
-            || self.block_evidence.block_digest_version != 1
+            || self.block_evidence.block_digest_version
+                != CanonicalBlockFactsDigestVersion::CURRENT.value()
             || self.block_evidence.replay_format_version
                 != CanonicalBlockReplayFormatVersion::CURRENT.value()
             || self.subtree_evidence.sequence_digest_version

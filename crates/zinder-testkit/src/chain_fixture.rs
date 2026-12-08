@@ -245,8 +245,12 @@ impl FixtureTransactionRows {
         self.facts
             .transparent_inputs
             .sort_by_key(|existing| existing.input_index);
-        self.facts.public_facts.counts.transparent_input_count =
+        let counts = &mut self.facts.public_facts.counts;
+        counts.transparent_input_count =
             u32::try_from(self.facts.transparent_inputs.len()).unwrap_or(u32::MAX);
+        counts.transparent_input_size_bytes = counts
+            .transparent_input_count
+            .saturating_mul(FIXTURE_TRANSPARENT_INPUT_SIZE);
     }
 
     fn attach_transparent_output(&mut self, output: TransparentOutputFact) {
@@ -257,9 +261,64 @@ impl FixtureTransactionRows {
         self.facts
             .transparent_outputs
             .sort_by_key(|existing| existing.output_index);
-        self.facts.public_facts.counts.transparent_output_count =
+        let counts = &mut self.facts.public_facts.counts;
+        counts.transparent_output_count =
             u32::try_from(self.facts.transparent_outputs.len()).unwrap_or(u32::MAX);
+        counts.transparent_output_size_bytes = self
+            .facts
+            .transparent_outputs
+            .iter()
+            .map(serialized_output_size)
+            .fold(0, u32::saturating_add);
     }
+}
+
+/// Serialized size the fixture records for each transparent input. Fixture
+/// inputs carry no unlocking script, so each counts as a compressed-key P2PKH
+/// spend.
+const FIXTURE_TRANSPARENT_INPUT_SIZE: u32 = 148;
+
+/// Serialized size the fixture records for each transparent output whose
+/// script it does not know: a P2PKH output.
+const FIXTURE_TRANSPARENT_OUTPUT_SIZE: u32 = 34;
+
+/// Returns `counts` with a serialized size for each transparent count that has
+/// none: 148 bytes per input and 34 per output, the sizes of P2PKH inputs and
+/// outputs.
+///
+/// Fixtures often set only the transparent counts, which canonical replay
+/// refuses because the sizes must hold the counted inputs and outputs. These
+/// sizes keep the ZIP 317 transparent term equal to the larger count below 76
+/// inputs.
+#[must_use]
+pub const fn with_fixture_transparent_sizes(
+    mut counts: TransactionComponentCounts,
+) -> TransactionComponentCounts {
+    if counts.transparent_input_size_bytes == 0 {
+        counts.transparent_input_size_bytes = counts
+            .transparent_input_count
+            .saturating_mul(FIXTURE_TRANSPARENT_INPUT_SIZE);
+    }
+    if counts.transparent_output_size_bytes == 0 {
+        counts.transparent_output_size_bytes = counts
+            .transparent_output_count
+            .saturating_mul(FIXTURE_TRANSPARENT_OUTPUT_SIZE);
+    }
+    counts
+}
+
+/// Serialized size of `output`: a value and a length-prefixed script, or 42
+/// bytes for a post-quantum output.
+fn serialized_output_size(output: &TransparentOutputFact) -> u32 {
+    output.script_pub_key().map_or(42, |script| {
+        let script_len = u32::try_from(script.len()).unwrap_or(u32::MAX);
+        let length_prefix = match script_len {
+            0..253 => 1,
+            253..=0xFFFF => 3,
+            _ => 5,
+        };
+        script_len.saturating_add(8 + length_prefix)
+    })
 }
 
 /// Builds one exact set of canonical fixture transaction rows from semantic
@@ -395,7 +454,12 @@ pub fn encode_fixture_block_replay_with_raw_block(
         transactions: ordered_transaction_rows
             .iter()
             .map(|transaction_rows| CanonicalTransactionFacts {
-                public_facts: transaction_rows.facts.public_facts.clone(),
+                public_facts: TransactionPublicFacts {
+                    counts: with_fixture_transparent_sizes(
+                        transaction_rows.facts.public_facts.counts,
+                    ),
+                    ..transaction_rows.facts.public_facts.clone()
+                },
                 serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                     transaction_rows
                         .blob

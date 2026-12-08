@@ -3023,7 +3023,7 @@ mod tests {
             visible_epoch: ChainEpochId::new(1),
             visible_event_sequence: 1,
             visible_block_count: u64::from(visible_height - 9),
-            block_digest_version: CanonicalBlockFactsDigestVersion::V1,
+            block_digest_version: CanonicalBlockFactsDigestVersion::CURRENT,
             replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
             sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
             visible_sequence_digest: [4; 32],

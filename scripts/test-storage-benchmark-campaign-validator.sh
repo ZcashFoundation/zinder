@@ -52,11 +52,11 @@ check_lifecycle_pin() {
     fail "lifecycle validator pins $field to ${pinned:-<missing>}, producer requires $expected"
 }
 
-producer_replay_format_version() {
-  local source="$repository_root/crates/zinder-core/src/canonical_block_replay.rs" variant
-  variant="$(sed -nE 's/^[[:space:]]+pub const CURRENT: Self = Self::([A-Za-z0-9_]+);$/\1/p' "$source")"
+producer_current_version() {
+  local source="$repository_root/$1" impl="/^impl $2 [{]/,/^[}]/" variant
+  variant="$(sed -nE "$impl s/^[[:space:]]+pub const CURRENT: Self = Self::([A-Za-z0-9_]+);$/\\1/p" "$source")"
   [[ -n "$variant" ]] || return 0
-  sed -nE "s/^[[:space:]]+Self::${variant} => ([0-9]+),$/\1/p" "$source"
+  sed -nE "$impl s/^[[:space:]]+Self::${variant} => ([0-9]+),$/\\1/p" "$source"
 }
 
 projection_source=crates/zinder-wallet-projection/src/lib.rs
@@ -67,13 +67,15 @@ if [[ "$wallet_schema" == "WALLET_PROJECTION_SCHEMA_VERSION" ]]; then
   wallet_schema="$projection_schema"
 fi
 value_encoding="$(producer_store_version WALLET_PROJECTION_VALUE_ENCODING_VERSION "$projection_source")"
-replay_format="$(producer_replay_format_version)"
+replay_format="$(producer_current_version crates/zinder-core/src/canonical_block_replay.rs CanonicalBlockReplayFormatVersion)"
+block_digest="$(producer_current_version crates/zinder-core/src/canonical_block_facts.rs CanonicalBlockFactsDigestVersion)"
 
 check_lifecycle_pin canonical_store_schema_version "$canonical_schema"
 check_lifecycle_pin wallet_store_schema_version "$wallet_schema"
 check_lifecycle_pin wallet_projection_schema_version "$projection_schema"
 check_lifecycle_pin wallet_value_encoding_version "$value_encoding"
 check_lifecycle_pin replay_format_version "$replay_format"
+check_lifecycle_pin block_digest_version "$block_digest"
 
 mutate_json_artifact() {
   local artifact_path="$1"
@@ -250,7 +252,7 @@ write_lifecycle_evidence() {
           subtree_root_count: 0,
           replay_format_version: $replay_format,
           sequence_digest: {
-            block_digest_version: 1,
+            block_digest_version: 2,
             sequence_digest_version: 1,
             block_count: 205,
             sha256: ("e" * 64)
@@ -273,7 +275,7 @@ write_lifecycle_evidence() {
         source_tip: {height: 205, hash_hex: ("c" * 64)},
         source_event_sequence: 1,
         source_sequence_digest: {
-          block_digest_version: 1,
+          block_digest_version: 2,
           sequence_digest_version: 1,
           block_count: 205,
           sha256: ("e" * 64)
@@ -597,7 +599,7 @@ cat >"$postgres_valid_report" <<'JSON'
     "contract_identity": "canonical-fixture",
     "fixture_format_version": 1,
     "canonical_block_facts_digest_evidence": {
-      "block_digest_version": 1,
+      "block_digest_version": 2,
       "sequence_digest_version": 1,
       "block_count": 10,
       "sequence_digest_sha256": "2222222222222222222222222222222222222222222222222222222222222222"

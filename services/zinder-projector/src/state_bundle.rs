@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
+    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigestVersion,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    CanonicalBlockReplayFormatVersion, ChainEpochId,
     MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES, Network, UtxoSetCommitmentScheme,
     wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
 };
@@ -854,8 +855,8 @@ fn decode_ready_evidence(
     ready: zinder_proto::v1::ingest::CanonicalOwnerCheckpointReadyEvidence,
 ) -> Result<DecodedCanonicalReadyEvidence, StateBundleError> {
     require_manifest_value(
-        ready.block_digest_version == 1,
-        "canonical block digest version must be exactly 1",
+        ready.block_digest_version == u32::from(CanonicalBlockFactsDigestVersion::CURRENT.value()),
+        "canonical block digest version must be the current version",
     )?;
     require_manifest_value(
         ready.replay_format_version == CanonicalBlockReplayFormatVersion::CURRENT.value(),
@@ -1260,8 +1261,8 @@ impl CanonicalCheckpointManifest {
             "canonical visible block count does not match the shared sequence digest",
         )?;
         require_manifest_value(
-            self.block_digest_version == 1,
-            "canonical block digest version must be 1",
+            self.block_digest_version == CanonicalBlockFactsDigestVersion::CURRENT.value(),
+            "canonical block digest version must be the current version",
         )?;
         require_manifest_value(
             self.replay_format_version == CanonicalBlockReplayFormatVersion::CURRENT.value(),
@@ -2877,7 +2878,7 @@ pub(crate) mod tests {
             visible_epoch: sequence,
             visible_event_sequence: sequence,
             visible_block_count: sequence,
-            block_digest_version: 1,
+            block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value(),
             replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT.value(),
             visible_sequence_digest: digest,
             visible_logical_replay_bytes: sequence * 100,

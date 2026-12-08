@@ -42,8 +42,8 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 Native services advertise network contract revision 18. Store admission checks
 the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 3`).
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 2)
-and the facts digest (`CanonicalBlockFactsDigestVersion::V1`) have their own
-versions.
+and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 2) have
+their own versions.
 Schema cutovers require fresh canonical, wallet, and materialized-view stores;
 state bundles and recovery archives must be captured again from the rebuilt stores.
 

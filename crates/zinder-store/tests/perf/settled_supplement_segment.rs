@@ -180,6 +180,8 @@ fn build_dense_canonical_facts(block: &CompactBlockArtifact) -> CanonicalBlockFa
                     orchard_action_count: 1,
                     ironwood_action_count: 0,
                     sprout_joinsplit_count: 0,
+                    transparent_input_size_bytes: 0,
+                    transparent_output_size_bytes: 0,
                 },
                 orchard_value_balance_zat: Some(-25_000),
                 orchard_anchor: Some([0x77; 32]),

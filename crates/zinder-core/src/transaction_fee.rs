@@ -402,6 +402,13 @@ mod tests {
         }
     }
 
+    /// A P2PKH input spending with a compressed key: a 36-byte outpoint, a
+    /// 107-byte script with its 1-byte length, and a 4-byte sequence number.
+    const P2PKH_INPUT_SIZE: u32 = 148;
+    /// A P2PKH output: an 8-byte value and a 25-byte script with its 1-byte
+    /// length.
+    const P2PKH_OUTPUT_SIZE: u32 = 34;
+
     fn counts(values: [u32; 7]) -> TransactionComponentCounts {
         TransactionComponentCounts {
             transparent_input_count: values[0],
@@ -411,6 +418,8 @@ mod tests {
             orchard_action_count: values[4],
             ironwood_action_count: values[5],
             sprout_joinsplit_count: values[6],
+            transparent_input_size_bytes: values[0] * P2PKH_INPUT_SIZE,
+            transparent_output_size_bytes: values[1] * P2PKH_OUTPUT_SIZE,
         }
     }
 

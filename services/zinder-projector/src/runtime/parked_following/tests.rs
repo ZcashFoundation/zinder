@@ -787,11 +787,12 @@ fn dense_canonical_block(
     if let Some(coinbase) = block.facts.transactions.first_mut() {
         coinbase.public_facts.version = TransactionVersion::V4;
         coinbase.public_facts.unsupported_sections = Vec::new();
-        coinbase.public_facts.counts = TransactionComponentCounts {
-            transparent_input_count: 1,
-            transparent_output_count: DENSE_BLOCK_OUTPUTS,
-            ..TransactionComponentCounts::EMPTY
-        };
+        coinbase.public_facts.counts =
+            zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
+                transparent_input_count: 1,
+                transparent_output_count: DENSE_BLOCK_OUTPUTS,
+                ..TransactionComponentCounts::EMPTY
+            });
         coinbase.transparent_inputs = vec![TransparentInputFact::new(
             0,
             TransparentOutPoint::COINBASE_SENTINEL,
@@ -801,7 +802,7 @@ fn dense_canonical_block(
     block.replay_envelope = encode_canonical_block_replay(
         &block.facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     Ok(block)
 }

@@ -139,6 +139,10 @@ pub mod lock_time {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LockTimeUnlocked {}
 /// Component counts feeding the privacy classifier and the wire surface.
+///
+/// The counts carry no serialized sizes, and ZIP 317 counts transparent inputs
+/// and outputs by size, so a transaction's logical actions cannot be derived
+/// from them. Read the `logical_actions` field beside them instead.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransactionComponentCounts {
@@ -348,7 +352,9 @@ pub struct TransactionDetailRequest {
 /// `zip317_conventional_fee_zat` is the ZIP 317 conventional fee for the
 /// transaction's shape: the marginal fee at the mined block height, or at the
 /// next block height for a mempool transaction, times its logical actions,
-/// with the ZIP 317 grace floor. It is absent for a coinbase and for a
+/// with the ZIP 317 grace floor. Transparent inputs and outputs count by
+/// serialized size: one action per started 150 bytes of inputs or 34 bytes of
+/// outputs, whichever is larger. It is absent for a coinbase and for a
 /// transaction whose version or sections Zinder does not model. It is the fee
 /// a wallet should attach, not the fee the transaction paid.
 ///
@@ -1396,9 +1402,10 @@ pub struct MempoolActivityEntry {
     /// `zip317_conventional_fee_zat`.
     #[prost(uint64, optional, tag = "7")]
     pub paid_fee_zat: ::core::option::Option<u64>,
-    /// ZIP-317 logical-action count for this entry. The fee floor formula's
-    /// input; surfaced separately so consumers can render fee-per-action
-    /// without re-deriving from the component counts.
+    /// ZIP-317 logical-action count for this entry, the fee floor formula's
+    /// input. Transparent inputs and outputs count by serialized size, which
+    /// `component_counts` does not carry, so consumers cannot derive this count
+    /// from them.
     #[prost(uint32, tag = "8")]
     pub logical_actions: u32,
     /// Parsed transaction component counts. These are derived from the live
@@ -2770,9 +2777,9 @@ pub struct TransactionFeesRecord {
     /// do not appear in this column family).
     #[prost(message, repeated, tag = "3")]
     pub transparent_inputs: ::prost::alloc::vec::Vec<TransparentInputValueRecord>,
-    /// ZIP-317 logical-action count, mirrored from the parsed component
-    /// counts so the mempool path can populate `MempoolActivityEntry.logical_actions`
-    /// without re-parsing.
+    /// ZIP-317 logical-action count, computed from the parsed component counts
+    /// and transparent serialized sizes so the mempool path can populate
+    /// `MempoolActivityEntry.logical_actions` without re-parsing.
     #[prost(uint32, tag = "4")]
     pub logical_actions: u32,
     /// Per-input post-quantum prevout values of a version 7 transaction,
@@ -2839,7 +2846,9 @@ pub struct RecentTransactionEntry {
     pub zip317_conventional_fee_zat: ::core::option::Option<u64>,
     #[prost(uint64, optional, tag = "10")]
     pub paid_fee_zat: ::core::option::Option<u64>,
-    /// ZIP-317 logical-action count before applying the fee layer's grace floor.
+    /// ZIP-317 logical-action count before applying the fee layer's grace
+    /// floor. Transparent inputs and outputs count by serialized size, so the
+    /// count cannot be derived from `component_counts`.
     #[prost(uint32, tag = "11")]
     pub logical_actions: u32,
 }
@@ -3001,11 +3010,10 @@ pub struct TransactionHistoryEntry {
     pub zip317_conventional_fee_zat: ::core::option::Option<u64>,
     #[prost(uint64, optional, tag = "10")]
     pub paid_fee_zat: ::core::option::Option<u64>,
-    /// ZIP-317 logical-action count for the transaction. Always set,
-    /// including for coinbase (which contributes a single transparent
-    /// output and therefore logical_actions = 1 after the GRACE_ACTIONS
-    /// floor is applied at the fee layer, but the unfloored count here is
-    /// the raw shape value).
+    /// ZIP-317 logical-action count for the transaction before the fee
+    /// layer's grace floor. Always set, including for a coinbase. Transparent
+    /// inputs and outputs count by serialized size, so the count cannot be
+    /// derived from `component_counts`.
     #[prost(uint32, tag = "11")]
     pub logical_actions: u32,
     /// Canonical zero-based position inside the block.

@@ -588,6 +588,8 @@ mod tests {
                     orchard_action_count: 0,
                     ironwood_action_count: 0,
                     sprout_joinsplit_count: 0,
+                    transparent_input_size_bytes: 0,
+                    transparent_output_size_bytes: 0,
                 },
                 orchard_value_balance_zat: None,
                 orchard_anchor: None,

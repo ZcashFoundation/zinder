@@ -143,9 +143,6 @@ pub struct CanonicalTransactionSupplement {
     pub intrinsic_value_balances: TransactionIntrinsicValueBalances,
     /// Explicit optional shielded anchors without all-zero sentinels.
     pub shielded_anchors: SupplementShieldedAnchors,
-    /// Exact [ZIP-317](https://zips.z.cash/zip-0317) logical action count when
-    /// all serialized transparent and shielded inputs to the formula are known.
-    pub zip317_logical_actions: Option<u32>,
     /// Transaction-derived fee and burn amounts.
     pub fee_and_burn: SupplementTxFeeAndBurn,
     /// Explicit transparent facts when divergent from Tag 1: synthetic
@@ -426,70 +423,6 @@ fn advance_compact_tx_lookup<'a>(
     }
 }
 
-const ZIP317_OUTPUT_DIVISOR: u64 = 34;
-
-const fn compact_size_len(len: u64) -> u64 {
-    if len < 253 {
-        1
-    } else if len <= 0xFFFF {
-        3
-    } else if len <= 0xFFFF_FFFF {
-        5
-    } else {
-        9
-    }
-}
-
-/// Computes exact ZIP-317 logical action count when no transparent inputs are
-/// present and all transparent output script lengths match `counts`.
-///
-/// Each item is an output's script length, or `None` for an output without
-/// a script, whose size the count cannot use.
-#[must_use]
-pub fn exact_zip317_logical_actions_from_outputs(
-    counts: TransactionComponentCounts,
-    output_scripts: impl IntoIterator<Item = Option<usize>>,
-) -> Option<u32> {
-    if counts.transparent_input_count != 0 {
-        return None;
-    }
-    let mut tx_out_total_size = 0_u64;
-    let mut observed_outputs = 0_u32;
-    for script_len in output_scripts {
-        observed_outputs = observed_outputs.checked_add(1)?;
-        let script_len_u64 = u64::try_from(script_len?).ok()?;
-        let output_bytes = 8_u64
-            .checked_add(compact_size_len(script_len_u64))?
-            .checked_add(script_len_u64)?;
-        tx_out_total_size = tx_out_total_size.checked_add(output_bytes)?;
-    }
-    if observed_outputs != counts.transparent_output_count {
-        return None;
-    }
-    let transparent_actions = tx_out_total_size.div_ceil(ZIP317_OUTPUT_DIVISOR);
-    let sprout_actions = u64::from(counts.sprout_joinsplit_count).checked_mul(2)?;
-    let sapling_actions = u64::from(counts.sapling_spend_count.max(counts.sapling_output_count));
-    let total = transparent_actions
-        .checked_add(sprout_actions)?
-        .checked_add(sapling_actions)?
-        .checked_add(u64::from(counts.orchard_action_count))?
-        .checked_add(u64::from(counts.ironwood_action_count))?;
-    u32::try_from(total).ok()
-}
-
-fn exact_zip317_logical_actions_from_facts(tx_facts: &CanonicalTransactionFacts) -> Option<u32> {
-    if !tx_facts.transparent_inputs.is_empty() {
-        return None;
-    }
-    exact_zip317_logical_actions_from_outputs(
-        tx_facts.public_facts.counts,
-        tx_facts
-            .transparent_outputs
-            .iter()
-            .map(|out| out.script_pub_key().map(<[u8]>::len)),
-    )
-}
-
 fn compact_tx_parts(
     compact_tx: &CompactTransaction,
 ) -> (
@@ -533,7 +466,6 @@ fn transaction_supplement_from_facts(
             ironwood: None,
             sapling: None,
         },
-        zip317_logical_actions: exact_zip317_logical_actions_from_facts(tx_facts),
         fee_and_burn: SupplementTxFeeAndBurn {
             fee_zat,
             burn_zat: None,
@@ -1128,7 +1060,6 @@ fn encode_tag2_tx(
     out.extend_from_slice(&tx.serialized_bytes_digest.as_bytes());
     encode_intrinsic_balances(out, tx.intrinsic_value_balances);
     encode_shielded_anchors(out, tx.shielded_anchors);
-    encode_optional_u32(out, tx.zip317_logical_actions);
     encode_optional_u64(out, tx.fee_and_burn.fee_zat);
     encode_optional_u64(out, tx.fee_and_burn.burn_zat);
     encode_tag2_tx_ext_tlvs(
@@ -1351,6 +1282,8 @@ fn encode_counts(out: &mut Vec<u8>, counts: TransactionComponentCounts) {
     out.extend_from_slice(&counts.orchard_action_count.to_be_bytes());
     out.extend_from_slice(&counts.ironwood_action_count.to_be_bytes());
     out.extend_from_slice(&counts.sprout_joinsplit_count.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_input_size_bytes.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_output_size_bytes.to_be_bytes());
 }
 
 const fn privacy_shape_code(shape: PrivacyShape) -> u8 {
@@ -1463,7 +1396,6 @@ fn decode_tag2_tx(
         sapling: read_optional_fixed::<32>(cursor, "Tag 2 sapling_anchor")?,
     };
     public_facts.orchard_anchor = shielded_anchors.orchard;
-    let zip317_logical_actions = read_optional_u32(cursor, "Tag 2 zip317_logical_actions")?;
     let fee_and_burn = SupplementTxFeeAndBurn {
         fee_zat: read_optional_u64(cursor, "Tag 2 fee_zat")?,
         burn_zat: read_optional_u64(cursor, "Tag 2 burn_zat")?,
@@ -1482,7 +1414,6 @@ fn decode_tag2_tx(
         serialized_bytes_digest,
         intrinsic_value_balances,
         shielded_anchors,
-        zip317_logical_actions,
         fee_and_burn,
         explicit_transparent_facts,
         version_7_facts,
@@ -1825,7 +1756,7 @@ fn decode_lock_time(cursor: &mut &[u8]) -> Result<LockTime, SettledSupplementSeg
 fn decode_counts(
     cursor: &mut &[u8],
 ) -> Result<TransactionComponentCounts, SettledSupplementSegmentError> {
-    Ok(TransactionComponentCounts {
+    let counts = TransactionComponentCounts {
         transparent_input_count: read_u32(cursor, "Tag 2 transparent_input_count")?,
         transparent_output_count: read_u32(cursor, "Tag 2 transparent_output_count")?,
         sapling_spend_count: read_u32(cursor, "Tag 2 sapling_spend_count")?,
@@ -1833,7 +1764,15 @@ fn decode_counts(
         orchard_action_count: read_u32(cursor, "Tag 2 orchard_action_count")?,
         ironwood_action_count: read_u32(cursor, "Tag 2 ironwood_action_count")?,
         sprout_joinsplit_count: read_u32(cursor, "Tag 2 sprout_joinsplit_count")?,
-    })
+        transparent_input_size_bytes: read_u32(cursor, "Tag 2 transparent_input_size_bytes")?,
+        transparent_output_size_bytes: read_u32(cursor, "Tag 2 transparent_output_size_bytes")?,
+    };
+    if !counts.transparent_sizes_fit_counts() {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(
+            "Tag 2 transparent sizes cannot hold the counted inputs and outputs".to_owned(),
+        ));
+    }
+    Ok(counts)
 }
 
 fn decode_privacy_shape(code: u8) -> Result<PrivacyShape, SettledSupplementSegmentError> {

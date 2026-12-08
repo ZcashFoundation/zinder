@@ -139,6 +139,11 @@ matched substrings of node messages broke whenever the wording changed.
       a pending one at the next block height, with the marginal fee that
       [ZIP 2009](https://zips.z.cash/zip-2009) sets for that network and
       height.
+    - The conventional fee counts transparent logical actions as ZIP 317
+      does, from the serialized sizes of the transparent inputs and outputs:
+      the larger of their totals divided by 150 and 34 bytes, each rounded
+      up. Canonical facts record both sizes, and a post-quantum input or
+      output counts at its serialized size.
     - A version 7 transaction states its fee. The paid-fee derivation
       returns that stored fee without resolving transparent inputs, so its
       callers do not change.
@@ -276,10 +281,13 @@ with their retry rules are in
   hides a known value.
 - **Price every conventional fee at 5,000 zatoshis per logical action.** It
   overstates the fee five times over once ZIP 2009 applies.
+- **Count each transparent input and output as one logical action.** It
+  overstates the fee for 75 or more compressed-key P2PKH inputs and for many
+  short outputs, and understates it for multisig inputs and long scripts.
 
 ## Revision history
 
-- 2026-12-08. Decision 13 moves native mempool entries' transparent outputs and spends to the surfaces that serve post-quantum coins.
+- 2026-12-08. Decision 13 moves native mempool entries' transparent outputs and spends to the surfaces that serve post-quantum coins. Decision 12 counts transparent logical actions from serialized sizes, which canonical replay format 2 and facts digest version 2 record, so every logical-action count and conventional fee on the wire changes meaning in place for transactions whose transparent parts are not P2PKH-sized.
 
 - 2026-12-07. Decision 1 stores the facts of version 7 transactions under canonical replay format 2, and the wire gains `TRANSACTION_VERSION_KIND_V7`. Decision 11 keeps a pending transaction whose bytes the build cannot decode visible as an opaque mempool entry, so `MempoolEntry.compact_transaction_data` becomes optional. Decision 12 routes every fee through one paid-fee and one conventional-fee derivation, prices the conventional fee by network and height, reports a paid fee for every privacy shape once its inputs resolve, and reads a version 7 transaction's stated fee. Paid-fee fields and `BlockSummary.fees_collected_zat` change meaning in place, `MempoolActivityEntry.zip317_conventional_fee_zat` becomes optional, and `TransactionDetailResponse` gains `zip317_conventional_fee_zat`. Decision 13 keys every transparent address index by a tagged `TransparentLockHash`, names a post-quantum key by its ZIP 316 Revision 2 lookup string under the draft ZIP's receiver rule, and lists the surfaces that serve post-quantum coins and those that leave them out. Wallet schema 5, UTXO commitment scheme 2, and new Explorer view schema versions mean existing wallet and view stores rebuild. Capabilities whose bytes changed meaning take new names, displaced-block archives keep post-quantum coinbase outputs, and native services advertise `contract_revision` 18.
 

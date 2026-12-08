@@ -9,8 +9,10 @@ use std::io::Cursor;
 
 use zcash_primitives::transaction::TxVersion as LibrustzcashTransactionVersion;
 use zebra_chain::{
-    parameters::NetworkUpgrade as ZebraNetworkUpgrade, serialization::ZcashDeserialize,
-    transaction::Transaction as ZebraTransaction, transparent::Input as ZebraTransparentInput,
+    parameters::NetworkUpgrade as ZebraNetworkUpgrade,
+    serialization::{ZcashDeserialize, ZcashSerialize},
+    transaction::Transaction as ZebraTransaction,
+    transparent::Input as ZebraTransparentInput,
 };
 use zinder_core::{
     AuthDigest, BlockHeight, ConsensusBranchId, LockTime, NetworkUpgradeActivations,
@@ -277,8 +279,10 @@ fn classify_transaction_version(transaction: &ZebraTransaction) -> TransactionVe
 /// validate, so the cap is defensive rather than load-bearing.
 #[must_use]
 pub fn transaction_component_counts(transaction: &ZebraTransaction) -> TransactionComponentCounts {
-    let transparent_input_count = u32::try_from(transaction.inputs().len()).unwrap_or(u32::MAX);
-    let transparent_output_count = u32::try_from(transaction.outputs().len()).unwrap_or(u32::MAX);
+    let inputs = transaction.inputs();
+    let outputs = transaction.outputs();
+    let transparent_input_count = u32::try_from(inputs.len()).unwrap_or(u32::MAX);
+    let transparent_output_count = u32::try_from(outputs.len()).unwrap_or(u32::MAX);
     let sapling_spend_count = u32::try_from(transaction.sapling_spends_count()).unwrap_or(u32::MAX);
     let sapling_output_count =
         u32::try_from(transaction.sapling_outputs().count()).unwrap_or(u32::MAX);
@@ -295,7 +299,18 @@ pub fn transaction_component_counts(transaction: &ZebraTransaction) -> Transacti
         orchard_action_count,
         ironwood_action_count,
         sprout_joinsplit_count,
+        transparent_input_size_bytes: serialized_size(&inputs),
+        transparent_output_size_bytes: serialized_size(&outputs),
     }
+}
+
+/// Total serialized size of `components` in bytes, saturating at `u32::MAX`.
+fn serialized_size<Component: ZcashSerialize>(components: &[Component]) -> u32 {
+    let total: usize = components
+        .iter()
+        .map(ZcashSerialize::zcash_serialized_size)
+        .sum();
+    u32::try_from(total).unwrap_or(u32::MAX)
 }
 
 fn transaction_identifiers(
@@ -873,6 +888,112 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn fixture_transparent_sizes_match_the_librustzcash_encoding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut sized_inputs = 0_usize;
+        for fixture_json in BLOCK_FIXTURES {
+            for (transaction, raw_transaction_bytes) in fixture_transactions(fixture_json)? {
+                let reference =
+                    LibrustzcashTransaction::read(&raw_transaction_bytes[..], BranchId::Canopy)?;
+                let expected = librustzcash_transparent_sizes(&reference)?;
+                let counts = super::transaction_component_counts(&transaction);
+
+                assert_eq!(
+                    (
+                        counts.transparent_input_size_bytes,
+                        counts.transparent_output_size_bytes
+                    ),
+                    expected
+                );
+                sized_inputs += transaction.inputs().len();
+            }
+        }
+        assert!(sized_inputs > 0, "fixtures carry no transparent inputs");
+        Ok(())
+    }
+
+    #[test]
+    fn transparent_sizes_count_each_script_and_its_length_prefix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for script_length in [0_usize, 25, 252, 253, 10_000] {
+            let length_prefix_size = if script_length < 253 { 1 } else { 3 };
+            let script = script_of_length(script_length)?;
+            let transparent_bundle = TransparentBundle {
+                vin: vec![
+                    TxIn::from_parts(OutPoint::new([0x42; 32], 0), script.clone(), u32::MAX),
+                    TxIn::from_parts(OutPoint::new([0x43; 32], 1), Script::default(), 0),
+                ],
+                vout: vec![
+                    TxOut::new(Zatoshis::ZERO, script),
+                    TxOut::new(Zatoshis::ZERO, Script::default()),
+                ],
+                authorization: TransparentAuthorized,
+            };
+            let transaction = LibrustzcashTransactionData::<Authorized>::from_parts(
+                LibrustzcashTransactionVersion::V5,
+                BranchId::Nu5,
+                0,
+                LibrustzcashBlockHeight::from_u32(0),
+                Some(transparent_bundle),
+                None,
+                None,
+                None,
+            )
+            .freeze()?;
+            let mut bytes = Vec::new();
+            transaction.write(&mut bytes)?;
+            let counts = super::transaction_component_counts(&parse_zebra_transaction(&bytes)?);
+
+            // An input is a 36-byte outpoint, the script, and a 4-byte
+            // sequence; an output is an 8-byte amount and the script.
+            let expected_input_size = (36 + length_prefix_size + script_length + 4) + 41;
+            let expected_output_size = (8 + length_prefix_size + script_length) + 9;
+            let expected = (
+                u32::try_from(expected_input_size)?,
+                u32::try_from(expected_output_size)?,
+            );
+            assert_eq!(
+                (
+                    counts.transparent_input_size_bytes,
+                    counts.transparent_output_size_bytes
+                ),
+                expected
+            );
+            assert_eq!(librustzcash_transparent_sizes(&transaction)?, expected);
+        }
+        Ok(())
+    }
+
+    fn script_of_length(script_length: usize) -> Result<Script, Box<dyn std::error::Error>> {
+        let mut encoded = Vec::with_capacity(script_length + 3);
+        if script_length < 253 {
+            encoded.push(u8::try_from(script_length)?);
+        } else {
+            encoded.push(0xfd);
+            encoded.extend_from_slice(&u16::try_from(script_length)?.to_le_bytes());
+        }
+        encoded.resize(encoded.len() + script_length, 0x51);
+        Ok(Script::read(&encoded[..])?)
+    }
+
+    fn librustzcash_transparent_sizes(
+        transaction: &LibrustzcashTransaction,
+    ) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+        let Some(bundle) = transaction.transparent_bundle() else {
+            return Ok((0, 0));
+        };
+        let mut inputs = Vec::new();
+        for input in &bundle.vin {
+            input.write(&mut inputs)?;
+        }
+        let mut outputs = Vec::new();
+        for output in &bundle.vout {
+            output.write(&mut outputs)?;
+        }
+        Ok((u32::try_from(inputs.len())?, u32::try_from(outputs.len())?))
     }
 
     /// Flips one byte of a captured v5 or v6 transaction at a time.

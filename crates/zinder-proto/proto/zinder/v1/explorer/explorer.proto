@@ -171,6 +171,10 @@ message LockTime {
 message LockTimeUnlocked {}
 
 // Component counts feeding the privacy classifier and the wire surface.
+//
+// The counts carry no serialized sizes, and ZIP 317 counts transparent inputs
+// and outputs by size, so a transaction's logical actions cannot be derived
+// from them. Read the `logical_actions` field beside them instead.
 message TransactionComponentCounts {
   uint32 transparent_input_count = 1;
   uint32 transparent_output_count = 2;
@@ -371,7 +375,9 @@ message TransactionDetailRequest {
 // `zip317_conventional_fee_zat` is the ZIP 317 conventional fee for the
 // transaction's shape: the marginal fee at the mined block height, or at the
 // next block height for a mempool transaction, times its logical actions,
-// with the ZIP 317 grace floor. It is absent for a coinbase and for a
+// with the ZIP 317 grace floor. Transparent inputs and outputs count by
+// serialized size: one action per started 150 bytes of inputs or 34 bytes of
+// outputs, whichever is larger. It is absent for a coinbase and for a
 // transaction whose version or sections Zinder does not model. It is the fee
 // a wallet should attach, not the fee the transaction paid.
 //
@@ -1288,9 +1294,10 @@ message MempoolActivityEntry {
   // `zip317_conventional_fee_zat`.
   optional uint64 paid_fee_zat = 7;
 
-  // ZIP-317 logical-action count for this entry. The fee floor formula's
-  // input; surfaced separately so consumers can render fee-per-action
-  // without re-deriving from the component counts.
+  // ZIP-317 logical-action count for this entry, the fee floor formula's
+  // input. Transparent inputs and outputs count by serialized size, which
+  // `component_counts` does not carry, so consumers cannot derive this count
+  // from them.
   uint32 logical_actions = 8;
 
   // Parsed transaction component counts. These are derived from the live
@@ -2614,9 +2621,9 @@ message TransactionFeesRecord {
   // do not appear in this column family).
   repeated TransparentInputValueRecord transparent_inputs = 3;
 
-  // ZIP-317 logical-action count, mirrored from the parsed component
-  // counts so the mempool path can populate `MempoolActivityEntry.logical_actions`
-  // without re-parsing.
+  // ZIP-317 logical-action count, computed from the parsed component counts
+  // and transparent serialized sizes so the mempool path can populate
+  // `MempoolActivityEntry.logical_actions` without re-parsing.
   uint32 logical_actions = 4;
 
   // Per-input post-quantum prevout values of a version 7 transaction,
@@ -2665,7 +2672,9 @@ message RecentTransactionEntry {
   uint32 size_bytes = 8;
   optional uint64 zip317_conventional_fee_zat = 9;
   optional uint64 paid_fee_zat = 10;
-  // ZIP-317 logical-action count before applying the fee layer's grace floor.
+  // ZIP-317 logical-action count before applying the fee layer's grace
+  // floor. Transparent inputs and outputs count by serialized size, so the
+  // count cannot be derived from `component_counts`.
   uint32 logical_actions = 11;
 }
 
@@ -2789,11 +2798,10 @@ message TransactionHistoryEntry {
   uint32 size_bytes = 8;
   optional uint64 zip317_conventional_fee_zat = 9;
   optional uint64 paid_fee_zat = 10;
-  // ZIP-317 logical-action count for the transaction. Always set,
-  // including for coinbase (which contributes a single transparent
-  // output and therefore logical_actions = 1 after the GRACE_ACTIONS
-  // floor is applied at the fee layer, but the unfloored count here is
-  // the raw shape value).
+  // ZIP-317 logical-action count for the transaction before the fee
+  // layer's grace floor. Always set, including for a coinbase. Transparent
+  // inputs and outputs count by serialized size, so the count cannot be
+  // derived from `component_counts`.
   uint32 logical_actions = 11;
   // Canonical zero-based position inside the block.
   uint32 transaction_index = 12;

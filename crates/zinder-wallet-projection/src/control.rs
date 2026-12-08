@@ -766,7 +766,7 @@ mod tests {
         );
         for index in 0..block_count {
             let digest = CanonicalBlockFactsDigest::from_reference_encoding(
-                CanonicalBlockFactsDigestVersion::V1,
+                CanonicalBlockFactsDigestVersion::CURRENT,
                 &index.to_be_bytes(),
             );
             assert!(builder.try_append(digest).is_ok());

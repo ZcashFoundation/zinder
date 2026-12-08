@@ -371,6 +371,19 @@ fn count_entries<T>(entries: &[T]) -> u32 {
     u32::try_from(entries.len()).unwrap_or(0)
 }
 
+/// Serialized size of `outputs`: each an 8-byte value and a length-prefixed
+/// script.
+fn serialized_output_size(outputs: &[CompactTransparentOutput]) -> u32 {
+    outputs
+        .iter()
+        .map(|output| {
+            let script_len = count_entries(&output.script_pub_key);
+            let length_prefix = if script_len < 253 { 1 } else { 3 };
+            8 + length_prefix + script_len
+        })
+        .sum()
+}
+
 fn present_tx_tuple(tx: &CompactTransaction) -> TxFactsSummary {
     (
         tx.transaction_id,
@@ -382,6 +395,8 @@ fn present_tx_tuple(tx: &CompactTransaction) -> TxFactsSummary {
             orchard_action_count: count_entries(&tx.data.orchard_actions),
             ironwood_action_count: count_entries(&tx.data.ironwood_actions),
             sprout_joinsplit_count: 0,
+            transparent_input_size_bytes: 148 * count_entries(&tx.data.transparent_inputs),
+            transparent_output_size_bytes: serialized_output_size(&tx.data.transparent_outputs),
         },
         (!tx.data.orchard_actions.is_empty()).then_some(-50_000),
         (!tx.data.orchard_actions.is_empty()).then_some([0_u8; 32]),
@@ -401,6 +416,8 @@ fn placeholder_tx_tuple(pos: usize) -> TxFactsSummary {
             orchard_action_count: 0,
             ironwood_action_count: 0,
             sprout_joinsplit_count: 0,
+            transparent_input_size_bytes: 0,
+            transparent_output_size_bytes: 0,
         },
         None,
         None,
@@ -1407,6 +1424,44 @@ fn tag2_extension_tlvs_fail_closed_on_mandatory_and_skip_optional() -> TestOutco
     )?;
     assert!(matches!(
         mand_reader.read_block(BlockHeight::new(81)),
+        Err(SettledSupplementSegmentError::PayloadIntegrity(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn tag2_counts_without_transparent_sizes_fail_closed() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let block = transparent_only_block(82)?;
+    let facts = make_canonical_facts(&block);
+    let mut canonical = CanonicalBlockSupplement::from_canonical_facts(&facts, Some(&block))?;
+    let spend = canonical
+        .transactions
+        .iter_mut()
+        .find(|tx| tx.public_facts.counts.transparent_input_count > 0)
+        .ok_or("transparent block has no spend")?;
+    spend.public_facts.counts.transparent_input_size_bytes = 0;
+
+    let path = dir.path().join("tag2_unsized.zstsup01");
+    let end_id = BlockId::new(block.height(), block.block_hash());
+    let mut writer = SettledSupplementSegmentWriter::create(
+        &path,
+        SupplementSegmentIdentity::span(Network::ZcashMainnet, 82, block.height(), end_id),
+        SettledSupplementSegmentWriteOptions::default(),
+    )?;
+    let record = BlockSupplementRecord {
+        transparent_transactions: transparent_supplement_from_compact(&block),
+        canonical_metadata: Some(canonical),
+    };
+    writer.push_record(end_id, block.previous_block_hash(), block.time(), &record)?;
+    let id = writer.finish()?;
+    let reader = SettledSupplementSegmentReader::open(
+        &path,
+        &id,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?;
+    assert!(matches!(
+        reader.read_canonical_metadata(block.height()),
         Err(SettledSupplementSegmentError::PayloadIntegrity(_))
     ));
     Ok(())
@@ -3387,21 +3442,26 @@ fn synthetic_tx_facts_with_scripts(
 fn zip317_regression_facts(height: BlockHeight) -> CanonicalBlockFacts {
     let p2pkh_only = TransactionComponentCounts {
         transparent_output_count: 1,
+        transparent_output_size_bytes: 34,
         ..TransactionComponentCounts::EMPTY
     };
     let large_script_with_orchard = TransactionComponentCounts {
         transparent_output_count: 1,
+        transparent_output_size_bytes: 8 + 1 + 100,
         orchard_action_count: 1,
         ..TransactionComponentCounts::EMPTY
     };
     let varint3_script_with_sprout = TransactionComponentCounts {
         transparent_output_count: 1,
+        transparent_output_size_bytes: 8 + 3 + 253,
         sprout_joinsplit_count: 1,
         ..TransactionComponentCounts::EMPTY
     };
-    let unknown_vin_size = TransactionComponentCounts {
+    let p2pkh_spend = TransactionComponentCounts {
         transparent_input_count: 1,
+        transparent_input_size_bytes: 148,
         transparent_output_count: 1,
+        transparent_output_size_bytes: 34,
         ..TransactionComponentCounts::EMPTY
     };
     CanonicalBlockFacts {
@@ -3437,7 +3497,7 @@ fn zip317_regression_facts(height: BlockHeight) -> CanonicalBlockFacts {
             synthetic_tx_facts_with_scripts(
                 height,
                 4,
-                unknown_vin_size,
+                p2pkh_spend,
                 vec![TransparentInputFact::new(
                     0,
                     TransparentOutPoint::new(det_txid(99), 0),
@@ -3448,55 +3508,19 @@ fn zip317_regression_facts(height: BlockHeight) -> CanonicalBlockFacts {
     }
 }
 
-#[test]
-fn tag2_zip317_logical_actions_uses_serialized_output_sizes_and_omits_unknown_vin_sizes()
--> TestOutcome {
-    let dir = TempDir::new()?;
-    let height = BlockHeight::new(610);
-    let facts = zip317_regression_facts(height);
-    let mut meta = CanonicalBlockSupplement::from_canonical_facts(&facts, None)?;
-    assert_eq!(meta.transactions[0].zip317_logical_actions, Some(1));
-    assert_eq!(meta.transactions[1].zip317_logical_actions, Some(5));
-    assert_ne!(
-        meta.transactions[1].zip317_logical_actions,
-        Some(facts.transactions[1].public_facts.counts.logical_actions())
-    );
-    assert_eq!(meta.transactions[2].zip317_logical_actions, Some(10));
-    assert_eq!(meta.transactions[3].zip317_logical_actions, None);
-
-    let seg_path = dir.path().join("zip317.zstsup01");
+fn write_canonical_metadata_segment(
+    path: &Path,
+    facts: &CanonicalBlockFacts,
+    meta: &CanonicalBlockSupplement,
+) -> TestOutcome<SettledSupplementSegmentReader> {
+    let height = facts.block_header.height;
     let end_id = BlockId::new(height, facts.block_header.block_hash);
     let mut writer = SettledSupplementSegmentWriter::create(
-        &seg_path,
+        path,
         SupplementSegmentIdentity::span(Network::ZcashMainnet, 1, height, end_id),
         SettledSupplementSegmentWriteOptions::default(),
     )?;
-    let record = BlockSupplementRecord {
-        transparent_transactions: Vec::new(),
-        canonical_metadata: Some(meta.clone()),
-    };
     writer.push_record(
-        end_id,
-        facts.block_header.parent_hash,
-        u32::try_from(facts.block_header.block_time)?,
-        &record,
-    )?;
-    let id = writer.finish()?;
-    let reader = SettledSupplementSegmentReader::open(
-        &seg_path,
-        &id,
-        SettledSupplementSegmentOpenOptions::default(),
-    )?;
-    assert_eq!(reader.read_canonical_metadata(height)?, Some(meta.clone()));
-
-    meta.transactions[3].zip317_logical_actions = Some(9);
-    let explicit_path = dir.path().join("zip317-explicit.zstsup01");
-    let mut explicit_writer = SettledSupplementSegmentWriter::create(
-        &explicit_path,
-        SupplementSegmentIdentity::span(Network::ZcashMainnet, 1, height, end_id),
-        SettledSupplementSegmentWriteOptions::default(),
-    )?;
-    explicit_writer.push_record(
         end_id,
         facts.block_header.parent_hash,
         u32::try_from(facts.block_header.block_time)?,
@@ -3505,13 +3529,47 @@ fn tag2_zip317_logical_actions_uses_serialized_output_sizes_and_omits_unknown_vi
             canonical_metadata: Some(meta.clone()),
         },
     )?;
-    let explicit_id = explicit_writer.finish()?;
-    let explicit_reader = SettledSupplementSegmentReader::open(
-        &explicit_path,
-        &explicit_id,
+    let id = writer.finish()?;
+    Ok(SettledSupplementSegmentReader::open(
+        path,
+        &id,
         SettledSupplementSegmentOpenOptions::default(),
+    )?)
+}
+
+fn zip317_logical_actions(meta: &CanonicalBlockSupplement) -> Vec<u32> {
+    meta.transactions
+        .iter()
+        .map(|tx| tx.public_facts.counts.logical_actions())
+        .collect()
+}
+
+#[test]
+fn tag2_round_trips_the_transparent_sizes_behind_zip317_logical_actions() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let height = BlockHeight::new(610);
+    let facts = zip317_regression_facts(height);
+    let mut meta = CanonicalBlockSupplement::from_canonical_facts(&facts, None)?;
+    assert_eq!(zip317_logical_actions(&meta), [1, 5, 10, 1]);
+
+    let reader =
+        write_canonical_metadata_segment(&dir.path().join("zip317.zstsup01"), &facts, &meta)?;
+    let read_back = reader
+        .read_canonical_metadata(height)?
+        .ok_or("the segment holds the block's canonical metadata")?;
+    assert_eq!(read_back, meta);
+    assert_eq!(zip317_logical_actions(&read_back), [1, 5, 10, 1]);
+
+    meta.transactions[3]
+        .public_facts
+        .counts
+        .transparent_input_size_bytes = 0;
+    let unsized_reader = write_canonical_metadata_segment(
+        &dir.path().join("zip317-unsized.zstsup01"),
+        &facts,
+        &meta,
     )?;
-    assert_eq!(explicit_reader.read_canonical_metadata(height)?, Some(meta));
+    assert!(unsized_reader.read_canonical_metadata(height).is_err());
     Ok(())
 }
 
@@ -3967,7 +4025,7 @@ fn expected_public_facts_len(facts: &TransactionPublicFacts) -> usize {
         + lock_len
         + (1 + usize::from(facts.expiry_height.is_some()) * 4)
         + 4
-        + 28
+        + 36
         + (1 + usize::from(facts.orchard_value_balance_zat.is_some()) * 8)
         + (1 + usize::from(facts.ironwood_value_balance_zat.is_some()) * 8)
         + 1
@@ -3989,7 +4047,6 @@ fn expected_legacy_tag2_payload_len(canonical: &CanonicalBlockSupplement) -> usi
             + 32
             + 32
             + (3 + anchors_count * 32)
-            + (1 + usize::from(tx.zip317_logical_actions.is_some()) * 4)
             + (2 + fee_burn_count * 8)
             + 2;
     }
@@ -4057,10 +4114,10 @@ fn real_coinbase_and_spend_block(
         make_meta(height),
     )?;
     let mut facts = make_canonical_facts(&block);
-    facts.transactions[0]
-        .public_facts
-        .counts
-        .transparent_input_count = 1;
+    let coinbase_counts = &mut facts.transactions[0].public_facts.counts;
+    coinbase_counts.transparent_input_count = 1;
+    // A null outpoint, a 4-byte height script, and a sequence number.
+    coinbase_counts.transparent_input_size_bytes = 36 + 1 + 4 + 4;
     facts.transactions[0].public_facts.privacy_shape = PrivacyShape::Coinbase;
     facts.transactions[1].public_facts.privacy_shape = PrivacyShape::TransparentOnly;
     Ok((block, facts))
@@ -4122,8 +4179,8 @@ fn real_shaped_blocks_roundtrip_canonical_facts_with_zero_extra_tag2_bytes() -> 
         let reconstructed = reconstruct_canonical_block_facts(facts.block_header.clone(), &record)?;
         assert_eq!(&reconstructed, facts);
         assert_eq!(
-            reconstructed.digest(CanonicalBlockFactsDigestVersion::V1),
-            facts.digest(CanonicalBlockFactsDigestVersion::V1)
+            reconstructed.digest(CanonicalBlockFactsDigestVersion::CURRENT),
+            facts.digest(CanonicalBlockFactsDigestVersion::CURRENT)
         );
     }
     Ok(())
@@ -4262,8 +4319,8 @@ fn divergent_blocks_roundtrip_canonical_facts_via_explicit_tlv() -> TestOutcome 
         let reconstructed = reconstruct_canonical_block_facts(facts.block_header.clone(), record)?;
         assert_eq!(&reconstructed, facts);
         assert_eq!(
-            reconstructed.digest(CanonicalBlockFactsDigestVersion::V1),
-            facts.digest(CanonicalBlockFactsDigestVersion::V1)
+            reconstructed.digest(CanonicalBlockFactsDigestVersion::CURRENT),
+            facts.digest(CanonicalBlockFactsDigestVersion::CURRENT)
         );
     }
 
@@ -4282,8 +4339,8 @@ fn divergent_blocks_roundtrip_canonical_facts_via_explicit_tlv() -> TestOutcome 
         reconstruct_canonical_block_facts(facts0.block_header.clone(), &pure_tag2_record)?;
     assert_eq!(reconstructed_pure, facts0);
     assert_eq!(
-        reconstructed_pure.digest(CanonicalBlockFactsDigestVersion::V1),
-        facts0.digest(CanonicalBlockFactsDigestVersion::V1)
+        reconstructed_pure.digest(CanonicalBlockFactsDigestVersion::CURRENT),
+        facts0.digest(CanonicalBlockFactsDigestVersion::CURRENT)
     );
     Ok(())
 }

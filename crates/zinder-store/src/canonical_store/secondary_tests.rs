@@ -1831,7 +1831,7 @@ fn build_empty_live_block(
     block.replay_envelope = zinder_core::encode_canonical_block_replay(
         &block.facts,
         zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
-        zinder_core::CanonicalBlockFactsDigestVersion::V1,
+        zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     block.transaction_blobs.clear();
     block.block_blob = None;
@@ -1929,7 +1929,7 @@ fn seed_multi_thousand_epoch_store(
             digest_builder.try_append(
                 block
                     .facts
-                    .digest(zinder_core::CanonicalBlockFactsDigestVersion::V1),
+                    .digest(zinder_core::CanonicalBlockFactsDigestVersion::CURRENT),
             )?;
             let visible_tip = BlockId::new(height, block.facts.block_header.block_hash);
             let replay_len = u64::try_from(block.replay_envelope.as_bytes().len())?;
@@ -3297,7 +3297,13 @@ fn boundary_tx_and_facts(
             data: tx_data,
         },
         CanonicalTransactionFacts {
-            public_facts: boundary_public_facts(tx_id, height_num, counts, shape, 256),
+            public_facts: boundary_public_facts(
+                tx_id,
+                height_num,
+                zinder_testkit::with_fixture_transparent_sizes(counts),
+                shape,
+                256,
+            ),
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 &height_num.to_be_bytes(),
             ),
@@ -3346,7 +3352,7 @@ fn boundary_build_block(
     let replay_envelope = encode_canonical_block_replay(
         &facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     let checkpoint = with_checkpoint
         .then(|| {

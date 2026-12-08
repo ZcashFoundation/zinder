@@ -1571,6 +1571,8 @@ mod tests {
                     orchard_action_count: 0,
                     ironwood_action_count: 0,
                     sprout_joinsplit_count: 0,
+                    transparent_input_size_bytes: 0,
+                    transparent_output_size_bytes: 10,
                 },
                 orchard_value_balance_zat: None,
                 orchard_anchor: None,
@@ -1679,7 +1681,7 @@ mod tests {
         let replay_envelope = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let build_block = CanonicalBuildBlock {
             facts,

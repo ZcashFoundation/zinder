@@ -176,7 +176,26 @@ pub struct TransactionComponentCounts {
     pub ironwood_action_count: u32,
     /// Sprout `JoinSplit` count.
     pub sprout_joinsplit_count: u32,
+    /// Serialized size of the transparent inputs in bytes, ZIP 317's
+    /// `tx_in_total_size`. A post-quantum input counts as its 36-byte
+    /// outpoint, 4-byte sequence number, 2-byte `sighashInfo`, and
+    /// length-prefixed script.
+    pub transparent_input_size_bytes: u32,
+    /// Serialized size of the transparent outputs in bytes, ZIP 317's
+    /// `tx_out_total_size`. A post-quantum output counts as 42 bytes.
+    pub transparent_output_size_bytes: u32,
 }
+
+/// ZIP 317 `p2pkh_standard_input_size`, in bytes.
+const ZIP317_P2PKH_STANDARD_INPUT_SIZE: u32 = 150;
+/// ZIP 317 `p2pkh_standard_output_size`, in bytes.
+const ZIP317_P2PKH_STANDARD_OUTPUT_SIZE: u32 = 34;
+/// Smallest serialized transparent input: an outpoint, an empty
+/// length-prefixed script, and a sequence number.
+const MIN_TRANSPARENT_INPUT_SIZE: u64 = 36 + 1 + 4;
+/// Smallest serialized transparent output: a value and an empty
+/// length-prefixed script.
+const MIN_TRANSPARENT_OUTPUT_SIZE: u64 = 8 + 1;
 
 impl TransactionComponentCounts {
     /// All-zero counts marker, useful as a default for unsupported transactions.
@@ -188,7 +207,34 @@ impl TransactionComponentCounts {
         orchard_action_count: 0,
         ironwood_action_count: 0,
         sprout_joinsplit_count: 0,
+        transparent_input_size_bytes: 0,
+        transparent_output_size_bytes: 0,
     };
+
+    /// Returns `true` when the transparent sizes can hold the counted
+    /// inputs and outputs: zero without any, and at least the smallest
+    /// serialized input or output for each one.
+    ///
+    /// Stored counts that fail this check were written without their sizes.
+    #[must_use]
+    pub fn transparent_sizes_fit_counts(self) -> bool {
+        fn fits(count: u32, size_bytes: u32, min_size: u64) -> bool {
+            if count == 0 {
+                size_bytes == 0
+            } else {
+                u64::from(size_bytes) >= u64::from(count) * min_size
+            }
+        }
+        fits(
+            self.transparent_input_count,
+            self.transparent_input_size_bytes,
+            MIN_TRANSPARENT_INPUT_SIZE,
+        ) && fits(
+            self.transparent_output_count,
+            self.transparent_output_size_bytes,
+            MIN_TRANSPARENT_OUTPUT_SIZE,
+        )
+    }
 
     /// Returns `true` when the transaction has any transparent inputs.
     #[must_use]
@@ -217,20 +263,15 @@ impl TransactionComponentCounts {
     /// count for this component shape.
     ///
     /// The count is the sum of each pool's contribution:
-    /// `max(transparent_input_count, transparent_output_count) +
-    /// 2 * sprout_joinsplit_count + max(sapling_spend_count,
-    /// sapling_output_count) + orchard_action_count + ironwood_action_count`.
-    /// The `max` folds inputs against outputs *within* the transparent and
-    /// Sapling pools; the pools themselves add.
     ///
-    /// The transparent term counts inputs and outputs where ZIP-317 divides
-    /// their total serialized sizes by 150 and 34 bytes
-    /// (`max(ceil(tx_in_total_size / 150), ceil(tx_out_total_size / 34))`).
-    /// The two agree for P2PKH outputs and for up to 74 compressed-key
-    /// P2PKH inputs. The count runs high when inputs or outputs are smaller
-    /// than those sizes, such as 75 or more 148-byte P2PKH inputs or 17 or
-    /// more 32-byte P2SH outputs, and low when they are larger, such as
-    /// multisig inputs or long scripts.
+    /// ```text
+    /// max(ceil(transparent_input_size_bytes / 150),
+    ///     ceil(transparent_output_size_bytes / 34))
+    ///   + 2 * sprout_joinsplit_count
+    ///   + max(sapling_spend_count, sapling_output_count)
+    ///   + orchard_action_count
+    ///   + ironwood_action_count
+    /// ```
     ///
     /// The grace-actions floor is **not** applied here; this is the raw
     /// shape-derived count consumers surface on per-transaction views.
@@ -238,10 +279,16 @@ impl TransactionComponentCounts {
     /// applies it.
     #[must_use]
     pub const fn logical_actions(self) -> u32 {
-        let transparent_logical = if self.transparent_input_count > self.transparent_output_count {
-            self.transparent_input_count
+        let input_actions = self
+            .transparent_input_size_bytes
+            .div_ceil(ZIP317_P2PKH_STANDARD_INPUT_SIZE);
+        let output_actions = self
+            .transparent_output_size_bytes
+            .div_ceil(ZIP317_P2PKH_STANDARD_OUTPUT_SIZE);
+        let transparent_logical = if input_actions > output_actions {
+            input_actions
         } else {
-            self.transparent_output_count
+            output_actions
         };
         let sapling_logical = if self.sapling_spend_count > self.sapling_output_count {
             self.sapling_spend_count
@@ -400,7 +447,15 @@ fn classify_non_coinbase(counts: TransactionComponentCounts) -> PrivacyShape {
 mod tests {
     use super::*;
 
-    /// Builds counts from a positional array.
+    /// A P2PKH input spending with a compressed key: a 36-byte outpoint, a
+    /// 107-byte script with its 1-byte length, and a 4-byte sequence number.
+    const P2PKH_INPUT_SIZE: u32 = 148;
+    /// A P2PKH output: an 8-byte value and a 25-byte script with its 1-byte
+    /// length.
+    const P2PKH_OUTPUT_SIZE: u32 = 34;
+
+    /// Builds counts from a positional array, sizing each transparent input
+    /// and output as P2PKH.
     ///
     /// Indices: `[transparent_in, transparent_out, sapling_spend, sapling_out, orchard_action, ironwood_action, sprout_joinsplit]`.
     fn counts(values: [u32; 7]) -> TransactionComponentCounts {
@@ -412,6 +467,8 @@ mod tests {
             orchard_action_count: values[4],
             ironwood_action_count: values[5],
             sprout_joinsplit_count: values[6],
+            transparent_input_size_bytes: values[0] * P2PKH_INPUT_SIZE,
+            transparent_output_size_bytes: values[1] * P2PKH_OUTPUT_SIZE,
         }
     }
 
@@ -516,6 +573,50 @@ mod tests {
         // ZIP 317 contribution_Sprout = 2 * nJoinSplit.
         assert_eq!(counts([0, 0, 0, 0, 0, 0, 3]).logical_actions(), 6);
         assert_eq!(counts([1, 1, 0, 0, 0, 0, 1]).logical_actions(), 3);
+    }
+
+    #[test]
+    fn logical_actions_count_transparent_bytes_rather_than_parts() {
+        // 75 P2PKH inputs fill 11,100 bytes, exactly 74 standard inputs.
+        assert_eq!(counts([75, 0, 0, 0, 0, 0, 0]).logical_actions(), 74);
+        // 17 P2SH outputs of 32 bytes fill 544 bytes, exactly 16 standard outputs.
+        let p2sh_outputs = TransactionComponentCounts {
+            transparent_output_size_bytes: 17 * 32,
+            ..counts([0, 17, 0, 0, 0, 0, 0])
+        };
+        assert_eq!(p2sh_outputs.logical_actions(), 16);
+        // A 2-of-3 multisig input with a 253-byte script spans two standard inputs.
+        let multisig_input = TransactionComponentCounts {
+            transparent_input_size_bytes: 36 + 3 + 253 + 4,
+            ..counts([1, 1, 0, 0, 0, 0, 0])
+        };
+        assert_eq!(multisig_input.logical_actions(), 2);
+        // One byte over the standard output size rounds up to a second action.
+        let long_output = TransactionComponentCounts {
+            transparent_output_size_bytes: P2PKH_OUTPUT_SIZE + 1,
+            ..counts([0, 1, 0, 0, 0, 0, 0])
+        };
+        assert_eq!(long_output.logical_actions(), 2);
+    }
+
+    #[test]
+    fn transparent_sizes_fit_counts_requires_the_smallest_serialized_parts() {
+        let sized =
+            |input_count, input_size, output_count, output_size| TransactionComponentCounts {
+                transparent_input_count: input_count,
+                transparent_input_size_bytes: input_size,
+                transparent_output_count: output_count,
+                transparent_output_size_bytes: output_size,
+                ..TransactionComponentCounts::EMPTY
+            };
+        assert!(sized(0, 0, 0, 0).transparent_sizes_fit_counts());
+        assert!(sized(2, 82, 2, 18).transparent_sizes_fit_counts());
+        assert!(!sized(2, 81, 2, 18).transparent_sizes_fit_counts());
+        assert!(!sized(2, 82, 2, 17).transparent_sizes_fit_counts());
+        assert!(!sized(0, 41, 0, 0).transparent_sizes_fit_counts());
+        assert!(!sized(0, 0, 0, 9).transparent_sizes_fit_counts());
+        assert!(!sized(1, 0, 0, 0).transparent_sizes_fit_counts());
+        assert!(!sized(u32::MAX, u32::MAX, 0, 0).transparent_sizes_fit_counts());
     }
 
     #[test]

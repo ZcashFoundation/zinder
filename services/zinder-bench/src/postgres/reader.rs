@@ -1592,7 +1592,7 @@ fn verify_settled_span_blocks(
                 )));
             }
         }
-        let block_digest = facts.digest(CanonicalBlockFactsDigestVersion::V1);
+        let block_digest = facts.digest(CanonicalBlockFactsDigestVersion::CURRENT);
         cursor
             .sequence_builder
             .try_append(block_digest)

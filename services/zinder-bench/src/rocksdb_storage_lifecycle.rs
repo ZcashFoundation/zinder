@@ -890,7 +890,7 @@ fn wallet_ready_summary(
         source_tip: block_id_summary(report.source_position.tip),
         source_event_sequence: report.source_position.event_sequence,
         source_sequence_digest: CanonicalBlockFactsSequenceDigestSummary::from_digest(
-            zinder_core::CanonicalBlockFactsDigestVersion::V1,
+            zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
             report.source_sequence_digest,
         ),
         wallet_projection_digest_hex: hex::encode(report.projection_digest.as_bytes()),

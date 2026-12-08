@@ -1707,7 +1707,9 @@ impl<'store> WalletTransitionPlanner<'store> {
     ) -> Result<(), RocksDbWalletError> {
         if replay.format_version() != CanonicalBlockReplayFormatVersion::CURRENT
             || replay.reference_digest()
-                != replay.facts().digest(CanonicalBlockFactsDigestVersion::V1)
+                != replay
+                    .facts()
+                    .digest(CanonicalBlockFactsDigestVersion::CURRENT)
         {
             return Err(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "bounded canonical replay does not satisfy the admitted facts contract",
@@ -2796,7 +2798,7 @@ mod tests {
         let after = extend_source_sequence_digest(
             source,
             CanonicalBlockFactsDigest::from_reference_encoding(
-                CanonicalBlockFactsDigestVersion::V1,
+                CanonicalBlockFactsDigestVersion::CURRENT,
                 b"checkpointed height-101 replay",
             ),
         )?;
@@ -3614,10 +3616,10 @@ mod tests {
             lock_time: LockTime::Unlocked,
             expiry_height: None,
             size_bytes: 1,
-            counts: TransactionComponentCounts {
+            counts: zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
@@ -3652,10 +3654,14 @@ mod tests {
         transparent_outputs: Vec<TransparentOutputFact>,
     ) -> CanonicalTransactionFacts {
         let mut public_facts = transparent_spend_public_facts(transaction_id);
-        public_facts.counts.transparent_input_count =
-            u32::try_from(transparent_inputs.len()).unwrap_or(u32::MAX);
-        public_facts.counts.transparent_output_count =
-            u32::try_from(transparent_outputs.len()).unwrap_or(u32::MAX);
+        public_facts.counts =
+            zinder_testkit::with_fixture_transparent_sizes(TransactionComponentCounts {
+                transparent_input_count: u32::try_from(transparent_inputs.len())
+                    .unwrap_or(u32::MAX),
+                transparent_output_count: u32::try_from(transparent_outputs.len())
+                    .unwrap_or(u32::MAX),
+                ..TransactionComponentCounts::EMPTY
+            });
         CanonicalTransactionFacts {
             public_facts,
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0x66]),
@@ -3722,7 +3728,7 @@ mod tests {
         let replay_envelope = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(CanonicalBuildBlock {
             facts,

@@ -2313,7 +2313,7 @@ mod tests {
         let blocks: Vec<SettledSegmentBlock> = fixtures
             .into_iter()
             .map(|(compact_block, facts)| SettledSegmentBlock {
-                block_digest: facts.digest(CanonicalBlockFactsDigestVersion::V1),
+                block_digest: facts.digest(CanonicalBlockFactsDigestVersion::CURRENT),
                 facts,
                 compact_block,
                 raw_block_bytes: None,

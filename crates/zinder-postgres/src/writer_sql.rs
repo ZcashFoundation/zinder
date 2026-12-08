@@ -111,7 +111,7 @@ pub(crate) fn prepare_build_block(
 
     let block_digest = block
         .facts
-        .digest(zinder_core::CanonicalBlockFactsDigestVersion::V1);
+        .digest(zinder_core::CanonicalBlockFactsDigestVersion::CURRENT);
     Ok(PreparedBlockRows {
         height: header.height,
         block_hash: header.block_hash,
@@ -793,7 +793,7 @@ fn decode_live_tail_segment_rows_sync(
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
             })?;
-        let block_digest = facts.digest(zinder_core::CanonicalBlockFactsDigestVersion::V1);
+        let block_digest = facts.digest(zinder_core::CanonicalBlockFactsDigestVersion::CURRENT);
         let raw_tx_slices = raw_slices_bytes
             .as_deref()
             .map(decode_raw_tx_slices_bytes)

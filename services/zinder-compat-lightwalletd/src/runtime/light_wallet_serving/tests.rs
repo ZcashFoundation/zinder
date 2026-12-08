@@ -211,7 +211,7 @@ fn lifecycle_build_block(
         replay_envelope: encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?,
         compact_block: block.compact_block_artifact(),
         tip_metadata: ChainTipMetadata::new(0, 0, 0),

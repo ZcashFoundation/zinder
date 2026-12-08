@@ -612,7 +612,7 @@ impl<'encoded> Decoder<'encoded> {
         &self,
         ready_evidence: &CanonicalStoreReadyEvidence,
     ) -> Result<(), CanonicalStoreError> {
-        if ready_evidence.block_digest_version != CanonicalBlockFactsDigestVersion::V1
+        if ready_evidence.block_digest_version != CanonicalBlockFactsDigestVersion::CURRENT
             || ready_evidence.replay_format_version != CanonicalBlockReplayFormatVersion::CURRENT
             || ready_evidence.sequence_digest_version
                 != CanonicalBlockFactsSequenceDigestVersion::V1
@@ -864,20 +864,27 @@ mod tests {
             })?;
         assert!(error.to_string().contains("invalid chain position"));
 
-        let mut wrong_version = encoded;
         let block_digest_version = block_count + 8;
-        wrong_version[block_digest_version..block_digest_version + 2]
-            .copy_from_slice(&2_u16.to_le_bytes());
-        let error = decode_store_control(Path::new("canonical"), &wrong_version)
-            .err()
-            .ok_or_else(|| {
-                CanonicalStoreError::admission(Path::new("canonical"), "expected error")
-            })?;
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported canonical block facts digest version 2")
-        );
+        for (version, expected_error) in [
+            (
+                1_u16,
+                "ready store control has an unsupported contract version",
+            ),
+            (3_u16, "unsupported canonical block facts digest version 3"),
+        ] {
+            let mut wrong_version = encoded.clone();
+            wrong_version[block_digest_version..block_digest_version + 2]
+                .copy_from_slice(&version.to_le_bytes());
+            let error = decode_store_control(Path::new("canonical"), &wrong_version)
+                .err()
+                .ok_or_else(|| {
+                    CanonicalStoreError::admission(Path::new("canonical"), "expected error")
+                })?;
+            assert!(
+                error.to_string().contains(expected_error),
+                "digest version {version}: {error}"
+            );
+        }
         Ok(())
     }
 
@@ -1091,7 +1098,11 @@ mod tests {
         encoded.extend_from_slice(&1_u64.to_le_bytes());
         encoded.extend_from_slice(&1_u64.to_le_bytes());
         encoded.extend_from_slice(&2_u64.to_le_bytes());
-        encoded.extend_from_slice(&CanonicalBlockFactsDigestVersion::V1.value().to_le_bytes());
+        encoded.extend_from_slice(
+            &CanonicalBlockFactsDigestVersion::CURRENT
+                .value()
+                .to_le_bytes(),
+        );
         encoded.extend_from_slice(
             &CanonicalBlockReplayFormatVersion::CURRENT
                 .value()
@@ -1182,7 +1193,7 @@ mod tests {
                 visible_epoch: ChainEpochId::new(1),
                 visible_event_sequence: 1,
                 visible_block_count: 2,
-                block_digest_version: CanonicalBlockFactsDigestVersion::V1,
+                block_digest_version: CanonicalBlockFactsDigestVersion::CURRENT,
                 replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
                 sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
                 visible_sequence_digest: [3; 32],

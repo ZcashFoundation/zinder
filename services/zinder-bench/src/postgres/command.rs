@@ -1194,7 +1194,8 @@ mod tests {
             fixture_format_version: FIXTURE_FORMAT_VERSION,
             canonical_artifact_schema_version: 2,
             canonical_block_facts_digest_evidence: CanonicalBlockFactsDigestEvidence {
-                block_digest_version: 1,
+                block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT
+                    .value(),
                 sequence_digest_version: 1,
                 block_count: 10,
                 sequence_digest_sha256: "22".repeat(32),

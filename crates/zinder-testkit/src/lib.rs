@@ -83,7 +83,7 @@ pub use canonical_writer_fixture::{CanonicalBaseline, CanonicalWriterFixture};
 pub use chain_fixture::{
     ChainFixture, FixtureBlock, FixtureTransactionRows, build_fixture_transaction_rows,
     encode_fixture_block_replay, encode_fixture_block_replay_with_raw_block,
-    synthetic_transaction_public_facts,
+    synthetic_transaction_public_facts, with_fixture_transparent_sizes,
 };
 pub use commitment_tree_fixtures::{
     FIXTURE_NOTE_COMMITMENT, completed_sapling_subtree_frontier, completed_subtree_frontier,

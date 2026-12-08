@@ -74,6 +74,7 @@ use zinder_store::{
 use zinder_testkit::{
     IngestControlFixture, WalletServingStoreFixture,
     open_test_materialized_view_store_for_canonical, sample_regtest_upgrade_activations,
+    with_fixture_transparent_sizes,
 };
 
 const TEST_REORG_WINDOW: u32 = 4;
@@ -506,11 +507,11 @@ fn make_coinbase_spec(height: u32, reward_zat: u64, pubkey_hash: [u8; 20]) -> Re
             lock_time: LockTime::Height(BlockHeight::new(0)),
             expiry_height: None,
             size_bytes: u32::try_from(raw_bytes.len())?,
-            counts: TransactionComponentCounts {
+            counts: with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 transparent_output_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
@@ -550,11 +551,11 @@ fn make_spend_spec(
             lock_time: LockTime::Height(BlockHeight::new(0)),
             expiry_height: None,
             size_bytes: u32::try_from(raw_bytes.len())?,
-            counts: TransactionComponentCounts {
+            counts: with_fixture_transparent_sizes(TransactionComponentCounts {
                 transparent_input_count: 1,
                 transparent_output_count: 1,
                 ..TransactionComponentCounts::EMPTY
-            },
+            }),
             orchard_value_balance_zat: None,
             orchard_anchor: None,
             ironwood_value_balance_zat: None,
@@ -816,7 +817,7 @@ fn assemble_block(
     let replay_envelope = encode_canonical_block_replay(
         &facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     let final_roots = build_final_note_roots(height, block_hash, &committed.frontiers);
     let build_block = CanonicalBuildBlock {

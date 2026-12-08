@@ -32,9 +32,8 @@ use crate::{
         BlockSupplementRecord, CanonicalBlockSupplement, CanonicalTransactionSupplement,
         CompactTransparentSupplementTx, SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES,
         SupplementShieldedAnchors, SupplementTxFeeAndBurn, Version7FactsViolation,
-        Version7TransactionFacts, exact_zip317_logical_actions_from_outputs,
-        reconstruct_compact_block_artifact, transparent_supplement_from_compact,
-        validate_and_inspect_shielded_block_wire,
+        Version7TransactionFacts, reconstruct_compact_block_artifact,
+        transparent_supplement_from_compact, validate_and_inspect_shielded_block_wire,
     },
 };
 
@@ -785,7 +784,7 @@ impl LiveTailBlockRecord {
                 encode_canonical_block_replay(
                     facts,
                     CanonicalBlockReplayFormatVersion::CURRENT,
-                    CanonicalBlockFactsDigestVersion::V1,
+                    CanonicalBlockFactsDigestVersion::CURRENT,
                 )
                 .map(|envelope| envelope.as_bytes().len())
             })
@@ -1349,7 +1348,6 @@ fn scan_canonical_tx_supplement_for_wide_fee(
     skip_opt(cursor, 32, "canonical_tx_sup.orchard_anchor")?;
     skip_opt(cursor, 32, "canonical_tx_sup.ironwood_anchor")?;
     skip_opt(cursor, 32, "canonical_tx_sup.sapling_anchor")?;
-    skip_opt(cursor, 4, "canonical_tx_sup.zip317")?;
     let wide_fee = opt_u64_exceeds_u32(cursor, "canonical_tx_sup.fee_zat")?;
     skip_opt(cursor, 8, "canonical_tx_sup.burn_zat")?;
     skip_explicit_transparent_facts(cursor, is_version_7)?;
@@ -1396,7 +1394,7 @@ fn skip_public_facts(cursor: &mut ByteReader<'_>) -> Result<bool, SettledSegment
         }
     }
     skip_opt(cursor, 4, "public_facts.expiry")?;
-    let _ = cursor.read_slice(4 + 28, "public_facts.size_and_counts")?;
+    let _ = cursor.read_slice(4 + COMPONENT_COUNTS_LEN, "public_facts.size_and_counts")?;
     skip_opt(cursor, 8, "public_facts.orchard_vb")?;
     skip_opt(cursor, 32, "public_facts.orchard_anchor")?;
     skip_opt(cursor, 8, "public_facts.ironwood_vb")?;
@@ -1584,12 +1582,6 @@ fn validate_canonical_meta_order(
                 "canonical supplement transaction indexes are not contiguous from zero".to_owned(),
             ));
         }
-        let matched_compact_tx = reconstructed
-            .transactions()
-            .binary_search_by_key(&expected_idx, |tx| tx.index)
-            .ok()
-            .map(|pos| &reconstructed.transactions()[pos]);
-        validate_canonical_tx_zip317_actions(tx_sup, matched_compact_tx)?;
     }
     for compact_tx in reconstructed.transactions() {
         let idx = usize::try_from(compact_tx.index).map_err(|_| {
@@ -1609,66 +1601,6 @@ fn validate_canonical_meta_order(
                 "canonical supplement disagrees with reconstructed compact transaction".to_owned(),
             ));
         }
-    }
-    Ok(())
-}
-
-fn validate_canonical_tx_zip317_actions(
-    tx_sup: &CanonicalTransactionSupplement,
-    matched_compact_tx: Option<&zinder_core::CompactTransaction>,
-) -> Result<(), SettledSegmentsError> {
-    let Some(observed_actions) = tx_sup.zip317_logical_actions else {
-        return Ok(());
-    };
-    let counts = tx_sup.public_facts.counts;
-    let exact = if counts.transparent_input_count == 0 {
-        if counts.transparent_output_count == 0 {
-            exact_zip317_logical_actions_from_outputs(counts, std::iter::empty())
-        } else if let Some(explicit) = &tx_sup.explicit_transparent_facts {
-            exact_zip317_logical_actions_from_outputs(
-                counts,
-                explicit
-                    .transparent_outputs
-                    .iter()
-                    .map(|out| out.script_pub_key().map(<[u8]>::len)),
-            )
-        } else if let Some(compact_tx) = matched_compact_tx {
-            exact_zip317_logical_actions_from_outputs(
-                counts,
-                compact_tx
-                    .data
-                    .transparent_outputs
-                    .iter()
-                    .map(|out| Some(out.script_pub_key.len())),
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some(expected) = exact {
-        if observed_actions != expected {
-            return Err(SettledSegmentsError::Integrity(
-                "canonical supplement ZIP-317 logical actions mismatch".to_owned(),
-            ));
-        }
-        return Ok(());
-    }
-    let min_vin = (u64::from(counts.transparent_input_count).saturating_mul(41)).div_ceil(150);
-    let min_vout = (u64::from(counts.transparent_output_count).saturating_mul(9)).div_ceil(34);
-    let min_sprout = u64::from(counts.sprout_joinsplit_count).saturating_mul(2);
-    let min_sapling = u64::from(counts.sapling_spend_count.max(counts.sapling_output_count));
-    let min_total = min_vin
-        .max(min_vout)
-        .saturating_add(min_sprout)
-        .saturating_add(min_sapling)
-        .saturating_add(u64::from(counts.orchard_action_count))
-        .saturating_add(u64::from(counts.ironwood_action_count));
-    if u64::from(observed_actions) < min_total {
-        return Err(SettledSegmentsError::Integrity(
-            "canonical supplement ZIP-317 logical actions below structural minimum".to_owned(),
-        ));
     }
     Ok(())
 }
@@ -1770,7 +1702,7 @@ fn validate_canonical_facts_replay(
     let envelope = encode_canonical_block_replay(
         facts,
         CanonicalBlockReplayFormatVersion::CURRENT,
-        CanonicalBlockFactsDigestVersion::V1,
+        CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     if envelope.as_bytes().len() > SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES {
         return Err(SettledSegmentsError::InvalidFormat(format!(
@@ -2016,7 +1948,6 @@ fn encode_canonical_tx_supplement(
     encode_opt_fixed(out, tx_sup.shielded_anchors.orchard);
     encode_opt_fixed(out, tx_sup.shielded_anchors.ironwood);
     encode_opt_fixed(out, tx_sup.shielded_anchors.sapling);
-    encode_opt_u32(out, tx_sup.zip317_logical_actions);
     encode_opt_u64(out, tx_sup.fee_and_burn.fee_zat);
     encode_opt_u64(out, tx_sup.fee_and_burn.burn_zat);
     encode_explicit_transparent_facts(out, tx_sup.explicit_transparent_facts.as_ref())?;
@@ -2143,7 +2074,6 @@ fn decode_canonical_tx_supplement(
             "canonical supplement orchard anchor disagrees with public_facts".to_owned(),
         ));
     }
-    let zip317_logical_actions = decode_opt_u32(cursor, "canonical_tx_sup.zip317")?;
     let fee_and_burn = SupplementTxFeeAndBurn {
         fee_zat: decode_opt_u64(cursor, "canonical_tx_sup.fee_zat")?,
         burn_zat: decode_opt_u64(cursor, "canonical_tx_sup.burn_zat")?,
@@ -2161,7 +2091,6 @@ fn decode_canonical_tx_supplement(
         serialized_bytes_digest,
         intrinsic_value_balances,
         shielded_anchors,
-        zip317_logical_actions,
         fee_and_burn,
         explicit_transparent_facts,
         version_7_facts,
@@ -2464,6 +2393,9 @@ fn decode_lock_time(cursor: &mut ByteReader<'_>) -> Result<LockTime, SettledSegm
     }
 }
 
+/// Encoded width of [`TransactionComponentCounts`]: nine big-endian `u32`s.
+const COMPONENT_COUNTS_LEN: usize = 9 * 4;
+
 fn encode_component_counts(out: &mut Vec<u8>, counts: TransactionComponentCounts) {
     out.extend_from_slice(&counts.transparent_input_count.to_be_bytes());
     out.extend_from_slice(&counts.transparent_output_count.to_be_bytes());
@@ -2472,12 +2404,14 @@ fn encode_component_counts(out: &mut Vec<u8>, counts: TransactionComponentCounts
     out.extend_from_slice(&counts.orchard_action_count.to_be_bytes());
     out.extend_from_slice(&counts.ironwood_action_count.to_be_bytes());
     out.extend_from_slice(&counts.sprout_joinsplit_count.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_input_size_bytes.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_output_size_bytes.to_be_bytes());
 }
 
 fn decode_component_counts(
     cursor: &mut ByteReader<'_>,
 ) -> Result<TransactionComponentCounts, SettledSegmentsError> {
-    Ok(TransactionComponentCounts {
+    let counts = TransactionComponentCounts {
         transparent_input_count: cursor.read_u32_be("counts.vin")?,
         transparent_output_count: cursor.read_u32_be("counts.vout")?,
         sapling_spend_count: cursor.read_u32_be("counts.sapling_spends")?,
@@ -2485,7 +2419,15 @@ fn decode_component_counts(
         orchard_action_count: cursor.read_u32_be("counts.orchard")?,
         ironwood_action_count: cursor.read_u32_be("counts.ironwood")?,
         sprout_joinsplit_count: cursor.read_u32_be("counts.sprout")?,
-    })
+        transparent_input_size_bytes: cursor.read_u32_be("counts.vin_size")?,
+        transparent_output_size_bytes: cursor.read_u32_be("counts.vout_size")?,
+    };
+    if !counts.transparent_sizes_fit_counts() {
+        return Err(SettledSegmentsError::Integrity(
+            "transparent sizes cannot hold the counted inputs and outputs".to_owned(),
+        ));
+    }
+    Ok(counts)
 }
 
 const fn privacy_shape_code(shape: PrivacyShape) -> u8 {
@@ -2687,7 +2629,7 @@ fn encoded_canonical_tx_sup_len(
         + lock_len
         + encoded_opt_u32_len(facts.expiry_height.map(BlockHeight::value))
         + 4
-        + 28
+        + COMPONENT_COUNTS_LEN
         + encoded_opt_i64_len(facts.orchard_value_balance_zat)
         + encoded_opt_fixed_len::<32>(facts.orchard_anchor.is_some())
         + encoded_opt_i64_len(facts.ironwood_value_balance_zat)
@@ -2698,7 +2640,6 @@ fn encoded_canonical_tx_sup_len(
         + encoded_opt_fixed_len::<32>(tx_sup.shielded_anchors.orchard.is_some())
         + encoded_opt_fixed_len::<32>(tx_sup.shielded_anchors.ironwood.is_some())
         + encoded_opt_fixed_len::<32>(tx_sup.shielded_anchors.sapling.is_some())
-        + encoded_opt_u32_len(tx_sup.zip317_logical_actions)
         + encoded_opt_u64_len(tx_sup.fee_and_burn.fee_zat)
         + encoded_opt_u64_len(tx_sup.fee_and_burn.burn_zat);
     let explicit_len =
@@ -2956,8 +2897,9 @@ mod tests {
     };
 
     use super::{
-        LiveTailBlockRecord, LiveTailEncodeOptions, decode_explicit_transparent_facts,
-        decode_version_7_trailer, encode_explicit_transparent_facts, encode_supplement_record,
+        LiveTailBlockRecord, LiveTailEncodeOptions, decode_component_counts,
+        decode_explicit_transparent_facts, decode_version_7_trailer, encode_component_counts,
+        encode_explicit_transparent_facts, encode_supplement_record,
         skip_explicit_transparent_facts,
     };
     use crate::canonical_store::settled_segments::{ByteReader, SettledSegmentsError};
@@ -2985,6 +2927,9 @@ mod tests {
                     transparent_input_count: 1,
                     transparent_output_count: 1,
                     sprout_joinsplit_count: 0,
+                    transparent_input_size_bytes: 43,
+                    transparent_output_size_bytes: 9 + u32::try_from(script.len())
+                        .unwrap_or(u32::MAX),
                     sapling_spend_count: 0,
                     sapling_output_count: 0,
                     orchard_action_count: 0,
@@ -3271,6 +3216,36 @@ mod tests {
             .ok_or("the skip path read a post-quantum output on version 5")?;
         assert!(is_invalid_format(&refusal, "post-quantum output"));
         skip_explicit_transparent_facts(&mut ByteReader::new(&encoded), true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn component_counts_without_transparent_sizes_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sized = TransactionComponentCounts {
+            transparent_input_count: 2,
+            transparent_output_count: 1,
+            transparent_input_size_bytes: 2 * 148,
+            transparent_output_size_bytes: 34,
+            ..TransactionComponentCounts::EMPTY
+        };
+        let mut encoded = Vec::new();
+        encode_component_counts(&mut encoded, sized);
+        assert_eq!(
+            decode_component_counts(&mut ByteReader::new(&encoded))?,
+            sized
+        );
+
+        let unsized_counts = TransactionComponentCounts {
+            transparent_input_size_bytes: 0,
+            ..sized
+        };
+        let mut encoded = Vec::new();
+        encode_component_counts(&mut encoded, unsized_counts);
+        assert!(matches!(
+            decode_component_counts(&mut ByteReader::new(&encoded)),
+            Err(SettledSegmentsError::Integrity(_))
+        ));
         Ok(())
     }
 

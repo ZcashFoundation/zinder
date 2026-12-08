@@ -102,6 +102,8 @@ async fn current_android_sdk_rpc_contract_uses_admitted_production_pair() -> eyr
         orchard_action_count: 0,
         ironwood_action_count: 0,
         sprout_joinsplit_count: 0,
+        transparent_input_size_bytes: 0,
+        transparent_output_size_bytes: 9 + u32::try_from(transparent_script.len())?,
     };
     let chain = base_chain
         .with_compact_block_artifact(compact_block)

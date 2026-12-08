@@ -739,7 +739,7 @@ pub(super) fn validate_persisted_block_replays_with_checkpoints(
         live_tail_block_logical_bytes,
         logical_replay_bytes: finished.logical_replay_bytes,
         replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
-        block_digest_version: CanonicalBlockFactsDigestVersion::V1,
+        block_digest_version: CanonicalBlockFactsDigestVersion::CURRENT,
         sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
         sequence_digest: finished.sequence_digest,
         settled_segment_index_evidence,
@@ -1237,7 +1237,7 @@ fn validate_replay_versions(
     reference_digest: CanonicalBlockFactsDigest,
 ) -> Result<(), CanonicalStoreError> {
     if format_version != CanonicalBlockReplayFormatVersion::CURRENT
-        || reference_digest.version() != CanonicalBlockFactsDigestVersion::V1
+        || reference_digest.version() != CanonicalBlockFactsDigestVersion::CURRENT
     {
         return Err(CanonicalStoreError::block_replay_sequence(
             "replay must use the current format and the version 1 semantic digest",

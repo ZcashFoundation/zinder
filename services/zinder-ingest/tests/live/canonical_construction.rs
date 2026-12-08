@@ -205,7 +205,7 @@ fn assert_and_record_live_evidence(
     );
     assert_eq!(
         evidence.block_digest_version,
-        CanonicalBlockFactsDigestVersion::V1
+        CanonicalBlockFactsDigestVersion::CURRENT
     );
     assert_eq!(
         evidence.sequence_digest_version,

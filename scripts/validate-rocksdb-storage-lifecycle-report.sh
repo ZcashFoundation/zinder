@@ -152,7 +152,7 @@ jq -e \
     and (.hash_hex | hex_bytes(32));
   def sequence_digest:
     exact_keys(["block_count", "block_digest_version", "sequence_digest_version", "sha256"])
-    and .block_digest_version == 1
+    and .block_digest_version == 2
     and .sequence_digest_version == 1
     and (.block_count | positive_integer)
     and (.sha256 | hex_bytes(32));

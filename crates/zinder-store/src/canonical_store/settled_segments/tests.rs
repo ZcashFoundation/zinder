@@ -1583,6 +1583,8 @@ fn build_tx_facts(
             orchard_action_count: 1,
             ironwood_action_count: 1,
             sprout_joinsplit_count: 0,
+            transparent_input_size_bytes: 148,
+            transparent_output_size_bytes: 11,
         }
     } else {
         TransactionComponentCounts {
@@ -1593,6 +1595,8 @@ fn build_tx_facts(
             orchard_action_count: 0,
             ironwood_action_count: 0,
             sprout_joinsplit_count: 0,
+            transparent_input_size_bytes: 0,
+            transparent_output_size_bytes: 11,
         }
     };
     let anchor = shielded.then_some([0x64; 32]);
@@ -1743,6 +1747,7 @@ fn build_componentless_and_wide_fee_input(
         SerializedBytesDigest::from_serialized_bytes(&raw_bytes);
     let mut tx2_facts = build_tx_facts(tx2_id, &tx2_raw, 1, false);
     tx2_facts.public_facts.counts.transparent_output_count = 0;
+    tx2_facts.public_facts.counts.transparent_output_size_bytes = 0;
     tx2_facts.transparent_outputs.clear();
     tx2_facts.public_facts.is_coinbase = false;
     block_input.canonical_facts.transactions.push(tx2_facts);
@@ -2365,63 +2370,80 @@ fn sealer_rolls_over_when_cumulative_spool_exceeds_budget() -> TestResult {
 }
 
 #[test]
-fn live_tail_predicted_encoded_len_matches_actual_for_some_and_none_zip317_actions() -> TestResult {
-    let fixture_none = build_block_fixture(1);
-    let mut parts_none = fixture_none.compact_block.into_parts();
-    parts_none.transactions.truncate(1);
-    let compact_none = CompactBlockArtifact::new(
-        parts_none.block_id,
-        parts_none.previous_block_hash,
-        parts_none.time,
-        parts_none.transactions,
-        parts_none.chain_metadata,
+fn live_tail_predicted_encoded_len_matches_actual_with_and_without_transparent_inputs() -> TestResult
+{
+    let fixture_with_inputs = build_block_fixture(1);
+    let mut parts_with_inputs = fixture_with_inputs.compact_block.into_parts();
+    parts_with_inputs.transactions.truncate(1);
+    let compact_with_inputs = CompactBlockArtifact::new(
+        parts_with_inputs.block_id,
+        parts_with_inputs.previous_block_hash,
+        parts_with_inputs.time,
+        parts_with_inputs.transactions,
+        parts_with_inputs.chain_metadata,
     )?;
-    let mut facts_none = fixture_none.canonical_facts;
-    facts_none.transactions.truncate(1);
-    let record_none =
-        LiveTailBlockRecord::from_compact_block(&compact_none, true, Some(facts_none))?;
-    let meta_none = record_none
+    let mut facts_with_inputs = fixture_with_inputs.canonical_facts;
+    facts_with_inputs.transactions.truncate(1);
+    let record_with_inputs = LiveTailBlockRecord::from_compact_block(
+        &compact_with_inputs,
+        true,
+        Some(facts_with_inputs),
+    )?;
+    let meta_with_inputs = record_with_inputs
         .supplement
         .as_ref()
         .and_then(|sup| sup.canonical_metadata.as_ref())
-        .ok_or("missing canonical_metadata for None variant")?;
-    assert_eq!(meta_none.transactions[0].zip317_logical_actions, None);
+        .ok_or("missing canonical_metadata for the transaction with inputs")?;
+    assert!(
+        meta_with_inputs.transactions[0]
+            .public_facts
+            .counts
+            .has_transparent_input()
+    );
     assert_eq!(
-        record_none.predict_encoded_v1_len()?,
-        record_none.encode_v1()?.len()
+        record_with_inputs.predict_encoded_v1_len()?,
+        record_with_inputs.encode_v1()?.len()
     );
 
-    let fixture_some = build_block_fixture(1);
-    let mut parts_some = fixture_some.compact_block.into_parts();
-    let mut tx_some = parts_some
+    let fixture_without_inputs = build_block_fixture(1);
+    let mut parts_without_inputs = fixture_without_inputs.compact_block.into_parts();
+    let mut tx_without_inputs = parts_without_inputs
         .transactions
         .pop()
         .ok_or("missing second tx in fixture")?;
-    tx_some.index = 0;
-    let compact_some = CompactBlockArtifact::new(
-        parts_some.block_id,
-        parts_some.previous_block_hash,
-        parts_some.time,
-        vec![tx_some],
-        parts_some.chain_metadata,
+    tx_without_inputs.index = 0;
+    let compact_without_inputs = CompactBlockArtifact::new(
+        parts_without_inputs.block_id,
+        parts_without_inputs.previous_block_hash,
+        parts_without_inputs.time,
+        vec![tx_without_inputs],
+        parts_without_inputs.chain_metadata,
     )?;
-    let mut facts_some = fixture_some.canonical_facts;
-    let kept_tx_facts = facts_some
+    let mut facts_without_inputs = fixture_without_inputs.canonical_facts;
+    let kept_tx_facts = facts_without_inputs
         .transactions
         .pop()
         .ok_or("missing second tx fact in fixture")?;
-    facts_some.transactions = vec![kept_tx_facts];
-    let record_some =
-        LiveTailBlockRecord::from_compact_block(&compact_some, true, Some(facts_some))?;
-    let meta_some = record_some
+    facts_without_inputs.transactions = vec![kept_tx_facts];
+    let record_without_inputs = LiveTailBlockRecord::from_compact_block(
+        &compact_without_inputs,
+        true,
+        Some(facts_without_inputs),
+    )?;
+    let meta_without_inputs = record_without_inputs
         .supplement
         .as_ref()
         .and_then(|sup| sup.canonical_metadata.as_ref())
-        .ok_or("missing canonical_metadata for Some variant")?;
-    assert!(meta_some.transactions[0].zip317_logical_actions.is_some());
+        .ok_or("missing canonical_metadata for the transaction without inputs")?;
+    assert!(
+        !meta_without_inputs.transactions[0]
+            .public_facts
+            .counts
+            .has_transparent_input()
+    );
     assert_eq!(
-        record_some.predict_encoded_v1_len()?,
-        record_some.encode_v1()?.len()
+        record_without_inputs.predict_encoded_v1_len()?,
+        record_without_inputs.encode_v1()?.len()
     );
     Ok(())
 }

@@ -3303,7 +3303,8 @@ impl RocksDbStorageLifecycleReport {
             || canonical.visible_event_sequence != 1
             || canonical.replay_format_version
                 != zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()
-            || canonical.sequence_digest.block_digest_version != 1
+            || canonical.sequence_digest.block_digest_version
+                != zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value()
             || canonical.sequence_digest.sequence_digest_version != 1
             || canonical.block_count == 0
             || canonical.block_count != canonical.sequence_digest.block_count
@@ -3812,7 +3813,7 @@ mod tests {
             hash_hex: "22".repeat(32),
         };
         let sequence_digest = CanonicalBlockFactsSequenceDigestSummary {
-            block_digest_version: 1,
+            block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value(),
             sequence_digest_version: 1,
             block_count: 205,
             sha256: "33".repeat(32),
@@ -4619,7 +4620,8 @@ mod tests {
             fixture_format_version: super::FIXTURE_FORMAT_VERSION,
             canonical_artifact_schema_version: 1,
             canonical_block_facts_digest_evidence: super::CanonicalBlockFactsDigestEvidence {
-                block_digest_version: 1,
+                block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT
+                    .value(),
                 sequence_digest_version: 1,
                 block_count: 10,
                 sequence_digest_sha256: "22".repeat(32),

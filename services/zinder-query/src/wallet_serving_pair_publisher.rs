@@ -8700,7 +8700,7 @@ mod tests {
             replay_envelope: encode_canonical_block_replay(
                 &facts,
                 CanonicalBlockReplayFormatVersion::CURRENT,
-                CanonicalBlockFactsDigestVersion::V1,
+                CanonicalBlockFactsDigestVersion::CURRENT,
             )?,
             compact_block: zinder_core::CompactBlockArtifact::empty(
                 BlockId::new(height, block_hash),

@@ -310,7 +310,7 @@ fn postgres_tree_state_blocks(
         let replay_envelope = encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::V1,
+            CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         trees.append_block_commitments(block.height, &[], &[], &[])?;
         blocks.push(zinder_store::CanonicalBuildBlock {

@@ -645,6 +645,43 @@ fn mempool_activity_entry_round_trips_component_counts_and_transparent_total() -
 }
 
 #[test]
+fn logical_actions_round_trip_apart_from_component_counts() -> eyre::Result<()> {
+    // One multisig input larger than 150 bytes counts as two logical actions,
+    // which the component counts alone cannot show.
+    let counts = explorer::TransactionComponentCounts {
+        transparent_input_count: 1,
+        transparent_output_count: 1,
+        ..Default::default()
+    };
+    let entry = round_trip(&explorer::MempoolActivityEntry {
+        component_counts: Some(counts),
+        logical_actions: 2,
+        ..Default::default()
+    })?;
+    assert_eq!(
+        (entry.component_counts, entry.logical_actions),
+        (Some(counts), 2)
+    );
+
+    let recent = round_trip(&explorer::RecentTransactionEntry {
+        component_counts: Some(counts),
+        logical_actions: 2,
+        ..Default::default()
+    })?;
+    assert_eq!(
+        (recent.component_counts, recent.logical_actions),
+        (Some(counts), 2)
+    );
+
+    let fees = round_trip(&explorer::TransactionFeesRecord {
+        logical_actions: 2,
+        ..Default::default()
+    })?;
+    assert_eq!(fees.logical_actions, 2);
+    Ok(())
+}
+
+#[test]
 fn mempool_snapshot_round_trips_one_summary_and_page() -> eyre::Result<()> {
     let response = explorer::MempoolSnapshotResponse {
         freshness: Some(explorer::ExplorerFreshness {
