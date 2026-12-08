@@ -563,11 +563,17 @@ struct ServedView {
 }
 
 fn served_view(reader: &ServedCanonicalReader) -> Result<ServedView, Status> {
+    served_view_with(reader, VerifiedNodeTarget::of(reader))
+}
+
+fn served_view_with(
+    reader: &ServedCanonicalReader,
+    target: Result<VerifiedNodeTarget, SourceError>,
+) -> Result<ServedView, Status> {
     let epoch = reader.chain_epoch();
     Ok(ServedView {
         tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-        target: VerifiedNodeTarget::of(reader)
-            .map_err(|error| status_from_query_error(&QueryError::Node(error)))?,
+        target: target.map_err(|error| status_from_query_error(&QueryError::Node(error)))?,
     })
 }
 
@@ -1355,7 +1361,9 @@ impl CompatBackend for NodeBackedLightWallet {
         if let Some(fee) = reader.published_standard_fee().await {
             return standard_fee_response(Ok(fee));
         }
-        let view = served_view(&reader)?;
+        // The fee prices a transaction for the next block, so the node must
+        // agree with the served schedule there, as a broadcast must.
+        let view = served_view_with(&reader, VerifiedNodeTarget::for_new_transactions(&reader))?;
         drop(reader);
         let node = self.node(&view).await?;
         self.fees.get(view.tip, node).await.map(Response::new)

@@ -54,15 +54,44 @@ impl<T: CanonicalReader> AsCanonicalReader for Arc<T> {
 pub struct VerifiedNodeTarget(crate::node_broadcast::VerificationTarget);
 
 impl VerifiedNodeTarget {
-    /// Captures the tip and schedule `reader` serves.
+    /// Captures the tip and schedule `reader` serves, for a read of the
+    /// chain that view holds.
+    ///
+    /// The node's upgrade table must agree with the served schedule through
+    /// the served tip. An upgrade only the node's table names one above the
+    /// served tip, as while ingest holds below an upgrade this release cannot
+    /// decode, does not refuse the read.
     ///
     /// # Errors
     ///
     /// Returns [`SourceError::SourceProtocolMismatch`] when the reader has no
     /// writer-admitted upgrade schedule.
     pub fn of<R: AsCanonicalReader + ?Sized>(reader: &R) -> Result<Self, SourceError> {
-        crate::node_broadcast::VerificationTarget::from_canonical(reader.as_canonical_reader())
-            .map(Self)
+        crate::node_broadcast::VerificationTarget::from_canonical(
+            reader.as_canonical_reader(),
+            crate::node_broadcast::ScheduleAgreement::ServedChain,
+        )
+        .map(Self)
+    }
+
+    /// Captures the tip and schedule `reader` serves, for a request about a
+    /// new transaction, such as a fee for the next block.
+    ///
+    /// The node's upgrade table must agree with the served schedule through
+    /// the height a new transaction targets, one above the served tip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::SourceProtocolMismatch`] when the reader has no
+    /// writer-admitted upgrade schedule.
+    pub fn for_new_transactions<R: AsCanonicalReader + ?Sized>(
+        reader: &R,
+    ) -> Result<Self, SourceError> {
+        crate::node_broadcast::VerificationTarget::from_canonical(
+            reader.as_canonical_reader(),
+            crate::node_broadcast::ScheduleAgreement::NewTransactions,
+        )
+        .map(Self)
     }
 }
 
@@ -214,7 +243,7 @@ impl LightWalletNodeQuery {
         &self,
         node: &'node ZebraJsonRpcSource,
     ) -> Result<&'node ZebraJsonRpcSource, SourceError> {
-        let target = VerifiedNodeTarget::of((self.capture)().as_ref())?;
+        let target = VerifiedNodeTarget::for_new_transactions((self.capture)().as_ref())?;
         if std::ptr::eq(node, &raw const self.source) {
             self.verification.verify(node, &target.0).await?;
         } else {

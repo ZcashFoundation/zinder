@@ -1110,13 +1110,29 @@ fn broadcast_height(fence: CanonicalEventFence) -> BlockHeight {
     tip_height.next().unwrap_or(tip_height)
 }
 
+/// How far a node's activation table must agree with the writer-admitted
+/// schedule before the node may answer a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ScheduleAgreement {
+    /// Through the height a new transaction targets, one above the served
+    /// tip, for a broadcast or a fee for the next block.
+    NewTransactions,
+    /// Through the served tip, for a read of the chain the served view
+    /// already holds. While ingest holds below an upgrade this release
+    /// cannot decode, the node's table can name that upgrade one above the
+    /// served tip, and such a read still answers within the served view.
+    ServedChain,
+}
+
 /// The serving-pair evidence a verification checks endpoints against and a
 /// broadcast checks kept tables against, captured without retaining the pair
 /// across node calls.
 pub(crate) struct VerificationTarget {
     basis: VerificationBasis,
     admitted_activations: NetworkUpgradeActivations,
-    broadcast_height: BlockHeight,
+    /// The height through which a node's table must agree with
+    /// `admitted_activations`.
+    agreement_height: BlockHeight,
     fence: CanonicalEventFence,
     captured_at: Instant,
 }
@@ -1127,7 +1143,12 @@ impl VerificationTarget {
         self.fence.visible_tip()
     }
 
-    pub(crate) fn from_canonical(reader: &dyn crate::CanonicalReader) -> Result<Self, SourceError> {
+    /// Captures the fence and schedule `reader` serves, which a node must
+    /// agree with as far as `agreement` requires.
+    pub(crate) fn from_canonical(
+        reader: &dyn crate::CanonicalReader,
+        agreement: ScheduleAgreement,
+    ) -> Result<Self, SourceError> {
         let schedule =
             reader
                 .network_upgrade_schedule()
@@ -1138,6 +1159,7 @@ impl VerificationTarget {
             reader.event_fence(),
             schedule.activations(),
             Some(schedule.revision()),
+            agreement,
         ))
     }
 
@@ -1156,6 +1178,7 @@ impl VerificationTarget {
             pair.canonical()
                 .network_upgrade_schedule()
                 .map(CanonicalActivationSchedule::revision),
+            ScheduleAgreement::NewTransactions,
         )
     }
 
@@ -1163,21 +1186,25 @@ impl VerificationTarget {
         fence: CanonicalEventFence,
         activations: &NetworkUpgradeActivations,
         revision: Option<u64>,
+        agreement: ScheduleAgreement,
     ) -> Self {
         let broadcast_height = broadcast_height(fence);
         Self {
             basis: VerificationBasis::new(revision, activations, broadcast_height),
             admitted_activations: activations.clone(),
-            broadcast_height,
+            agreement_height: match agreement {
+                ScheduleAgreement::NewTransactions => broadcast_height,
+                ScheduleAgreement::ServedChain => fence.visible_tip().height,
+            },
             fence,
             captured_at: Instant::now(),
         }
     }
 
     /// Returns whether `node_activations` agrees with the writer-admitted
-    /// schedule through the height a broadcast targets.
+    /// schedule as far as this target's [`ScheduleAgreement`] requires.
     fn agrees_with(&self, node_activations: &NetworkUpgradeActivations) -> bool {
-        node_activations.preserves_through(&self.admitted_activations, self.broadcast_height)
+        node_activations.preserves_through(&self.admitted_activations, self.agreement_height)
     }
 
     /// Orders captured pairs by when they were published: by chain epoch, and
@@ -1203,7 +1230,7 @@ impl VerificationRefusal {
             }
             Self::ScheduleMismatch => SourceError::SourceProtocolMismatch {
                 reason: "node network-upgrade activations differ from the writer-admitted \
-                         schedule at or below the height after the served tip",
+                         schedule at or below the height the request depends on",
             },
         }
     }
@@ -1236,11 +1263,25 @@ async fn verify_node_endpoint(
 }
 
 /// Checks that the endpoint lists `sendrawtransaction` and that its
-/// activation table agrees with the writer-admitted schedule through the
-/// height after the served tip, without checking the tip itself.
+/// activation table agrees with the writer-admitted schedule as far as
+/// `target` requires, without checking the tip itself.
 async fn verify_node_schedule(
     source: &impl BroadcastNodeProbe,
     target: &VerificationTarget,
+) -> Result<PassedVerification, VerificationFailure> {
+    let probed = probe_node_schedule(source).await?;
+    if !target.agrees_with(&probed.node_activations) {
+        return Err(VerificationFailure::Refused(
+            VerificationRefusal::ScheduleMismatch,
+        ));
+    }
+    Ok(probed)
+}
+
+/// Checks that the endpoint lists `sendrawtransaction` and reads its
+/// activation table, without comparing the table with any schedule.
+async fn probe_node_schedule(
+    source: &impl BroadcastNodeProbe,
 ) -> Result<PassedVerification, VerificationFailure> {
     let capabilities = source
         .probe_capabilities()
@@ -1255,11 +1296,6 @@ async fn verify_node_schedule(
         .fetch_network_upgrade_activations()
         .await
         .map_err(VerificationFailure::Inconclusive)?;
-    if !target.agrees_with(&node_activations) {
-        return Err(VerificationFailure::Refused(
-            VerificationRefusal::ScheduleMismatch,
-        ));
-    }
     Ok(PassedVerification {
         capabilities: UpstreamNodeCapabilities::from_probed(capabilities),
         node_activations,
@@ -1286,13 +1322,16 @@ fn served_tip_mismatch() -> SourceError {
 /// Verification of the one node a light-wallet reader forwards reads to.
 ///
 /// The schedule check confirms that the node lists `sendrawtransaction` and
-/// that its activation table agrees with the writer-admitted schedule through
-/// the height after the served tip. A pass holds for
-/// [`STALE_VERIFICATION_GRACE`] against the same basis, and concurrent
-/// callers share one check. An inconclusive repeat, such as an unreachable,
-/// rate-limited, or lagging node, fails the callers that waited on it but
-/// never discards the earlier pass or forces later callers into a full
-/// verification of their own.
+/// that its activation table agrees with the writer-admitted schedule as far
+/// as the caller's [`ScheduleAgreement`] requires. The node's table is kept
+/// for [`STALE_VERIFICATION_GRACE`] against the same basis once the node
+/// lists the method, and each caller compares it through its own height, so
+/// a table that disagrees only one above the served tip refuses broadcasts
+/// and still serves reads of the served chain. Concurrent callers share one
+/// check. An inconclusive repeat, such as an unreachable, rate-limited, or
+/// lagging node, fails the callers that waited on it but never discards the
+/// earlier pass or forces later callers into a full verification of their
+/// own.
 ///
 /// The served-tip check confirms that the node's best chain holds a block.
 /// Concurrent callers checking the same block share one `getblockhash` call,
@@ -1353,18 +1392,23 @@ impl LightWalletNodeVerification {
         if schedule.verifies(
             target.basis,
             &target.admitted_activations,
-            target.broadcast_height,
+            target.agreement_height,
         ) {
             drop(schedule);
             return Ok(());
         }
 
         if self.failed_attempts.load(Ordering::Relaxed) != observed_failures {
-            let shared = match *schedule {
+            let shared = match &*schedule {
                 LightWalletNodeVerificationSchedule::Refused(basis, refusal)
-                    if basis == target.basis =>
+                    if *basis == target.basis =>
                 {
                     refusal.error()
+                }
+                LightWalletNodeVerificationSchedule::Verified(basis, node_activations, _)
+                    if *basis == target.basis && !target.agrees_with(node_activations) =>
+                {
+                    VerificationRefusal::ScheduleMismatch.error()
                 }
                 LightWalletNodeVerificationSchedule::Unverified
                 | LightWalletNodeVerificationSchedule::Refused(..)
@@ -1383,14 +1427,22 @@ impl LightWalletNodeVerification {
         // wait on it, so they go through the node's verification view, never
         // behind forwarded calls that hold its shared call slots.
         let view = source.verification_view();
-        let outcome = match verify_node_schedule(view.as_ref().unwrap_or(source), target).await {
+        let outcome = match probe_node_schedule(view.as_ref().unwrap_or(source)).await {
             Ok(evidence) => {
+                let agrees = target.agrees_with(&evidence.node_activations);
+                // The table is kept whatever it agrees with, so a caller
+                // that needs agreement only through the served tip reuses it.
                 *schedule = LightWalletNodeVerificationSchedule::Verified(
                     target.basis,
                     evidence.node_activations,
                     Instant::now(),
                 );
-                Ok(())
+                if agrees {
+                    Ok(())
+                } else {
+                    self.failed_attempts.fetch_add(1, Ordering::Release);
+                    Err(VerificationRefusal::ScheduleMismatch.error())
+                }
             }
             Err(failure) => {
                 self.failed_attempts.fetch_add(1, Ordering::Release);

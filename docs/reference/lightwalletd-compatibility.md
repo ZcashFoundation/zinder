@@ -119,7 +119,11 @@ Mined transaction bodies read from the node pass two checks. The node must repor
 
 ### Served-tip checks
 
-Every forwarded read first confirms that the node's network-upgrade schedule matches the served one. That check is shared by concurrent requests and kept for up to a minute. Whether the read also checks the served tip with `getblockhash` depends on whether the node's reply proves which chain it came from:
+Every forwarded read first confirms that the node's network-upgrade schedule matches the served one through the served tip. `SendTransaction` and a live `GetStandardFee` concern the next block, so they need the schedules to match one block higher. The node's schedule is read once for concurrent requests and kept for up to a minute, and each request compares it through its own height.
+
+While ingest holds below an upgrade that only the node's schedule names, that upgrade sits one block above the served tip. Mined `GetTransaction` reads and address history therefore keep their node. `SendTransaction` and a live `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE` until Zinder decodes the upgrade.
+
+Whether a read also checks the served tip with `getblockhash` depends on whether the node's reply proves which chain it came from:
 
 | Method | Separate tip check |
 | --- | --- |
