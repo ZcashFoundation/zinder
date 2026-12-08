@@ -1142,14 +1142,21 @@ message OutPoint {
 
 // Transparent output visible in the live mempool index.
 message TransparentMempoolOutput {
-  // Transparent lock hash of the output: SHA-256 of 0x00 followed by the
-  // scriptPubKey. See `AddressLookup.lock_hash`.
+  // Transparent lock hash of the output. See `AddressLookup.lock_hash`.
   bytes lock_hash = 1;
 
-  // Raw scriptPubKey bytes.
-  bytes script_pub_key = 2;
+  // What spending the output must satisfy. Exactly one arm is set.
+  oneof lock {
+    // Raw scriptPubKey bytes of an output locked by a script. An empty
+    // script is a script lock, not a post-quantum one.
+    bytes script_pub_key = 2;
+
+    // Lock of a version 7 transaction's post-quantum output.
+    PostQuantumLock post_quantum = 5;
+  }
 
   // Outpoint of the new output, in the mempool transaction that creates it.
+  // A post-quantum output's index follows the transaction's script outputs.
   OutPoint outpoint = 3;
 
   // Output value in zatoshis.
@@ -1165,6 +1172,10 @@ message TransparentMempoolSpend {
   // characters) of the mempool transaction that consumes the outpoint.
   // Reference: Zcash protocol spec term `\rpcByteOrder`.
   string spending_transaction_id = 2;
+
+  // True when a post-quantum input of a version 7 transaction spends the
+  // outpoint, false for a script input.
+  bool post_quantum_input = 3;
 }
 
 // Record describing a mempool transaction observed by the indexer.
@@ -1188,6 +1199,8 @@ message MempoolEntry {
   bytes raw_transaction_bytes = 3;
 
   // Zinder-native compact transaction data derived from the raw transaction.
+  // Like a mined compact transaction, it leaves post-quantum inputs and
+  // outputs out; `transparent_outputs` and `transparent_spends` list them.
   // Absent for an opaque entry.
   CompactTransactionData compact_transaction_data = 4;
 
@@ -1197,12 +1210,12 @@ message MempoolEntry {
   // Chain epoch visible to ingest when this entry was first observed.
   ChainEpoch first_seen_chain_epoch = 6;
 
-  // Transparent outputs created by this mempool transaction. Empty for an
-  // opaque entry.
+  // Transparent outputs created by this mempool transaction: its script
+  // outputs, then its post-quantum outputs. Empty for an opaque entry.
   repeated TransparentMempoolOutput transparent_outputs = 7;
 
-  // Transparent inputs that spend previously-known outpoints. Empty for an
-  // opaque entry.
+  // Transparent inputs that spend previously-known outpoints: the script
+  // inputs, then the post-quantum inputs. Empty for an opaque entry.
   repeated TransparentMempoolSpend transparent_spends = 8;
 }
 

@@ -1,14 +1,16 @@
 //! Protobuf codec for persisted mempool event envelopes.
 //!
-//! A mempool entry record embeds its first-seen chain epoch and its structured
-//! compact transaction data, so this module also owns those sub-record codecs.
+//! A mempool entry record embeds its first-seen chain epoch, its structured
+//! compact transaction data, and a version 7 transaction's post-quantum
+//! outputs and spends, so this module also owns those sub-record codecs.
 
 use prost::Message;
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransactionData,
     CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolEvictionReason,
-    Network, RawTransactionBytes, TransactionId, UnixTimestampMillis,
+    MempoolTransactionData, Network, PostQuantumOutput, PostQuantumTransparentFacts,
+    RawTransactionBytes, TransactionId, TransparentOutPoint, UnixTimestampMillis,
 };
 
 use crate::{
@@ -235,6 +237,9 @@ pub fn decode_mempool_entry(record_bytes: &[u8]) -> Result<MempoolEntry, Canonic
 }
 
 fn mempool_entry_record(entry: &MempoolEntry) -> MempoolEntryRecord {
+    let post_quantum = entry
+        .decoded()
+        .map(zinder_core::DecodedMempoolTransaction::post_quantum);
     MempoolEntryRecord {
         transaction_id: entry.transaction_id().as_bytes().to_vec(),
         auth_digest: entry
@@ -247,6 +252,28 @@ fn mempool_entry_record(entry: &MempoolEntry) -> MempoolEntryRecord {
         first_seen_unix_millis: entry.first_seen_unix_millis().value(),
         first_seen_chain_epoch: Some(chain_epoch_record(&entry.first_seen_chain_epoch())),
         opaque: entry.is_opaque(),
+        post_quantum_outputs: post_quantum.map_or_else(Vec::new, |post_quantum| {
+            post_quantum
+                .outputs
+                .iter()
+                .map(|output| PostQuantumOutputRecord {
+                    value_zat: output.value_zat,
+                    format: u32::from(output.format),
+                    scheme: u32::from(output.scheme),
+                    commitment: output.commitment.to_vec(),
+                })
+                .collect()
+        }),
+        post_quantum_spent_outpoints: post_quantum.map_or_else(Vec::new, |post_quantum| {
+            post_quantum
+                .spent_outpoints
+                .iter()
+                .map(|outpoint| CompactTransparentInputRecord {
+                    previous_transaction_id: outpoint.transaction_id.as_bytes().to_vec(),
+                    previous_output_index: outpoint.output_index,
+                })
+                .collect()
+        }),
     }
 }
 
@@ -290,12 +317,24 @@ fn decode_mempool_entry_record(
         )?,
     };
     let raw_transaction_bytes = RawTransactionBytes::new(record.raw_transaction_bytes);
+    let post_quantum = decode_post_quantum_records(
+        key,
+        record.post_quantum_outputs,
+        record.post_quantum_spent_outpoints,
+    )?;
     let Some(compact_transaction_data_record) = decoded_compact_transaction_data_record(
         key,
         record.opaque,
         record.compact_transaction_data,
     )?
     else {
+        if post_quantum != PostQuantumTransparentFacts::default() {
+            return Err(StoreError::ArtifactCorrupt {
+                family: ArtifactFamily::MempoolEvent,
+                key: key.clone().into(),
+                reason: "opaque mempool entry record carries post-quantum outputs or spends",
+            });
+        }
         return Ok(MempoolEntry::opaque(
             transaction_id,
             auth_digest,
@@ -307,17 +346,69 @@ fn decode_mempool_entry_record(
         transaction_id,
         auth_digest,
         raw_transaction_bytes,
-        decode_compact_transaction_data_record(
-            ArtifactFamily::MempoolEvent,
-            key,
-            compact_transaction_data_record,
-        )?,
+        MempoolTransactionData {
+            compact_transaction_data: decode_compact_transaction_data_record(
+                ArtifactFamily::MempoolEvent,
+                key,
+                compact_transaction_data_record,
+            )?,
+            post_quantum,
+        },
         observation,
     )
     .map_err(|_| StoreError::ArtifactCorrupt {
         family: ArtifactFamily::MempoolEvent,
         key: key.clone().into(),
         reason: "mempool entry transparent output count exceeds u32::MAX",
+    })
+}
+
+fn decode_post_quantum_records(
+    key: &StoreKey,
+    outputs: Vec<PostQuantumOutputRecord>,
+    spent_outpoints: Vec<CompactTransparentInputRecord>,
+) -> Result<PostQuantumTransparentFacts, StoreError> {
+    let family = ArtifactFamily::MempoolEvent;
+    let byte = |number: u32, reason| {
+        u8::try_from(number).map_err(|_| StoreError::ArtifactCorrupt {
+            family,
+            key: key.clone().into(),
+            reason,
+        })
+    };
+    let outputs = outputs
+        .into_iter()
+        .map(|output| {
+            Ok(PostQuantumOutput {
+                value_zat: output.value_zat,
+                format: byte(output.format, "post-quantum output format must fit a byte")?,
+                scheme: byte(output.scheme, "post-quantum output scheme must fit a byte")?,
+                commitment: decode_compact_fixed(
+                    family,
+                    key,
+                    output.commitment,
+                    "post-quantum output commitment must be 32 bytes",
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let spent_outpoints = spent_outpoints
+        .into_iter()
+        .map(|outpoint| {
+            Ok(TransparentOutPoint::new(
+                TransactionId::from_bytes(decode_compact_fixed(
+                    family,
+                    key,
+                    outpoint.previous_transaction_id,
+                    "post-quantum spent transaction id must be 32 bytes",
+                )?),
+                outpoint.previous_output_index,
+            ))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    Ok(PostQuantumTransparentFacts {
+        outputs,
+        spent_outpoints,
     })
 }
 
@@ -768,6 +859,26 @@ struct MempoolEntryRecord {
     /// bytes match records written before the field existed.
     #[prost(bool, tag = "7")]
     opaque: bool,
+    /// A version 7 transaction's post-quantum outputs, in order. A record
+    /// without post-quantum data leaves this and the next field empty, so its
+    /// bytes match records written before the fields existed.
+    #[prost(message, repeated, tag = "8")]
+    post_quantum_outputs: Vec<PostQuantumOutputRecord>,
+    /// Outpoint each post-quantum input spends, in input order.
+    #[prost(message, repeated, tag = "9")]
+    post_quantum_spent_outpoints: Vec<CompactTransparentInputRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PostQuantumOutputRecord {
+    #[prost(uint64, tag = "1")]
+    value_zat: u64,
+    #[prost(uint32, tag = "2")]
+    format: u32,
+    #[prost(uint32, tag = "3")]
+    scheme: u32,
+    #[prost(bytes, tag = "4")]
+    commitment: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -951,6 +1062,86 @@ mod tests {
         Ok(())
     }
 
+    // A decoded added event of a version 7 transaction with two post-quantum
+    // outputs (tag 8) and one post-quantum spend (tag 9).
+    const GOLDEN_POST_QUANTUM_ADDED_ENVELOPE_HEX: &str = "\
+        080710e8d795ffbc311abb02080112b6020a20a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\
+        a1a1a1a1a1a1a1a1a1a1a11220a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2\
+        a2a2a2a2a21a0407000080220c08b0093a0708a09c0112015128ded795ffbc31325b080710031878\
+        22201111111111111111111111111111111111111111111111111111111111111111281432201212\
+        12121212121212121212121212121212121212121212121212121212121238014080d095ffbc3148\
+        0150025803422808b0ea0118012220b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1\
+        b1b1b1b1b1b1b1422808c0b80218012220b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\
+        b2b2b2b2b2b2b2b2b24a240a20c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1\
+        c1c1c1c1c11003";
+
+    #[test]
+    fn post_quantum_mempool_entry_round_trips_through_event_and_row_codecs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let entry = golden_post_quantum_entry()?;
+        let envelope = golden_envelope(
+            7,
+            1_700_000_001_000,
+            MempoolEvent::Added {
+                entry: entry.clone(),
+            },
+        )?;
+
+        let encoded = encode_mempool_event_envelope(&envelope)?;
+        assert_eq!(lower_hex(&encoded)?, GOLDEN_POST_QUANTUM_ADDED_ENVELOPE_HEX);
+        let decoded = decode_mempool_event_envelope(
+            &StoreKey::mempool_event(envelope.event_sequence),
+            &encoded,
+            GOLDEN_NETWORK,
+            GOLDEN_CURSOR_AUTH_KEY,
+        )?;
+        assert_eq!(decoded, envelope);
+
+        let decoded_row = decode_mempool_entry(&encode_mempool_entry(&entry))?;
+        assert_eq!(decoded_row, entry);
+        assert_eq!(
+            decoded_row
+                .decoded()
+                .map(|decoded| decoded.transparent_outputs().len()),
+            Some(3)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_quantum_mempool_entry_records_that_cannot_hold_their_facts_are_corrupt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let record = mempool_entry_record(&golden_post_quantum_entry()?);
+        let mut wide_format = record.clone();
+        if let Some(output) = wide_format.post_quantum_outputs.first_mut() {
+            output.format = 256;
+        }
+        let mut short_commitment = record.clone();
+        if let Some(output) = short_commitment.post_quantum_outputs.first_mut() {
+            output.commitment.pop();
+        }
+        let mut short_spent_transaction_id = record.clone();
+        if let Some(outpoint) = short_spent_transaction_id
+            .post_quantum_spent_outpoints
+            .first_mut()
+        {
+            outpoint.previous_transaction_id.pop();
+        }
+        let mut opaque_with_facts = record;
+        opaque_with_facts.opaque = true;
+        opaque_with_facts.compact_transaction_data = None;
+
+        for corrupt in [
+            wide_format,
+            short_commitment,
+            short_spent_transaction_id,
+            opaque_with_facts,
+        ] {
+            assert!(decode_mempool_entry(&corrupt.encode_to_vec()).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn mempool_entry_records_with_a_contradictory_opaque_flag_are_corrupt()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1019,6 +1210,48 @@ mod tests {
             zinder_core::MempoolObservation {
                 first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_500),
                 first_seen_chain_epoch,
+            },
+        )?)
+    }
+
+    fn golden_post_quantum_entry() -> Result<MempoolEntry, Box<dyn std::error::Error>> {
+        Ok(MempoolEntry::new(
+            TransactionId::from_bytes([0xa1; 32]),
+            Some(AuthDigest::from_bytes([0xa2; 32])),
+            RawTransactionBytes::new(vec![0x07, 0x00, 0x00, 0x80]),
+            MempoolTransactionData {
+                compact_transaction_data: CompactTransactionData {
+                    fee_zat: Some(1_200),
+                    transparent_outputs: vec![CompactTransparentOutput {
+                        value_zat: 20_000,
+                        script_pub_key: vec![0x51],
+                    }],
+                    ..CompactTransactionData::default()
+                },
+                post_quantum: PostQuantumTransparentFacts {
+                    outputs: vec![
+                        PostQuantumOutput {
+                            value_zat: 30_000,
+                            format: 0,
+                            scheme: 1,
+                            commitment: [0xb1; 32],
+                        },
+                        PostQuantumOutput {
+                            value_zat: 40_000,
+                            format: 0,
+                            scheme: 1,
+                            commitment: [0xb2; 32],
+                        },
+                    ],
+                    spent_outpoints: vec![TransparentOutPoint::new(
+                        TransactionId::from_bytes([0xc1; 32]),
+                        3,
+                    )],
+                },
+            },
+            zinder_core::MempoolObservation {
+                first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_990),
+                first_seen_chain_epoch: golden_chain_epoch(CURRENT_ARTIFACT_SCHEMA_VERSION),
             },
         )?)
     }

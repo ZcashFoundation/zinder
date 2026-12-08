@@ -3061,13 +3061,14 @@ fn encode_mempool_transaction(
 ) -> Result<Option<lightwalletd::CompactTx>, Status> {
     let entry = entry.into_parts();
     // An opaque entry has no compact data to scan, so GetMempoolTx omits it.
-    let Some(compact_transaction_data) = entry.compact_transaction_data else {
+    // `CompactTx` has no field for post-quantum inputs and outputs.
+    let Some(transaction_data) = entry.transaction_data else {
         return Ok(None);
     };
     shape.encode_transaction(CompactTransaction {
         index: 0,
         transaction_id: entry.transaction_id,
-        data: compact_transaction_data,
+        data: transaction_data.compact_transaction_data,
     })
 }
 

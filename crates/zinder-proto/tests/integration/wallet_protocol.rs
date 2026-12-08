@@ -12,7 +12,8 @@ use zinder_core::wire::{
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, BlockId, CompactSaplingOutput, CompactSaplingSpend,
     CompactShieldedAction, CompactTransactionData, CompactTransparentInput,
-    CompactTransparentOutput, MempoolEntry, MempoolObservation, RawTransactionBytes, TransactionId,
+    CompactTransparentOutput, MempoolEntry, MempoolObservation, MempoolTransactionData,
+    PostQuantumOutput, PostQuantumTransparentFacts, RawTransactionBytes, TransactionId,
     TransparentInputKind, TransparentLock, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
@@ -385,6 +386,168 @@ fn mempool_entry_round_trips_shared_all_pool_scan_data() -> eyre::Result<()> {
 
     let decoded = zinder_proto::wire::mempool_entry_from_message(round_trip(&message)?)?;
     assert_eq!(decoded, entry);
+    Ok(())
+}
+
+/// A version 7 entry with one script output and input, two post-quantum
+/// outputs, and one post-quantum spend.
+fn post_quantum_mempool_entry() -> eyre::Result<MempoolEntry> {
+    Ok(MempoolEntry::new(
+        TransactionId::from_bytes([0x47; 32]),
+        Some(AuthDigest::from_bytes([0x48; 32])),
+        RawTransactionBytes::new(vec![0x07, 0x00, 0x00, 0x80]),
+        MempoolTransactionData {
+            compact_transaction_data: CompactTransactionData {
+                transparent_inputs: vec![CompactTransparentInput {
+                    previous_transaction_id: TransactionId::from_bytes([0x49; 32]),
+                    previous_output_index: 0,
+                }],
+                transparent_outputs: vec![CompactTransparentOutput {
+                    value_zat: 1_000,
+                    script_pub_key: vec![0x51],
+                }],
+                ..CompactTransactionData::default()
+            },
+            post_quantum: PostQuantumTransparentFacts {
+                outputs: vec![
+                    PostQuantumOutput {
+                        value_zat: 2_000,
+                        format: 0,
+                        scheme: 1,
+                        commitment: [0x4a; 32],
+                    },
+                    PostQuantumOutput {
+                        value_zat: 3_000,
+                        format: 0,
+                        scheme: 1,
+                        commitment: [0x4b; 32],
+                    },
+                ],
+                spent_outpoints: vec![TransparentOutPoint::new(
+                    TransactionId::from_bytes([0x4c; 32]),
+                    2,
+                )],
+            },
+        },
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_774_670_000_000),
+            first_seen_chain_epoch: zinder_proto::wire::chain_epoch_from_message(
+                synthetic_chain_epoch(),
+            )?,
+        },
+    )?)
+}
+
+#[test]
+fn post_quantum_mempool_entry_round_trips_with_its_post_quantum_outputs_and_spends()
+-> eyre::Result<()> {
+    use wallet::transparent_mempool_output::Lock;
+
+    let entry = post_quantum_mempool_entry()?;
+    let message = zinder_proto::wire::mempool_entry_message(&entry);
+
+    let outputs: Vec<_> = message
+        .transparent_outputs
+        .iter()
+        .map(|output| {
+            (
+                output
+                    .outpoint
+                    .as_ref()
+                    .map(|outpoint| outpoint.output_index),
+                output.lock.clone(),
+                output.lock_hash.clone(),
+            )
+        })
+        .collect();
+    let post_quantum_lock = |commitment: [u8; 32]| wallet::PostQuantumLock {
+        format: 0,
+        scheme: 1,
+        commitment: commitment.to_vec(),
+    };
+    assert_eq!(
+        outputs,
+        vec![
+            (
+                Some(0),
+                Some(Lock::ScriptPubKey(vec![0x51])),
+                TransparentLockHash::of_script_pub_key(&[0x51])
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                Some(1),
+                Some(Lock::PostQuantum(post_quantum_lock([0x4a; 32]))),
+                TransparentLockHash::of_post_quantum(0, 1, &[0x4a; 32])
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                Some(2),
+                Some(Lock::PostQuantum(post_quantum_lock([0x4b; 32]))),
+                TransparentLockHash::of_post_quantum(0, 1, &[0x4b; 32])
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ]
+    );
+    let spends: Vec<_> = message
+        .transparent_spends
+        .iter()
+        .map(|spend| {
+            (
+                spend
+                    .spent_outpoint
+                    .as_ref()
+                    .map(|outpoint| outpoint.output_index),
+                spend.post_quantum_input,
+            )
+        })
+        .collect();
+    assert_eq!(spends, vec![(Some(0), false), (Some(2), true)]);
+
+    let decoded = zinder_proto::wire::mempool_entry_from_message(round_trip(&message)?)?;
+    assert_eq!(decoded, entry);
+    Ok(())
+}
+
+#[test]
+fn mempool_entry_messages_whose_post_quantum_lists_disagree_are_refused() -> eyre::Result<()> {
+    let message = zinder_proto::wire::mempool_entry_message(&post_quantum_mempool_entry()?);
+
+    let mut post_quantum_first = message.clone();
+    post_quantum_first.transparent_outputs.rotate_left(1);
+    let mut renumbered = message.clone();
+    if let Some(outpoint) = renumbered
+        .transparent_outputs
+        .last_mut()
+        .and_then(|output| output.outpoint.as_mut())
+    {
+        outpoint.output_index = 7;
+    }
+    let mut wrong_lock_hash = message.clone();
+    if let Some(output) = wrong_lock_hash.transparent_outputs.last_mut() {
+        output.lock_hash = vec![0; 32];
+    }
+    let mut script_spend_marked_post_quantum = message;
+    if let Some(spend) = script_spend_marked_post_quantum
+        .transparent_spends
+        .first_mut()
+    {
+        spend.post_quantum_input = true;
+    }
+
+    for inconsistent in [
+        post_quantum_first,
+        renumbered,
+        wrong_lock_hash,
+        script_spend_marked_post_quantum,
+    ] {
+        assert!(matches!(
+            zinder_proto::wire::mempool_entry_from_message(inconsistent),
+            Err(WalletWireDecodeError::InconsistentMempoolIndexes)
+        ));
+    }
     Ok(())
 }
 

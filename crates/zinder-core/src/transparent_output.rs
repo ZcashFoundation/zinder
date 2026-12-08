@@ -167,6 +167,45 @@ impl TransparentLock {
     }
 }
 
+/// A post-quantum output of a version 7 transaction, before it takes its
+/// outpoint index.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PostQuantumOutput {
+    /// Output value in zatoshis.
+    pub value_zat: u64,
+    /// Post-quantum output format.
+    pub format: u8,
+    /// Signature scheme within `format`.
+    pub scheme: u8,
+    /// Commitment to the script that spends the output.
+    pub commitment: [u8; 32],
+}
+
+impl PostQuantumOutput {
+    /// Returns what spending the output must satisfy.
+    #[must_use]
+    pub const fn lock(&self) -> TransparentLock {
+        TransparentLock::PostQuantum {
+            format: self.format,
+            scheme: self.scheme,
+            commitment: self.commitment,
+        }
+    }
+}
+
+/// The post-quantum inputs and outputs of a version 7 transaction, which
+/// compact transaction data has no field for.
+///
+/// Both lists are empty for any other transaction.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PostQuantumTransparentFacts {
+    /// Post-quantum outputs in order. Output `j` takes outpoint index `n + j`
+    /// after the transaction's `n` script outputs.
+    pub outputs: Vec<PostQuantumOutput>,
+    /// Outpoint each post-quantum input spends, in input order.
+    pub spent_outpoints: Vec<TransparentOutPoint>,
+}
+
 /// Transparent output fact local to a mined transaction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentOutputFact {

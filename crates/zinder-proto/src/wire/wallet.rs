@@ -14,8 +14,9 @@ use zinder_core::{
     CompactPool, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
     CompactTransaction, CompactTransactionData, CompactTransactionNullifiers,
     CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolObservation,
-    RawTransactionBytes, StandardFee, TransactionId, TransparentInputKind, TransparentLock,
-    TransparentLockHash, TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
+    MempoolTransactionData, PostQuantumOutput, PostQuantumTransparentFacts, RawTransactionBytes,
+    StandardFee, TransactionId, TransparentInputKind, TransparentLock, TransparentLockHash,
+    TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
 
@@ -427,8 +428,10 @@ pub fn mempool_entry_message(entry: &MempoolEntry) -> wallet::MempoolEntry {
 
 /// Decodes a canonical mempool entry and rejects contradictory derived indexes.
 ///
-/// A message without `compact_transaction_data` decodes as an opaque entry and
-/// must carry no transparent outputs or spends.
+/// The script outputs and spends must match `compact_transaction_data`, and
+/// the post-quantum ones must follow them. A message without
+/// `compact_transaction_data` decodes as an opaque entry and must carry no
+/// transparent outputs or spends.
 pub fn mempool_entry_from_message(
     message: wallet::MempoolEntry,
 ) -> Result<MempoolEntry, WalletWireDecodeError> {
@@ -442,6 +445,7 @@ pub fn mempool_entry_from_message(
             &message.auth_digest,
         )?)
     };
+    let post_quantum = post_quantum_mempool_facts_from_message(&message)?;
     let observation = MempoolObservation {
         first_seen_unix_millis: UnixTimestampMillis::new(message.first_seen_unix_millis),
         first_seen_chain_epoch: chain_epoch_from_message(message.first_seen_chain_epoch.ok_or(
@@ -456,7 +460,12 @@ pub fn mempool_entry_from_message(
             transaction_id,
             auth_digest,
             raw_transaction_bytes,
-            compact_transaction_data_from_message(compact_transaction_data)?,
+            MempoolTransactionData {
+                compact_transaction_data: compact_transaction_data_from_message(
+                    compact_transaction_data,
+                )?,
+                post_quantum,
+            },
             observation,
         )
         .map_err(|_| WalletWireDecodeError::Overflow {
@@ -477,6 +486,81 @@ pub fn mempool_entry_from_message(
         return Err(WalletWireDecodeError::InconsistentMempoolIndexes);
     }
     Ok(entry)
+}
+
+/// Reads the post-quantum outputs and spends a mempool entry message lists,
+/// which its compact transaction data has no field for.
+fn post_quantum_mempool_facts_from_message(
+    message: &wallet::MempoolEntry,
+) -> Result<PostQuantumTransparentFacts, WalletWireDecodeError> {
+    use wallet::transparent_mempool_output::Lock;
+
+    let outputs = message
+        .transparent_outputs
+        .iter()
+        .filter_map(|output| match &output.lock {
+            Some(Lock::PostQuantum(lock)) => Some((output.value_zat, lock)),
+            Some(Lock::ScriptPubKey(_)) | None => None,
+        })
+        .map(|(value_zat, lock)| {
+            let (format, scheme, commitment) = post_quantum_lock_from_message(
+                lock,
+                [
+                    "mempool_entry.transparent_outputs.post_quantum.format",
+                    "mempool_entry.transparent_outputs.post_quantum.scheme",
+                    "mempool_entry.transparent_outputs.post_quantum.commitment",
+                ],
+            )?;
+            Ok(PostQuantumOutput {
+                value_zat,
+                format,
+                scheme,
+                commitment,
+            })
+        })
+        .collect::<Result<Vec<_>, WalletWireDecodeError>>()?;
+    let spent_outpoints = message
+        .transparent_spends
+        .iter()
+        .filter(|spend| spend.post_quantum_input)
+        .map(|spend| {
+            let outpoint =
+                spend
+                    .spent_outpoint
+                    .as_ref()
+                    .ok_or(WalletWireDecodeError::MissingField {
+                        field: "mempool_entry.transparent_spends.spent_outpoint",
+                    })?;
+            outpoint_from_message(
+                "mempool_entry.transparent_spends.spent_outpoint.transaction_id",
+                outpoint,
+            )
+        })
+        .collect::<Result<Vec<_>, WalletWireDecodeError>>()?;
+    Ok(PostQuantumTransparentFacts {
+        outputs,
+        spent_outpoints,
+    })
+}
+
+/// Reads a post-quantum lock's format, scheme, and commitment, naming
+/// `fields` in that order on failure.
+fn post_quantum_lock_from_message(
+    lock: &wallet::PostQuantumLock,
+    fields: [&'static str; 3],
+) -> Result<(u8, u8, [u8; 32]), WalletWireDecodeError> {
+    let [format_field, scheme_field, commitment_field] = fields;
+    let byte = |field: &'static str, number: u32| {
+        u8::try_from(number).map_err(|_| WalletWireDecodeError::Overflow {
+            field,
+            target: "u8",
+        })
+    };
+    Ok((
+        byte(format_field, lock.format)?,
+        byte(scheme_field, lock.scheme)?,
+        fixed_bytes(commitment_field, lock.commitment.clone())?,
+    ))
 }
 
 /// Encodes a chain epoch for wallet messages.
@@ -646,25 +730,18 @@ pub fn transparent_unspent_output_from_message(
     })? {
         Lock::ScriptPubKey(script_pub_key) => TransparentLock::script(script_pub_key),
         Lock::PostQuantum(post_quantum) => {
-            let byte = |field: &'static str, number: u32| {
-                u8::try_from(number).map_err(|_| WalletWireDecodeError::Overflow {
-                    field,
-                    target: "u8",
-                })
-            };
-            TransparentLock::PostQuantum {
-                format: byte(
+            let (format, scheme, commitment) = post_quantum_lock_from_message(
+                &post_quantum,
+                [
                     "transparent_unspent_output.post_quantum.format",
-                    post_quantum.format,
-                )?,
-                scheme: byte(
                     "transparent_unspent_output.post_quantum.scheme",
-                    post_quantum.scheme,
-                )?,
-                commitment: fixed_bytes(
                     "transparent_unspent_output.post_quantum.commitment",
-                    post_quantum.commitment,
-                )?,
+                ],
+            )?;
+            TransparentLock::PostQuantum {
+                format,
+                scheme,
+                commitment,
             }
         }
     };
@@ -781,9 +858,21 @@ pub fn transparent_outpoint_spend_status_entry_from_message(
 fn transparent_mempool_output_message(
     output: &TransparentMempoolOutput,
 ) -> wallet::TransparentMempoolOutput {
+    use wallet::transparent_mempool_output::Lock;
+
+    let lock = match &output.lock {
+        TransparentLock::Script { script_pub_key, .. } => {
+            Lock::ScriptPubKey(script_pub_key.clone())
+        }
+        TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        } => Lock::PostQuantum(post_quantum_lock_message(*format, *scheme, commitment)),
+    };
     wallet::TransparentMempoolOutput {
-        lock_hash: encode_transparent_lock_hash(output.lock_hash).to_vec(),
-        script_pub_key: output.script_pub_key.clone(),
+        lock_hash: encode_transparent_lock_hash(output.lock_hash()).to_vec(),
+        lock: Some(lock),
         outpoint: Some(outpoint_message(&output.outpoint)),
         value_zat: output.value_zat,
     }
@@ -795,6 +884,7 @@ fn transparent_mempool_spend_message(
     wallet::TransparentMempoolSpend {
         spent_outpoint: Some(outpoint_message(&spend.spent_outpoint)),
         spending_transaction_id: encode_rpc_transaction_id_hex(spend.spending_transaction_id),
+        post_quantum_input: spend.input_kind == TransparentInputKind::PostQuantum,
     }
 }
 

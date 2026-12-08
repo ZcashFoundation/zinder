@@ -151,7 +151,7 @@ async fn snapshot_mempool(
                 .decoded()
                 .map_or(&[][..], DecodedMempoolTransaction::transparent_outputs)
                 .iter()
-                .filter(|output| output.lock_hash == script_hash)
+                .filter(|output| output.lock_hash() == script_hash)
             {
                 watched.insert(entry.transaction_id());
                 println!(
@@ -238,6 +238,6 @@ fn entry_pays_address(entry: &MempoolEntry, script_hash: TransparentLockHash) ->
         decoded
             .transparent_outputs()
             .iter()
-            .any(|output| output.lock_hash == script_hash)
+            .any(|output| output.lock_hash() == script_hash)
     })
 }

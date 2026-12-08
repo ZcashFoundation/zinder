@@ -164,11 +164,15 @@ matched substrings of node messages broke whenever the wording changed.
       the script ones, as the draft lightwalletd protocol's `pqVin` and
       `pqVout` do. Cipherscan adds them to its input and output arrays and
       totals.
+    - Native mempool entries list a pending transaction's post-quantum
+      outputs after its script outputs, each with its lock and lock hash, and
+      its post-quantum spends after its script spends, so a client that
+      watches a lookup string sees a pending receipt or spend.
     - Surfaces whose wire or record carries only a script leave post-quantum
       parts out instead of synthesizing a script: native and lightwalletd
-      compact transactions, native mempool entries' transparent outputs and
-      spends, and lightwalletd address methods, which refuse a lookup string
-      with `UNIMPLEMENTED`.
+      compact transactions, including a mempool entry's
+      `compact_transaction_data`, and lightwalletd address methods, which
+      refuse a lookup string with `UNIMPLEMENTED`.
 
     Component counts include post-quantum inputs and outputs, and value
     totals include post-quantum values, such as the block summary's coinbase
@@ -274,6 +278,8 @@ with their retry rules are in
   overstates the fee five times over once ZIP 2009 applies.
 
 ## Revision history
+
+- 2026-12-08. Decision 13 moves native mempool entries' transparent outputs and spends to the surfaces that serve post-quantum coins.
 
 - 2026-12-07. Decision 1 stores the facts of version 7 transactions under canonical replay format 2, and the wire gains `TRANSACTION_VERSION_KIND_V7`. Decision 11 keeps a pending transaction whose bytes the build cannot decode visible as an opaque mempool entry, so `MempoolEntry.compact_transaction_data` becomes optional. Decision 12 routes every fee through one paid-fee and one conventional-fee derivation, prices the conventional fee by network and height, reports a paid fee for every privacy shape once its inputs resolve, and reads a version 7 transaction's stated fee. Paid-fee fields and `BlockSummary.fees_collected_zat` change meaning in place, `MempoolActivityEntry.zip317_conventional_fee_zat` becomes optional, and `TransactionDetailResponse` gains `zip317_conventional_fee_zat`. Decision 13 keys every transparent address index by a tagged `TransparentLockHash`, names a post-quantum key by its ZIP 316 Revision 2 lookup string under the draft ZIP's receiver rule, and lists the surfaces that serve post-quantum coins and those that leave them out. Wallet schema 5, UTXO commitment scheme 2, and new Explorer view schema versions mean existing wallet and view stores rebuild. Capabilities whose bytes changed meaning take new names, displaced-block archives keep post-quantum coinbase outputs, and native services advertise `contract_revision` 18.
 

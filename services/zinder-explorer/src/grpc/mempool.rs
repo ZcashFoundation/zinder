@@ -768,7 +768,9 @@ mod tests {
     ) -> wallet::TransparentMempoolOutput {
         wallet::TransparentMempoolOutput {
             lock_hash: vec![0xA5; 32],
-            script_pub_key,
+            lock: Some(wallet::transparent_mempool_output::Lock::ScriptPubKey(
+                script_pub_key,
+            )),
             outpoint: Some(wallet::OutPoint {
                 transaction_id: encode_rpc_transaction_id_hex(transaction_id),
                 output_index,

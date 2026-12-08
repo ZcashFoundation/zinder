@@ -85,7 +85,8 @@ pub use displaced_block::{
 };
 pub use mempool::{
     DecodedMempoolTransaction, MempoolEntry, MempoolEntryBuildError, MempoolEntryParts,
-    MempoolEvictionReason, MempoolObservation, TransparentMempoolOutput, TransparentMempoolSpend,
+    MempoolEvictionReason, MempoolObservation, MempoolTransactionData, TransparentMempoolOutput,
+    TransparentMempoolSpend,
 };
 pub use network_upgrade_activations::{
     ConsensusBranchId, NetworkUpgradeActivation, NetworkUpgradeActivations,
@@ -120,10 +121,10 @@ pub use transparent_address_balance::{
 };
 pub use transparent_address_tx_index::TransparentAddressTxIndexArtifact;
 pub use transparent_output::{
-    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, TransparentInputFact, TransparentInputKind,
-    TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
-    TransparentOutputArtifact, TransparentOutputFact, TransparentSpendEntry, TransparentSpendFact,
-    TransparentUnspentOutput,
+    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, PostQuantumOutput, PostQuantumTransparentFacts,
+    TransparentInputFact, TransparentInputKind, TransparentLock, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus, TransparentOutputArtifact,
+    TransparentOutputFact, TransparentSpendEntry, TransparentSpendFact, TransparentUnspentOutput,
 };
 pub use tree_state::{BlockFinalNoteCommitmentRoots, FinalNoteCommitmentRoot, TreeStateArtifact};
 pub use wallet_scan::{

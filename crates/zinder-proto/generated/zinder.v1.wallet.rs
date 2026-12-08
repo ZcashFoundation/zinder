@@ -1264,19 +1264,34 @@ pub struct OutPoint {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransparentMempoolOutput {
-    /// Transparent lock hash of the output: SHA-256 of 0x00 followed by the
-    /// scriptPubKey. See `AddressLookup.lock_hash`.
+    /// Transparent lock hash of the output. See `AddressLookup.lock_hash`.
     #[prost(bytes = "vec", tag = "1")]
     pub lock_hash: ::prost::alloc::vec::Vec<u8>,
-    /// Raw scriptPubKey bytes.
-    #[prost(bytes = "vec", tag = "2")]
-    pub script_pub_key: ::prost::alloc::vec::Vec<u8>,
     /// Outpoint of the new output, in the mempool transaction that creates it.
+    /// A post-quantum output's index follows the transaction's script outputs.
     #[prost(message, optional, tag = "3")]
     pub outpoint: ::core::option::Option<OutPoint>,
     /// Output value in zatoshis.
     #[prost(uint64, tag = "4")]
     pub value_zat: u64,
+    /// What spending the output must satisfy. Exactly one arm is set.
+    #[prost(oneof = "transparent_mempool_output::Lock", tags = "2, 5")]
+    pub lock: ::core::option::Option<transparent_mempool_output::Lock>,
+}
+/// Nested message and enum types in `TransparentMempoolOutput`.
+pub mod transparent_mempool_output {
+    /// What spending the output must satisfy. Exactly one arm is set.
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Lock {
+        /// Raw scriptPubKey bytes of an output locked by a script. An empty
+        /// script is a script lock, not a post-quantum one.
+        #[prost(bytes, tag = "2")]
+        ScriptPubKey(::prost::alloc::vec::Vec<u8>),
+        /// Lock of a version 7 transaction's post-quantum output.
+        #[prost(message, tag = "5")]
+        PostQuantum(super::PostQuantumLock),
+    }
 }
 /// Transparent input visible in the live mempool index.
 #[allow(clippy::all)]
@@ -1290,6 +1305,10 @@ pub struct TransparentMempoolSpend {
     /// Reference: Zcash protocol spec term `\rpcByteOrder`.
     #[prost(string, tag = "2")]
     pub spending_transaction_id: ::prost::alloc::string::String,
+    /// True when a post-quantum input of a version 7 transaction spends the
+    /// outpoint, false for a script input.
+    #[prost(bool, tag = "3")]
+    pub post_quantum_input: bool,
 }
 /// Record describing a mempool transaction observed by the indexer.
 ///
@@ -1314,6 +1333,8 @@ pub struct MempoolEntry {
     #[prost(bytes = "vec", tag = "3")]
     pub raw_transaction_bytes: ::prost::alloc::vec::Vec<u8>,
     /// Zinder-native compact transaction data derived from the raw transaction.
+    /// Like a mined compact transaction, it leaves post-quantum inputs and
+    /// outputs out; `transparent_outputs` and `transparent_spends` list them.
     /// Absent for an opaque entry.
     #[prost(message, optional, tag = "4")]
     pub compact_transaction_data: ::core::option::Option<CompactTransactionData>,
@@ -1323,12 +1344,12 @@ pub struct MempoolEntry {
     /// Chain epoch visible to ingest when this entry was first observed.
     #[prost(message, optional, tag = "6")]
     pub first_seen_chain_epoch: ::core::option::Option<ChainEpoch>,
-    /// Transparent outputs created by this mempool transaction. Empty for an
-    /// opaque entry.
+    /// Transparent outputs created by this mempool transaction: its script
+    /// outputs, then its post-quantum outputs. Empty for an opaque entry.
     #[prost(message, repeated, tag = "7")]
     pub transparent_outputs: ::prost::alloc::vec::Vec<TransparentMempoolOutput>,
-    /// Transparent inputs that spend previously-known outpoints. Empty for an
-    /// opaque entry.
+    /// Transparent inputs that spend previously-known outpoints: the script
+    /// inputs, then the post-quantum inputs. Empty for an opaque entry.
     #[prost(message, repeated, tag = "8")]
     pub transparent_spends: ::prost::alloc::vec::Vec<TransparentMempoolSpend>,
 }
