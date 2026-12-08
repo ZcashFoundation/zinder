@@ -833,7 +833,7 @@ lightwalletd_address_utxos() {
     | jq -sc '[.[][].addressUtxos[]]'
 }
 
-# Prints a lightwalletd composition's answers for one script address: both
+# Prints a lightwalletd composition's answers for one address: both
 # balance methods, both unspent-output methods, and both history methods from
 # FROM to END.
 lightwalletd_address() {
@@ -901,13 +901,13 @@ compare_address_program='
 '
 
 # The jq program that compares a lightwalletd composition's answers ($lwd)
-# for one script address with the node's ($node). Six checks.
+# for one address with the node's ($node). Six checks.
 # shellcheck disable=SC2016 # a jq program, not a shell expansion
 compare_lightwalletd_program='
-  .address as $a
-  | ($node.utxos | map({txid: $m["rev:\(.txid)"], index, script: $m["raw:\(.script)"], value, height})
+  .address as $a | .lock as $pq
+  | ($node.utxos | map({txid: $m["rev:\(.txid)"], index, script: $m["raw:\(.script)"], pq: $pq, value, height})
       | sort_by(.height, .txid, .index)) as $want_utxos
-  | def utxos: map({txid, index, script, value: (.valueZat | tonumber), height: (.height | tonumber)})
+  | def utxos: map({txid, index, script, pq, value: (.valueZat | tonumber), height: (.height | tonumber)})
       | sort_by(.height, .txid, .index);
     def raw: map({data, height: (.height | tonumber)}) | sort_by(.height, .data);
   ($node.recent_txids | map({data: $index.txs[.].hex_b64, height: $index.txs[.].height})
@@ -980,11 +980,13 @@ check_addresses() {
     if [[ "$kind" == post_quantum ]]; then
       jq -r --arg a "$address" 'if .balance > 0 then "funded \($a)" else empty end,
         if .received > .balance then "spent \($a)" else empty end' "$dir/node.json" >>"$work/address-states.txt"
-      continue
+      [[ "$label" == final ]] || continue
     fi
     jq -r '.utxos[] | "rev \(.txid)", "raw \(.script)"' "$dir/node.json" | base64_map >"$dir/map.json"
     targets=("E11 $compat_port RocksDB")
-    [[ -z "$postgres_active" ]] || targets+=("$id $pg_compat_port PostgreSQL light-wallet")
+    if [[ "$kind" == script && -n "$postgres_active" ]]; then
+      targets+=("$id $pg_compat_port PostgreSQL light-wallet")
+    fi
     for entry in "${targets[@]}"; do
       read -r target port composition <<<"$entry"
       if ! lightwalletd_address "$port" "$address" "$activation" "$tip" >"$dir/lwd.json" \
@@ -1002,7 +1004,7 @@ check_addresses() {
     done
   done <"$work/addresses.jsonl"
   rm -f "$dir/node.json" "$dir/zinder.json" "$dir/lwd.json" "$dir/map.json"
-  echo "$label at $tip: $count addresses compared; lightwalletd script reads: RocksDB $lwd_count, PostgreSQL $pg_count"
+  echo "$label at $tip: $count addresses compared; lightwalletd address reads: RocksDB $lwd_count, PostgreSQL $pg_count"
   check_spend_status "$([[ "$id" == E5 ]] && echo E4 || echo "$id")" "$label" "$dir"
   checkpoint_count=$((checkpoint_count + 1))
   last_checkpoint=$dir
@@ -1401,36 +1403,30 @@ check_e11() {
     | "native and lightwalletd compact blocks leave out the post-quantum outputs (\([$t[].pqvout[]] | length)) and inputs (\([$t[].pqvin[]] | length)) after NU8, and the transactions with only post-quantum parts (\([$t[] | select(.compact == 0 and .index > 0)] | length)); see docs/architecture/wallet-data-plane.md and docs/reference/lightwalletd-compatibility.md#post-quantum-addresses"' "$snapshot")"
 }
 
-# E11 (address half): each lightwalletd transparent address method refuses a
-# valid post-quantum address with UNIMPLEMENTED on both compositions. The
-# script-address answers are compared at every address checkpoint.
+# PostgreSQL light-wallet refuses PQ addresses. At the final checkpoint
+# check_addresses compares the same methods on RocksDB with the node's answers.
 check_lightwalletd_refusals() {
-  local address entry port label method body status total=0
-  local -a compositions=("$compat_port:RocksDB")
-  [[ -z "$postgres_active" ]] || compositions+=("$pg_compat_port:PostgreSQL light-wallet")
-  for entry in "${compositions[@]}"; do
-    port=${entry%%:*}
-    label=${entry#*:}
-    while read -r address; do
-      for method in GetTaddressBalance GetTaddressBalanceStream GetAddressUtxos GetAddressUtxosStream \
-        GetTaddressTxids GetTaddressTransactions; do
-        case "$method" in
-          GetTaddressBalance | GetAddressUtxos | GetAddressUtxosStream)
-            body=$(jq -nc --arg a "$address" '{addresses: [$a]}') ;;
-          GetTaddressBalanceStream) body=$(jq -nc --arg a "$address" '{address: $a}') ;;
-          *) body=$(jq -nc --arg a "$address" '{address: $a, range: {start: {height: 1}}}') ;;
-        esac
-        status=$(lightwalletd_status "$port" "$method" "$body")
-        total=$((total + 1))
-        if [[ "$status" == Unimplemented ]]; then
-          passed E11
-        else
-          mismatch E11 "$label $method $address: status $status, expected Unimplemented"
-        fi
-      done
-    done < <(jq -r 'select(.kind == "post_quantum") | .address' "$work/addresses.jsonl")
-  done
-  note E11 "$total lightwalletd address calls with a post-quantum address refused ($(IFS=,; echo "${compositions[*]#*:}"))"
+  [[ -n "$postgres_active" ]] || return 0
+  local address method body status total=0
+  while read -r address; do
+    for method in GetTaddressBalance GetTaddressBalanceStream GetAddressUtxos GetAddressUtxosStream \
+      GetTaddressTxids GetTaddressTransactions; do
+      case "$method" in
+        GetTaddressBalance | GetAddressUtxos | GetAddressUtxosStream)
+          body=$(jq -nc --arg a "$address" '{addresses: [$a]}') ;;
+        GetTaddressBalanceStream) body=$(jq -nc --arg a "$address" '{address: $a}') ;;
+        *) body=$(jq -nc --arg a "$address" '{address: $a, range: {start: {height: 1}}}') ;;
+      esac
+      status=$(lightwalletd_status "$pg_compat_port" "$method" "$body")
+      total=$((total + 1))
+      if [[ "$status" == Unimplemented ]]; then
+        passed E11
+      else
+        mismatch E11 "PostgreSQL light-wallet $method $address: status $status, expected Unimplemented"
+      fi
+    done
+  done < <(jq -r 'select(.kind == "post_quantum") | .address' "$work/addresses.jsonl")
+  note E11 "$total PostgreSQL light-wallet calls with a post-quantum address refused"
 }
 
 # Reads every page of WalletQuery.MempoolSnapshot (up to 1,024 entries a

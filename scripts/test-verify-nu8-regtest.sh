@@ -1150,7 +1150,8 @@ address_checkpoint() {
       | map({key: .address, value: (. as $record | if $mode == "empty" then
           {balance: 0, received: 0, utxos: [], history: []}
         elif .kind == "post_quantum" then
-          {balance: 0, received: 5, utxos: [], history: [{txid: "a1", height: 2, index: 1, hash: "h2"}, $spend]}
+          {balance: 5, received: 10, utxos: [{txid: "b1", index: 1, value: 5, height: 3, hash: "h3"}],
+            history: [{txid: "a1", height: 2, index: 1, hash: "h2"}, $spend]}
         elif .address == "tmC" then
           {balance: 0, received: 625, utxos: [], history: [{txid: "c2", height: 2, index: 0, hash: "h2"}, $spend]}
         else {balance: 4, received: 14, utxos: [{txid: "b1", index: 0, value: 4, height: 3, hash: "h3"}],
@@ -1165,7 +1166,7 @@ address_checkpoint() {
       jq -c --arg method "$1" --argjson params "$2" '.[$params[0].addresses[0]] as $t
         | if $method == "getaddressbalance" then {balance: $t.balance, received: $t.received}
           elif $method == "getaddressutxos" then [$t.utxos[] | {address: $t.record.address, txid,
-            outputIndex: .index, script: $t.record.script, satoshis: .value, height}]
+            outputIndex: .index, script: ($t.record.script // ""), satoshis: .value, height}]
           else [$t.history[].txid] end' "$work/truth.json"
     }
     # The lock an output or summary carries, with the other field as
@@ -1213,9 +1214,10 @@ address_checkpoint() {
         else error("unexpected ExplorerQuery.\($method)") end' <<<"$2"
     }
     lightwalletd_at() {
-      jq -c --arg method "$2" --slurpfile truth "$work/truth.json" '
+      jq -c --arg method "$2" --arg mode "$mode" --slurpfile truth "$work/truth.json" '
         $truth[0][.address // .addresses[0]] as $t | {a1: "oQ==", b1: "sQ=="} as $txid
-        | [$t.utxos[] | {address: $t.record.address, txid: $txid[.txid], index, script: $t.record.script_b64,
+        | [$t.utxos[] | {address: $t.record.address, txid: $txid[.txid], index, script: ($t.record.script_b64 // ""),
+            pq: (if $mode == "pq-missing-lock" then null else $t.record.lock end),
             valueZat: (.value | tostring), height: (.height | tostring)}] as $utxos
         | if $method == "GetTaddressBalance" or $method == "GetTaddressBalanceStream" then
             {valueZat: ($t.balance | tostring)}
@@ -1237,8 +1239,9 @@ address_checkpoint() {
     check_addresses E5 final
   )
 }
-checkpoint_summary="final at 3: 3 addresses compared; lightwalletd script reads: RocksDB 2, PostgreSQL 0"
+checkpoint_summary="final at 3: 3 addresses compared; lightwalletd address reads: RocksDB 3, PostgreSQL 0"
 [[ "$(address_checkpoint populated)" == "tally E5 6
+tally E11 6
 tally E5 6
 tally E11 6
 tally E5 6
@@ -1248,6 +1251,7 @@ tally E4 1
 tally E4 1
 tally E4 1" ]] || fail "an address checkpoint rejected answers that match the node: $(address_checkpoint populated)"
 [[ "$(address_checkpoint empty)" == "tally E5 6
+tally E11 6
 tally E5 6
 tally E11 6
 tally E5 6
@@ -1256,6 +1260,8 @@ $checkpoint_summary
 tally E4 0
 tally E4 0
 tally E4 0" ]] || fail "an address checkpoint rejected empty address histories: $(address_checkpoint empty)"
+[[ "$(address_checkpoint pq-missing-lock | grep -c 'turegtest1.*: GetAddressUtxos.* or they differ$')" == 2 ]] \
+  || fail "an address checkpoint accepted PQ outputs missing their lock: $(address_checkpoint pq-missing-lock)"
 [[ "$(address_checkpoint first-page | grep -c ': ExplorerQuery.TransparentAddressActivity entries ')" == 3 ]] \
   || fail "an address checkpoint compared only the first Explorer activity page: $(address_checkpoint first-page)"
 node_fails=$(address_checkpoint node-fails 2>/dev/null)
@@ -1520,15 +1526,15 @@ b1: WalletQuery.Transaction failed after mining" ]] \
 [[ "$(mined_again unmined)" == "a1: the node did not mine it into block 5
 b1: the node did not mine it into block 5" ]] || fail "E8 passed a node block read that failed: $(mined_again unmined)"
 
-# E11 expects every lightwalletd address method to refuse a post-quantum
-# lookup string; one that answers, even with nothing, fails.
+# E11 expects every PostgreSQL light-wallet address method to refuse a
+# post-quantum lookup string. A successful answer fails.
 refusal_outcome() {
   local refusal=$1
   (
     work="$fixture_root/refusals-$refusal"
     mkdir -p "$work"
     cp "$collected" "$work/addresses.jsonl"
-    compat_port=1 postgres_active=""
+    pg_compat_port=1 postgres_active=1
     lightwalletd_at() {
       [[ "$refusal" != unanswered ]] || { echo >&2 "Failed to dial target host"; return 1; }
       [[ "$refusal" == Unimplemented ]] || return 0
@@ -1543,9 +1549,9 @@ refusal_outcome() {
 }
 [[ "$(refusal_outcome Unimplemented | grep -c '^passed E11$')" == 6 ]] \
   || fail "E11 did not accept six refusals: $(refusal_outcome Unimplemented)"
-[[ "$(refusal_outcome OK | grep -c '^mismatch E11 RocksDB Get.* turegtest1.*: status OK, expected Unimplemented$')" == 6 ]] \
+[[ "$(refusal_outcome OK | grep -c '^mismatch E11 PostgreSQL light-wallet Get.* turegtest1.*: status OK, expected Unimplemented$')" == 6 ]] \
   || fail "E11 accepted lightwalletd answers for a post-quantum lookup string: $(refusal_outcome OK)"
-[[ "$(refusal_outcome unanswered | grep -c '^mismatch E11 RocksDB Get.* turegtest1.*: status , expected Unimplemented$')" \
+[[ "$(refusal_outcome unanswered | grep -c '^mismatch E11 PostgreSQL light-wallet Get.* turegtest1.*: status , expected Unimplemented$')" \
   == 6 ]] || fail "E11 accepted lightwalletd calls that got no answer: $(refusal_outcome unanswered)"
 
 # E13 expects ExplorerQuery.Search to name each compared address as one
