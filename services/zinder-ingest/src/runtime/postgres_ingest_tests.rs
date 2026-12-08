@@ -479,7 +479,7 @@ fn activating(
     entries.push(zinder_core::NetworkUpgradeActivation {
         branch_id,
         activation_height: height,
-        name: format!("{:08x}", branch_id.value()),
+        name: zinder_core::wire::encode_branch_id_hex(branch_id),
     });
     Ok(zinder_core::NetworkUpgradeActivations::new(
         activations.network(),
