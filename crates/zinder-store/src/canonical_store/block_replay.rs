@@ -1239,9 +1239,11 @@ fn validate_replay_versions(
     if format_version != CanonicalBlockReplayFormatVersion::CURRENT
         || reference_digest.version() != CanonicalBlockFactsDigestVersion::CURRENT
     {
-        return Err(CanonicalStoreError::block_replay_sequence(
-            "replay must use the current format and the version 1 semantic digest",
-        ));
+        return Err(CanonicalStoreError::block_replay_sequence(format!(
+            "replay requires format version {} and block facts digest version {}",
+            CanonicalBlockReplayFormatVersion::CURRENT.value(),
+            CanonicalBlockFactsDigestVersion::CURRENT.value(),
+        )));
     }
     Ok(())
 }

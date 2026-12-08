@@ -1136,8 +1136,10 @@ fn validate_block(
             != CanonicalBlockFactsDigestVersion::CURRENT
     {
         return Err(CanonicalStoreError::block_load_sequence(format!(
-            "block {} does not use the current replay format and the version 1 fact digest",
-            height.value()
+            "block {} requires replay format version {} and block facts digest version {}",
+            height.value(),
+            CanonicalBlockReplayFormatVersion::CURRENT.value(),
+            CanonicalBlockFactsDigestVersion::CURRENT.value(),
         )));
     }
     if block.replay_envelope.block_height() != height
