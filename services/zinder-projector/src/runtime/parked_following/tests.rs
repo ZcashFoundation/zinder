@@ -1291,7 +1291,6 @@ fn open_side_by_side_follower(
     config.projector_control.listen_addr = None;
     config.wallet_path = root.join(format!("wallet-{suffix}"));
     config.canonical_secondary_path = secondary_path;
-    config.follow.parked_retention_lease_duration = Duration::from_millis(400);
     config.follow.max_transition_logical_bytes =
         NonZeroU64::new(max_transition_logical_bytes).ok_or("limit must be nonzero")?;
     Ok(SideBySideFollower {
