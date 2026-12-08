@@ -2039,7 +2039,7 @@ check_displaced_blocks() {
   note E15 "$count displaced blocks archived, $(jq -s '[.[].block.postQuantumCoinbaseOutputs // [] | .[]] | length' "$work/displaced.jsonl") post-quantum coinbase outputs among them"
 }
 
-not_run[E9]="run the Zebra 7.2.0 and Zakura 1.9.0 live suites in the Testing runbook"
+not_run[E9]="run the Zebra 7.3.0 and Zakura 1.9.1 live suites in the Testing runbook"
 not_run[E10]="covered offline; a Zakura NU8 node schedules no upgrade this build cannot decode"
 checkpoint_count=0
 last_checkpoint=""
