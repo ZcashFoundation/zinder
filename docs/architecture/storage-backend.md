@@ -587,8 +587,11 @@ through the bounded secondary handle. The open fails without changing anything w
 differ from what the process expects:
 
 - the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 3`);
-- the canonical replay format (`2`), which canonical READY evidence records and
-  the wallet store binds as `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION`;
+- the canonical replay format (`2`) and facts digest (`2`), which canonical
+  READY evidence records. The wallet store's control record binds them as
+  `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
+  `REQUIRED_CANONICAL_FACTS_DIGEST_VERSION`, which `zinder-wallet-projection`
+  takes from the current `zinder-core` versions;
 - the network;
 - the required retained data (`CanonicalStoreRequirements`) and its historical floor for a canonical reader;
 - the exact `raw_blob_policy` (`none` or `all`) for a writer or recovery checkpoint (a store with any other policy or schema version fails closed);

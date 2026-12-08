@@ -31,9 +31,11 @@ use zinder_store::{
 #[cfg(unix)]
 use zinder_testkit::process_crash;
 use zinder_wallet_projection::{
-    REQUIRED_CANONICAL_STORE_SCHEMA_VERSION, WALLET_PROJECTION_STORE_IDENTITY,
-    WalletAddressTransactionKey, WalletAddressUnspentOutputKey, WalletCanonicalSourceIdentity,
-    WalletProjectionContractError, WalletProjectionFamilyRowCounts,
+    REQUIRED_CANONICAL_FACTS_DIGEST_VERSION, REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
+    REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION, REQUIRED_CANONICAL_STORE_SCHEMA_VERSION,
+    WALLET_PROJECTION_STORE_IDENTITY, WALLET_STORE_CONTROL_KEY, WalletAddressTransactionKey,
+    WalletAddressUnspentOutputKey, WalletCanonicalSourceIdentity, WalletProjectionContractError,
+    WalletProjectionFamilyRowCounts,
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildReport,
@@ -974,6 +976,88 @@ fn schema_version_mismatch_source<'a>(
         ready,
         scan_invocations,
     }
+}
+
+#[test]
+fn canonical_ready_evidence_records_the_versions_the_wallet_store_requires()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let canonical_store = build_ready_canonical_store(&temporary, &wallet_baseline_fixture())?;
+    let ready = canonical_store.ready_evidence();
+
+    assert_eq!(
+        ready.schema_version,
+        REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
+    );
+    assert_eq!(
+        ready.replay_format_version.value(),
+        REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION
+    );
+    assert_eq!(
+        ready.block_digest_version.value(),
+        REQUIRED_CANONICAL_FACTS_DIGEST_VERSION
+    );
+    assert_eq!(
+        ready.sequence_digest_version.value(),
+        REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION
+    );
+    Ok(())
+}
+
+#[test]
+fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let canonical_store = build_ready_canonical_store(&temporary, &wallet_baseline_fixture())?;
+    let wallet_path = temporary.path().join("wallet");
+    let outcome = build_wallet_from_canonical(
+        &canonical_store,
+        &wallet_path,
+        RocksDbWalletBuildOptions::for_local_tests(),
+    )?;
+    let expected_source = outcome.report.canonical_source_identity();
+    drop(outcome.store);
+
+    // Record facts digest 1, as a wallet built before version 2 would.
+    {
+        let families = rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), &wallet_path)?;
+        let wallet =
+            rust_rocksdb::DB::open_cf(&rust_rocksdb::Options::default(), &wallet_path, families)?;
+        let mut control = wallet
+            .get(WALLET_STORE_CONTROL_KEY)?
+            .ok_or("missing wallet store control")?;
+        let facts_digest_offset = WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4 + 2 + 4;
+        let facts_digest = control
+            .get_mut(facts_digest_offset..facts_digest_offset + 2)
+            .ok_or("short wallet store control")?;
+        assert_eq!(
+            facts_digest,
+            REQUIRED_CANONICAL_FACTS_DIGEST_VERSION.to_be_bytes()
+        );
+        facts_digest.copy_from_slice(&1_u16.to_be_bytes());
+        wallet.put(WALLET_STORE_CONTROL_KEY, control)?;
+    }
+
+    let canonical_facts_digest = canonical_store
+        .ready_evidence()
+        .block_digest_version
+        .value();
+    assert!(matches!(
+        RocksDbWalletStore::open_ready(
+            &wallet_path,
+            Network::ZcashRegtest,
+            expected_source,
+            RocksDbResourceBudget::for_local_tests(),
+        ),
+        Err(RocksDbWalletError::Contract(
+            WalletProjectionContractError::CanonicalContractMismatch {
+                contract: "facts digest",
+                recorded: 1,
+                canonical,
+            }
+        )) if canonical == u64::from(canonical_facts_digest)
+    ));
+    Ok(())
 }
 
 #[test]

@@ -64,6 +64,20 @@ pub enum WalletProjectionContractError {
         /// The only schema version this release reads.
         supported: u16,
     },
+    /// A wallet store was built against a canonical store contract version
+    /// other than the one canonical stores carry.
+    #[error(
+        "wallet store was built against canonical {contract} version {recorded}, and canonical \
+         stores carry version {canonical}; rebuild the wallet store from the canonical store"
+    )]
+    CanonicalContractMismatch {
+        /// Canonical contract the version belongs to.
+        contract: &'static str,
+        /// Version the wallet store records.
+        recorded: u64,
+        /// Version canonical stores carry.
+        canonical: u64,
+    },
     /// A durable numeric discriminator is unsupported by version 1.
     #[error("{field} has unsupported encoded value {encoded}")]
     UnsupportedEncodedValue {

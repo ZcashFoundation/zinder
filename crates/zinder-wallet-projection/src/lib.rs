@@ -45,14 +45,20 @@ pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 4;
 /// Canonical store schema admitted by this projection schema.
 pub const REQUIRED_CANONICAL_STORE_SCHEMA_VERSION: u16 = 3;
 
-/// Canonical replay format admitted by this projection schema.
-pub const REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION: u32 = 2;
+/// Canonical replay format admitted by this projection schema: the format
+/// canonical writers record.
+pub const REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION: u32 =
+    zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value();
 
-/// Canonical block-facts digest admitted by this projection schema.
-pub const REQUIRED_CANONICAL_FACTS_DIGEST_VERSION: u16 = 1;
+/// Canonical block-facts digest admitted by this projection schema: the
+/// version canonical writers record.
+pub const REQUIRED_CANONICAL_FACTS_DIGEST_VERSION: u16 =
+    zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value();
 
-/// Canonical sequence digest admitted by this projection schema.
-pub const REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION: u16 = 1;
+/// Canonical sequence digest admitted by this projection schema: the version
+/// canonical writers record.
+pub const REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION: u16 =
+    zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value();
 
 /// Fixed key of the singleton wallet control record.
 pub const WALLET_STORE_CONTROL_KEY: &[u8] = b"store_control";
