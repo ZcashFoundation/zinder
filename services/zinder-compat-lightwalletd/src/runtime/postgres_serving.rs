@@ -792,6 +792,12 @@ mod tests {
         .await?;
         verify_mempool_tip_transition(&mut writer, &reader, opening, &schedule).await?;
         verify_mempool_stream_during_reorg(&mut writer, &reader, &schedule).await?;
+        verify_mempool_streams_wait_for_the_first_append_after_reorg(
+            &mut writer,
+            &reader,
+            &schedule,
+        )
+        .await?;
         verify_mempool_stream_during_pagination(&mut writer, &reader, &schedule).await?;
         client
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -1012,6 +1018,84 @@ mod tests {
             .await?;
 
         assert_mempool_stream_waits_for_tip(&mut stream, reader, &tip_tx).await?;
+        cancel.cancel();
+        poller.await?;
+        Ok(())
+    }
+
+    async fn verify_mempool_streams_wait_for_the_first_append_after_reorg(
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        reader: &PgCanonicalReader,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        use tokio_stream::StreamExt as _;
+        use zinder_proto::compat::lightwalletd::{
+            Empty, compact_tx_streamer_server::CompactTxStreamer,
+        };
+
+        let (opening, _) = reader.refresh_snapshot().await?;
+        let epoch = opening.chain_epoch();
+        let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+        let mut mempool = writer.open_mempool_writer().await?;
+        let entry = fixture_mempool_entry(epoch, 10)?;
+        mempool
+            .replace_snapshot(&[entry], &[], UnixTimestampMillis::now(), tip)
+            .await?;
+        let cancel = CancellationToken::new();
+        let (surface, poller) =
+            PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
+        let (tip_tx, tip_rx) = watch::channel(epoch.id.value());
+        let adapter = fixture_mempool_adapter(opening, surface, tip_rx, "http://127.0.0.1:1")?;
+        let open_stream = || adapter.get_mempool_stream(tonic::Request::new(Empty {}));
+        let mut stream = open_stream().await?.into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await?
+            .ok_or_else(|| eyre::eyre!("opening snapshot was empty"))??;
+        assert_eq!(first.data, 10_u32.to_be_bytes().repeat(4));
+
+        // The source can announce the block before the canonical append commits.
+        mempool.withdraw_snapshot_certification().await?;
+        assert!(
+            reader
+                .mempool_reader()
+                .live_heartbeat_age()
+                .await?
+                .is_some()
+        );
+        let next_stream = open_stream();
+        tokio::pin!(next_stream);
+        let wait = Duration::from_millis(750);
+        let (opening_during_append, stream_during_append) = tokio::join!(
+            tokio::time::timeout(wait, async { next_stream.as_mut().await.map(|_| ()) }),
+            tokio::time::timeout(wait, stream.next()),
+        );
+        assert!(opening_during_append.is_err(), "{opening_during_append:?}");
+        assert!(stream_during_append.is_err(), "{stream_during_append:?}");
+
+        let fence = append_fixture_mempool_tip(writer, schedule, tip).await?;
+        let (refreshed, _) = reader.refresh_snapshot().await?;
+        tip_tx.send_replace(refreshed.chain_epoch().id.value());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await?
+                .is_none()
+        );
+        let entry = fixture_mempool_entry(refreshed.chain_epoch(), 11)?;
+        mempool
+            .replace_snapshot(
+                &[entry],
+                &[],
+                UnixTimestampMillis::now(),
+                fence.visible_tip(),
+            )
+            .await?;
+        let mut next_stream = tokio::time::timeout(Duration::from_secs(2), next_stream)
+            .await??
+            .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(2), next_stream.next())
+            .await?
+            .ok_or_else(|| eyre::eyre!("recertified snapshot was empty"))??;
+        assert_eq!(first.data, 11_u32.to_be_bytes().repeat(4));
         cancel.cancel();
         poller.await?;
         Ok(())

@@ -873,7 +873,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
 
     let (reader, old_snap, _) =
         PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
-    verify_mempool_waits_for_appended_tip(&mut mp_writer, &reader).await?;
+    let pending_txid = verify_mempool_waits_for_appended_tip(&mut mp_writer, &reader).await?;
     let resume = old_snap
         .resolve_wallet_chain_event_stream_start(
             EventStreamStartPosition::LiveTail,
@@ -892,7 +892,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
         (&old_cursor, &activations),
     )
     .await?;
-    assert_mempool_unavailable_without_wait(&reader.mempool_reader()).await?;
+    assert_uncertified_reorg_hides_mempool(&env, &reader.mempool_reader(), pending_txid).await?;
     env.cleanup().await
 }
 
@@ -963,7 +963,7 @@ async fn verify_withdrawal_timestamp(
 async fn verify_mempool_waits_for_appended_tip(
     mp_writer: &mut zinder_postgres::PostgresMempoolWriter,
     reader: &PostgresCanonicalReader,
-) -> Result<()> {
+) -> Result<zinder_core::TransactionId> {
     let (snap, _) = reader.refresh_snapshot().await?;
     let epoch = snap.chain_epoch();
     let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
@@ -979,10 +979,58 @@ async fn verify_mempool_waits_for_appended_tip(
         outcome = &mut opening => return Err(eyre!("snapshot returned before certification: {outcome:?}")),
         () = tokio::time::sleep(Duration::from_millis(150)) => {}
     }
+    let entry = make_mempool_entry(1, 128, epoch)?;
+    let txid = entry.transaction_id();
     mp_writer
-        .replace_snapshot(&[], &[], UnixTimestampMillis::now(), tip)
+        .replace_snapshot(&[entry], &[], UnixTimestampMillis::now(), tip)
         .await?;
-    assert_eq!(opening.await?.chain_epoch_id, epoch.id);
+    let certified = opening.await?;
+    assert_eq!(certified.chain_epoch_id, epoch.id);
+    assert_eq!(certified.entries.len(), 1);
+    assert_eq!(certified.entries[0].transaction_id(), txid);
+    Ok(txid)
+}
+
+async fn assert_uncertified_reorg_hides_mempool(
+    env: &PostgresTestEnv,
+    reader: &zinder_postgres::PostgresMempoolReader,
+    pending_txid: zinder_core::TransactionId,
+) -> Result<()> {
+    let limit = NonZeroU32::MIN;
+    assert!(matches!(
+        reader.snapshot_page(None, limit, 4096).await,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
+    ));
+    assert!(matches!(
+        reader.events_after(None, limit).await,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
+    ));
+
+    // Expire the certification window while the writer lease and old snapshot are still live.
+    assert_eq!(
+        env.count_query(
+            "WITH aged AS (UPDATE {schema}.store_metadata
+             SET visible_tip_published_at = '2000-01-01 00:00:00+00' RETURNING id)
+             SELECT COUNT(*) FROM aged",
+        )
+        .await?,
+        1,
+    );
+    let (page, lookup) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            reader.snapshot_page_waiting_for_tip(limit, 4096),
+            reader.transaction_lookup(pending_txid),
+        )
+    })
+    .await?;
+    assert!(matches!(
+        page,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
+    ));
+    assert!(matches!(
+        lookup,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
+    ));
     Ok(())
 }
 
