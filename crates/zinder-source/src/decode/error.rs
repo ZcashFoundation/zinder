@@ -76,6 +76,19 @@ pub enum DecodeError {
         reason: String,
     },
 
+    /// A version 7 transaction creates a post-quantum output under a format
+    /// and scheme pair this build does not define, and decodes once that
+    /// pair is replaced by a defined one.
+    #[error("{reason} (post-quantum output format {format}, scheme {scheme})")]
+    UnsupportedPostQuantumScheme {
+        /// The output's format byte.
+        format: u8,
+        /// The output's scheme byte, within its format.
+        scheme: u8,
+        /// The decoder's description of the failure.
+        reason: String,
+    },
+
     /// The decoder finished one block or transaction before the end of its
     /// input.
     #[error("decoder consumed {consumed_byte_count} of {total_byte_count} bytes")]
@@ -156,6 +169,14 @@ pub enum NewerProtocol {
         /// The variant of that bundle type.
         variant: u32,
     },
+    /// A version 7 transaction creates a post-quantum output under a format
+    /// and scheme pair this build does not define.
+    PostQuantumScheme {
+        /// The output's format byte.
+        format: u8,
+        /// The output's scheme byte, within its format.
+        scheme: u8,
+    },
 }
 
 /// Returns whether this build decodes transactions that name consensus
@@ -182,13 +203,15 @@ impl DecodeError {
     /// It is `Some` only for a consensus branch that neither decoding library
     /// knows, for an overwintered transaction version above 7, the newest
     /// either library decodes, for version 7 under a version group ID other
-    /// than `0xFFFFFFF7`, the one Zakura's library decodes, and for a version
-    /// 7 bundle type or variant this build does not decode. ZIP 248 has fixed
+    /// than `0xFFFFFFF7`, the one Zakura's library decodes, for a version 7
+    /// bundle type or variant this build does not decode, and for a version 7
+    /// post-quantum output whose format and scheme pair this build does not
+    /// define in a transaction that otherwise decodes. ZIP 248 has fixed
     /// neither that ID nor its bundle registry, and NU8 is a draft, so another
-    /// ID or another bundle belongs to another draft, such as one that
-    /// activates the ZIP 233 bundle. Garbage can still match, so a caller that
-    /// acts on it corroborates it with an independent source, such as the
-    /// node's upgrade schedule.
+    /// ID, another bundle, or another post-quantum scheme belongs to another
+    /// draft, such as one that activates the ZIP 233 bundle. Garbage can still
+    /// match, so a caller that acts on it corroborates it with an independent
+    /// source, such as the node's upgrade schedule.
     #[must_use]
     pub const fn newer_protocol(&self) -> Option<NewerProtocol> {
         match *self {
@@ -216,6 +239,9 @@ impl DecodeError {
                 bundle_type,
                 variant,
             }),
+            Self::UnsupportedPostQuantumScheme { format, scheme, .. } => {
+                Some(NewerProtocol::PostQuantumScheme { format, scheme })
+            }
             Self::Malformed { .. }
             | Self::UnsupportedTransactionFormat { .. }
             | Self::TrailingBytes { .. }
@@ -470,6 +496,26 @@ mod tests {
         assert_eq!(
             nonzero_variant.to_string(),
             "refused (bundle type 0, variant 1)"
+        );
+    }
+
+    #[test]
+    fn an_undefined_post_quantum_pair_names_a_newer_protocol() {
+        let undefined_scheme = DecodeError::UnsupportedPostQuantumScheme {
+            format: 0,
+            scheme: 2,
+            reason: "refused".to_owned(),
+        };
+        assert_eq!(
+            undefined_scheme.newer_protocol(),
+            Some(NewerProtocol::PostQuantumScheme {
+                format: 0,
+                scheme: 2,
+            })
+        );
+        assert_eq!(
+            undefined_scheme.to_string(),
+            "refused (post-quantum output format 0, scheme 2)"
         );
     }
 

@@ -11,11 +11,15 @@ use std::{
 
 use zakura_primitives::transaction::{
     Transaction as ZakuraLibraryTransaction, TxVersion as ZakuraTransactionVersion,
-    v7::{BundleId, BundleType, BundleVariant, Envelope, PqTxOut, SIGHASH_INFO_V0},
+    v7::{
+        BundleId, BundleType, BundleVariant, Envelope, PQ_FORMAT_0, PqTxOut, SIGHASH_INFO_V0,
+        pq_parameters,
+    },
 };
 use zakura_protocol::{
     consensus::BranchId as ZakuraBranchId,
     constants::{V3_TX_VERSION, V4_TX_VERSION, V5_TX_VERSION, V6_TX_VERSION, V7_TX_VERSION},
+    encoding::CompactSize,
 };
 use zcash_protocol::consensus::BranchId as LibrustzcashBranchId;
 use zebra_chain::{
@@ -193,8 +197,9 @@ fn check_transaction_rules(transaction: &ZakuraTransaction) -> Result<(), Decode
 /// A header other than version 7 under its version group gets the
 /// classification a `zebra-chain` refusal gets. A version 7 transaction is
 /// parsed again as a bare ZIP 248 envelope, which keeps every bundle opaque,
-/// so a bundle type or variant this build does not decode is named rather
-/// than reported as malformed bytes.
+/// so a bundle type or variant this build does not decode, or a post-quantum
+/// output format and scheme pair it does not define, is named rather than
+/// reported as malformed bytes.
 fn refusal(transaction_bytes: &[u8], reason: String) -> DecodeError {
     if read_u32_le(transaction_bytes, 0) != Some(V7_HEADER)
         || read_u32_le(transaction_bytes, 4) != Some(V7_VERSION_GROUP_ID)
@@ -219,7 +224,90 @@ fn refusal(transaction_bytes: &[u8], reason: String) -> DecodeError {
             return error;
         }
     }
-    DecodeError::Malformed { reason }
+    match undefined_post_quantum_pair(envelope) {
+        Some((format, scheme)) => DecodeError::UnsupportedPostQuantumScheme {
+            format,
+            scheme,
+            reason,
+        },
+        None => DecodeError::Malformed { reason },
+    }
+}
+
+/// Names the first post-quantum output pair this build does not define.
+///
+/// It returns that output's format and scheme only when the transaction
+/// decodes once every such pair is replaced by a defined one. Bytes that stay
+/// refused after the replacement are at fault themselves, so they return
+/// `None`.
+fn undefined_post_quantum_pair(envelope: Envelope) -> Option<(u8, u8)> {
+    let defined_scheme =
+        (0..=u8::MAX).find(|scheme| pq_parameters(PQ_FORMAT_0, *scheme).is_some())?;
+    let (header, deltas, mut effects, auths) = envelope.into_parts();
+    let transparent = effects
+        .iter_mut()
+        .find(|bundle| bundle.bundle == BundleId::TRANSPARENT)?;
+    let mut first_undefined = None;
+    for offset in post_quantum_pair_offsets(&transparent.data)? {
+        let pair = transparent.data.get_mut(offset..offset.checked_add(2)?)?;
+        if let [format, scheme] = pair
+            && pq_parameters(*format, *scheme).is_none()
+        {
+            first_undefined.get_or_insert((*format, *scheme));
+            pair.copy_from_slice(&[PQ_FORMAT_0, defined_scheme]);
+        }
+    }
+    let undefined = first_undefined?;
+    let mut defined = Vec::new();
+    Envelope::new(header, deltas, effects, auths)
+        .ok()?
+        .write(&mut defined)
+        .ok()?;
+    let transaction = ZakuraTransaction::read(
+        Cursor::new(&defined).take(MAX_BLOCK_BYTES),
+        ZakuraBranchId::Nu8,
+    )
+    .ok()?;
+    check_transaction_rules(&transaction).ok()?;
+    Some(undefined)
+}
+
+/// Returns where each post-quantum output's format byte sits in the
+/// effecting data of a version 7 transparent bundle, or `None` when the
+/// data ends before the post-quantum output list does.
+///
+/// The data lists the legacy inputs (a 36-byte outpoint and a 4-byte
+/// sequence each), the legacy outputs (an 8-byte value and a
+/// `compactSize`-prefixed script each), the post-quantum inputs (40 bytes
+/// each), and the post-quantum outputs (an 8-byte value, the format, the
+/// scheme, and a 32-byte commitment each), every list after a
+/// `compactSize` count.
+fn post_quantum_pair_offsets(payload: &[u8]) -> Option<Vec<usize>> {
+    const INPUT_BYTES: u64 = 40;
+    const VALUE_BYTES: u64 = 8;
+    const POST_QUANTUM_OUTPUT_BYTES: u64 = 42;
+    let mut reader = Cursor::new(payload);
+    let skip = |reader: &mut Cursor<&[u8]>, byte_count: u64| {
+        let end = reader.position().checked_add(byte_count)?;
+        (end <= u64::try_from(payload.len()).ok()?).then(|| reader.set_position(end))
+    };
+    let legacy_inputs = CompactSize::read(&mut reader).ok()?;
+    skip(&mut reader, legacy_inputs.checked_mul(INPUT_BYTES)?)?;
+    for _ in 0..CompactSize::read(&mut reader).ok()? {
+        skip(&mut reader, VALUE_BYTES)?;
+        let script_bytes = CompactSize::read(&mut reader).ok()?;
+        skip(&mut reader, script_bytes)?;
+    }
+    let post_quantum_inputs = CompactSize::read(&mut reader).ok()?;
+    skip(&mut reader, post_quantum_inputs.checked_mul(INPUT_BYTES)?)?;
+    let post_quantum_outputs = CompactSize::read(&mut reader).ok()?;
+    let mut offsets = Vec::new();
+    for _ in 0..post_quantum_outputs {
+        let output_start = reader.position();
+        skip(&mut reader, POST_QUANTUM_OUTPUT_BYTES)?;
+        offsets.push(usize::try_from(output_start.checked_add(VALUE_BYTES)?).ok()?);
+    }
+    Some(offsets)
 }
 
 /// Names a bundle this build does not decode, or returns `None` for one it
@@ -384,7 +472,10 @@ fn transparent_sizes(transaction: &ZakuraTransaction) -> (u32, u32) {
             .sum()
     });
     let post_quantum_outputs = post_quantum.map_or(0, |parts| {
-        parts.outputs().len().saturating_mul(PqTxOut::SERIALIZED_SIZE)
+        parts
+            .outputs()
+            .len()
+            .saturating_mul(PqTxOut::SERIALIZED_SIZE)
     });
     let size = |legacy: usize, post_quantum: usize| {
         u32::try_from(legacy.saturating_add(post_quantum)).unwrap_or(u32::MAX)

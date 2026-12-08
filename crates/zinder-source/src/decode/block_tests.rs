@@ -55,7 +55,8 @@ fn refusal_reason(error: &DecodeError) -> Option<&str> {
         | DecodeError::UnsupportedTransactionFormat { reason, .. }
         | DecodeError::UnknownConsensusBranch { reason, .. }
         | DecodeError::UnsupportedBundleType { reason, .. }
-        | DecodeError::UnsupportedBundleVariant { reason, .. } => Some(reason),
+        | DecodeError::UnsupportedBundleVariant { reason, .. }
+        | DecodeError::UnsupportedPostQuantumScheme { reason, .. } => Some(reason),
         DecodeError::TrailingBytes { .. }
         | DecodeError::MissingCoinbase
         | DecodeError::TransactionMerkleRootMismatch { .. }

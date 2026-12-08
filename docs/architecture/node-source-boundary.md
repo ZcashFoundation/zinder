@@ -101,6 +101,8 @@ No decoding-library type appears in their signatures. A failure is a
 - an unsupported transaction format
 - an unknown consensus branch
 - a version 7 bundle type or bundle variant this build does not decode
+- a version 7 post-quantum output format and scheme pair this build does not
+  define
 - trailing bytes
 - a missing coinbase
 - a Merkle root mismatch
@@ -124,10 +126,15 @@ version group ID, so the decoder refuses version 7 under any other ID.
 `DecodeError::newer_protocol` names a refusal that only another build can
 lift: a version 5 or later transaction under a branch neither library knows,
 an overwintered version above 7, version 7 under a version group ID other
-than `0xFFFFFFF7`, or a version 7 bundle type or bundle variant this build
-does not decode. ZIP 248 has not fixed its bundle registry either, and
-Zakura's library does not activate the ZIP 233 bundle, so another NU8 draft
-can carry a bundle this build refuses.
+than `0xFFFFFFF7`, a version 7 bundle type or bundle variant this build
+does not decode, or a version 7 post-quantum output whose format and scheme
+pair this build does not define. ZIP 248 has not fixed its bundle registry
+either, and Zakura's library does not activate the ZIP 233 bundle, so another
+NU8 draft can carry a bundle this build refuses. Zakura defines only scheme 1
+(Bonsai) of format 0, so a later draft can also lock an output under another
+scheme. The decoder names an undefined pair only when the transaction decodes
+once that pair is replaced by a defined one; bytes that stay refused are
+malformed.
 
 A version 7 transaction adds facts that earlier versions lack:
 

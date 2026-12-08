@@ -437,6 +437,115 @@ fn nonzero_bundle_variant_is_refused_by_name() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Returns the first fixture transaction that creates a post-quantum output,
+/// with that output's encoding rewritten to `format` and `scheme`, and
+/// `corrupt` then applied to its transparent effecting data.
+fn with_post_quantum_pair(
+    format: u8,
+    scheme: u8,
+    corrupt: impl FnOnce(&mut Vec<u8>),
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let chain = decoded_fixture_chain()?;
+    let funding = chain
+        .iter()
+        .find(|transaction| !transaction.oracle.post_quantum_outputs.is_empty())
+        .ok_or("the fixture creates no post-quantum output")?;
+    let commitment = funding.oracle.post_quantum_outputs[0].commitment;
+    let mut located = false;
+    let rewritten = rewritten_envelope(&funding.raw_transaction, |_, _, effects| {
+        let Some(transparent) = effects
+            .iter_mut()
+            .find(|bundle| bundle.bundle == BundleId::TRANSPARENT)
+        else {
+            return;
+        };
+        let Some(commitment_offset) = transparent
+            .data
+            .windows(commitment.len())
+            .position(|window| window == commitment)
+        else {
+            return;
+        };
+        // Each post-quantum output ends with its format, its scheme, and its
+        // commitment.
+        if let Some(pair) = commitment_offset
+            .checked_sub(2)
+            .and_then(|start| transparent.data.get_mut(start..commitment_offset))
+        {
+            pair.copy_from_slice(&[format, scheme]);
+            located = true;
+        }
+        corrupt(&mut transparent.data);
+    })?;
+    if !located {
+        return Err("the post-quantum output's commitment is not in the payload".into());
+    }
+    Ok(rewritten)
+}
+
+#[test]
+fn undefined_post_quantum_pair_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    // Zakura defines only scheme 1 of format 0.
+    assert_eq!(
+        decode_transaction(&with_post_quantum_pair(0, 1, |_| {})?)?.version(),
+        TransactionVersion::V7
+    );
+    for (format, scheme) in [(0, 2), (0, 0), (1, 1), (0xFF, 0xFF)] {
+        let refusal = decode_transaction(&with_post_quantum_pair(format, scheme, |_| {})?)
+            .err()
+            .ok_or("an undefined post-quantum pair decoded")?;
+        assert!(
+            matches!(
+                refusal,
+                DecodeError::UnsupportedPostQuantumScheme {
+                    format: refused_format,
+                    scheme: refused_scheme,
+                    ..
+                } if (refused_format, refused_scheme) == (format, scheme)
+            ),
+            "({format}, {scheme}): {refusal:?}"
+        );
+        assert_eq!(
+            refusal.newer_protocol(),
+            Some(NewerProtocol::PostQuantumScheme { format, scheme })
+        );
+        assert!(
+            refusal.to_string().ends_with(&format!(
+                "(post-quantum output format {format}, scheme {scheme})"
+            )),
+            "{refusal}"
+        );
+    }
+    Ok(())
+}
+
+/// An undefined pair in bytes that stay refused once the pair is defined is
+/// malformed: the bytes, not a newer scheme, are at fault.
+#[test]
+fn undefined_post_quantum_pair_in_corrupt_bytes_is_malformed() -> Result<(), Box<dyn Error>> {
+    let trailing_byte = with_post_quantum_pair(0, 2, |payload| payload.push(0))?;
+    let cut_short = with_post_quantum_pair(0, 2, |payload| {
+        payload.pop();
+    })?;
+    for corrupt in [trailing_byte, cut_short] {
+        let refusal = decode_transaction(&corrupt)
+            .err()
+            .ok_or("corrupt bytes decoded")?;
+        assert!(
+            matches!(refusal, DecodeError::Malformed { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.newer_protocol(), None);
+    }
+    let mut truncated = with_post_quantum_pair(0, 2, |_| {})?;
+    truncated.truncate(truncated.len() - 1);
+    let refusal = decode_transaction(&truncated)
+        .err()
+        .ok_or("a truncated transaction decoded")?;
+    assert_eq!(refusal.newer_protocol(), None, "{refusal:?}");
+    Ok(())
+}
+
 #[test]
 fn unknown_consensus_branch_is_refused_apart_from_malformed_bytes() -> Result<(), Box<dyn Error>> {
     let raw_transaction = version_7_transaction_without_post_quantum_parts()?;
