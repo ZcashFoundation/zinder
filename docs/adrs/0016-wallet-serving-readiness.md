@@ -23,6 +23,14 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 9. **The `zinder serve` supervisor separates T=0 liveness (`/healthz`) from aggregated readiness (`/readyz`).** `/healthz` returns HTTP 200 immediately so multi-hour canonical or wallet builds never trigger premature orchestrator restarts, while `/readyz` returns HTTP 503 until every required child role reports ready. Node outages leave ingest retrying and readers serving stored data with `node_source` under `degraded`; the supervisor drains children cleanly and exits `0` on `SIGTERM` / `SIGINT`, and drains siblings and exits non-zero only on an unexpected child process exit, removing brittle wall-clock restart timers.
 10. **gRPC health reports the same admission.** The native and lightwalletd listeners serve `grpc.health.v1.Health` from the readiness state `/readyz` reads, with no second model, so `SERVING` means `/readyz` answers 200 and a degraded dependency does not change it. Health and gRPC reflection stay outside the traffic gate. Shutdown publishes `shutting_down` before the listener drains, so `/readyz` and health turn to `NOT_SERVING` together. [gRPC health](../reference/readiness.md#grpc-health) describes the service.
 
+11. **Readers admit traffic while the writer holds at a confirmed chain prefix.**
+    Ingest holds below a block it cannot decode ([ADR-0008](0008-consensus-parameters-from-the-node.md)
+    decision 8). Readers report `upgrade_not_decodable` and serve the
+    confirmed prefix. [Readiness](../reference/readiness.md#upgrade-not-decodable)
+    defines which calls need the chain tip and how they fail. The hold stays
+    visible if the node leaves the held tip. The writer then reports the tip
+    unconfirmed, which closes the traffic gate until it confirms a tip.
+
 [Readiness](../reference/readiness.md#readiness-causes) lists the causes and report fields. [Service operations](../architecture/service-operations.md#recovery) describes recovery.
 
 ## Evidence
@@ -32,6 +40,7 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 - Decision 1, an open traffic gate while the light-wallet node is down: measured. With the node stopped under load on Regtest, local block ranges, tree states, and subtree roots kept serving byte-identical payloads and shielded scans completed, while 0 of 16 transaction enhancements succeeded ([#475](https://github.com/ZcashFoundation/zinder/issues/475)). A decision on [#475](https://github.com/ZcashFoundation/zinder/issues/475) to report node-backed methods separately for routing reopens it.
 - Decisions 2, 5, and 8: judgment. The staleness ceiling limits how long a reader can serve a fence the writer no longer attests. The stale-tip check limits what the tip calls report while preserving admission for requests that can use the stored data.
 - Decision 3: judgment. A probe observation can be stale, and request timeouts already bound each call, as the alternatives explain. The revision names the error classes the code returns.
+- Decision 11: judgment. The held chain view is a prefix of the node's chain, so ranges, tree states, and transactions below the held block stay correct. The tip calls are the only answers that claim the view is the chain's tip, and that tip cannot advance until an operator upgrades Zinder. Without the gate, the lightwalletd tip calls fail only once the stale-tip check of decision 8 finds the tip 25 minutes old, and the native tip calls never fail. `GetLightdInfo` keeps answering because zingolib stops a sync before it starts when it fails and the Zcash Android SDK fails its sync setup, while its `estimatedHeight` already tells server ranking that the server is behind ([Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#stale-tip)).
 
 ## Consequences
 
@@ -44,6 +53,8 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 - On a quiet chain, Regtest included, the reachable node vouches for the tip, so the limit needs no per-network default. A Regtest node without peers whose `/ready` check is enforced on test networks reports `insufficient peers` and does not vouch.
 - A node that answers but reports that its peers show it behind the network (Zebra's `syncing`, `insufficient peers`, or `no tip`) does not vouch for its tip, so the tip calls refuse an old tip there too. Not-ready reports computed from the tip's age (`tip_age`, `lag`, and the JSON-RPC fallback's) are ignored, because a quiet chain raises them too. A wallet shown an old tip can build transactions that expire on arrival. The engines in the compatibility evidence do not share one rule. Slipstream's handling of a stale-tip `UNAVAILABLE` is unverified until a darkside run classifies it, and zingolib classes it as a recoverable sync-pass error without retrying inside the stream ([Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#stale-tip)).
 - Native clients are unaffected: every native response carries the chain epoch, whose age they read.
+- While ingest holds at an undecodable upgrade, `/readyz` stays 200, so load balancers keep routing and wallets keep scanning up to the held tip. Wallets cannot learn a tip from a held reader, so they stop syncing there and cannot build transactions on it. A wallet that fails over on tip-call failures moves to another server. Operators learn of the hold from the `upgrade_not_decodable` cause, its height gauge, and its alert, not from a 503.
+- The mempool, an unmined transaction, and a node-answered transparent balance or UTXO set all describe the chain above the held block, which the served view does not contain, so answering them would mix two chain views in one wallet's state.
 - Native query never reports a node or ingest-control cause as its own. Those causes appear only under `degraded`.
 - Wallet-mode compatibility admits ingest control at startup, so it fails to start against an ingest of another network or contract revision.
 - An ingest restart during a node outage leaves readers refusing, because ingest needs the node to open its store and confirm its tip.
@@ -57,6 +68,10 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 - **Fail node-backed requests fast while the probe reports an outage.** The observation can be stale, and the request timeout already bounds the call.
 - **Serve indefinitely without ingest control.** The staleness ceiling bounds how long a reader serves an unattested fence, whatever the reason.
 - **Let node-outage timers kill healthy serving containers.** Restarting during a node outage turns a degraded dependency into a total outage because ingest requires a reachable node to open; `zinder serve` restarts only on unexpected child exits.
+- **Stop the writer at a block it cannot decode.** An orchestrator restart reads the same block and stops again, so the writer loops while readers lose its attestation and refuse every call, and the store still waits for an operator.
+- **Refuse all traffic while the writer holds at an undecodable upgrade.** Ranges, tree states, and transactions below the held block stay correct, and refusing them stops wallets from scanning history they can use.
+- **Refuse `GetLightdInfo` while the writer holds.** Wallets that read it before they sync would stop scanning stored history, and its `estimatedHeight` already reports the server as behind.
+- **A new error reason for the held writer's tip calls.** `SERVICE_NOT_READY` with the `readiness_cause` metadata already names the cause, and a new reason adds a value every client must learn.
 - **Keep `estimatedHeight` equal to the served tip.** No wallet's stale-server check can fire, and a wallet on a stopped tip builds transactions that expire on arrival.
 - **Pass the node's own estimate through ingest control.** The node computes it with the same estimator from its own tip, so while the served tip follows the node the value does not change, and during an outage there is no node estimate to read.
 - **Fail only `GetLatestBlock`.** The ZODL iOS SDK ranks servers by `GetLightdInfo` alone, so a stale server would keep ranking first.
@@ -69,6 +84,7 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 
 ## Revision history
 
+- 2026-12-06. Decision 11 keeps readers serving below a writer that holds at an undecodable upgrade and refuses only answers that depend on the chain tip, across the wallet, lightwalletd, Explorer, and Cipherscan surfaces. Those answers gain a refusal while readiness admits traffic, and `ReadinessCause` gains `upgrade_not_decodable`, so the change shares `contract_revision` 18 with the other changes of this release window.
 - 2026-12-01. Retired compact-blocks compatibility serving from Context, Decision 1, and Evidence; light-wallet and wallet remain the compatibility serving compositions.
 - 2026-11-30. The decision 1 evidence limits harmless inter-reader skew to readiness: wallets that compare answers across calls need their calls on one reader ([#894](https://github.com/ZcashFoundation/zinder/issues/894)).
 - 2026-11-30. Qualified the claim that every engine recovers from `UNAVAILABLE` on the tip calls: Slipstream's handling is unverified until a darkside run, and zingolib ends the sync pass with a recoverable error that its caller decides whether to retry.

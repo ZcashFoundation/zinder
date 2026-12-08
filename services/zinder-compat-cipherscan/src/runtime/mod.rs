@@ -9,10 +9,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
-    HttpListenerLimits, MergedConfig, OpsEndpointHandle, Readiness, ReadinessCause, ReadinessState,
-    RoleCommand, RoleProcess, RuntimeService, StartupPhase, cancel_on_terminating_signal,
-    connect_zinder_grpc_at_startup, load_role_config, run_role_process, serve_http,
-    spawn_ops_endpoint_for,
+    ComposedReadiness, HttpListenerLimits, MergedConfig, OpsEndpointHandle, Readiness,
+    ReadinessInput, ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
+    cancel_on_terminating_signal, connect_zinder_grpc_at_startup, load_role_config,
+    run_role_process, serve_http, spawn_ops_endpoint_for,
 };
 use zinder_source::redact_endpoint_url;
 
@@ -181,16 +181,28 @@ async fn serve_adapter_with_ops(
 
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
-    readiness.set(ReadinessState::ready(None));
+    // The adapter stores nothing and forwards every call, so an unconfirmed
+    // tip that its `WalletQuery` reports degrades it without refusing traffic.
+    let composed_readiness = ComposedReadiness::with_required_and_dependency_inputs(
+        readiness,
+        &[],
+        &[ReadinessInput::WalletQueryTip],
+    );
+    composed_readiness.publish_admission(ReadinessState::ready(None));
+    // The adapter has no channel to the canonical writer, so it learns the
+    // writer's upgrade hold from the `WalletQuery` it calls.
+    let wallet_upgrade_hold =
+        adapter.spawn_wallet_upgrade_hold_follower(composed_readiness.clone(), cancel.clone());
     log_adapter_started(&cipherscan_config);
 
     let serve_outcome = serve_http(
         listener,
         app,
         HttpListenerLimits::default(),
-        drain_readiness_on_cancel(cancel, readiness),
+        drain_readiness_on_cancel(cancel, composed_readiness),
     )
     .await;
+    wallet_upgrade_hold.abort();
     adapter.shutdown_realtime().await;
 
     tracing::info!(
@@ -249,9 +261,9 @@ async fn shut_down_ops_endpoint(
     }
 }
 
-async fn drain_readiness_on_cancel(cancel: CancellationToken, readiness: Readiness) {
+async fn drain_readiness_on_cancel(cancel: CancellationToken, readiness: ComposedReadiness) {
     cancel.cancelled().await;
-    readiness.set(ReadinessState::not_ready(ReadinessCause::ShuttingDown));
+    readiness.publish_shutting_down();
 }
 
 impl From<Cli> for CipherscanConfigOverrides {
@@ -273,7 +285,7 @@ impl From<Cli> for CipherscanConfigOverrides {
 mod tests {
     use tokio_util::sync::CancellationToken;
     use zinder_core::Network;
-    use zinder_runtime::{Readiness, ReadinessCause, ReadinessState};
+    use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause, ReadinessState};
     use zinder_testkit::log_capture::LogCapture;
 
     use super::{CipherscanConfig, drain_readiness_on_cancel, log_adapter_started};
@@ -324,10 +336,14 @@ mod tests {
     #[tokio::test]
     async fn cancellation_drains_readiness_before_server_shutdown() {
         let readiness = Readiness::new(ReadinessState::ready(None));
+        let composed = ComposedReadiness::new(readiness.clone(), &[]);
+        composed.publish_admission(ReadinessState::ready(None));
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        drain_readiness_on_cancel(cancel, readiness.clone()).await;
+        drain_readiness_on_cancel(cancel, composed.clone()).await;
+        // A late hold report from the WalletQuery follower keeps the drain.
+        composed.publish_writer_upgrade_park(None);
 
         let report = readiness.report();
         assert_eq!(report.cause, ReadinessCause::ShuttingDown);

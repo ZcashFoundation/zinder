@@ -7461,6 +7461,7 @@ dependencies = [
  "rand 0.10.4",
  "sapling-crypto",
  "secp256k1",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

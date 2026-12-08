@@ -454,6 +454,38 @@ pub(crate) struct WalletRpcMethod {
 }
 
 impl WalletRpcMethod {
+    pub(crate) fn of(layer: WalletRpcMetricsLayer, name: &'static str) -> Self {
+        Self {
+            surface: layer.label(),
+            name,
+        }
+    }
+
+    /// Returns whether every answer of the method depends on the chain tip:
+    /// the latest block or tree state, a value at the tip, or the mempool
+    /// above it, rather than data a caller selects by height, hash, or
+    /// transaction.
+    ///
+    /// A method that depends on the tip only for some requests, such as an
+    /// unpinned `VisibleTipBlock` or a transaction lookup that falls back to
+    /// the mempool, refuses in its handler through
+    /// [`Readiness::admit_chain_tip_answer`](crate::Readiness::admit_chain_tip_answer).
+    pub(crate) fn answers_with_chain_tip(self) -> bool {
+        let tip_methods: &[&str] = if self.surface == WalletRpcMetricsLayer::WalletQuery.label() {
+            &["ChainValuePoolsAtTip", "MempoolSnapshot", "MempoolEvents"]
+        } else if self.surface == WalletRpcMetricsLayer::Lightwalletd.label() {
+            &[
+                "GetLatestBlock",
+                "GetLatestTreeState",
+                "GetMempoolTx",
+                "GetMempoolStream",
+            ]
+        } else {
+            &[]
+        };
+        tip_methods.contains(&self.name)
+    }
+
     pub(crate) fn record_readiness_refusal(self) {
         metrics::counter!(
             READINESS_REFUSALS,
@@ -836,6 +868,41 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn tip_methods_are_served_methods_of_their_surface() {
+        use std::collections::BTreeSet;
+
+        for (surface, expected) in [
+            (
+                WalletRpcMetricsLayer::WalletQuery,
+                BTreeSet::from(["ChainValuePoolsAtTip", "MempoolEvents", "MempoolSnapshot"]),
+            ),
+            (
+                WalletRpcMetricsLayer::Lightwalletd,
+                BTreeSet::from([
+                    "GetLatestBlock",
+                    "GetLatestTreeState",
+                    "GetMempoolStream",
+                    "GetMempoolTx",
+                ]),
+            ),
+        ] {
+            let answering: BTreeSet<&str> = surface
+                .methods()
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| {
+                    WalletRpcMethod {
+                        surface: surface.label(),
+                        name,
+                    }
+                    .answers_with_chain_tip()
+                })
+                .collect();
+            assert_eq!(answering, expected);
+        }
     }
 
     #[tokio::test]

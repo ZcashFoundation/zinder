@@ -5,6 +5,7 @@ pub(crate) mod control;
 pub(crate) mod follow;
 pub(crate) mod ingest_control;
 pub(crate) mod postgres_writer;
+pub(crate) mod upgrade_park;
 
 use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 

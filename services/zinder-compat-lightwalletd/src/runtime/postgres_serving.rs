@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::{ChainEpoch, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
-    PostgresStoreError, PostgresWriterFenceStatus,
+    PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
 use zinder_query::{
     ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader, build_postgres_pool_config,
@@ -178,6 +178,7 @@ fn build_server_and_tasks(
     .with_stale_tip_limit(config.stale_tip_limit)
     .with_tip_wait(configured_tip_wait(config, &cancel))
     .with_node_tip_witness(node_tip_witness.clone())
+    .with_serving_readiness(serving_readiness.runtime())
     .with_donation_address(config.donation_address.as_deref())
     .with_ping(configured_ping(config, &cancel))
     .with_response_compression(config.response_compression)
@@ -445,36 +446,63 @@ async fn publish_pg_storage_readiness(
     staleness_ceiling: Duration,
     mempool_reader: &zinder_postgres::PostgresMempoolReader,
 ) {
-    publish_pg_readiness(
-        serving_readiness,
-        fence,
-        staleness_ceiling,
-        matches!(mempool_reader.live_heartbeat_age().await, Ok(Some(_))),
-    );
+    publish_pg_readiness(serving_readiness, fence, staleness_ceiling, async {
+        matches!(mempool_reader.live_heartbeat_age().await, Ok(Some(_)))
+    })
+    .await;
 }
 
-fn publish_pg_readiness(
+/// Publishes the admission and the writer's upgrade hold that `fence`
+/// carries in one publication, then the ingest-control dependency once
+/// `mempool_live` answers whether the mempool heartbeat is live.
+///
+/// The fence alone decides whether traffic is admitted, so a refusal it
+/// carries, such as a hold recorded with an unconfirmed tip, reaches request
+/// gates while a slow heartbeat probe is still running. The dependency never
+/// closes the traffic gate, so it can follow.
+async fn publish_pg_readiness(
     serving_readiness: &LightWalletServingReadiness,
     fence: &PostgresWriterFenceStatus,
     staleness_ceiling: Duration,
-    mempool_live: bool,
+    mempool_live: impl Future<Output = bool>,
 ) {
-    let visible_height = Some(fence.epoch.visible_tip_height.value());
     let expired_for = Duration::from_millis(fence.lease_expires_in_ms.min(0).unsigned_abs());
     let within_ceiling = fence.owner_id.is_some() && expired_for < staleness_ceiling;
-    let writer_unavailable = !fence.lease_active && !within_ceiling;
-    let dependency = if writer_unavailable {
+    let dependencies = serving_readiness.dependencies();
+    let canonical_admission = dependencies.canonical_admission();
+    canonical_admission.publish_admission_and_writer_upgrade_park(
+        pg_admission(fence, expired_for, within_ceiling),
+        fence
+            .upgrade_not_decodable
+            .map(PostgresWriterUpgradePark::readiness_detail),
+    );
+    let dependency = if !fence.lease_active && !within_ceiling {
         ReadinessCause::WriterStatusUnavailable
-    } else if mempool_live {
+    } else if mempool_live.await {
         ReadinessCause::Ready
     } else {
         ReadinessCause::IngestControlUnavailable
     };
-    serving_readiness
-        .dependencies()
-        .canonical_admission()
-        .publish_input(ReadinessInput::IngestControl, dependency);
-    let admission = if !fence.lease_active && within_ceiling {
+    canonical_admission.publish_input(ReadinessInput::IngestControl, dependency);
+}
+
+fn pg_admission(
+    fence: &PostgresWriterFenceStatus,
+    expired_for: Duration,
+    within_ceiling: bool,
+) -> ReadinessState {
+    let visible_height = Some(fence.epoch.visible_tip_height.value());
+    if fence
+        .upgrade_not_decodable
+        .is_some_and(|park| park.tip_unconfirmed)
+    {
+        // The node left the visible tip for a branch that forks at or above
+        // the upgrade the writer cannot decode, so nothing confirms that tip.
+        ReadinessState {
+            current_height: visible_height,
+            ..ReadinessState::not_ready(ReadinessCause::CanonicalTipUnconfirmed)
+        }
+    } else if !fence.lease_active && within_ceiling {
         ReadinessState {
             cause: ReadinessCause::ServingPairStale {
                 lag_chain_epochs: 0,
@@ -484,8 +512,7 @@ fn publish_pg_readiness(
         }
     } else {
         ReadinessState::ready(visible_height)
-    };
-    serving_readiness.publish_storage(admission);
+    }
 }
 
 fn spawn_direct_node_tip_witness(
@@ -1296,8 +1323,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn writer_unavailable_past_ceiling_degrades_without_withdrawing_storage() {
+    #[tokio::test]
+    async fn writer_unavailable_past_ceiling_degrades_without_withdrawing_storage() {
         let readiness = LightWalletServingReadiness::new(Readiness::default());
         readiness
             .dependencies()
@@ -1322,10 +1349,11 @@ mod tests {
             lease_expires_in_ms: -299_999,
             metadata_updated_age_ms: 301_000,
             activation_schedule: None,
+            upgrade_not_decodable: None,
         };
         let ceiling = Duration::from_secs(300);
 
-        publish_pg_readiness(&readiness, &fence, ceiling, true);
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
         let pre_ceiling = readiness.runtime().report();
         assert!(pre_ceiling.is_ready);
         assert!(matches!(
@@ -1335,7 +1363,7 @@ mod tests {
         assert_eq!(pre_ceiling.degraded, []);
 
         fence.lease_expires_in_ms = -300_000;
-        publish_pg_readiness(&readiness, &fence, ceiling, false);
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(false)).await;
         let prolonged = readiness.runtime().report();
         assert!(prolonged.is_ready);
         assert_eq!(prolonged.current_height, Some(100));
@@ -1349,7 +1377,7 @@ mod tests {
         );
 
         fence.lease_expires_in_ms = 301_000;
-        publish_pg_readiness(&readiness, &fence, ceiling, true);
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
         let future_expiry = readiness.runtime().report();
         assert!(matches!(
             future_expiry.cause,
@@ -1362,7 +1390,134 @@ mod tests {
 
         fence.lease_active = true;
         fence.lease_expires_in_ms = 1_000;
-        publish_pg_readiness(&readiness, &fence, ceiling, true);
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
         assert_eq!(readiness.runtime().report().degraded, []);
+    }
+
+    /// A park the writer recorded in the store becomes the reader's cause,
+    /// which still admits traffic, and leaves with the row.
+    ///
+    /// A park recorded with an unconfirmed tip refuses traffic instead.
+    #[tokio::test]
+    async fn a_recorded_upgrade_park_becomes_the_reader_cause_until_the_writer_clears_it() {
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        readiness
+            .dependencies()
+            .canonical_admission()
+            .publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        let epoch = epoch(20, 100);
+        let mut fence = PostgresWriterFenceStatus {
+            epoch,
+            fence: CanonicalEventFence::new(
+                epoch.id,
+                20,
+                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                    100,
+                    [0; 32],
+                ),
+            ),
+            owner_id: Some("writer".to_owned()),
+            lease_term: Some(1),
+            lease_active: true,
+            lease_expires_in_ms: 10_000,
+            metadata_updated_age_ms: 0,
+            activation_schedule: None,
+            upgrade_not_decodable: Some(zinder_postgres::PostgresWriterUpgradePark {
+                height: zinder_core::BlockHeight::new(101),
+                consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
+                transaction_version: None,
+                tip_unconfirmed: false,
+            }),
+        };
+        let ceiling = Duration::from_secs(300);
+
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        let parked = readiness.runtime().report();
+        assert!(parked.is_ready);
+        assert_eq!(parked.current_height, Some(100));
+        assert_eq!(
+            parked.cause,
+            ReadinessCause::upgrade_not_decodable(
+                zinder_proto::v1::ops::UpgradeNotDecodableDetail {
+                    height: 101,
+                    consensus_branch_id: 0xFFFF_FFF0,
+                    transaction_version: None,
+                }
+            )
+        );
+
+        // A writer whose node abandoned the visible tip at or above the
+        // upgrade refuses every call, as a RocksDB reader would.
+        if let Some(park) = fence.upgrade_not_decodable.as_mut() {
+            park.tip_unconfirmed = true;
+        }
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        let unconfirmed = readiness.runtime().report();
+        assert!(!unconfirmed.is_ready);
+        assert_eq!(unconfirmed.cause, ReadinessCause::CanonicalTipUnconfirmed);
+        assert_eq!(unconfirmed.current_height, Some(100));
+
+        fence.upgrade_not_decodable = None;
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        assert_eq!(readiness.runtime().report().cause, ReadinessCause::Ready);
+    }
+
+    /// A hold recorded with an unconfirmed tip refuses traffic before the
+    /// mempool heartbeat probe answers, so a stalled probe cannot keep the
+    /// previous admitting state in front of requests.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_hold_refuses_while_the_mempool_probe_is_pending() {
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        let epoch = epoch(20, 100);
+        let mut fence = PostgresWriterFenceStatus {
+            epoch,
+            fence: CanonicalEventFence::new(
+                epoch.id,
+                20,
+                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                    100,
+                    [0; 32],
+                ),
+            ),
+            owner_id: Some("writer".to_owned()),
+            lease_term: Some(1),
+            lease_active: true,
+            lease_expires_in_ms: 10_000,
+            metadata_updated_age_ms: 0,
+            activation_schedule: None,
+            upgrade_not_decodable: None,
+        };
+        let ceiling = Duration::from_secs(300);
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        assert_eq!(readiness.runtime().report().cause, ReadinessCause::Ready);
+
+        let park = zinder_postgres::PostgresWriterUpgradePark {
+            height: zinder_core::BlockHeight::new(101),
+            consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
+            transaction_version: None,
+            tip_unconfirmed: true,
+        };
+        fence.upgrade_not_decodable = Some(park);
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(1),
+            publish_pg_readiness(&readiness, &fence, ceiling, std::future::pending()),
+        )
+        .await;
+
+        assert!(stalled.is_err(), "the heartbeat probe never answers");
+        let report = readiness.runtime().report();
+        assert!(!report.is_ready);
+        assert_eq!(report.cause, ReadinessCause::CanonicalTipUnconfirmed);
+        assert_eq!(
+            readiness
+                .dependencies()
+                .canonical_admission()
+                .writer_upgrade_park(),
+            Some(park.readiness_detail())
+        );
     }
 }

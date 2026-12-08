@@ -924,7 +924,8 @@ impl WalletServingPairPublisher {
             wallet: SharedSecondaryResources::new(config.wallet_resource_budget),
         };
         let writer_attestation =
-            WriterAttestation::new(config.network, config.serving_pair_staleness_ceiling);
+            WriterAttestation::new(config.network, config.serving_pair_staleness_ceiling)
+                .publishing_upgrade_park_to(readiness.canonical_admission().clone());
         let mut publisher = Self {
             config,
             writer_status,
@@ -8553,6 +8554,7 @@ mod tests {
             reorg_window_exceeded: None,
             tip_unconfirmed: false,
             canonical_store_damaged: None,
+            upgrade_not_decodable: None,
         }
     }
 
@@ -8788,6 +8790,7 @@ mod tests {
             reorg_window_exceeded: None,
             tip_unconfirmed: false,
             canonical_store_damaged: None,
+            upgrade_not_decodable: None,
         }
     }
 

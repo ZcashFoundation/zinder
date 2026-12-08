@@ -28,7 +28,10 @@ use zinder_proto::{
         standard_fee_message,
     },
 };
-use zinder_runtime::{AuthenticatedChannel, Readiness, RepeatedFieldGuard, ResponseCompression};
+use zinder_runtime::{
+    AuthenticatedChannel, Readiness, RepeatedFieldGuard, ResponseCompression,
+    WalletRpcMetricsLayer, end_chain_tip_stream_on_upgrade_hold,
+};
 
 use crate::record_proxy_outcome;
 use zinder_store::{
@@ -225,13 +228,15 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         self
     }
 
-    /// Shares the readiness behind the traffic gate with open chain-event
-    /// streams.
+    /// Shares the readiness behind the traffic gate with open event streams.
     ///
-    /// The gate only rejects new requests. With this readiness, a stream that
-    /// is already open ends with the same typed `REORG_WINDOW_EXCEEDED`
+    /// The gate only rejects new requests. With this readiness, an open
+    /// `ChainEvents` stream ends with the same typed `REORG_WINDOW_EXCEEDED`
     /// status once the canonical writer parks, instead of idling on a chain
-    /// that no longer advances.
+    /// that no longer advances. An open `MempoolEvents` stream ends with the
+    /// gate's `upgrade_not_decodable` refusal once the writer holds at an
+    /// upgrade, because the mempool builds on a tip the held view no longer
+    /// reaches.
     #[must_use]
     pub fn with_traffic_readiness(mut self, readiness: Readiness) -> Self {
         self.traffic_readiness = Some(readiness);
@@ -255,6 +260,14 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         stream: WalletGrpcStream<Message>,
     ) -> Response<WalletGrpcStream<Message>> {
         Response::new(end_on_shutdown(stream, self.shutdown.as_ref()))
+    }
+
+    /// Refuses a `method` request whose answer depends on the chain tip
+    /// while the canonical writer holds below a block it cannot decode.
+    fn admit_chain_tip_answer(&self, method: &'static str) -> Result<(), Status> {
+        self.traffic_readiness.as_ref().map_or(Ok(()), |readiness| {
+            readiness.admit_chain_tip_answer(WalletRpcMetricsLayer::WalletQuery, method)
+        })
     }
 
     /// Wraps this adapter in the generated tonic server type, behind the
@@ -462,6 +475,9 @@ where
     ) -> Result<Response<wallet::VisibleTipBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1)?;
         let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        if at_epoch_id.is_none() {
+            self.admit_chain_tip_answer("VisibleTipBlock")?;
+        }
         unary_response(
             self.query_api
                 .visible_tip_block(at_epoch_id)
@@ -573,6 +589,7 @@ where
             Err(error @ QueryError::CanonicalHistoryUnavailable { .. })
                 if at_epoch_id.is_none() =>
             {
+                self.admit_chain_tip_answer("Transaction")?;
                 let client = self.ingest_control_client()?;
                 return mempool_transaction_below_history_floor(
                     client,
@@ -591,6 +608,9 @@ where
                 .into_status(TRANSACTION_NOT_FOUND_IN_CHAIN));
         }
 
+        // A transaction the store does not hold may be in the mempool or in
+        // a block above the held one, so no answer is current.
+        self.admit_chain_tip_answer("Transaction")?;
         let client = self.ingest_control_client()?;
         mempool_transaction_after_canonical_miss(client, transaction_id, chain_epoch)
             .await
@@ -722,6 +742,9 @@ where
             capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
         )?;
         let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        if at_epoch_id.is_none() {
+            self.admit_chain_tip_answer("LatestTreeStateCheckpoint")?;
+        }
         unary_response(
             self.query_api
                 .latest_tree_state_checkpoint(at_epoch_id)
@@ -855,7 +878,12 @@ where
             let events = response
                 .into_inner()
                 .map(|event| event.map_err(typed_ingest_control_status));
-            Ok(self.server_stream(Box::pin(events)))
+            Ok(self.server_stream(end_chain_tip_stream_on_upgrade_hold(
+                Box::pin(events),
+                self.traffic_readiness.as_ref(),
+                WalletRpcMetricsLayer::WalletQuery,
+                "MempoolEvents",
+            )))
         }
         .await;
         record_proxy_outcome("mempool_events", started_at, &outcome);

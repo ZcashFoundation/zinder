@@ -55,7 +55,8 @@ use zinder_store::{
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
-    WalletServingStoreFixture, sample_regtest_upgrade_activations,
+    UNDECODABLE_TEST_BRANCH_ID, WalletServingStoreFixture, chain_mining_at_height_one,
+    check_upgrade_park_refusal, sample_regtest_upgrade_activations,
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, build_wallet_from_canonical,
@@ -331,6 +332,355 @@ async fn admitted_transparent_support_stays_immutable_through_readiness_recovery
         ));
     }
     server.await??;
+    Ok(())
+}
+
+/// Height of the block the writer holds below in the hold tests, far above
+/// any height the fixture's block times put the chain at, so only the hold
+/// can raise `estimatedHeight` to it.
+pub(super) const HELD_BELOW: u32 = 100_000_000;
+
+/// A compatibility listener whose writer holds at an undecodable upgrade
+/// refuses only the answers that depend on the chain tip.
+///
+/// Ranges, tree states, and mined transactions of the held chain view keep
+/// serving. `GetLatestBlock`, `GetLatestTreeState`, mempool reads, and
+/// lookups of transactions the store does not hold fail at once with the
+/// undecodable block. `GetLightdInfo` answers with the held tip and an
+/// estimated height of at least the undecodable block instead of refusing
+/// the held tip as stale.
+#[tokio::test]
+async fn tip_calls_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> eyre::Result<()> {
+    use zinder_compat_lightwalletd::StaleTipLimit;
+    use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
+    use zinder_runtime::{
+        ClientAddressSource, RuntimeService, SupervisedRuntime, WalletRpcMetricsLayer,
+    };
+
+    let mined = TransactionId::from_bytes([0x5A; 32]);
+    let chain = chain_mining_at_height_one(RawBlobRetention::All, mined)?;
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let mut store_fixture = WalletServingStoreFixture::from_chain(&chain, activations.as_ref())?;
+    let park = UpgradeNotDecodableDetail {
+        height: HELD_BELOW,
+        consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
+        transaction_version: None,
+    };
+    let readiness = Readiness::new(ReadinessState::upgrade_not_decodable(park, Some(2)));
+    // The fixture's blocks are months old, so every tip call past this limit
+    // refuses the served tip as stale unless the writer's hold explains it.
+    let adapter = build_wallet_serving_adapter(&mut store_fixture)?
+        .with_stale_tip_limit(StaleTipLimit::after(Duration::from_secs(60)))
+        .with_serving_readiness(readiness.clone());
+    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let router = runtime.public_grpc_router_with_transport(
+        (
+            adapter.into_server(),
+            zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
+        ),
+        ClientAddressSource::Connection,
+        &readiness,
+        |server| server.layer(WalletRpcMetricsLayer::Lightwalletd),
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server =
+        tokio::spawn(router.serve_with_incoming_shutdown(listener, runtime.grpc_server_shutdown()));
+    let mut client = CompactTxStreamerClient::connect(format!("http://{address}")).await?;
+
+    assert_held_chain_view_serves(&mut client).await?;
+    let found = client
+        .get_transaction(lightwalletd::TxFilter {
+            hash: zinder_core::wire::encode_internal_transaction_id(mined).to_vec(),
+            ..lightwalletd::TxFilter::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(found.height, 1);
+    let info = client
+        .get_lightd_info(lightwalletd::Empty {})
+        .await?
+        .into_inner();
+    assert_eq!(info.block_height, 2);
+    assert_eq!(info.estimated_height, u64::from(HELD_BELOW), "{info:?}");
+    for refused in tip_answer_refusals(&mut client).await? {
+        check_upgrade_park_refusal(&refused, HELD_BELOW)?;
+    }
+
+    // Once the writer no longer holds, the stale-tip limit refuses the old
+    // tip as before.
+    readiness.set(ReadinessState::ready(Some(2)));
+    let stale = client
+        .get_lightd_info(lightwalletd::Empty {})
+        .await
+        .err()
+        .ok_or_else(|| eyre::eyre!("an old tip was served as current"))?;
+    assert_eq!(stale.code(), Code::Unavailable);
+
+    drop(client);
+    runtime.stopping().cancel();
+    server.await??;
+    Ok(())
+}
+
+/// The tip answers an upgrade hold refuses serve the Zakura NU8 Regtest
+/// fixture chain while no hold is active, through the same readiness gate.
+#[tokio::test]
+async fn tip_calls_serve_the_nu8_chain_while_no_hold_is_active() -> eyre::Result<()> {
+    use zinder_runtime::{
+        ClientAddressSource, RuntimeService, SupervisedRuntime, WalletRpcMetricsLayer,
+    };
+
+    let chain = zinder_testkit::Nu8RegtestChain::load()?;
+    let tip = chain.tip()?.clone();
+    let mut store_fixture = publish_nu8_chain(&chain).await?;
+    let readiness = Readiness::new(ReadinessState::ready(Some(tip.height.value())));
+    let adapter =
+        build_wallet_serving_adapter(&mut store_fixture)?.with_serving_readiness(readiness.clone());
+    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let router = runtime.public_grpc_router_with_transport(
+        (
+            adapter.into_server(),
+            zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
+        ),
+        ClientAddressSource::Connection,
+        &readiness,
+        |server| server.layer(WalletRpcMetricsLayer::Lightwalletd),
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server =
+        tokio::spawn(router.serve_with_incoming_shutdown(listener, runtime.grpc_server_shutdown()));
+    let mut client = CompactTxStreamerClient::connect(format!("http://{address}")).await?;
+
+    let latest_block = client
+        .get_latest_block(lightwalletd::ChainSpec {})
+        .await?
+        .into_inner();
+    assert_eq!(latest_block.height, u64::from(tip.height.value()));
+    assert_eq!(
+        latest_block.hash,
+        zinder_core::wire::encode_internal_block_hash(tip.hash).to_vec()
+    );
+    let latest_tree_state = client
+        .get_latest_tree_state(lightwalletd::Empty {})
+        .await?
+        .into_inner();
+    assert_eq!(latest_tree_state.height, u64::from(tip.height.value()));
+    let post_quantum = chain
+        .oracles(BlockHeight::new(
+            zinder_testkit::NU8_ACTIVATION_HEIGHT.value() + 1,
+        ))
+        .iter()
+        .find(|oracle| !oracle.post_quantum_outputs.is_empty())
+        .ok_or_else(|| eyre::eyre!("the fixture funds a post-quantum coin after NU8"))?;
+    let found = client
+        .get_transaction(lightwalletd::TxFilter {
+            hash: zinder_core::wire::encode_internal_transaction_id(post_quantum.transaction_id)
+                .to_vec(),
+            ..lightwalletd::TxFilter::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        found.height,
+        u64::from(zinder_testkit::NU8_ACTIVATION_HEIGHT.value() + 1)
+    );
+    assert_compact_transactions_list_only_script_coins(&mut client, &chain).await?;
+
+    drop(client);
+    runtime.stopping().cancel();
+    server.await??;
+    Ok(())
+}
+
+/// Checks the compact transactions from NU8 activation to the tip.
+///
+/// Each lists exactly the node's script inputs and outputs: a post-quantum
+/// coin has no lightwalletd representation, so it never appears in `vin` or
+/// `vout`.
+async fn assert_compact_transactions_list_only_script_coins(
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+    chain: &zinder_testkit::Nu8RegtestChain,
+) -> eyre::Result<()> {
+    let block_id = |height: BlockHeight| lightwalletd::BlockId {
+        height: u64::from(height.value()),
+        hash: Vec::new(),
+    };
+    let mut blocks = client
+        .get_block_range(lightwalletd::BlockRange {
+            start: Some(block_id(zinder_testkit::NU8_ACTIVATION_HEIGHT)),
+            end: Some(block_id(chain.tip()?.height)),
+            pool_types: vec![lightwalletd::PoolType::Transparent as i32],
+        })
+        .await?
+        .into_inner();
+    let mut listed_transactions = 0_usize;
+    while let Some(block) = blocks.message().await? {
+        let height = BlockHeight::new(u32::try_from(block.height)?);
+        for transaction in &block.vtx {
+            let oracle = chain
+                .oracles(height)
+                .get(usize::try_from(transaction.index)?)
+                .ok_or_else(|| eyre::eyre!("{height:?}: no transaction {}", transaction.index))?;
+            let vout: Vec<_> = transaction.vout.iter().map(|output| output.value).collect();
+            let script_outputs: Vec<_> = oracle
+                .script_outputs
+                .iter()
+                .map(|(_, value_zat)| *value_zat)
+                .collect();
+            assert_eq!(vout, script_outputs, "{height:?} {}", transaction.index);
+            let vin: Vec<_> = transaction
+                .vin
+                .iter()
+                .map(|input| (input.prevout_txid.clone(), input.prevout_index))
+                .collect();
+            let script_inputs: Vec<_> = oracle
+                .script_inputs
+                .iter()
+                .map(|outpoint| {
+                    (
+                        zinder_core::wire::encode_internal_transaction_id(outpoint.transaction_id)
+                            .to_vec(),
+                        outpoint.output_index,
+                    )
+                })
+                .collect();
+            assert_eq!(vin, script_inputs, "{height:?} {}", transaction.index);
+            listed_transactions += 1;
+        }
+    }
+    assert!(listed_transactions > 0, "the range lists no transaction");
+    Ok(())
+}
+
+/// Builds the canonical store from every NU8 fixture block through
+/// production construction, then projects the wallet store from it.
+async fn publish_nu8_chain(
+    chain: &zinder_testkit::Nu8RegtestChain,
+) -> eyre::Result<WalletServingStoreFixture> {
+    use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
+    use zinder_store::{
+        CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
+        RocksDbCanonicalBuilder,
+    };
+
+    let temporary = tempfile::TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    let first = chain
+        .source_blocks()
+        .values()
+        .next()
+        .ok_or_else(|| eyre::eyre!("the NU8 fixture holds no block"))?;
+    let tip = chain.tip()?;
+    let tip_id = zinder_core::BlockId::new(tip.height, tip.hash);
+    let builder = RocksDbCanonicalBuilder::create_fresh(
+        &store_path,
+        CanonicalStoreBuildPlan::complete(
+            chain.activations(),
+            first.block_time_seconds.saturating_sub(1),
+            tip_id,
+            RawBlobRetention::All,
+            CanonicalReorgPolicy::new(2)?,
+        )?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let source =
+        zinder_testkit::MockNodeSource::from_blocks(chain.source_blocks().values().cloned())
+            .with_checkpoints(chain.tree_state_checkpoints()?.into_values());
+    let construction = CanonicalConstructionConfig::for_local_tests(
+        Duration::from_secs(5),
+        Arc::new(chain.activations().clone()),
+    );
+    let built = load_fresh_canonical(builder, &source, &construction).await?;
+    let validated = built.builder.prepare_cold_certified_publication()?;
+    let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
+        tip_id,
+        zinder_core::UnixTimestampMillis::new(1_783_933_200_000),
+    ))?;
+    let store = validated.publish_baseline(publication)?;
+    WalletServingStoreFixture::from_published_canonical(
+        temporary,
+        &store_path,
+        store,
+        chain.activations(),
+    )
+}
+
+/// The refusals of every request whose answer depends on the chain tip.
+async fn tip_answer_refusals(
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+) -> eyre::Result<Vec<tonic::Status>> {
+    let refusal = |outcome: Result<(), tonic::Status>, call: &str| {
+        outcome
+            .err()
+            .ok_or_else(|| eyre::eyre!("a held writer answered {call}"))
+    };
+    Ok(vec![
+        refusal(
+            client
+                .get_latest_block(lightwalletd::ChainSpec {})
+                .await
+                .map(drop),
+            "GetLatestBlock",
+        )?,
+        refusal(
+            client
+                .get_latest_tree_state(lightwalletd::Empty {})
+                .await
+                .map(drop),
+            "GetLatestTreeState",
+        )?,
+        refusal(
+            client
+                .get_mempool_tx(lightwalletd::GetMempoolTxRequest::default())
+                .await
+                .map(drop),
+            "GetMempoolTx",
+        )?,
+        refusal(
+            client
+                .get_mempool_stream(lightwalletd::Empty {})
+                .await
+                .map(drop),
+            "GetMempoolStream",
+        )?,
+        refusal(
+            client
+                .get_transaction(lightwalletd::TxFilter {
+                    hash: vec![0x22; 32],
+                    ..lightwalletd::TxFilter::default()
+                })
+                .await
+                .map(drop),
+            "GetTransaction for a transaction the store does not hold",
+        )?,
+    ])
+}
+
+/// Asserts that blocks 1 and 2 and the tree state at height 2 serve.
+async fn assert_held_chain_view_serves(
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+) -> eyre::Result<()> {
+    let block_id = |height| lightwalletd::BlockId {
+        height,
+        hash: Vec::new(),
+    };
+    let mut blocks = client
+        .get_block_range(lightwalletd::BlockRange {
+            start: Some(block_id(1)),
+            end: Some(block_id(2)),
+            pool_types: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    let mut heights = Vec::new();
+    while let Some(block) = blocks.message().await? {
+        heights.push(block.height);
+    }
+    assert_eq!(heights, [1, 2]);
+    let tree_state = client.get_tree_state(block_id(2)).await?.into_inner();
+    assert_eq!(tree_state.height, 2);
     Ok(())
 }
 

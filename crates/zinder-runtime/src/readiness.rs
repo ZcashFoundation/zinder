@@ -16,14 +16,17 @@ use serde::Serialize;
 use tokio::{sync::watch, time::Instant};
 use tonic::{Request, Status, service::Interceptor};
 use tonic_types::ErrorDetails;
-use zinder_core::{BlockHeight, ShieldedProtocol, UnixTimestampMillis};
+use zinder_core::{BlockHeight, ConsensusBranchId, ShieldedProtocol, UnixTimestampMillis};
 use zinder_proto::{
     status_with_reason_and_metadata,
     v1::{
         ingest as ingest_proto,
         ops::{self as ops_proto, ErrorReason},
     },
-    wire::{canonical_store_damaged_pool, encode_reorg_window_exceeded_metadata},
+    wire::{
+        READINESS_CAUSE_KEY, canonical_store_damaged_pool, encode_reorg_window_exceeded_metadata,
+        encode_upgrade_not_decodable_metadata,
+    },
 };
 
 use crate::composed_readiness::ReadinessInput;
@@ -236,6 +239,22 @@ pub enum ReadinessCause {
         /// minus its reorg window, never below its first retained height.
         required_recovery_floor: u32,
     },
+    /// The canonical writer reached a block this build cannot decode: the
+    /// node activated a consensus branch the build does not support, or the
+    /// block carries a transaction format or bundle the build does not
+    /// decode. The writer holds its store at the last block it decoded and
+    /// checks the node again until the block decodes or the node stops
+    /// serving it.
+    ///
+    /// Traffic stays admitted: the served chain view is still a real one, so
+    /// readers keep serving ranges, tree states, and transactions in it.
+    /// Calls that answer with the chain tip refuse with this cause instead of
+    /// presenting the writer's last block as the tip.
+    UpgradeNotDecodable {
+        /// Block and protocol that the writer cannot decode.
+        #[serde(flatten, with = "UpgradeHoldFields")]
+        detail: ops_proto::UpgradeNotDecodableDetail,
+    },
     /// Service is shutting down and no longer accepting new traffic.
     ShuttingDown,
     /// Upstream node is reachable but reports it is itself behind the
@@ -447,6 +466,7 @@ impl ReadinessCause {
         "cursor_at_risk",
         "canonical_store_damaged",
         "node_retained_history_insufficient",
+        "upgrade_not_decodable",
         "shutting_down",
         "upstream_not_ready",
     ];
@@ -472,6 +492,7 @@ impl ReadinessCause {
             Self::CursorAtRisk { .. } => "cursor_at_risk",
             Self::CanonicalStoreDamaged { .. } => "canonical_store_damaged",
             Self::NodeRetainedHistoryInsufficient { .. } => "node_retained_history_insufficient",
+            Self::UpgradeNotDecodable { .. } => "upgrade_not_decodable",
             Self::ShuttingDown => "shutting_down",
             Self::UpstreamNotReady(_) => "upstream_not_ready",
         }
@@ -504,6 +525,7 @@ impl ReadinessCause {
             | Self::CursorAtRisk { .. }
             | Self::CanonicalStoreDamaged { .. }
             | Self::NodeRetainedHistoryInsufficient { .. }
+            | Self::UpgradeNotDecodable { .. }
             | Self::ShuttingDown
             | Self::UpstreamNotReady(_) => None,
         }
@@ -518,7 +540,10 @@ impl ReadinessCause {
     pub const fn permits_traffic(&self) -> bool {
         matches!(
             self,
-            Self::Ready | Self::CursorAtRisk { .. } | Self::ServingPairStale { .. }
+            Self::Ready
+                | Self::CursorAtRisk { .. }
+                | Self::ServingPairStale { .. }
+                | Self::UpgradeNotDecodable { .. }
         )
     }
 
@@ -594,6 +619,43 @@ pub struct ReadinessReport {
     /// only when `[node_fallbacks.N]` endpoints are configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_node: Option<ActiveNodeEndpoint>,
+    /// The block the canonical writer holds below because this build cannot
+    /// decode it, or `None` while the writer does not hold.
+    ///
+    /// The hold is recorded apart from [`Self::cause`]. A refusing cause,
+    /// such as `canonical_tip_unconfirmed`, replaces the cause during a hold
+    /// but leaves this field set, so the runtime still refuses the calls
+    /// that answer with the chain tip and ends the streams that serve above
+    /// it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_upgrade_hold"
+    )]
+    pub upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
+}
+
+#[derive(Serialize)]
+#[serde(remote = "ops_proto::UpgradeNotDecodableDetail")]
+struct UpgradeHoldFields {
+    height: u32,
+    consensus_branch_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transaction_version: Option<u32>,
+}
+
+#[allow(
+    clippy::ref_option,
+    reason = "serde's serialize_with passes the field by reference"
+)]
+pub(crate) fn serialize_upgrade_hold<S: serde::Serializer>(
+    upgrade_hold: &Option<ops_proto::UpgradeNotDecodableDetail>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct Hold(#[serde(with = "UpgradeHoldFields")] ops_proto::UpgradeNotDecodableDetail);
+
+    upgrade_hold.map(Hold).serialize(serializer)
 }
 
 /// One endpoint of the ordered node list a runtime is configured with.
@@ -626,6 +688,7 @@ impl ReadinessReport {
             served_epoch_age_seconds: None,
             degraded: Vec::new(),
             active_node: None,
+            upgrade_hold: None,
         }
     }
 }
@@ -640,15 +703,26 @@ pub struct Readiness {
     traffic: watch::Sender<TrafficAdmission>,
 }
 
-/// Whether the runtime admits traffic, and how many times that has changed.
+/// Whether the runtime admits traffic, how many times that has changed, and
+/// the canonical writer's upgrade hold.
 ///
-/// Every change of the admission is published while the state lock is held,
-/// so a subscriber that counts `changes` can tell how many changes it did
-/// not observe one by one.
+/// Every change is published while the state lock is held, so a subscriber
+/// that counts `changes` or `upgrade_holds_begun` can tell how many changes
+/// it did not observe one by one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrafficAdmission {
     pub(crate) permits_traffic: bool,
+    /// Counts changes of `permits_traffic` alone.
     pub(crate) changes: u64,
+    /// The block the canonical writer holds below, published in the same
+    /// update as the admission and cause.
+    pub(crate) upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
+    /// Counts the holds that began: each time `upgrade_hold` becomes `Some`
+    /// or names another block.
+    pub(crate) upgrade_holds_begun: u64,
+    /// The hold that began last, kept after it ends, so a subscriber that
+    /// missed a hold between two observations can still report it.
+    pub(crate) latest_upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
 }
 
 /// One lock covers the state and the dependency causes a composition
@@ -658,6 +732,7 @@ pub(crate) struct TrafficAdmission {
 struct RuntimeReadiness {
     state: ReadinessState,
     dependencies: Vec<ReadinessDependency>,
+    upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
     served_epoch_committed_at: Option<UnixTimestampMillis>,
     served_tip_heights: Option<(u32, u32)>,
 }
@@ -672,14 +747,19 @@ impl Readiness {
     /// Creates a readiness handle seeded with `state`.
     #[must_use]
     pub fn new(state: ReadinessState) -> Self {
+        let upgrade_hold = state.cause.upgrade_not_decodable_detail();
         let (traffic, _) = watch::channel(TrafficAdmission {
             permits_traffic: state.cause.permits_traffic(),
             changes: 0,
+            upgrade_hold,
+            upgrade_holds_begun: 0,
+            latest_upgrade_hold: upgrade_hold,
         });
         Self {
             inner: Arc::new(Mutex::new(RuntimeReadiness {
                 state,
                 dependencies: Vec::new(),
+                upgrade_hold,
                 served_epoch_committed_at: None,
                 served_tip_heights: None,
             })),
@@ -695,21 +775,38 @@ impl Readiness {
         self.traffic.borrow().permits_traffic
     }
 
-    /// Subscribes to changes of whether the runtime admits traffic.
+    /// Subscribes to changes of whether the runtime admits traffic and of
+    /// the canonical writer's upgrade hold.
     pub(crate) fn subscribe_traffic_admission(&self) -> watch::Receiver<TrafficAdmission> {
         self.traffic.subscribe()
     }
 
-    /// Publishes the admission of `state` to traffic subscribers when it
-    /// changed. Callers hold the state lock, so publications keep its order.
-    fn publish_traffic_admission(&self, state: &ReadinessState) {
+    /// Publishes the admission of `state` and `upgrade_hold` to traffic
+    /// subscribers when either changed. Callers hold the state lock, so
+    /// publications keep its order.
+    fn publish_traffic_admission(
+        &self,
+        state: &ReadinessState,
+        upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
+    ) {
         let permits_traffic = state.cause.permits_traffic();
         self.traffic.send_if_modified(|admission| {
-            if admission.permits_traffic == permits_traffic {
+            let admission_changed = admission.permits_traffic != permits_traffic;
+            let hold_changed = admission.upgrade_hold != upgrade_hold;
+            if !admission_changed && !hold_changed {
                 return false;
             }
-            admission.permits_traffic = permits_traffic;
-            admission.changes = admission.changes.wrapping_add(1);
+            if admission_changed {
+                admission.permits_traffic = permits_traffic;
+                admission.changes = admission.changes.wrapping_add(1);
+            }
+            if hold_changed {
+                if upgrade_hold.is_some() {
+                    admission.upgrade_holds_begun = admission.upgrade_holds_begun.wrapping_add(1);
+                    admission.latest_upgrade_hold = upgrade_hold;
+                }
+                admission.upgrade_hold = upgrade_hold;
+            }
             true
         });
     }
@@ -759,17 +856,19 @@ impl Readiness {
         }
     }
 
-    /// Replaces the state and dependency causes with one composition's
-    /// projection.
+    /// Replaces the state, dependency causes, and upgrade hold with one
+    /// composition's projection, in one publication.
     pub(crate) fn publish_composition(
         &self,
         state: ReadinessState,
         dependencies: Vec<ReadinessDependency>,
+        upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
     ) {
         let mut guard = self.inner.lock();
         guard.state = state;
         guard.dependencies = dependencies;
-        self.publish_traffic_admission(&guard.state);
+        guard.upgrade_hold = upgrade_hold;
+        self.publish_traffic_admission(&guard.state, guard.upgrade_hold);
     }
 
     /// Returns every dependency input's latest cause, degraded or not.
@@ -799,10 +898,14 @@ impl Readiness {
     /// upstream target, so they retain the preceding target through the
     /// warning and its transition back to ready. An explicit
     /// [`ReadinessState::with_phase`] on `state` overrides the phase.
+    ///
+    /// Without a composition, the cause is the only record of an upgrade
+    /// hold, so the published hold follows it.
     pub fn set(&self, state: ReadinessState) {
         let mut guard = self.inner.lock();
         guard.state = state.replacing(&guard.state);
-        self.publish_traffic_admission(&guard.state);
+        guard.upgrade_hold = guard.state.cause.upgrade_not_decodable_detail();
+        self.publish_traffic_admission(&guard.state, guard.upgrade_hold);
     }
 
     /// Atomically mutates the current readiness state.
@@ -818,7 +921,8 @@ impl Readiness {
     {
         let mut guard = self.inner.lock();
         update(&mut guard.state);
-        self.publish_traffic_admission(&guard.state);
+        guard.upgrade_hold = guard.state.cause.upgrade_not_decodable_detail();
+        self.publish_traffic_admission(&guard.state, guard.upgrade_hold);
     }
 
     /// Sets the [`IngestPhase`] on the current state without disturbing
@@ -847,12 +951,53 @@ impl Readiness {
         self.inner.lock().state.cause.reorg_window_exceeded_detail()
     }
 
+    /// Returns the block the canonical writer holds below because this build
+    /// cannot decode it, as [`ReadinessReport::upgrade_hold`] reports it, or
+    /// `None` while the writer does not hold.
+    ///
+    /// The hold stays set while a refusing cause, such as
+    /// `canonical_tip_unconfirmed`, replaces `upgrade_not_decodable` as the
+    /// cause.
+    #[must_use]
+    pub fn upgrade_not_decodable(&self) -> Option<ops_proto::UpgradeNotDecodableDetail> {
+        self.traffic.borrow().upgrade_hold
+    }
+
+    /// Refuses a wallet call whose answer depends on the chain tip while the
+    /// canonical writer holds at an upgrade, and records the refusal for
+    /// `method` of `surface`.
+    ///
+    /// [`TrafficReadinessInterceptor`] refuses the methods whose every answer
+    /// depends on the tip. A handler calls this for a request that depends on
+    /// the tip only by its shape, such as a tip read without a chain-epoch pin
+    /// or a transaction lookup that falls back to the mempool. The refusal is
+    /// the one the interceptor returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `UNAVAILABLE` status of [`not_ready_status`] while the
+    /// canonical writer holds below a block it cannot decode.
+    pub fn admit_chain_tip_answer(
+        &self,
+        surface: crate::WalletRpcMetricsLayer,
+        method: &'static str,
+    ) -> Result<(), Status> {
+        let Some(park) = self.upgrade_not_decodable() else {
+            return Ok(());
+        };
+        crate::public_grpc_server::WalletRpcMethod::of(surface, method).record_readiness_refusal();
+        Err(not_ready_status(&ReadinessCause::upgrade_not_decodable(
+            park,
+        )))
+    }
+
     /// Reports the current readiness as a serializable snapshot.
     #[must_use]
     pub fn report(&self) -> ReadinessReport {
         let RuntimeReadiness {
             state,
             dependencies,
+            upgrade_hold,
             served_epoch_committed_at,
             ..
         } = self.inner.lock().clone();
@@ -871,6 +1016,7 @@ impl Readiness {
                 .filter(ReadinessDependency::is_degraded)
                 .collect(),
             active_node,
+            upgrade_hold,
         }
     }
 }
@@ -885,8 +1031,17 @@ fn served_epoch_age_seconds(committed_at: UnixTimestampMillis) -> u64 {
 /// Rejects new gRPC requests while the shared runtime readiness state blocks traffic.
 ///
 /// The interceptor samples readiness once when a request begins. Existing streaming
-/// requests keep their established immutable view and may drain after readiness changes.
-/// Warning states that explicitly permit traffic remain admitted.
+/// requests keep their established immutable view and may drain after readiness changes,
+/// except a chain-tip stream wrapped by
+/// [`end_chain_tip_stream_on_upgrade_hold`](crate::end_chain_tip_stream_on_upgrade_hold),
+/// which ends with the hold's refusal once the hold begins.
+/// Warning states that explicitly permit traffic remain admitted, except that
+/// a recorded upgrade hold ([`ReadinessReport::upgrade_hold`]) refuses the
+/// wallet calls whose every answer depends on the chain tip with
+/// `upgrade_not_decodable`, because the served tip is the canonical writer's
+/// last decodable block rather than the chain tip. Handlers refuse the requests
+/// that depend on the tip only by their shape with
+/// [`Readiness::admit_chain_tip_answer`].
 #[derive(Clone, Debug)]
 pub struct TrafficReadinessInterceptor {
     readiness: Readiness,
@@ -903,17 +1058,24 @@ impl TrafficReadinessInterceptor {
 impl Interceptor for TrafficReadinessInterceptor {
     fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
         let report = self.readiness.report();
-        if report.is_ready {
-            Ok(request)
-        } else {
-            if let Some(method) = request
-                .extensions()
-                .get::<crate::public_grpc_server::WalletRpcMethod>()
-            {
-                method.record_readiness_refusal();
-            }
-            Err(not_ready_status(&report.cause))
+        let method = request
+            .extensions()
+            .get::<crate::public_grpc_server::WalletRpcMethod>()
+            .copied();
+        let refuses_tip_call = report.upgrade_hold.is_some()
+            && method
+                .is_some_and(crate::public_grpc_server::WalletRpcMethod::answers_with_chain_tip);
+        if report.is_ready && !refuses_tip_call {
+            return Ok(request);
         }
+        if let Some(method) = method {
+            method.record_readiness_refusal();
+        }
+        let refusal = match report.upgrade_hold {
+            Some(hold) if report.is_ready => ReadinessCause::upgrade_not_decodable(hold),
+            _ => report.cause,
+        };
+        Err(not_ready_status(&refusal))
     }
 }
 
@@ -926,11 +1088,15 @@ impl Interceptor for TrafficReadinessInterceptor {
 /// `replacement_depth_blocks`, `reorg_window_blocks`, and, when known,
 /// `covered_depth_blocks` metadata, because
 /// retrying cannot succeed until an operator reconciles the store. Every
-/// other cause maps to `SERVICE_NOT_READY`.
+/// other cause maps to `SERVICE_NOT_READY`. A writer held by
+/// `upgrade_not_decodable` adds `undecodable_height` and
+/// `consensus_branch_id` metadata, and `transaction_version` when the writer
+/// refused a transaction format or bundle rather than a consensus branch.
 #[must_use]
 pub fn not_ready_status(cause: &ReadinessCause) -> Status {
     let readiness_cause = cause.metric_label();
-    let mut metadata = HashMap::from([("readiness_cause".to_owned(), readiness_cause.to_owned())]);
+    let mut metadata =
+        HashMap::from([(READINESS_CAUSE_KEY.to_owned(), readiness_cause.to_owned())]);
     if let Some(
         halt @ ops_proto::ReorgWindowExceededDetail {
             depth,
@@ -953,6 +1119,15 @@ pub fn not_ready_status(cause: &ReadinessCause) -> Status {
             metadata,
         ));
     }
+    if let Some(park) = cause.upgrade_not_decodable_detail() {
+        metadata.extend(encode_upgrade_not_decodable_metadata(park));
+        return crate::RetryPushback::DoNotRetry.apply(status_with_reason_and_metadata(
+            ErrorReason::ServiceNotReady,
+            upgrade_not_decodable_message(park),
+            ErrorDetails::new(),
+            metadata,
+        ));
+    }
     let pushback = if matches!(
         cause,
         ReadinessCause::SchemaMismatch
@@ -971,6 +1146,24 @@ pub fn not_ready_status(cause: &ReadinessCause) -> Status {
         ErrorDetails::new(),
         metadata,
     ))
+}
+
+fn upgrade_not_decodable_message(park: ops_proto::UpgradeNotDecodableDetail) -> String {
+    format!(
+        "the canonical writer cannot decode block {}: {}, so this call cannot answer with the chain tip",
+        park.height,
+        describe_upgrade_refusal(park),
+    )
+}
+
+/// Describes the consensus branch or transaction format that holds the writer.
+#[must_use]
+pub fn describe_upgrade_refusal(park: ops_proto::UpgradeNotDecodableDetail) -> String {
+    let branch = ConsensusBranchId::new(park.consensus_branch_id);
+    park.transaction_version.map_or_else(
+        || format!("the node activated consensus branch {branch}, which this Zinder release does not support"),
+        |version| format!("it carries a version {version} transaction under consensus branch {branch} that this Zinder release cannot decode"),
+    )
 }
 
 /// Mutable readiness state owned by the service's runtime task.
@@ -1199,6 +1392,25 @@ impl ReadinessState {
         }
     }
 
+    /// Returns the state of a canonical writer held at the last block it
+    /// decoded because the block at `park.height` uses a network upgrade this
+    /// build cannot decode.
+    ///
+    /// `current_height` carries the writer's visible tip, the last block it
+    /// decoded.
+    #[must_use]
+    pub const fn upgrade_not_decodable(
+        park: ops_proto::UpgradeNotDecodableDetail,
+        current_height: Option<u32>,
+    ) -> Self {
+        Self {
+            cause: ReadinessCause::upgrade_not_decodable(park),
+            current_height,
+            target_height: None,
+            phase: None,
+        }
+    }
+
     /// Returns a replica-lagging state for secondary readers.
     #[must_use]
     pub const fn replica_lagging(lag_chain_epochs: u64, current_height: Option<u32>) -> Self {
@@ -1322,6 +1534,7 @@ impl From<&ReadinessCause> for ops_proto::ReadinessCause {
             ReadinessCause::NodeRetainedHistoryInsufficient { .. } => {
                 Self::NodeRetainedHistoryInsufficient
             }
+            ReadinessCause::UpgradeNotDecodable { .. } => Self::UpgradeNotDecodable,
             ReadinessCause::ShuttingDown => Self::ShuttingDown,
             ReadinessCause::UpstreamNotReady(_) => Self::UpstreamNotReady,
         }
@@ -1374,6 +1587,25 @@ impl ReadinessCause {
                 Some(pool) => Some(pool.rpc_pool_name()),
                 None => None,
             },
+        }
+    }
+
+    /// Returns the cause of a writer held at the block `park` names.
+    #[must_use]
+    pub const fn upgrade_not_decodable(park: ops_proto::UpgradeNotDecodableDetail) -> Self {
+        Self::UpgradeNotDecodable { detail: park }
+    }
+
+    /// Returns the block a held writer cannot decode, or `None` for every
+    /// cause other than [`ReadinessCause::UpgradeNotDecodable`].
+    #[must_use]
+    pub const fn upgrade_not_decodable_detail(
+        &self,
+    ) -> Option<ops_proto::UpgradeNotDecodableDetail> {
+        if let Self::UpgradeNotDecodable { detail } = *self {
+            Some(detail)
+        } else {
+            None
         }
     }
 
@@ -1499,6 +1731,9 @@ impl From<&ReadinessCause> for Option<ops_proto::ReadinessCauseDetail> {
                     BlockHeight::new(*required_recovery_floor),
                 ),
             ),
+            ReadinessCause::UpgradeNotDecodable { detail } => {
+                ops_proto::readiness_cause_detail::Payload::UpgradeNotDecodable(*detail)
+            }
             ReadinessCause::Starting
             | ReadinessCause::Ready
             | ReadinessCause::StorageUnavailable
@@ -1774,6 +2009,115 @@ mod tests {
         Ok(())
     }
 
+    /// The request gate and handlers read the published hold, not the cause.
+    ///
+    /// A tip call refuses with the hold while the cause admits traffic, and
+    /// with the refusing cause once one replaces `upgrade_not_decodable`,
+    /// while the report keeps the hold.
+    #[test]
+    fn the_request_gate_reads_the_published_upgrade_hold() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let park = ops_proto::UpgradeNotDecodableDetail {
+            height: 12,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: None,
+        };
+        let readiness = Readiness::default();
+        let composed = crate::ComposedReadiness::new(readiness.clone(), &[]);
+        composed.publish_admission(ReadinessState::ready(Some(11)));
+        composed.publish_writer_upgrade_park(Some(park));
+        let mut interceptor = TrafficReadinessInterceptor::new(readiness.clone());
+        let request = |method| {
+            let mut request = Request::new(());
+            request
+                .extensions_mut()
+                .insert(crate::public_grpc_server::WalletRpcMethod::of(
+                    crate::WalletRpcMetricsLayer::WalletQuery,
+                    method,
+                ));
+            request
+        };
+        let refused_cause = |refusal: &Status| {
+            refusal
+                .get_error_details()
+                .error_info()
+                .and_then(|info| info.metadata.get(READINESS_CAUSE_KEY).cloned())
+        };
+
+        assert!(interceptor.call(request("CompactBlocksInRange")).is_ok());
+        let refused = interceptor
+            .call(request("MempoolEvents"))
+            .err()
+            .ok_or("a tip call passed the gate during a hold")?;
+        assert_eq!(
+            zinder_proto::wire::upgrade_not_decodable_refusal(&refused),
+            Some(park)
+        );
+
+        composed.publish_admission(ReadinessState::not_ready(
+            ReadinessCause::CanonicalTipUnconfirmed,
+        ));
+        let report = readiness.report();
+        assert_eq!(report.cause, ReadinessCause::CanonicalTipUnconfirmed);
+        assert_eq!(report.upgrade_hold, Some(park));
+        assert_eq!(readiness.upgrade_not_decodable(), Some(park));
+        for method in ["MempoolEvents", "CompactBlocksInRange"] {
+            let refused = interceptor
+                .call(request(method))
+                .err()
+                .ok_or("a call passed the gate with an unconfirmed tip")?;
+            assert_eq!(
+                refused_cause(&refused).as_deref(),
+                Some("canonical_tip_unconfirmed")
+            );
+        }
+        let refused = readiness
+            .admit_chain_tip_answer(crate::WalletRpcMetricsLayer::WalletQuery, "VisibleTipBlock")
+            .err()
+            .ok_or("a tip answer was admitted during a hold")?;
+        assert_eq!(
+            zinder_proto::wire::upgrade_not_decodable_refusal(&refused),
+            Some(park)
+        );
+        let rendered = serde_json::to_value(&report)?;
+        assert_eq!(
+            rendered["upgrade_hold"],
+            serde_json::json!({"height": 12, "consensus_branch_id": 0xFFFF_FFF0_u32})
+        );
+
+        composed.publish_admission_and_writer_upgrade_park(ReadinessState::ready(Some(11)), None);
+        assert_eq!(readiness.report().upgrade_hold, None);
+        assert!(interceptor.call(request("MempoolEvents")).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_hold_cause_preserves_its_json_and_proto_shape() -> Result<(), serde_json::Error> {
+        let detail = ops_proto::UpgradeNotDecodableDetail {
+            height: 12,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: Some(7),
+        };
+        let cause = ReadinessCause::upgrade_not_decodable(detail);
+
+        assert_eq!(
+            serde_json::to_value(&cause)?,
+            serde_json::json!({
+                "upgrade_not_decodable": {
+                    "height": 12,
+                    "consensus_branch_id": 0xFFFF_FFF0_u32,
+                    "transaction_version": 7,
+                }
+            })
+        );
+        let wire_detail: Option<ops_proto::ReadinessCauseDetail> = (&cause).into();
+        assert_eq!(
+            wire_detail.and_then(|wire_detail| wire_detail.payload),
+            Some(ops_proto::readiness_cause_detail::Payload::UpgradeNotDecodable(detail))
+        );
+        Ok(())
+    }
+
     #[test]
     fn report_json_omits_phase_when_unset() -> Result<(), serde_json::Error> {
         let readiness = Readiness::new(ReadinessState::ready(Some(10)));
@@ -1782,6 +2126,7 @@ mod tests {
             rendered.get("phase").is_none(),
             "reader binaries must not surface a `phase` field; got {rendered}"
         );
+        assert!(rendered.get("upgrade_hold").is_none(), "{rendered}");
         Ok(())
     }
 
@@ -2138,6 +2483,7 @@ mod tests {
                 earliest_retained_height: None,
                 required_recovery_floor: 0,
             },
+            ReadinessCause::upgrade_not_decodable(ops_proto::UpgradeNotDecodableDetail::default()),
             ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(UpstreamNotReadyDetail {
                 upstream_committed_height: None,
@@ -2197,6 +2543,9 @@ mod tests {
             }
             ReadinessCause::NodeRetainedHistoryInsufficient { .. } => {
                 ops_proto::ReadinessCause::NodeRetainedHistoryInsufficient
+            }
+            ReadinessCause::UpgradeNotDecodable { .. } => {
+                ops_proto::ReadinessCause::UpgradeNotDecodable
             }
             ReadinessCause::ShuttingDown => ops_proto::ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(_) => ops_proto::ReadinessCause::UpstreamNotReady,
@@ -2262,6 +2611,7 @@ mod tests {
                 earliest_retained_height: None,
                 required_recovery_floor: 0,
             },
+            ReadinessCause::upgrade_not_decodable(ops_proto::UpgradeNotDecodableDetail::default()),
             ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(UpstreamNotReadyDetail {
                 upstream_committed_height: None,
@@ -2333,6 +2683,57 @@ mod tests {
         Ok(())
     }
 
+    /// A runtime that composes another one's `WalletQuery` reads the held
+    /// block back from the refusal that runtime sends.
+    #[test]
+    fn an_upgrade_hold_refusal_names_its_block_to_a_composing_runtime() {
+        let park = ops_proto::UpgradeNotDecodableDetail {
+            height: 3_146_400,
+            consensus_branch_id: 0x0a1b_2c3d,
+            transaction_version: None,
+        };
+        let status = not_ready_status(&ReadinessCause::upgrade_not_decodable(park));
+        assert_eq!(
+            zinder_proto::wire::upgrade_not_decodable_refusal(&status),
+            Some(park)
+        );
+        let other = not_ready_status(&ReadinessCause::CanonicalTipUnconfirmed);
+        assert_eq!(
+            zinder_proto::wire::upgrade_not_decodable_refusal(&other),
+            None
+        );
+    }
+
+    /// The refusal names what the writer refused: the transaction version
+    /// when it refused a transaction format or bundle, and otherwise the
+    /// consensus branch the node activated.
+    #[test]
+    fn an_upgrade_hold_refusal_names_what_the_writer_refused() {
+        let branch = ops_proto::UpgradeNotDecodableDetail {
+            height: 3_146_400,
+            consensus_branch_id: 0x0a1b_2c3d,
+            transaction_version: None,
+        };
+        assert_eq!(
+            not_ready_status(&ReadinessCause::upgrade_not_decodable(branch)).message(),
+            "the canonical writer cannot decode block 3146400: the node activated consensus branch 0x0a1b2c3d, which this Zinder release does not support, so this call cannot answer with the chain tip"
+        );
+        let version_7 = ops_proto::UpgradeNotDecodableDetail {
+            consensus_branch_id: 0x42e1_3092,
+            transaction_version: Some(7),
+            ..branch
+        };
+        let refused = not_ready_status(&ReadinessCause::upgrade_not_decodable(version_7));
+        assert_eq!(
+            refused.message(),
+            "the canonical writer cannot decode block 3146400: it carries a version 7 transaction under consensus branch 0x42e13092 that this Zinder release cannot decode, so this call cannot answer with the chain tip"
+        );
+        assert_eq!(
+            zinder_proto::wire::upgrade_not_decodable_refusal(&refused),
+            Some(version_7)
+        );
+    }
+
     #[test]
     fn proto_report_preserves_payload_for_parametric_causes() {
         let report = ReadinessReport {
@@ -2349,6 +2750,7 @@ mod tests {
             served_epoch_age_seconds: None,
             degraded: Vec::new(),
             active_node: Some(ActiveNodeEndpoint { position: 2 }),
+            upgrade_hold: None,
         };
 
         let proto = ops_proto::ReadinessReport::from(&report);
@@ -2394,6 +2796,7 @@ mod tests {
             served_epoch_age_seconds: None,
             degraded: Vec::new(),
             active_node: None,
+            upgrade_hold: None,
         };
 
         let proto = ops_proto::ReadinessReport::from(&report);
@@ -2421,6 +2824,7 @@ mod tests {
             served_epoch_age_seconds: None,
             degraded: Vec::new(),
             active_node: None,
+            upgrade_hold: None,
         };
 
         let proto = ops_proto::ReadinessReport::from(&report);

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHash, ChainEpochId, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
-    PostgresStoreError, PostgresWriterFenceStatus,
+    PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
 use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
 use zinder_query::{
@@ -49,31 +49,31 @@ impl PostgresSlotState {
             .checked_add(self.staleness_ceiling)
     }
 
-    #[must_use]
-    fn admit_writer_lease(
+    fn observe_writer_lease(
         &mut self,
         slot: &SharedCanonicalReaderSlot,
-        readiness: &ComposedReadiness,
         active: bool,
         now: Instant,
-    ) -> Option<ReadinessCause> {
+    ) -> ReadinessCause {
         let cause = ReadinessCause::observe_postgres_writer_lease(
             &mut self.last_active_lease_at,
             active,
             self.staleness_ceiling,
             now,
         );
-        if cause.permits_traffic() {
-            Some(cause)
-        } else {
-            self.withdraw(slot, readiness);
-            None
+        if !cause.permits_traffic() {
+            self.clear_slot(slot);
         }
+        cause
+    }
+
+    fn clear_slot(&mut self, slot: &SharedCanonicalReaderSlot) {
+        slot.store(None);
+        self.last_epoch_key = None;
     }
 
     fn withdraw(&mut self, slot: &SharedCanonicalReaderSlot, readiness: &ComposedReadiness) {
-        slot.store(None);
-        self.last_epoch_key = None;
+        self.clear_slot(slot);
         readiness.publish_input(
             ReadinessInput::CanonicalCatchup,
             ReadinessCause::WriterStatusUnavailable,
@@ -340,15 +340,11 @@ async fn refresh_slot_once(
     };
     let outcome = match snapshot {
         Ok((snapshot, fence)) => {
-            if let Some(cause) = state.admit_writer_lease(
-                slot,
-                composed_readiness,
-                fence.lease_active,
-                Instant::now(),
-            ) {
+            let cause = state.observe_writer_lease(slot, fence.lease_active, Instant::now());
+            if cause.permits_traffic() {
                 publish_snapshot_into_slot(slot, &mut state, composed_readiness, snapshot);
-                composed_readiness.publish_input(ReadinessInput::CanonicalCatchup, cause);
             }
+            publish_catch_up(composed_readiness, &fence, cause);
             Ok(())
         }
         Err(error @ PostgresStoreError::StoreNotReady { .. }) => {
@@ -384,6 +380,31 @@ async fn refresh_slot_once(
     };
     drop(state);
     outcome
+}
+
+/// Publishes lease readiness and the recorded hold together. An unconfirmed
+/// tip also refuses calls when the writer's lease would otherwise admit them.
+fn publish_catch_up(
+    composed_readiness: &ComposedReadiness,
+    fence: &PostgresWriterFenceStatus,
+    lease_cause: ReadinessCause,
+) {
+    let cause = if lease_cause.permits_traffic()
+        && fence
+            .upgrade_not_decodable
+            .is_some_and(|park| park.tip_unconfirmed)
+    {
+        ReadinessCause::CanonicalTipUnconfirmed
+    } else {
+        lease_cause
+    };
+    composed_readiness.publish_input_and_writer_upgrade_park(
+        ReadinessInput::CanonicalCatchup,
+        cause,
+        fence
+            .upgrade_not_decodable
+            .map(PostgresWriterUpgradePark::readiness_detail),
+    );
 }
 
 async fn read_or_open_snapshot(
@@ -453,26 +474,16 @@ mod tests {
             staleness_ceiling: Duration::from_secs(30),
         };
         let slot: SharedCanonicalReaderSlot = Arc::new(ArcSwapOption::empty());
-        let readiness = Readiness::new(ReadinessState::ready(None));
-        let composed =
-            ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
-        composed.publish_admission(ReadinessState::ready(None));
         let start = Instant::now();
 
-        assert!(
-            state
-                .admit_writer_lease(&slot, &composed, false, start)
-                .is_none()
-        );
         assert_eq!(
-            readiness.report().cause,
+            state.observe_writer_lease(&slot, false, start),
             ReadinessCause::WriterStatusUnavailable
         );
         assert_eq!(
-            state.admit_writer_lease(&slot, &composed, true, start),
-            Some(ReadinessCause::Ready)
+            state.observe_writer_lease(&slot, true, start),
+            ReadinessCause::Ready
         );
-        composed.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
         state.last_epoch_key = Some((ChainEpochId::new(1), BlockHash::from_bytes([1; 32])));
         assert_eq!(
             state.serving_deadline(),
@@ -480,33 +491,111 @@ mod tests {
         );
         assert!(
             state
-                .admit_writer_lease(&slot, &composed, false, start + Duration::from_secs(29),)
-                .is_some()
+                .observe_writer_lease(&slot, false, start + Duration::from_secs(29))
+                .permits_traffic()
         );
-        assert!(readiness.report().is_ready);
 
         for elapsed in [30, 90] {
-            assert!(
-                state
-                    .admit_writer_lease(
-                        &slot,
-                        &composed,
-                        false,
-                        start + Duration::from_secs(elapsed),
-                    )
-                    .is_none()
-            );
             assert_eq!(
-                readiness.report().cause,
+                state.observe_writer_lease(&slot, false, start + Duration::from_secs(elapsed)),
                 ReadinessCause::WriterStatusUnavailable
             );
-            assert!(!readiness.report().is_ready);
         }
         assert!(state.last_epoch_key.is_none());
         assert_eq!(
-            state.admit_writer_lease(&slot, &composed, true, start + Duration::from_secs(91),),
-            Some(ReadinessCause::Ready)
+            state.observe_writer_lease(&slot, true, start + Duration::from_secs(91)),
+            ReadinessCause::Ready
         );
         Ok(())
     }
+
+    fn fence_holding_at(park: Option<PostgresWriterUpgradePark>) -> PostgresWriterFenceStatus {
+        use zinder_core::{
+            BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
+            CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainTipMetadata, Network,
+            UnixTimestampMillis,
+        };
+        let epoch = ChainEpoch {
+            id: ChainEpochId::new(20),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(100),
+            visible_tip_hash: BlockHash::from_bytes([1; 32]),
+            settled_tip_height: BlockHeight::new(0),
+            settled_tip_hash: BlockHash::from_bytes([0; 32]),
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
+            tip_metadata: ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(0),
+        };
+        PostgresWriterFenceStatus {
+            epoch,
+            fence: zinder_store::CanonicalEventFence::new(
+                epoch.id,
+                20,
+                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                    100,
+                    [0; 32],
+                ),
+            ),
+            owner_id: Some("writer".to_owned()),
+            lease_term: Some(1),
+            lease_active: true,
+            lease_expires_in_ms: 10_000,
+            metadata_updated_age_ms: 0,
+            activation_schedule: None,
+            upgrade_not_decodable: park,
+        }
+    }
+
+    /// The recorded hold reaches the Explorer's readiness and admits
+    /// traffic, an unconfirmed tip refuses every call, and the hold leaves
+    /// with the row.
+    ///
+    /// Each catch-up publishes its cause and the hold together, so the
+    /// refusal of an unconfirmed tip is visible as soon as the hold is.
+    #[test]
+    fn a_recorded_writer_hold_becomes_the_explorer_cause_until_the_writer_clears_it() {
+        let readiness = Readiness::default();
+        let composed =
+            ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
+        composed.publish_admission(ReadinessState::ready(None));
+        let mut park = PostgresWriterUpgradePark {
+            height: zinder_core::BlockHeight::new(101),
+            consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
+            transaction_version: None,
+            tip_unconfirmed: false,
+        };
+        let held = ReadinessCause::upgrade_not_decodable(park.readiness_detail());
+
+        composed.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
+        for (recorded, expected, is_ready) in [
+            (Some(park), held, true),
+            (
+                Some({
+                    park.tip_unconfirmed = true;
+                    park
+                }),
+                ReadinessCause::CanonicalTipUnconfirmed,
+                false,
+            ),
+            (None, ReadinessCause::Ready, true),
+        ] {
+            publish_catch_up(
+                &composed,
+                &fence_holding_at(recorded),
+                ReadinessCause::Ready,
+            );
+            let report = readiness.report();
+            assert_eq!(report.cause, expected);
+            assert_eq!(report.is_ready, is_ready);
+            assert_eq!(
+                composed.writer_upgrade_park(),
+                recorded.map(PostgresWriterUpgradePark::readiness_detail)
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+mod expired_lease_tests;

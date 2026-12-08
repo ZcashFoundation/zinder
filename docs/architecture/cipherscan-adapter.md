@@ -38,6 +38,21 @@ A route whose data belongs to a sidecar answers with `degraded: true` and an `un
 - HTTP 200 with empty, zero, or null placeholders. This covers mining ranking, hashrate share, miner behavior, and the ZODL leaderboard; peers, nodes, and node history; chain size history; privacy risks, linkage edges, batch risks, clusters, graph, patterns, and recommended swap amounts; uncle nodes; name events; and Crosslink divergence history and bootstrap information.
 - HTTP 404 with `success: false`, for shield batch-pattern lookups (`/api/privacy/shield/:txid/batch`).
 
+<a id="while-the-writer-holds-at-an-upgrade"></a>
+
+## While the writer holds at an upgrade
+
+When the canonical writer holds below the first block of a network upgrade this release cannot decode ([Chain ingestion](chain-ingestion.md#blocks-this-release-cannot-decode)), the adapter reports `upgrade_not_decodable` ([Readiness](../reference/readiness.md#cipherscan-adapter)). A route whose answer depends on the chain tip returns HTTP 503 with code `upgrade_not_decodable` instead of `upstream_unavailable`:
+
+- Routes that report the visible tip: `/api/info`, `/api/blockchain-info`, `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/network/halving`, `/api/network/mining-metrics`, `/api/mining/rewards`, `/api/network/fees`, `/api/network/protocol-stats`, `/api/circulating-supply`, `/api/crosslink/fork-monitor`, `/api/migration/overview`, and `/api/analytics/usage-clock`.
+- Routes that report value pools at the tip: `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, `/api/network/emission`, `/api/pools/overview`, and `/api/privacy-stats`.
+- The mempool: `/api/mempool`, and `/api/mempool/tx/{id}` for a transaction the served chain does not hold.
+- The transaction routes, `/api/tx/{id}` and its verbose, raw, and linkability variants, and `/api/scan/orchard`, for a transaction the served chain does not hold. A mined transaction keeps serving.
+
+`/api/tx/raw/batch` keeps its partial-success shape instead. It answers HTTP 200 and lists each transaction the served chain does not hold under `failed`, with the upstream refusal's message as its `error`. A batch in which every transaction fails therefore carries no `upgrade_not_decodable` code.
+
+The realtime WebSocket loses its mempool event source, so the adapter closes open connections with code 1013, as [Realtime WebSocket](#realtime-websocket) describes, and closes new ones the same way while the hold lasts. Every other route keeps serving the chain below the held block.
+
 ## Coverage matrix
 
 Status is what each route family does against the current Explorer runtime when both the materialized-view store and the canonical secondary are open. Routes are GET unless marked otherwise. Any `/api/*` route not listed returns 404 with a "not implemented" error.

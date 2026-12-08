@@ -50,9 +50,9 @@ async fn an_early_exit_or_panic_names_the_task_and_drains_before_exit_one() -> R
                 reason = "inject a probe panic to exercise its JoinError"
             )]
             let probe = tokio::spawn(async { panic!("injected probe failure") });
-            supervised_tasks(None, Some(probe), Some(until_stop))
+            supervised_tasks(None, Some(probe), Some(until_stop), None)
         } else {
-            supervised_tasks(None, Some(until_stop), Some(tokio::spawn(async {})))
+            supervised_tasks(None, Some(until_stop), Some(tokio::spawn(async {})), None)
         };
         let error = timeout(
             PROBE_WAIT_LIMIT,
@@ -313,7 +313,7 @@ async fn losing_the_operations_endpoint_stops_explorer() -> Result<()> {
                 stop.await;
                 Ok(())
             },
-            supervised_tasks(operations, None, None),
+            supervised_tasks(operations, None, None, None),
             || {},
         ),
     )

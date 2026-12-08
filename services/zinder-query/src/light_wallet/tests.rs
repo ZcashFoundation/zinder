@@ -508,3 +508,64 @@ async fn node_admission_checks_the_reader_the_request_captured() -> Result<()> {
     query.verified_node(&published_target).await?;
     Ok(())
 }
+
+/// While ingest holds below an upgrade that only the node's table names, one
+/// above the served tip, reads of the served chain keep their node and new
+/// transactions do not.
+#[tokio::test]
+async fn a_node_only_upgrade_above_the_served_tip_keeps_reads_and_refuses_new_transactions()
+-> Result<()> {
+    let schedule = one_upgrade_per_height()?;
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(12);
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let reader = Arc::new(RocksDbCanonicalReader::new(store.take_readers()?.0)?);
+    let tip = chain
+        .blocks()
+        .last()
+        .ok_or_else(|| eyre!("missing chain tip"))?;
+    let held_upgrade = tip
+        .height
+        .next()
+        .ok_or_else(|| eyre!("the tip is the last height"))?;
+    let mut node_table = schedule.activations().to_vec();
+    node_table.push(zinder_core::NetworkUpgradeActivation {
+        branch_id: zinder_core::ConsensusBranchId::new(0x4242_4242),
+        activation_height: held_upgrade,
+        name: "Undecodable".to_owned(),
+    });
+    let node = node_holding(
+        &zinder_core::NetworkUpgradeActivations::new(Network::ZcashRegtest, node_table)?,
+        tip.hash,
+    )?;
+    let served = Arc::clone(&reader);
+    let query = LightWalletNodeQuery::new(
+        move || Arc::clone(&served),
+        ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            node.url(),
+            NodeAuth::None,
+            Duration::from_secs(2),
+        )?,
+        Duration::from_secs(1),
+        NonZeroU32::MIN,
+    );
+    let reads = super::VerifiedNodeTarget::of(&reader)?;
+    let new_transactions = super::VerifiedNodeTarget::for_new_transactions(&reader)?;
+    let schedule_mismatch = |outcome: &std::result::Result<_, zinder_source::SourceError>| {
+        matches!(
+            outcome,
+            Err(zinder_source::SourceError::SourceProtocolMismatch { .. })
+        )
+    };
+
+    query.schedule_verified_node(&reads).await?;
+    query.verified_node(&reads).await?;
+    let refused = query.verified_node(&new_transactions).await.map(|_| ());
+    assert!(schedule_mismatch(&refused), "{refused:?}");
+    let refused = query.verified_current_node().await.map(|_| ());
+    assert!(schedule_mismatch(&refused), "{refused:?}");
+    // The refused checks keep the node's table, so reads still pass.
+    query.schedule_verified_node(&reads).await?;
+    assert!(query.upstream_node_identity().is_none());
+    Ok(())
+}

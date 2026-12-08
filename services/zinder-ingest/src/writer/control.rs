@@ -752,7 +752,7 @@ pub(crate) fn apply_canonical_control_command(
     store: &mut RocksDbCanonicalStore,
     command: CanonicalControlCommand,
 ) -> CanonicalControlScheduling {
-    apply_following_canonical_control_command(store, command, TipConfirmation::Confirmed)
+    apply_following_canonical_control_command(store, command, WriterStatusContext::CONFIRMED)
 }
 
 /// Whether the follower has confirmed its store's visible tip against its
@@ -766,6 +766,20 @@ pub(crate) enum TipConfirmation {
     Confirmed,
 }
 
+/// The follower's status at the fence used to answer a control read.
+#[derive(Clone, Copy)]
+pub(crate) struct WriterStatusContext {
+    pub(crate) tip_confirmation: TipConfirmation,
+    pub(crate) upgrade_hold: Option<ops::UpgradeNotDecodableDetail>,
+}
+
+impl WriterStatusContext {
+    pub(crate) const CONFIRMED: Self = Self {
+        tip_confirmation: TipConfirmation::Confirmed,
+        upgrade_hold: None,
+    };
+}
+
 /// Services one command with the follower's current primary store.
 ///
 /// `WriterStatus` reports `tip_unconfirmed` until the follower confirms its
@@ -774,9 +788,9 @@ pub(crate) enum TipConfirmation {
 pub(crate) fn apply_following_canonical_control_command(
     store: &mut RocksDbCanonicalStore,
     command: CanonicalControlCommand,
-    tip_confirmation: TipConfirmation,
+    status_context: WriterStatusContext,
 ) -> CanonicalControlScheduling {
-    let command = match answer_canonical_control_read(store, command, tip_confirmation) {
+    let command = match answer_canonical_control_read(store, command, status_context) {
         CanonicalControlRead::Answered => return CanonicalControlScheduling::ContinueDraining,
         CanonicalControlRead::Write(command) => command,
     };
@@ -875,17 +889,11 @@ pub(crate) enum CanonicalControlRead {
 pub(crate) fn answer_canonical_control_read(
     store: &RocksDbCanonicalStore,
     command: CanonicalControlCommand,
-    tip_confirmation: TipConfirmation,
+    status_context: WriterStatusContext,
 ) -> CanonicalControlRead {
     match command {
         CanonicalControlCommand::WriterStatus { reply } => {
-            send_control_response(
-                reply,
-                writer_status_response(store).map(|mut status| {
-                    status.tip_unconfirmed = tip_confirmation == TipConfirmation::Unconfirmed;
-                    status
-                }),
-            );
+            send_control_response(reply, writer_status_response(store, status_context));
         }
         CanonicalControlCommand::ChainEpoch { reply } => {
             send_control_response(reply, chain_epoch_response(store));
@@ -945,11 +953,23 @@ pub(crate) fn answer_canonical_control_read(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ParkedWriterHalt {
     detail: ops::ReorgWindowExceededDetail,
+    upgrade_hold: Option<ops::UpgradeNotDecodableDetail>,
 }
 
 impl ParkedWriterHalt {
     pub(crate) const fn new(detail: ops::ReorgWindowExceededDetail) -> Self {
-        Self { detail }
+        Self {
+            detail,
+            upgrade_hold: None,
+        }
+    }
+
+    pub(crate) const fn with_upgrade_hold(
+        mut self,
+        upgrade_hold: Option<ops::UpgradeNotDecodableDetail>,
+    ) -> Self {
+        self.upgrade_hold = upgrade_hold;
+        self
     }
 
     /// Returns the status a refused command or ended stream carries: the same
@@ -979,9 +999,15 @@ pub(crate) fn apply_parked_canonical_control_command(
         CanonicalControlCommand::WriterStatus { reply } => {
             send_control_response(
                 reply,
-                writer_status_response(store).map(|mut status| {
+                writer_status_response(
+                    store,
+                    WriterStatusContext {
+                        tip_confirmation: TipConfirmation::Unconfirmed,
+                        upgrade_hold: halt.upgrade_hold,
+                    },
+                )
+                .map(|mut status| {
                     status.reorg_window_exceeded = Some(halt.detail);
-                    status.tip_unconfirmed = true;
                     status
                 }),
             );
@@ -1292,6 +1318,7 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
 
 fn writer_status_response(
     store: &RocksDbCanonicalStore,
+    status_context: WriterStatusContext,
 ) -> Result<CanonicalWriterStatusResponse, Status> {
     let retention_floor = store
         .canonical_event_retention_floor()
@@ -1304,8 +1331,9 @@ fn writer_status_response(
             .network_upgrade_schedule()
             .map(network_upgrade_schedule_message),
         reorg_window_exceeded: None,
-        tip_unconfirmed: false,
+        tip_unconfirmed: status_context.tip_confirmation == TipConfirmation::Unconfirmed,
         canonical_store_damaged: None,
+        upgrade_not_decodable: status_context.upgrade_hold,
     })
 }
 

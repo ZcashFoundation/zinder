@@ -25,6 +25,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "mempool_tx",
     "mempool_event",
     "canonical_standard_fee",
+    "canonical_writer_park",
 ];
 
 /// Validates that a PostgreSQL schema identifier is a clean unquoted identifier (`^[a-z_][a-z0-9_]{0,62}$`).
@@ -140,11 +141,33 @@ pub fn render_schema_ddl(schema: &str) -> String {
 
 fn render_tables_ddl(schema: &str) -> String {
     format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
         render_standard_fee_ddl(schema),
+        render_writer_park_ddl(schema),
+    )
+}
+
+/// The first block a writer's build cannot decode, and whether the writer's
+/// node abandoned the visible tip at or above it.
+///
+/// The row outlives the lease term that wrote it: a successor writer clears
+/// it only once it commits a block at or above `undecodable_height` or finds
+/// that no upgrade table activates an undecodable branch at or below it, and
+/// otherwise records it again.
+fn render_writer_park_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_park (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            undecodable_height INT8 NOT NULL CHECK (undecodable_height BETWEEN 0 AND 4294967295),
+            consensus_branch_id INT8 NOT NULL CHECK (consensus_branch_id BETWEEN 0 AND 4294967295),
+            transaction_version INT8 NULL CHECK (transaction_version BETWEEN 0 AND 4294967295),
+            tip_unconfirmed BOOLEAN NOT NULL,
+            lease_term INT8 NOT NULL,
+            observed_at TIMESTAMPTZ NOT NULL
+        );"
     )
 }
 

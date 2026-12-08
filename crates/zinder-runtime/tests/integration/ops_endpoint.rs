@@ -4,6 +4,7 @@ use eyre::{OptionExt as _, Result};
 use http_body_util::BodyExt;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use tokio::net::TcpListener;
+use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
 use zinder_runtime::{
     ComposedReadiness, FollowWaitReason, OpsServer, OpsServerError, Readiness, ReadinessCause,
     ReadinessInput, ReadinessState, RuntimeService, install_metrics_recorder_for_service,
@@ -408,6 +409,77 @@ async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_ent
         )
         .as_deref(),
         Some("1"),
+        "{metrics_text}"
+    );
+
+    server_handle.shutdown().await?;
+    Ok(())
+}
+
+/// A hold stays on `/readyz` and its gauge while an unconfirmed tip replaces
+/// `upgrade_not_decodable` as the cause.
+#[tokio::test]
+async fn an_upgrade_hold_stays_reported_while_an_unconfirmed_tip_refuses_traffic() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listen_addr: SocketAddr = listener.local_addr()?;
+    drop(listener);
+
+    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    composed.publish_admission_and_writer_upgrade_park(
+        ReadinessState::not_ready(ReadinessCause::CanonicalTipUnconfirmed),
+        Some(UpgradeNotDecodableDetail {
+            height: 12,
+            consensus_branch_id: 0x4242_4242,
+            transaction_version: Some(7),
+        }),
+    );
+    let server_handle = spawn_ops_endpoint(
+        listen_addr,
+        OpsServer {
+            service_name: "zinder-test",
+            service_version: "0.0.0",
+            network_name: "zcash-regtest",
+            advertised_capabilities: Arc::from([]),
+        },
+        readiness.clone(),
+    )
+    .await?;
+
+    let (status, readyz_value) = get_json(listen_addr, "/readyz").await?;
+    assert_eq!(status, 503);
+    assert_eq!(
+        readyz_value["cause"], "canonical_tip_unconfirmed",
+        "{readyz_value}"
+    );
+    assert_eq!(
+        readyz_value["upgrade_hold"],
+        serde_json::json!({
+            "height": 12,
+            "consensus_branch_id": 0x4242_4242_u32,
+            "transaction_version": 7,
+        }),
+        "{readyz_value}"
+    );
+
+    let (_, metrics_text) = get_text(listen_addr, "/metrics").await?;
+    assert!(
+        metrics_text.lines().any(|line| line
+            .starts_with("zinder_readiness_upgrade_not_decodable_height{")
+            && line.ends_with(" 12")),
+        "{metrics_text}"
+    );
+
+    composed.publish_admission_and_writer_upgrade_park(ReadinessState::ready(Some(11)), None);
+    let (status, readyz_value) = get_json(listen_addr, "/readyz").await?;
+    assert_eq!(status, 200);
+    assert!(readyz_value.get("upgrade_hold").is_none(), "{readyz_value}");
+    let (_, metrics_text) = get_text(listen_addr, "/metrics").await?;
+    assert!(
+        metrics_text.lines().any(|line| line
+            .starts_with("zinder_readiness_upgrade_not_decodable_height{")
+            && line.ends_with(" 0")),
         "{metrics_text}"
     );
 

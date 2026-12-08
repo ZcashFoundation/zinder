@@ -119,7 +119,11 @@ Mined transaction bodies read from the node pass two checks. The node must repor
 
 ### Served-tip checks
 
-Every forwarded read first confirms that the node's network-upgrade schedule matches the served one. That check is shared by concurrent requests and kept for up to a minute. Whether the read also checks the served tip with `getblockhash` depends on whether the node's reply proves which chain it came from:
+Every forwarded read first confirms that the node's network-upgrade schedule matches the served one through the served tip. `SendTransaction` and a live `GetStandardFee` concern the next block, so they need the schedules to match one block higher. The node's schedule is read once for concurrent requests and kept for up to a minute, and each request compares it through its own height.
+
+While ingest holds below an upgrade that only the node's schedule names, that upgrade sits one block above the served tip. Mined `GetTransaction` reads and address history therefore keep their node. `SendTransaction` and a live `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE` until Zinder decodes the upgrade.
+
+Whether a read also checks the served tip with `getblockhash` depends on whether the node's reply proves which chain it came from:
 
 | Method | Separate tip check |
 | --- | --- |
@@ -164,6 +168,12 @@ The upgrade fields come from the network-upgrade schedule that ingest admitted, 
 #### Stale tip
 
 `estimatedHeight` is the height Zebra would report as `estimatedheight` for the served tip: the tip, plus the blocks the target spacing would have produced since the tip's block time. Each era uses the spacing of its network upgrade in the admitted schedule: 150 seconds before Blossom, 75 seconds from Blossom, and 25 seconds from NU7. Go lightwalletd forwards Zebra's value, which Zebra computes the same way from its own tip. During a node outage the served tip stands still and `estimatedHeight` keeps rising.
+
+During an upgrade hold, the reader refuses
+[tip-dependent calls](readiness.md#upgrade-not-decodable) immediately,
+regardless of the served tip's age.
+
+`GetLightdInfo` keeps answering and skips the stale-tip check that follows: `blockHeight` is the held tip, and `estimatedHeight` is the estimate above or the undecodable block's height, whichever is higher, so a wallet that compares the two sees the server behind the chain.
 
 An old tip is not always a stale one: the network may simply not have produced a block. So `GetLatestBlock` and `GetLightdInfo` fail with `UNAVAILABLE` only when both hold:
 

@@ -148,6 +148,16 @@ pub struct CanonicalWriterStatusResponse {
     pub canonical_store_damaged: ::core::option::Option<
         super::ops::CanonicalStoreDamagedDetail,
     >,
+    /// Set while the canonical writer holds its store at the last block it
+    /// decoded because the next block uses a network upgrade this build cannot
+    /// decode. `fence` stays the writer's current fence and the writer still
+    /// confirms it against its node, so wallet-serving readers keep serving
+    /// ranges below it, but they report the typed cause and refuse calls that
+    /// answer with the chain tip. Writers that predate this field never set it.
+    #[prost(message, optional, tag = "8")]
+    pub upgrade_not_decodable: ::core::option::Option<
+        super::ops::UpgradeNotDecodableDetail,
+    >,
 }
 /// One node-advertised network-upgrade activation in an admitted schedule.
 #[allow(clippy::all)]

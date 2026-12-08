@@ -39,7 +39,7 @@ use zinder_proto::v1::wallet::{
     self, BlockSelector, block_selector, transaction_location,
     wallet_query_client::WalletQueryClient,
 };
-use zinder_proto::wire::post_quantum_lock_message;
+use zinder_proto::wire::{post_quantum_lock_message, upgrade_not_decodable_refusal};
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
@@ -197,9 +197,19 @@ async fn probe_hash_candidate(
             CONFIDENCE_AMBIGUOUS,
         ));
     }
-    if let Some(transaction_match) =
-        resolve_transaction_by_hash(wallet_client, rpc_hex.clone()).await?
+    let transaction_match = match resolve_transaction_by_hash(wallet_client, rpc_hex.clone()).await
     {
+        Ok(transaction_match) => transaction_match,
+        // A hash that names a block names no transaction, so the refusal of
+        // the mempool fallback while the canonical writer holds hides nothing.
+        Err(refusal)
+            if !candidates.is_empty() && upgrade_not_decodable_refusal(&refusal).is_some() =>
+        {
+            None
+        }
+        Err(status) => return Err(status),
+    };
+    if let Some(transaction_match) = transaction_match {
         candidates.push(candidate_with_match(
             search_candidate::Match::Transaction(transaction_match),
             CONFIDENCE_AMBIGUOUS,

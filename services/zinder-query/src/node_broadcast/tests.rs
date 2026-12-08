@@ -7,7 +7,7 @@ use zinder_core::{BlockId, Network, NetworkUpgradeActivations};
 use zinder_source::{BroadcastNodeProbe, NodeCapabilities, NodeCapability, SourceError};
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
-use super::{LightWalletNodeVerification, VerificationTarget};
+use super::{LightWalletNodeVerification, ScheduleAgreement, VerificationTarget};
 use crate::RocksDbCanonicalReader;
 
 /// How the double answers `getblockhash` for the served tip.
@@ -100,7 +100,7 @@ fn target() -> Result<(WalletServingStoreFixture, VerificationTarget)> {
     let mut store =
         WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
     let reader = RocksDbCanonicalReader::new(store.take_readers()?.0)?;
-    let target = VerificationTarget::from_canonical(&reader)?;
+    let target = VerificationTarget::from_canonical(&reader, ScheduleAgreement::NewTransactions)?;
     Ok((store, target))
 }
 
@@ -146,7 +146,7 @@ async fn a_schedule_verification_makes_no_tip_check() -> Result<()> {
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
     let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
     let reader = RocksDbCanonicalReader::new(store.take_readers()?.0)?;
-    let target = VerificationTarget::from_canonical(&reader)?;
+    let target = VerificationTarget::from_canonical(&reader, ScheduleAgreement::NewTransactions)?;
     let node = CountingNode::new(schedule);
     node.answer_tip(TipAnswer::AnotherBlock);
     let verification = LightWalletNodeVerification::default();
@@ -161,6 +161,57 @@ async fn a_schedule_verification_makes_no_tip_check() -> Result<()> {
     assert!(!verification.verifies_reader(&reader));
     drop(in_flight);
     assert_eq!(node.counts(), (1, 1, 0));
+    Ok(())
+}
+
+/// A table that disagrees only one above the served tip refuses a
+/// new-transaction check, and the refusal keeps the table, so a read of the
+/// served chain reuses it without another schedule read.
+#[tokio::test]
+async fn a_refusal_above_the_served_tip_keeps_the_table_for_served_chain_reads() -> Result<()> {
+    let schedule = sample_regtest_upgrade_activations();
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let reader = RocksDbCanonicalReader::new(store.take_readers()?.0)?;
+    let reads = VerificationTarget::from_canonical(&reader, ScheduleAgreement::ServedChain)?;
+    let new_transactions =
+        VerificationTarget::from_canonical(&reader, ScheduleAgreement::NewTransactions)?;
+    let mut node_table = schedule.activations().to_vec();
+    node_table.push(zinder_core::NetworkUpgradeActivation {
+        branch_id: zinder_core::ConsensusBranchId::new(0x4242_4242),
+        activation_height: reads
+            .served_tip()
+            .height
+            .next()
+            .ok_or_else(|| eyre!("the tip is the last height"))?,
+        name: "Undecodable".to_owned(),
+    });
+    let node = CountingNode::new(NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        node_table,
+    )?);
+    let verification = LightWalletNodeVerification::default();
+
+    let refused = verification
+        .verify_schedule_and_capabilities(&node, &new_transactions)
+        .await;
+    assert!(
+        matches!(refused, Err(SourceError::SourceProtocolMismatch { .. })),
+        "{refused:?}"
+    );
+    verification.verify(&node, &reads).await?;
+    assert_eq!(node.counts(), (1, 1, 1));
+    assert!(!verification.verifies_reader(&reader));
+
+    let refused = verification.verify(&node, &new_transactions).await;
+    assert!(
+        matches!(refused, Err(SourceError::SourceProtocolMismatch { .. })),
+        "{refused:?}"
+    );
+    verification
+        .verify_schedule_and_capabilities(&node, &reads)
+        .await?;
+    assert_eq!(node.counts(), (2, 2, 1));
     Ok(())
 }
 

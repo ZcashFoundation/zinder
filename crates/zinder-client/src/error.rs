@@ -7,7 +7,10 @@ use tonic::Code;
 use tonic_types::StatusExt;
 use zinder_core::{BlockHeight, BlockId, Network};
 #[cfg(feature = "remote")]
-use zinder_proto::wire::{decode_compact_range_settled_tip, decode_reorg_window_exceeded_metadata};
+use zinder_proto::wire::{
+    decode_compact_range_settled_tip, decode_reorg_window_exceeded_metadata,
+    upgrade_not_decodable_refusal,
+};
 
 use crate::{CompactBlockSyncCheckpoint, ErrorReason};
 
@@ -66,8 +69,10 @@ pub enum RetryPolicy {
     /// is transiently unavailable; the request shape is correct.
     RetryWithBackoff,
     /// An operator must intervene before the request can succeed. Examples:
-    /// reorg window exceeded, schema mismatch, broadcast disabled. Clients
-    /// must not retry without manual reconfiguration.
+    /// reorg window exceeded, schema mismatch, broadcast disabled, and a
+    /// server whose canonical writer holds below a network upgrade it cannot
+    /// decode. Every refusal a server sends with `grpc-retry-pushback-ms: -1`
+    /// maps here. Clients must not retry without manual reconfiguration.
     OperatorActionRequired,
     /// The request itself is malformed or out of bounds. Clients fix the
     /// request and re-issue; retrying the same input will fail again.
@@ -384,8 +389,11 @@ impl IndexerError {
                 None
             }
         }) else {
-            return Self::ServiceUnavailable {
-                reason: format!("missing zinder.dev ErrorInfo: {message}"),
+            let reason = format!("missing zinder.dev ErrorInfo: {message}");
+            return if refuses_retries(&status) {
+                Self::FailedPrecondition { reason }
+            } else {
+                Self::ServiceUnavailable { reason }
             };
         };
 
@@ -447,8 +455,13 @@ impl IndexerError {
             };
         }
 
+        let retry_policy = if refuses_retries(&status) {
+            RetryPolicy::OperatorActionRequired
+        } else {
+            retry_policy_for_remote(&zinder_reason, status.code())
+        };
         Self::RemoteFailure {
-            retry_policy: retry_policy_for_remote(&zinder_reason, status.code()),
+            retry_policy,
             reason: zinder_reason,
             message,
         }
@@ -611,6 +624,26 @@ impl IndexerError {
             reason: reason.into(),
         }
     }
+}
+
+/// `grpc-retry-pushback-ms` value with which a server stops automatic
+/// retries of a call.
+#[cfg(feature = "remote")]
+const DO_NOT_RETRY_PUSHBACK_MS: &str = "-1";
+
+/// Returns whether retrying `status` fails until the server's deployment
+/// changes.
+///
+/// The server marks such a refusal with `grpc-retry-pushback-ms: -1`. An
+/// `upgrade_not_decodable` refusal counts too, because a proxy can drop the
+/// pushback header but not the readiness cause.
+#[cfg(feature = "remote")]
+fn refuses_retries(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get("grpc-retry-pushback-ms")
+        .is_some_and(|pushback| pushback == DO_NOT_RETRY_PUSHBACK_MS)
+        || upgrade_not_decodable_refusal(status).is_some()
 }
 
 #[cfg(feature = "remote")]
@@ -929,6 +962,80 @@ mod tests {
         );
         assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
         assert!(matches!(error, IndexerError::RemoteFailure { .. }));
+    }
+
+    /// A refusal the server marks as not retryable stops retries, whether
+    /// the pushback header or the readiness cause carries the mark.
+    #[test]
+    fn a_refusal_the_server_will_not_answer_on_retry_requires_an_operator() {
+        let not_ready = |metadata: std::collections::HashMap<String, String>| {
+            tonic::Status::with_error_details(
+                Code::Unavailable,
+                "service is not ready",
+                ErrorDetails::with_error_info(
+                    ErrorReason::ServiceNotReady.as_str(),
+                    ZINDER_ERROR_DOMAIN,
+                    metadata,
+                ),
+            )
+        };
+        let held = not_ready(
+            [
+                ("readiness_cause", "upgrade_not_decodable"),
+                ("undecodable_height", "3146400"),
+                ("consensus_branch_id", "fffffff0"),
+            ]
+            .map(|(key, entry)| (key.to_owned(), entry.to_owned()))
+            .into(),
+        );
+        let mut schema_mismatch =
+            not_ready([("readiness_cause".to_owned(), "schema_mismatch".to_owned())].into());
+        schema_mismatch.metadata_mut().insert(
+            "grpc-retry-pushback-ms",
+            tonic::metadata::MetadataValue::from_static("-1"),
+        );
+        let mut syncing = not_ready([("readiness_cause".to_owned(), "syncing".to_owned())].into());
+        syncing.metadata_mut().insert(
+            "grpc-retry-pushback-ms",
+            tonic::metadata::MetadataValue::from_static("750"),
+        );
+
+        for (status, expected) in [
+            (held, RetryPolicy::OperatorActionRequired),
+            (schema_mismatch, RetryPolicy::OperatorActionRequired),
+            (syncing, RetryPolicy::RetryWithBackoff),
+        ] {
+            let error = IndexerError::from_status(status);
+            assert_eq!(error.reason(), Some(ErrorReason::ServiceNotReady));
+            assert_eq!(error.retry_policy(), expected, "{error:?}");
+        }
+    }
+
+    /// A status without Zinder error details, such as one a proxy or an
+    /// older server sends, keeps the pushback mark's meaning.
+    #[test]
+    fn a_bare_unavailable_status_marked_not_retryable_requires_an_operator() {
+        let with_pushback = |pushback: &'static str| {
+            let mut status = tonic::Status::unavailable("upstream refused the call");
+            status.metadata_mut().insert(
+                "grpc-retry-pushback-ms",
+                tonic::metadata::MetadataValue::from_static(pushback),
+            );
+            status
+        };
+
+        for (status, expected) in [
+            (with_pushback("-1"), RetryPolicy::OperatorActionRequired),
+            (with_pushback("750"), RetryPolicy::RetryWithBackoff),
+            (
+                tonic::Status::unavailable("upstream refused the call"),
+                RetryPolicy::RetryWithBackoff,
+            ),
+        ] {
+            let error = IndexerError::from_status(status);
+            assert_eq!(error.reason(), None);
+            assert_eq!(error.retry_policy(), expected, "{error:?}");
+        }
     }
 
     #[test]

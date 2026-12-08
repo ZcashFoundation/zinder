@@ -74,6 +74,8 @@ Verified snapshot bootstrap uses the configured `NodeSource` to attest the chain
 
 ## Revision history
 
+- 2026-12-08. Decision 4 refuses version 7 under another version group ID, an undecoded bundle, or an undefined post-quantum output format and scheme as a newer protocol, so ingest holds below it rather than reading malformed bytes.
+
 - 2026-12-06. Decision 4 names `zinder_source::decode` as the one decoder of record and adds its Zakura backend for version 7 transactions and for branches only Zakura knows, both enforced by a containment test. Added Decision 11: `decode_block` checks each block's transactions against the header Merkle root before any write.
 
 - 2026-11-29. Decisions 3 and 9 describe the implemented pruned-follow admission: `pruneheight` is the validator's horizon, the safety margin is the effective reorg window, and an unverifiable horizon never qualifies.

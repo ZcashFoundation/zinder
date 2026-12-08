@@ -130,7 +130,9 @@ ID `0xFFFFFFF7` and post-quantum transparent input and output lists.
 - A version 7 transaction uses an inactive or unregistered bundle type, such as the ZIP 233 bundle, or a bundle variant other than 0.
 - A version 7 post-quantum output uses a format and scheme pair other than format 0, scheme 1 (Bonsai). The decoder identifies the pair only when replacing it with a defined pair lets the transaction decode. A transaction whose bytes still fail to decode is malformed.
 
-The version group and bundle registry are draft ZIP 248 choices.
+The version group and bundle registry are draft ZIP 248 choices. See
+[upgrade holds](chain-ingestion.md#blocks-this-release-cannot-decode) for how
+ingest handles a refusal in a block.
 
 The decoder reads no byte past `MAX_BLOCK_BYTES` (2,000,000), the most a
 block holds, and classifies a refusal from the bytes before it. A block or

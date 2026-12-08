@@ -29,6 +29,12 @@
 //! from its queue first and falls back to its scripted reply once the queue
 //! is empty.
 //!
+//! A [`Value`] object sorts its keys, so [`RpcReply::result`] cannot carry
+//! a reply whose meaning depends on key order. [`RpcReply::blockchain_info`]
+//! answers `getblockchaininfo` with its `upgrades` table in the order given,
+//! because upgrades that share an activation height are active in that
+//! order.
+//!
 //! [`RpcReply::Delay`] holds a reply back on the connection's OS thread
 //! before answering, and [`RpcReply::Close`] closes the connection without
 //! writing a response. [`RpcReply::RateLimited`] answers HTTP 429, as Zebra
@@ -75,7 +81,9 @@ use std::{
 
 use eyre::{Result, eyre};
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde::ser::{Serialize, SerializeMap as _, Serializer};
+use serde_json::{Map, Value, json, value::RawValue};
+use zinder_core::{NetworkUpgradeActivations, wire::encode_branch_id_hex};
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -191,11 +199,14 @@ pub struct JsonRpcRequest {
 }
 
 /// Reply the server returns for a stubbed request.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum RpcReply {
     /// Successful JSON-RPC result value.
     Result(Value),
+    /// Successful JSON-RPC result sent as its JSON text, keeping the order of
+    /// its object keys.
+    ResultJson(Box<RawValue>),
     /// JSON-RPC error object with optional numeric code and message.
     Error {
         /// Error code (`None` falls back to `-32603 Internal error`).
@@ -228,6 +239,28 @@ impl RpcReply {
     #[must_use]
     pub const fn result(rpc_result: Value) -> Self {
         Self::Result(rpc_result)
+    }
+
+    /// Builds a `getblockchaininfo` result holding `fields` and an
+    /// `upgrades` table that lists `activations` in their order, as a node
+    /// advertises them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `fields` is not a JSON object or already holds
+    /// an `upgrades` field.
+    pub fn blockchain_info(fields: Value, activations: &NetworkUpgradeActivations) -> Result<Self> {
+        let Value::Object(fields) = fields else {
+            return Err(eyre!("getblockchaininfo fields must be a JSON object"));
+        };
+        if fields.contains_key("upgrades") {
+            return Err(eyre!("getblockchaininfo fields must not hold upgrades"));
+        }
+        let text = serde_json::to_string(&BlockchainInfo {
+            fields: &fields,
+            activations,
+        })?;
+        Ok(Self::ResultJson(RawValue::from_string(text)?))
     }
 
     /// Builds an error reply with the default `-8` code used by node-side
@@ -301,13 +334,20 @@ impl RpcReply {
     fn resolve(self, request_id: &Value) -> ResolvedReply {
         match self {
             Self::Result(rpc_result) => ResolvedReply::Body(
-                json!({"jsonrpc": "2.0", "id": request_id, "result": rpc_result}),
+                json!({"jsonrpc": "2.0", "id": request_id, "result": rpc_result}).to_string(),
             ),
-            Self::Error { code, message } => ResolvedReply::Body(json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": code.unwrap_or(-32603), "message": message},
-            })),
+            Self::ResultJson(rpc_result) => ResolvedReply::Body(format!(
+                r#"{{"jsonrpc":"2.0","id":{request_id},"result":{}}}"#,
+                rpc_result.get()
+            )),
+            Self::Error { code, message } => ResolvedReply::Body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": code.unwrap_or(-32603), "message": message},
+                })
+                .to_string(),
+            ),
             Self::HttpStatus(status_code) => ResolvedReply::Http(HttpResponse {
                 status_code,
                 reason_phrase: match status_code {
@@ -340,7 +380,9 @@ impl RpcReply {
                 extra_headers: "",
                 body,
             }),
-            Self::Empty => ResolvedReply::Body(json!({"jsonrpc": "2.0", "id": request_id})),
+            Self::Empty => {
+                ResolvedReply::Body(json!({"jsonrpc": "2.0", "id": request_id}).to_string())
+            }
             Self::Delay(delay, reply) => {
                 thread::sleep(delay);
                 reply.resolve(request_id)
@@ -514,11 +556,14 @@ impl ServerState {
         for member in members {
             let resolved = parse_request(member, authorization).map_or_else(
                 || {
-                    ResolvedReply::Body(json!({
-                        "jsonrpc": "2.0",
-                        "id": null,
-                        "error": {"code": -32600, "message": "batch member is not a JSON-RPC request"},
-                    }))
+                    ResolvedReply::Body(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": {"code": -32600, "message": "batch member is not a JSON-RPC request"},
+                        })
+                        .to_string(),
+                    )
                 },
                 |request| self.answer(request),
             );
@@ -536,7 +581,7 @@ impl ServerState {
     }
 }
 
-fn shape_batch_response(mut responses: Vec<Value>, shapes: &[BatchResponseShape]) -> Value {
+fn shape_batch_response(mut responses: Vec<String>, shapes: &[BatchResponseShape]) -> String {
     for shape in shapes {
         match shape {
             BatchResponseShape::Reverse => responses.reverse(),
@@ -545,17 +590,20 @@ fn shape_batch_response(mut responses: Vec<Value>, shapes: &[BatchResponseShape]
                     "jsonrpc": "2.0",
                     "id": null,
                     "error": {"code": code, "message": message},
-                });
+                })
+                .to_string();
             }
             BatchResponseShape::DropLast => {
                 responses.pop();
             }
             BatchResponseShape::ShiftIds(offset) => {
                 for response in &mut responses {
-                    if let Some(id) = response.get_mut("id")
+                    if let Ok(mut shifted) = serde_json::from_str::<Value>(response)
+                        && let Some(id) = shifted.get_mut("id")
                         && let Some(numeric_id) = id.as_i64()
                     {
                         *id = Value::from(numeric_id.saturating_add(*offset));
+                        *response = shifted.to_string();
                     }
                 }
             }
@@ -566,7 +614,44 @@ fn shape_batch_response(mut responses: Vec<Value>, shapes: &[BatchResponseShape]
             }
         }
     }
-    Value::Array(responses)
+    format!("[{}]", responses.join(","))
+}
+
+/// A `getblockchaininfo` result whose `upgrades` table keeps the order of
+/// its activations.
+struct BlockchainInfo<'a> {
+    fields: &'a Map<String, Value>,
+    activations: &'a NetworkUpgradeActivations,
+}
+
+impl Serialize for BlockchainInfo<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut entries = serializer.serialize_map(Some(self.fields.len().saturating_add(1)))?;
+        for (name, field) in self.fields {
+            entries.serialize_entry(name, field)?;
+        }
+        entries.serialize_entry("upgrades", &AdvertisedUpgrades(self.activations))?;
+        entries.end()
+    }
+}
+
+struct AdvertisedUpgrades<'a>(&'a NetworkUpgradeActivations);
+
+impl Serialize for AdvertisedUpgrades<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let activations = self.0.activations();
+        let mut upgrades = serializer.serialize_map(Some(activations.len()))?;
+        for activation in activations {
+            upgrades.serialize_entry(
+                &encode_branch_id_hex(activation.branch_id),
+                &json!({
+                    "name": activation.name,
+                    "activationheight": activation.activation_height.value(),
+                }),
+            )?;
+        }
+        upgrades.end()
+    }
 }
 
 fn accept_loop(listener: &TcpListener, state: &Arc<ServerState>, shutdown: &Arc<AtomicBool>) {
@@ -614,7 +699,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
     match resolved {
         ResolvedReply::Body(body) => {
-            let _ = write_http_response(&mut stream, &HttpResponse::ok(body.to_string()));
+            let _ = write_http_response(&mut stream, &HttpResponse::ok(body));
         }
         ResolvedReply::Http(response) => {
             let _ = write_http_response(&mut stream, &response);
@@ -650,7 +735,7 @@ impl Drop for InFlightRequest<'_> {
 }
 
 enum ResolvedReply {
-    Body(Value),
+    Body(String),
     Http(HttpResponse),
     Close,
 }
@@ -760,4 +845,40 @@ fn authorization_header(headers: &str) -> Option<String> {
         name.eq_ignore_ascii_case("authorization")
             .then(|| header_value.trim().to_owned())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use zinder_core::Network;
+    use zinder_source::{NodeAuth, NodeSource as _, ZebraJsonRpcSource};
+
+    use super::{JsonRpcTestServer, RpcReply, method};
+    use crate::sample_regtest_upgrade_activations;
+
+    /// A `getblockchaininfo` reply reaches the source with its upgrades in
+    /// the order given, so the same upgrade stays active where several share
+    /// an activation height.
+    #[tokio::test]
+    async fn a_blockchain_info_reply_keeps_the_upgrade_order() -> eyre::Result<()> {
+        let activations = sample_regtest_upgrade_activations();
+        let reply = RpcReply::blockchain_info(json!({"pruned": false}), &activations)?;
+        let server = JsonRpcTestServer::start([
+            method("getblockchaininfo").reply_with(move |_| reply.clone())
+        ])?;
+        let source = ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            server.url(),
+            NodeAuth::None,
+            Duration::from_secs(5),
+        )?;
+
+        assert_eq!(
+            source.fetch_network_upgrade_activations().await?,
+            activations
+        );
+        Ok(())
+    }
 }

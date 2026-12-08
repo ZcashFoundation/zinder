@@ -1,0 +1,10 @@
+kind: added
+body: |-
+  Ingest holds below an activated branch or draft transaction format it cannot decode. Readers serve confirmed history and return `SERVICE_NOT_READY` for tip-dependent calls. The refusal identifies the held block and transaction version or consensus branch. Native `MempoolEvents` and lightwalletd `GetMempoolStream` end with that refusal. Cipherscan WebSockets close with code 1013. `zinder-client` reports `RetryPolicy::OperatorActionRequired`. Watch `upgrade_hold` on `/readyz`, the `zinder_readiness_upgrade_not_decodable_height` gauge, or the `ZinderUpgradeNotDecodable` alert.
+
+  PostgreSQL records the hold across writer restarts. Readers refuse an unconfirmed tip until the writer confirms or replaces it. The PostgreSQL hold table is included when you rebuild the canonical store and dependent projections in clean paths for schema 3. To lift a hold on a compatible store, upgrade Zinder to a release that decodes the block and restart ingest, then the readers.
+time: 2026-12-07T19:16:32.273078411Z
+custom:
+    Bump: minor
+    PR: "1034"
+    Upgrade: canonical-layout

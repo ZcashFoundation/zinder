@@ -78,6 +78,7 @@ mod runtime_supervision;
 mod sections;
 mod startup_phase;
 mod transport;
+mod upgrade_hold_stream;
 
 pub use allocator::RuntimeAllocator;
 pub use auth::{
@@ -96,7 +97,10 @@ pub use canonical_fence_attestation::{
     refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
 pub use canonical_writer_status::CanonicalWriterStatusClient;
-pub use composed_readiness::{ComposedReadiness, ReadinessInput};
+pub use composed_readiness::{
+    ComposedReadiness, ReadinessInput, WALLET_UPGRADE_HOLD_POLL_INTERVAL,
+    follow_wallet_upgrade_hold,
+};
 pub use config::{
     ConfigError, ConfigLoader, ConfigValue, DISABLED_SENTINEL, MergedConfig, NetworkSection,
     REDACTED_PLACEHOLDER, RedactedCidrs, RedactedUrl, SecretInput, Toggle, ZinderConfig,
@@ -154,7 +158,8 @@ pub use public_grpc_server::{
 pub use readiness::{
     ActiveNodeEndpoint, FollowWaitReason, IngestPhase, NodeUnavailableDetail, Readiness,
     ReadinessCause, ReadinessDependency, ReadinessReport, ReadinessState,
-    TrafficReadinessInterceptor, UpstreamHealth, UpstreamNotReadyDetail, not_ready_status,
+    TrafficReadinessInterceptor, UpstreamHealth, UpstreamNotReadyDetail, describe_upgrade_refusal,
+    not_ready_status,
 };
 pub use repeated_field_limits::{
     MethodFieldLimits, RepeatedElementEncoding, RepeatedFieldGuard, RepeatedFieldLimit,
@@ -206,6 +211,7 @@ pub use transport::{
     connect_zinder_grpc, connect_zinder_grpc_at_startup, connect_zinder_grpc_with_timeout,
     validate_zinder_grpc_endpoint,
 };
+pub use upgrade_hold_stream::end_chain_tip_stream_on_upgrade_hold;
 pub use zinder_store::{
     CgroupMemorySnapshot, container_memory_budget_bytes, container_memory_snapshot,
 };

@@ -29,7 +29,7 @@ groups:
           description: "Prometheus has no current scrape result for expected {{ $labels.service }} at {{ $labels.instance }}."
 
       - alert: ZinderServiceNotReady
-        expr: zinder_readiness_state{cause!~"^(ready|cursor_at_risk|serving_pair_stale)$"} == 1
+        expr: zinder_readiness_state{cause!~"^(ready|cursor_at_risk|serving_pair_stale|upgrade_not_decodable)$"} == 1
         for: 1m
         labels:
           severity: warning
@@ -45,6 +45,20 @@ groups:
         annotations:
           summary: "Zinder readiness warning"
           description: "{{ $labels.service }} reports traffic-safe readiness warning {{ $labels.cause }}."
+
+      # A writer held below a network upgrade this release cannot decode keeps
+      # its readers serving the chain below the upgrade, so the cause admits
+      # traffic and ZinderServiceNotReady does not cover it. The gauge reads
+      # the recorded hold, which stays set while a refusing cause such as
+      # canonical_tip_unconfirmed replaces upgrade_not_decodable.
+      - alert: ZinderUpgradeNotDecodable
+        expr: zinder_readiness_upgrade_not_decodable_height > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Zinder cannot decode the node's network upgrade"
+          description: "{{ $labels.service }} holds below a block this Zinder release cannot decode. Upgrade Zinder."
 
       # The cause clears itself once storage.serving_pair_staleness_ceiling_ms
       # passes, so this window must stay well inside the shortest ceiling an
