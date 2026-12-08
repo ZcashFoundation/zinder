@@ -673,6 +673,16 @@ mod tests {
                     UnsupportedSection::FutureShieldedProtocol,
                 ],
             ),
+            // Only an unnamed pre-Overwinter version above 2 is read in the
+            // version 2 layout.
+            versioned(
+                TransactionVersion::Unsupported {
+                    effective_version: 2,
+                    version_group_id: None,
+                },
+                shielded,
+                &[UnsupportedSection::FutureVersionHeader],
+            ),
         ] {
             assert_eq!(
                 transaction_fee_zat(&unread, Some(balances(0, 10, 0, 0)), [], []),
