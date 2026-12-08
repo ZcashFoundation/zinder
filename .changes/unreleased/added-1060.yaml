@@ -1,0 +1,7 @@
+kind: added
+body: The experimental NU8 preview follows Nu8PowTestnet1 with the final ZIP 248 version 7 group ID. Build a dedicated fork store for this preview.
+time: 2026-12-08T22:15:26.410989597Z
+custom:
+    Bump: minor
+    PR: "1060"
+    Upgrade: compatible
