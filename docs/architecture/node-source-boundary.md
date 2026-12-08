@@ -231,7 +231,7 @@ receiver of the lookup. A row for an address must carry a P2PKH or P2SH
 script that pays that address, the address both nodes' indexes derive from
 the script. A row for a post-quantum key names its lookup string and carries
 an empty script, because a post-quantum coin has no script; Zakura indexes
-post-quantum coins this way, and Zebra 7.2.0 has none to index. Each
+post-quantum coins this way, and Zebra 7.3.0 has none to index. Each
 `SourceTransparentUnspentOutput` returns its receiver, and `lock()` gives the
 address's script or the post-quantum lock. Rows must
 be in chain order: by height, with each transaction's outputs together and
