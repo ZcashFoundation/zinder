@@ -8,6 +8,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.36.0] - 2026-12-08
+
+**Upgrade class:** `canonical-layout` — Requires a fresh rebuild of the canonical store and dependent projections; see release entries below for layout changes and rollback steps.
+
+### Upgrading from v0.35.0 requires a rebuild
+
+Zinder now stores post-quantum locks, lockbox deposits, and version 7 transaction fees. Both RocksDB and PostgreSQL use canonical schema 3. **Build a fresh canonical store and rebuild every wallet projection and Explorer materialized view you serve.** Use clean paths or a separate PostgreSQL database for the new build. Keep the matching v0.35.0 stores or a verified backup for rollback. Capture new state bundles and recovery archives after the rebuild. [Store and recovery formats](https://github.com/ZcashFoundation/zinder/blob/v0.36.0/docs/architecture/public-interfaces.md)
+
+Upgrade all Zinder runtimes and `zinder-client` together for **native contract revision 18**. Address and output keys now use tagged `lock_hash` values. Historical replays and facts digests use format 2, so regenerate fixtures or baselines that depend on the old bytes.
+
+### What this release can read at NU8
+
+Zinder decodes the ZIP 248 version 7 draft implemented by the pinned Zakura crates, `7.0.0-alpha.5`, with version group ID `0xFFFFFFF7`. The newer Zakura draft with group ID `0x8787A320` triggers the upgrade hold. Operators evaluating a node for NU8 should check which format it produces before cutover. The repository includes a captured Regtest chain and a verifier that compares served data with the node through activation and reorgs. This evidence covers the captured draft. Public-network activation requires a matching decoder. [Decoder coverage](https://github.com/ZcashFoundation/zinder/blob/v0.36.0/docs/architecture/node-source-boundary.md#decoding-blocks-and-transactions) · [Run the NU8 verifier](https://github.com/ZcashFoundation/zinder/blob/v0.36.0/docs/runbooks/testing.md#nu8-regtest-verification)
+
+When ingest encounters an activated branch or transaction format it cannot decode, it holds below that block. Readers can serve confirmed history. Tip-dependent calls return `SERVICE_NOT_READY`, and native `MempoolEvents` and lightwalletd `GetMempoolStream` end with that refusal. Check `upgrade_hold` in the `/readyz` JSON even when HTTP returns 200. PostgreSQL retains the hold across writer restarts. To resume, deploy a release that decodes the held block and let the writer confirm or replace the stored tip. [Diagnose and clear an upgrade hold](https://github.com/ZcashFoundation/zinder/blob/v0.36.0/docs/runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade)
+
+### Wallet, Explorer, and Cipherscan clients
+
+Native wallet, Explorer, and Cipherscan address lookups accept post-quantum addresses. Compact transactions omit the post-quantum parts, and lightwalletd address methods return `UNIMPLEMENTED` for these lookups. A non-coinbase version 7 transaction can report its stated fee even when its inputs cannot be resolved.
+
+Native snapshots and raw streams retain opaque mempool entries by transaction ID and raw bytes. This keeps a newer pending format visible to callers while its decoded details are unavailable. Cipherscan transaction detail returns HTTP 501 with `pending_transaction_opaque`. A lookup for a transaction absent from the served chain now checks the live mempool without a round trip to the node. [Lightwalletd compatibility](https://github.com/ZcashFoundation/zinder/blob/v0.36.0/docs/reference/lightwalletd-compatibility.md)
+
+### Node upgrades and operational fixes
+
+The certified node versions are **Zebra 7.3.0 and Zakura 1.9.1**. Operators running Zakura 1.9.0 should upgrade before Mainnet block 3,660,343, its end-of-support boundary. [Node upgrade runbook](https://github.com/ZcashFoundation/zinder/blob/v0.36.0/docs/runbooks/upgrading-the-node.md)
+
+PostgreSQL ingest keeps its leases during slow node requests and outages. It waits for a node that rewinds on the same chain, and mempool snapshots preserve event cursors and report additions and removals consistently across reorgs. RocksDB bounds removals staged during a snapshot at 16,384 and logs when it reaches the cap. Supervisor readiness now preserves a ready role’s structured cause, and control-server failures report the underlying error.
+
+The release includes `serde_json` 1.0.157 with fixes for deeply nested JSON and raw-value parsing. [Dependency update](https://github.com/ZcashFoundation/zinder/pull/1026)
+
+
 ## [0.35.0] - 2026-12-06
 
 **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.

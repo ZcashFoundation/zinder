@@ -1,7 +1,0 @@
-kind: changed
-body: Zinder now certifies Zebra 7.3.0 and Zakura 1.9.1, and parses blocks with zebra-chain 17.0.0, the release Zebra 7.3.0 uses. Upgrade Zakura before Mainnet block 3,660,343, where Zakura 1.9.0 stops at its end of support. Zebra 7.2.0 is expected to keep working but is no longer tested. Neither upgrade needs a store rebuild.
-time: 2026-12-07T23:38:51.894353845Z
-custom:
-    Bump: patch
-    PR: "1047"
-    Upgrade: compatible

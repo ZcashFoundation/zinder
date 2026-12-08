@@ -1,8 +1,0 @@
-kind: added
-body: |-
-  Zinder decodes version 7 transactions and blocks on draft NU8 branches supported by Zakura 7.0.0-alpha.5. The decoder identifies unsupported drafts, bundles, and output formats so ingest can distinguish a newer protocol from malformed bytes.
-time: 2026-12-07T19:16:32.273078411Z
-custom:
-    Bump: minor
-    PR: "1043"
-    Upgrade: compatible

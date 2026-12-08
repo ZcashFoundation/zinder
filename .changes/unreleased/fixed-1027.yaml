@@ -1,7 +1,0 @@
-kind: fixed
-body: 'On PostgreSQL, the mempool event log now records only membership changes, as on RocksDB: a new node snapshot appends an `Added` event for each transaction that joined and an `Invalidated` event for each one that left, so a client that follows events from a mempool snapshot stays in sync. Event cursors from before a new snapshot stay readable, and a node snapshot that lists a transaction twice no longer fails.'
-time: 2026-12-07T11:38:45.679071233Z
-custom:
-    Bump: patch
-    PR: "1027"
-    Upgrade: compatible

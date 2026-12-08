@@ -1,7 +1,0 @@
-kind: fixed
-body: PostgreSQL-backed lightwalletd keeps GetMempoolStream open until the first block after a reorg commits. New streams wait within the existing certification window and open once the visible tip is certified.
-time: 2026-12-08T13:01:16.440960534Z
-custom:
-    Bump: patch
-    PR: "1055"
-    Upgrade: compatible

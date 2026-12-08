@@ -1,8 +1,0 @@
-kind: added
-body: |-
-  RocksDB and PostgreSQL ingest retain raw bytes and transaction identifiers for pending transactions in a newer protocol or whose decoded entry cannot fit an empty snapshot page. The `zinder_mempool_opaque_entries_total` counter distinguishes these causes. Decoded version 7 entries retain post-quantum outputs and spent outpoints. Their `compact_transaction_data.fee_zat` carries the stated fee when it fits uint32. Explorer excludes opaque entries from decoded mempool totals. Both backends withdraw the mempool on malformed or oversized raw transactions and retry after 10 seconds.
-time: 2026-12-07T19:16:32.273078411Z
-custom:
-    Bump: minor
-    PR: "1044"
-    Upgrade: compatible

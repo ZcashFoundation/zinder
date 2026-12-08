@@ -1,7 +1,0 @@
-kind: fixed
-body: The `zinder serve` and `zinder index` supervisors' `/readyz` no longer answers 503 while every required role is ready. A role that stayed ready but reported a cause with detail, such as `serving_pair_stale` from `zinder-query` or `zinder-compat-lightwalletd`, was listed as `starting`, so a readiness probe such as `zinder healthcheck --ready` could take a healthy deployment out of traffic. Each `roles[].cause` now matches the role's own `/readyz`, so a cause with detail appears as an object.
-time: 2026-12-08T06:14:10.702480374Z
-custom:
-    Bump: patch
-    PR: "1049"
-    Upgrade: compatible

@@ -1,7 +1,0 @@
-kind: fixed
-body: When the ingest control server or the projector's owner control server fails, for example because its listen address is already in use, the exit log now names the cause, such as `Address already in use (os error 98)`, instead of ending at `transport error`.
-time: 2026-12-07T11:07:02.075995988Z
-custom:
-    Bump: patch
-    PR: "1025"
-    Upgrade: compatible

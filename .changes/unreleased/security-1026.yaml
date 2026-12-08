@@ -1,7 +1,0 @@
-kind: security
-body: Zinder now builds with serde_json 1.0.157, which fixes a stack overflow on crafted, deeply nested JSON (RUSTSEC-2026-0650) and a raw JSON value that could hold more than one value (RUSTSEC-2026-0649).
-time: 2026-12-07T11:21:54.094341105Z
-custom:
-    Bump: patch
-    PR: "1026"
-    Upgrade: compatible
