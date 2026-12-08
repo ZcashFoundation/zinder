@@ -120,7 +120,7 @@ Other signals that need attention when they keep rising:
 | `zinder_process_rss_anon_bytes` | gauge | | Anonymous resident bytes at scrape time from Linux `RssAnon`. |
 | `zinder_build_info` | gauge | `service`, `version`, `git_commit`, `network` | Always 1. Identifies the build. |
 | `zinder_readiness_state` | gauge | `service`, `network`, `cause` | 1 for the current [readiness cause](readiness.md#readiness-causes), 0 for the others. |
-| `zinder_readiness_dependency_state` | gauge | `service`, `network`, `input`, `cause` | 1 for each dependency's current cause. Includes a writer halt read through a dependency. `input` is `node_source`, `ingest_control`, or `materialized_view_catchup`. |
+| `zinder_readiness_dependency_state` | gauge | `service`, `network`, `input`, `cause` | 1 for each dependency's current cause. Includes a writer halt read through a dependency. `input` is `node_source`, `ingest_control`, `materialized_view_catchup`, or `wallet_query_tip`. |
 | `zinder_readiness_node_failure_class` | gauge | `service`, `network`, `class` | 1 for the failure class of a current `node_unavailable` cause. `class` is a [node failure class](../architecture/node-source-boundary.md#errors). |
 | `zinder_readiness_sync_lag_blocks` | gauge | `service`, `network` | `lag_blocks` of a current `syncing` cause, otherwise 0. |
 | `zinder_readiness_replica_lag_chain_epochs` | gauge | `service`, `network` | Lag of a current `replica_lagging` or `serving_pair_stale` cause, otherwise 0. |

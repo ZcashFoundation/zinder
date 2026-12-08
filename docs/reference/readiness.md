@@ -282,7 +282,8 @@ A runtime with more than one readiness input picks one cause in this order:
 3. The runtime's own state (storage, serving pair, or writer) when it refuses
    traffic.
 4. A required input that refuses traffic: node source, then ingest control,
-   then canonical catch-up.
+   then canonical catch-up, then the tip confirmation of a composed
+   `WalletQuery`.
 5. Otherwise the runtime's own state, including a warning that admits
    traffic. On a reader whose writer reports `upgrade_not_decodable`, that
    cause replaces a state that admits traffic.
@@ -443,6 +444,7 @@ The readiness report lists reader dependency failures under `degraded`.
 | `node_source` in light-wallet serving | [Forwarded wallet calls](lightwalletd-compatibility.md#runtime-serving-selection) | The configured node fails the dependency probe. The report carries its cause under `degraded`. |
 | `ingest_control` in RocksDB serving | Mempool snapshots and events, unmined transaction lookups | Ingest control fails (`ingest_control_unavailable`), the writer's mempool waits on its node (`node_unavailable`), or the writer reports `upstream_not_ready`. |
 | `ingest_control` in PostgreSQL light-wallet serving | Mempool snapshots and events, transaction lookups that need the mempool | The writer's PostgreSQL lease is missing or has been expired for at least the staleness ceiling (`writer_status_unavailable`), or the mempool heartbeat is unavailable (`ingest_control_unavailable`). |
+| `wallet_query_tip` | Cipherscan adapter routes, which `WalletQuery` and the Explorer then refuse | The `WalletQuery` the adapter calls refuses with `canonical_tip_unconfirmed`. Listed once the adapter has asked it, and cleared when it answers or reports a hold with a confirmed tip. |
 | `materialized_view_catchup` | Explorer view-backed methods and capabilities | The latest catch-up of the Explorer's view copy failed, or has run for more than 100 milliseconds: `schema_mismatch` when the store's format or consumer schemas no longer match the binary, otherwise `storage_unavailable`. Listed only once a view store is attached, and cleared when a catch-up succeeds. |
 
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)
@@ -532,13 +534,21 @@ its canonical copy succeeded. It catches up once per second.
 | `schema_mismatch` | The canonical store refuses this reader's admission. |
 | `storage_unavailable` | Any other canonical catch-up failure. |
 | `upgrade_not_decodable` | The canonical writer holds below a block this release cannot decode. A RocksDB Explorer learns it from the `WalletQuery` it calls, which it asks every five seconds; a PostgreSQL Explorer reads it from the store at each catch-up. Traffic stays admitted. |
-| `canonical_tip_unconfirmed` | A PostgreSQL writer recorded its hold with an unconfirmed tip. |
+| `canonical_tip_unconfirmed` | A PostgreSQL writer recorded its hold with an unconfirmed tip, or the `WalletQuery` a RocksDB Explorer calls refuses with `canonical_tip_unconfirmed`. The hold stays recorded. |
 
-With a canonical store, the canonical catch-up is the Explorer's one required
-readiness input, named `canonical_catchup`. On a canonical catch-up failure,
+With a canonical store, the canonical catch-up is a required readiness input
+of the Explorer, named `canonical_catchup`. On a canonical catch-up failure,
 `/readyz` returns 503, gRPC health reports `NOT_SERVING`, and new
 `ExplorerQuery` calls fail with `UNAVAILABLE` and the readiness cause. The next
 successful catch-up reopens the gate.
+
+A RocksDB Explorer serves block reads from its own canonical copy, which
+nothing confirms while the writer's tip is unconfirmed. Once it has asked the
+`WalletQuery` it calls, the tip that `WalletQuery` confirms is a second
+required input, named `wallet_query_tip`. While `WalletQuery` refuses with
+`canonical_tip_unconfirmed`, every `ExplorerQuery` call fails with that cause,
+including the ones the Explorer answers from its own copy. The next answer,
+or an `upgrade_not_decodable` refusal, reopens the gate.
 
 The views never make the Explorer unready. It never waits for view work to
 serve, and without an admitted store it serves its canonical methods and tries
@@ -562,7 +572,9 @@ connect to Explorer and wallet query, and then stays `ready` until shutdown,
 except that it reports `upgrade_not_decodable` while the canonical writer
 holds below a block this release cannot decode. It learns the hold from the
 `WalletQuery` it calls, which it asks every five seconds, and keeps admitting
-traffic. A request that reaches an unavailable upstream returns HTTP 503 with
+traffic. While that `WalletQuery` refuses with `canonical_tip_unconfirmed`, the
+adapter stays ready and lists `wallet_query_tip` under `degraded`, because it
+stores nothing and its upstreams refuse those calls themselves. A request that reaches an unavailable upstream returns HTTP 503 with
 `upstream_unavailable`, and one that the hold refuses returns HTTP 503 with
 `upgrade_not_decodable`. Check the upstream runtimes' own `/readyz`.
 

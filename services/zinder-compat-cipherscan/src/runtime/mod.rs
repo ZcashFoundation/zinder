@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
     ComposedReadiness, HttpListenerLimits, MergedConfig, OpsEndpointHandle, Readiness,
-    ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
+    ReadinessInput, ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
     cancel_on_terminating_signal, connect_zinder_grpc_at_startup, load_role_config,
     run_role_process, serve_http, spawn_ops_endpoint_for,
 };
@@ -181,7 +181,13 @@ async fn serve_adapter_with_ops(
 
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
-    let composed_readiness = ComposedReadiness::new(readiness, &[]);
+    // The adapter stores nothing and forwards every call, so an unconfirmed
+    // tip that its `WalletQuery` reports degrades it without refusing traffic.
+    let composed_readiness = ComposedReadiness::with_required_and_dependency_inputs(
+        readiness,
+        &[],
+        &[ReadinessInput::WalletQueryTip],
+    );
     composed_readiness.publish_admission(ReadinessState::ready(None));
     // The adapter has no channel to the canonical writer, so it learns the
     // writer's upgrade hold from the `WalletQuery` it calls.

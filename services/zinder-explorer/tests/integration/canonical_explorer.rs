@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Status, transport::Server};
+use tonic::{Code, Status, service::Interceptor as _, transport::Server};
 use tonic_types::StatusExt as _;
 use zebra_chain::serialization::{ZcashDeserialize as _, ZcashSerialize as _};
 use zebra_chain::transaction::Transaction as ZebraTransaction;
@@ -67,7 +67,7 @@ use zinder_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
     WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
-use zinder_runtime::{AuthenticatedChannel, connect_zinder_grpc};
+use zinder_runtime::{AuthenticatedChannel, TrafficReadinessInterceptor, connect_zinder_grpc};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
@@ -81,6 +81,7 @@ use zinder_testkit::{
 
 mod ahead_views;
 mod retained_epoch;
+mod wallet_query_tip;
 
 const TEST_REORG_WINDOW: u32 = 4;
 const TEST_BITS: u32 = 0x200f_0f0f;
@@ -1076,9 +1077,12 @@ async fn serve_wallet_slot(
     serve_wallet_slot_with_traffic_readiness(slot, None).await
 }
 
-/// Serves `slot`, whose handlers refuse the requests that depend on the
-/// chain tip only by their shape while `traffic_readiness` reports an upgrade
-/// hold.
+/// Serves `WalletQuery` over `slot`, gated by `traffic_readiness`.
+///
+/// Its handlers refuse the requests that depend on the chain tip only by
+/// their shape while `traffic_readiness` reports an upgrade hold, and its
+/// server refuses every request while it reports a cause that refuses
+/// traffic.
 async fn serve_wallet_slot_with_traffic_readiness(
     slot: WalletServingPairSlot,
     traffic_readiness: Option<zinder_runtime::Readiness>,
@@ -1092,6 +1096,9 @@ async fn serve_wallet_slot_with_traffic_readiness(
     .await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
     let mut adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let mut traffic_gate = traffic_readiness
+        .clone()
+        .map(TrafficReadinessInterceptor::new);
     if let Some(readiness) = traffic_readiness {
         adapter = adapter.with_traffic_readiness(readiness);
     }
@@ -1101,7 +1108,13 @@ async fn serve_wallet_slot_with_traffic_readiness(
     let shutdown = cancel.clone();
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(WalletQueryServer::new(adapter))
+            .add_service(WalletQueryServer::with_interceptor(
+                adapter,
+                move |request| match traffic_gate.as_mut() {
+                    Some(gate) => gate.call(request),
+                    None => Ok(request),
+                },
+            ))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),

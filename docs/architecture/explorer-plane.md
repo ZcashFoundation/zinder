@@ -217,6 +217,8 @@ When the canonical writer holds below the first block of a network upgrade this 
 
 Every other method keeps serving. Without `at_epoch_id`, a wallet-resolved method answers at the epoch `WalletQuery.SettledTipBlock` reports, which is the held chain view, instead of resolving it through `VisibleTipBlock`. A pinned request answers at its epoch, and the canonical-secondary methods read the Explorer's own copy of the held store.
 
+If the writer's node then abandons the block the writer holds at, nothing confirms the served tip, and `WalletQuery` refuses every call with `canonical_tip_unconfirmed`. The Explorer then refuses every call with the same cause, including the canonical-secondary methods, until `WalletQuery` answers again.
+
 ## Coverage and absence
 
 Methods over long history, such as `TransactionHistory`, the distributions and summaries, the value-pool flow methods, and `TransparentAddressRanking`, return a coverage envelope beside the data. A result is complete only when its coverage says so, so a client checks coverage before presenting a result as the whole history.
