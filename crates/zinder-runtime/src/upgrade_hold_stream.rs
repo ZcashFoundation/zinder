@@ -39,12 +39,12 @@ pub fn end_chain_tip_stream_on_upgrade_hold<Message: Send + 'static>(
     match readiness {
         Some(readiness) => {
             let admission = readiness.subscribe_traffic_admission();
-            let holds_begun_at_open = admission.borrow().upgrade_holds_begun;
+            let admission_at_open = *admission.borrow();
             Box::pin(EndOnUpgradeHold {
                 stream: Some(stream),
                 hold: Box::pin(upgrade_hold_refusal(
                     admission,
-                    holds_begun_at_open,
+                    admission_at_open,
                     WalletRpcMethod::of(surface, method),
                 )),
             })
@@ -53,25 +53,21 @@ pub fn end_chain_tip_stream_on_upgrade_hold<Message: Send + 'static>(
     }
 }
 
-/// Resolves with the hold refusal once `admission` publishes an upgrade hold,
-/// at once if it already does, or once it shows that a hold began after
-/// `holds_begun_at_open` holds had.
+/// Refuses a stream that opens during a hold or sees a hold begin after open.
 async fn upgrade_hold_refusal(
     mut admission: watch::Receiver<TrafficAdmission>,
-    holds_begun_at_open: u64,
+    admission_at_open: TrafficAdmission,
     method: WalletRpcMethod,
 ) -> Status {
     loop {
-        let hold = {
+        let hold = admission_at_open.upgrade_hold.or_else(|| {
             let observed = admission.borrow_and_update();
-            observed
-                .upgrade_hold
-                .or(if observed.upgrade_holds_begun == holds_begun_at_open {
-                    None
-                } else {
-                    observed.latest_upgrade_hold
-                })
-        };
+            if observed.upgrade_holds_begun == admission_at_open.upgrade_holds_begun {
+                None
+            } else {
+                observed.latest_upgrade_hold
+            }
+        });
         if let Some(hold) = hold {
             method.record_readiness_refusal();
             return not_ready_status(&ReadinessCause::upgrade_not_decodable(hold));
@@ -185,6 +181,16 @@ mod tests {
             .ok_or("the stream served during a hold")?;
         assert_eq!(upgrade_not_decodable_refusal(&refusal), Some(PARK));
         assert!(guarded.next().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stream_wrapped_during_a_hold_refuses_after_it_clears_before_poll() -> TestOutcome {
+        let readiness = Readiness::new(ReadinessState::upgrade_not_decodable(PARK, Some(2)));
+        let mut guarded = open_mempool_events(&readiness);
+        readiness.set(ReadinessState::ready(Some(3)));
+
+        assert_eq!(hold_refusal(&mut guarded).await?, PARK);
         Ok(())
     }
 
