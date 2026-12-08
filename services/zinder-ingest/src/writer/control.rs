@@ -34,9 +34,7 @@ use zinder_proto::v1::ingest::{
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
 };
 use zinder_proto::v1::ops;
-use zinder_runtime::{
-    BearerToken, BearerTokenServerInterceptor, ComposedReadiness, ReadinessCause, not_ready_status,
-};
+use zinder_runtime::{BearerToken, BearerTokenServerInterceptor, ReadinessCause, not_ready_status};
 use zinder_store::{
     CanonicalEventCursor, CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalEventKind,
     CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart,
@@ -754,7 +752,7 @@ pub(crate) fn apply_canonical_control_command(
     store: &mut RocksDbCanonicalStore,
     command: CanonicalControlCommand,
 ) -> CanonicalControlScheduling {
-    apply_following_canonical_control_command(store, command, TipConfirmation::Confirmed)
+    apply_following_canonical_control_command(store, command, WriterStatusContext::CONFIRMED)
 }
 
 /// Whether the follower has confirmed its store's visible tip against its
@@ -768,6 +766,20 @@ pub(crate) enum TipConfirmation {
     Confirmed,
 }
 
+/// The follower's status at the fence used to answer a control read.
+#[derive(Clone, Copy)]
+pub(crate) struct WriterStatusContext {
+    pub(crate) tip_confirmation: TipConfirmation,
+    pub(crate) upgrade_hold: Option<ops::UpgradeNotDecodableDetail>,
+}
+
+impl WriterStatusContext {
+    pub(crate) const CONFIRMED: Self = Self {
+        tip_confirmation: TipConfirmation::Confirmed,
+        upgrade_hold: None,
+    };
+}
+
 /// Services one command with the follower's current primary store.
 ///
 /// `WriterStatus` reports `tip_unconfirmed` until the follower confirms its
@@ -776,9 +788,9 @@ pub(crate) enum TipConfirmation {
 pub(crate) fn apply_following_canonical_control_command(
     store: &mut RocksDbCanonicalStore,
     command: CanonicalControlCommand,
-    tip_confirmation: TipConfirmation,
+    status_context: WriterStatusContext,
 ) -> CanonicalControlScheduling {
-    let command = match answer_canonical_control_read(store, command, tip_confirmation) {
+    let command = match answer_canonical_control_read(store, command, status_context) {
         CanonicalControlRead::Answered => return CanonicalControlScheduling::ContinueDraining,
         CanonicalControlRead::Write(command) => command,
     };
@@ -877,17 +889,11 @@ pub(crate) enum CanonicalControlRead {
 pub(crate) fn answer_canonical_control_read(
     store: &RocksDbCanonicalStore,
     command: CanonicalControlCommand,
-    tip_confirmation: TipConfirmation,
+    status_context: WriterStatusContext,
 ) -> CanonicalControlRead {
     match command {
         CanonicalControlCommand::WriterStatus { reply } => {
-            send_control_response(
-                reply,
-                writer_status_response(store).map(|mut status| {
-                    status.tip_unconfirmed = tip_confirmation == TipConfirmation::Unconfirmed;
-                    status
-                }),
-            );
+            send_control_response(reply, writer_status_response(store, status_context));
         }
         CanonicalControlCommand::ChainEpoch { reply } => {
             send_control_response(reply, chain_epoch_response(store));
@@ -947,11 +953,23 @@ pub(crate) fn answer_canonical_control_read(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ParkedWriterHalt {
     detail: ops::ReorgWindowExceededDetail,
+    upgrade_hold: Option<ops::UpgradeNotDecodableDetail>,
 }
 
 impl ParkedWriterHalt {
     pub(crate) const fn new(detail: ops::ReorgWindowExceededDetail) -> Self {
-        Self { detail }
+        Self {
+            detail,
+            upgrade_hold: None,
+        }
+    }
+
+    pub(crate) const fn with_upgrade_hold(
+        mut self,
+        upgrade_hold: Option<ops::UpgradeNotDecodableDetail>,
+    ) -> Self {
+        self.upgrade_hold = upgrade_hold;
+        self
     }
 
     /// Returns the status a refused command or ended stream carries: the same
@@ -981,9 +999,15 @@ pub(crate) fn apply_parked_canonical_control_command(
         CanonicalControlCommand::WriterStatus { reply } => {
             send_control_response(
                 reply,
-                writer_status_response(store).map(|mut status| {
+                writer_status_response(
+                    store,
+                    WriterStatusContext {
+                        tip_confirmation: TipConfirmation::Unconfirmed,
+                        upgrade_hold: halt.upgrade_hold,
+                    },
+                )
+                .map(|mut status| {
                     status.reorg_window_exceeded = Some(halt.detail);
-                    status.tip_unconfirmed = true;
                     status
                 }),
             );
@@ -1059,7 +1083,6 @@ pub struct CanonicalControlGrpcAdapter {
     checkpoint_staging_root: CanonicalCheckpointStagingRoot,
     checkpoint_admission_resource_budget: RocksDbResourceBudget,
     store_damage: CanonicalStoreDamageSignal,
-    writer_readiness: Option<ComposedReadiness>,
     bearer_token: Option<BearerToken>,
     checkpoint_bearer_token: Option<BearerToken>,
 }
@@ -1082,21 +1105,9 @@ impl CanonicalControlGrpcAdapter {
             checkpoint_staging_root,
             checkpoint_admission_resource_budget,
             store_damage,
-            writer_readiness: None,
             bearer_token: None,
             checkpoint_bearer_token: None,
         }
-    }
-
-    /// Reports, in every `WriterStatus` answer's `upgrade_not_decodable`, the
-    /// block the writer publishing `writer_readiness` holds below because it
-    /// cannot decode the network upgrade activated there, whatever readiness
-    /// cause the writer reports meanwhile. See
-    /// [`ComposedReadiness::writer_upgrade_park`].
-    #[must_use]
-    pub fn with_writer_readiness(mut self, writer_readiness: ComposedReadiness) -> Self {
-        self.writer_readiness = Some(writer_readiness);
-        self
     }
 
     /// Applies the optional private-control bearer token.
@@ -1172,10 +1183,6 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
             .store_damage
             .current()
             .map(CanonicalStoreDamage::detail);
-        status.upgrade_not_decodable = self
-            .writer_readiness
-            .as_ref()
-            .and_then(ComposedReadiness::writer_upgrade_park);
         Ok(Response::new(status))
     }
 
@@ -1311,6 +1318,7 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
 
 fn writer_status_response(
     store: &RocksDbCanonicalStore,
+    status_context: WriterStatusContext,
 ) -> Result<CanonicalWriterStatusResponse, Status> {
     let retention_floor = store
         .canonical_event_retention_floor()
@@ -1323,9 +1331,9 @@ fn writer_status_response(
             .network_upgrade_schedule()
             .map(network_upgrade_schedule_message),
         reorg_window_exceeded: None,
-        tip_unconfirmed: false,
+        tip_unconfirmed: status_context.tip_confirmation == TipConfirmation::Unconfirmed,
         canonical_store_damaged: None,
-        upgrade_not_decodable: None,
+        upgrade_not_decodable: status_context.upgrade_hold,
     })
 }
 

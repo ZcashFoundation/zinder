@@ -82,7 +82,7 @@ async fn a_scheduled_undecodable_upgrade_holds_the_writer_below_it_until_the_sch
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, &readiness, temporary.path());
+    let control = control_adapter(canonical, temporary.path());
     let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel))
         .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
     let drive = async {
@@ -157,7 +157,7 @@ async fn a_held_writer_keeps_reporting_its_hold_through_a_node_outage()
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, &readiness, temporary.path());
+    let control = control_adapter(canonical, temporary.path());
     let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel))
         .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
     let drive = async {
@@ -410,7 +410,7 @@ async fn a_reorganization_whose_first_replacement_block_is_undecodable_holds_wit
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, &readiness, temporary.path());
+    let control = control_adapter(canonical, temporary.path());
     // The writer reads the node's table once at start and not again on its
     // own during the test, so only the refusal can teach it the upgrade. Its
     // target lies above the node's tip, so it keeps following.
@@ -506,7 +506,7 @@ async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
         let readiness = ComposedReadiness::new(Readiness::default(), &[]);
         let cancel = CancellationToken::new();
         let (canonical, commands) = canonical_control_channel();
-        let control = control_adapter(canonical, &readiness, temporary.path());
+        let control = control_adapter(canonical, temporary.path());
         let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel))
             .with_upgrade_park_recheck_interval(RECHECK_INTERVAL);
         let drive = async {
@@ -617,7 +617,7 @@ async fn a_writer_restarted_below_a_refused_block_lets_readers_serve_below_it()
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, &readiness, temporary.path());
+    let control = control_adapter(canonical, temporary.path());
     let restarted = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel));
     let drive = async {
         let status =
@@ -835,7 +835,7 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, &readiness, temporary.path());
+    let control = control_adapter(canonical, temporary.path());
     // The target lies above the node's tip, so the writer keeps following.
     let follower = follower_to(
         &source,
@@ -960,10 +960,9 @@ const fn unknown_branch_park() -> UpgradeNotDecodableDetail {
     }
 }
 
-/// The writer's control adapter, reporting `readiness` in writer status.
+/// The writer's control adapter.
 fn control_adapter(
     canonical: zinder_ingest::CanonicalControlHandle,
-    readiness: &ComposedReadiness,
     directory: &std::path::Path,
 ) -> CanonicalControlGrpcAdapter {
     CanonicalControlGrpcAdapter::new(
@@ -972,7 +971,6 @@ fn control_adapter(
         zinder_store::RocksDbResourceBudget::for_local_tests(),
         CanonicalStoreDamageSignal::default(),
     )
-    .with_writer_readiness(readiness.clone())
 }
 
 pub(super) fn follower_to<'a>(

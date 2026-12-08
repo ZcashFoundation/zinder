@@ -313,9 +313,21 @@ impl ComposedReadiness {
         admission: ReadinessState,
         park: Option<UpgradeNotDecodableDetail>,
     ) {
+        self.update_admission_and_writer_upgrade_park(
+            |current| *current = admission.replacing(current),
+            park,
+        );
+    }
+
+    /// Mutates the admission state and records the writer's hold in one publication.
+    pub fn update_admission_and_writer_upgrade_park(
+        &self,
+        update: impl FnOnce(&mut ReadinessState),
+        park: Option<UpgradeNotDecodableDetail>,
+    ) {
         self.publish_with(|composition| {
             if !composition.is_parked {
-                composition.admission = admission.replacing(&composition.admission);
+                update(&mut composition.admission);
             }
             composition.writer_upgrade_park = park;
         });

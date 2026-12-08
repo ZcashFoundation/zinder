@@ -240,9 +240,10 @@ format from a valid one. Both hold the writer.
 While it holds, ingest commits nothing at or above the held block, reports
 `upgrade_not_decodable` with the block's height and consensus branch, and logs
 `canonical_upgrade_not_decodable`. A RocksDB writer keeps its control API open
-and applies control commands, mempool and maintenance writes included, and
-every `CanonicalControl.WriterStatus` answer carries the held block. A
-PostgreSQL writer keeps renewing its lease and records the held block in the
+and applies control commands, including mempool and maintenance writes. Each
+`CanonicalControl.WriterStatus` answer reports the fence, tip confirmation,
+and hold from the same observation of the writer. A PostgreSQL writer keeps
+renewing its lease and records the held block in the
 `canonical_writer_park` table, in the same transaction as its lease check. The
 record outlives the writer: a writer that starts on a store with a recorded
 hold holds below it from its first iteration. The exception is a hold an

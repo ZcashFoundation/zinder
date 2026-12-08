@@ -419,18 +419,16 @@ impl UpgradePark {
             upgrade.transaction_version = held.transaction_version;
             upgrade.reason.clone_from(&held.reason);
         }
-        readiness.publish_writer_upgrade_park(Some(upgrade.detail()));
-        readiness.publish_admission(
-            ReadinessState::upgrade_not_decodable(
-                upgrade.detail(),
-                Some(visible_tip.height.value()),
-            )
-            .with_phase(IngestPhase::FollowingTip),
-        );
+        let detail = upgrade.detail();
         if self.holding.as_ref() != Some(&upgrade) {
             log_hold(&upgrade, visible_tip);
         }
         self.holding = Some(upgrade);
+        readiness.publish_admission_and_writer_upgrade_park(
+            ReadinessState::upgrade_not_decodable(detail, Some(visible_tip.height.value()))
+                .with_phase(IngestPhase::FollowingTip),
+            Some(detail),
+        );
     }
 
     /// The lower of `boundary` and the held height, so a hold that no table
@@ -533,18 +531,20 @@ impl UpgradePark {
         let Some(upgrade) = self.holding.take() else {
             return;
         };
-        readiness.publish_writer_upgrade_park(None);
-        readiness.update_admission(|state| {
-            if matches!(state.cause, ReadinessCause::UpgradeNotDecodable { .. }) {
-                *state = ReadinessState::follow_syncing(
-                    FollowWaitReason::CanonicalProgress,
-                    None,
-                    Some(visible_tip.height.value()),
-                    None,
-                )
-                .with_phase(IngestPhase::FollowingTip);
-            }
-        });
+        readiness.update_admission_and_writer_upgrade_park(
+            |state| {
+                if matches!(state.cause, ReadinessCause::UpgradeNotDecodable { .. }) {
+                    *state = ReadinessState::follow_syncing(
+                        FollowWaitReason::CanonicalProgress,
+                        None,
+                        Some(visible_tip.height.value()),
+                        None,
+                    )
+                    .with_phase(IngestPhase::FollowingTip);
+                }
+            },
+            None,
+        );
         tracing::info!(
             target: "zinder::ingest",
             event = "canonical_upgrade_park_released",

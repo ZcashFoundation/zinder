@@ -44,7 +44,7 @@ use crate::{
     },
     writer::control::{
         CANONICAL_CONTROL_COMMAND_CAPACITY, CanonicalControlCommand, CanonicalControlRead,
-        CanonicalControlScheduling, ParkedWriterHalt, TipConfirmation,
+        CanonicalControlScheduling, ParkedWriterHalt, TipConfirmation, WriterStatusContext,
         answer_canonical_control_read, apply_following_canonical_control_command,
         apply_parked_canonical_control_command,
     },
@@ -254,7 +254,7 @@ where
         &self,
         store: &mut RocksDbCanonicalStore,
         control: &mut ControlInbox,
-        tip_confirmation: TipConfirmation,
+        status_context: WriterStatusContext,
         interval: Duration,
     ) -> bool {
         let recheck = tokio::time::sleep(interval);
@@ -268,7 +268,7 @@ where
                     // A yield asks for canonical work, which a hold has none
                     // of, so the wait continues.
                     let _scheduling =
-                        apply_following_canonical_control_command(store, command, tip_confirmation);
+                        apply_following_canonical_control_command(store, command, status_context);
                 }
             }
         }
@@ -306,7 +306,7 @@ where
                     if apply_following_canonical_control_command(
                         store,
                         command,
-                        state.tip_confirmation,
+                        state.status_context,
                     ) == CanonicalControlScheduling::YieldToCanonical
                     {
                         return AtTipWaitOutcome::YieldedToCanonical;
@@ -403,10 +403,24 @@ enum SourceRecovery {
     Switched(NodeEndpointSwitch),
 }
 
+struct FollowStatus {
+    tip_confirmation: TipConfirmation,
+    upgrade_park: UpgradePark,
+}
+
+impl FollowStatus {
+    fn context(&self) -> WriterStatusContext {
+        WriterStatusContext {
+            tip_confirmation: self.tip_confirmation,
+            upgrade_hold: self.upgrade_park.holding().map(UndecodableUpgrade::detail),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AtTipState {
     observed_tip: BlockId,
-    tip_confirmation: TipConfirmation,
+    status_context: WriterStatusContext,
     /// When the node's retained history is next due for a check, which
     /// ends the wait early when it comes before the next tip poll.
     retained_history_due: Option<tokio::time::Instant>,
@@ -694,13 +708,15 @@ where
     // The opened store's visible tip may sit on a branch the node abandoned
     // while this writer was down. Readers learn that it is confirmed only
     // from a source observation, never from the persisted fence itself.
-    let mut tip_confirmation = TipConfirmation::Unconfirmed;
+    let mut status = FollowStatus {
+        tip_confirmation: TipConfirmation::Unconfirmed,
+        upgrade_park: UpgradePark::default(),
+    };
     let mut skip_top_control_drain = false;
     let mut retained_history = follower
         .config
         .retained_history_check_interval
         .map(RetainedHistoryCheck::due_now);
-    let mut upgrade_park = UpgradePark::default();
 
     // Recovers from a failed source read, wherever in the iteration it
     // happened, with one classification, backoff, outage count, and
@@ -712,7 +728,7 @@ where
             if let Some(check) = retained_history.as_mut() {
                 check.require_now();
             }
-            control.drain(&mut store, tip_confirmation, follower.cancel);
+            control.drain(&mut store, status.context(), follower.cancel);
             if follower.cancel.is_cancelled() {
                 return Ok(store);
             }
@@ -722,7 +738,7 @@ where
                 store.event_fence().visible_tip().height,
             );
             match control
-                .serve_reads_until(&store, tip_confirmation, recovery)
+                .serve_reads_until(&store, status.context(), recovery)
                 .await?
             {
                 SourceRecovery::Cancelled => return Ok(store),
@@ -730,7 +746,7 @@ where
                 SourceRecovery::Switched(switch) => {
                     // Failures on the new endpoint start a new outage.
                     source_outage = None;
-                    tip_confirmation =
+                    status.tip_confirmation =
                         follower.after_endpoint_switch(&switch, store.event_fence().visible_tip());
                     if let Some(check) = retained_history.as_mut() {
                         check.require_now();
@@ -746,7 +762,7 @@ where
             return Ok(store);
         }
         if !std::mem::take(&mut skip_top_control_drain) {
-            control.drain(&mut store, tip_confirmation, follower.cancel);
+            control.drain(&mut store, status.context(), follower.cancel);
             if follower.cancel.is_cancelled() {
                 return Ok(store);
             }
@@ -754,7 +770,7 @@ where
         if let Some(node_failover) = follower.config.node_failover.as_ref() {
             observe_fence_for_failover(node_failover, &store, &mut observed_fence_tip)?;
             let switch = control
-                .serve_reads_until(&store, tip_confirmation, async {
+                .serve_reads_until(&store, status.context(), async {
                     tokio::select! {
                         () = follower.cancel.cancelled() => None,
                         switch = node_failover.switch_after_unready() => switch,
@@ -766,7 +782,7 @@ where
             }
             if let Some(switch) = switch {
                 source_outage = None;
-                tip_confirmation =
+                status.tip_confirmation =
                     follower.after_endpoint_switch(&switch, store.event_fence().visible_tip());
                 if let Some(check) = retained_history.as_mut() {
                     check.require_now();
@@ -796,13 +812,13 @@ where
         let Some(prepared) = control
             .serve_reads_until(
                 &store,
-                tip_confirmation,
+                status.context(),
                 Box::pin(await_follow_preparation_or_mempool_change(
                     prepare_follow_iteration(
                         &store,
                         &follower,
                         retained_history_gate,
-                        &upgrade_park,
+                        &status.upgrade_park,
                     ),
                     &mut mempool_hydration_changes,
                     follower.readiness,
@@ -830,8 +846,10 @@ where
                     mempool_ready_gate.halt_owner(evidence.halt());
                 }
                 if control.is_connected() {
-                    serve_parked_writer(&mut store, &mut control, evidence.halt(), follower.cancel)
-                        .await;
+                    let halt = evidence
+                        .halt()
+                        .with_upgrade_hold(status.context().upgrade_hold);
+                    serve_parked_writer(&mut store, &mut control, halt, follower.cancel).await;
                 }
                 return Err(CanonicalFollowError::ReorgWindowExceeded(evidence));
             }
@@ -842,7 +860,7 @@ where
         if let (Some(check), Some(sampled_at)) = (retained_history.as_mut(), due_sample) {
             check.passed(sampled_at);
         }
-        upgrade_park.release_unless_scheduled(
+        status.upgrade_park.release_unless_scheduled(
             &follower.upgrade_schedules,
             follower.readiness,
             store.event_fence().visible_tip(),
@@ -853,7 +871,7 @@ where
         if follower.cancel.is_cancelled() {
             return Ok(store);
         }
-        control.drain(&mut store, tip_confirmation, follower.cancel);
+        control.drain(&mut store, status.context(), follower.cancel);
         if follower.cancel.is_cancelled() {
             return Ok(store);
         }
@@ -868,7 +886,7 @@ where
                 match control
                     .serve_reads_until(
                         &store,
-                        tip_confirmation,
+                        status.context(),
                         retained_history_sample(&store, &follower, settled_tip),
                     )
                     .await
@@ -917,7 +935,7 @@ where
                 check.hold(shortfall, follower.readiness, &store);
                 let interval = check.interval;
                 if follower
-                    .wait_while_holding(&mut store, &mut control, tip_confirmation, interval)
+                    .wait_while_holding(&mut store, &mut control, status.context(), interval)
                     .await
                 {
                     return Ok(store);
@@ -928,8 +946,8 @@ where
                 tip_confirmation: confirmation,
                 recheck_now,
             } => {
-                tip_confirmation = confirmation;
-                upgrade_park.hold(
+                status.tip_confirmation = confirmation;
+                status.upgrade_park.hold(
                     upgrade,
                     follower.readiness,
                     store.event_fence().visible_tip(),
@@ -939,7 +957,7 @@ where
                         .wait_while_holding(
                             &mut store,
                             &mut control,
-                            tip_confirmation,
+                            status.context(),
                             follower.upgrade_park_recheck_interval,
                         )
                         .await
@@ -949,7 +967,7 @@ where
             }
             FollowIteration::AtTip { observed_tip } => {
                 if observed_tip == store.event_fence().visible_tip() {
-                    tip_confirmation = TipConfirmation::Confirmed;
+                    status.tip_confirmation = TipConfirmation::Confirmed;
                 }
                 record_fence_metrics(&store, observed_tip);
                 follower
@@ -961,7 +979,7 @@ where
                         &mut mempool_hydration_changes,
                         AtTipState {
                             observed_tip,
-                            tip_confirmation,
+                            status_context: status.context(),
                             retained_history_due: retained_history
                                 .as_ref()
                                 .map(|check| check.next_check),
@@ -982,8 +1000,9 @@ where
                 // The appended block's parent was the visible tip, so the
                 // committed store extends the node's branch.
                 store = follower.commit_append(store, *append, observed_tip)?;
-                tip_confirmation = TipConfirmation::Confirmed;
-                upgrade_park
+                status.tip_confirmation = TipConfirmation::Confirmed;
+                status
+                    .upgrade_park
                     .release_after_commit(follower.readiness, store.event_fence().visible_tip());
             }
             FollowIteration::Replacement {
@@ -997,8 +1016,9 @@ where
                     common_parent,
                     observed_tip,
                 )?;
-                tip_confirmation = TipConfirmation::Confirmed;
-                upgrade_park
+                status.tip_confirmation = TipConfirmation::Confirmed;
+                status
+                    .upgrade_park
                     .release_after_commit(follower.readiness, store.event_fence().visible_tip());
             }
         }
@@ -1074,7 +1094,7 @@ impl ControlInbox {
     fn drain(
         &mut self,
         store: &mut RocksDbCanonicalStore,
-        tip_confirmation: TipConfirmation,
+        status_context: WriterStatusContext,
         cancel: &CancellationToken,
     ) {
         let max_commands = self
@@ -1092,7 +1112,7 @@ impl ControlInbox {
             }) else {
                 return;
             };
-            if apply_following_canonical_control_command(store, command, tip_confirmation)
+            if apply_following_canonical_control_command(store, command, status_context)
                 == CanonicalControlScheduling::YieldToCanonical
             {
                 return;
@@ -1124,7 +1144,7 @@ impl ControlInbox {
     async fn serve_reads_until<T>(
         &mut self,
         store: &RocksDbCanonicalStore,
-        tip_confirmation: TipConfirmation,
+        status_context: WriterStatusContext,
         pending: impl Future<Output = T>,
     ) -> T {
         let mut pending = std::pin::pin!(pending);
@@ -1141,7 +1161,7 @@ impl ControlInbox {
                 command = receiver.recv() => match command {
                     Some(command) => {
                         if let CanonicalControlRead::Write(write) =
-                            answer_canonical_control_read(store, command, tip_confirmation)
+                            answer_canonical_control_read(store, command, status_context)
                         {
                             self.held_writes.push_back(write);
                         }
@@ -2599,7 +2619,7 @@ mod tests {
     use crate::{
         mempool_ready_channel,
         writer::control::{
-            CanonicalControlCommand, TipConfirmation, test_support::published_fixture_store,
+            CanonicalControlCommand, WriterStatusContext, test_support::published_fixture_store,
         },
     };
     use zinder_runtime::{
@@ -2664,7 +2684,7 @@ mod tests {
         control
             .serve_reads_until(
                 &store,
-                TipConfirmation::Confirmed,
+                WriterStatusContext::CONFIRMED,
                 tokio::time::sleep(Duration::from_secs(1)),
             )
             .await;
@@ -2676,7 +2696,7 @@ mod tests {
         assert!(second_append.try_recv().is_err());
 
         let cancel = CancellationToken::new();
-        control.drain(&mut store, TipConfirmation::Confirmed, &cancel);
+        control.drain(&mut store, WriterStatusContext::CONFIRMED, &cancel);
         assert_eq!(first_append.try_recv()??.event_sequence, 1);
         prune_outcome.try_recv()??;
         assert!(
@@ -2684,7 +2704,7 @@ mod tests {
             "a held retention step yields before the next held write"
         );
 
-        control.drain(&mut store, TipConfirmation::Confirmed, &cancel);
+        control.drain(&mut store, WriterStatusContext::CONFIRMED, &cancel);
         assert_eq!(second_append.try_recv()??.event_sequence, 2);
         Ok(())
     }
@@ -2712,7 +2732,7 @@ mod tests {
             canonical.append_mempool_events(vec![(batch_event, UnixTimestampMillis::new(1_001))]),
             control.serve_reads_until(
                 &store,
-                TipConfirmation::Confirmed,
+                WriterStatusContext::CONFIRMED,
                 tokio::time::sleep(Duration::from_secs(61)),
             ),
         );
@@ -2724,19 +2744,19 @@ mod tests {
             canonical.mempool_event_page(None, page_size),
             control.serve_reads_until(
                 &store,
-                TipConfirmation::Confirmed,
+                WriterStatusContext::CONFIRMED,
                 tokio::time::sleep(Duration::from_secs(1)),
             ),
         );
         assert_eq!(replay_page?, [] as [zinder_store::MempoolEventEnvelope; 0]);
 
         let cancel = CancellationToken::new();
-        control.drain(&mut store, TipConfirmation::Confirmed, &cancel);
+        control.drain(&mut store, WriterStatusContext::CONFIRMED, &cancel);
         let (durable_page, ()) = tokio::join!(
             canonical.mempool_event_page(None, page_size),
             control.serve_reads_until(
                 &store,
-                TipConfirmation::Confirmed,
+                WriterStatusContext::CONFIRMED,
                 tokio::time::sleep(Duration::from_secs(1)),
             ),
         );

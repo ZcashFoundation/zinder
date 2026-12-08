@@ -620,7 +620,6 @@ fn spawn_canonical_control_tasks(
             command_config.runtime_config.canonical_rocksdb_budget,
             store_damage.clone(),
         )
-        .with_writer_readiness(writer_readiness.clone())
         .with_bearer_token(command_config.ingest_control_bearer_token.clone())
         .with_checkpoint_bearer_token(
             command_config
