@@ -624,6 +624,14 @@ PostgreSQL light-wallet readers keep reporting `ingest_control` as ready,
 because the heartbeat stays live. They refuse mempool calls until ingest
 certifies a new mempool snapshot.
 
+When ingest already holds below a block it cannot decode, `node_unavailable`
+replaces [`upgrade_not_decodable`](#upgrade-not-decodable) as its cause for
+the outage, and the supervisor answers 503 as above. Ingest keeps the hold in
+`upgrade_hold` and in `zinder_readiness_upgrade_not_decodable_height`, a
+PostgreSQL writer keeps renewing its leases, and readers keep serving the held
+chain view and refusing calls that answer with the chain tip. When the node
+returns, ingest reports `upgrade_not_decodable` again.
+
 In both compatibility modes, `GetLatestBlock` and `GetLightdInfo`
 can fail with `UNAVAILABLE` while `/readyz` returns 200. The
 [stale-tip rule](lightwalletd-compatibility.md#stale-tip) applies when the tip
