@@ -556,7 +556,7 @@ const NU8_TEST_BRANCH: u32 = 0x42E1_3092;
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -> eyre::Result<()> {
     use zinder_core::{BlockHash, BlockHeight, BlockId, ConsensusBranchId, Network};
-    use zinder_postgres::{PostgresCanonicalWriter, PostgresWriterUpgradePark};
+    use zinder_postgres::PostgresWriterUpgradePark;
 
     let network = Network::ZcashRegtest;
     let activations = Arc::new(activating(
@@ -579,24 +579,13 @@ async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -
     ];
     publish_postgres_ingest_test_chain(config.clone(), reorg, &activations, &chain, settled)
         .await?;
-    let mut earlier_build = config.clone();
-    earlier_build.owner_id = "earlier-build".to_owned();
-    let earlier = PostgresCanonicalWriter::open_ready(
-        earlier_build,
-        network,
-        zinder_store::RawBlobRetention::None,
-        reorg,
-        &activations,
-    )
-    .await?;
     let recorded = PostgresWriterUpgradePark {
         height: BlockHeight::new(3),
         consensus_branch_id: ConsensusBranchId::new(NU8_TEST_BRANCH),
         transaction_version: None,
         tip_unconfirmed: true,
     };
-    earlier.record_upgrade_park(recorded).await?;
-    earlier.release_lease().await?;
+    record_earlier_writer_hold(config.clone(), reorg, &activations, recorded).await?;
     let (reader, _, _) =
         zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
             config.pool.clone(),
@@ -643,6 +632,26 @@ async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -
     );
     drop(reader);
     drop_fixture_schema(&config.pool).await
+}
+
+async fn record_earlier_writer_hold(
+    mut config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    hold: zinder_postgres::PostgresWriterUpgradePark,
+) -> eyre::Result<()> {
+    config.owner_id = "earlier-build".to_owned();
+    let writer = zinder_postgres::PostgresCanonicalWriter::open_ready(
+        config,
+        activations.network(),
+        zinder_store::RawBlobRetention::None,
+        reorg,
+        activations,
+    )
+    .await?;
+    writer.record_upgrade_park(hold).await?;
+    writer.release_lease().await?;
+    Ok(())
 }
 
 /// A node whose branch forks above the block at height 2 it shares with the
