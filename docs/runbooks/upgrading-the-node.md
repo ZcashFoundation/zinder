@@ -52,26 +52,24 @@ Readers keep broadcasting through verified nodes during the rollout; once an upg
 
 If the node activates a network upgrade whose blocks this Zinder release cannot decode, ingest keeps its store at the last block below that upgrade and keeps running ([Chain ingestion](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode)). Ingest holds as soon as its own or the node's upgrade table names the upgrade, before it reads the first block of it. You see:
 
-- `upgrade_not_decodable` as the cause on the `/readyz` of ingest, every reader, Explorer, and the Cipherscan adapter, which stays `200`. Its detail names the `height` of the first block ingest cannot decode, the `consensus_branch_id` the node activates there, and, when ingest refused a transaction format or bundle, the refused `transaction_version`. The same block appears as `upgrade_hold`, which stays while another cause, such as `canonical_tip_unconfirmed`, replaces `upgrade_not_decodable`.
+- `upgrade_not_decodable` on `/readyz` while the held chain view is confirmed and the runtime is otherwise ready. HTTP status stays 200 for that cause. The `upgrade_hold` field names the held block's `height`, `consensus_branch_id`, and, for a refused transaction format or bundle, `transaction_version`. That field can stay present while another cause takes precedence.
 - `zinder_readiness_upgrade_not_decodable_height` at that height, and the `ZinderUpgradeNotDecodable` alert after a minute.
 - A `canonical_upgrade_not_decodable` error in ingest's logs. Its message names the refused transaction version or the unsupported consensus branch.
 - Tip-dependent requests failing as described in [Readiness](../reference/readiness.md#upgrade-not-decodable).
 
-A node outage or restart does not end the hold, and a PostgreSQL deployment keeps it in the store across writer restarts and lease terms.
-
 To resume:
 
-1. Upgrade Zinder to a release that decodes the upgrade, following the release notes. Run the same release across every runtime.
-2. Restart ingest and then the readers, as in [Upgrade the node](#upgrade-the-node). Ingest admits the node's table and follows on from the held block. A PostgreSQL writer clears a hold recorded for the upgrade's consensus branch when it starts, and a hold on a version 7 draft once it commits the held block. No store rebuild is needed.
-3. Confirm `upgrade_hold` and the `upgrade_not_decodable` cause clear on every `/readyz` and `zinder_readiness_upgrade_not_decodable_height` returns to 0.
-
-Ingest reads the node's upgrade table again every 30 seconds. If the node drops the upgrade, ingest resumes on its own, logs `canonical_upgrade_park_released`, and the cause clears.
+1. Upgrade Zinder to a release that decodes the held block. Run the same release across every runtime.
+2. With the node reachable, restart ingest and then the readers in the order in [Upgrade the node](#upgrade-the-node). Keep the existing stores if they are compatible with the new release.
+3. Watch reader `/readyz`. PostgreSQL can still show the recorded `upgrade_hold` after restarting on a release that decodes the branch. A PostgreSQL record with an unconfirmed tip keeps affected readers at HTTP 503 with `canonical_tip_unconfirmed`. RocksDB readers also refuse an unconfirmed tip when they observe the reopened writer. Cipherscan reports WalletQuery's refusal under `degraded`. See [Readiness](../reference/readiness.md#upgrade-not-decodable).
+4. Wait for ingest to confirm the stored tip against the node or commit a replacement. Readers can serve that confirmed view once they refresh it. If the upgrade hold is still reported, tip-dependent calls stay refused. Use [the hold release conditions](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode) to check why it remains.
+5. Confirm `upgrade_hold` and the `upgrade_not_decodable` cause have cleared on `/readyz` and `zinder_readiness_upgrade_not_decodable_height` returns to 0. Check tip-dependent requests once the affected runtimes are ready.
 
 If the hold includes `transaction_version`, read the decoder's refusal in
 `canonical_upgrade_not_decodable` and check the
 [supported draft](../architecture/node-source-boundary.md#decoding-blocks-and-transactions).
 Use a node that mines the supported draft or upgrade Zinder to a release
-that decodes the held block. Ingest resumes when it commits that block.
+that decodes the held block.
 
 If ingest instead logs `canonical_store_past_undecodable_upgrade`, an earlier release committed blocks at or above the upgrade before ingest learned of it. Upgrade Zinder, then rebuild the canonical store and every store derived from it ([Initial sync](initial-sync.md)).
 

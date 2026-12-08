@@ -236,20 +236,21 @@ and applies control commands, including mempool and maintenance writes. Each
 and hold from the same observation of the writer. A PostgreSQL writer keeps
 renewing its lease and records the held block in the
 `canonical_writer_park` table, in the same transaction as its lease check. The
-record outlives the writer: a writer that starts on a store with a recorded
-hold holds below it from its first iteration. The exception is a hold an
-earlier release recorded because an upgrade table activated a consensus branch
-it could not decode. When this release decodes that branch, the recorded
-hold does not bound the new writer's reads or replacement. The writer keeps
-the record for readers until the node confirms the visible tip or the writer
-commits the node's chain. If the record marks the tip unconfirmed, readers
-continue to refuse traffic while that check is pending.
-Every 30 seconds ingest reads the node's tip and the block at its own tip
-again, and never the held block unless the hold is on a version 7 draft.
+record outlives the writer. A hold on a still-undecodable branch or a
+refused transaction format bounds the next writer from its first iteration.
+When a new release decodes the consensus branch that triggered a branch
+hold, the writer can read and commit through the held height. It clears
+that record once the node confirms the stored tip or the writer commits a
+replacement. A record that marks the tip unconfirmed keeps readers refusing
+traffic until then.
 
-A held writer whose node still builds on the visible tip reports that tip as
-confirmed, including right after a restart, so readers keep serving below the
-held block. A reorganization onto a branch that leaves the visible tip
+RocksDB keeps the hold in writer memory. On reopen, the writer starts with
+an unconfirmed tip and can detect the hold again as it follows the node.
+
+Every 30 seconds a held writer rechecks the node's upgrade table, its tip,
+and the block at the writer's own tip. A hold on a refused transaction format also retries the held block.
+Once a node observation confirms the visible tip, readers can serve below
+the held block. A reorganization onto a branch that leaves the visible tip
 replaces it with that branch's blocks below the held block. When that branch's
 first new block is at or above the held block, ingest holds with an
 unconfirmed tip, so readers refuse traffic rather than serve the abandoned
@@ -258,16 +259,14 @@ replacement, it holds below that block with an unconfirmed tip and, without
 waiting for the next recheck, replaces the visible tip with the branch's
 blocks below it.
 
-A node outage or a sync wait does not lift the hold. They report their own
-cause while they last, and the held block stays in writer status and in the
-PostgreSQL record. The hold ends, with `canonical_upgrade_park_released`, only
-when ingest commits a block at or above the held block, or when a node table
-it read in this run and the admitted table no longer activate an undecodable
-branch at or below it, for example after the node drops the upgrade. A hold
-on a version 7 draft ends only by such a commit, for example after the node
-reorganizes onto a block this release decodes.
-Restarting ingest on a release that decodes the upgrade resumes from the held
-block with no rebuild.
+A node outage or a sync wait reports its own readiness cause while the held
+block stays in writer status and in the PostgreSQL record. During following,
+ingest clears an active hold and logs `canonical_upgrade_park_released`
+when it commits a block at or above the held height. A consensus-branch
+hold also clears once neither the node table read in this run nor the
+admitted table activates an undecodable branch at or below that height.
+See [Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade)
+for how to resume on a compatible release.
 
 A store can already hold blocks at or above the first undecodable block,
 committed by an earlier release before ingest learned of the upgrade. Ingest
@@ -275,9 +274,8 @@ then commits nothing more, logs `canonical_store_past_undecodable_upgrade`,
 and reports `upgrade_not_decodable`. Upgrade Zinder, then rebuild the
 canonical store and every store derived from it.
 
-Readers keep serving below the held block and refuse only the requests whose
-answer depends on the chain tip; see
-[Readiness](../reference/readiness.md#upgrade-not-decodable).
+With a confirmed tip, readers serve below the held block and refuse
+requests that depend on the chain tip. See [Readiness](../reference/readiness.md#upgrade-not-decodable).
 
 ### Tree-state densification
 
