@@ -4,6 +4,7 @@ use std::{fmt, io::Cursor, ops::Range, sync::Arc};
 
 use zcash_primitives::transaction::TxVersion as LibrustzcashTransactionVersion;
 use zebra_chain::{
+    block::MAX_BLOCK_BYTES,
     parameters::NetworkUpgrade as ZebraNetworkUpgrade,
     serialization::{ZcashDeserialize as _, ZcashSerialize},
     transaction::{
@@ -88,8 +89,12 @@ impl fmt::Debug for DecodedTransaction {
 ///
 /// Returns [`DecodeError::TrailingBytes`] when bytes follow the transaction,
 /// and the variant that names the failure when the bytes do not decode.
+/// Bytes longer than `MAX_BLOCK_BYTES`, the most a block holds, are
+/// [`DecodeError::Malformed`] even when they start with a newer protocol's
+/// header.
 pub fn decode_transaction(raw_transaction_bytes: &[u8]) -> Result<DecodedTransaction, DecodeError> {
-    let transaction = decode_transaction_prefix(raw_transaction_bytes)?;
+    let transaction = decode_transaction_prefix(raw_transaction_bytes)
+        .map_err(|error| error.for_input_of_length(raw_transaction_bytes.len()))?;
     let consumed_byte_count = transaction.serialized_size();
     if consumed_byte_count != raw_transaction_bytes.len() {
         return Err(DecodeError::TrailingBytes {
@@ -106,21 +111,34 @@ pub fn decode_transaction(raw_transaction_bytes: &[u8]) -> Result<DecodedTransac
 /// [`DecodedTransaction::serialized_size`] reports how many bytes the
 /// transaction occupies. Use [`decode_transaction`] unless the caller must
 /// accept what a node accepted, as a node's raw-transaction parser does not
-/// refuse trailing bytes.
+/// refuse trailing bytes. Only the first `MAX_BLOCK_BYTES` are read, and a
+/// refusal is classified from them alone.
 ///
 /// # Errors
 ///
 /// Returns the variant that names the failure when the bytes do not decode.
 pub fn decode_transaction_prefix(bytes: &[u8]) -> Result<DecodedTransaction, DecodeError> {
-    let mut cursor = Cursor::new(bytes);
-    let transaction = read_library_transaction(&mut cursor, bytes)?;
+    let readable_bytes = within_block_byte_limit(bytes);
+    let mut cursor = Cursor::new(readable_bytes);
+    let transaction = read_library_transaction(&mut cursor, readable_bytes)?;
     let consumed_byte_count = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
     Ok(DecodedTransaction::new(transaction, 0..consumed_byte_count))
 }
 
+/// Returns the bytes a reader limited to `MAX_BLOCK_BYTES` reaches from the
+/// start of `bytes`.
+///
+/// No transaction is longer than a block, so the decoder reads, allocates,
+/// and classifies a refusal from these bytes alone.
+pub(super) fn within_block_byte_limit(bytes: &[u8]) -> &[u8] {
+    bytes
+        .get(..usize::try_from(MAX_BLOCK_BYTES).unwrap_or(usize::MAX))
+        .unwrap_or(bytes)
+}
+
 /// Decodes the transaction `reader` yields with the backend its header
 /// selects. `transaction_bytes` starts with the same transaction and
-/// classifies a refusal.
+/// classifies a refusal; it holds only bytes `reader` can reach.
 ///
 /// Both backends refuse a transaction that is not a coinbase transaction but
 /// spends the null outpoint. `zebra-chain`'s parser reads such an input as a

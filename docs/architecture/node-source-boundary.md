@@ -136,6 +136,11 @@ scheme. The decoder names an undefined pair only when the transaction decodes
 once that pair is replaced by a defined one; bytes that stay refused are
 malformed.
 
+The decoder reads no byte past `MAX_BLOCK_BYTES` (2,000,000), the most a
+block holds, and classifies a refusal from the bytes before it. A block or
+transaction longer than that is malformed, even when its first bytes name a
+newer protocol.
+
 A version 7 transaction adds facts that earlier versions lack:
 
 - Post-quantum transparent outputs follow the script outputs in one output

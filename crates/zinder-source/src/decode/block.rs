@@ -21,7 +21,7 @@ use zinder_core::{
 
 use super::{
     DecodeError, DecodedTransaction,
-    transaction::{LibraryTransaction, read_library_transaction},
+    transaction::{LibraryTransaction, read_library_transaction, within_block_byte_limit},
 };
 
 /// One block the decoder accepted, with each transaction and the bytes it
@@ -189,7 +189,8 @@ impl DecodedBlockHeader {
 /// [`DecodeError::TransactionMerkleRootMismatch`] or
 /// [`DecodeError::DuplicateTransactionId`] when the transactions do not match
 /// the header, and the variant that names the failure when the bytes do not
-/// decode.
+/// decode. The refusal of bytes longer than `MAX_BLOCK_BYTES` never names a
+/// newer protocol.
 pub fn decode_block(raw_block_bytes: &[u8]) -> Result<DecodedBlock, DecodeError> {
     let block = decode_block_without_merkle_check(raw_block_bytes)?;
     verify_transaction_merkle_root(&block.header.header, &block.transactions)?;
@@ -206,7 +207,9 @@ pub fn decode_block(raw_block_bytes: &[u8]) -> Result<DecodedBlock, DecodeError>
 /// # Errors
 ///
 /// Returns [`DecodeError::TrailingBytes`] when bytes follow the block, and
-/// the variant that names the failure when the bytes do not decode.
+/// the variant that names the failure when the bytes do not decode. The
+/// refusal of bytes longer than `MAX_BLOCK_BYTES` never names a newer
+/// protocol.
 pub fn decode_block_without_merkle_check(
     raw_block_bytes: &[u8],
 ) -> Result<DecodedBlock, DecodeError> {
@@ -305,9 +308,7 @@ fn parse_block(raw_block_bytes: &[u8]) -> Result<ParsedBlock, DecodeError> {
     // A refused transaction is classified from the bytes the limited reader
     // can reach, so one cut off by the block byte limit is malformed whatever
     // the bytes past the limit name.
-    let readable_bytes = raw_block_bytes
-        .get(..usize::try_from(MAX_BLOCK_BYTES).unwrap_or(usize::MAX))
-        .unwrap_or(raw_block_bytes);
+    let readable_bytes = within_block_byte_limit(raw_block_bytes);
     let remaining_at_first_transaction = reader.limit();
     let first_transaction_offset = bytes_consumed(&reader);
     let mut transactions = Vec::new();
@@ -319,7 +320,8 @@ fn parse_block(raw_block_bytes: &[u8]) -> Result<ParsedBlock, DecodeError> {
         let transaction = read_library_transaction(
             &mut reader,
             readable_bytes.get(transaction_offset..).unwrap_or_default(),
-        )?;
+        )
+        .map_err(|error| error.for_input_of_length(source_byte_count))?;
         let transaction_size =
             usize::try_from(remaining_before_transaction - reader.limit()).unwrap_or(usize::MAX);
         if let LibraryTransaction::Zebra(zebra_transaction) = &transaction {

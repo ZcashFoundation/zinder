@@ -16,7 +16,7 @@ use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracl
 use super::{Backend, ZakuraTransaction, backend_for};
 use crate::decode::{
     DecodeError, DecodedTransaction, NewerProtocol, decode_block, decode_transaction,
-    transaction_merkle_root,
+    decode_transaction_prefix, transaction_merkle_root,
 };
 
 /// One fixture transaction decoded from its block, with the node's answer.
@@ -925,6 +925,104 @@ fn a_block_transaction_past_the_byte_limit_is_malformed_whatever_it_names()
         decode_block(&past_limit),
         Err(DecodeError::Malformed { .. })
     ));
+    Ok(())
+}
+
+/// A standalone version 7 transaction that runs past the block byte limit
+/// is malformed, even when it names a bundle this build does not decode.
+#[test]
+fn a_standalone_transaction_past_the_byte_limit_is_malformed_whatever_it_names()
+-> Result<(), Box<dyn Error>> {
+    let max_block_bytes = usize::try_from(zebra_chain::block::MAX_BLOCK_BYTES)?;
+    let naming_bundle_7 = |output_script_len| {
+        let coinbase = zero_subsidy_coinbase(116, 116, output_script_len)?;
+        rewritten_envelope(&coinbase, |_, _, effects| {
+            effects.push(BundleData {
+                bundle: BundleId::new(BundleType::new(7), BundleVariant::V0),
+                data: Vec::new(),
+            });
+        })
+    };
+    let probe = naming_bundle_7(max_block_bytes - 100_000)?;
+    let script_len = max_block_bytes - 100_000 + (max_block_bytes - probe.len());
+    let at_limit = naming_bundle_7(script_len)?;
+    assert_eq!(at_limit.len(), max_block_bytes);
+    for refusal in [
+        decode_transaction(&at_limit),
+        decode_transaction_prefix(&at_limit),
+    ] {
+        assert!(
+            matches!(
+                refusal,
+                Err(DecodeError::UnsupportedBundleType { bundle_type: 7, .. })
+            ),
+            "{refusal:?}"
+        );
+    }
+
+    let past_limit = naming_bundle_7(script_len + 1)?;
+    assert_eq!(past_limit.len(), max_block_bytes + 1);
+    for refusal in [
+        decode_transaction(&past_limit),
+        decode_transaction_prefix(&past_limit),
+    ] {
+        assert!(
+            matches!(refusal, Err(DecodeError::Malformed { .. })),
+            "{refusal:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A whole transaction or block longer than the block byte limit is
+/// malformed, even when a header within the limit names a newer format.
+#[test]
+fn an_input_past_the_byte_limit_never_names_a_newer_protocol() -> Result<(), Box<dyn Error>> {
+    let max_block_bytes = usize::try_from(zebra_chain::block::MAX_BLOCK_BYTES)?;
+    let mut newer_format = version_7_transaction_without_post_quantum_parts()?;
+    newer_format
+        .get_mut(4..8)
+        .ok_or("transaction is shorter than its header")?
+        .copy_from_slice(&0x8787_A320_u32.to_le_bytes());
+    let padded = |byte_count: usize| {
+        let mut bytes = newer_format.clone();
+        bytes.resize(byte_count, 0);
+        bytes
+    };
+    let names_newer_protocol =
+        |refusal: Result<(), DecodeError>| refusal.err().and_then(|error| error.newer_protocol());
+    let newer_version = Some(NewerProtocol::TransactionVersion {
+        version: 7,
+        version_group_id: 0x8787_A320,
+    });
+
+    assert_eq!(
+        names_newer_protocol(decode_transaction(&padded(max_block_bytes)).map(|_| ())),
+        newer_version
+    );
+    let past_limit = decode_transaction(&padded(max_block_bytes + 1));
+    assert!(
+        matches!(past_limit, Err(DecodeError::Malformed { .. })),
+        "{past_limit:?}"
+    );
+
+    let block_overhead =
+        block_of_one_uncommitted_transaction(116, &newer_format)?.len() - newer_format.len();
+    let block_at_limit =
+        block_of_one_uncommitted_transaction(116, &padded(max_block_bytes - block_overhead))?;
+    assert_eq!(block_at_limit.len(), max_block_bytes);
+    assert_eq!(
+        names_newer_protocol(decode_block(&block_at_limit).map(|_| ())),
+        newer_version
+    );
+    let block_past_limit =
+        block_of_one_uncommitted_transaction(116, &padded(max_block_bytes - block_overhead + 1))?;
+    assert_eq!(block_past_limit.len(), max_block_bytes + 1);
+    let refusal = decode_block(&block_past_limit).map(|_| ());
+    assert!(
+        matches!(refusal, Err(DecodeError::Malformed { .. })),
+        "{refusal:?}"
+    );
     Ok(())
 }
 

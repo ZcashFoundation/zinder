@@ -5,6 +5,7 @@ use std::io::Cursor;
 use thiserror::Error;
 use zcash_primitives::transaction::TxVersion as LibrustzcashTransactionVersion;
 use zcash_protocol::consensus::BranchId as LibrustzcashBranchId;
+use zebra_chain::block::MAX_BLOCK_BYTES;
 use zinder_core::{
     TransactionId,
     wire::{
@@ -249,6 +250,33 @@ impl DecodeError {
             | Self::TransactionMerkleRootMismatch { .. }
             | Self::DuplicateTransactionId { .. }
             | Self::ComponentIndexOverflow { .. } => None,
+        }
+    }
+
+    /// Returns the refusal of a whole input `input_byte_count` bytes long,
+    /// which is malformed bytes when the input is longer than
+    /// `MAX_BLOCK_BYTES`.
+    ///
+    /// No block holds such an input, so a newer protocol its first bytes seem
+    /// to name cannot explain it. The refusal keeps the library's reason.
+    pub(super) fn for_input_of_length(self, input_byte_count: usize) -> Self {
+        let within_limit =
+            u64::try_from(input_byte_count).is_ok_and(|byte_count| byte_count <= MAX_BLOCK_BYTES);
+        if within_limit || self.newer_protocol().is_none() {
+            return self;
+        }
+        match self {
+            Self::UnsupportedTransactionFormat { reason, .. }
+            | Self::UnknownConsensusBranch { reason, .. }
+            | Self::UnsupportedBundleType { reason, .. }
+            | Self::UnsupportedBundleVariant { reason, .. }
+            | Self::UnsupportedPostQuantumScheme { reason, .. } => Self::Malformed { reason },
+            error @ (Self::Malformed { .. }
+            | Self::TrailingBytes { .. }
+            | Self::MissingCoinbase
+            | Self::TransactionMerkleRootMismatch { .. }
+            | Self::DuplicateTransactionId { .. }
+            | Self::ComponentIndexOverflow { .. }) => error,
         }
     }
 

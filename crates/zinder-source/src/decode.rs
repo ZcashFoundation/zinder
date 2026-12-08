@@ -24,7 +24,9 @@
 //! decoded transaction reports.
 //!
 //! Both backends apply the same checks. A transaction is read no further than
-//! `MAX_BLOCK_BYTES`; only a coinbase transaction may spend the null
+//! `MAX_BLOCK_BYTES`, and a refusal is classified from those bytes alone, so
+//! a block or transaction longer than that is malformed whatever its first
+//! bytes name; only a coinbase transaction may spend the null
 //! outpoint, and its input script must encode a block height; and a version
 //! 7 transaction must pass the ZIP 248 rules it decides by itself, such as
 //! the sign of its fee and the balance of its value pool deltas.

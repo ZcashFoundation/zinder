@@ -148,9 +148,9 @@ pub(super) fn admits_transaction_version(branch_id: u32, version: u32) -> bool {
 /// Decodes the transaction `reader` yields with the Zakura library.
 ///
 /// `transaction_bytes` starts with the same transaction and classifies a
-/// refusal. Like `zebra-chain`'s parser, the read stops at `MAX_BLOCK_BYTES`,
-/// and a transaction that breaks a rule it can decide alone is refused:
-/// [`check_transaction_rules`] lists them.
+/// refusal. Like `zebra-chain`'s parser, every read of either stops at
+/// `MAX_BLOCK_BYTES`, and a transaction that breaks a rule it can decide
+/// alone is refused: [`check_transaction_rules`] lists them.
 pub(super) fn read_transaction(
     reader: impl Read,
     transaction_bytes: &[u8],
@@ -199,14 +199,15 @@ fn check_transaction_rules(transaction: &ZakuraTransaction) -> Result<(), Decode
 /// parsed again as a bare ZIP 248 envelope, which keeps every bundle opaque,
 /// so a bundle type or variant this build does not decode, or a post-quantum
 /// output format and scheme pair it does not define, is named rather than
-/// reported as malformed bytes.
+/// reported as malformed bytes. The envelope parser has no size limit of its
+/// own, so an envelope longer than `MAX_BLOCK_BYTES` is malformed.
 fn refusal(transaction_bytes: &[u8], reason: String) -> DecodeError {
     if read_u32_le(transaction_bytes, 0) != Some(V7_HEADER)
         || read_u32_le(transaction_bytes, 4) != Some(V7_VERSION_GROUP_ID)
     {
         return DecodeError::from_transaction_refusal(transaction_bytes, reason);
     }
-    let Ok(envelope) = Envelope::read(Cursor::new(transaction_bytes)) else {
+    let Ok(envelope) = Envelope::read(Cursor::new(transaction_bytes).take(MAX_BLOCK_BYTES)) else {
         return DecodeError::Malformed { reason };
     };
     let branch_id = envelope.header().consensus_branch_id;
