@@ -131,3 +131,117 @@ async fn invalid_balance_addresses_match_wallet_status_details_over_grpc() -> Re
         result = tokio::time::timeout(std::time::Duration::from_secs(20), compare) => result?,
     }
 }
+
+/// Returns the refusal of a stream call, whether it fails at the call or at
+/// its first message.
+async fn streamed_refusal<T>(
+    call: Result<tonic::Response<tonic::Streaming<T>>, Status>,
+) -> Result<Status> {
+    match call {
+        Err(status) => Ok(status),
+        Ok(response) => response
+            .into_inner()
+            .message()
+            .await
+            .err()
+            .ok_or_else(|| eyre!("a stream accepted a post-quantum address")),
+    }
+}
+
+/// Calls every lightwalletd transparent address method with `address`.
+async fn transparent_method_refusals(
+    client: &mut CompactTxStreamerClient<Channel>,
+    address: &str,
+) -> Result<Vec<Status>> {
+    let [balance, balance_stream] = rejected_balances(client, address).await?;
+    let utxos = lightwalletd::GetAddressUtxosArg {
+        addresses: vec![address.to_owned()],
+        ..Default::default()
+    };
+    let utxo_list = client
+        .get_address_utxos(utxos.clone())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("GetAddressUtxos accepted a post-quantum address"))?;
+    let utxo_stream = streamed_refusal(client.get_address_utxos_stream(utxos).await).await?;
+    let filter = lightwalletd::TransparentAddressBlockFilter {
+        address: address.to_owned(),
+        range: Some(lightwalletd::BlockRange {
+            start: Some(lightwalletd::BlockId {
+                height: 1,
+                hash: Vec::new(),
+            }),
+            end: None,
+            pool_types: Vec::new(),
+        }),
+    };
+    let txids = streamed_refusal(client.get_taddress_txids(filter.clone()).await).await?;
+    let transactions = streamed_refusal(client.get_taddress_transactions(filter).await).await?;
+    Ok(vec![
+        balance,
+        balance_stream,
+        utxo_list,
+        utxo_stream,
+        txids,
+        transactions,
+    ])
+}
+
+/// Both compositions distinguish unsupported post-quantum receivers from
+/// invalid addresses before reading anything.
+#[tokio::test]
+async fn every_transparent_method_rejects_post_quantum_lookup_strings() -> Result<()> {
+    let chain = zinder_testkit::Nu8RegtestChain::load()?;
+    let lookup = chain
+        .post_quantum_lookup_strings()
+        .first()
+        .ok_or_else(|| eyre!("the NU8 fixture names no lookup string"))?
+        .clone();
+    let receiver =
+        zinder_core::wire::parse_post_quantum_lookup(&lookup, zinder_core::Network::ZcashRegtest)?;
+    let wrong_network = zinder_core::wire::encode_post_quantum_lookup(
+        zinder_core::Network::ZcashTestnet,
+        receiver.scheme(),
+        receiver.commitment(),
+    );
+    let malformed = format!("{lookup}!");
+    let fixture = Fixture::new([])?;
+    let (mut store, _) = super::super::transparent_wallet_serving::many_utxo_fixture(1, 1)?;
+    let wallet =
+        super::super::transparent_wallet_serving::build_wallet_serving_adapter(&mut store)?;
+    let wallet_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let wallet_url = format!("http://{}", wallet_listener.local_addr()?);
+    let wallet_server = Server::builder()
+        .add_service(wallet.into_server())
+        .serve_with_incoming(TcpListenerStream::new(wallet_listener));
+    let light_wallet_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let light_wallet_url = format!("http://{}", light_wallet_listener.local_addr()?);
+    let light_wallet_server = Server::builder()
+        .add_service(fixture.adapter.into_server())
+        .serve_with_incoming(TcpListenerStream::new(light_wallet_listener));
+
+    let refuse = async {
+        for url in [wallet_url, light_wallet_url] {
+            let mut client = CompactTxStreamerClient::connect(url.clone()).await?;
+            for (address, expected) in [
+                (lookup.as_str(), Code::Unimplemented),
+                (malformed.as_str(), Code::InvalidArgument),
+                (wrong_network.as_str(), Code::InvalidArgument),
+            ] {
+                for status in transparent_method_refusals(&mut client, address).await? {
+                    assert_eq!(status.code(), expected, "{url}: {status:?}");
+                    if expected == Code::Unimplemented {
+                        assert!(status.message().contains("post-quantum"), "{status:?}");
+                    }
+                }
+            }
+        }
+        assert!(fixture.node.requests()?.is_empty());
+        Ok(())
+    };
+    tokio::select! {
+        result = wallet_server => Err(eyre!("wallet RPC server stopped: {result:?}")),
+        result = light_wallet_server => Err(eyre!("light-wallet RPC server stopped: {result:?}")),
+        result = tokio::time::timeout(std::time::Duration::from_secs(20), refuse) => result?,
+    }
+}
