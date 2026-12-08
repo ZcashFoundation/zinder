@@ -347,8 +347,7 @@ async fn refresh_slot_once(
                 Instant::now(),
             ) {
                 publish_snapshot_into_slot(slot, &mut state, composed_readiness, snapshot);
-                let cause = publish_writer_upgrade_hold(composed_readiness, &fence, cause);
-                composed_readiness.publish_input(ReadinessInput::CanonicalCatchup, cause);
+                publish_admitted_catch_up(composed_readiness, &fence, cause);
             }
             Ok(())
         }
@@ -387,30 +386,35 @@ async fn refresh_slot_once(
     outcome
 }
 
-/// Records the writer's upgrade hold from `fence` and returns the catch-up
-/// cause for an admitted writer lease whose cause is `lease_cause`.
+/// Publishes the catch-up cause of an admitted writer lease whose cause is
+/// `lease_cause`, and records the writer's upgrade hold from `fence`, in one
+/// publication.
 ///
 /// A hold whose writer's node abandoned the visible tip at or above the
 /// undecodable upgrade leaves nothing that confirms that tip, so the cause
-/// becomes `canonical_tip_unconfirmed`, which refuses every call.
-fn publish_writer_upgrade_hold(
+/// becomes `canonical_tip_unconfirmed`, which refuses every call. Because it
+/// lands with the hold, no call passes the gate on the admitting state the
+/// hold would otherwise leave in place.
+fn publish_admitted_catch_up(
     composed_readiness: &ComposedReadiness,
     fence: &PostgresWriterFenceStatus,
     lease_cause: ReadinessCause,
-) -> ReadinessCause {
-    composed_readiness.publish_writer_upgrade_park(
-        fence
-            .upgrade_not_decodable
-            .map(PostgresWriterUpgradePark::readiness_detail),
-    );
-    if fence
+) {
+    let cause = if fence
         .upgrade_not_decodable
         .is_some_and(|park| park.tip_unconfirmed)
     {
         ReadinessCause::CanonicalTipUnconfirmed
     } else {
         lease_cause
-    }
+    };
+    composed_readiness.publish_input_and_writer_upgrade_park(
+        ReadinessInput::CanonicalCatchup,
+        cause,
+        fence
+            .upgrade_not_decodable
+            .map(PostgresWriterUpgradePark::readiness_detail),
+    );
 }
 
 async fn read_or_open_snapshot(
@@ -579,6 +583,9 @@ mod tests {
     /// The recorded hold reaches the Explorer's readiness and admits
     /// traffic, an unconfirmed tip refuses every call, and the hold leaves
     /// with the row.
+    ///
+    /// Each catch-up publishes its cause and the hold together, so the
+    /// refusal of an unconfirmed tip is visible as soon as the hold is.
     #[test]
     fn a_recorded_writer_hold_becomes_the_explorer_cause_until_the_writer_clears_it() {
         let readiness = Readiness::default();
@@ -593,6 +600,7 @@ mod tests {
         };
         let held = ReadinessCause::upgrade_not_decodable(park.readiness_detail());
 
+        composed.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
         for (recorded, expected, is_ready) in [
             (Some(park), held, true),
             (
@@ -605,15 +613,18 @@ mod tests {
             ),
             (None, ReadinessCause::Ready, true),
         ] {
-            let cause = publish_writer_upgrade_hold(
+            publish_admitted_catch_up(
                 &composed,
                 &fence_holding_at(recorded),
                 ReadinessCause::Ready,
             );
-            composed.publish_input(ReadinessInput::CanonicalCatchup, cause);
             let report = readiness.report();
             assert_eq!(report.cause, expected);
             assert_eq!(report.is_ready, is_ready);
+            assert_eq!(
+                composed.writer_upgrade_park(),
+                recorded.map(PostgresWriterUpgradePark::readiness_detail)
+            );
         }
     }
 }
