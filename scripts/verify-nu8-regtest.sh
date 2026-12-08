@@ -115,12 +115,13 @@ esac
 # Converts hex to base64 for every "rev HEX" or "raw HEX" line on standard
 # input and prints one JSON object keyed by "MODE:HEX". `rev` reverses the
 # bytes first, which turns an RPC display-order hash into the protocol byte
-# order of Zinder's byte fields.
+# order of Zinder's byte fields. An empty HEX, such as an empty
+# scriptPubKey, converts to an empty string.
 base64_map_program='
 import base64, json, sys
 converted = {}
 for line in sys.stdin:
-    mode, text = line.split()
+    mode, _, text = line.rstrip("\n").partition(" ")
     data = bytes.fromhex(text)
     converted[mode + ":" + text] = base64.b64encode(data[::-1] if mode == "rev" else data).decode()
 print(json.dumps(converted))

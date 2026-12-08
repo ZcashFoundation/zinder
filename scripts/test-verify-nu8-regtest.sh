@@ -26,7 +26,7 @@ script_base=$(sed -n 's/^port_base="${VERIFY_NU8_PORT_BASE:-\([0-9]*\)}"$/\1/p' 
 
 extract_function() {
   local body
-  body=$(sed -n "/^$1() {\$/,/^}\$/p" "$verify_script")
+  body=$(sed -n -e "/^$1() {.*}\$/p" -e "/^$1() {\$/,/^}\$/p" "$verify_script")
   [[ -n "$body" ]] || fail "verify-nu8-regtest.sh no longer defines $1"
   printf '%s\n' "$body"
 }
@@ -174,6 +174,18 @@ if (
 ) 2>/dev/null; then
   fail "rpc reported success when the node did not answer"
 fi
+
+# An empty scriptPubKey reaches base64_map as "raw" with an empty payload,
+# which converts to an empty string beside the other conversions.
+base64_map_program=$(sed -n "/^base64_map_program='\$/,/^'\$/p" "$verify_script")
+[[ -n "$base64_map_program" ]] || fail "verify-nu8-regtest.sh no longer defines base64_map_program"
+converted=$(
+  eval "$base64_map_program"
+  eval "$(extract_function base64_map)"
+  printf 'raw \nraw 00ff\nrev 0102\n' | base64_map
+) || fail "base64_map failed on an empty raw payload"
+jq -e '. == {"raw:": "", "raw:00ff": "AP8=", "rev:0102": "AgE="}' <<<"$converted" >/dev/null \
+  || fail "base64_map converted an empty raw payload to: $converted"
 
 # A node chain read that fails is not a chain without version 7 blocks.
 if (
