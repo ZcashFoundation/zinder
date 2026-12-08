@@ -1,0 +1,7 @@
+kind: fixed
+body: A PostgreSQL `zinder index` writer no longer exits when its node returns from an outage longer than 30 seconds. Ingest keeps renewing its mempool lease while the node is unavailable and resumes following when the node returns.
+time: 2026-12-08T08:50:14.425708939Z
+custom:
+    Bump: patch
+    PR: "1050"
+    Upgrade: compatible
