@@ -186,12 +186,17 @@ async fn postgres_follower_keeps_its_lease_through_a_slow_node_request() -> eyre
     let follower = SlowNodeFollower::start("slow_request").await?;
     let mut writer = follower.open_writer().await?;
     let lease_term = writer.lease_term();
-    tokio::time::timeout(
-        SlowNodeFollower::RUN_DEADLINE,
-        Box::pin(follower.follow(&mut writer)),
-    )
+    let answer_late = async {
+        follower.checkpoint_read.arrived().await;
+        tokio::time::sleep(SlowNodeFollower::SLOW_REQUEST).await;
+        follower.checkpoint_read.answer();
+    };
+    let (follow_outcome, ()) = tokio::time::timeout(SlowNodeFollower::RUN_DEADLINE, async {
+        tokio::join!(Box::pin(follower.follow(&mut writer)), answer_late)
+    })
     .await
-    .map_err(|_| eyre::eyre!("the writer did not commit the block the node held"))??;
+    .map_err(|_| eyre::eyre!("the writer did not commit the block the node held"))?;
+    follow_outcome?;
     assert_eq!(writer.event_fence().visible_tip(), follower.next_tip);
     // A renewal succeeds only for the same owner and term on a live lease.
     writer.renew_lease().await?;
@@ -201,7 +206,7 @@ async fn postgres_follower_keeps_its_lease_through_a_slow_node_request() -> eyre
 }
 
 /// A writer whose lease is taken while the node holds a request stops with
-/// the lost fence and commits nothing.
+/// the lost fence before the node answers, and commits nothing.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_follower_stops_when_its_lease_is_taken_mid_request() -> eyre::Result<()> {
@@ -209,22 +214,19 @@ async fn postgres_follower_stops_when_its_lease_is_taken_mid_request() -> eyre::
     let mut writer = follower.open_writer().await?;
     let lease_term = writer.lease_term();
     let take_lease = async {
-        while follower
-            .fixture
-            .server
-            .requests_for("z_gettreestate")?
-            .is_empty()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        follower.checkpoint_read.arrived().await;
         // Reopening under the same owner takes the lease with a new term.
         follower.open_writer().await
     };
-    let (follow_outcome, successor) = tokio::time::timeout(SlowNodeFollower::RUN_DEADLINE, async {
+    // The node answers only after the run, and the read cannot time out
+    // within it, so the writer can stop only by renewing during the read.
+    let joined = tokio::time::timeout(SlowNodeFollower::RUN_DEADLINE, async {
         tokio::join!(Box::pin(follower.follow(&mut writer)), take_lease)
     })
-    .await
-    .map_err(|_| eyre::eyre!("the writer kept following after its lease was taken"))?;
+    .await;
+    follower.checkpoint_read.answer();
+    let (follow_outcome, successor) = joined
+        .map_err(|_| eyre::eyre!("the writer kept following while the node held its request"))?;
     let successor = successor?;
     assert!(successor.lease_term() > lease_term);
     assert!(
@@ -242,21 +244,23 @@ async fn postgres_follower_stops_when_its_lease_is_taken_mid_request() -> eyre::
 
 /// A store at the second block of [`rewind_test_chain`] and a slow node.
 ///
-/// The node reports the next block and answers each checkpoint read only
-/// after [`Self::SLOW_REQUEST`], which is longer than the writer's lease.
-/// Every network upgrade activates above these blocks, so their empty
-/// checkpoints are valid and the next block can commit.
+/// The node reports the next block and holds each checkpoint read until the
+/// test answers it. Every network upgrade activates above these blocks, so
+/// their empty checkpoints are valid and the next block can commit.
 struct SlowNodeFollower {
     fixture: PostgresIngestFixture,
     config: zinder_postgres::PostgresWriterConfig,
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: Arc<zinder_core::NetworkUpgradeActivations>,
     next_tip: zinder_core::BlockId,
+    checkpoint_read: HeldReply,
 }
 
 impl SlowNodeFollower {
+    /// Longer than [`SHORT_WRITER_LEASE`].
     const SLOW_REQUEST: Duration = Duration::from_secs(5);
-    const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+    /// Longer than [`Self::RUN_DEADLINE`], so no read times out in a test.
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
     const RUN_DEADLINE: Duration = Duration::from_secs(20);
 
     async fn start(label: &str) -> eyre::Result<Self> {
@@ -279,11 +283,14 @@ impl SlowNodeFollower {
             "orchard": empty,
             "ironwood": empty,
         });
+        let checkpoint_read = HeldReply::default();
+        let held = checkpoint_read.clone();
         let server = JsonRpcTestServer::start([
             tip_stub(next_tip),
             block_stub(&next.zcash_serialize_to_vec()?),
             method("z_gettreestate").reply_with(move |_| {
-                RpcReply::delayed(Self::SLOW_REQUEST, RpcReply::result(checkpoint.clone()))
+                held.hold();
+                RpcReply::result(checkpoint.clone())
             }),
         ])?;
         let mut fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
@@ -325,6 +332,7 @@ impl SlowNodeFollower {
             reorg,
             activations,
             next_tip,
+            checkpoint_read,
         })
     }
 
@@ -380,6 +388,39 @@ impl SlowNodeFollower {
             visible_tip_height,
         )
         .await
+    }
+}
+
+/// A stub node reply that waits until the test answers it.
+#[derive(Clone, Default)]
+struct HeldReply(Arc<HeldReplyState>);
+
+#[derive(Default)]
+struct HeldReplyState {
+    arrived: tokio::sync::Notify,
+    answered: parking_lot::Mutex<bool>,
+    on_answer: parking_lot::Condvar,
+}
+
+impl HeldReply {
+    /// Blocks the stub's connection thread until [`Self::answer`].
+    fn hold(&self) {
+        self.0.arrived.notify_one();
+        let mut answered = self.0.answered.lock();
+        while !*answered {
+            self.0.on_answer.wait(&mut answered);
+        }
+    }
+
+    /// Resolves once a request is held.
+    async fn arrived(&self) {
+        self.0.arrived.notified().await;
+    }
+
+    /// Releases the held request and every later one.
+    fn answer(&self) {
+        *self.0.answered.lock() = true;
+        self.0.on_answer.notify_all();
     }
 }
 
