@@ -669,12 +669,14 @@ fn encode_lock_time(lock_time: CoreLockTime) -> WireLockTime {
 mod tests {
     use std::path::Path;
 
+    use prost::Message as _;
     use zinder_core::{
-        ArtifactSchemaVersion, BlockHash, ChainEpochId, ChainTipMetadata, Network, TransactionId,
-        TransparentInputFact, TransparentLockHash, TransparentOutPoint, TransparentSpendFact,
-        UnixTimestampMillis,
+        ArtifactSchemaVersion, BlockHash, ChainEpochId, ChainTipMetadata,
+        MAX_RAW_TRANSACTION_BYTES, Network, TransactionId, TransparentInputFact, TransparentLock,
+        TransparentLockHash, TransparentOutPoint, TransparentSpendFact, UnixTimestampMillis,
     };
     use zinder_materialized_views::{MaterializedViewCoverage, MaterializedViewStoreOptions};
+    use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
     use zinder_proto::v1::explorer::TransparentInputValueRecord;
     use zinder_store::{RocksDbResourceBudget, chain_epoch_message};
     use zinder_testkit::{Nu8RegtestChain, seed_transparent_outpoint_spends};
@@ -1206,6 +1208,73 @@ mod tests {
             let expected = (!oracle.is_coinbase).then_some(oracle.explicit_fee_zat);
             assert_eq!(paid_fees, vec![expected.flatten(); 4], "{height:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn near_block_limit_detail_with_spend_records_fits_the_response_limit() -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        // Start above the variable-width count and bundle length boundaries.
+        let sample = chain.with_extra_post_quantum_outputs(2_000)?;
+        let room = MAX_RAW_TRANSACTION_BYTES - sample.len() - 2_048;
+        let payload = chain.with_extra_post_quantum_outputs(2_000 + room / 42)?;
+        assert!(payload.len() >= MAX_RAW_TRANSACTION_BYTES - 2_090);
+        assert!(payload.len() <= MAX_RAW_TRANSACTION_BYTES - 2_048);
+        let mined_height = BlockHeight::new(112);
+        let parsed = zinder_source::parse_transaction_public_fact_set(
+            &payload,
+            Some(mined_height),
+            chain.activations(),
+        )?;
+        let transaction_id = parsed.public_facts.transaction_id;
+        let spending_height = BlockHeight::new(113);
+        let spends: Vec<_> = parsed
+            .transparent_outputs
+            .iter()
+            .filter(|output| matches!(output.lock, TransparentLock::PostQuantum { .. }))
+            .map(|output| {
+                TransparentSpendFact::new(
+                    TransparentOutPoint::new(transaction_id, output.output_index),
+                    output.output_index,
+                    spending_transaction_id(),
+                    1,
+                    spending_height,
+                    block_hash(spending_height.value()),
+                    output.value_zat,
+                    output.lock_hash(),
+                    mined_height,
+                    block_hash(mined_height.value()),
+                )
+            })
+            .collect();
+        let tempdir = tempfile::tempdir()?;
+        let store = open_spend_view_store(tempdir.path())?;
+        store.put_consumer_state(
+            TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
+            spend_view_state(120, 1, 120),
+        )?;
+        seed_transparent_outpoint_spends(&store, &spends)?;
+        let response = transaction_detail_response(
+            Some(&store),
+            chain.activations(),
+            transaction_id,
+            chain_epoch_message(chain_epoch_at(120)),
+            mined_location_of(payload, mined_height, &chain)?,
+        )?;
+
+        assert_eq!(response.post_quantum_outputs.len(), spends.len());
+        assert!(
+            response
+                .post_quantum_outputs
+                .iter()
+                .all(|output| output.spent_by.is_some())
+        );
+        let encoded_size = response.encoded_len();
+        assert!(encoded_size > 4 * 1_024 * 1_024, "{encoded_size} bytes");
+        assert!(
+            encoded_size <= MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES,
+            "{encoded_size} bytes"
+        );
         Ok(())
     }
 

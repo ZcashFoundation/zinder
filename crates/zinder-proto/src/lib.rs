@@ -38,6 +38,15 @@ pub const CONTRACT_REVISION: u32 = 18;
 /// range with `BLOCK_RANGE_TOO_LARGE`.
 pub const BOUNDED_RANGE_MAX_BLOCKS: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
 
+/// Byte limit for an encoded Explorer transaction detail, including spend records.
+///
+/// An output takes at least nine serialized transaction bytes. Its detail
+/// can add up to 256 bytes of encoding and spend coordinates besides the
+/// script itself. The remaining budget covers the raw transaction, copied
+/// scripts, and metadata.
+pub const MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES: usize =
+    32 * zinder_core::MAX_RAW_TRANSACTION_BYTES;
+
 /// Milliseconds an ingest-control caller can wait for `MempoolEvents` response
 /// headers. Unlike a gRPC deadline, this budget ends once the stream opens.
 pub const MEMPOOL_EVENTS_OPEN_TIMEOUT_MS_HEADER: &str = "x-zinder-mempool-events-open-timeout-ms";

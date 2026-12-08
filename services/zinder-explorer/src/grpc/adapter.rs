@@ -23,6 +23,7 @@ use tonic::{
 use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations, wire::encode_zinder_native_chain_name,
 };
+use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
 use zinder_proto::capabilities::{
     CapabilitySurface, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_REORG_HISTORY_V1,
     EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
@@ -383,7 +384,8 @@ impl ExplorerQueryGrpcAdapter {
             ExplorerQueryServer::new(self)
                 .accept_compressed(CompressionEncoding::Gzip)
                 .accept_compressed(CompressionEncoding::Zstd)
-                .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES),
+                .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES),
             ExplorerQueryServer::send_compressed,
         );
         InterceptedService::new(

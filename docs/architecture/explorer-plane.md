@@ -93,6 +93,11 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 
 `TransactionDetail` reads the transaction's location and raw bytes from `WalletQuery.Transaction` and parses them with the parser ingest uses.
 
+The Explorer gRPC server and the Cipherscan client use
+`zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES` as their response
+limit. Its 64,000,000 bytes are 32 times the serialized block limit, allowing
+one response to carry the raw transaction, its outputs, and their spend records.
+
 - **Inputs.** Mined inputs carry the spent outpoint and, when the fee view resolved it, the previous output's value, but never its script.
 - **Post-quantum coins.** A version 7 transaction's post-quantum inputs and outputs have no script, so `post_quantum_inputs` and `post_quantum_outputs` list them apart from the script lists. They map onto the draft lightwalletd protocol's `pqVin` and `pqVout`. A post-quantum output carries its lock (format, scheme, and commitment), and its `output_index` continues after the script outputs, so it is also the outpoint index. A post-quantum input carries its spent outpoint and, when the fee view resolved it, the spent value. Its `input_index` counts within the post-quantum inputs, and so does the `input_index` in a post-quantum output's `spent_by`. Block transactions list both parts with resolved values and no `spent_by`, and coinbase summaries list the post-quantum outputs. Displaced-block summaries and their canonical counterparts list post-quantum coinbase outputs in `post_quantum_coinbase_outputs`, with value and lock.
 - **Outputs.** Outputs carry their value and script. A mined output carries `spent_by` when a canonical transaction spent it at the response's epoch. When the spend view does not cover exactly that epoch, or no view store is attached, every `spent_by` is omitted and `freshness.unavailable` lists `transparent_outputs.spent_by` with `UNAVAILABLE_STALE`. Unknown spent state is never reported as unspent.

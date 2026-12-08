@@ -69,6 +69,7 @@ use zinder_core::{
     },
     zip317_fee_for_logical_actions_zat, zip317_marginal_fee_zat,
 };
+use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,
     EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1, EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1,
@@ -896,6 +897,7 @@ impl CipherscanRestAdapter {
 
     fn explorer_client(&self) -> ExplorerQueryClient<AuthenticatedChannel> {
         ExplorerQueryClient::new(self.explorer_channel.clone())
+            .max_decoding_message_size(MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES)
     }
 
     fn wallet_client(&self) -> WalletQueryClient<AuthenticatedChannel> {
