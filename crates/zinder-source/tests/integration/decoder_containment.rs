@@ -458,8 +458,8 @@ fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
         .ok_or_else(|| eyre!("the fixture has no workspace dependencies"))?;
     let manifest: Table = r#"
         [dependencies]
-        "zebra-chain" = "16.1.0"
-        chain = { package = "zebra-chain", version = "16.1.0" }
+        "zebra-chain" = "17.0.0"
+        chain = { package = "zebra-chain", version = "17.0.0" }
         unrelated = "1"
 
         [dependencies.zcash_primitives]
