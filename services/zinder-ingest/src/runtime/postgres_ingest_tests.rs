@@ -17,10 +17,9 @@ async fn postgres_ingest_releases_leases_on_target_completion_and_shutdown() -> 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_ingest_reopens_a_store_published_after_its_startup_probe() -> eyre::Result<()> {
-    use zebra_chain::serialization::ZcashSerialize as _;
     use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
-    let genesis = zebra_chain::block::genesis::regtest_genesis_block().zcash_serialize_to_vec()?;
+    let genesis = zinder_testkit::regtest_genesis_block_bytes()?;
     let probe_completed = Arc::new(tokio::sync::Notify::new());
     let archive_query = Arc::clone(&probe_completed);
     let (published_tx, published_rx) = std::sync::mpsc::sync_channel(1);
@@ -819,6 +818,138 @@ async fn postgres_mempool_worker_stops_when_another_writer_takes_its_lease() -> 
     drop_fixture_schema(&config.pool).await
 }
 
+/// A node transaction that fails hydration abandons the generation, as in the
+/// `rocksdb` live index.
+///
+/// Malformed bytes and a transaction ID that disagrees with the bytes each
+/// fail hydration while the snapshot loads and after it is certified. The
+/// worker withdraws certification, persists no event for the transaction, and
+/// reopens the node's mempool after the recovery backoff.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_abandons_a_generation_when_a_transaction_fails_hydration()
+-> eyre::Result<()> {
+    let mut harness = PostgresMempoolHarness::start("mempool_hydration_failure", None).await?;
+    let kept = synthetic_mempool_source_entry(1)?;
+    let malformed = zinder_source::MempoolSourceEntry {
+        transaction_id: zinder_core::TransactionId::from_bytes([0xEF; 32]),
+        raw_transaction_bytes: zinder_core::RawTransactionBytes::new(vec![0; 4]),
+        ..kept.clone()
+    };
+    let mismatched = zinder_source::MempoolSourceEntry {
+        transaction_id: zinder_core::TransactionId::from_bytes([0xEE; 32]),
+        ..synthetic_mempool_source_entry(2)?
+    };
+    let mut generation = 1;
+    for failing in [&malformed, &mismatched] {
+        harness.source.push_added(kept.clone())?;
+        harness.source.push_added(failing.clone())?;
+        harness.source.complete_initial_snapshot(harness.tip)?;
+        generation += 1;
+        harness.wait_for_generation(generation).await?;
+        harness.assert_certification_withdrawn().await?;
+    }
+    harness.source.push_added(kept.clone())?;
+    harness.certify_generation().await?;
+    for failing in [&malformed, &mismatched] {
+        harness.source.push_added(failing.clone())?;
+        generation += 1;
+        harness.wait_for_generation(generation).await?;
+        harness.assert_certification_withdrawn().await?;
+        harness.source.push_added(kept.clone())?;
+        harness.certify_generation().await?;
+    }
+
+    assert_eq!(
+        harness.events_after(0).await?,
+        [(
+            kept.transaction_id,
+            zinder_store::MempoolEvent::Added {
+                entry: crate::build_mempool_entry(kept.clone(), harness.epoch)?,
+            },
+        )]
+    );
+    assert_eq!(harness.live_transactions().await?, [kept.transaction_id]);
+    harness.finish().await
+}
+
+/// A pending version 7 transaction's post-quantum outputs and spends reach
+/// PostgreSQL lookups, snapshot pages, and the event log after its script
+/// ones, as in the `rocksdb` live index.
+///
+/// Block 125's transaction of the NU8 fixture spends a script coin and a
+/// post-quantum coin and creates one of each.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_serves_pending_post_quantum_outputs_and_spends() -> eyre::Result<()> {
+    let chain = zinder_testkit::Nu8RegtestChain::load()?;
+    let height = zinder_core::BlockHeight::new(125);
+    let oracle = chain
+        .oracles(height)
+        .get(1)
+        .ok_or_else(|| eyre::eyre!("the fixture transaction has no oracle"))?;
+    let mut harness = PostgresMempoolHarness::start("mempool_post_quantum", None).await?;
+    harness
+        .source
+        .push_added(zinder_source::MempoolSourceEntry {
+            transaction_id: oracle.transaction_id,
+            auth_digest: oracle.auth_digest,
+            raw_transaction_bytes: zinder_core::RawTransactionBytes::new(
+                chain.transaction_bytes(height, 1)?,
+            ),
+            observed_at_unix_millis: zinder_core::UnixTimestampMillis::new(1_750_000_000_000),
+        })?;
+    harness.certify_generation().await?;
+
+    let expected = (oracle.mempool_outputs(), oracle.mempool_spends());
+    let lookup = harness
+        .reader
+        .transaction_lookup(oracle.transaction_id)
+        .await?;
+    let zinder_postgres::PostgresMempoolTransactionLookup::Pending(looked_up) = lookup else {
+        return Err(eyre::eyre!(
+            "the lookup does not find the transaction: {lookup:?}"
+        ));
+    };
+    assert_eq!(transparent_lists(&looked_up)?, expected);
+    let page = harness
+        .reader
+        .snapshot_page(
+            None,
+            std::num::NonZeroU32::MAX,
+            zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+        )
+        .await?;
+    let [paged] = page.entries.as_slice() else {
+        return Err(eyre::eyre!(
+            "expected one snapshot entry: {:?}",
+            page.entries
+        ));
+    };
+    assert_eq!(transparent_lists(paged)?, expected);
+    let events = harness.events_after(0).await?;
+    let [(_, zinder_store::MempoolEvent::Added { entry: logged })] = events.as_slice() else {
+        return Err(eyre::eyre!("expected one addition: {events:?}"));
+    };
+    assert_eq!(transparent_lists(logged)?, expected);
+    harness.finish().await
+}
+
+fn transparent_lists(
+    entry: &zinder_core::MempoolEntry,
+) -> eyre::Result<(
+    Vec<zinder_core::TransparentMempoolOutput>,
+    Vec<zinder_core::TransparentMempoolSpend>,
+)> {
+    let decoded = entry
+        .decoded()
+        .ok_or_else(|| eyre::eyre!("the entry is opaque"))?;
+    Ok((
+        decoded.transparent_outputs().to_vec(),
+        decoded.transparent_spends().to_vec(),
+    ))
+}
+
 /// A PostgreSQL mempool worker following a scripted source at the baseline tip.
 struct PostgresMempoolHarness {
     _fixture: PostgresIngestFixture,
@@ -963,6 +1094,23 @@ impl PostgresMempoolHarness {
         .map_err(|_| eyre::eyre!("the worker never stored transaction {transaction_id:?}"))?
     }
 
+    /// Checks that neither the worker nor the store certifies a mempool.
+    async fn assert_certification_withdrawn(&self) -> eyre::Result<()> {
+        assert_eq!(self.ready_gate.certified_source_tip(), None);
+        let read = self
+            .reader
+            .events_after(None, std::num::NonZeroU32::MIN)
+            .await;
+        assert!(
+            matches!(
+                read,
+                Err(zinder_postgres::PostgresStoreError::MempoolTipCertificationPending)
+            ),
+            "{read:?}"
+        );
+        Ok(())
+    }
+
     async fn latest_sequence(&self) -> eyre::Result<u64> {
         Ok(self
             .reader
@@ -1060,6 +1208,17 @@ impl PostgresIngestFixture {
         activations: Arc<zinder_core::NetworkUpgradeActivations>,
         readiness: &ComposedReadiness,
     ) -> eyre::Result<()> {
+        self.run_with(&self.nodes, activations, (readiness, &self.cancel))
+            .await
+    }
+
+    /// Runs the writer against `nodes` rather than the fixture's own node.
+    async fn run_with(
+        &self,
+        nodes: &zinder_source::NodeSet<super::IngestNodeEndpoint>,
+        activations: Arc<zinder_core::NetworkUpgradeActivations>,
+        (readiness, cancel): (&ComposedReadiness, &CancellationToken),
+    ) -> eyre::Result<()> {
         use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
 
         let mut writer_config =
@@ -1070,11 +1229,11 @@ impl PostgresIngestFixture {
             .clone_from(&self.node_failover);
         let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
             command_config: &self.command_config,
-            nodes: &self.nodes,
+            nodes,
             activations,
             writer_config,
             readiness,
-            cancel: &self.cancel,
+            cancel,
             endpoint_monitor: None,
         }))
         .await;
@@ -1136,15 +1295,21 @@ fn postgres_ingest_fixture(
         },
         env,
     )?;
-    let (nodes, _) = zinder_source::NodeSet::new(json_rpc_endpoint(&server)?, []);
     Ok(PostgresIngestFixture {
         command_config: config,
-        nodes,
+        nodes: json_rpc_nodes(&server)?,
         node_failover: None,
         cancel,
         _temporary: temporary,
         server,
     })
+}
+
+fn json_rpc_nodes(
+    server: &zinder_testkit::JsonRpcTestServer,
+) -> eyre::Result<zinder_source::NodeSet<super::IngestNodeEndpoint>> {
+    let (nodes, _) = zinder_source::NodeSet::new(json_rpc_endpoint(server)?, []);
+    Ok(nodes)
 }
 
 fn json_rpc_endpoint(
@@ -1189,9 +1354,25 @@ async fn publish_postgres_ingest_test_baseline(
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: &zinder_core::NetworkUpgradeActivations,
 ) -> eyre::Result<()> {
-    use zinder_core::{BlockHash, BlockHeight, BlockId};
+    publish_postgres_ingest_test_baseline_at(
+        config,
+        reorg,
+        activations,
+        zinder_core::BlockHash::from_bytes([1; 32]),
+    )
+    .await
+}
 
-    let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
+/// Publishes a one-block baseline whose tip at height 1 has `tip_hash`.
+async fn publish_postgres_ingest_test_baseline_at(
+    config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    tip_hash: zinder_core::BlockHash,
+) -> eyre::Result<()> {
+    use zinder_core::{BlockHeight, BlockId};
+
+    let tip = BlockId::new(BlockHeight::new(1), tip_hash);
     publish_postgres_ingest_test_chain(config, reorg, activations, &[tip], tip).await
 }
 
