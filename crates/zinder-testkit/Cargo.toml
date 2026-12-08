@@ -36,7 +36,6 @@ tonic-health.workspace = true
 tonic-reflection.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-zakura_primitives = { workspace = true, features = ["std"] }
 zcash_address = { workspace = true, features = ["std"] }
 zcash_primitives = { workspace = true, features = ["circuits", "transparent-inputs", "std", "test-dependencies"] }
 zcash_protocol = { workspace = true, features = ["local-consensus", "std"] }

@@ -14,12 +14,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    io::Cursor,
+    ops::Range,
 };
 
 use eyre::{Result, eyre};
 use serde_json::Value;
-use zakura_primitives::transaction::v7::{BundleId, Envelope};
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, BlockId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ConsensusBranchId, LockboxDeposit, Network,
@@ -500,17 +499,20 @@ impl Nu8RegtestChain {
     pub fn with_extra_post_quantum_outputs(&self, extra_outputs: usize) -> Result<Vec<u8>> {
         let (height, index, _) = self.first_post_quantum_output()?;
         let transaction = self.transaction_bytes(height, index)?;
-        let (header, deltas, mut effects, auths) =
-            Envelope::read(Cursor::new(&transaction))?.into_parts();
-        let transparent = effects
-            .iter_mut()
-            .find(|bundle| bundle.bundle == BundleId::TRANSPARENT)
-            .ok_or_else(|| eyre!("the transaction has no transparent bundle"))?;
-        transparent.data = with_appended_post_quantum_outputs(&transparent.data, extra_outputs)?;
-        let mut rewritten = Vec::new();
-        Envelope::new(header, deltas, effects, auths)
-            .map_err(|error| eyre!("the rewritten envelope is invalid: {error}"))?
-            .write(&mut rewritten)?;
+        let (length_start, payload) = transparent_effects(&transaction)?;
+        let effects = with_appended_post_quantum_outputs(
+            transaction
+                .get(payload.clone())
+                .ok_or_else(|| eyre!("the transparent bundle ends past its transaction"))?,
+            extra_outputs,
+        )?;
+        let mut rewritten = transaction
+            .get(..length_start)
+            .ok_or_else(|| eyre!("the transparent bundle starts past its transaction"))?
+            .to_vec();
+        rewritten.extend(encode_compact_size(u64::try_from(effects.len())?));
+        rewritten.extend(effects);
+        rewritten.extend_from_slice(transaction.get(payload.end..).unwrap_or_default());
         Ok(rewritten)
     }
 
@@ -889,6 +891,40 @@ fn unsigned(object: &Value, name: &str) -> Result<u64> {
     field(object, name)?
         .as_u64()
         .ok_or_else(|| eyre!("the NU8 fixture field {name} is not an unsigned integer"))
+}
+
+/// Where the transparent effecting data of a version 7 transaction lies: the
+/// offset of its `compactSize` length, and the range of its bytes.
+///
+/// A version 7 transaction has a 16-byte header, then three lists, each after a
+/// `compactSize` count. Value pool deltas are a bundle ID and 8 bytes each.
+/// Effect bundles, then auth bundles, are a bundle ID and a
+/// `compactSize`-prefixed payload each. A bundle ID is a `compactSize` type and
+/// variant, and the transparent bundle is type 0, variant 0.
+///
+/// This walks the layout without the Zakura packages, which only the decode
+/// module may use.
+fn transparent_effects(transaction: &[u8]) -> Result<(usize, Range<usize>)> {
+    const HEADER_BYTES: usize = 16;
+    const VALUE_POOL_DELTA_BYTES: usize = 8;
+    let mut position = HEADER_BYTES;
+    for _ in 0..compact_size_at(transaction, &mut position)? {
+        compact_size_at(transaction, &mut position)?;
+        compact_size_at(transaction, &mut position)?;
+        position += VALUE_POOL_DELTA_BYTES;
+    }
+    for _ in 0..compact_size_at(transaction, &mut position)? {
+        let bundle_type = compact_size_at(transaction, &mut position)?;
+        let variant = compact_size_at(transaction, &mut position)?;
+        let length_start = position;
+        let length = usize::try_from(compact_size_at(transaction, &mut position)?)?;
+        let payload = position..position + length;
+        if (bundle_type, variant) == (0, 0) {
+            return Ok((length_start, payload));
+        }
+        position = payload.end;
+    }
+    Err(eyre!("the transaction has no transparent effects"))
 }
 
 /// Appends `extra_outputs` copies of the last post-quantum output, with no
