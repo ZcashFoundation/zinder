@@ -1281,6 +1281,14 @@ fee_definitions='
   def compact_fee: if . != null and . < 4294967296 then . else null end;
 '
 
+# `by_id(f)` indexes the entries an answer lists by the ID that F reads. An ID
+# the answer lists more than once maps to {listed: N} instead of one of its
+# entries, so a check reports the repeat instead of comparing the last copy.
+listing_definitions='
+  def by_id(f): group_by(f) | map({key: (.[0] | f),
+    value: (if length == 1 then .[0] else {listed: length} end)}) | from_entries;
+'
+
 # E7 (mined): the node reports a fee bundle for each non-coinbase version 7
 # transaction, and its fee equals the negated bundle delta at every mined fee
 # surface, within the range a compact surface can serve. Both compact surfaces
@@ -1293,18 +1301,22 @@ check_e7_mined() {
   lines=$(compared "mined version 7 fees" jq -rn --slurpfile txs "$work/v7-transactions.jsonl" \
     --slurpfile reads "$work/transaction-reads.json" --slurpfile native "$work/native-compact.jsonl" \
     --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
-    "$fee_definitions"'
-    INDEX($native[]; .txid_b64) as $n | INDEX($lwd[]; .txid_b64) as $l | $reads[0] as $r
+    "$fee_definitions$listing_definitions"'
+    ($native | by_id(.txid_b64)) as $n | ($lwd | by_id(.txid_b64)) as $l | $reads[0] as $r
     | $txs[] | select(.version == 7 and .index > 0)
     | (if .fee_delta == null then null else -.fee_delta end) as $fee | ($fee | compact_fee) as $compact_fee
     | (if $fee == null then "\(.txid): the node reports no fee bundle for it" else empty end),
       (if $n[.txid_b64] == null then
          (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
+       elif $n[.txid_b64].listed then
+         "\(.txid): WalletQuery.CompactBlocksInRange lists it \($n[.txid_b64].listed) times"
        elif ($n[.txid_b64].fee | zat) != $compact_fee then
          "\(.txid): WalletQuery.CompactBlocksInRange fee_zat \($n[.txid_b64].fee), node fee \($fee)"
        else empty end),
       (if $l[.txid_b64] == null then
          (if .compact > 0 then "\(.txid): CompactTxStreamer.GetBlockRange omits it" else empty end)
+       elif $l[.txid_b64].listed then
+         "\(.txid): CompactTxStreamer.GetBlockRange lists it \($l[.txid_b64].listed) times"
        elif ($l[.txid_b64].fee // 0) != ($compact_fee // 0) then
          "\(.txid): CompactTxStreamer.GetBlockRange fee \($l[.txid_b64].fee), node fee \($fee)"
        else empty end),
@@ -1320,18 +1332,25 @@ check_e7_mined() {
 # E11 (compact half): CompactTxStreamer and WalletQuery compact blocks list
 # exactly the node's script inputs and outputs, never a post-quantum coin, and
 # serve Ironwood actions in the same transactions. They list a transaction only
-# when it has compact parts. The absent post-quantum parts are a documented gap.
+# when it has compact parts, once, and no transaction the node did not mine.
+# The absent post-quantum parts are a documented gap.
 check_e11() {
   local lines total both
   total=$(jq -s --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] | length * 5' "$snapshot")
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "mined compact blocks" jq -rn --slurpfile node "$snapshot" \
     --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
-    --slurpfile native "$work/native-compact.jsonl" --argjson a "$activation" '
-    INDEX($lwd[]; .txid_b64) as $l | INDEX($native[]; .txid_b64) as $n
-    | $node[] | select(.height >= $a) | .txs[] | ($l[.txid_b64] // null) as $z | ($n[.txid_b64] // null) as $w
+    --slurpfile native "$work/native-compact.jsonl" --argjson a "$activation" "$listing_definitions"'
+    ($lwd | by_id(.txid_b64)) as $l | ($native | by_id(.txid_b64)) as $n
+    | [$node[] | select(.height >= $a) | .txs[]] as $txs | INDEX($txs[]; .txid_b64) as $mined
+    | (["CompactTxStreamer.GetBlockRange", $l], ["WalletQuery.CompactBlocksInRange", $n]
+       | .[0] as $surface | .[1] | keys[] | select($mined[.] == null)
+       | "\($surface) lists transaction \(.) (base64), which the node did not mine from height \($a)"),
+    ($txs[] | ($l[.txid_b64] // null) as $z | ($n[.txid_b64] // null) as $w
     | if $z == null then
         (if .compact > 0 then "\(.txid): CompactTxStreamer.GetBlockRange omits it" else empty end)
+      elif $z.listed then
+        "\(.txid): CompactTxStreamer.GetBlockRange lists it \($z.listed) times"
       elif .compact == 0 then
         "\(.txid): CompactTxStreamer.GetBlockRange lists it without compact parts"
       else
@@ -1347,6 +1366,8 @@ check_e11() {
       end,
       if $w == null then
         (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
+      elif $w.listed then
+        "\(.txid): WalletQuery.CompactBlocksInRange lists it \($w.listed) times"
       elif .compact == 0 then
         "\(.txid): WalletQuery.CompactBlocksInRange lists it without compact parts"
       else
@@ -1356,7 +1377,7 @@ check_e11() {
         (if $w.ironwood != .ironwood then
            "\(.txid): WalletQuery compact data has \($w.ironwood) Ironwood actions, node \(.ironwood)"
          else empty end)
-      end')
+      end)')
   tally E11 "$total" "$lines"
   both=$(jq -s --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]
     | select((.pqvin | length) + (.pqvout | length) > 0 and .ironwood > 0)] | length' "$snapshot")
@@ -1456,7 +1477,8 @@ wait_for_mempool() {
 
 # Compares the mempool surfaces with the node for each resubmitted version 7
 # transaction, including the fee it states, which every mempool fee surface
-# now serves. MEMPOOL_FILE holds the node's `getrawmempool true` answer.
+# now serves. Each surface must list a pending transaction once, and only one
+# the node holds. MEMPOOL_FILE holds the node's `getrawmempool true` answer.
 check_mempool_surfaces() {
   local mempool=$1 lines total listed
   if ! read_mempool_surfaces "$work/mempool"; then
@@ -1472,13 +1494,28 @@ check_mempool_surfaces() {
     --slurpfile activity "$work/mempool-activity.json" --slurpfile lwd "$work/mempool-lightwalletd.json"
     --slurpfile reads "$work/mempool-reads.json")
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
-  local prelude="$fee_definitions"'
-    INDEX($snap[0].entries[]; .transactionId) as $s | INDEX($activity[0].entries[]; .transactionId) as $e
-    | INDEX($lwd[0][]; .txid) as $l | $reads[0] as $r | $txs[] | select(.version == 7)'
-  # E8: served decoded, with the node's bytes, from every mempool surface.
+  local prelude="$fee_definitions$listing_definitions"'
+    ($snap[0].entries | by_id(.transactionId)) as $s | ($activity[0].entries | by_id(.transactionId)) as $e
+    | ($lwd[0] | by_id(.txid)) as $l | $reads[0] as $r | $txs[] | select(.version == 7)'
+  # E8: each surface lists a pending transaction once, and only one the node
+  # holds. GetMempoolTx names a transaction by its byte-order ID, which this
+  # script maps to the node's ID only for the resubmitted transactions.
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
-  lines=$(compared "pending version 7 transactions" jq -rn "${inputs[@]}" "$prelude"'
+  lines=$(compared "pending transaction listings" jq -rn "${inputs[@]}" --slurpfile mempool "$mempool" '
+    ($mempool[0] | keys) as $pending | INDEX($txs[]; .txid_b64) as $by_b64
+    | (["WalletQuery.MempoolSnapshot", [$snap[0].entries[].transactionId]],
+       ["ExplorerQuery.MempoolActivity", [$activity[0].entries[].transactionId]],
+       ["CompactTxStreamer.GetMempoolTx", [$lwd[0][].txid | $by_b64[.].txid // "transaction \(.) (base64)"]])
+    | .[0] as $surface | .[1] | group_by(.)[]
+    | if (.[0] | IN($pending[]) | not) then "\($surface) lists \(.[0]), which the node mempool does not hold"
+      elif length > 1 then "\(.[0]): \($surface) lists it \(length) times"
+      else empty end')
+  # E8: served decoded, with the node's bytes, from every mempool surface. The
+  # listing check above reports a transaction a surface lists more than once.
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines+=${lines:+$'\n'}$(compared "pending version 7 transactions" jq -rn "${inputs[@]}" "$prelude"'
     | (if $s[.txid] == null then "\(.txid): WalletQuery.MempoolSnapshot does not list it"
+       elif $s[.txid].listed then empty
        elif $s[.txid].compactTransactionData == null then "\(.txid): WalletQuery.MempoolSnapshot entry is opaque"
        elif $s[.txid].rawTransactionBytes != .hex_b64 then "\(.txid): WalletQuery.MempoolSnapshot bytes differ from the node"
        else empty end),
@@ -1488,6 +1525,7 @@ check_mempool_surfaces() {
          "\(.txid): WalletQuery.Transaction mempool entry is opaque"
        else empty end),
       (if $e[.txid] == null then "\(.txid): ExplorerQuery.MempoolActivity does not list it"
+       elif $e[.txid].listed then empty
        elif $e[.txid].version.kind != "TRANSACTION_VERSION_KIND_V7" then
          "\(.txid): ExplorerQuery.MempoolActivity version \($e[.txid].version)"
        else empty end),
@@ -1507,16 +1545,19 @@ check_mempool_surfaces() {
        elif .fee_delta == null then "\(.txid): node getrawmempool fee \($fee), but the mined copy has no fee bundle"
        elif $fee != -.fee_delta then "\(.txid): node getrawmempool fee \($fee), mined fee bundle \(-.fee_delta)"
        else empty end),
-      (($e[.txid].paidFeeZat // null | zat) as $z | if $z != $fee then
-         "\(.txid): ExplorerQuery.MempoolActivity paid_fee_zat \($z), node mempool fee \($fee)" else empty end),
+      (if $e[.txid].listed then "\(.txid): ExplorerQuery.MempoolActivity lists it \($e[.txid].listed) times"
+       else ($e[.txid].paidFeeZat // null | zat) as $z | if $z != $fee then
+         "\(.txid): ExplorerQuery.MempoolActivity paid_fee_zat \($z), node mempool fee \($fee)" else empty end end),
       (($r[.txid].detail.paidFeeZat // null | zat) as $z | if $z != $fee then
          "\(.txid): ExplorerQuery.TransactionDetail paid_fee_zat \($z), node mempool fee \($fee)" else empty end),
-      (($s[.txid].compactTransactionData.feeZat // null | zat) as $z | if $z != $compact_fee then
-         "\(.txid): WalletQuery.MempoolSnapshot fee_zat \($z), node mempool fee \($fee)" else empty end),
+      (if $s[.txid].listed then "\(.txid): WalletQuery.MempoolSnapshot lists it \($s[.txid].listed) times"
+       else ($s[.txid].compactTransactionData.feeZat // null | zat) as $z | if $z != $compact_fee then
+         "\(.txid): WalletQuery.MempoolSnapshot fee_zat \($z), node mempool fee \($fee)" else empty end end),
       (($r[.txid].native.location.inMempool.compactTransactionData.feeZat // null | zat) as $z
        | if $z != $compact_fee then
            "\(.txid): WalletQuery.Transaction in_mempool fee_zat \($z), node mempool fee \($fee)" else empty end),
       (if $l[.txid_b64] == null then empty
+       elif $l[.txid_b64].listed then "\(.txid): CompactTxStreamer.GetMempoolTx lists it \($l[.txid_b64].listed) times"
        else ($l[.txid_b64].fee // 0) as $z | if $z != ($compact_fee // 0) then
          "\(.txid): CompactTxStreamer.GetMempoolTx fee \($z), node mempool fee \($fee)" else empty end end)')
   tally E7 $((total * 5 + listed)) "$lines"
@@ -1524,10 +1565,11 @@ check_mempool_surfaces() {
   # E11: the pending CompactTx carries only the script outputs.
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "pending CompactTx outputs" jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
-    | ([$l[.txid_b64].vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
-    | if $vout != [.vout[] | {value, script_b64}] then
-        "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout | length) and pqvout \(.pqvout | length)"
-      else empty end')
+    | if $l[.txid_b64].listed then "\(.txid): CompactTxStreamer.GetMempoolTx lists it \($l[.txid_b64].listed) times"
+      else ([$l[.txid_b64].vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
+      | if $vout != [.vout[] | {value, script_b64}] then
+          "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout | length) and pqvout \(.pqvout | length)"
+        else empty end end')
   tally E11 "$listed" "$lines"
 }
 
@@ -1851,14 +1893,16 @@ cipherscan_supply_definitions='
 '
 
 # The jq program that compares the Cipherscan rich-list pages ($pages) with the
-# node's balances ($node). One check per funded address, then three.
+# node's balances ($node). One check per funded address, then three. An
+# address ranked more than once fails its check.
 # shellcheck disable=SC2016 # a jq program, not a shell expansion
-compare_rich_list_program="$cipherscan_supply_definitions"'
+compare_rich_list_program="$cipherscan_supply_definitions$listing_definitions"'
   funded as $funded
   | [$pages[] | (.addresses // [])[] | {address, zat: (.balance | zat)}] as $ranked
-  | INDEX($ranked[]; .address) as $by_address
+  | ($ranked | by_id(.address)) as $by_address
   | ($funded[] | . as $f | $by_address[$f.address] as $got
      | if $got == null then "\($f.address): /api/rich-list leaves it out, node getaddressbalance \($f.balance)"
+       elif $got.listed then "\($f.address): /api/rich-list ranks it \($got.listed) times"
        elif $got.zat != $f.balance then
          "\($f.address): /api/rich-list balance \($got.zat) zat, node getaddressbalance \($f.balance)"
        else empty end),
@@ -1879,8 +1923,10 @@ compare_breakdown_program="$cipherscan_supply_definitions"'
   | ($funded | map(.balance) | add // 0) as $classified
   | (["P2PKH", "P2SH", "PostQuantum"][] as $type
       | [$funded[] | select(.type == $type)] as $want
-      | [($breakdown.addressTypes // [])[] | select(.type == $type)][0] as $got
+      | [($breakdown.addressTypes // [])[] | select(.type == $type)] as $listed | $listed[0] as $got
       | if $got == null then "/api/supply/transparent-breakdown lists no \($type) type"
+        elif ($listed | length) > 1 then
+          "/api/supply/transparent-breakdown lists the \($type) type \($listed | length) times"
         elif $got.addressCount != ($want | length) or ($got.totalBalance | zat) != ($want | map(.balance) | add // 0)
         then "/api/supply/transparent-breakdown \($type): \($got.addressCount) addresses holding \($got.totalBalance | zat) zat, node \($want | length) holding \($want | map(.balance) | add // 0)"
         else empty end),
@@ -1987,7 +2033,9 @@ check_cipherscan_supply() {
 
 # The jq program that compares the displaced-block archive ($archived) with the
 # blocks the node served ($seen) and its final chain ($final). Two checks per
-# archived block, then one for completeness and one for the capability.
+# archived block, then one for completeness and one for the capability. The
+# archive holds one entry per displacement, so a block displaced twice appears
+# twice, but never twice under one displacement event.
 # shellcheck disable=SC2016 # a jq program, not a shell expansion
 compare_displaced_program='
   def script_outputs: [.vout[] | {outputIndex: .n, valueZat: (.value | tostring), scriptPubKey: .script_b64}];
@@ -2011,6 +2059,8 @@ compare_displaced_program='
           elif $c.blockHash != $now.hash or ($c | archived_coinbase) != ($now | node_coinbase) then
             "displaced block \($b.blockHash): current_canonical_block \($c | {blockHash} + archived_coinbase), node \($now | {hash} + node_coinbase)"
           else empty end)),
+    ($archived | group_by([.block.displacementEventSequence, .block.blockHash])[] | select(length > 1)
+      | "displaced block \(.[0].block.blockHash): ExplorerQuery.DisplacedBlockHistory lists it \(length) times under displacement event \(.[0].block.displacementEventSequence)"),
     (([$seen[].hash] | unique) - $best - [$archived[].block.blockHash]
       | if length > 0 then "the node left its best chain with \(.), which ExplorerQuery.DisplacedBlockHistory does not list"
         else empty end),

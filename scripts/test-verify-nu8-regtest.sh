@@ -11,6 +11,10 @@ fail() {
   exit 1
 }
 
+# The jq definitions the checks share, as the script assigns them.
+jq_definitions=$(sed -n -e "/^fee_definitions='\$/,/^'\$/p" -e "/^listing_definitions='\$/,/^'\$/p" "$verify_script")
+[[ "$jq_definitions" == *listing_definitions=* ]] || fail "verify-nu8-regtest.sh no longer defines listing_definitions"
+
 linux_ephemeral_port_start=32768
 port_count=14
 
@@ -417,7 +421,7 @@ pending_input_only=$(
   }
   tally() { [[ "$1" != E8 ]] || printf '%s %s\n%s' "$1" "$2" "$3"; }
   note() { :; }
-  eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+  eval "$jq_definitions"
   eval "$(extract_function pages)"
   eval "$(extract_function read_mempool_surfaces)"
   eval "$(extract_function mempool_listing)"
@@ -600,16 +604,23 @@ utxo_pages=$(
 # The compact fee fields are uint32, so a version 7 fee of 2^32 zatoshis or
 # more is absent from both compact surfaces, while Explorer serves the full fee.
 e7_mined_mismatches() {
-  local explorer_fee=$1
+  local explorer_fee=$1 repeated=${2:-}
   (
     work="$fixture_root/e7-mined"
     mkdir -p "$work"
     echo '{"txid":"a","txid_b64":"YQ==","version":7,"index":1,"fee_delta":-4294967296,"compact":1}' \
       >"$work/v7-transactions.jsonl"
-    echo '{"txid_b64":"YQ==","fee":null}' >"$work/native-compact.jsonl"
-    echo '{"txid_b64":"YQ==","fee":0}' >"$work/lightwalletd-compact.jsonl"
+    : >"$work/native-compact.jsonl"
+    : >"$work/lightwalletd-compact.jsonl"
+    # A repeated answer lists the transaction first with a fee it cannot have.
+    if [[ -n "$repeated" ]]; then
+      echo '{"txid_b64":"YQ==","fee":"7"}' >>"$work/native-compact.jsonl"
+      echo '{"txid_b64":"YQ==","fee":7}' >>"$work/lightwalletd-compact.jsonl"
+    fi
+    echo '{"txid_b64":"YQ==","fee":null}' >>"$work/native-compact.jsonl"
+    echo '{"txid_b64":"YQ==","fee":0}' >>"$work/lightwalletd-compact.jsonl"
     jq -nc --arg fee "$explorer_fee" '{a: {detail: {paidFeeZat: $fee}}}' >"$work/transaction-reads.json"
-    eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+    eval "$jq_definitions"
     tally() { printf '%s' "$3"; }
     note() { :; }
     eval "$(extract_function check_e7_mined)"
@@ -620,6 +631,9 @@ mismatches=$(e7_mined_mismatches 4294967296)
 [[ -z "$mismatches" ]] || fail "E7 rejected a fee outside the compact uint32 range: $mismatches"
 grep -q '^a: ExplorerQuery.TransactionDetail paid_fee_zat 0, node fee 4294967296$' \
   <<<"$(e7_mined_mismatches 0)" || fail "E7 no longer compares Explorer's paid fee with the full fee"
+[[ "$(e7_mined_mismatches 4294967296 repeated)" == "a: WalletQuery.CompactBlocksInRange lists it 2 times
+a: CompactTxStreamer.GetBlockRange lists it 2 times" ]] \
+  || fail "E7 compared one copy of a compact transaction listed twice: $(e7_mined_mismatches 4294967296 repeated)"
 
 # E4 compares only the post-quantum input values Explorer resolves, so a run
 # where it resolves none fails.
@@ -651,7 +665,7 @@ no_fee_bundle=$(
   echo '{"txid_b64":"YQ==","fee":null}' >"$work/native-compact.jsonl"
   echo '{"txid_b64":"YQ==","fee":0}' >"$work/lightwalletd-compact.jsonl"
   echo '{"a":{"detail":{}}}' >"$work/transaction-reads.json"
-  eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+  eval "$jq_definitions"
   tally() { printf '%s %s\n%s' "$1" "$2" "$3"; }
   note() { :; }
   eval "$(extract_function check_e7_mined)"
@@ -676,6 +690,7 @@ e11_mismatches=$(
   mismatch() { :; }
   note() { :; }
   documented_gap() { :; }
+  eval "$jq_definitions"
   eval "$(extract_function check_e11)"
   check_e11
 )
@@ -721,7 +736,7 @@ displaced_blocks() {
       final_block b6 6 false
     } >"$work/final.jsonl"
     cp "$work/final-seen.jsonl" "$work/node-blocks-seen.jsonl"
-    if [[ "$mode" == populated ]]; then
+    if [[ "$mode" =~ ^(populated|repeated|redisplaced)$ ]]; then
       node_block a5 5 true >>"$work/node-blocks-seen.jsonl"
       node_block a6 6 false >>"$work/node-blocks-seen.jsonl"
     fi
@@ -740,19 +755,29 @@ displaced_blocks() {
         transactionCount: 1, coinbaseOutputs: [{outputIndex: 0, valueZat: "625000000", scriptPubKey: "dqk="}],
         postQuantumCoinbaseOutputs: []}'
     }
-    # The populated archive answers two pages of one entry each.
+    # The populated archive answers two pages of one entry each. The second
+    # page also answers the first entry again under the same displacement
+    # event when MODE is `repeated`, and under a later one when it is
+    # `redisplaced`.
     explorer() {
       [[ "$1" == DisplacedBlockHistory && "$mode" != failing ]] || return 1
-      local cursor entries="[]" next="" more=false
+      local cursor entries="[]" next="" more=false first event
       cursor=$(jq -r '.cursor // ""' <<<"$2")
-      if [[ "$mode" == populated ]]; then
+      if [[ "$mode" =~ ^(populated|repeated|redisplaced)$ ]]; then
+        first=$(jq -nc --argjson b "$(archived_block a5 5 true "$displaced_coinbase_value")" \
+          --argjson c "$(counterpart b5 5)" '{block: $b, currentCanonicalBlock: $c}')
         if [[ -z "$cursor" ]]; then
-          entries=$(jq -nc --argjson b "$(archived_block a5 5 true "$displaced_coinbase_value")" \
-            --argjson c "$(counterpart b5 5)" '[{block: $b, currentCanonicalBlock: $c}]')
+          entries="[$first]"
           next=Yw== more=true
         else
           entries=$(jq -nc --argjson b "$(archived_block a6 6 false 625000000)" \
             --argjson c "$(counterpart b6 6)" '[{block: $b, currentCanonicalBlock: $c}]')
+          if [[ "$mode" != populated ]]; then
+            event=3
+            [[ "$mode" == repeated ]] || event=4
+            entries=$(jq -c --argjson f "$first" --arg event "$event" \
+              '[$f | .block.displacementEventSequence = $event] + .' <<<"$entries")
+          fi
         fi
       fi
       jq -n --argjson e "$entries" --arg n "$next" --argjson m "$more" '{freshness: {}, entries: $e,
@@ -770,6 +795,11 @@ displaced_blocks() {
 [[ "$(displaced_blocks populated)" == "E15 6" ]] \
   || fail "E15 did not pass two pages of archived blocks: $(displaced_blocks populated)"
 [[ "$(displaced_blocks empty)" == "E15 2" ]] || fail "E15 did not pass an empty archive: $(displaced_blocks empty)"
+[[ "$(displaced_blocks redisplaced)" == "E15 8" ]] \
+  || fail "E15 rejected a block displaced again by a later event: $(displaced_blocks redisplaced)"
+grep -qx 'displaced block a5: ExplorerQuery.DisplacedBlockHistory lists it 2 times under displacement event 3' \
+  <<<"$(displaced_blocks repeated)" \
+  || fail "E15 accepted an archive entry listed twice: $(displaced_blocks repeated)"
 grep -q '^displaced block a5 at 5: ExplorerQuery.DisplacedBlockHistory ' <<<"$(displaced_blocks populated 1)" \
   || fail "E15 accepted an archived coinbase that differs from the node's"
 [[ "$(displaced_blocks failing)" == "mismatch E15 ExplorerQuery.DisplacedBlockHistory failed; see grpc-errors.log
@@ -783,6 +813,10 @@ record_outcomes() {
   note() { :; }
   documented_gap() { :; }
 }
+
+# Prints, from recorded outcomes on standard input, the mismatch lines that
+# the tallies for ID report.
+tallied() { awk -v id="$1" '/^(tally|passed|mismatch) /{on = ($1 == "tally" && $2 == id); next} on'; }
 
 # A chain snapshot line as snapshot_node_chain writes it. TXS is a JSON array
 # of partial transactions; each gets the fields the snapshot always carries.
@@ -863,7 +897,9 @@ height 1: ExplorerQuery.BlockDetail failed" ]] || fail "E2 did not report block 
 # and CompactTxStreamer.GetBlockRange as grpcurl prints them, and E11 compares
 # them with the node chain: a script spend with post-quantum and Ironwood
 # parts passes, and a chain with no transaction after NU8 fails only the
-# check that some transaction holds both.
+# check that some transaction holds both. MODE `extra` makes both surfaces
+# answer a transaction the node did not mine, and `duplicate` makes them
+# answer the script spend twice.
 e11_outcome() {
   local mode=$1
   (
@@ -880,12 +916,15 @@ e11_outcome() {
     else
       : >"$snapshot"
     fi
+    # shellcheck disable=SC2016 # a jq program, not a shell expansion
+    served='def served: if $mode == "extra" then .txs + [.txs[0] | .txid_b64 = "ZQ=="]
+      elif $mode == "duplicate" then .txs + [.txs[1]] else .txs end;'
     wallet_range() {
       [[ "$1" == CompactBlocksInRange && "$mode" != failing ]] || return 1
       echo '{"header": {"chainEpoch": {}}}'
       [[ -s "$snapshot" ]] || return 0
-      jq -c '{item: {height, blockHash: .hash, previousBlockHash: "p", time: 1, chainMetadata: {},
-        transactions: [.txs[] | {index: (.index | tostring), transactionId: .txid_b64, data: {feeZat: "0",
+      jq -c --arg mode "$mode" "$served"'{item: {height, blockHash: .hash, previousBlockHash: "p", time: 1, chainMetadata: {},
+        transactions: [served[] | {index: (.index | tostring), transactionId: .txid_b64, data: {feeZat: "0",
           saplingSpends: [], saplingOutputs: [], orchardActions: [],
           ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}],
           transparentInputs: [.vin[] | {previousTransactionId: .txid_b64, previousOutputIndex: .vout}],
@@ -895,8 +934,8 @@ e11_outcome() {
     lightwalletd() {
       [[ "$1" == GetBlockRange && "$mode" != failing ]] || return 1
       [[ -s "$snapshot" ]] || return 0
-      jq -c '{protoVersion: 1, height: (.height | tostring), hash: .hash_b64, prevHash: "", time: 1, header: "",
-        vtx: [.txs[] | {index: (.index | tostring), txid: .txid_b64, fee: 0, spends: [], outputs: [], actions: [],
+      jq -c --arg mode "$mode" "$served"'{protoVersion: 1, height: (.height | tostring), hash: .hash_b64, prevHash: "", time: 1, header: "",
+        vtx: [served[] | {index: (.index | tostring), txid: .txid_b64, fee: 0, spends: [], outputs: [], actions: [],
           vin: [.vin[] | {prevoutTxid: .txid_b64, prevoutIndex: .vout}],
           vout: [.vout[] | {value: (.value | tostring), scriptPubKey: .script_b64}],
           ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}]}],
@@ -904,6 +943,7 @@ e11_outcome() {
     }
     record_outcomes
     eval "$(extract_function collect_compact_blocks)"
+    eval "$jq_definitions"
     eval "$(extract_function check_e11)"
     collect_compact_blocks 2
     check_e11
@@ -919,6 +959,10 @@ for surface in WalletQuery.CompactBlocksInRange CompactTxStreamer.GetBlockRange;
     grep -qx "mismatch $id $surface from 2 to 2 failed; see grpc-errors.log" <<<"$(e11_outcome failing)" \
       || fail "$id did not report a $surface read that failed: $(e11_outcome failing)"
   done
+  grep -qx "$surface lists transaction ZQ== (base64), which the node did not mine from height 2" \
+    <<<"$(e11_outcome extra | tallied E11)" || fail "E11 accepted a $surface transaction the node did not mine: $(e11_outcome extra)"
+  grep -qx "t21: $surface lists it 2 times" <<<"$(e11_outcome duplicate | tallied E11)" \
+    || fail "E11 accepted a $surface transaction listed twice: $(e11_outcome duplicate)"
 done
 
 # Checks over transactions the node chain does not hold count nothing and
@@ -942,7 +986,7 @@ empty_checks=$(
   read_transactions() { cat >/dev/null; echo '{}' >"$1"; }
   snapshot_node_chain() { cp "$snapshot" "$1"; }
   record_outcomes
-  eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+  eval "$jq_definitions"
   for function in check_e4 check_e4_spent_values check_e7_mined pages read_mempool_surfaces \
     check_mempool_surfaces e8_replacement_height; do
     eval "$(extract_function "$function")"
@@ -1305,28 +1349,43 @@ if (
 fi
 
 # E8, E7, and E11 compare each pending version 7 transaction as every mempool
-# surface lists it, including the fee the node reports for it.
-pending_surfaces=$(
-  work="$fixture_root/pending-surfaces"
+# surface lists it, including the fee the node reports for it. MODE `repeated`
+# makes every surface list the transaction twice, first with a fee it cannot
+# have, and `extra` makes every surface also list one the node does not hold.
+pending_surfaces() {
+  local mode=$1
+  (
+  work="$fixture_root/pending-surfaces-$mode"
   mkdir -p "$work"
   all_pools='["TRANSPARENT"]'
   jq -nc '{txid: "a1", txid_b64: "oQ==", version: 7, hex_b64: "AA==", height: 2,
     vout: [{n: 0, value: 10, script_b64: "dqk="}], pqvout: [{n: 1, value: 5}], mempool_compact: 1,
     fee_delta: -1000}' >"$work/resubmitted.jsonl"
   echo '{"a1": {"fee": 0.00001}}' >"$work/node-mempool.json"
+  # Prints ENTRY, after a copy with a fee it cannot have when MODE is
+  # `repeated`, and before an entry for TXID when MODE is `extra`.
+  listed() {
+    local entry=$1 txid=$2
+    case "$mode" in
+      repeated) jq -c 'if has("fee") then .fee = 7 elif has("paidFeeZat") then .paidFeeZat = "7"
+        else .compactTransactionData.feeZat = "7" end' <<<"$entry" ;;
+      extra) jq -c --arg t "$txid" 'if has("txid") then .txid = $t else .transactionId = $t end' <<<"$entry" ;;
+    esac
+    echo "$entry"
+  }
   wallet() {
     [[ "$1" == MempoolSnapshot ]] || return 1
-    echo '{"entries": [{"transactionId": "a1", "rawTransactionBytes": "AA==",
-      "compactTransactionData": {"feeZat": "1000"}}], "nextCursor": ""}'
+    listed '{"transactionId": "a1", "rawTransactionBytes": "AA==", "compactTransactionData": {"feeZat": "1000"}}' z9 \
+      | jq -sc '{entries: ., nextCursor: ""}'
   }
   explorer() {
     [[ "$1" == MempoolActivity ]] || return 1
-    echo '{"entries": [{"transactionId": "a1", "version": {"kind": "TRANSACTION_VERSION_KIND_V7"},
-      "paidFeeZat": "1000"}], "nextCursor": ""}'
+    listed '{"transactionId": "a1", "version": {"kind": "TRANSACTION_VERSION_KIND_V7"}, "paidFeeZat": "1000"}' z9 \
+      | jq -sc '{entries: ., nextCursor: ""}'
   }
   lightwalletd() {
     [[ "$1" == GetMempoolTx ]] || return 1
-    echo '{"txid": "oQ==", "fee": 1000, "vout": [{"value": "10", "scriptPubKey": "dqk="}]}'
+    listed '{"txid": "oQ==", "fee": 1000, "vout": [{"value": "10", "scriptPubKey": "dqk="}]}' eg==
   }
   read_transactions() {
     cat >/dev/null
@@ -1334,15 +1393,33 @@ pending_surfaces=$(
       detail: {location: {inMempool: {}}, paidFeeZat: "1000"}}}' >"$1"
   }
   record_outcomes
-  eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+  eval "$jq_definitions"
   for function in pages read_mempool_surfaces check_mempool_surfaces; do
     eval "$(extract_function "$function")"
   done
   check_mempool_surfaces "$work/node-mempool.json"
-)
-[[ "$pending_surfaces" == "tally E8 5
+  )
+}
+[[ "$(pending_surfaces served)" == "tally E8 5
 tally E7 6
-tally E11 1" ]] || fail "the mempool checks rejected a pending transaction every surface serves: $pending_surfaces"
+tally E11 1" ]] || fail "the mempool checks rejected a pending transaction every surface serves: $(pending_surfaces served)"
+pending_repeated=$(pending_surfaces repeated)
+for line in "E8 a1: WalletQuery.MempoolSnapshot lists it 2 times" \
+  "E8 a1: ExplorerQuery.MempoolActivity lists it 2 times" \
+  "E8 a1: CompactTxStreamer.GetMempoolTx lists it 2 times" \
+  "E7 a1: WalletQuery.MempoolSnapshot lists it 2 times" \
+  "E7 a1: ExplorerQuery.MempoolActivity lists it 2 times" \
+  "E7 a1: CompactTxStreamer.GetMempoolTx lists it 2 times" \
+  "E11 a1: CompactTxStreamer.GetMempoolTx lists it 2 times"; do
+  grep -qx "${line#* }" <<<"$(tallied "${line%% *}" <<<"$pending_repeated")" \
+    || fail "the mempool checks compared one copy of a transaction a surface lists twice: $pending_repeated"
+done
+pending_extra=$(pending_surfaces extra)
+for line in "WalletQuery.MempoolSnapshot lists z9" "ExplorerQuery.MempoolActivity lists z9" \
+  "CompactTxStreamer.GetMempoolTx lists transaction eg== (base64)"; do
+  grep -qx "$line, which the node mempool does not hold" <<<"$(tallied E8 <<<"$pending_extra")" \
+    || fail "E8 accepted a pending transaction the node does not hold: $pending_extra"
+done
 
 # A mempool surface read that fails is an E8 mismatch, not an empty mempool.
 pending_unread=$(
@@ -1451,8 +1528,10 @@ done
 # rich list is compared. MODE `populated` and `empty` answer every read;
 # `rich-list-fails` fails the second rich-list page, `rich-list-malformed`
 # answers the documented gap and a rich list that is not a page,
-# `breakdown-unreadable` answers the breakdown with an HTML error page, and
-# `node-fails` fails the node's balance reads.
+# `breakdown-unreadable` answers the breakdown with an HTML error page,
+# `rich-list-repeated` ranks an address twice, first at a balance it does not
+# hold, `breakdown-repeated` lists an address type twice, and `node-fails`
+# fails the node's balance reads.
 supply_outcome() {
   local mode=$1
   (
@@ -1491,6 +1570,14 @@ supply_outcome() {
         "breakdown-unreadable /api/supply/transparent-breakdown")
           echo '<html>502 Bad Gateway</html>'
           return 22 ;;
+        "breakdown-repeated /api/supply/transparent-breakdown")
+          echo '{"coverage": {"rankingHeight": 4, "valuePoolHeight": 4}, "addressTypes": [
+            {"type": "P2PKH", "addressCount": 1, "totalBalance": 0.00000004},
+            {"type": "P2PKH", "addressCount": 2, "totalBalance": 0.00000009},
+            {"type": "P2SH", "addressCount": 1, "totalBalance": 0.00000006},
+            {"type": "PostQuantum", "addressCount": 0, "totalBalance": 0}],
+            "transparentTotal": 0.00000015, "indexedStandardTotal": 0.0000001,
+            "unattributedTransparent": 0.00000005}' ;;
         *" /api/supply/transparent-breakdown")
           echo '{"coverage": {"rankingHeight": 4, "valuePoolHeight": 4}, "addressTypes": [
             {"type": "P2PKH", "addressCount": 1, "totalBalance": 0.00000004},
@@ -1505,6 +1592,9 @@ supply_outcome() {
           return 22 ;;
         *" /api/rich-list?limit=500&offset=0")
           echo '{"addresses": [{"address": "t2B", "balance": 0.00000006}], "pagination": {"hasNext": true}}' ;;
+        "rich-list-repeated /api/rich-list?limit=500&offset=500")
+          echo '{"addresses": [{"address": "tmA", "balance": 0.00000009}, {"address": "tmA", "balance": 0.00000004}],
+            "pagination": {"hasNext": false}}' ;;
         *" /api/rich-list?limit=500&offset=500")
           echo '{"addresses": [{"address": "tmA", "balance": 0.00000004}], "pagination": {"hasNext": false}}' ;;
         *) return 1 ;;
@@ -1514,6 +1604,7 @@ supply_outcome() {
     documented_gap() { printf 'gap %s\n' "$1"; }
     eval "$address_programs"
     eval "$(sed -n "/^cipherscan_supply_definitions='\$/,/^'\$/p" "$verify_script")"
+    eval "$jq_definitions"
     eval "$(sed -n '/^compare_rich_list_program=/,/^'"'"'$/p' "$verify_script")"
     eval "$(sed -n '/^compare_breakdown_program=/,/^'"'"'$/p' "$verify_script")"
     for function in node_paid_addresses fetch_rich_list rich_list_mismatches await_breakdown \
@@ -1542,6 +1633,11 @@ tally E14 5
 tally E14 6
 /api/supply/transparent-breakdown: the comparison could not read its answers" ]] \
   || fail "E14 passed a breakdown it could not read: $(supply_outcome breakdown-unreadable 2>/dev/null)"
+grep -qx 'tmA: /api/rich-list ranks it 2 times' <<<"$(supply_outcome rich-list-repeated | tallied E14)" \
+  || fail "E14 compared one copy of an address the rich list ranks twice: $(supply_outcome rich-list-repeated)"
+grep -qx '/api/supply/transparent-breakdown lists the P2PKH type 2 times' \
+  <<<"$(supply_outcome breakdown-repeated | tallied E14)" \
+  || fail "E14 compared one copy of an address type the breakdown lists twice: $(supply_outcome breakdown-repeated)"
 [[ "$(supply_outcome node-fails 2>/dev/null)" \
   == "mismatch E14 the node's address balances could not be read, so the supply checks did not run" ]] \
   || fail "E14 passed node balance reads that failed: $(supply_outcome node-fails 2>/dev/null)"
