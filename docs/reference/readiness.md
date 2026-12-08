@@ -488,7 +488,9 @@ whose answer depends on the chain tip, with `UNAVAILABLE`,
 `SERVICE_NOT_READY`, the `undecodable_height` and `consensus_branch_id`
 metadata, and `grpc-retry-pushback-ms: -1`, as
 [Error vocabulary](error-vocabulary.md#unavailable) lists. A request pinned to
-a chain epoch with `at_epoch_id` names its own view, so it keeps serving.
+a chain epoch with `at_epoch_id` names its own view, so it keeps serving. A
+native `MempoolEvents` or lightwalletd `GetMempoolStream` stream that is
+already open when the hold begins ends with the same refusal.
 
 | Surface | Refused while held | Served from the held chain view |
 | --- | --- | --- |

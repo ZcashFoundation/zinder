@@ -587,7 +587,10 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
             } else {
                 Box::pin(raw_transaction_stream)
             };
-        Ok(Response::new(bounded_stream))
+        Ok(Response::new(
+            self.block_methods
+                .end_chain_tip_stream_on_upgrade_hold(bounded_stream, "GetMempoolStream"),
+        ))
     }
 }
 

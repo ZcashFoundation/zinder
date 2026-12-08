@@ -679,6 +679,10 @@ pub struct Readiness {
 pub(crate) struct TrafficAdmission {
     pub(crate) permits_traffic: bool,
     pub(crate) changes: u64,
+    /// Whether an `upgrade_not_decodable` cause refuses chain-tip answers.
+    /// It does not count toward `changes`, which counts `permits_traffic`
+    /// alone.
+    pub(crate) refuses_chain_tip_answers: bool,
 }
 
 /// One lock covers the state and the dependency causes a composition
@@ -705,6 +709,7 @@ impl Readiness {
         let (traffic, _) = watch::channel(TrafficAdmission {
             permits_traffic: state.cause.permits_traffic(),
             changes: 0,
+            refuses_chain_tip_answers: state.cause.upgrade_not_decodable_detail().is_some(),
         });
         Self {
             inner: Arc::new(Mutex::new(RuntimeReadiness {
@@ -734,12 +739,19 @@ impl Readiness {
     /// changed. Callers hold the state lock, so publications keep its order.
     fn publish_traffic_admission(&self, state: &ReadinessState) {
         let permits_traffic = state.cause.permits_traffic();
+        let refuses_chain_tip_answers = state.cause.upgrade_not_decodable_detail().is_some();
         self.traffic.send_if_modified(|admission| {
-            if admission.permits_traffic == permits_traffic {
+            let admission_changed = admission.permits_traffic != permits_traffic;
+            if !admission_changed
+                && admission.refuses_chain_tip_answers == refuses_chain_tip_answers
+            {
                 return false;
             }
-            admission.permits_traffic = permits_traffic;
-            admission.changes = admission.changes.wrapping_add(1);
+            if admission_changed {
+                admission.permits_traffic = permits_traffic;
+                admission.changes = admission.changes.wrapping_add(1);
+            }
+            admission.refuses_chain_tip_answers = refuses_chain_tip_answers;
             true
         });
     }
@@ -950,7 +962,10 @@ fn served_epoch_age_seconds(committed_at: UnixTimestampMillis) -> u64 {
 /// Rejects new gRPC requests while the shared runtime readiness state blocks traffic.
 ///
 /// The interceptor samples readiness once when a request begins. Existing streaming
-/// requests keep their established immutable view and may drain after readiness changes.
+/// requests keep their established immutable view and may drain after readiness changes,
+/// except a chain-tip stream wrapped by
+/// [`end_chain_tip_stream_on_upgrade_hold`](crate::end_chain_tip_stream_on_upgrade_hold),
+/// which ends with the hold's refusal once the hold begins.
 /// Warning states that explicitly permit traffic remain admitted, except that
 /// `upgrade_not_decodable` refuses the wallet calls whose every answer depends
 /// on the chain tip, because the served tip is the canonical writer's last

@@ -1076,6 +1076,58 @@ async fn lightwalletd_get_mempool_stream_closes_on_tip_change() -> eyre::Result<
     Ok(())
 }
 
+/// An open `GetMempoolStream` ends with the upgrade hold's refusal once the
+/// canonical writer holds.
+///
+/// The held tip never changes, so the tip-change close never fires, but the
+/// mempool it streams builds on a tip the held chain view no longer reaches.
+#[tokio::test(flavor = "multi_thread")]
+async fn lightwalletd_get_mempool_stream_ends_with_the_refusal_once_a_hold_begins()
+-> eyre::Result<()> {
+    use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
+    use zinder_runtime::{Readiness, ReadinessState};
+    use zinder_testkit::{UNDECODABLE_TEST_BRANCH_ID, check_upgrade_park_refusal};
+
+    let (wallet_query, _store_fixture) = single_block_serving_query()?;
+    let surface = ScriptedMempoolSurface::with_entries(Vec::new());
+    let event_control = surface.event_control();
+    let readiness = Readiness::new(ReadinessState::ready(Some(1)));
+    let adapter = LightwalletdGrpcAdapter::new(wallet_query)
+        .with_mempool_surface(Arc::new(surface))
+        .with_tip_change_watcher(Arc::new(ScriptedTipChangeWatcher::new()))
+        .with_serving_readiness(readiness.clone());
+    let mut response_stream = adapter
+        .get_mempool_stream(Request::new(lightwalletd::Empty {}))
+        .await?
+        .into_inner();
+
+    event_control.push_event(MempoolEvent::Added {
+        entry: synthetic_entry(0xAA, synthetic_chain_epoch())?,
+    })?;
+    let raw = response_stream
+        .next()
+        .await
+        .ok_or_else(|| eyre!("expected first raw transaction"))??;
+    assert_eq!(raw.data, vec![0xAA; 16]);
+
+    readiness.set(ReadinessState::upgrade_not_decodable(
+        UpgradeNotDecodableDetail {
+            height: 2,
+            consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
+            transaction_version: None,
+        },
+        Some(1),
+    ));
+    let refusal = tokio::time::timeout(Duration::from_secs(2), response_stream.next())
+        .await
+        .map_err(|_| eyre!("the mempool stream kept serving after the hold began"))?
+        .and_then(Result::err)
+        .ok_or_else(|| eyre!("the mempool stream ended without the hold refusal"))?;
+    check_upgrade_park_refusal(&refusal, 2)?;
+    assert!(response_stream.next().await.is_none());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lightwalletd_get_mempool_stream_closes_when_tip_change_precedes_watcher_poll()
 -> eyre::Result<()> {

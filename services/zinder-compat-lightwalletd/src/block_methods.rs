@@ -390,6 +390,22 @@ impl BlockMethods {
         })
     }
 
+    /// Ends an open `method` stream whose answers depend on the chain tip
+    /// with the refusal of [`Self::admit_chain_tip_answer`] once the
+    /// canonical writer holds below a block it cannot decode.
+    pub(crate) fn end_chain_tip_stream_on_upgrade_hold<Message: Send + 'static>(
+        &self,
+        stream: crate::grpc::GrpcStream<Message>,
+        method: &'static str,
+    ) -> crate::grpc::GrpcStream<Message> {
+        zinder_runtime::end_chain_tip_stream_on_upgrade_hold(
+            stream,
+            self.serving_readiness.as_ref(),
+            WalletRpcMetricsLayer::Lightwalletd,
+            method,
+        )
+    }
+
     /// Sets how long and how far past the visible tip a height-selected read
     /// waits for its height.
     pub(crate) fn with_tip_wait(mut self, tip_wait: TipWait) -> Self {

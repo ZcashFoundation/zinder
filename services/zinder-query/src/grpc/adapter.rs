@@ -29,7 +29,8 @@ use zinder_proto::{
     },
 };
 use zinder_runtime::{
-    AuthenticatedChannel, Readiness, RepeatedFieldGuard, ResponseCompression, WalletRpcMetricsLayer,
+    AuthenticatedChannel, Readiness, RepeatedFieldGuard, ResponseCompression,
+    WalletRpcMetricsLayer, end_chain_tip_stream_on_upgrade_hold,
 };
 
 use crate::record_proxy_outcome;
@@ -227,13 +228,15 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         self
     }
 
-    /// Shares the readiness behind the traffic gate with open chain-event
-    /// streams.
+    /// Shares the readiness behind the traffic gate with open event streams.
     ///
-    /// The gate only rejects new requests. With this readiness, a stream that
-    /// is already open ends with the same typed `REORG_WINDOW_EXCEEDED`
+    /// The gate only rejects new requests. With this readiness, an open
+    /// `ChainEvents` stream ends with the same typed `REORG_WINDOW_EXCEEDED`
     /// status once the canonical writer parks, instead of idling on a chain
-    /// that no longer advances.
+    /// that no longer advances. An open `MempoolEvents` stream ends with the
+    /// gate's `upgrade_not_decodable` refusal once the writer holds at an
+    /// upgrade, because the mempool builds on a tip the held view no longer
+    /// reaches.
     #[must_use]
     pub fn with_traffic_readiness(mut self, readiness: Readiness) -> Self {
         self.traffic_readiness = Some(readiness);
@@ -875,7 +878,12 @@ where
             let events = response
                 .into_inner()
                 .map(|event| event.map_err(typed_ingest_control_status));
-            Ok(self.server_stream(Box::pin(events)))
+            Ok(self.server_stream(end_chain_tip_stream_on_upgrade_hold(
+                Box::pin(events),
+                self.traffic_readiness.as_ref(),
+                WalletRpcMetricsLayer::WalletQuery,
+                "MempoolEvents",
+            )))
         }
         .await;
         record_proxy_outcome("mempool_events", started_at, &outcome);

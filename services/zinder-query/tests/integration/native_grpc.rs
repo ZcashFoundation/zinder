@@ -1743,6 +1743,55 @@ async fn established_native_mempool_event_stream_outlives_the_unary_ingest_timeo
     Ok(())
 }
 
+/// An open `MempoolEvents` stream ends with the upgrade hold's refusal once
+/// the canonical writer holds.
+///
+/// The mempool it streams builds on a tip the held chain view no longer
+/// reaches.
+#[tokio::test]
+async fn an_open_native_mempool_event_stream_ends_with_the_refusal_once_a_hold_begins()
+-> eyre::Result<()> {
+    use zinder_runtime::{Readiness, ReadinessState};
+    use zinder_testkit::{UNDECODABLE_TEST_BRANCH_ID, check_upgrade_park_refusal};
+
+    let (adapter, _store_fixture, cancel, server_task) =
+        native_serving_adapter_with_ingest_control(StaticIngestControl::new()).await?;
+    let readiness = Readiness::new(ReadinessState::ready(Some(1)));
+    let adapter = adapter.with_traffic_readiness(readiness.clone());
+    let mut events = WalletQueryService::mempool_events(
+        &adapter,
+        Request::new(wallet::MempoolEventsRequest { start: None }),
+    )
+    .await?
+    .into_inner();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), events.next())
+            .await
+            .is_err(),
+        "a quiet mempool event stream ended before the hold"
+    );
+
+    readiness.set(ReadinessState::upgrade_not_decodable(
+        ops::UpgradeNotDecodableDetail {
+            height: 2,
+            consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
+            transaction_version: None,
+        },
+        Some(1),
+    ));
+    let refusal = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .map_err(|_| eyre!("the mempool event stream kept serving after the hold began"))?
+        .and_then(Result::err)
+        .ok_or_else(|| eyre!("the mempool event stream ended without the hold refusal"))?;
+    check_upgrade_park_refusal(&refusal, 2)?;
+    assert!(events.next().await.is_none());
+
+    cancel.cancel();
+    server_task.await??;
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn stalled_native_mempool_event_stream_establishment_is_bounded() -> eyre::Result<()> {
     let (adapter, _store_fixture, cancel, server_task) =
