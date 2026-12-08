@@ -108,10 +108,28 @@ sent=$(
 ) || true
 [[ "$sent" == 200000 ]] || fail "rpc did not send a 200,000-character parameter (sent: ${sent:-nothing})"
 
+# A gRPC request longer than one command-line argument may hold, such as a
+# full batch of outpoints, reaches grpcurl on standard input.
+cat >"$stub_bin/grpcurl" <<'STUB'
+#!/usr/bin/env bash
+[[ " $* " == *" -d @ "* ]] || exit 1
+jq -c '.outpoints | length'
+STUB
+chmod +x "$stub_bin/grpcurl"
+long_body=$(jq -nc '{outpoints: [range(0; 2000) | {transaction_id: ("0" * 64), output_index: .}]}')
+sent=$(
+  PATH="$stub_bin:$PATH"
+  eval "$(extract_function grpc)"
+  grpc 1 "$fixture_root" wallet.proto zinder.v1.wallet.WalletQuery/TransparentOutpointSpendStatus "$long_body" \
+    2>/dev/null
+) || true
+[[ "$sent" == 2000 ]] || fail "grpc did not send a ${#long_body}-character body (sent: ${sent:-nothing})"
+
 # Every post-quantum output the node chain has must appear in the Explorer
 # answer; one the answer omits is a mismatch.
 eval "$(extract_function post_quantum_detail_mismatches)"
-expected='[{"key":"t:0","txid":"t","status":"unspent"},{"key":"t:1","txid":"t","status":"unspent"}]'
+expected="$fixture_root/expected.json"
+echo '[{"key":"t:0","txid":"t","status":"unspent"},{"key":"t:1","txid":"t","status":"unspent"}]' >"$expected"
 details="$fixture_root/details.jsonl"
 echo '{"txid":"t","detail":{"postQuantumOutputs":[{"outputIndex":0},{"outputIndex":1}]}}' >"$details"
 [[ -z "$(post_quantum_detail_mismatches "$expected" "$details")" ]] \
@@ -208,10 +226,14 @@ fi
 mempool_absent_with_failing_lightwalletd() {
   (
     timeout_secs=1
+    work="$fixture_root/mempool-absent"
+    mkdir -p "$work"
     all_pools='["TRANSPARENT"]'
     wallet() { echo '{"entries": []}'; }
     explorer() { echo '{"entries": []}'; }
     lightwalletd() { return 1; }
+    eval "$(extract_function pages)"
+    eval "$(extract_function read_mempool_surfaces)"
     eval "$(extract_function mempool_listing)"
     eval "$(extract_function wait_for_mempool)"
     echo '{"txid": "t", "txid_b64": "dA=="}' >"$fixture_root/pending.jsonl"
@@ -245,12 +267,108 @@ long_chain_tally=$(
     printf '{"summary":{"blockHash":"h%s"},"transactionIds":["t%s"]}\n' "$height" "$height"
   }
   tally() { printf '%s %s\n%s' "$1" "$2" "$3"; }
+  eval "$(extract_function in_batches)"
   eval "$(extract_function wallet_range)"
+  eval "$(extract_function wallet_block_range)"
   eval "$(extract_function compare_chain)"
   compare_chain E2 "$work/chain.jsonl"
 )
 [[ "$long_chain_tally" == "E2 2002" ]] \
   || fail "compare_chain did not read a 1,001-block chain in bounded requests: $(head -3 <<<"$long_chain_tally")"
+
+# More post-quantum outpoints than the 1,024 one
+# WalletQuery.TransparentOutpointSpendStatus request may name are read in
+# bounded requests, each read again until it answers at the node tip, and
+# compared in order. The outpoint list is also longer than one command-line
+# argument may hold.
+many_outpoints=$(
+  work="$fixture_root/many-outpoints"
+  mkdir -p "$work"
+  timeout_secs=5
+  : >"$work/requests"
+  jq -n '[range(0; 1025) as $n | ($n | tostring | ("0" * (64 - length)) + .) as $t
+    | {txid: $t, n: $n, key: "\($t):\($n)", status: "spent",
+       spender: {txid: ("s" + $t[1:]), input: ($n % 7), height: (100 + $n), hash: ("h" + $t[1:])}}]' \
+    >"$work/expected.json"
+  node_tip() { echo "2000 tip"; }
+  sleep() { :; }
+  # The first read of each batch answers at an older tip with the wrong
+  # statuses, so a batch compared without waiting for the tip mismatches.
+  wallet() {
+    local first stale=false
+    first=$(jq '.outpoints[0].output_index' <<<"$2")
+    jq '.outpoints | length' <<<"$2" >>"$work/requests"
+    (($(jq '.outpoints | length' <<<"$2") <= 1024)) || { echo >&2 "TOO_MANY_OUTPOINTS"; return 1; }
+    if [[ ! -e "$work/seen-$first" ]]; then
+      : >"$work/seen-$first"
+      stale=true
+    fi
+    jq -c --argjson stale "$stale" '{chainView: {chainEpoch: {visibleTip: (if $stale then {height: 1999, hash: "old"}
+        else {height: 2000, hash: "tip"} end)}},
+      entries: [.outpoints[] | .transaction_id as $t | .output_index as $n
+        | if $stale then {unspent: {}} else {spentBy: {spendingTransactionId: ("s" + $t[1:]), inputIndex: ($n % 7),
+            block: {height: (100 + $n), blockHash: ("h" + $t[1:])}, postQuantumInput: true}} end]}' <<<"$2"
+  }
+  eval "$(extract_function in_batches)"
+  eval "$(extract_function outpoint_spend_statuses)"
+  eval "$(extract_function outpoint_spend_status_batch)"
+  eval "$(extract_function spend_status_mismatches)"
+  outpoint_spend_statuses "$work/expected.json" >"$work/answers.json"
+  printf '%s entries in %s\n' "$(jq length "$work/answers.json")" "$(paste -sd' ' "$work/requests")"
+  spend_status_mismatches "$work/expected.json" "$work/answers.json" >"$work/mismatches" \
+    || echo "the comparison failed"
+  head -3 "$work/mismatches"
+) || true
+[[ "$many_outpoints" == "1025 entries in 1024 1024 1 1" ]] \
+  || fail "1,025 outpoints were not read in fresh bounded requests and compared in order: $many_outpoints"
+
+# A mempool larger than one WalletQuery.MempoolSnapshot page (1,024 entries)
+# or one ExplorerQuery.MempoolActivity page (256) is read page by page.
+mempool_pages=$(
+  work="$fixture_root/mempool-pages"
+  mkdir -p "$work"
+  all_pools='["TRANSPARENT"]'
+  # LIMIT BODY answers one page of a 1,300-transaction mempool.
+  mempool_page() {
+    local max from
+    max=$(jq .max_entries <<<"$2")
+    ((max <= $1)) || { echo >&2 "PAGE_TOO_LARGE"; return 1; }
+    from=$(jq -r '.from_cursor // "0"' <<<"$2")
+    jq -nc --argjson f "$from" --argjson m "$max" '([$f + $m, 1300] | min) as $end
+      | {entries: [range($f; $end) | {transactionId: "t\(.)"}], nextCursor: (if $end < 1300 then "\($end)" else "" end)}'
+  }
+  wallet() { mempool_page 1024 "$2"; }
+  explorer() { mempool_page 256 "$2"; }
+  lightwalletd() { echo '{"txid": "dA=="}'; }
+  eval "$(extract_function pages)"
+  eval "$(extract_function read_mempool_surfaces)"
+  read_mempool_surfaces "$work/mempool"
+  jq -r '.entries | "\(length) \(map(.transactionId) | unique | length)"' "$work/mempool-snapshot.json" \
+    "$work/mempool-activity.json" | paste -sd' '
+)
+[[ "$mempool_pages" == "1300 1300 1300 1300" ]] \
+  || fail "a 1,300-transaction mempool was not read page by page: $mempool_pages"
+
+# An address with more unspent outputs than one unary
+# CompactTxStreamer.GetAddressUtxos answer holds is read page by page, each
+# page starting at the height after the last one the previous page held.
+utxo_pages=$(
+  # Three outputs at each height from 1 to 5; a page holds at most four
+  # outputs and only whole heights, as Zinder's unary answer does.
+  lightwalletd_at() {
+    local start max
+    start=$(jq -r '.startHeight // 0 | tonumber' <<<"$3")
+    max=$(jq .maxEntries <<<"$3")
+    ((max <= 100000)) || { echo >&2 "MAX_ENTRIES_TOO_LARGE"; return 1; }
+    jq -nc --argjson s "$start" '[range([$s, 1] | max; 6) as $h | range(0; 3) as $i
+        | {txid: "t\($h)", index: $i, height: "\($h)"}] | {addressUtxos: (group_by(.height)[0] // [])}'
+  }
+  eval "$(extract_function pages)"
+  eval "$(extract_function lightwalletd_address_utxos)"
+  lightwalletd_address_utxos 0 taddr | jq -r 'map("\(.height)/\(.index)") | join(" ")'
+)
+[[ "$utxo_pages" == "1/0 1/1 1/2 2/0 2/1 2/2 3/0 3/1 3/2 4/0 4/1 4/2 5/0 5/1 5/2" ]] \
+  || fail "GetAddressUtxos was not read page by page: $utxo_pages"
 
 # The compact fee fields are uint32, so a version 7 fee of 2^32 zatoshis or
 # more is absent from both compact surfaces, while Explorer serves the full fee.

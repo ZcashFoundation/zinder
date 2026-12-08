@@ -252,25 +252,58 @@ rpc() {
 }
 
 # grpc PORT IMPORT_PATH PROTO METHOD BODY [HEADER]
+# The body goes on standard input, because a batch of outpoints can be longer
+# than one command-line argument may hold.
 grpc() {
   local port=$1 import=$2 file=$3 method=$4 body=$5
   local -a header=()
   [[ -z "${6:-}" ]] || header=(-H "$6")
   grpcurl -plaintext -emit-defaults -max-time 60 -max-msg-sz 268435456 "${header[@]}" \
-    -import-path "$import" -proto "$file" -d "$body" "127.0.0.1:$port" "$method"
+    -import-path "$import" -proto "$file" -d @ "127.0.0.1:$port" "$method" <<<"$body"
 }
-wallet() { grpc "$query_port" "$proto" zinder/v1/wallet/wallet.proto "zinder.v1.wallet.WalletQuery/$1" "$2"; }
-# wallet_range METHOD FROM TO streams a WalletQuery block range method from
-# height FROM to TO in requests of at most 1,000 blocks, the longest range
-# WalletQuery accepts. It reads every request and fails if any failed.
-wallet_range() {
-  local method=$1 from=$2 to=$3 start end status=0
-  for ((start = from; start <= to; start += 1000)); do
-    end=$((start + 999 < to ? start + 999 : to))
-    wallet "$method" "{\"start_height\":$start,\"end_height\":$end}" || status=1
+
+# Every request the script sends stays within the limit its method enforces,
+# however long the node chain grows: a request that names blocks or outpoints
+# goes out in batches (in_batches), and a paged method is read page by page
+# (pages).
+
+# in_batches SIZE FIRST LAST COMMAND [ARG...] runs COMMAND ARG... START END for
+# each run of at most SIZE consecutive numbers from FIRST to LAST, in order.
+# It runs every batch and fails if any failed.
+in_batches() {
+  local size=$1 first=$2 last=$3 start status=0
+  shift 3
+  for ((start = first; start <= last; start += size)); do
+    "$@" "$start" $((start + size - 1 < last ? start + size - 1 : last)) || status=1
   done
   return "$status"
 }
+
+# pages FIELD NEXT BODY COMMAND [ARG...] reads every page of a paged method.
+# It runs COMMAND ARG... BODY, then runs it again with FIELD in BODY set to the
+# cursor that the jq filter NEXT finds in the page just read, until NEXT finds
+# none. It prints each page's messages as one JSON array per line, and fails
+# when a read fails or a page hands back the cursor that asked for it.
+pages() {
+  local field=$1 next=$2 body=$3 cursor="" previous page
+  shift 3
+  while :; do
+    page=$("$@" "$(jq -c --arg f "$field" --arg c "$cursor" 'if $c == "" then . else .[$f] = $c end' \
+      <<<"$body")" | jq -sc .) || return 1
+    printf '%s\n' "$page"
+    previous=$cursor
+    cursor=$(jq -r "($next) // empty" <<<"$page")
+    [[ -n "$cursor" ]] || return 0
+    [[ "$cursor" != "$previous" ]] || { echo >&2 "$*: a page repeated its cursor $cursor"; return 1; }
+  done
+}
+
+wallet() { grpc "$query_port" "$proto" zinder/v1/wallet/wallet.proto "zinder.v1.wallet.WalletQuery/$1" "$2"; }
+# wallet_range METHOD FROM TO streams a WalletQuery block range method from
+# height FROM to TO in requests of at most 1,000 blocks, the longest range
+# WalletQuery accepts.
+wallet_range() { in_batches 1000 "$2" "$3" wallet_block_range "$1"; }
+wallet_block_range() { wallet "$1" "{\"start_height\":$2,\"end_height\":$3}"; }
 explorer() { grpc "$explorer_port" "$proto" zinder/v1/explorer/explorer.proto "zinder.v1.explorer.ExplorerQuery/$1" "$2"; }
 ingest_control() {
   grpc "$ingest_port" "$proto" zinder/v1/ingest/ingest.proto "zinder.v1.ingest.IngestControl/$1" "$2" \
@@ -661,8 +694,9 @@ collect_addresses() {
       '{address, kind: "script", script_b64: null, script, lock_hash: $h}' <<<"$entry"
   done >>"$work/addresses.jsonl"
   # Script bytes in base64 for the lock checks.
-  jq -c --argjson m "$(jq -r 'select(.kind == "script") | "raw \(.script)"' "$work/addresses.jsonl" | base64_map)" \
-    'if .kind == "script" then .script_b64 = $m["raw:\(.script)"] else . end' "$work/addresses.jsonl" \
+  jq -r 'select(.kind == "script") | "raw \(.script)"' "$work/addresses.jsonl" | base64_map >"$work/address-scripts.json"
+  jq -c --slurpfile m "$work/address-scripts.json" \
+    'if .kind == "script" then .script_b64 = $m[0]["raw:\(.script)"] else . end' "$work/addresses.jsonl" \
     >"$work/addresses.tmp" && mv "$work/addresses.tmp" "$work/addresses.jsonl"
   echo "addresses: $(jq -s '[.[] | select(.kind == "post_quantum")] | length' "$work/addresses.jsonl") post-quantum," \
     "$(jq -s '[.[] | select(.kind == "script")] | length' "$work/addresses.jsonl") script"
@@ -703,36 +737,24 @@ node_address() {
 # Prints WalletQuery.TransparentAddressTxIdsInRange for SELECTOR up to END,
 # following every page, with the tip of each page.
 native_history() {
-  local selector=$1 end=$2 cursor="" pages
-  pages=$(mktemp "$work/history.XXXXXX")
-  while :; do
-    wallet TransparentAddressTxIdsInRange "$(jq -nc --argjson s "$selector" --argjson e "$end" --arg c "$cursor" \
-      '{address: $s, end_height: $e} + (if $c == "" then {} else {from_cursor: $c} end)')" \
-      | jq -sc . >>"$pages" || { rm -f "$pages"; return 1; }
-    cursor=$(tail -n 1 "$pages" | jq -r '[.[] | .item // empty] | last | .cursor // ""')
-    [[ -n "$cursor" ]] || break
-  done
-  jq -sc '{tips: ([.[][] | .header // empty | .chainEpoch.visibleTip] | unique),
-    items: [.[][] | .item // empty]}' "$pages"
-  rm -f "$pages"
+  local selector=$1 end=$2
+  pages from_cursor '[.[] | .item // empty] | last | .cursor' \
+    "$(jq -nc --argjson s "$selector" --argjson e "$end" '{address: $s, end_height: $e}')" \
+    wallet TransparentAddressTxIdsInRange \
+    | jq -sc '{tips: ([.[][] | .header // empty | .chainEpoch.visibleTip] | unique),
+        items: [.[][] | .item // empty]}'
 }
 
 # Prints ExplorerQuery.TransparentAddressActivity for ADDRESS up to END,
 # following every page.
 explorer_activity() {
-  local address=$1 end=$2 cursor="" pages
-  pages=$(mktemp "$work/activity.XXXXXX")
-  while :; do
-    explorer TransparentAddressActivity "$(jq -nc --arg a "$address" --argjson e "$end" --arg c "$cursor" \
-      '{address: {address: $a}, end_height: $e} + (if $c == "" then {} else {from_cursor: $c} end)')" \
-      | jq -c . >>"$pages" || { rm -f "$pages"; return 1; }
-    cursor=$(tail -n 1 "$pages" | jq -r '.nextCursor // ""')
-    [[ -n "$cursor" ]] || break
-  done
-  jq -sc '{tips: ([.[] | .freshness.chainView.chainEpoch.visibleTip] | unique),
-    indexed: ([.[] | .freshness.chainView.materializedViews.indexedHeight] | unique),
-    summary: .[0].summary, entries: [.[].entries[] | {transactionId, blockHeight}]}' "$pages"
-  rm -f "$pages"
+  local address=$1 end=$2
+  pages from_cursor '.[0].nextCursor' \
+    "$(jq -nc --arg a "$address" --argjson e "$end" '{address: {address: $a}, end_height: $e}')" \
+    explorer TransparentAddressActivity \
+    | jq -sc 'map(.[0]) | {tips: ([.[] | .freshness.chainView.chainEpoch.visibleTip] | unique),
+        indexed: ([.[] | .freshness.chainView.materializedViews.indexedHeight] | unique),
+        summary: .[0].summary, entries: [.[].entries[] | {transactionId, blockHeight}]}'
 }
 
 # Prints Zinder's native and Explorer answers for one address record.
@@ -754,6 +776,18 @@ zinder_address() {
   } | jq -sc '{balance: .[0], by_lock: .[1], utxos: .[2], history: .[3], activity: .[4]}'
 }
 
+# Prints CompactTxStreamer.GetAddressUtxos on PORT for ADDRESS as one array.
+# One unary answer holds at most 100,000 outputs and only whole heights, so
+# each page asks for up to that many from the height after the last one the
+# previous page held, until a page holds none.
+lightwalletd_address_utxos() {
+  local port=$1 address=$2
+  pages startHeight '.[0].addressUtxos | if length == 0 then null else last.height | tonumber + 1 end' \
+    "$(jq -nc --arg a "$address" '{addresses: [$a], maxEntries: 100000}')" \
+    lightwalletd_at "$port" GetAddressUtxos \
+    | jq -sc '[.[][].addressUtxos[]]'
+}
+
 # Prints a lightwalletd composition's answers for one script address: both
 # balance methods, both unspent-output methods, and both history methods from
 # FROM to END.
@@ -766,8 +800,7 @@ lightwalletd_address() {
       | jq -c '.valueZat | tonumber' || exit 1
     lightwalletd_at "$port" GetTaddressBalanceStream "$(jq -nc --arg a "$address" '{address: $a}')" \
       | jq -c '.valueZat | tonumber' || exit 1
-    lightwalletd_at "$port" GetAddressUtxos "$(jq -nc --arg a "$address" '{addresses: [$a]}')" \
-      | jq -c '[.addressUtxos[]]' || exit 1
+    lightwalletd_address_utxos "$port" "$address" || exit 1
     lightwalletd_at "$port" GetAddressUtxosStream "$(jq -nc --arg a "$address" '{addresses: [$a]}')" \
       | jq -sc . || exit 1
     lightwalletd_at "$port" GetTaddressTxids "$filter" | jq -sc . || exit 1
@@ -932,11 +965,11 @@ check_addresses() {
 # getaddressutxos for the output's lookup string (unspent or spent) and the
 # post-quantum input of its chain that names the outpoint (the spender).
 check_spend_status() {
-  local id=$1 label=$2 dir=$3 expected request answer lines total deadline txid
+  local id=$1 label=$2 dir=$3 expected=$3/spend-expected.json lines total deadline txid
   jq -c '.[] | {txid, n}' <<<"$(jq -sc '[.[].txs[] | .txid as $t | .pqvout[] | {txid: $t, n}]' "$dir/chain.jsonl")" \
     >>"$work/pq-outpoints.jsonl"
   sort -u "$work/pq-outpoints.jsonl" -o "$work/pq-outpoints.jsonl"
-  expected=$(jq -n --slurpfile chain "$dir/chain.jsonl" --slurpfile seen "$work/pq-outpoints.jsonl" \
+  jq -n --slurpfile chain "$dir/chain.jsonl" --slurpfile seen "$work/pq-outpoints.jsonl" \
     --slurpfile answers "$dir/addresses.jsonl" '
     [$chain[] | .height as $h | .hash as $b | .txs[] | .txid as $t
       | .pqvin | to_entries[] | {key: "\(.value.txid):\(.value.vout)",
@@ -946,37 +979,17 @@ check_spend_status() {
     | [$seen[] | "\(.txid):\(.n)" as $k | .txid as $t | . + {key: $k,
         status: (if ($mined | index($t)) == null then "not_found"
                  elif ($unspent | index($k)) != null then "unspent" else "spent" end),
-        spender: $spends[$k]}]')
+        spender: $spends[$k]}]' >"$expected"
   lines=$(jq -r '.[] | select((.status == "spent") != (.spender != null))
     | "\(.key): node getaddressutxos says \(.status), but its chain \(if .spender then "spends it in \(.spender.txid)" else "holds no input that spends it" end)"' \
-    <<<"$expected")
-  tally "$id" "$(jq 'length' <<<"$expected")" "$lines"
-  request=$(jq -c '{outpoints: map({transaction_id: .txid, output_index: .n})}' <<<"$expected")
-  deadline=$((SECONDS + timeout_secs))
-  while :; do
-    answer=$(wallet TransparentOutpointSpendStatus "$request" 2>>"$work/grpc-errors.log") || answer='{}'
-    jq -e --argjson h "$(rpc getblockcount)" '.chainView.chainEpoch.visibleTip.height == $h' <<<"$answer" >/dev/null \
-      && break
-    (( SECONDS < deadline )) || break
-    sleep 1
-  done
-  lines=$(jq -rn --argjson want "$expected" --argjson got "$answer" '
-    [$want[] | {key, status, spender}] as $w | ($got.entries // []) as $g
-    | range(0; $w | length) as $i | $w[$i] as $e | ($g[$i] // {}) as $z
-    | if $e.status == "unspent" and $z.unspent == null then
-        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: unspent"
-      elif $e.status == "not_found" and $z.notFound == null then
-        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: no mined transaction creates it"
-      elif $e.status == "spent" and ($z.spentBy == null
-          or $z.spentBy.spendingTransactionId != $e.spender.txid or $z.spentBy.inputIndex != $e.spender.input
-          or $z.spentBy.block != {height: $e.spender.height, blockHash: $e.spender.hash}
-          or $z.spentBy.postQuantumInput != true) then
-        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: spent by post-quantum input \($e.spender.input) of \($e.spender.txid) at \($e.spender.height)"
-      else empty end')
-  tally "$id" "$(jq 'length' <<<"$expected")" "$lines"
+    "$expected")
+  tally "$id" "$(jq 'length' "$expected")" "$lines"
+  outpoint_spend_statuses "$expected" >"$dir/spend-answers.json"
+  lines=$(spend_status_mismatches "$expected" "$dir/spend-answers.json")
+  tally "$id" "$(jq 'length' "$expected")" "$lines"
   # Explorer detail of every mined transaction with post-quantum outputs.
   : >"$dir/details.jsonl"
-  for txid in $(jq -r '.[] | select(.status != "not_found") | .txid' <<<"$expected" | sort -u); do
+  for txid in $(jq -r '.[] | select(.status != "not_found") | .txid' "$expected" | sort -u); do
     deadline=$((SECONDS + timeout_secs))
     while :; do
       explorer TransactionDetail "{\"transaction_id\":\"$txid\"}" >"$dir/detail.json" 2>>"$work/grpc-errors.log" \
@@ -991,18 +1004,66 @@ check_spend_status() {
   done
   rm -f "$dir/detail.json"
   lines=$(post_quantum_detail_mismatches "$expected" "$dir/details.jsonl")
-  total=$(jq '[.[] | select(.status != "not_found")] | length' <<<"$expected")
+  total=$(jq '[.[] | select(.status != "not_found")] | length' "$expected")
   tally "$id" "$total" "$lines"
-  jq -c '.[]' <<<"$expected" >"$dir/spend-status.jsonl"
+  jq -c '.[]' "$expected" >"$dir/spend-status.jsonl"
+}
+
+# Prints WalletQuery.TransparentOutpointSpendStatus's entry for each outpoint
+# ({txid, n}) in the JSON array in FILE, as one array in the same order. A
+# request names at most 1,024 outpoints, the most WalletQuery accepts.
+outpoint_spend_statuses() {
+  local count
+  count=$(jq length "$1")
+  { (( count == 0 )) || in_batches 1024 0 $((count - 1)) outpoint_spend_status_batch "$1"; } | jq -sc 'add // []'
+}
+
+# outpoint_spend_status_batch FILE FIRST LAST prints the entries for outpoints
+# FIRST to LAST of FILE from one request, read again until it answers at the
+# node's tip or timeout_secs pass. An outpoint the answer leaves out gets {}.
+outpoint_spend_status_batch() {
+  local file=$1 first=$2 last=$3 request answer deadline tip hash
+  request=$(jq -c --argjson f "$first" --argjson l "$last" \
+    '{outpoints: [.[$f:$l + 1][] | {transaction_id: .txid, output_index: .n}]}' "$file")
+  deadline=$((SECONDS + timeout_secs))
+  while :; do
+    read -r tip hash <<<"$(node_tip)"
+    answer=$(wallet TransparentOutpointSpendStatus "$request" 2>>"$work/grpc-errors.log") || answer='{}'
+    jq -e --argjson h "${tip:-null}" --arg b "${hash:-}" \
+      '.chainView.chainEpoch.visibleTip | .height == $h and .hash == $b' <<<"$answer" >/dev/null && break
+    (( SECONDS < deadline )) || break
+    sleep 1
+  done
+  jq -c --argjson n $((last - first + 1)) '[range(0; $n) as $i | (.entries // [])[$i] // {}]' <<<"$answer"
+}
+
+# Prints one line for each outpoint in the JSON array in EXPECTED_FILE (the
+# node's status of each) that the entry at the same position of the JSON array
+# in ANSWERS_FILE (WalletQuery.TransparentOutpointSpendStatus) describes
+# differently.
+spend_status_mismatches() {
+  jq -rn --slurpfile want "$1" --slurpfile got "$2" '
+    [$want[0][] | {key, status, spender}] as $w | $got[0] as $g
+    | range(0; $w | length) as $i | $w[$i] as $e | ($g[$i] // {}) as $z
+    | if $e.status == "unspent" and $z.unspent == null then
+        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: unspent"
+      elif $e.status == "not_found" and $z.notFound == null then
+        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: no mined transaction creates it"
+      elif $e.status == "spent" and ($z.spentBy == null
+          or $z.spentBy.spendingTransactionId != $e.spender.txid or $z.spentBy.inputIndex != $e.spender.input
+          or $z.spentBy.block != {height: $e.spender.height, blockHash: $e.spender.hash}
+          or $z.spentBy.postQuantumInput != true) then
+        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: spent by post-quantum input \($e.spender.input) of \($e.spender.txid) at \($e.spender.height)"
+      else empty end'
 }
 
 # Prints one line for each post-quantum output that the
 # ExplorerQuery.TransactionDetail answers in DETAILS_FILE omit, add, or
-# describe differently from EXPECTED, the node's post-quantum outputs keyed by
-# txid:index.
+# describe differently from the node's post-quantum outputs in the JSON array
+# in EXPECTED_FILE, keyed by txid:index.
 post_quantum_detail_mismatches() {
-  jq -rn --argjson want "$1" --slurpfile details "$2" '
-    INDEX($want[]; .key) as $w | $details[] | .txid as $t
+  jq -rn --slurpfile want "$1" --slurpfile details "$2" '
+    $want[0] as $want | INDEX($want[]; .key) as $w | $details[] | .txid as $t
     | if (.detail.postQuantumOutputs // null) == null then "\($t): ExplorerQuery.TransactionDetail failed or lists no post-quantum outputs"
       else [.detail.postQuantumOutputs[] | "\($t):\(.outputIndex)"] as $listed
       | ($want[] | select(.txid == $t and .status != "not_found" and (.key | IN($listed[]) | not))
@@ -1241,50 +1302,60 @@ check_lightwalletd_refusals() {
   note E11 "$total lightwalletd address calls with a post-quantum address refused ($(IFS=,; echo "${compositions[*]#*:}"))"
 }
 
-# Prints the transaction IDs that WalletQuery.MempoolSnapshot,
-# ExplorerQuery.MempoolActivity, and CompactTxStreamer.GetMempoolTx list, as
-# one JSON object of three arrays.
+# Reads every page of WalletQuery.MempoolSnapshot (up to 1,024 entries a
+# page) and ExplorerQuery.MempoolActivity (up to 256), and the
+# CompactTxStreamer.GetMempoolTx stream, into PREFIX-snapshot.json and
+# PREFIX-activity.json (each {entries}) and PREFIX-lightwalletd.json (an array).
+# It fails when any read fails, so a read that prints nothing never counts as
+# an empty mempool.
+read_mempool_surfaces() {
+  local prefix=$1
+  pages from_cursor '.[0].nextCursor' '{"max_entries":1024}' wallet MempoolSnapshot \
+    | jq -sc '{entries: [.[][].entries[]]}' >"$prefix-snapshot.json" \
+    && pages from_cursor '.[0].nextCursor' '{"max_entries":256}' explorer MempoolActivity \
+    | jq -sc '{entries: [.[][].entries[]]}' >"$prefix-activity.json" \
+    && lightwalletd GetMempoolTx "{\"poolTypes\":$all_pools}" | jq -sc . >"$prefix-lightwalletd.json"
+}
+
+# Writes the transaction IDs that WalletQuery.MempoolSnapshot,
+# ExplorerQuery.MempoolActivity, and CompactTxStreamer.GetMempoolTx list to
+# FILE, as one JSON object of three arrays.
 mempool_listing() {
-  local snapshot activity compact
-  # A failed call prints nothing, which a slurp would read as an empty list.
-  snapshot=$(wallet MempoolSnapshot '{"max_entries":1000}') || return 1
-  activity=$(explorer MempoolActivity '{"max_entries":256}') || return 1
-  compact=$(lightwalletd GetMempoolTx "{\"poolTypes\":$all_pools}") || return 1
-  jq -nc --argjson snapshot "$(jq -c '[.entries[].transactionId]' <<<"$snapshot")" \
-    --argjson activity "$(jq -c '[.entries[].transactionId]' <<<"$activity")" \
-    --argjson lightwalletd "$(jq -sc '[.[].txid]' <<<"$compact")" \
-    '{$snapshot, $activity, $lightwalletd}'
+  local file=$1
+  read_mempool_surfaces "$work/mempool-listing" || return 1
+  jq -nc --slurpfile s "$work/mempool-listing-snapshot.json" --slurpfile a "$work/mempool-listing-activity.json" \
+    --slurpfile l "$work/mempool-listing-lightwalletd.json" \
+    '{snapshot: [$s[0].entries[].transactionId], activity: [$a[0].entries[].transactionId],
+      lightwalletd: [$l[0][].txid]}' >"$file"
 }
 
 # Waits until every transaction in FILE is listed (`present`) by
 # WalletQuery.MempoolSnapshot, or listed by none of the three mempool
 # surfaces (`absent`).
 wait_for_mempool() {
-  local want=$1 file=$2 deadline=$((SECONDS + timeout_secs)) listing
+  local want=$1 file=$2 deadline=$((SECONDS + timeout_secs)) listing=$work/mempool-listing.json
   while (( SECONDS < deadline )); do
-    listing=$(mempool_listing 2>/dev/null) || listing=""
-    if [[ -n "$listing" ]] && jq -se --arg want "$want" --argjson m "$listing" '
-        if $want == "present" then all(.[]; .txid as $t | $m.snapshot | index($t))
-        else all(.[]; .txid as $t | .txid_b64 as $b | ($m.snapshot | index($t)) == null
-          and ($m.activity | index($t)) == null and ($m.lightwalletd | index($b)) == null) end' \
+    rm -f "$listing"
+    if mempool_listing "$listing" 2>/dev/null && jq -se --arg want "$want" --slurpfile m "$listing" '
+        $m[0] as $m
+        | if $want == "present" then all(.[]; .txid as $t | $m.snapshot | index($t))
+          else all(.[]; .txid as $t | .txid_b64 as $b | ($m.snapshot | index($t)) == null
+            and ($m.activity | index($t)) == null and ($m.lightwalletd | index($b)) == null) end' \
         "$file" >/dev/null; then
       return 0
     fi
     sleep 1
   done
-  echo >&2 "mempool surfaces after ${timeout_secs}s: ${listing:-unavailable}"
+  echo >&2 "mempool surfaces after ${timeout_secs}s: $(cat "$listing" 2>/dev/null || echo unavailable)"
   return 1
 }
 
 # Compares the mempool surfaces with the node for each resubmitted version 7
 # transaction, including the fee it states, which every mempool fee surface
-# now serves.
+# now serves. MEMPOOL_FILE holds the node's `getrawmempool true` answer.
 check_mempool_surfaces() {
   local mempool=$1 lines total listed
-  if ! { wallet MempoolSnapshot '{"max_entries":1000}' >"$work/mempool-snapshot.json" \
-    && explorer MempoolActivity '{"max_entries":256}' >"$work/mempool-activity.json" \
-    && lightwalletd GetMempoolTx "{\"poolTypes\":$all_pools}" | jq -sc . >"$work/mempool-lightwalletd.json"; }
-  then
+  if ! read_mempool_surfaces "$work/mempool"; then
     mismatch E8 "a mempool surface read failed while the resubmitted transactions were pending"
     return
   fi
@@ -1323,8 +1394,8 @@ check_mempool_surfaces() {
   tally E8 $((total * 5)) "$lines"
   # E7: the pending fee equals the fee `getrawmempool true` reports, which
   # equals the fee the mined copy stated.
-  lines=$(jq -rn "${inputs[@]}" --argjson mempool "$mempool" "$prelude"'
-    | ($mempool[.txid].fee // null | if . == null then null else (. * 100000000 | round) end) as $fee
+  lines=$(jq -rn "${inputs[@]}" --slurpfile mempool "$mempool" "$prelude"'
+    | ($mempool[0][.txid].fee // null | if . == null then null else (. * 100000000 | round) end) as $fee
     | ($fee | compact_fee) as $compact_fee
     | (if $fee == null then "\(.txid): node getrawmempool reports no fee"
        elif $fee != -.fee_delta then "\(.txid): node getrawmempool fee \($fee), mined fee bundle \(-.fee_delta)"
@@ -1401,8 +1472,9 @@ check_e8() {
   while read -r hex; do
     rpc sendrawtransaction "[\"$hex\"]" >/dev/null || mismatch E8 "the node refused a resubmitted transaction"
   done < <(jq -r .hex "$work/resubmitted.jsonl")
-  mempool=$(rpc getrawmempool '[true]')
-  echo "node mempool: $(jq -c 'keys' <<<"$mempool")"
+  mempool="$work/node-mempool.json"
+  rpc getrawmempool '[true]' >"$mempool"
+  echo "node mempool: $(jq -c 'keys' "$mempool")"
   if wait_for_mempool present "$work/resubmitted.jsonl"; then
     passed E8
     check_mempool_surfaces "$mempool"
@@ -1458,20 +1530,20 @@ reorganized_spends() {
           spender: {txid: $t, input: .key, height: $h, hash: $b}}]' "$work/reorg-range.jsonl"
 }
 
-# Checks each outpoint in SPENDS against the node and Zinder: on the
-# replacement branch (WANT=unspent) the node's getaddressutxos lists it and
-# WalletQuery reports it unspent; on the original branch (WANT=spent) the node
-# no longer lists it and WalletQuery reports its original spender.
+# Checks each outpoint in the JSON array in SPENDS_FILE against the node and
+# Zinder: on the replacement branch (WANT=unspent) the node's getaddressutxos
+# lists it and WalletQuery reports it unspent; on the original branch
+# (WANT=spent) the node no longer lists it and WalletQuery reports its
+# original spender.
 check_reorganized_spends() {
-  local label=$1 want=$2 spends=$3 answer lines unspent
-  [[ "$spends" != "[]" ]] || return 0
-  unspent=$(jq -sc '[.[] | select(.record.kind == "post_quantum") | .node.utxos[] | "\(.txid):\(.index)"]' \
-    "$last_checkpoint/addresses.jsonl")
-  answer=$(wallet TransparentOutpointSpendStatus "$(jq -c '{outpoints: map({transaction_id: .txid, output_index: .n})}' \
-    <<<"$spends")" 2>>"$work/grpc-errors.log") || answer='{}'
-  lines=$(jq -rn --argjson s "$spends" --argjson z "$answer" --argjson u "$unspent" --arg want "$want" \
-    --arg label "$label" '
-    range(0; $s | length) as $i | $s[$i] as $e | (($z.entries // [])[$i] // {}) as $g
+  local label=$1 want=$2 spends=$3 lines
+  [[ "$(jq length "$spends")" != 0 ]] || return 0
+  jq -sc '[.[] | select(.record.kind == "post_quantum") | .node.utxos[] | "\(.txid):\(.index)"]' \
+    "$last_checkpoint/addresses.jsonl" >"$work/reorg-unspent.json"
+  outpoint_spend_statuses "$spends" >"$work/reorg-answers.json"
+  lines=$(jq -rn --slurpfile s "$spends" --slurpfile z "$work/reorg-answers.json" \
+    --slurpfile u "$work/reorg-unspent.json" --arg want "$want" --arg label "$label" '
+    $s[0] as $s | $u[0] as $u | range(0; $s | length) as $i | $s[$i] as $e | ($z[0][$i] // {}) as $g
     | (($u | index($e.key)) != null) as $node_unspent
     | if $want == "unspent" and ($node_unspent | not) then
         "\($label) \($e.key): the node does not list the coin as unspent, so the replacement branch still spends it and the round does not reorganize the spend out"
@@ -1483,7 +1555,7 @@ check_reorganized_spends() {
           or $g.spentBy.block.blockHash != $e.spender.hash) then
         "\($label) \($e.key): WalletQuery.TransparentOutpointSpendStatus \($g), node: spent by \($e.spender.txid) at \($e.spender.height)"
       else empty end')
-  tally E6 "$(jq length <<<"$spends")" "$lines"
+  tally E6 "$(jq length "$spends")" "$lines"
 }
 
 # Replaces the newest DEPTH blocks with a longer branch, returns the node to
@@ -1495,10 +1567,11 @@ reorg_round() {
   read -r tip tip_hash <<<"$(node_tip)"
   height=$((tip - depth + 1))
   original=$(block_hash_at "$height")
-  spends=$(reorganized_spends "$height")
+  spends="$work/reorg-$label-spends.json"
+  reorganized_spends "$height" >"$spends"
   echo "$label reorg: replacing blocks $height to $tip with $((depth + 1)) new blocks;" \
-    "it reorganizes out the spend of $(jq -c 'map(.key)' <<<"$spends")"
-  if [[ "$label" == deep && "$spends" == "[]" ]]; then
+    "it reorganizes out the spend of $(jq -c 'map(.key)' "$spends")"
+  if [[ "$label" == deep && "$(jq length "$spends")" == 0 ]]; then
     mismatch E6 "deep: blocks $height to $tip spend no post-quantum coin that an older block created"
   fi
   invalidate "$original"
@@ -1531,7 +1604,7 @@ reorg_round() {
     || mismatch E6 "$label: after reconsidering the replacement branch the node is at $now, not $((tip + 2))"
   follow_node E6 "$label, after extending the original branch"
   check_addresses E6 "$label-extended"
-  reorganized_spend_count=$((reorganized_spend_count + $(jq length <<<"$spends")))
+  reorganized_spend_count=$((reorganized_spend_count + $(jq length "$spends")))
 }
 
 # E6: a one-block reorg and a deeper one that reorganizes out the newest block
@@ -1810,19 +1883,12 @@ compare_displaced_program='
 # post-quantum coinbase outputs as the node served them, beside the node's
 # current block at that height. Run it after check_capabilities.
 check_displaced_blocks() {
-  local final=$1 cursor="" lines count
-  : >"$work/displaced.jsonl"
-  while :; do
-    if ! explorer DisplacedBlockHistory "$(jq -nc --arg c "$cursor" '{page_size: 100}
-        + (if $c == "" then {} else {cursor: $c} end)')" >"$work/displaced-page.json" 2>>"$work/grpc-errors.log"; then
-      mismatch E15 "ExplorerQuery.DisplacedBlockHistory failed; see grpc-errors.log"
-      break
-    fi
-    jq -c '(.entries // [])[]' "$work/displaced-page.json" >>"$work/displaced.jsonl"
-    jq -e '.hasMore == true' "$work/displaced-page.json" >/dev/null || break
-    cursor=$(jq -r .nextCursor "$work/displaced-page.json")
-  done
-  rm -f "$work/displaced-page.json"
+  local final=$1 lines count
+  if ! pages cursor 'if .[0].hasMore then .[0].nextCursor else null end' '{"page_size":100}' \
+      explorer DisplacedBlockHistory 2>>"$work/grpc-errors.log" \
+      | jq -c '.[][] | (.entries // [])[]' >"$work/displaced.jsonl"; then
+    mismatch E15 "ExplorerQuery.DisplacedBlockHistory failed; see grpc-errors.log"
+  fi
   count=$(jq -s length "$work/displaced.jsonl")
   lines=$(jq -rn --slurpfile seen "$work/node-blocks-seen.jsonl" --slurpfile final "$final" \
     --slurpfile archived "$work/displaced.jsonl" --slurpfile infos "$work/server-info.jsonl" \
