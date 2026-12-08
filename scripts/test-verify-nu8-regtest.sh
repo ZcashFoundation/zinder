@@ -764,4 +764,657 @@ displaced_blocks() {
 grep -q '^displaced block a5 at 5: ExplorerQuery.DisplacedBlockHistory ' <<<"$(displaced_blocks populated 1)" \
   || fail "E15 accepted an archived coinbase that differs from the node's"
 
+# Records every outcome a check reports, one line each.
+record_outcomes() {
+  tally() { printf 'tally %s %s\n%s' "$1" "$2" "${3:+$3$'\n'}"; }
+  passed() { printf 'passed %s\n' "$1"; }
+  mismatch() { printf 'mismatch %s %s\n' "$1" "$2"; }
+  note() { :; }
+  documented_gap() { :; }
+}
+
+# A chain snapshot line as snapshot_node_chain writes it. TXS is a JSON array
+# of partial transactions; each gets the fields the snapshot always carries.
+snapshot_block() {
+  jq -nc --argjson height "$1" --arg hash "$2" --argjson txs "$3" '{height: $height, hash: $hash,
+    raw_b64: "cmF3", hash_b64: "aGFzaA==", txs: [$txs | to_entries[] | .key as $index | {index: $index,
+      txid: "t\($height)\($index)", txid_b64: "dA==", version: 5, hex: "00", hex_b64: "AA==", vin: [],
+      vout: [], pqvin: [], pqvout: [], fee_delta: null, ironwood: 0, shielded: 0} + .value
+      | .mempool_compact = ((.vout | length) + .shielded + .ironwood)
+      | .compact = (.mempool_compact + (.vin | length))]}'
+}
+
+# E1 passes on a chain whose blocks after NU8 fund and spend a post-quantum
+# coin in version 7 transactions, and fails on one without them.
+e1_outcome() {
+  (
+    snapshot="$fixture_root/e1-$1.jsonl"
+    activation=2
+    snapshot_block 1 h1 '[{"version": 4}]' >"$snapshot"
+    if [[ "$1" == populated ]]; then
+      snapshot_block 2 h2 '[{"version": 7}, {"version": 7, "pqvout": [{"n": 0, "value": 5}]}]' >>"$snapshot"
+      snapshot_block 3 h3 '[{"version": 7}, {"version": 7, "pqvin": [{"txid": "t21", "vout": 0}]}]' >>"$snapshot"
+    else
+      snapshot_block 2 h2 '[{"version": 5}]' >>"$snapshot"
+    fi
+    record_outcomes
+    eval "$(extract_function check_e1)"
+    check_e1
+  )
+}
+[[ "$(e1_outcome populated)" == "passed E1" ]] || fail "E1 rejected a funded and spent post-quantum coin: $(e1_outcome populated)"
+grep -q '^mismatch E1 the node chain after NU8 holds {"version_7":0,"pqvout":0,"pqvin":0}' <<<"$(e1_outcome empty)" \
+  || fail "E1 passed a chain without post-quantum coins: $(e1_outcome empty)"
+
+# E2 counts the transaction versions on each side of NU8 after comparing the
+# chain, which the long-chain case above covers.
+e2_outcome() {
+  (
+    snapshot="$fixture_root/e2-$1.jsonl"
+    activation=2
+    if [[ "$1" == populated ]]; then
+      snapshot_block 1 h1 '[{"version": 4}, {"version": 5}]' >"$snapshot"
+      snapshot_block 2 h2 '[{"version": 7}, {"version": 6}]' >>"$snapshot"
+    else
+      snapshot_block 0 h0 '[{"version": 4}]' >"$snapshot"
+    fi
+    compare_chain() { printf 'compared %s\n' "$1"; }
+    record_outcomes
+    eval "$(extract_function check_e2)"
+    check_e2
+  )
+}
+[[ "$(e2_outcome populated)" == "compared E2
+passed E2" ]] || fail "E2 rejected versions 4, 5, 6, and 7: $(e2_outcome populated)"
+grep -q '^mismatch E2 the chain does not hold versions 4 before NU8, 5, 6, and 7 after NU8' <<<"$(e2_outcome empty)" \
+  || fail "E2 passed a chain without the versions it compares: $(e2_outcome empty)"
+
+# The mined compact surfaces are read from WalletQuery.CompactBlocksInRange
+# and CompactTxStreamer.GetBlockRange as grpcurl prints them, and E11 compares
+# them with the node chain: a script spend with post-quantum and Ironwood
+# parts passes, and a chain with no transaction after NU8 fails only the
+# check that some transaction holds both.
+e11_outcome() {
+  (
+    work="$fixture_root/e11-$1"
+    mkdir -p "$work"
+    activation=2
+    snapshot="$work/chain.jsonl"
+    all_pools='["TRANSPARENT"]'
+    script='{"n": 0, "value": 3, "script": "76a9", "address": "tmA", "script_b64": "dqk="}'
+    if [[ "$1" == populated ]]; then
+      snapshot_block 2 h2 "[{\"txid_b64\": \"Yw==\", \"version\": 7, \"vout\": [$script]},
+        {\"txid_b64\": \"dA==\", \"version\": 7, \"vin\": [{\"txid\": \"70\", \"vout\": 1, \"txid_b64\": \"cA==\"}],
+         \"vout\": [$script], \"pqvout\": [{\"n\": 1, \"value\": 5}], \"ironwood\": 2}]" >"$snapshot"
+    else
+      : >"$snapshot"
+    fi
+    wallet_range() {
+      [[ "$1" == CompactBlocksInRange ]] || return 1
+      echo '{"header": {"chainEpoch": {}}}'
+      [[ -s "$snapshot" ]] || return 0
+      jq -c '{item: {height, blockHash: .hash, previousBlockHash: "p", time: 1, chainMetadata: {},
+        transactions: [.txs[] | {index: (.index | tostring), transactionId: .txid_b64, data: {feeZat: "0",
+          saplingSpends: [], saplingOutputs: [], orchardActions: [],
+          ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}],
+          transparentInputs: [.vin[] | {previousTransactionId: .txid_b64, previousOutputIndex: .vout}],
+          transparentOutputs: [.vout[] | {valueZat: (.value | tostring), scriptPubKey: .script_b64}]}}]}}' \
+        "$snapshot"
+    }
+    lightwalletd() {
+      [[ "$1" == GetBlockRange ]] || return 1
+      [[ -s "$snapshot" ]] || return 0
+      jq -c '{protoVersion: 1, height: (.height | tostring), hash: .hash_b64, prevHash: "", time: 1, header: "",
+        vtx: [.txs[] | {index: (.index | tostring), txid: .txid_b64, fee: 0, spends: [], outputs: [], actions: [],
+          vin: [.vin[] | {prevoutTxid: .txid_b64, prevoutIndex: .vout}],
+          vout: [.vout[] | {value: (.value | tostring), scriptPubKey: .script_b64}],
+          ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}]}],
+        chainMetadata: {}}' "$snapshot"
+    }
+    record_outcomes
+    eval "$(extract_function collect_compact_blocks)"
+    eval "$(extract_function check_e11)"
+    collect_compact_blocks 2
+    check_e11
+  )
+}
+[[ "$(e11_outcome populated)" == "tally E11 10
+passed E11" ]] || fail "E11 rejected compact blocks that match the node: $(e11_outcome populated)"
+[[ "$(e11_outcome empty)" == "tally E11 0
+mismatch E11 no transaction after NU8 holds both post-quantum parts and Ironwood actions" ]] \
+  || fail "E11 did not report a chain without post-quantum and Ironwood parts: $(e11_outcome empty)"
+
+# Checks over transactions the node chain does not hold count nothing and
+# report nothing, so their outcome depends only on the checks that do run.
+empty_checks=$(
+  work="$fixture_root/empty-checks"
+  mkdir -p "$work"
+  activation=2
+  : >"$work/v7-transactions.jsonl"
+  : >"$work/native-compact.jsonl"
+  : >"$work/lightwalletd-compact.jsonl"
+  : >"$work/resubmitted.jsonl"
+  echo '{}' >"$work/transaction-reads.json"
+  echo '{}' >"$work/node-mempool.json"
+  snapshot="$work/chain.jsonl"
+  snapshot_block 2 h2 '[{"version": 7}]' >"$snapshot"
+  all_pools='["TRANSPARENT"]'
+  wallet() { echo '{"entries": [], "nextCursor": ""}'; }
+  explorer() { echo '{"entries": [], "nextCursor": ""}'; }
+  lightwalletd() { :; }
+  read_transactions() { cat >/dev/null; echo '{}' >"$1"; }
+  snapshot_node_chain() { cp "$snapshot" "$1"; }
+  record_outcomes
+  eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+  for function in check_e4 check_e4_spent_values check_e7_mined pages read_mempool_surfaces \
+    check_mempool_surfaces e8_replacement_height; do
+    eval "$(extract_function "$function")"
+  done
+  check_e4
+  check_e4_spent_values
+  check_e7_mined
+  check_mempool_surfaces "$work/node-mempool.json"
+  echo "replace from [$(e8_replacement_height 2)]"
+)
+[[ "$empty_checks" == "tally E4 0
+tally E7 0
+tally E8 0
+tally E7 0
+tally E11 0
+replace from []" ]] || fail "checks over no transactions reported something: $empty_checks"
+
+# Services that answer ServerInfo with nothing fail E12 for every name.
+no_server_info=$(
+  work="$fixture_root/no-server-info"
+  mkdir -p "$work"
+  wallet() { return 1; }
+  explorer() { echo '{"info": {"common": {}}}'; }
+  ingest_control() { echo '{}'; }
+  record_outcomes
+  eval "$(extract_function check_capabilities)"
+  check_capabilities
+)
+for service in WalletQuery ExplorerQuery IngestControl; do
+  grep -q "^mismatch E12 $service does not advertise" <<<"$no_server_info" \
+    || grep -q "^$service does not advertise" <<<"$no_server_info" \
+    || fail "E12 accepted a $service without capabilities: $no_server_info"
+done
+
+# The checks below share one node chain after NU8 activates at 2: block 2
+# pays its coinbase to tmC and a script output to tmA and a post-quantum
+# output, and block 3 spends all three into a new script output to tmA.
+commitment=$(printf 'cc%.0s' {1..32})
+commitment_b64=$(xxd -r -p <<<"$commitment" | base64 -w0)
+address_chain() {
+  snapshot_block 2 h2 "[{\"txid\": \"c2\", \"vout\": [{\"n\": 0, \"value\": 625, \"script\": \"76a9cc\",
+      \"address\": \"tmC\", \"script_b64\": \"dqnM\"}]}, {\"txid\": \"a1\", \"version\": 7,
+    \"vout\": [{\"n\": 0, \"value\": 10, \"script\": \"76a9\", \"address\": \"tmA\", \"script_b64\": \"dqk=\"}],
+    \"pqvout\": [{\"n\": 1, \"value\": 5, \"format\": 0, \"scheme\": 1, \"commitment\": \"$commitment\",
+      \"commitment_b64\": \"$commitment_b64\"}]}]" >"$1"
+  snapshot_block 3 h3 '[{"txid": "c3"}, {"txid": "b1", "version": 7,
+    "vin": [{"txid": "a1", "vout": 0}, {"txid": "c2", "vout": 0}],
+    "pqvin": [{"txid": "a1", "vout": 1}],
+    "vout": [{"n": 0, "value": 4, "script": "76a9", "address": "tmA", "script_b64": "dqk="}]}]' >>"$1"
+}
+address_programs="$(extract_program base64_map_program)
+$(extract_program pq_lookup_program)
+$(extract_function base64_map)
+$(extract_function hex_to_base64)
+$(extract_function sha256_base64)"
+
+# The addresses to compare are the post-quantum key the chain pays, by its
+# lookup string, and each script address that a transaction with post-quantum
+# parts pays or spends from, once. A chain that pays no post-quantum key
+# aborts the run.
+collected_addresses() {
+  (
+    work="$fixture_root/addresses-$1"
+    mkdir -p "$work"
+    snapshot="$work/chain.jsonl"
+    if [[ "$1" == populated ]]; then
+      address_chain "$snapshot"
+    else
+      snapshot_block 2 h2 '[{"txid": "c2", "vout": [{"n": 0, "value": 1, "script": "76a9", "address": "tmA"}]}]' \
+        >"$snapshot"
+    fi
+    abort() { echo "abort: $*"; exit 1; }
+    eval "$address_programs"
+    eval "$(extract_function collect_addresses)"
+    collect_addresses
+    cat "$work/addresses.jsonl"
+  )
+}
+collected="$fixture_root/collected.jsonl"
+collected_output=$(collected_addresses populated)
+[[ "$(head -1 <<<"$collected_output")" == "addresses: 1 post-quantum, 2 script" ]] \
+  || fail "collect_addresses did not name one post-quantum key and two script addresses: $collected_output"
+tail -n +2 <<<"$collected_output" >"$collected"
+expected_lock_hashes=$(python3 -I -c '
+import base64, hashlib, sys
+for preimage in sys.argv[1:]:
+    print(base64.b64encode(hashlib.sha256(bytes.fromhex(preimage)).digest()).decode())
+' "010001$commitment" 0076a9 0076a9cc | paste -sd' ')
+[[ "$(jq -sr --arg c "$commitment_b64" '[(.[0] | .kind == "post_quantum" and (.address | startswith("turegtest1"))
+    and .lock == {format: 0, scheme: 1, commitment: $c}), (.[1] | .address == "tmA" and .script_b64 == "dqk="),
+    (.[2] | .address == "tmC" and .script_b64 == "dqnM"), length == 3] | all' "$collected")" == true ]] || fail "collect_addresses wrote other records: $(cat "$collected")"
+[[ "$(jq -sr 'map(.lock_hash) | join(" ")' "$collected")" == "$expected_lock_hashes" ]] \
+  || fail "collect_addresses computed other lock hashes than $expected_lock_hashes: $(cat "$collected")"
+[[ "$(collected_addresses empty || true)" == "abort: the node chain pays no post-quantum key of format 0" ]] \
+  || fail "collect_addresses accepted a chain without post-quantum keys: $(collected_addresses empty || true)"
+
+# An address checkpoint compares each address's node answers with Zinder's
+# native, Explorer, and lightwalletd answers, following every page of each
+# paged method, then the spend status of each post-quantum outpoint. MODE
+# `populated` serves the chain above, `empty` an address history with
+# nothing in it, and `first-page` the chain above with an Explorer activity
+# read that ends after its first page.
+address_checkpoint() {
+  local mode=$1
+  (
+    work="$fixture_root/checkpoint-$mode"
+    mkdir -p "$work/checkpoints"
+    activation=2 timeout_secs=0 postgres_active="" compat_port=1 checkpoint_count=0
+    chain="$work/chain.jsonl"
+    cp "$collected" "$work/addresses.jsonl"
+    echo '{"height": 1, "hash": "h1", "tx": ["c1"]}' >"$work/node-blocks-below.jsonl"
+    if [[ "$mode" == empty ]]; then
+      snapshot_block 2 h2 '[{"txid": "c2"}]' >"$chain"
+      snapshot_block 3 h3 '[{"txid": "c3"}]' >>"$chain"
+    else
+      address_chain "$chain"
+    fi
+    # What both sides hold for each address.
+    jq -sc --arg mode "$mode" '{txid: "b1", height: 3, index: 1, hash: "h3"} as $spend
+      | map({key: .address, value: (. as $record | if $mode == "empty" then
+          {balance: 0, received: 0, utxos: [], history: []}
+        elif .kind == "post_quantum" then
+          {balance: 0, received: 5, utxos: [], history: [{txid: "a1", height: 2, index: 1, hash: "h2"}, $spend]}
+        elif .address == "tmC" then
+          {balance: 0, received: 625, utxos: [], history: [{txid: "c2", height: 2, index: 0, hash: "h2"}, $spend]}
+        else {balance: 4, received: 14, utxos: [{txid: "b1", index: 0, value: 4, height: 3, hash: "h3"}],
+          history: [{txid: "a1", height: 2, index: 1, hash: "h2"}, $spend]} end
+        | . + {record: $record})}) | from_entries' "$work/addresses.jsonl" \
+      >"$work/truth.json"
+    view='{"chainEpoch": {"visibleTip": {"height": 3, "hash": "h3"}}}'
+    node_tip() { echo "3 h3"; }
+    snapshot_node_chain() { cp "$chain" "$1"; }
+    rpc() {
+      jq -c --arg method "$1" --argjson params "$2" '.[$params[0].addresses[0]] as $t
+        | if $method == "getaddressbalance" then {balance: $t.balance, received: $t.received}
+          elif $method == "getaddressutxos" then [$t.utxos[] | {address: $t.record.address, txid,
+            outputIndex: .index, script: $t.record.script, satoshis: .value, height}]
+          else [$t.history[].txid] end' "$work/truth.json"
+    }
+    # The lock an output or summary carries, with the other field as
+    # grpcurl prints it when unset.
+    lock_fields='if .kind == "post_quantum" then {postQuantum: .lock, scriptPubKey: ""}
+      else {scriptPubKey: .script_b64, postQuantum: null} end'
+    wallet() {
+      jq -c --arg method "$1" --argjson view "$view" --slurpfile truth "$work/truth.json" "
+        def lock_fields: $lock_fields;"'
+        $truth[0] as $by_address
+        | if $method == "TransparentAddressBalances" then .addresses[0] as $s
+            | ([$by_address[] | select(.record.address == $s.address or .record.lock_hash == $s.lock_hash)][0])
+            | {chainView: $view, confirmedZat: (.balance | tostring)}
+          elif $method == "TransparentAddressUnspentOutputs" then $by_address[.address.address] as $t
+            | {header: $view}, ($t.utxos[] | {item: ({outpoint: {transactionId: .txid, outputIndex: .index},
+                valueZat: (.value | tostring), blockHeight: .height, blockHash: .hash,
+                lockHash: $t.record.lock_hash} + ($t.record | lock_fields))})
+          elif $method == "TransparentAddressTxIdsInRange" then $by_address[.address.address] as $t
+            | ((.from_cursor // "0") | tonumber) as $k
+            | {header: $view}, ($t.history[$k] // empty | {item: {transactionId: .txid, blockHeight: .height,
+                txIndexInBlock: .index, blockHash: .hash, cursor: "\($k + 1)"}})
+          elif $method == "TransparentOutpointSpendStatus" then {chainView: $view, entries: [.outpoints[]
+            | if .transaction_id == "a1" and .output_index == 1 then {spentBy: {spendingTransactionId: "b1",
+                inputIndex: 0, block: {height: 3, blockHash: "h3"}, postQuantumInput: true}}
+              else {notFound: {}} end]}
+          else error("unexpected WalletQuery.\($method)") end' <<<"$2"
+    }
+    explorer() {
+      jq -c --arg method "$1" --arg mode "$mode" --argjson view "$view" --slurpfile truth "$work/truth.json" "
+        def lock_fields: $lock_fields;"'
+        if $method == "TransparentAddressActivity" then $truth[0][.address.address] as $t
+          | ((.from_cursor // "0") | tonumber) as $k
+          | {freshness: {chainView: ($view + {materializedViews: {indexedHeight: 3}})},
+             summary: ({balanceZat: ($t.balance | tostring), totalReceivedZat: ($t.received | tostring),
+               totalSentZat: ($t.received - $t.balance | tostring),
+               distinctTransactionCount: ($t.history | length | tostring)} + ($t.record | lock_fields)),
+             entries: [$t.history[$k] // empty | {transactionId: .txid, blockHeight: .height}],
+             nextCursor: (if $k + 1 < ($t.history | length) and $mode != "first-page" then "\($k + 1)"
+               else "" end)}
+        elif $method == "TransactionDetail" and .transaction_id == "a1" then {freshness: {chainView: $view},
+          postQuantumOutputs: [{outputIndex: 1, valueZat: "5", spentBy: {spendingTransactionId: "b1",
+            inputIndex: 0, spendingBlock: {height: 3, hash: "h3"}}}]}
+        else error("unexpected ExplorerQuery.\($method)") end' <<<"$2"
+    }
+    lightwalletd_at() {
+      jq -c --arg method "$2" --slurpfile truth "$work/truth.json" '
+        $truth[0][.address // .addresses[0]] as $t | {a1: "oQ==", b1: "sQ=="} as $txid
+        | [$t.utxos[] | {address: $t.record.address, txid: $txid[.txid], index, script: $t.record.script_b64,
+            valueZat: (.value | tostring), height: (.height | tostring)}] as $utxos
+        | if $method == "GetTaddressBalance" or $method == "GetTaddressBalanceStream" then
+            {valueZat: ($t.balance | tostring)}
+          elif $method == "GetAddressUtxos" then ((.startHeight // "0") | tonumber) as $from
+            | {addressUtxos: [$utxos[] | select(.height | tonumber >= $from)]}
+          elif $method == "GetAddressUtxosStream" then $utxos[]
+          else $t.history[] | {data: "AA==", height: (.height | tostring)} end' <<<"$3"
+    }
+    record_outcomes
+    eval "$address_programs"
+    for function in refresh_node_view node_address native_history explorer_activity zinder_address \
+      lightwalletd_address_utxos lightwalletd_address check_addresses check_spend_status post_quantum_detail \
+      outpoint_spend_statuses outpoint_spend_status_batch spend_status_mismatches \
+      post_quantum_detail_mismatches pages in_batches; do
+      eval "$(extract_function "$function")"
+    done
+    eval "$(extract_program compare_address_program)"
+    eval "$(extract_program compare_lightwalletd_program)"
+    check_addresses E5 final
+  )
+}
+checkpoint_summary="final at 3: 3 addresses compared; lightwalletd script reads: RocksDB 2, PostgreSQL 0"
+[[ "$(address_checkpoint populated)" == "tally E5 6
+tally E5 6
+tally E11 6
+tally E5 6
+tally E11 6
+$checkpoint_summary
+tally E4 1
+tally E4 1
+tally E4 1" ]] || fail "an address checkpoint rejected answers that match the node: $(address_checkpoint populated)"
+[[ "$(address_checkpoint empty)" == "tally E5 6
+tally E5 6
+tally E11 6
+tally E5 6
+tally E11 6
+$checkpoint_summary
+tally E4 0
+tally E4 0
+tally E4 0" ]] || fail "an address checkpoint rejected empty address histories: $(address_checkpoint empty)"
+[[ "$(address_checkpoint first-page | grep -c ': ExplorerQuery.TransparentAddressActivity entries ')" == 3 ]] \
+  || fail "an address checkpoint compared only the first Explorer activity page: $(address_checkpoint first-page)"
+
+# E4 compares each mined transaction with post-quantum parts as WalletQuery and
+# ExplorerQuery serve it: here the funding and the spend of a post-quantum coin.
+e4_populated=$(
+  work="$fixture_root/e4-populated"
+  mkdir -p "$work"
+  snapshot="$work/chain.jsonl"
+  address_chain "$snapshot"
+  jq -c '.height as $h | .txs[] | select(.version == 7 or (.pqvin | length) + (.pqvout | length) > 0)
+    | . + {height: $h}' "$snapshot" >"$work/v7-transactions.jsonl"
+  jq -n --arg c "$commitment_b64" '{
+    a1: {txid: "a1", native: {location: {mined: {location: {blockHeight: 2, txIndexInBlock: 1},
+        rawTransactionBytes: "AA=="}}},
+      detail: {facts: {counts: {transparentInputCount: 0, transparentOutputCount: 2}},
+        transparentOutputs: [{outputIndex: 0, output: {valueZat: "10", scriptPubKey: "dqk="}}],
+        postQuantumOutputs: [{outputIndex: 1, valueZat: "5", lock: {format: 0, scheme: 1, commitment: $c}}],
+        postQuantumInputs: []}},
+    b1: {txid: "b1", native: {location: {mined: {location: {blockHeight: 3, txIndexInBlock: 1},
+        rawTransactionBytes: "AA=="}}},
+      detail: {facts: {counts: {transparentInputCount: 3, transparentOutputCount: 1}},
+        transparentOutputs: [{outputIndex: 0, output: {valueZat: "4", scriptPubKey: "dqk="}}],
+        postQuantumOutputs: [],
+        postQuantumInputs: [{inputIndex: 0, spentOutpoint: {transactionId: "a1", outputIndex: 1},
+          valueZat: "5"}]}}}' >"$work/transaction-reads.json"
+  record_outcomes
+  eval "$(extract_function check_e4)"
+  eval "$(extract_function check_e4_spent_values)"
+  check_e4
+  check_e4_spent_values
+)
+[[ "$e4_populated" == "tally E4 12
+passed E4" ]] || fail "E4 rejected a post-quantum funding and spend served as the node holds them: $e4_populated"
+
+# E6 finds the post-quantum coins that blocks from FROM on spend, and checks
+# WalletQuery's status of each against the node: spent by its original
+# spender on the original branch, unspent again on the replacement branch.
+# REPORTED is the status WalletQuery reports.
+reorganized_outcome() {
+  local from=$1 want=$2 reported=${3:-$2}
+  (
+    work="$fixture_root/e6-$from-$want-$reported"
+    mkdir -p "$work/checkpoint"
+    activation=2 timeout_secs=0 last_checkpoint="$work/checkpoint"
+    if [[ "$want" == unspent ]]; then node_utxos='[{"txid": "a1", "index": 1}]'; else node_utxos='[]'; fi
+    jq -nc --argjson u "$node_utxos" '{record: {kind: "post_quantum"}, node: {utxos: $u}}' \
+      >"$work/checkpoint/addresses.jsonl"
+    snapshot_node_chain() { address_chain "$1"; }
+    node_tip() { echo "3 h3"; }
+    wallet() {
+      [[ "$1" == TransparentOutpointSpendStatus ]] || return 1
+      jq -c --arg reported "$reported" '{chainView: {chainEpoch: {visibleTip: {height: 3, hash: "h3"}}},
+        entries: [.outpoints[] | if $reported == "unspent" then {unspent: {}} else {spentBy: {
+          spendingTransactionId: "b1", inputIndex: 0, block: {height: 3, blockHash: "h3"},
+          postQuantumInput: true}} end]}' <<<"$2"
+    }
+    record_outcomes
+    for function in reorganized_spends check_reorganized_spends outpoint_spend_statuses \
+      outpoint_spend_status_batch in_batches; do
+      eval "$(extract_function "$function")"
+    done
+    reorganized_spends "$from" >"$work/spends.json"
+    jq -r '.[] | "\(.key) spent by \(.spender.txid) at \(.spender.height)"' "$work/spends.json"
+    check_reorganized_spends deep "$want" "$work/spends.json"
+  )
+}
+for want in spent unspent; do
+  [[ "$(reorganized_outcome 3 "$want")" == "a1:1 spent by b1 at 3
+tally E6 1" ]] || fail "E6 rejected a coin $want as the node reports it: $(reorganized_outcome 3 "$want")"
+done
+[[ -z "$(reorganized_outcome 2 spent)" ]] \
+  || fail "E6 checked a coin that no block below the replaced ones created: $(reorganized_outcome 2 spent)"
+grep -q '^deep a1:1: WalletQuery.TransparentOutpointSpendStatus .*node: unspent again' \
+  <<<"$(reorganized_outcome 3 unspent spent)" \
+  || fail "E6 accepted a coin still spent after the replacement branch: $(reorganized_outcome 3 unspent spent)"
+
+# E8, E7, and E11 compare each pending version 7 transaction as every mempool
+# surface lists it, including the fee the node reports for it.
+pending_surfaces=$(
+  work="$fixture_root/pending-surfaces"
+  mkdir -p "$work"
+  all_pools='["TRANSPARENT"]'
+  jq -nc '{txid: "a1", txid_b64: "oQ==", version: 7, hex_b64: "AA==", height: 2,
+    vout: [{n: 0, value: 10, script_b64: "dqk="}], pqvout: [{n: 1, value: 5}], mempool_compact: 1,
+    fee_delta: -1000}' >"$work/resubmitted.jsonl"
+  echo '{"a1": {"fee": 0.00001}}' >"$work/node-mempool.json"
+  wallet() {
+    [[ "$1" == MempoolSnapshot ]] || return 1
+    echo '{"entries": [{"transactionId": "a1", "rawTransactionBytes": "AA==",
+      "compactTransactionData": {"feeZat": "1000"}}], "nextCursor": ""}'
+  }
+  explorer() {
+    [[ "$1" == MempoolActivity ]] || return 1
+    echo '{"entries": [{"transactionId": "a1", "version": {"kind": "TRANSACTION_VERSION_KIND_V7"},
+      "paidFeeZat": "1000"}], "nextCursor": ""}'
+  }
+  lightwalletd() {
+    [[ "$1" == GetMempoolTx ]] || return 1
+    echo '{"txid": "oQ==", "fee": 1000, "vout": [{"value": "10", "scriptPubKey": "dqk="}]}'
+  }
+  read_transactions() {
+    cat >/dev/null
+    jq -n '{a1: {txid: "a1", native: {location: {inMempool: {compactTransactionData: {feeZat: "1000"}}}},
+      detail: {location: {inMempool: {}}, paidFeeZat: "1000"}}}' >"$1"
+  }
+  record_outcomes
+  eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+  for function in pages read_mempool_surfaces check_mempool_surfaces; do
+    eval "$(extract_function "$function")"
+  done
+  check_mempool_surfaces "$work/node-mempool.json"
+)
+[[ "$pending_surfaces" == "tally E8 5
+tally E7 6
+tally E11 1" ]] || fail "the mempool checks rejected a pending transaction every surface serves: $pending_surfaces"
+
+# E11 expects every lightwalletd address method to refuse a post-quantum
+# lookup string; one that answers, even with nothing, fails.
+refusal_outcome() {
+  local refusal=$1
+  (
+    work="$fixture_root/refusals-$refusal"
+    mkdir -p "$work"
+    cp "$collected" "$work/addresses.jsonl"
+    compat_port=1 postgres_active=""
+    lightwalletd_at() {
+      [[ "$refusal" == Unimplemented ]] || return 0
+      printf 'ERROR:\n  Code: Unimplemented\n  Message: post-quantum lookup strings are not served\n' >&2
+      return 66
+    }
+    record_outcomes
+    eval "$(extract_function lightwalletd_status)"
+    eval "$(extract_function check_lightwalletd_refusals)"
+    check_lightwalletd_refusals
+  )
+}
+[[ "$(refusal_outcome Unimplemented | grep -c '^passed E11$')" == 6 ]] \
+  || fail "E11 did not accept six refusals: $(refusal_outcome Unimplemented)"
+[[ "$(refusal_outcome OK | grep -c '^mismatch E11 RocksDB Get.* turegtest1.*: status OK, expected Unimplemented$')" == 6 ]] \
+  || fail "E11 accepted lightwalletd answers for a post-quantum lookup string: $(refusal_outcome OK)"
+
+# E13 expects ExplorerQuery.Search to name each compared address as one
+# transparent address with its lock hash.
+search_outcome() {
+  local answers=$1
+  (
+    work="$fixture_root/e13-$answers"
+    mkdir -p "$work"
+    if [[ "$answers" == none ]]; then : >"$work/addresses.jsonl"; else cp "$collected" "$work/addresses.jsonl"; fi
+    explorer() {
+      [[ "$1" == Search ]] || return 1
+      [[ "$answers" == populated ]] || { echo '{"candidates": []}'; return; }
+      jq -c --arg q "$(jq -r .query <<<"$2")" 'select(.address == $q) | {candidates: [{transparentAddress: {
+        canonicalForm: .address, lockHash: .lock_hash, isP2pkh: (.kind == "script"),
+        postQuantum: (if .kind == "post_quantum" then .lock else null end)}}]}' "$work/addresses.jsonl"
+    }
+    record_outcomes
+    eval "$(extract_function check_search)"
+    check_search
+  )
+}
+[[ "$(search_outcome populated)" == "tally E13 3" ]] \
+  || fail "E13 rejected search answers that name each address: $(search_outcome populated)"
+[[ "$(search_outcome none)" == "tally E13 0" ]] || fail "E13 reported a run without addresses: $(search_outcome none)"
+[[ "$(search_outcome empty | grep -c 'ExplorerQuery.Search transparent_address candidates \[\], expected')" == 3 ]] \
+  || fail "E13 accepted search answers without candidates: $(search_outcome empty)"
+
+# E14 compares the Cipherscan rich list, read page by page, and the transparent
+# supply breakdown with the node's balances. Without a wallet endpoint that
+# serves chain value pools, the breakdown is a documented gap and only the
+# rich list is compared.
+supply_outcome() {
+  local mode=$1
+  (
+    work="$fixture_root/e14-$mode"
+    mkdir -p "$work"
+    timeout_secs=0
+    chain="$work/chain.jsonl"
+    if [[ "$mode" == populated ]]; then
+      address_chain "$chain"
+      snapshot_block 4 h4 '[{"txid": "c4", "vout": [{"n": 0, "value": 6, "script": "a914", "address": "t2B"}]}]' \
+        >>"$chain"
+    else
+      snapshot_block 2 h2 '[{"txid": "c2"}]' >"$chain"
+    fi
+    rpc() {
+      case "$1" in
+        getblockcount) echo 4 ;;
+        getblockchaininfo)
+          jq -nc --argjson pool "$([[ "$mode" == populated ]] && echo 15 || echo 0)" \
+            '{valuePools: [{id: "sprout", chainValueZat: 0}, {id: "transparent", chainValueZat: $pool}]}' ;;
+        getaddressbalance) jq -c '{balance: ({tmA: 4, t2B: 6}[.[0].addresses[0]] // 0)}' <<<"$2" ;;
+        *) return 1 ;;
+      esac
+    }
+    cipherscan() {
+      case "$mode $1" in
+        "populated /api/supply/transparent-breakdown")
+          echo '{"coverage": {"rankingHeight": 4, "valuePoolHeight": 4}, "addressTypes": [
+            {"type": "P2PKH", "addressCount": 1, "totalBalance": 0.00000004},
+            {"type": "P2SH", "addressCount": 1, "totalBalance": 0.00000006},
+            {"type": "PostQuantum", "addressCount": 0, "totalBalance": 0}],
+            "transparentTotal": 0.00000015, "indexedStandardTotal": 0.0000001,
+            "unattributedTransparent": 0.00000005}' ;;
+        "empty /api/supply/transparent-breakdown")
+          echo '{"code": "upstream_error", "error": "no endpoint serves wallet.read.chain_value_pools_at_tip_v1"}' ;;
+        "populated /api/rich-list?limit=500&offset=0")
+          echo '{"addresses": [{"address": "t2B", "balance": 0.00000006}], "pagination": {"hasNext": true}}' ;;
+        "populated /api/rich-list?limit=500&offset=500")
+          echo '{"addresses": [{"address": "tmA", "balance": 0.00000004}], "pagination": {"hasNext": false}}' ;;
+        "empty /api/rich-list?limit=500&offset=0") echo '{"addresses": [], "pagination": {"hasNext": false}}' ;;
+        *) return 1 ;;
+      esac
+    }
+    record_outcomes
+    documented_gap() { printf 'gap %s\n' "$1"; }
+    eval "$address_programs"
+    eval "$(sed -n "/^cipherscan_supply_definitions='\$/,/^'\$/p" "$verify_script")"
+    eval "$(sed -n '/^compare_rich_list_program=/,/^'"'"'$/p' "$verify_script")"
+    eval "$(sed -n '/^compare_breakdown_program=/,/^'"'"'$/p' "$verify_script")"
+    for function in node_paid_addresses fetch_rich_list rich_list_mismatches await_breakdown \
+      check_cipherscan_supply; do
+      eval "$(extract_function "$function")"
+    done
+    check_cipherscan_supply "$chain"
+  )
+}
+[[ "$(supply_outcome populated)" == "passed E14
+tally E14 10" ]] || fail "E14 rejected a supply that matches the node: $(supply_outcome populated)"
+[[ "$(supply_outcome empty)" == "gap E14
+tally E14 2" ]] || fail "E14 did not compare an empty rich list beside the documented gap: $(supply_outcome empty)"
+
+# Zinder must serve the node's network upgrade schedule; an empty schedule
+# aborts the run.
+schedule_outcome() {
+  local served=$1
+  (
+    rpc() {
+      echo '{"upgrades": {"5ba81b19": {"name": "Overwinter", "activationheight": 1, "status": "active"},
+        "42e13092": {"name": "NU8", "activationheight": 2, "status": "active"}}}'
+    }
+    wallet() {
+      [[ "$1" == NetworkUpgradeActivations ]] || return 1
+      if [[ "$served" == populated ]]; then
+        jq -nc --argjson nu8 $((16#42e13092)) --argjson overwinter $((16#5ba81b19)) '{activations: [
+          {name: "NU8", consensusBranchId: $nu8, activationHeight: 2},
+          {name: "Overwinter", consensusBranchId: $overwinter, activationHeight: 1}]}'
+      else
+        echo '{"activations": []}'
+      fi
+    }
+    abort() { echo "abort: $*"; exit 1; }
+    eval "$(extract_function check_activation_schedule)"
+    check_activation_schedule
+  )
+}
+grep -q '^Zinder and the node agree on the upgrade schedule: \[{"name":"Overwinter",' <<<"$(schedule_outcome populated)" \
+  || fail "the schedule check rejected a matching schedule: $(schedule_outcome populated)"
+grep -q '^abort: Zinder serves upgrade schedule \[\] but the node reports' <<<"$(schedule_outcome empty || true)" \
+  || fail "the schedule check accepted an empty schedule: $(schedule_outcome empty || true)"
+
+# Zinder reaches a tip only when WalletQuery, CompactTxStreamer, and
+# ExplorerQuery all serve it and ExplorerQuery serves nothing above it.
+tip_outcome() {
+  local mode=$1
+  (
+    timeout_secs=1 zinder_pid=$$
+    wallet() { [[ "$mode" != unanswered ]] || return 1; echo '{"visibleTipBlock": {"height": 3, "blockHash": "0a0b"}}'; }
+    lightwalletd() { [[ "$mode" != unanswered ]] || return 1; echo '{"height": "3", "hash": "Cwo="}'; }
+    explorer() {
+      [[ "$mode" != unanswered ]] || return 1
+      [[ "$(jq .block_height <<<"$2")" == 3 || "$mode" == ahead ]] || return 1
+      echo '{"summary": {"height": 3, "blockHash": "0a0b"}}'
+    }
+    eval "$(extract_function hex_to_base64)"
+    eval "$(extract_function wait_for_tip)"
+    if wait_for_tip 3 0a0b 2>&1; then echo reached; fi
+  )
+}
+[[ "$(tip_outcome served)" == reached ]] || fail "the tip wait did not accept a served tip: $(tip_outcome served)"
+[[ "$(tip_outcome unanswered)" == "Zinder did not serve tip 3 0a0b within 1s: WalletQuery=[] CompactTxStreamer=[] ExplorerQuery=[]" ]] \
+  || fail "the tip wait accepted services that do not answer: $(tip_outcome unanswered)"
+grep -q 'ExplorerQuery=\[0a0b, and a block at 4\]$' <<<"$(tip_outcome ahead)" \
+  || fail "the tip wait accepted an Explorer that serves a block above the tip: $(tip_outcome ahead)"
+
 echo "verify-nu8-regtest checks passed"
