@@ -767,17 +767,19 @@ jq -c '.blocks[] | select(.height > 0)
   done
 ```
 
-**3. Run the script.** It needs `curl`, `jq`, `xxd`, `python3`, and `grpcurl`
-(`scripts/install-ci-tool.sh grpcurl` installs the pinned version). It starts
+**3. Run the script.** It needs `curl`, `jq`, `xxd`, `python3`, `grpcurl`
+(`scripts/install-ci-tool.sh grpcurl` installs the pinned version), and
+Docker. It starts
 `zinder serve --preset explorer --full-blocks` from an empty data directory
 while the node is rewound below NU8, then returns the node's blocks one
 post-quantum block at a time. Ingest follows the node across the activation,
 and at each step the script compares every post-quantum and script address
 the chain uses with the node's `getaddressbalance`, `getaddressutxos`, and
-`getaddresstxids`. With Docker, it also runs the PostgreSQL light-wallet
-composition against a throwaway `postgres:17.6-alpine` container, compares
-its forwarded address reads, and removes the container when it exits. Set
-`VERIFY_NU8_POSTGRES=0` to skip that composition. At the final tip it checks
+`getaddresstxids`. It also runs the PostgreSQL light-wallet composition
+against a throwaway `postgres:17.6-alpine` container, compares its forwarded
+address reads, and removes the container when it exits. E5 fails when that
+composition cannot start. Set `VERIFY_NU8_POSTGRES=0` to skip it, which also
+removes the need for Docker. At the final tip it checks
 the capability names and contract revision each native service advertises,
 `ExplorerQuery.Search` for every compared address, the Cipherscan rich list
 and transparent supply breakdown against the node's balances and transparent

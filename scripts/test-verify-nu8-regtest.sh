@@ -32,6 +32,7 @@ extract_function() {
 }
 functions="$(extract_function stop_process)
 $(extract_function cleanup)
+$(extract_function postgres_did_not_start)
 $(extract_function start_postgres_composition)"
 
 # Runs start_postgres_composition against a Docker stub that keeps its
@@ -66,6 +67,7 @@ start_and_exit() {
       esac
     }
     rpc() { return 1; }
+    mismatch() { printf '%s %s\n' "$1" "$2" >>"$fixture_root/mismatches-$mode"; }
     eval "$functions"
     trap cleanup EXIT
     start_postgres_composition
@@ -82,6 +84,10 @@ grep -q 'docker run postgres:17.6-alpine failed: pull access denied' "$fixture_r
   || fail "a failed docker run did not report its error: $(cat "$fixture_root/problem-run-fails")"
 [[ ! -s "$fixture_root/problem-runs" ]] \
   || fail "a successful start reported a problem: $(cat "$fixture_root/problem-runs")"
+grep -q '^E5 the PostgreSQL light-wallet composition did not start: docker run' "$fixture_root/mismatches-run-fails" \
+  || fail "a requested PostgreSQL composition that did not start did not fail E5"
+[[ ! -s "$fixture_root/mismatches-runs" ]] \
+  || fail "a successful start recorded a mismatch: $(cat "$fixture_root/mismatches-runs")"
 
 # Zinder refuses unknown ZINDER_ variables, and every child inherits the
 # script's environment, so the script reads only the node settings it shares
@@ -89,6 +95,68 @@ grep -q 'docker run postgres:17.6-alpine failed: pull access denied' "$fixture_r
 if grep -n '${ZINDER_' "$verify_script" | grep -v '${ZINDER_NODE__'; then
   fail "the script reads a ZINDER_ variable of its own, which its Zinder children refuse"
 fi
+
+# Cleanup reconsiders the invalidated blocks, newest first, before it stops
+# any process, so a process that cannot be signalled leaves none invalidated.
+# The script runs with errexit, which a command on the left of || would turn
+# off, so the subshell runs on its own.
+cleanup_order=$(
+  set +e
+  (
+    set -e
+    invalidated=(a b c)
+    zinder_pid=12345 pg_reader_pid="" pg_writer_pid="" pg_container=""
+    kill() { [[ "$1" == -0 ]]; }
+    sleep() { :; }
+    rpc() { jq -r '.[0]' <<<"$2" >>"$fixture_root/reconsidered"; }
+    eval "$(extract_function stop_process)"
+    eval "$(extract_function cleanup)"
+    trap cleanup EXIT
+    exit 3
+  ) 2>/dev/null
+  echo "status $?"
+  paste -sd' ' "$fixture_root/reconsidered" 2>/dev/null || true
+)
+[[ "$cleanup_order" == "status 3
+c b a" ]] || fail "cleanup did not reconsider every block, newest first, before stopping processes: $cleanup_order"
+
+# A block whose invalidation gets no answer may still be invalidated, so it is
+# recorded for cleanup before the request.
+recorded=$(
+  set +e
+  (
+    set -e
+    invalidated=()
+    rpc() { return 1; }
+    eval "$(extract_function invalidate)"
+    trap 'echo "${invalidated[*]}"' EXIT
+    invalidate h1
+  )
+  true
+)
+[[ "$recorded" == h1 ]] || fail "a block whose invalidation failed was not recorded for cleanup: $recorded"
+
+# Zinder counts as ready only when the supervisor's /readyz reports itself
+# ready, every required role is ready, and no role holds for an upgrade.
+readiness() {
+  (
+    ops_port=1 zinder_pid=12345 answer=$1
+    kill() { return 0; }
+    curl() { printf '%s' "$answer"; }
+    eval "$(extract_function readiness_problem)"
+    readiness_problem
+  )
+}
+role='{"role":"query","state":"ready","ready":true,"required":true}'
+[[ -z "$(readiness "{\"status\":\"ready\",\"phase\":\"ready\",\"roles\":[$role]}")" ]] \
+  || fail "a ready supervisor reported a readiness problem"
+[[ "$(readiness '{"status":"not_ready","phase":"waiting_for_serving_listeners","roles":[]}')" \
+  == "readiness: not_ready in waiting_for_serving_listeners; " ]] \
+  || fail "a supervisor that is not ready passed readiness"
+[[ -n "$(readiness "{\"status\":\"ready\",\"phase\":\"ready\",\"roles\":[${role%\}},\"cause\":\"upgrade_not_decodable\"}]}")" ]] \
+  || fail "a role holding for an upgrade passed readiness"
+[[ "$(readiness 'not json')" == "an unreadable /readyz answer: not json" ]] \
+  || fail "an unreadable /readyz answer passed readiness"
 
 # A request longer than one command-line argument may hold reaches the node.
 stub_bin="$fixture_root/bin"
@@ -244,6 +312,33 @@ if mempool_absent_with_failing_lightwalletd; then
   fail "wait_for_mempool counted a failed GetMempoolTx as an empty mempool"
 fi
 
+# A pending version 7 transaction counts as listed only once every surface
+# that E8 compares lists it, so a surface that lags behind
+# WalletQuery.MempoolSnapshot is read again rather than failing E8.
+mempool_present_reads=$(
+  timeout_secs=30
+  work="$fixture_root/mempool-present"
+  mkdir -p "$work"
+  all_pools='["TRANSPARENT"]'
+  sleep() { :; }
+  reads() { echo x >>"$work/$1-reads"; wc -l <"$work/$1-reads"; }
+  wallet() { echo '{"entries": [{"transactionId": "t"}, {"transactionId": "s"}]}'; }
+  explorer() {
+    if (( $(reads activity) >= 3 )); then echo '{"entries": [{"transactionId": "t"}]}'; else echo '{"entries": []}'; fi
+  }
+  lightwalletd() { (( $(reads lightwalletd) < 2 )) || echo '{"txid": "dA=="}'; }
+  eval "$(extract_function pages)"
+  eval "$(extract_function read_mempool_surfaces)"
+  eval "$(extract_function mempool_listing)"
+  eval "$(extract_function wait_for_mempool)"
+  printf '%s\n' '{"txid": "t", "txid_b64": "dA==", "version": 7, "compact": 1}' \
+    '{"txid": "s", "txid_b64": "cw==", "version": 4, "compact": 1}' >"$work/pending.jsonl"
+  wait_for_mempool present "$work/pending.jsonl" 2>/dev/null || echo "wait failed"
+  wc -l <"$work/activity-reads"
+)
+[[ "$mempool_present_reads" == 3 ]] \
+  || fail "wait_for_mempool present did not wait for every compared mempool surface: $mempool_present_reads"
+
 # A chain longer than the 1,000 blocks one WalletQuery range request may cover
 # is read in bounded requests, so every block is compared.
 long_chain_tally=$(
@@ -322,6 +417,48 @@ many_outpoints=$(
 [[ "$many_outpoints" == "1025 entries in 1024 1024 1 1" ]] \
   || fail "1,025 outpoints were not read in fresh bounded requests and compared in order: $many_outpoints"
 
+# An answer that never reaches the node tip is reported for every outpoint
+# and every Explorer transaction detail, even when its statuses would match
+# the node's.
+stale_answers=$(
+  work="$fixture_root/stale-answers"
+  mkdir -p "$work"
+  timeout_secs=0
+  echo '[{"txid":"t","n":0,"key":"t:0","status":"unspent"},{"txid":"t","n":1,"key":"t:1","status":"unspent"}]' \
+    >"$work/expected.json"
+  node_tip() { echo "2000 tip"; }
+  wallet() {
+    jq -c '{chainView: {chainEpoch: {visibleTip: {height: 1999, hash: "old"}}}, entries: [.outpoints[] | {unspent: {}}]}' \
+      <<<"$2"
+  }
+  explorer() {
+    local tip='{"height": 2000, "hash": "tip"}' unavailable='[]'
+    case "$2" in
+      *'"t"'*) tip='{"height": 1999, "hash": "old"}' ;;
+      *'"u"'*) unavailable='[{"fieldPath": "post_quantum_outputs.spent_by"}]' ;;
+    esac
+    jq -nc --argjson tip "$tip" --argjson u "$unavailable" \
+      '{freshness: {chainView: {chainEpoch: {visibleTip: $tip}}, unavailable: $u},
+        postQuantumOutputs: [{outputIndex: 0}, {outputIndex: 1}]}'
+  }
+  eval "$(extract_function in_batches)"
+  eval "$(extract_function outpoint_spend_statuses)"
+  eval "$(extract_function outpoint_spend_status_batch)"
+  eval "$(extract_function spend_status_mismatches)"
+  eval "$(extract_function post_quantum_detail)"
+  eval "$(extract_function post_quantum_detail_mismatches)"
+  outpoint_spend_statuses "$work/expected.json" >"$work/answers.json"
+  spend_status_mismatches "$work/expected.json" "$work/answers.json" | grep -c notAtNodeTip || true
+  jq -c '[("f", "u") as $t | .[] | .txid = $t | .key = "\($t):\(.n)"] + .' \
+    "$work/expected.json" >"$work/details-expected.json"
+  for txid in f t u; do post_quantum_detail "$txid"; done >"$work/details.jsonl"
+  post_quantum_detail_mismatches "$work/details-expected.json" "$work/details.jsonl"
+) || true
+[[ "$stale_answers" == "2
+t: ExplorerQuery.TransactionDetail answered at {\"height\":1999,\"hash\":\"old\"}, not at the node tip after 0s
+u: ExplorerQuery.TransactionDetail reported spent_by unavailable after 0s" ]] \
+  || fail "answers that never reached the node tip were not each reported: $stale_answers"
+
 # A mempool larger than one WalletQuery.MempoolSnapshot page (1,024 entries)
 # or one ExplorerQuery.MempoolActivity page (256) is read page by page.
 mempool_pages=$(
@@ -393,6 +530,45 @@ mismatches=$(e7_mined_mismatches 4294967296)
 [[ -z "$mismatches" ]] || fail "E7 rejected a fee outside the compact uint32 range: $mismatches"
 grep -q '^a: ExplorerQuery.TransactionDetail paid_fee_zat 0, node fee 4294967296$' \
   <<<"$(e7_mined_mismatches 0)" || fail "E7 no longer compares Explorer's paid fee with the full fee"
+
+# E4 compares only the post-quantum input values Explorer resolves, so a run
+# where it resolves none fails.
+e4_spent_values() {
+  (
+    work="$fixture_root/e4-spent-values-$1"
+    mkdir -p "$work"
+    echo '{"txid":"a","pqvin":[{"txid":"p","vout":0},{"txid":"p","vout":1}]}' >"$work/v7-transactions.jsonl"
+    jq -nc --argjson value "$1" '{a: {detail: {postQuantumInputs: [{inputIndex: 0}, {inputIndex: 1, valueZat: $value}]}}}' \
+      >"$work/transaction-reads.json"
+    passed() { echo "passed $1"; }
+    mismatch() { echo "mismatch $1 $2"; }
+    note() { :; }
+    eval "$(extract_function check_e4_spent_values)"
+    check_e4_spent_values
+  )
+}
+[[ "$(e4_spent_values '"5"')" == "passed E4" ]] || fail "E4 rejected a resolved post-quantum input value"
+[[ "$(e4_spent_values null)" == "mismatch E4 ExplorerQuery.TransactionDetail resolves the spent value of none of 2 post-quantum inputs" ]] \
+  || fail "E4 passed although Explorer resolved no post-quantum input value: $(e4_spent_values null)"
+
+# A version 7 transaction that is not a coinbase states a fee, so a missing
+# node fee bundle fails E7 even when every surface omits the fee as well.
+no_fee_bundle=$(
+  work="$fixture_root/e7-no-fee-bundle"
+  mkdir -p "$work"
+  echo '{"txid":"a","txid_b64":"YQ==","version":7,"index":1,"fee_delta":null,"compact":1}' \
+    >"$work/v7-transactions.jsonl"
+  echo '{"txid_b64":"YQ==","fee":null}' >"$work/native-compact.jsonl"
+  echo '{"txid_b64":"YQ==","fee":0}' >"$work/lightwalletd-compact.jsonl"
+  echo '{"a":{"detail":{}}}' >"$work/transaction-reads.json"
+  eval "$(sed -n "/^fee_definitions='\$/,/^'\$/p" "$verify_script")"
+  tally() { printf '%s %s\n%s' "$1" "$2" "$3"; }
+  note() { :; }
+  eval "$(extract_function check_e7_mined)"
+  check_e7_mined
+)
+[[ "$no_fee_bundle" == "E7 4
+a: the node reports no fee bundle for it" ]] || fail "E7 accepted a version 7 transaction without a node fee bundle: $no_fee_bundle"
 
 # A transaction with only post-quantum parts has no compact parts, so a compact
 # surface that lists it fails E11 even though its empty lists match the node.

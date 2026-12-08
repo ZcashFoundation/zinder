@@ -4,17 +4,17 @@
 # The script starts `zinder serve --preset explorer --full-blocks` from an
 # empty data directory while the node sits below its NU8 activation, lets
 # ingest follow the node across it one post-quantum block at a time, and
-# compares Zinder's answers with the node's own JSON-RPC answers. With Docker,
-# it also runs the PostgreSQL light-wallet composition (`zinder index` and
-# `zinder serve --readers-only`) against a throwaway PostgreSQL container and
-# compares its node-forwarded address reads. At the final tip it checks the
-# capability names and contract revision each native service advertises,
-# ExplorerQuery.Search for every compared address, the Cipherscan rich list and
-# transparent supply breakdown, and the displaced-block archive. The breakdown
-# needs a wallet endpoint that serves chain value pools, which `zinder serve`
-# does not run, so it is a documented gap there. It prints one line per
-# expected outcome (E1 to E15), then each documented gap, and exits 1 when any
-# outcome fails.
+# compares Zinder's answers with the node's own JSON-RPC answers. It also runs
+# the PostgreSQL light-wallet composition (`zinder index` and
+# `zinder serve --readers-only`) against a throwaway PostgreSQL container in
+# Docker and compares its node-forwarded address reads; E5 fails when that
+# composition cannot start. At the final tip it checks the capability names
+# and contract revision each native service advertises, ExplorerQuery.Search
+# for every compared address, the Cipherscan rich list and transparent supply
+# breakdown, and the displaced-block archive. The breakdown needs a wallet
+# endpoint that serves chain value pools, which `zinder serve` does not run, so
+# it is a documented gap there. It prints one line per expected outcome (E1 to
+# E15), then each documented gap, and exits 1 when any outcome fails.
 #
 # The script changes the node's chain. It invalidates the blocks after NU8 and
 # reconsiders them up to each block with post-quantum parts in turn, replaces
@@ -192,34 +192,45 @@ postgres_active=""
 # Blocks this script invalidated and has not reconsidered yet, oldest first.
 invalidated=()
 
+# Stops process PID with SIGTERM, and with SIGKILL when it is still running
+# 30 seconds later. A process that already exited is not an error.
 stop_process() {
-  if [[ -n "$1" ]] && kill -0 "$1" 2>/dev/null; then
-    kill -TERM "$1"
-    wait "$1" 2>/dev/null || true
-  fi
+  local tries
+  [[ -n "$1" ]] && kill -0 "$1" 2>/dev/null || return 0
+  kill -TERM "$1" 2>/dev/null || true
+  for ((tries = 0; tries < 30; tries++)); do
+    kill -0 "$1" 2>/dev/null || break
+    sleep 1
+  done
+  kill -KILL "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
 }
 
+# Restores the node first, so that a step that fails while stopping Zinder
+# cannot leave blocks invalidated.
 cleanup() {
   local status=$? index
-  stop_process "$zinder_pid"
-  stop_process "$pg_reader_pid"
-  stop_process "$pg_writer_pid"
-  if [[ -n "$pg_container" ]] && docker container inspect "$pg_container" >/dev/null 2>&1; then
-    docker rm -f "$pg_container" >/dev/null 2>&1 || echo >&2 "could not remove container $pg_container"
-  fi
   # A block invalidated later can sit on a branch an earlier one removed, so
   # reconsider them newest first.
   for ((index = ${#invalidated[@]} - 1; index >= 0; index--)); do
     rpc reconsiderblock "[\"${invalidated[index]}\"]" >/dev/null \
       || echo >&2 "could not reconsider block ${invalidated[index]}"
   done
+  stop_process "$zinder_pid"
+  stop_process "$pg_reader_pid"
+  stop_process "$pg_writer_pid"
+  if [[ -n "$pg_container" ]] && docker container inspect "$pg_container" >/dev/null 2>&1; then
+    docker rm -f "$pg_container" >/dev/null 2>&1 || echo >&2 "could not remove container $pg_container"
+  fi
   exit "$status"
 }
 trap cleanup EXIT
 
+# Records the block before invalidating it, so cleanup reconsiders it even
+# when the node applies the invalidation but its answer is lost.
 invalidate() {
-  rpc invalidateblock "[\"$1\"]" >/dev/null
   invalidated+=("$1")
+  rpc invalidateblock "[\"$1\"]" >/dev/null
 }
 
 reconsider() {
@@ -460,14 +471,18 @@ follow_node() {
   [[ -z "$postgres_active" ]] || wait_for_postgres_tip "$id" "$height" "$hash" || true
 }
 
-# Prints nothing while the supervisor runs, every required role is ready, and
-# no role reports an upgrade hold; otherwise prints what is wrong.
+# Prints nothing while the supervisor runs and reports itself ready, every
+# required role is ready, and no role reports an upgrade hold; otherwise
+# prints what is wrong.
 readiness_problem() {
   local ready
   kill -0 "$zinder_pid" 2>/dev/null || { echo "the zinder supervisor exited"; return; }
   ready=$(curl -sS --max-time 10 "http://127.0.0.1:$ops_port/readyz") || { echo "no /readyz answer"; return; }
-  jq -r 'if all(.roles[]; (.ready or (.required | not)) and .cause != "upgrade_not_decodable") then empty
-    else "readiness: " + ([.roles[] | "\(.role)=\(.state)/\(.cause // "none")"] | join(", ")) end' <<<"$ready"
+  jq -r '(.roles // []) as $roles
+    | if .status == "ready"
+        and all($roles[]; (.ready or (.required | not)) and .cause != "upgrade_not_decodable") then empty
+      else "readiness: \(.status) in \(.phase); " + ([$roles[] | "\(.role)=\(.state)/\(.cause // "none")"] | join(", "))
+      end' <<<"$ready" 2>/dev/null || echo "an unreadable /readyz answer: $(head -c 300 <<<"$ready")"
 }
 
 # Passes when the readiness problem clears within ten seconds.
@@ -505,24 +520,31 @@ start_zinder() {
   zinder_pid=$!
 }
 
+# Records why the requested PostgreSQL composition did not start. Its checks
+# then never run, so E5 fails.
+postgres_did_not_start() {
+  postgres_problem=$1
+  mismatch E5 "the PostgreSQL light-wallet composition did not start: $1"
+}
+
 # Starts a throwaway PostgreSQL container, the light-wallet writer
 # (`zinder index`), and its stateless reader (`zinder serve --readers-only`).
 # Sets `postgres_problem` to the reason when it does not.
 start_postgres_composition() {
   local url attempt
   [[ "$postgres_wanted" == 1 ]] || { postgres_problem="VERIFY_NU8_POSTGRES=$postgres_wanted"; return; }
-  command -v docker >/dev/null || { postgres_problem="docker is not installed"; return; }
+  command -v docker >/dev/null || { postgres_did_not_start "docker is not installed"; return; }
   pg_container="zinder-verify-nu8-postgres-$postgres_port"
   docker rm -f "$pg_container" >/dev/null 2>&1 || true
   if ! docker run -d --name "$pg_container" -e POSTGRES_USER=zinder -e POSTGRES_PASSWORD=zinder \
     -e POSTGRES_DB=zinder -p "127.0.0.1:$postgres_port:5432" "$postgres_image" >/dev/null 2>"$work/postgres.log"; then
-    postgres_problem="docker run $postgres_image failed: $(tr '\n' ' ' <"$work/postgres.log")"
+    postgres_did_not_start "docker run $postgres_image failed: $(tr '\n' ' ' <"$work/postgres.log")"
     return
   fi
   # The image's first-run server listens only on a socket, so wait for TCP.
   for attempt in $(seq 1 60); do
     docker exec "$pg_container" pg_isready -h 127.0.0.1 -U zinder -d zinder >/dev/null 2>&1 && break
-    (( attempt < 60 )) || { postgres_problem="PostgreSQL did not accept connections within 60s"; return; }
+    (( attempt < 60 )) || { postgres_did_not_start "PostgreSQL did not accept connections within 60s"; return; }
     sleep 1
   done
   url="postgres://zinder:zinder@127.0.0.1:$postgres_port/zinder"
@@ -965,7 +987,7 @@ check_addresses() {
 # getaddressutxos for the output's lookup string (unspent or spent) and the
 # post-quantum input of its chain that names the outpoint (the spender).
 check_spend_status() {
-  local id=$1 label=$2 dir=$3 expected=$3/spend-expected.json lines total deadline txid
+  local id=$1 label=$2 dir=$3 expected=$3/spend-expected.json lines total txid
   jq -c '.[] | {txid, n}' <<<"$(jq -sc '[.[].txs[] | .txid as $t | .pqvout[] | {txid: $t, n}]' "$dir/chain.jsonl")" \
     >>"$work/pq-outpoints.jsonl"
   sort -u "$work/pq-outpoints.jsonl" -o "$work/pq-outpoints.jsonl"
@@ -988,25 +1010,40 @@ check_spend_status() {
   lines=$(spend_status_mismatches "$expected" "$dir/spend-answers.json")
   tally "$id" "$(jq 'length' "$expected")" "$lines"
   # Explorer detail of every mined transaction with post-quantum outputs.
-  : >"$dir/details.jsonl"
   for txid in $(jq -r '.[] | select(.status != "not_found") | .txid' "$expected" | sort -u); do
-    deadline=$((SECONDS + timeout_secs))
-    while :; do
-      explorer TransactionDetail "{\"transaction_id\":\"$txid\"}" >"$dir/detail.json" 2>>"$work/grpc-errors.log" \
-        || echo '{}' >"$dir/detail.json"
-      jq -e '.postQuantumOutputs != null
-        and all((.freshness.unavailable // [])[]; .fieldPath | test("spent_by") | not)' "$dir/detail.json" >/dev/null \
-        && break
-      (( SECONDS < deadline )) || break
-      sleep 1
-    done
-    jq -c --arg t "$txid" '{txid: $t, detail: {postQuantumOutputs}}' "$dir/detail.json" >>"$dir/details.jsonl"
-  done
-  rm -f "$dir/detail.json"
+    post_quantum_detail "$txid"
+  done >"$dir/details.jsonl"
   lines=$(post_quantum_detail_mismatches "$expected" "$dir/details.jsonl")
   total=$(jq '[.[] | select(.status != "not_found")] | length' "$expected")
   tally "$id" "$total" "$lines"
   jq -c '.[]' "$expected" >"$dir/spend-status.jsonl"
+}
+
+# Prints {txid, detail} for TXID, where detail holds the post-quantum outputs
+# that ExplorerQuery.TransactionDetail lists, read again until it answers at
+# the node's tip with every spent_by known or timeout_secs pass. When no read
+# does, detail holds only why the last read did not count.
+post_quantum_detail() {
+  local txid=$1 answer reason deadline=$((SECONDS + timeout_secs)) tip hash
+  while :; do
+    read -r tip hash <<<"$(node_tip)"
+    answer=$(explorer TransactionDetail "{\"transaction_id\":\"$txid\"}" 2>>"$work/grpc-errors.log") \
+      && [[ -n "$answer" ]] || answer='{}'
+    reason=$(jq -r --argjson h "${tip:-null}" --arg b "${hash:-}" '
+      .freshness.chainView.chainEpoch.visibleTip as $at
+      | if .postQuantumOutputs == null then "failed or listed no post-quantum outputs"
+        elif ($at | .height != $h or .hash != $b) then "answered at \($at), not at the node tip"
+        elif any((.freshness.unavailable // [])[]; .fieldPath | test("spent_by")) then "reported spent_by unavailable"
+        else empty end' <<<"$answer") || reason="answered with something other than JSON"
+    [[ -n "$reason" ]] || break
+    if (( SECONDS >= deadline )); then
+      answer=$(jq -nc --arg r "$reason after ${timeout_secs}s" '{unanswered: $r}')
+      break
+    fi
+    sleep 1
+  done
+  jq -c --arg t "$txid" '{txid: $t, detail: (if .unanswered then {unanswered} else {postQuantumOutputs} end)}' \
+    <<<"$answer"
 }
 
 # Prints WalletQuery.TransparentOutpointSpendStatus's entry for each outpoint
@@ -1021,20 +1058,27 @@ outpoint_spend_statuses() {
 # outpoint_spend_status_batch FILE FIRST LAST prints the entries for outpoints
 # FIRST to LAST of FILE from one request, read again until it answers at the
 # node's tip or timeout_secs pass. An outpoint the answer leaves out gets {}.
+# When no read answers at the node's tip, each outpoint gets only the tip the
+# last read answered at, so every one of them is reported.
 outpoint_spend_status_batch() {
-  local file=$1 first=$2 last=$3 request answer deadline tip hash
+  local file=$1 first=$2 last=$3 request answer deadline tip hash at_tip=false
   request=$(jq -c --argjson f "$first" --argjson l "$last" \
     '{outpoints: [.[$f:$l + 1][] | {transaction_id: .txid, output_index: .n}]}' "$file")
   deadline=$((SECONDS + timeout_secs))
   while :; do
     read -r tip hash <<<"$(node_tip)"
     answer=$(wallet TransparentOutpointSpendStatus "$request" 2>>"$work/grpc-errors.log") || answer='{}'
-    jq -e --argjson h "${tip:-null}" --arg b "${hash:-}" \
-      '.chainView.chainEpoch.visibleTip | .height == $h and .hash == $b' <<<"$answer" >/dev/null && break
+    if jq -e --argjson h "${tip:-null}" --arg b "${hash:-}" \
+      '.chainView.chainEpoch.visibleTip | .height == $h and .hash == $b' <<<"$answer" >/dev/null; then
+      at_tip=true
+      break
+    fi
     (( SECONDS < deadline )) || break
     sleep 1
   done
-  jq -c --argjson n $((last - first + 1)) '[range(0; $n) as $i | (.entries // [])[$i] // {}]' <<<"$answer"
+  jq -c --argjson n $((last - first + 1)) --argjson at_tip "$at_tip" '[range(0; $n) as $i
+    | if $at_tip then (.entries // [])[$i] // {} else {notAtNodeTip: .chainView.chainEpoch.visibleTip} end]' \
+    <<<"$answer"
 }
 
 # Prints one line for each outpoint in the JSON array in EXPECTED_FILE (the
@@ -1060,11 +1104,13 @@ spend_status_mismatches() {
 # Prints one line for each post-quantum output that the
 # ExplorerQuery.TransactionDetail answers in DETAILS_FILE omit, add, or
 # describe differently from the node's post-quantum outputs in the JSON array
-# in EXPECTED_FILE, keyed by txid:index.
+# in EXPECTED_FILE, keyed by txid:index, and one for each transaction whose
+# answer never counted.
 post_quantum_detail_mismatches() {
   jq -rn --slurpfile want "$1" --slurpfile details "$2" '
     $want[0] as $want | INDEX($want[]; .key) as $w | $details[] | .txid as $t
-    | if (.detail.postQuantumOutputs // null) == null then "\($t): ExplorerQuery.TransactionDetail failed or lists no post-quantum outputs"
+    | if .detail.unanswered then "\($t): ExplorerQuery.TransactionDetail \(.detail.unanswered)"
+      elif (.detail.postQuantumOutputs // null) == null then "\($t): ExplorerQuery.TransactionDetail failed or lists no post-quantum outputs"
       else [.detail.postQuantumOutputs[] | "\($t):\(.outputIndex)"] as $listed
       | ($want[] | select(.txid == $t and .status != "not_found" and (.key | IN($listed[]) | not))
         | "\(.key): ExplorerQuery.TransactionDetail omits a post-quantum output the node chain has"),
@@ -1160,6 +1206,23 @@ check_e4() {
   note E4 "$((total / 6)) transactions with post-quantum parts, with their post-quantum inputs and outputs"
 }
 
+# E4: ExplorerQuery.TransactionDetail resolves the spent value of at least
+# one post-quantum input, because check_e4 compares only the values it
+# resolves.
+check_e4_spent_values() {
+  local inputs resolved
+  inputs=$(jq -s '[.[].pqvin | length] | add // 0' "$work/v7-transactions.jsonl")
+  (( inputs > 0 )) || return 0
+  resolved=$(jq '[.[].detail.postQuantumInputs // [] | .[] | select(.valueZat != null)] | length' \
+    "$work/transaction-reads.json")
+  if (( resolved > 0 )); then
+    passed E4
+  else
+    mismatch E4 "ExplorerQuery.TransactionDetail resolves the spent value of none of $inputs post-quantum inputs"
+  fi
+  note E4 "$resolved of $inputs post-quantum input values resolved"
+}
+
 # Reads the mined compact surfaces from the activation to the tip.
 collect_compact_blocks() {
   local tip=$1
@@ -1186,21 +1249,22 @@ fee_definitions='
   def compact_fee: if . != null and . < 4294967296 then . else null end;
 '
 
-# E7 (mined): each non-coinbase version 7 transaction's fee equals the
-# negated fee bundle delta the node reports, at every mined fee surface, within
-# the range a compact surface can serve. Both compact surfaces omit a
-# transaction with no compact parts, such as one that only spends and creates
-# post-quantum coins.
+# E7 (mined): the node reports a fee bundle for each non-coinbase version 7
+# transaction, and its fee equals the negated bundle delta at every mined fee
+# surface, within the range a compact surface can serve. Both compact surfaces
+# omit a transaction with no compact parts, such as one that only spends and
+# creates post-quantum coins.
 check_e7_mined() {
   local lines total
-  total=$(jq -s '[.[] | select(.version == 7 and .index > 0)] | length * 3' "$work/v7-transactions.jsonl")
+  total=$(jq -s '[.[] | select(.version == 7 and .index > 0)] | length * 4' "$work/v7-transactions.jsonl")
   lines=$(jq -rn --slurpfile txs "$work/v7-transactions.jsonl" --slurpfile reads "$work/transaction-reads.json" \
     --slurpfile native "$work/native-compact.jsonl" --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
     "$fee_definitions"'
     INDEX($native[]; .txid_b64) as $n | INDEX($lwd[]; .txid_b64) as $l | $reads[0] as $r
     | $txs[] | select(.version == 7 and .index > 0)
     | (if .fee_delta == null then null else -.fee_delta end) as $fee | ($fee | compact_fee) as $compact_fee
-    | (if $n[.txid_b64] == null then
+    | (if $fee == null then "\(.txid): the node reports no fee bundle for it" else empty end),
+      (if $n[.txid_b64] == null then
          (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
        elif ($n[.txid_b64].fee | zat) != $compact_fee then
          "\(.txid): WalletQuery.CompactBlocksInRange fee_zat \($n[.txid_b64].fee), node fee \($fee)"
@@ -1215,7 +1279,7 @@ check_e7_mined() {
            "\(.txid): ExplorerQuery.TransactionDetail paid_fee_zat \($paid), node fee \($fee)"
          else empty end)')
   tally E7 "$total" "$lines"
-  note E7 "$((total / 3)) mined version 7 transactions at three surfaces ($(jq -s \
+  note E7 "$((total / 4)) mined version 7 transactions at three surfaces ($(jq -s \
     '[.[] | select(.version == 7 and .index > 0 and .compact == 0)] | length' "$work/v7-transactions.jsonl") without compact parts, so absent from both compact surfaces)"
 }
 
@@ -1330,8 +1394,10 @@ mempool_listing() {
 }
 
 # Waits until every transaction in FILE is listed (`present`) by
-# WalletQuery.MempoolSnapshot, or listed by none of the three mempool
-# surfaces (`absent`).
+# WalletQuery.MempoolSnapshot, and each version 7 one also by
+# ExplorerQuery.MempoolActivity and, when it has compact parts, by
+# CompactTxStreamer.GetMempoolTx; or until none of the three mempool surfaces
+# lists any of them (`absent`).
 wait_for_mempool() {
   local want=$1 file=$2 deadline=$((SECONDS + timeout_secs)) listing=$work/mempool-listing.json
   while (( SECONDS < deadline )); do
@@ -1339,6 +1405,8 @@ wait_for_mempool() {
     if mempool_listing "$listing" 2>/dev/null && jq -se --arg want "$want" --slurpfile m "$listing" '
         $m[0] as $m
         | if $want == "present" then all(.[]; .txid as $t | $m.snapshot | index($t))
+            and all(.[] | select(.version == 7); .txid as $t | .txid_b64 as $b
+              | ($m.activity | index($t)) != null and (.compact == 0 or ($m.lightwalletd | index($b)) != null))
           else all(.[]; .txid as $t | .txid_b64 as $b | ($m.snapshot | index($t)) == null
             and ($m.activity | index($t)) == null and ($m.lightwalletd | index($b)) == null) end' \
         "$file" >/dev/null; then
@@ -1398,6 +1466,7 @@ check_mempool_surfaces() {
     | ($mempool[0][.txid].fee // null | if . == null then null else (. * 100000000 | round) end) as $fee
     | ($fee | compact_fee) as $compact_fee
     | (if $fee == null then "\(.txid): node getrawmempool reports no fee"
+       elif .fee_delta == null then "\(.txid): node getrawmempool fee \($fee), but the mined copy has no fee bundle"
        elif $fee != -.fee_delta then "\(.txid): node getrawmempool fee \($fee), mined fee bundle \(-.fee_delta)"
        else empty end),
       (($e[.txid].paidFeeZat // null | zat) as $z | if $z != $fee then
@@ -1479,7 +1548,7 @@ check_e8() {
     passed E8
     check_mempool_surfaces "$mempool"
   else
-    mismatch E8 "WalletQuery.MempoolSnapshot did not list every resubmitted transaction within ${timeout_secs}s"
+    mismatch E8 "the mempool surfaces did not list every resubmitted transaction within ${timeout_secs}s"
   fi
 
   rpc generate '[1]' >/dev/null
@@ -1961,6 +2030,7 @@ jq -c '.height as $h | .txs[] | select(.version == 7 or (.pqvin | length) + (.pq
 jq -r .txid "$work/v7-transactions.jsonl" | read_transactions "$work/transaction-reads.json"
 collect_compact_blocks "$tip"
 check_e4
+check_e4_spent_values
 check_e7_mined
 check_e11
 
