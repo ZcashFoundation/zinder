@@ -151,7 +151,7 @@ impl Service<http::Request<Body>> for UnconfirmedWalletQuery {
     }
 }
 
-/// A route that forwards to WalletQuery cannot serve a local tip while its
+/// A route that forwards to `WalletQuery` cannot serve a local tip while its
 /// readiness probe is still pending.
 #[tokio::test]
 async fn the_adapter_forwards_tip_reads_while_its_first_probe_is_pending() -> Result<()> {

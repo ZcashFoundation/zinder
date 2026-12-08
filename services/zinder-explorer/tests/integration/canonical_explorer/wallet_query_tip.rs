@@ -146,7 +146,7 @@ impl Service<http::Request<Body>> for DelayedUnconfirmedWalletQuery {
     }
 }
 
-/// A caught-up secondary can still hold the tip WalletQuery already refuses.
+/// A caught-up secondary can still hold the tip `WalletQuery` already refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delayed_first_wallet_tip_probe_keeps_local_block_reads_closed() -> Result<()> {
     let fixture = setup_canonical_chain_fixture()?;
