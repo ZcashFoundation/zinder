@@ -353,10 +353,10 @@ impl NodeBackedLightWallet {
         tip_wait: &TipWait,
     ) -> Result<lightwalletd::Balance, Status> {
         let network = self.slot.capture().network();
-        let mut distinct = HashSet::new();
+        let mut distinct = HashMap::new();
         while let Some(address) = addresses.next().await {
-            let parsed = parse_compat_balance_address(&address?, network)?;
-            distinct.insert(parsed);
+            let receiver = parse_compat_balance_address(&address?, network, false)?;
+            distinct.insert(receiver.lock_hash(), receiver);
             if distinct.len() > u32_to_usize(MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES) {
                 return Err(status_from_query_error(
                     &QueryError::TransparentBalanceAddressCountExceeded {
@@ -369,7 +369,7 @@ impl NodeBackedLightWallet {
         if distinct.is_empty() {
             return Err(Status::invalid_argument(super::EMPTY_BALANCE_ADDRESSES));
         }
-        let lookup = TransparentAddressLookup::new(network, distinct)
+        let lookup = TransparentAddressLookup::new(network, distinct.into_values())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // The node's balance RPC does not report the tip it answered at, so
         // the balance is summed from outputs the node attests at the served tip.
@@ -419,7 +419,7 @@ impl NodeBackedLightWallet {
         let network = self.slot.capture().network();
         let mut addresses = Vec::with_capacity(request.addresses.len());
         for text in request.addresses {
-            addresses.push(parse_compat_receivable_address(&text, network)?);
+            addresses.push(parse_compat_receivable_address(&text, network, false)?);
         }
         let lookup = TransparentAddressLookup::new(network, addresses)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -501,19 +501,14 @@ impl NodeBackedLightWallet {
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
         let reader = self.slot.capture();
         let epoch = reader.chain_epoch();
+        let receiver = parse_compat_receivable_address(&filter.address, epoch.network, false)?;
         let range = transparent_address_tx_history_request(
             &filter,
-            epoch.network,
+            receiver.lock_hash(),
             epoch.visible_tip_height,
         )?;
-        let lookup = TransparentAddressLookup::new(
-            epoch.network,
-            [parse_compat_receivable_address(
-                &filter.address,
-                epoch.network,
-            )?],
-        )
-        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let lookup = TransparentAddressLookup::new(epoch.network, [receiver])
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let view = served_view(&reader)?;
         drop(reader);
         let deadline = Instant::now() + FORWARDED_HISTORY_DEADLINE;
@@ -746,7 +741,8 @@ fn utxo_page_replies(
     response_limit: usize,
 ) -> Result<Vec<lightwalletd::GetAddressUtxosReply>, Status> {
     let mut budget = AddressUtxoResponseBudget::new(response_limit);
-    let mut replies = Vec::new();
+    // Keep allocation growth inside the response slot's raw and encoded body budget.
+    let mut replies = Vec::with_capacity(rows.len().min(response_limit));
     let mut height = None;
     let mut height_start = 0;
     for row in rows {
@@ -793,6 +789,7 @@ fn utxo_reply(
         value_zat: i64::try_from(row.value_zat)
             .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
         height: u64::from(row.block_height.value()),
+        pq: None,
     })
 }
 

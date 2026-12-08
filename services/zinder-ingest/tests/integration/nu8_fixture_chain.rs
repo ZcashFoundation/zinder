@@ -15,12 +15,11 @@ use zinder_core::{
 use zinder_ingest::follow_canonical_tip;
 use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
 use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause};
-use zinder_source::{
-    SourceBlock,
-    decode::{decode_block, transaction_merkle_root},
-};
+use zinder_source::SourceBlock;
 use zinder_store::RocksDbCanonicalStore;
-use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle};
+use zinder_testkit::{
+    NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle, coinbase_only_nu8_block,
+};
 
 use super::canonical_follow::{
     RecordingParseableSource, SourceCall, publish_parseable_store, single_pass_follower,
@@ -38,9 +37,6 @@ const POST_QUANTUM_SPEND_HEIGHT: u32 = 112;
 /// Reorg window of the published stores. The store settles three blocks
 /// behind its tip, so a replacement at the tip stays inside the window.
 const REORG_WINDOW_BLOCKS: u32 = 3;
-
-/// Byte offset of the transaction Merkle root in a serialized block header.
-const MERKLE_ROOT_OFFSET: usize = 4 + 32;
 
 /// The fixture chain from height 1 to its tip: the node's answers and the
 /// blocks Zinder ingests.
@@ -117,39 +113,6 @@ fn served_compact_block(
     Ok(store
         .compact_block_at(BlockHeight::new(height))?
         .ok_or_else(|| format!("no compact block is served at height {height}"))?)
-}
-
-/// Block `block` with only its coinbase: the same height and parent, without
-/// the transactions after it.
-fn coinbase_only_block(block: &SourceBlock) -> TestResult<SourceBlock> {
-    let raw_block = &block.raw_block_bytes;
-    let decoded = decode_block(raw_block)?;
-    let coinbase = decoded
-        .transactions()
-        .first()
-        .ok_or("the block has no coinbase")?;
-    let coinbase_bytes = coinbase.byte_range();
-    // A block with fewer than 253 transactions encodes its count in the one
-    // byte before the coinbase.
-    let count_offset = coinbase_bytes
-        .start
-        .checked_sub(1)
-        .ok_or("the coinbase starts at the first block byte")?;
-    assert_eq!(
-        usize::from(raw_block[count_offset]),
-        decoded.transactions().len()
-    );
-    let mut replacement = raw_block[..count_offset].to_vec();
-    replacement.push(1);
-    replacement.extend_from_slice(&raw_block[coinbase_bytes]);
-    let merkle_root = transaction_merkle_root([coinbase.transaction_id()])
-        .ok_or("one transaction has a Merkle root")?;
-    replacement[MERKLE_ROOT_OFFSET..MERKLE_ROOT_OFFSET + 32].copy_from_slice(&merkle_root);
-    Ok(SourceBlock::from_raw_block_bytes(
-        Network::ZcashRegtest,
-        block.height,
-        replacement,
-    )?)
 }
 
 /// Follows `source` once and stops after its next tip observation.
@@ -441,7 +404,7 @@ async fn post_quantum_spend_block_rolls_back_and_reapplies() -> TestResult {
         .ok_or("the spend block is not stored")?;
     assert_eq!(original_facts.transactions.len(), 2);
 
-    let replacement = coinbase_only_block(spend_block)?;
+    let replacement = coinbase_only_nu8_block(spend_block)?;
     let mut fork = original.clone();
     fork.insert(spend_height, replacement.clone());
     source.replace_chain(

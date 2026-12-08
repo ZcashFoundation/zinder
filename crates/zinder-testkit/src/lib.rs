@@ -118,6 +118,7 @@ pub use note_commitment_chain::{commitment_tree_checkpoints, with_note_commitmen
 pub use nu8_regtest_chain::{
     NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8AddressCapture, Nu8AddressUnspentOutput,
     Nu8ChainState, Nu8PostQuantumOutput, Nu8RegtestChain, Nu8TransactionOracle,
+    coinbase_only_nu8_block,
 };
 pub use ops_healthcheck::{OpsEndpointStub, check_binary_healthcheck};
 pub use orchard_test_key::{OrchardAddress, OrchardTestKey, regtest_unified_address};

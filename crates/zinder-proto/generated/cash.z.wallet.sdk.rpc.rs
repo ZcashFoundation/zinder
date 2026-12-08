@@ -324,6 +324,9 @@ pub struct LightdInfo {
     /// version of <https://github.com/zcash/lightwallet-protocol> served by this server
     #[prost(string, tag = "18")]
     pub lightwallet_protocol_version: ::prost::alloc::string::String,
+    /// True when the server serves single-receiver PQ addresses and sets GetAddressUtxosReply.pq.
+    #[prost(bool, tag = "19")]
+    pub pq_transparent_support: bool,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
@@ -478,6 +481,17 @@ pub struct GetAddressUtxosArg {
     #[prost(uint32, tag = "3")]
     pub max_entries: u32,
 }
+/// Lock data for a post-quantum transparent output.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PqOutputData {
+    #[prost(uint32, tag = "1")]
+    pub format: u32,
+    #[prost(uint32, tag = "2")]
+    pub scheme: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub commitment: ::prost::alloc::vec::Vec<u8>,
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetAddressUtxosReply {
@@ -493,6 +507,9 @@ pub struct GetAddressUtxosReply {
     pub value_zat: i64,
     #[prost(uint64, tag = "5")]
     pub height: u64,
+    /// Present for a post-quantum output, whose script is empty.
+    #[prost(message, optional, tag = "7")]
+    pub pq: ::core::option::Option<PqOutputData>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]

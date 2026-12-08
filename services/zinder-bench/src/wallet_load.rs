@@ -2006,6 +2006,7 @@ mod tests {
             script: vec![1, 2],
             value_zat: 42_000,
             height: 45,
+            pq: None,
         });
         let (_mock, mut args) = serve_point_reads(streamer).await?;
         args.rounds = 2;

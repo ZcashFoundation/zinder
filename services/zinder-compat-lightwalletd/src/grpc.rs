@@ -29,15 +29,17 @@ use zinder_core::{
     CompactBlockArtifact, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction,
     Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
-    TransparentAddressTxIndexArtifact, TransparentLock, TransparentLockHash,
-    TransparentUnspentOutput, TxStatus,
+    TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
     wire::{
         decode_internal_transaction_id, decode_rpc_block_hash_bytes, encode_bip70_chain_name,
-        encode_internal_transaction_id, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex,
-        encode_rpc_transaction_id_hex,
+        encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
+        has_post_quantum_lookup_prefix,
     },
 };
-use zinder_proto::compat::lightwalletd::{self, EncodedBlock, compact_tx_streamer_server};
+use zinder_proto::{
+    compat::lightwalletd::{self, EncodedBlock, compact_tx_streamer_server},
+    wire::{LightwalletdAddressUtxoError, lightwalletd_address_utxo_message},
+};
 use zinder_query::{
     ArtifactKey, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError,
     StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus,
@@ -170,7 +172,8 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     query_api: QueryApi,
     response_limits: LightwalletdResponseLimits,
     block_methods: BlockMethods,
-    transparent_address_support: bool,
+    // Set only by admission of a local wallet projection and its raw transaction source.
+    wallet_address_index: bool,
     mempool_surface: Option<SharedMempoolSurface>,
     tip_change_watcher: Option<SharedTipChangeWatcher>,
     donation_address: Option<Arc<str>>,
@@ -185,10 +188,7 @@ impl<QueryApi: std::fmt::Debug> std::fmt::Debug for LightwalletdGrpcAdapter<Quer
             .field("query_api", &self.query_api)
             .field("response_limits", &self.response_limits)
             .field("block_methods", &self.block_methods)
-            .field(
-                "transparent_address_support",
-                &self.transparent_address_support,
-            )
+            .field("wallet_address_index", &self.wallet_address_index)
             .field("mempool_surface", &self.mempool_surface.is_some())
             .field("tip_change_watcher", &self.tip_change_watcher.is_some())
             .field("ping_enabled", &self.ping.is_enabled())
@@ -215,7 +215,9 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
 
     /// Creates a lightwalletd-compatible gRPC adapter with explicit response limits.
     ///
-    /// The generic adapter does not advertise transparent-address support.
+    /// The generic adapter does not advertise transparent-address support
+    /// and refuses post-quantum addresses.
+    ///
     /// Production compatibility composition must use
     /// [`LightwalletdGrpcAdapter::from_admitted_compatibility_query`].
     #[must_use]
@@ -227,7 +229,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
             query_api,
             response_limits,
             block_methods: BlockMethods::default(),
-            transparent_address_support: false,
+            wallet_address_index: false,
             mempool_surface: None,
             tip_change_watcher: None,
             donation_address: None,
@@ -404,9 +406,9 @@ where
     /// Creates a compatibility adapter from an admitted canonical and wallet
     /// serving pair with retained transaction bytes or a verified node byte source.
     ///
-    /// The resulting `taddrSupport` claim is fixed for this process. Later
-    /// serving-pair lag or node outage is represented by the runtime readiness
-    /// gate and never changes `GetLightdInfo`.
+    /// The resulting `taddrSupport` claim is fixed for this process.
+    /// `pqTransparentSupport` also requires the admitted NU8 schedule.
+    /// The runtime readiness gate handles serving-pair lag and node outages.
     pub fn from_admitted_compatibility_query(
         query_api: WalletServingQuery<Broadcaster>,
     ) -> Result<Self, LightwalletdAdmissionError> {
@@ -421,7 +423,7 @@ where
             );
         }
         Ok(Self {
-            transparent_address_support: true,
+            wallet_address_index: true,
             ..Self::new(query_api)
         })
     }
@@ -926,19 +928,23 @@ where
             .await
             .map_err(|error| status_from_query_error(&error))?;
         let mut seen_addresses = HashSet::new();
-        let distinct_addresses = request
-            .addresses
-            .into_iter()
-            .filter(|address| seen_addresses.insert(address.clone()))
-            .map(|address| {
-                transparent_address_unspent_outputs_request(
-                    &address,
-                    visible_tip_block.chain_epoch.network,
-                    BlockHeight::new(start_height),
-                )
-                .map(|query_request| (address, query_request))
-            })
-            .collect::<Result<Vec<_>, Status>>()?;
+        let mut distinct_addresses = Vec::new();
+        let mut post_quantum = false;
+        for address in request.addresses {
+            if !seen_addresses.insert(address.clone()) {
+                continue;
+            }
+            let receiver = parse_compat_receivable_address(
+                &address,
+                visible_tip_block.chain_epoch.network,
+                self.wallet_address_index,
+            )?;
+            post_quantum |= receiver.is_post_quantum();
+            distinct_addresses.push((address, receiver.lock_hash()));
+        }
+        if post_quantum {
+            self.require_post_quantum_schedule().await?;
+        }
         let address_count = distinct_addresses.len();
         let (first_page_size, page_size_limit) = if response_limit.is_none() {
             let share = address_utxo_page_share(address_count);
@@ -949,7 +955,11 @@ where
                 TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
             )
         };
-        for (address, query_request) in distinct_addresses {
+        for (address, lock_hash) in distinct_addresses {
+            let query_request = TransparentAddressUnspentOutputsRequest {
+                lock_hash,
+                start_height: BlockHeight::new(start_height),
+            };
             let outputs = self
                 .query_api
                 .transparent_address_unspent_outputs_on_demand(
@@ -980,9 +990,17 @@ where
             .visible_tip_block(None)
             .await
             .map_err(|error| status_from_query_error(&error))?;
+        let receiver = parse_compat_receivable_address(
+            &filter.address,
+            visible_tip_block.chain_epoch.network,
+            self.wallet_address_index,
+        )?;
+        if receiver.is_post_quantum() {
+            self.require_post_quantum_schedule().await?;
+        }
         let request = transparent_address_tx_history_request(
             filter,
-            visible_tip_block.chain_epoch.network,
+            receiver.lock_hash(),
             visible_tip_block.height,
         )?;
         TransparentHistory::start(
@@ -993,27 +1011,60 @@ where
         .await
     }
 
-    /// Returns lightwalletd `Balance { value_zat: int64 }` from the wallet
-    /// plane's transparent-address balance primitive.
-    ///
-    /// The legacy proto carries one signed `value_zat` field that wallets
-    /// interpret as confirmed balance. The compat shim reports the canonical
-    /// confirmed total and rejects a total above the `int64` wire ceiling.
-    async fn compat_balance_response(
+    async fn require_post_quantum_schedule(&self) -> Result<(), Status> {
+        let activations = self
+            .query_api
+            .network_upgrade_activations()
+            .await
+            .map_err(|error| status_from_query_error(&error))?;
+        if crate::block_methods::schedules_post_quantum_transparent(&activations) {
+            Ok(())
+        } else {
+            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
+        }
+    }
+
+    /// Sums confirmed coins at the visible epoch after admitting the addresses.
+    async fn compat_balance(
         &self,
-        script_hashes: Vec<TransparentLockHash>,
-    ) -> Result<Response<lightwalletd::Balance>, Status> {
-        if script_hashes.is_empty() {
+        mut addresses: impl stream::Stream<Item = Result<String, Status>> + Unpin,
+    ) -> Result<lightwalletd::Balance, Status> {
+        // The network is fixed for the runtime, so this read pins no epoch
+        // for the duration of a client's input stream.
+        let network = self.compat_visible_tip_block().await?.chain_epoch.network;
+        let mut distinct = DistinctBalanceAddresses::default();
+        let mut post_quantum = false;
+        while let Some(address) = addresses.next().await {
+            let address = address?;
+            let lock_hash = if has_post_quantum_lookup_prefix(&address) {
+                let receiver =
+                    parse_compat_balance_address(&address, network, self.wallet_address_index)?;
+                post_quantum = true;
+                receiver.lock_hash()
+            } else {
+                parse_transparent_lock(&address, network)
+                    .map_err(|error| status_from_query_error(&error))?
+                    .lock_hash()
+            };
+            distinct.admit(lock_hash)?;
+        }
+        if distinct.lock_hashes.is_empty() {
             return Err(Status::invalid_argument(EMPTY_BALANCE_ADDRESSES));
         }
         let visible_tip_block = self.compat_visible_tip_block().await?;
+        if post_quantum {
+            self.require_post_quantum_schedule().await?;
+        }
         let balance = self
             .query_api
-            .transparent_address_balance(script_hashes, Some(visible_tip_block.chain_epoch.id))
+            .transparent_address_balance(
+                distinct.lock_hashes,
+                Some(visible_tip_block.chain_epoch.id),
+            )
             .await
             .map_err(|error| status_from_query_error(&error))?;
         let value_zat = lightwalletd_balance_value_zat(balance)?;
-        Ok(Response::new(lightwalletd::Balance { value_zat }))
+        Ok(lightwalletd::Balance { value_zat })
     }
 
     async fn compat_visible_tip_block(&self) -> Result<zinder_query::VisibleTipBlock, Status> {
@@ -1062,45 +1113,42 @@ where
 
 const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
 
-/// Message of the `UNIMPLEMENTED` status for a post-quantum lookup string.
-///
-/// The lightwalletd protocol has no field for a post-quantum coin, so a
-/// balance, UTXO list, or history for the address would silently leave its
-/// coins out.
-pub(crate) const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "post-quantum transparent addresses \
-     are not part of the lightwalletd protocol; read them through the native WalletQuery API";
+const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this lightwalletd endpoint does not serve \
+     this post-quantum transparent address; use the native WalletQuery API";
 
-/// Parses a transparent address on `network` and rejects unreceivable (TEX)
-/// encodings with the exact lightwalletd `INVALID_ARGUMENT` message.
-///
-/// A valid post-quantum lookup string returns `UNIMPLEMENTED` with
-/// [`POST_QUANTUM_ADDRESS_UNIMPLEMENTED`].
+/// Parses a receivable address with the lightwalletd validation messages.
 fn parse_compat_receivable_address(
     text: &str,
     network: Network,
-) -> Result<zebra_chain::transparent::Address, Status> {
-    match parse_transparent_receiver(text, network) {
-        Ok(TransparentReceiver::Script(address)) => Ok(address),
-        Ok(TransparentReceiver::PostQuantum(_)) => {
-            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
-        }
-        Err(error) => Err(Status::invalid_argument(error.to_string())),
-    }
+    wallet_address_index: bool,
+) -> Result<TransparentReceiver, Status> {
+    let receiver = parse_transparent_receiver(text, network)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    admit_compat_receiver(receiver, text, wallet_address_index)
 }
 
-/// Parses an address for a forwarded balance read with native wallet errors.
+/// Parses an address for a balance read with native wallet errors.
 fn parse_compat_balance_address(
     text: &str,
     network: Network,
-) -> Result<zebra_chain::transparent::Address, Status> {
-    match parse_transparent_lookup(text, network)
-        .map_err(|error| status_from_query_error(&error))?
+    wallet_address_index: bool,
+) -> Result<TransparentReceiver, Status> {
+    let receiver =
+        parse_transparent_lookup(text, network).map_err(|error| status_from_query_error(&error))?;
+    admit_compat_receiver(receiver, text, wallet_address_index)
+}
+
+fn admit_compat_receiver(
+    receiver: TransparentReceiver,
+    text: &str,
+    wallet_address_index: bool,
+) -> Result<TransparentReceiver, Status> {
+    if let TransparentReceiver::PostQuantum(lookup) = &receiver
+        && (!wallet_address_index || text != lookup.canonical())
     {
-        TransparentReceiver::Script(address) => Ok(address),
-        TransparentReceiver::PostQuantum(_) => {
-            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
-        }
+        return Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED));
     }
+    Ok(receiver)
 }
 
 /// The distinct lock hashes of one balance request, in request order.
@@ -1111,39 +1159,26 @@ fn parse_compat_balance_address(
 /// is stored.
 #[derive(Default)]
 struct DistinctBalanceAddresses {
-    script_hashes: Vec<TransparentLockHash>,
+    lock_hashes: Vec<TransparentLockHash>,
     seen: HashSet<TransparentLockHash>,
 }
 
 impl DistinctBalanceAddresses {
-    fn admit(&mut self, script_hash: TransparentLockHash) -> Result<(), Status> {
-        if self.seen.contains(&script_hash) {
+    fn admit(&mut self, lock_hash: TransparentLockHash) -> Result<(), Status> {
+        if self.seen.contains(&lock_hash) {
             return Ok(());
         }
-        if self.script_hashes.len() >= u32_to_usize(MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES) {
+        if self.lock_hashes.len() >= u32_to_usize(MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES) {
             return Err(status_from_query_error(
                 &QueryError::TransparentBalanceAddressCountExceeded {
-                    requested: self.script_hashes.len().saturating_add(1),
+                    requested: self.lock_hashes.len().saturating_add(1),
                     maximum: MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
                 },
             ));
         }
-        self.seen.insert(script_hash);
-        self.script_hashes.push(script_hash);
+        self.seen.insert(lock_hash);
+        self.lock_hashes.push(lock_hash);
         Ok(())
-    }
-}
-
-/// Parses a streamed or listed lightwalletd address into its lock hash on
-/// `network`, so callers keep 32 bytes per address instead of the raw string.
-fn compat_lock_hash(address: &str, network: Network) -> Result<TransparentLockHash, Status> {
-    match parse_transparent_lock(address, network)
-        .map_err(|error| status_from_query_error(&error))?
-    {
-        lock @ TransparentLock::Script { .. } => Ok(lock.lock_hash()),
-        TransparentLock::PostQuantum { .. } => {
-            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
-        }
     }
 }
 
@@ -1319,40 +1354,18 @@ where
         adapter: &LightwalletdGrpcAdapter<Self>,
         addresses: Vec<String>,
     ) -> Result<lightwalletd::Balance, Status> {
-        let network = adapter
-            .compat_visible_tip_block()
-            .await?
-            .chain_epoch
-            .network;
-        let mut balance_addresses = DistinctBalanceAddresses::default();
-        for address in addresses {
-            balance_addresses.admit(compat_lock_hash(&address, network)?)?;
-        }
         adapter
-            .compat_balance_response(balance_addresses.script_hashes)
+            .compat_balance(stream::iter(addresses.into_iter().map(Ok)))
             .await
-            .map(Response::into_inner)
     }
 
     async fn transparent_balance_stream(
         adapter: &LightwalletdGrpcAdapter<Self>,
-        mut stream: tonic::Streaming<lightwalletd::Address>,
+        stream: tonic::Streaming<lightwalletd::Address>,
     ) -> Result<lightwalletd::Balance, Status> {
-        // The network is fixed for the runtime, so reading it here pins no
-        // epoch for the duration of the client's stream.
-        let network = adapter
-            .compat_visible_tip_block()
-            .await?
-            .chain_epoch
-            .network;
-        let mut balance_addresses = DistinctBalanceAddresses::default();
-        while let Some(received) = stream.next().await {
-            balance_addresses.admit(compat_lock_hash(&received?.address, network)?)?;
-        }
         adapter
-            .compat_balance_response(balance_addresses.script_hashes)
+            .compat_balance(stream.map(|received| received.map(|address| address.address)))
             .await
-            .map(Response::into_inner)
     }
 
     async fn tree_state(
@@ -1782,10 +1795,14 @@ where
     ) -> Result<Response<lightwalletd::LightdInfo>, Status> {
         let taddr_support = self
             .query_api
-            .advertises_transparent_address_support(self.transparent_address_support);
+            .advertises_transparent_address_support(self.wallet_address_index);
         let mut lightd_info = self
             .block_methods
-            .lightd_info(self.query_api.block_reads(), taddr_support)
+            .lightd_info(
+                self.query_api.block_reads(),
+                taddr_support,
+                self.wallet_address_index,
+            )
             .await?;
         if let Some(node) = self.query_api.upstream_node_identity() {
             lightd_info.zcashd_build = node.build;
@@ -2571,11 +2588,9 @@ fn shielded_protocol_from_request(protocol: i32) -> Result<ShieldedProtocol, Sta
 /// visible tip, so an end above the tip, even above `u32`, reads to the tip.
 fn transparent_address_tx_history_request(
     filter: &lightwalletd::TransparentAddressBlockFilter,
-    network: Network,
+    lock_hash: TransparentLockHash,
     visible_tip_height: BlockHeight,
 ) -> Result<TransparentAddressTxIdsInRangeRequest, Status> {
-    let zebra_address = parse_compat_receivable_address(filter.address.as_str(), network)?;
-    let lock_hash = TransparentLockHash::of_script_pub_key(zebra_address.script().as_raw_bytes());
     let range = filter
         .range
         .as_ref()
@@ -2609,39 +2624,15 @@ fn height_clamped_to_tip(height: u64, visible_tip_height: BlockHeight) -> BlockH
     })
 }
 
-fn transparent_address_unspent_outputs_request(
-    address: &str,
-    network: Network,
-    start_height: BlockHeight,
-) -> Result<TransparentAddressUnspentOutputsRequest, Status> {
-    let transparent_address = parse_compat_receivable_address(address, network)?;
-    Ok(TransparentAddressUnspentOutputsRequest {
-        lock_hash: TransparentLockHash::of_script_pub_key(
-            transparent_address.script().as_raw_bytes(),
-        ),
-        start_height,
-    })
-}
-
 fn lightwalletd_address_utxo(
     address: &str,
     utxo: TransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
-    // A script address's lock hash never names a post-quantum output.
-    let zinder_core::TransparentLock::Script { script_pub_key, .. } = utxo.lock else {
-        return Err(Status::internal(
-            "a script address lookup returned a post-quantum output",
-        ));
-    };
-    Ok(lightwalletd::GetAddressUtxosReply {
-        address: address.to_owned(),
-        txid: encode_internal_transaction_id(utxo.outpoint.transaction_id).to_vec(),
-        index: i32::try_from(utxo.outpoint.output_index)
-            .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?,
-        script: script_pub_key,
-        value_zat: i64::try_from(utxo.value_zat)
-            .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
-        height: u64::from(utxo.block_height.value()),
+    lightwalletd_address_utxo_message(address, utxo).map_err(|error| match error {
+        LightwalletdAddressUtxoError::Index | LightwalletdAddressUtxoError::Value => {
+            Status::data_loss(error.to_string())
+        }
+        LightwalletdAddressUtxoError::LockKind => Status::internal(error.to_string()),
     })
 }
 
@@ -3992,7 +3983,7 @@ mod tests {
             .ok_or("malformed address must fail")?
             .to_string();
         let malformed_status =
-            super::parse_compat_receivable_address(malformed, Network::ZcashMainnet)
+            super::parse_compat_receivable_address(malformed, Network::ZcashMainnet, false)
                 .err()
                 .ok_or("malformed address must be rejected")?;
         assert_eq!(malformed_status.code(), tonic::Code::InvalidArgument);
@@ -4004,7 +3995,7 @@ mod tests {
             .ok_or("overlong address must fail")?
             .to_string();
         let overlong_status =
-            super::parse_compat_receivable_address(&overlong, Network::ZcashMainnet)
+            super::parse_compat_receivable_address(&overlong, Network::ZcashMainnet, false)
                 .err()
                 .ok_or("overlong address must be rejected")?;
         assert_eq!(overlong_status.code(), tonic::Code::InvalidArgument);

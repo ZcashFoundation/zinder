@@ -35,9 +35,56 @@ cd "$repository_root"
 buf lint
 cargo run --quiet --locked -p zinder-proto-codegen -- "$repository_root" "$staged_dir"
 
+check_lightwalletd_pristine_decode() {
+  local vendor_dir="crates/zinder-proto/proto/compat/lightwalletd"
+  local pristine_dir="$generation_root/lightwalletd-pristine"
+  mkdir "$pristine_dir"
+  cp "$vendor_dir/"*.proto "$pristine_dir/"
+  patch --batch --reverse --fuzz=0 -p1 -d "$pristine_dir" \
+    < "$vendor_dir/post-quantum-addresses.patch"
+
+  local descriptor="$staged_dir/lightwalletd_compat_descriptor.bin"
+  local package=cash.z.wallet.sdk.rpc
+  diff -u <(cat <<'EOF'
+chainName: "test"
+consensusBranchId: "42e13092"
+blockHeight: 133
+EOF
+  ) <(
+    protoc --descriptor_set_in="$descriptor" --encode="$package.LightdInfo" <<'EOF' \
+      | protoc -I "$pristine_dir" --decode="$package.LightdInfo" "$pristine_dir/service.proto" \
+      | sed '/^19: 1$/d'
+chainName: "test"
+consensusBranchId: "42e13092"
+blockHeight: 133
+pqTransparentSupport: true
+EOF
+  )
+  diff -u <(cat <<'EOF'
+txid: "txid"
+index: 2
+valueZat: 1000
+height: 133
+address: "turegtest1example"
+EOF
+  ) <(
+    protoc --descriptor_set_in="$descriptor" --encode="$package.GetAddressUtxosReply" <<'EOF' \
+      | protoc -I "$pristine_dir" --decode="$package.GetAddressUtxosReply" "$pristine_dir/service.proto" \
+      | sed '/^7 {$/,/^}$/d'
+txid: "txid"
+index: 2
+valueZat: 1000
+height: 133
+address: "turegtest1example"
+pq { format: 0 scheme: 1 commitment: "commitment" }
+EOF
+  )
+}
+
 if [[ "$mode" == "--check" ]]; then
   diff -ru "$generated_dir" "$staged_dir"
   git diff --exit-code -- crates/zinder-proto/generated
+  check_lightwalletd_pristine_decode
   exit 0
 fi
 

@@ -299,6 +299,7 @@ async fn darkside_address_utxos_page_only_at_height_boundaries() -> Result<()> {
         height,
         value_zat: 50,
         script: vec![0x51],
+        pq: None,
     };
     let first = utxo(100, 1, 0);
     let mut next_height = vec![utxo(101, 2, 0), utxo(101, 2, 1)];
@@ -379,6 +380,7 @@ async fn darkside_address_utxos_follow_active_block_transaction_order() -> Resul
         height: 101,
         value_zat: 50,
         script: vec![0x51],
+        pq: None,
     };
     let expected = [
         utxo(first_txid.clone(), 0),
