@@ -543,13 +543,14 @@ readers, wallet projection admission.
 
 ### Explorer
 
-Explorer readiness follows only what its canonical methods read. It is ready
-once its API starts and, with a canonical store, while the latest catch-up of
-its canonical copy succeeded. It catches up once per second.
+With a canonical store, Explorer readiness requires a successful catch-up of
+its canonical copy. It catches up once per second. A RocksDB Explorer with a
+canonical copy and a configured WalletQuery also waits for its first tip
+probe.
 
 | Cause | When |
 | --- | --- |
-| `starting` | Before the first successful canonical catch-up. |
+| `starting` | Before the first successful canonical catch-up or while the initial WalletQuery tip probe is pending. |
 | `schema_mismatch` | The canonical store refuses this reader's admission. |
 | `storage_unavailable` | Any other canonical catch-up failure. |
 | `upgrade_not_decodable` | The canonical writer holds below a block this release cannot decode. A RocksDB Explorer learns it from the `WalletQuery` it calls, which it asks every five seconds; a PostgreSQL Explorer reads it from the store at each catch-up. Traffic stays admitted. |
@@ -561,13 +562,16 @@ of the Explorer, named `canonical_catchup`. On a canonical catch-up failure,
 `ExplorerQuery` calls fail with `UNAVAILABLE` and the readiness cause. The next
 successful catch-up reopens the gate.
 
-A RocksDB Explorer serves block reads from its own canonical copy, which
-nothing confirms while the writer's tip is unconfirmed. Once it has asked the
-`WalletQuery` it calls, the tip that `WalletQuery` confirms is a second
-required input, named `wallet_query_tip`. While `WalletQuery` refuses with
-`canonical_tip_unconfirmed`, every `ExplorerQuery` call fails with that cause,
-including the ones the Explorer answers from its own copy. The next answer,
-or an `upgrade_not_decodable` refusal, reopens the gate.
+For a RocksDB Explorer with a canonical copy and a configured WalletQuery,
+`wallet_query_tip` is a second required input. Explorer waits up to five
+seconds for the first probe before admitting local reads. If the probe fails
+without a recognized writer status or times out, Explorer can serve its local
+copy once canonical catch-up succeeds. It records no tip confirmation and
+continues polling. While WalletQuery refuses with `canonical_tip_unconfirmed`,
+every `ExplorerQuery` call fails with that cause, including reads from
+Explorer's own copy. A successful answer or an `upgrade_not_decodable`
+refusal reopens the gate. Inconclusive probes leave an observed refusal and
+any recorded hold in place.
 
 The views never make the Explorer unready. It never waits for view work to
 serve, and without an admitted store it serves its canonical methods and tries

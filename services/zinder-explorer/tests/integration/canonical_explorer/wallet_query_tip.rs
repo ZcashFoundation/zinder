@@ -2,21 +2,28 @@
 //! refuses them while the `WalletQuery` it composes reports that the held
 //! canonical writer's tip is unconfirmed.
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use eyre::{Result, eyre};
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
+use tonic::body::Body;
+use tonic::codegen::{BoxFuture, Service, http};
+use tonic::server::NamedService;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Server;
 use tonic::{Code, Status};
 use tonic_types::StatusExt as _;
 use zinder_core::Network;
+use zinder_explorer::runtime::{ExplorerConfigOverrides, load_explorer_config, serve_supervised};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_proto::v1::explorer::{
     BlockDetailRequest, block_detail_request, explorer_query_client::ExplorerQueryClient,
@@ -29,6 +36,7 @@ use zinder_query::{
 use zinder_runtime::{
     AuthenticatedChannel, ComposedReadiness, Readiness, ReadinessCause, ReadinessInput,
     ReadinessState, TrafficReadinessInterceptor, connect_zinder_grpc, follow_wallet_upgrade_hold,
+    not_ready_status,
 };
 use zinder_testkit::IngestControlFixture;
 
@@ -106,6 +114,112 @@ async fn an_unconfirmed_wallet_query_tip_closes_explorer_block_reads_until_confi
     follower.await?;
     explorer_server.shutdown().await?;
     wallet_server.shutdown().await?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct DelayedUnconfirmedWalletQuery {
+    observed: Arc<Notify>,
+    release: CancellationToken,
+}
+
+impl NamedService for DelayedUnconfirmedWalletQuery {
+    const NAME: &'static str = zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME;
+}
+
+impl Service<http::Request<Body>> for DelayedUnconfirmedWalletQuery {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _request: http::Request<Body>) -> Self::Future {
+        self.observed.notify_one();
+        let release = self.release.clone();
+        Box::pin(async move {
+            release.cancelled().await;
+            Ok(not_ready_status(&ReadinessCause::CanonicalTipUnconfirmed).into_http())
+        })
+    }
+}
+
+/// A caught-up secondary can still hold the tip WalletQuery already refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delayed_first_wallet_tip_probe_keeps_local_block_reads_closed() -> Result<()> {
+    let fixture = setup_canonical_chain_fixture()?;
+    let wallet_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let wallet_addr = wallet_listener.local_addr()?;
+    let probe_observed = Arc::new(Notify::new());
+    let release_probe = CancellationToken::new();
+    let cancel = CancellationToken::new();
+    let wallet = tokio::spawn(
+        Server::builder()
+            .add_service(DelayedUnconfirmedWalletQuery {
+                observed: probe_observed.clone(),
+                release: release_probe.clone(),
+            })
+            .serve_with_incoming_shutdown(
+                TcpListenerStream::new(wallet_listener),
+                cancel.clone().cancelled_owned(),
+            ),
+    );
+
+    let mut config = load_explorer_config(
+        None,
+        ExplorerConfigOverrides {
+            network: Some("zcash-regtest".to_owned()),
+            storage_path: Some(fixture.canonical_dir.path().join("canonical")),
+            secondary_path: Some(fixture.canonical_dir.path().join("startup-secondary")),
+            wallet_query_endpoint: Some(format!("http://{wallet_addr}")),
+            ..ExplorerConfigOverrides::default()
+        },
+    )?;
+    config.storage.secondary_catchup_interval = FOLLOW_INTERVAL;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let explorer_addr = listener.local_addr()?;
+    let readiness = Readiness::default();
+    let explorer = tokio::spawn(serve_supervised(
+        config,
+        readiness.clone(),
+        cancel.clone(),
+        listener,
+    ));
+    tokio::time::timeout(TRANSITION_LIMIT, probe_observed.notified()).await?;
+    let channel = connect_zinder_grpc(&format!("http://{explorer_addr}"), None).await?;
+    let mut client = ExplorerQueryClient::new(channel);
+
+    tokio::time::timeout(TRANSITION_LIMIT, async {
+        while readiness.report().materialized_view_identities.is_empty() {
+            tokio::time::sleep(FOLLOW_INTERVAL).await;
+        }
+    })
+    .await?;
+    // The local copy stays eligible across its normal refresh cadence.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let reply = client
+        .block_transactions(BlockDetailRequest {
+            selector: Some(block_detail_request::Selector::BlockHeight(3)),
+            at_epoch_id: None,
+        })
+        .await;
+    let refusal = reply.err().ok_or_else(|| {
+        eyre!("Explorer served its local tip before the first WalletQuery answer")
+    })?;
+    assert_eq!(refusal.code(), Code::Unavailable, "{refusal:?}");
+
+    release_probe.cancel();
+    wait_for_runtime_cause(&readiness, &ReadinessCause::CanonicalTipUnconfirmed).await?;
+    let refusal = block_transactions(&mut client)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("Explorer served a local block on an unconfirmed tip"))?;
+    assert_eq!(refusal.code(), Code::Unavailable, "{refusal:?}");
+    cancel.cancel();
+    explorer.await??;
+    wallet.await??;
     Ok(())
 }
 
@@ -221,7 +335,10 @@ async fn block_transactions(
 }
 
 async fn wait_for_cause(readiness: &ComposedReadiness, expected: &ReadinessCause) -> Result<()> {
-    let runtime = readiness.runtime_readiness();
+    wait_for_runtime_cause(&readiness.runtime_readiness(), expected).await
+}
+
+async fn wait_for_runtime_cause(runtime: &Readiness, expected: &ReadinessCause) -> Result<()> {
     let deadline = tokio::time::Instant::now() + TRANSITION_LIMIT;
     while runtime.report().cause != *expected {
         if tokio::time::Instant::now() >= deadline {

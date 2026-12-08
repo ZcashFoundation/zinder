@@ -284,10 +284,16 @@ async fn serve_explorer(
     publish_served_epoch(&readiness, canonical_secondary.as_ref());
     // A view fault never makes the Explorer unready: it serves its canonical
     // methods and reports the views as a degraded dependency.
-    let required_inputs: &[ReadinessInput] = if canonical_secondary.is_some() {
-        &[ReadinessInput::CanonicalCatchup]
-    } else {
-        &[]
+    let required_inputs: &[ReadinessInput] = match (
+        canonical_secondary.is_some(),
+        explorer_config.wallet_query_endpoint.is_some(),
+    ) {
+        (true, true) => &[
+            ReadinessInput::CanonicalCatchup,
+            ReadinessInput::WalletQueryTip,
+        ],
+        (true, false) => &[ReadinessInput::CanonicalCatchup],
+        (false, _) => &[],
     };
     let composed_readiness = ComposedReadiness::with_required_and_dependency_inputs(
         readiness.clone(),

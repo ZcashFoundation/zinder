@@ -352,6 +352,17 @@ impl ComposedReadiness {
         });
     }
 
+    fn finish_wallet_tip_startup_without_confirmation(&self) {
+        self.publish_with(|composition| {
+            let input = ReadinessInput::WalletQueryTip;
+            if !composition.dependency_inputs.contains(&input)
+                && composition.inputs.get(&input) == Some(&ReadinessCause::Starting)
+            {
+                composition.inputs.remove(&input);
+            }
+        });
+    }
+
     /// Returns the block last recorded with
     /// [`Self::publish_writer_upgrade_park`], whatever the admission state.
     #[must_use]
@@ -456,8 +467,9 @@ pub const WALLET_UPGRADE_HOLD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// refuses traffic while the tip is unconfirmed, and a runtime that forwards
 /// every call declares it a dependency.
 ///
-/// Any other failure, or no answer within `poll_interval`, leaves both
-/// unchanged, because it says nothing about the writer.
+/// An inconclusive probe leaves the writer's recorded status alone. If a
+/// required input is still starting, a failure or no answer within
+/// `poll_interval` ends the startup wait without recording a confirmation.
 pub async fn follow_wallet_upgrade_hold<Probe, Answer>(
     readiness: ComposedReadiness,
     poll_interval: Duration,
@@ -490,9 +502,11 @@ pub async fn follow_wallet_upgrade_hold<Probe, Answer>(
                         ReadinessInput::WalletQueryTip,
                         ReadinessCause::CanonicalTipUnconfirmed,
                     );
+                } else {
+                    readiness.finish_wallet_tip_startup_without_confirmation();
                 }
             }
-            Err(_elapsed) => {}
+            Err(_elapsed) => readiness.finish_wallet_tip_startup_without_confirmation(),
         }
         tokio::select! {
             () = stopping.cancelled() => return,
@@ -1096,6 +1110,43 @@ mod tests {
         }
         stopping.cancel();
         for follower in followers {
+            assert!(follower.await.is_ok());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_inconclusive_first_wallet_tip_probe_ends_the_startup_wait() {
+        for times_out in [false, true] {
+            let runtime = Readiness::default();
+            let composed =
+                ComposedReadiness::new(runtime.clone(), &[ReadinessInput::WalletQueryTip]);
+            composed.publish_admission(ReadinessState::ready(None));
+            assert_eq!(runtime.report().cause, ReadinessCause::Starting);
+
+            let stopping = CancellationToken::new();
+            let follower = tokio::spawn(follow_wallet_upgrade_hold(
+                composed.clone(),
+                WALLET_UPGRADE_HOLD_POLL_INTERVAL,
+                stopping.clone(),
+                move || async move {
+                    if times_out {
+                        std::future::pending().await
+                    } else {
+                        Err(Status::unavailable("WalletQuery is unreachable"))
+                    }
+                },
+            ));
+            tokio::task::yield_now().await;
+            if times_out {
+                assert_eq!(runtime.report().cause, ReadinessCause::Starting);
+                tokio::time::sleep(WALLET_UPGRADE_HOLD_POLL_INTERVAL).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(runtime.report().is_ready);
+            assert_eq!(composed.input_cause(ReadinessInput::WalletQueryTip), None);
+            assert_eq!(composed.writer_upgrade_park(), None);
+
+            stopping.cancel();
             assert!(follower.await.is_ok());
         }
     }
