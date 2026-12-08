@@ -958,8 +958,14 @@ fn unsigned(object: &Value, name: &str) -> Result<u64> {
 /// This walks the layout without the Zakura packages, which only the decode
 /// module may use.
 fn transparent_effects(transaction: &[u8]) -> Result<(usize, Range<usize>)> {
+    const VERSION_7_HEADER: [u8; 8] = [0x07, 0, 0, 0x80, 0x20, 0xA3, 0x87, 0x87];
     const HEADER_BYTES: usize = 16;
     const VALUE_POOL_DELTA_BYTES: usize = 8;
+    if !transaction.starts_with(&VERSION_7_HEADER) {
+        return Err(eyre!(
+            "the fixture transaction lacks the ZIP 248 version 7 header"
+        ));
+    }
     let mut position = HEADER_BYTES;
     for _ in 0..compact_size_at(transaction, &mut position)? {
         compact_size_at(transaction, &mut position)?;

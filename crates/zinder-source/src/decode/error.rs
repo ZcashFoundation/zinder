@@ -219,7 +219,7 @@ impl DecodeError {
     /// It is `Some` only for a consensus branch that neither decoding library
     /// knows, for an overwintered transaction version above 7, the newest
     /// either library decodes, for version 7 under a version group ID other
-    /// than `0xFFFFFFF7`, the one Zakura's library decodes, for a version 7
+    /// than `0x8787A320`, the one Zakura's library decodes, for a version 7
     /// bundle type or variant this build does not decode, and for a version 7
     /// post-quantum output whose format and scheme pair this build does not
     /// define in a transaction that otherwise decodes. ZIP 248 has fixed
@@ -468,11 +468,9 @@ mod tests {
                 version_group_id: 0x1234_5678,
             })
         );
-        // ZIP 248 has not fixed the version 7 version group ID, so version 7
-        // under any ID but the one this build decodes is another draft: the
-        // ID zcash/zips#1519 assigns, the one zcash/librustzcash#2271 uses,
-        // and an unassigned one.
-        for version_group_id in [0x8787_A320, 0x6E75_5F38, 0x1234_5678] {
+        // Refuse the former Zakura placeholder, the ID from
+        // zcash/librustzcash#2271, and an unassigned group ID.
+        for version_group_id in [0xFFFF_FFF7, 0x6E75_5F38, 0x1234_5678] {
             assert_eq!(
                 classify(&header_bytes(&[
                     0x8000_0007,
@@ -492,7 +490,7 @@ mod tests {
         // version group this build decodes.
         for header in [
             [0x8000_0005, 0x1234_5678, 0],
-            [0x8000_0007, 0xFFFF_FFF7, NU8_BRANCH_ID],
+            [0x8000_0007, 0x8787_A320, NU8_BRANCH_ID],
         ] {
             assert_eq!(
                 classify(&header_bytes(&header)).newer_protocol(),

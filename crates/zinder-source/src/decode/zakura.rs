@@ -47,11 +47,8 @@ pub(super) type ZakuraTransaction = ZakuraLibraryTransaction;
 
 /// Version group ID of a version 7 transaction.
 ///
-/// ZIP 248 leaves it a placeholder. This is `V7_VERSION_GROUP_ID` in
-/// `crates/zcash_protocol/src/constants.rs` of Zakura Common
-/// (`zakura-core/common`) at commit
-/// `f5805b7c12ed3b83f3a758103091cefb2eb5fe82`, from which the published
-/// `zakura-protocol` 7.0.0-alpha.5 was built.
+/// ZIP 248 assigns `0x8787A320`. Use the value from the pinned Zakura
+/// protocol crate so header classification follows the decoder.
 pub(super) const V7_VERSION_GROUP_ID: u32 = zakura_protocol::constants::V7_VERSION_GROUP_ID;
 
 /// Header field of an overwintered version 7 transaction.

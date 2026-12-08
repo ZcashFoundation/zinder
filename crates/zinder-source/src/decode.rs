@@ -9,8 +9,8 @@
 //! the transaction header alone:
 //!
 //! - A version 7 transaction goes to Zakura's published fork of the
-//!   librustzcash stack, `zakura-primitives`, which decodes the ZIP 248 draft
-//!   its `7.0.0-alpha.5` release implements: version group ID `0xFFFFFFF7`,
+//!   librustzcash stack, `zakura-primitives`, which decodes ZIP 248 with version
+//!   group ID `0x8787A320` at Common revision `dd494910abb2`,
 //!   with post-quantum transparent input and output lists. Version 7 under
 //!   any other version group ID is refused as a newer protocol.
 //! - A version 5 or 6 transaction goes to `zakura-primitives` when it names a

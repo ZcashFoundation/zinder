@@ -64,7 +64,7 @@ fn a_version_7_transaction_without_a_node_fee_bundle_fails() -> Result<()> {
             "version": 7,
             "vout": [],
             "valuePoolDeltas": fee_delta
-                .map(|delta| json!({"bundleType": 5, "valueZat": delta}))
+                .map(|delta| json!({"bundleType": 5, "bundleVariant": 0, "valueZat": delta}))
                 .into_iter()
                 .collect::<Vec<_>>(),
         })

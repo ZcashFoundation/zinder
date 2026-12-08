@@ -141,7 +141,7 @@ zcash_primitives = { version = "0.31.1", default-features = false }
 zcash_protocol = { version = "0.11.0", default-features = false }
 zcash_transparent = { version = "0.11.1", default-features = false }
 zebra-chain = "17.0.0"
-# Zakura's published fork of the librustzcash stack. Only
+# Zakura's fork of the librustzcash stack. Only
 # `zinder_source::decode` uses it, for transactions zebra-chain cannot decode.
 # The renamed packages keep the librustzcash library names, so callers import
 # them under these `zakura_*` names.
@@ -246,3 +246,8 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# The NU8 preview uses the same version 7 decoder as Nu8PowTestnet1.
+[patch.crates-io]
+zakura-primitives = { git = "https://github.com/zakura-core/common", rev = "dd494910abb255f38016dc5ee2307d22daaedbff" }
+zakura-protocol = { git = "https://github.com/zakura-core/common", rev = "dd494910abb255f38016dc5ee2307d22daaedbff" }

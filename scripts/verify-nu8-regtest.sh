@@ -598,10 +598,15 @@ snapshot_node_chain() {
     hash=$(block_hash_at "$height") || return 1
     rpc getblock "[\"$hash\",0]" >"$block.raw" || return 1
     rpc getblock "[\"$hash\",2]" | jq -c '
-      def fee_delta: [(.valuePoolDeltas // [])[] | select(.bundleType == 5) | .valueZat]
-        | if length == 0 then null else add end;
+      def fee_delta:
+        [(.valuePoolDeltas // [])[] | select(.bundleType == 5 and .bundleVariant == 0) | .valueZat]
+        | if length > 1 then error("duplicate ZIP 248 fee bundle") else .[0] end;
+      def transaction_hex:
+        if .version == 7 and (.hex | ascii_downcase | startswith("0700008020a38787") | not)
+        then error("version 7 transaction lacks the ZIP 248 group ID: \(.txid)")
+        else .hex end;
       {height, hash, txs: [.tx | to_entries[] | .key as $index | .value | {
-        index: $index, txid, version, hex,
+        index: $index, txid, version, hex: transaction_hex,
         script_input_count: ((.vin // []) | length),
         vin: [(.vin // [])[] | select(has("txid")) | {txid, vout}],
         vout: [(.vout // [])[] | {n, value: .valueZat, script: .scriptPubKey.hex,

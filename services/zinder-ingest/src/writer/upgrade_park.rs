@@ -737,7 +737,7 @@ mod tests {
         let schedule = activations(&[(NU7_BRANCH, 1), (NU8_BRANCH, 10)])?;
         for (version_group_id, hex) in OTHER_VERSION_7_GROUPS
             .into_iter()
-            .zip(["8787a320", "6e755f38"])
+            .zip(["fffffff7", "6e755f38"])
         {
             let upgrade = classify(&version_seven(version_group_id), &schedule)
                 .ok_or("another version 7 draft under NU8 must park")?;
@@ -760,7 +760,7 @@ mod tests {
         }
         // Under a branch this build does not decode, the schedule names it.
         let unknown_active = activations(&[(NU8_BRANCH, 1), (UNKNOWN_BRANCH, 10)])?;
-        let upgrade = classify(&version_seven(0x8787_A320), &unknown_active)
+        let upgrade = classify(&version_seven(0xFFFF_FFF7), &unknown_active)
             .ok_or("a version 7 draft under an unknown active branch must park")?;
         assert_eq!(upgrade.transaction_version, Some(7));
         assert!(upgrade.named_by_schedule());
@@ -1069,10 +1069,10 @@ mod tests {
     }
 
     /// The version 7 version group ID this build decodes.
-    const DECODED_VERSION_7_GROUP: u32 = 0xFFFF_FFF7;
+    const DECODED_VERSION_7_GROUP: u32 = 0x8787_A320;
     /// Version 7 version group IDs this build does not decode: the one
     /// zcash/zips#1519 assigns, and the one zcash/librustzcash#2271 uses.
-    const OTHER_VERSION_7_GROUPS: [u32; 2] = [0x8787_A320, 0x6E75_5F38];
+    const OTHER_VERSION_7_GROUPS: [u32; 2] = [0xFFFF_FFF7, 0x6E75_5F38];
 
     /// A version 7 transaction under `version_group_id`, refused for its
     /// format.

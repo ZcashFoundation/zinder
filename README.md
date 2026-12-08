@@ -1,5 +1,12 @@
 # Zinder
 
+> [!IMPORTANT]
+> The `nu8` branch is an experimental NU8 preview for `Nu8PowTestnet1`. It follows
+> ZIP 248 version 7 with group ID `0x8787A320` and the draft PQ rules in
+> [Zakura Common](https://github.com/zakura-core/common/tree/dd494910abb255f38016dc5ee2307d22daaedbff).
+> Use a dedicated fork store and the experimental image tags. The tagged releases
+> have their own decoder pins and network qualification.
+
 > [!WARNING]
 > **Zinder is alpha.** APIs, storage layouts, and deployment topology will change, and a tagged release is not a stability promise. Pin exact versions and expect breaking upgrades.
 

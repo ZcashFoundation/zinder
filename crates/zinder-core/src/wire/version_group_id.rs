@@ -19,6 +19,7 @@ mod tests {
         // The Sapling version group ID, and the draft version 7 placeholder.
         assert_eq!(encode_version_group_id_hex(0x892F_2085), "892f2085");
         assert_eq!(encode_version_group_id_hex(0xFFFF_FFF7), "fffffff7");
+        assert_eq!(encode_version_group_id_hex(0x8787_A320), "8787a320");
         assert_eq!(encode_version_group_id_hex(1), "00000001");
     }
 }

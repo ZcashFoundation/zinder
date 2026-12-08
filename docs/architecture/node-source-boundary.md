@@ -119,8 +119,10 @@ The decoder chooses a library for each transaction from its header
 
 Both libraries read the same version 5 and 6 bytes to the same facts.
 `decodes_consensus_branch` checks both libraries. For version 7, Zinder reads
-the ZIP 248 draft that Zakura `7.0.0-alpha.5` implements, with version group
-ID `0xFFFFFFF7` and post-quantum transparent input and output lists.
+the ZIP 248 format with group ID `0x8787A320` and the post-quantum transparent
+input and output lists in Zakura Common revision
+`dd494910abb255f38016dc5ee2307d22daaedbff`. The older `0xFFFFFFF7` placeholder
+triggers an upgrade hold on this branch.
 
 `DecodeError::newer_protocol` identifies these refusals.
 
@@ -130,9 +132,11 @@ ID `0xFFFFFFF7` and post-quantum transparent input and output lists.
 - A version 7 transaction uses an inactive or unregistered bundle type, such as the ZIP 233 bundle, or a bundle variant other than 0.
 - A version 7 post-quantum output uses a format and scheme pair other than format 0, scheme 1 (Bonsai). The decoder identifies the pair only when replacing it with a defined pair lets the transaction decode. A transaction whose bytes still fail to decode is malformed.
 
-The version group and bundle registry are draft ZIP 248 choices. See
-[upgrade holds](chain-ingestion.md#blocks-this-release-cannot-decode) for how
-ingest handles a refusal in a block.
+The decoder applies the pinned library's version 7 transaction rules. Each
+transparent input list holds at most 65,536 inputs. Previous outputs must be
+unique across both lists, and the combined transparent output value must fit
+within `MAX_MONEY`. See [upgrade holds](chain-ingestion.md#blocks-this-release-cannot-decode)
+for how ingest handles a refusal in a block.
 
 The decoder reads no byte past `MAX_BLOCK_BYTES` (2,000,000), the most a
 block holds, and classifies a refusal from the bytes before it. A block or

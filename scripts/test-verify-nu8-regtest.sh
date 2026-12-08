@@ -307,19 +307,28 @@ fi
 
 # A transfer from a script input into a post-quantum output carries its
 # script input in a mined compact block, but GetMempoolTx serves no part of it.
-transfer_parts=$(
-  work="$fixture_root/transfer-parts"
+transfer_parts() (
+  local mode=$1
+  work="$fixture_root/transfer-parts-$mode"
   mkdir -p "$work"
   rpc() {
     case "$1 $2" in
       'getblockhash [5]') echo '"00"' ;;
       'getblock ["00",0]') echo '"0a0b"' ;;
       'getblock ["00",2]')
-        echo '{"height": 5, "hash": "00", "tx": [{"txid": "01", "version": 7, "hex": "aa",
-          "vin": [{"txid": "02", "vout": 0}], "vout": [],
-          "pqvout": [{"n": 0, "valueZat": 5, "format": 1, "scheme": 1, "commitment": "cc"}]},
-          {"txid": "03", "version": 7, "hex": "bb", "vin": [{"coinbase": "00"}], "vout": [],
-            "pqvout": [{"n": 0, "valueZat": 6, "format": 0, "scheme": 1, "commitment": "dd"}]}]}' ;;
+        jq -nc --arg mode "$mode" '
+          {height: 5, hash: "00", tx: [{txid: "01", version: 7, hex: "0700008020a38787",
+            vin: [{txid: "02", vout: 0}], vout: [],
+            valuePoolDeltas: [
+              {bundleType: 5, bundleVariant: 0, valueZat: -1000},
+              {bundleType: 5, bundleVariant: 1, valueZat: -1},
+              {bundleType: 4, bundleVariant: 0, valueZat: -2}],
+            pqvout: [{n: 0, valueZat: 5, format: 1, scheme: 1, commitment: "cc"}]},
+            {txid: "03", version: 7, hex: "0700008020a38787", vin: [{coinbase: "00"}],
+              vout: [], pqvout: [{n: 0, valueZat: 6, format: 0, scheme: 1, commitment: "dd"}]}]}
+          | if $mode == "old-group" then .tx[0].hex = "07000080f7ffffff"
+            elif $mode == "duplicate-fee" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[0]]
+            else . end' ;;
       *) return 1 ;;
     esac
   }
@@ -327,11 +336,21 @@ transfer_parts=$(
   eval "$(extract_function block_hash_at)"
   eval "$(extract_function base64_map)"
   eval "$(extract_function snapshot_node_chain)"
-  snapshot_node_chain "$work/chain.jsonl" 5 5 && jq -c '.txs[] | {compact, mempool_compact, script_input_count}' "$work/chain.jsonl"
+  snapshot_node_chain "$work/chain.jsonl" 5 5 \
+    && jq -c '.txs[] | {compact, mempool_compact, script_input_count, fee_delta}' "$work/chain.jsonl"
 )
-[[ "$transfer_parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1}
-{"compact":0,"mempool_compact":0,"script_input_count":1}' ]] \
-  || fail "a transfer from a script input into a post-quantum output counts its parts as $transfer_parts"
+parts=$(transfer_parts valid) || fail "the verifier rejected the ZIP 248 group ID and fee"
+[[ "$parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1,"fee_delta":-1000}
+{"compact":0,"mempool_compact":0,"script_input_count":1,"fee_delta":null}' ]] \
+  || fail "the verifier misread the transfer's parts or ZIP 248 fee: $parts"
+if transfer_parts old-group >"$fixture_root/old-group.log" 2>&1; then
+  fail "the verifier accepted the former version 7 group ID"
+fi
+grep -Fq 'lacks the ZIP 248 group ID' "$fixture_root/old-group.log" || fail "missing old group ID refusal"
+if transfer_parts duplicate-fee >"$fixture_root/duplicate-fee.log" 2>&1; then
+  fail "the verifier accepted duplicate fee bundles"
+fi
+grep -Fq 'duplicate ZIP 248 fee bundle' "$fixture_root/duplicate-fee.log" || fail "missing duplicate fee refusal"
 
 # E8 replaces blocks down to the newest one holding a version 7 transaction
 # that GetMempoolTx serves, which a transfer from only script inputs into

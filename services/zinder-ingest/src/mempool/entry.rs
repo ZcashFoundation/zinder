@@ -504,7 +504,7 @@ mod tests {
         let other_version_7_draft = with_header_field(
             with_header_field(transaction_bytes, 0, 0x8000_0007),
             4,
-            0x8787_A320,
+            0xFFFF_FFF7,
         );
         let zip_233_bundle = version_7_with_zip_233_delta();
         let undefined_post_quantum_scheme =
@@ -659,7 +659,7 @@ mod tests {
     /// A version 7 transaction under NU8 whose only entry is a ZIP 233 value
     /// pool delta, a bundle the decoding library does not activate.
     fn version_7_with_zip_233_delta() -> Vec<u8> {
-        let mut transaction: Vec<u8> = [0x8000_0007_u32, 0xFFFF_FFF7, 0x42E1_3092, 0]
+        let mut transaction: Vec<u8> = [0x8000_0007_u32, 0x8787_A320, 0x42E1_3092, 0]
             .iter()
             .flat_map(|field| field.to_le_bytes())
             .collect();

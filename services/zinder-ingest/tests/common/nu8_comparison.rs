@@ -13,7 +13,7 @@ use zinder_core::{
 };
 
 /// Value pool delta bundle type that carries a version 7 transaction's fee.
-const FEE_BUNDLE_TYPE: u32 = 5;
+const FEE_BUNDLE_ID: (u32, u32) = (5, 0);
 
 /// What the node's `getblock` verbosity 2 answer says about one block.
 #[derive(Deserialize)]
@@ -61,6 +61,8 @@ struct NodePostQuantumOutput {
 struct NodeValuePoolDelta {
     #[serde(rename = "bundleType")]
     bundle_type: u32,
+    #[serde(rename = "bundleVariant")]
+    bundle_variant: u32,
     #[serde(rename = "valueZat")]
     value_zat: i64,
 }
@@ -76,12 +78,16 @@ impl NodeTransaction {
         let deltas = self
             .value_pool_deltas
             .iter()
-            .filter(|delta| delta.bundle_type == FEE_BUNDLE_TYPE)
+            .filter(|delta| (delta.bundle_type, delta.bundle_variant) == FEE_BUNDLE_ID)
             .map(|delta| delta.value_zat)
             .collect::<Vec<_>>();
         match deltas.as_slice() {
             [] => Ok(None),
-            [delta] => Ok(Some(u64::try_from(-delta)?)),
+            [delta] => Ok(Some(u64::try_from(
+                delta
+                    .checked_neg()
+                    .ok_or_else(|| eyre!("fee delta overflows"))?,
+            )?)),
             _ => Err(eyre!("{} reports {} fee bundles", self.txid, deltas.len())),
         }
     }

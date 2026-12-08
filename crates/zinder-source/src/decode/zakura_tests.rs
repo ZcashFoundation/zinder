@@ -685,10 +685,9 @@ fn unknown_consensus_branch_is_refused_apart_from_malformed_bytes() -> Result<()
 
 #[test]
 fn unknown_version_group_is_an_unsupported_format() -> Result<(), Box<dyn Error>> {
-    // The ID zcash/zips#1519 assigns, and the one zcash/librustzcash#2271
-    // uses, which also drops the post-quantum lists. Only the header differs
-    // here: the decoder stops at the version group ID.
-    for (version_group_id, hex) in [(0x8787_A320_u32, "8787a320"), (0x6E75_5F38, "6e755f38")] {
+    // Exercise the former Zakura placeholder and the group ID from
+    // zcash/librustzcash#2271. The decoder refuses either at the header.
+    for (version_group_id, hex) in [(0xFFFF_FFF7_u32, "fffffff7"), (0x6E75_5F38, "6e755f38")] {
         let mut raw_transaction = version_7_transaction_without_post_quantum_parts()?;
         let version_group = raw_transaction
             .get_mut(4..8)
@@ -726,8 +725,8 @@ fn unknown_version_group_is_an_unsupported_format() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn version_7_version_group_is_the_draft_constant() {
-    assert_eq!(super::V7_VERSION_GROUP_ID, 0xFFFF_FFF7);
+fn version_7_version_group_matches_zip_248() {
+    assert_eq!(super::V7_VERSION_GROUP_ID, 0x8787_A320);
 }
 
 #[test]
@@ -983,7 +982,7 @@ fn an_input_past_the_byte_limit_never_names_a_newer_protocol() -> Result<(), Box
     newer_format
         .get_mut(4..8)
         .ok_or("transaction is shorter than its header")?
-        .copy_from_slice(&0x8787_A320_u32.to_le_bytes());
+        .copy_from_slice(&0xFFFF_FFF7_u32.to_le_bytes());
     let padded = |byte_count: usize| {
         let mut bytes = newer_format.clone();
         bytes.resize(byte_count, 0);
@@ -993,7 +992,7 @@ fn an_input_past_the_byte_limit_never_names_a_newer_protocol() -> Result<(), Box
         |refusal: Result<(), DecodeError>| refusal.err().and_then(|error| error.newer_protocol());
     let newer_version = Some(NewerProtocol::TransactionVersion {
         version: 7,
-        version_group_id: 0x8787_A320,
+        version_group_id: 0xFFFF_FFF7,
     });
 
     assert_eq!(

@@ -46,7 +46,7 @@ const NU8_BRANCH: u32 = 0x42E1_3092;
 /// The header field of an overwintered version 7 transaction.
 const VERSION_7_HEADER: u32 = 0x8000_0007;
 /// The version 7 version group ID this build decodes.
-const DECODED_VERSION_7_GROUP: u32 = 0xFFFF_FFF7;
+const DECODED_VERSION_7_GROUP: u32 = 0x8787_A320;
 /// The height of the first block the node builds under [`UNKNOWN_BRANCH`].
 const UPGRADE_HEIGHT: BlockHeight = BlockHeight::new(3);
 const RECHECK_INTERVAL: Duration = zinder_ingest::DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL;
@@ -472,12 +472,12 @@ async fn a_reorganization_whose_first_replacement_block_is_undecodable_holds_wit
 /// other than the one this build decodes. The writer commits the block once
 /// the node serves one there that it decodes.
 ///
-/// This build decodes only version group ID `0xFFFFFFF7`. The other two are
-/// the ID zcash/zips#1519 assigns and the one zcash/librustzcash#2271 uses.
+/// This build decodes group ID `0x8787A320`. The two refused IDs are
+/// the former Zakura placeholder and the one zcash/librustzcash#2271 uses.
 #[tokio::test(start_paused = true)]
 async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
 -> Result<(), Box<dyn std::error::Error>> {
-    for version_group_id in [0x8787_A320, 0x6E75_5F38] {
+    for version_group_id in [0xFFFF_FFF7, 0x6E75_5F38] {
         let activations = Arc::new(sample_regtest_upgrade_activations());
         let honest = parseable_multi_block_chain()?;
         let checkpoints = checkpoints_for_parseable_chain(&honest, &activations)?;
@@ -585,7 +585,7 @@ async fn a_writer_restarted_below_a_refused_block_lets_readers_serve_below_it()
         with_coinbase_header(
             &honest,
             UPGRADE_HEIGHT,
-            [VERSION_7_HEADER, 0x8787_A320, NU8_BRANCH],
+            [VERSION_7_HEADER, 0xFFFF_FFF7, NU8_BRANCH],
         )?,
         checkpoints,
         UPGRADE_HEIGHT,
@@ -847,7 +847,7 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
             with_coinbase_header(
                 &fork,
                 draft_height,
-                [VERSION_7_HEADER, 0x8787_A320, NU8_BRANCH],
+                [VERSION_7_HEADER, 0xFFFF_FFF7, NU8_BRANCH],
             )?,
             checkpoints_for_parseable_chain(&fork, &activations)?,
             draft_height,
