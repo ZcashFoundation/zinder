@@ -276,4 +276,28 @@ mismatches=$(e7_mined_mismatches 4294967296)
 grep -q '^a: ExplorerQuery.TransactionDetail paid_fee_zat 0, node fee 4294967296$' \
   <<<"$(e7_mined_mismatches 0)" || fail "E7 no longer compares Explorer's paid fee with the full fee"
 
+# A transaction with only post-quantum parts has no compact parts, so a compact
+# surface that lists it fails E11 even though its empty lists match the node.
+e11_mismatches=$(
+  work="$fixture_root/e11"
+  mkdir -p "$work"
+  activation=1
+  snapshot="$work/chain.jsonl"
+  echo '{"height":2,"txs":[{"txid":"c","txid_b64":"Yw==","index":1,"vin":[],"vout":[],
+    "pqvin":[{"txid":"p","vout":0}],"pqvout":[],"ironwood":0,"compact":0}]}' | jq -c . >"$snapshot"
+  echo '{"txid_b64":"Yw==","vin":[],"vout":[],"ironwood":0}' >"$work/lightwalletd-compact.jsonl"
+  cp "$work/lightwalletd-compact.jsonl" "$work/native-compact.jsonl"
+  tally() { printf '%s' "$3"; }
+  passed() { :; }
+  mismatch() { :; }
+  note() { :; }
+  documented_gap() { :; }
+  eval "$(extract_function check_e11)"
+  check_e11
+)
+grep -q '^c: CompactTxStreamer.GetBlockRange lists it without compact parts$' <<<"$e11_mismatches" \
+  || fail "E11 accepted a GetBlockRange entry without compact parts: $e11_mismatches"
+grep -q '^c: WalletQuery.CompactBlocksInRange lists it without compact parts$' <<<"$e11_mismatches" \
+  || fail "E11 accepted a CompactBlocksInRange entry without compact parts: $e11_mismatches"
+
 echo "verify-nu8-regtest checks passed"

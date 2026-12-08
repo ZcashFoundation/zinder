@@ -1160,8 +1160,8 @@ check_e7_mined() {
 
 # E11 (compact half): CompactTxStreamer and WalletQuery compact blocks list
 # exactly the node's script inputs and outputs, never a post-quantum coin, and
-# serve Ironwood actions in the same transactions. The absent post-quantum
-# parts are a documented gap.
+# serve Ironwood actions in the same transactions. They list a transaction only
+# when it has compact parts. The absent post-quantum parts are a documented gap.
 check_e11() {
   local lines total both
   total=$(jq -s --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] | length * 5' "$snapshot")
@@ -1171,6 +1171,8 @@ check_e11() {
     | $node[] | select(.height >= $a) | .txs[] | ($l[.txid_b64] // null) as $z | ($n[.txid_b64] // null) as $w
     | if $z == null then
         (if .compact > 0 then "\(.txid): CompactTxStreamer.GetBlockRange omits it" else empty end)
+      elif .compact == 0 then
+        "\(.txid): CompactTxStreamer.GetBlockRange lists it without compact parts"
       else
         (if $z.vout != [.vout[] | {value, script_b64}] then
            "\(.txid): CompactTx.vout has \($z.vout | length) outputs, node vout \(.vout | length) and pqvout \(.pqvout | length)"
@@ -1184,6 +1186,8 @@ check_e11() {
       end,
       if $w == null then
         (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
+      elif .compact == 0 then
+        "\(.txid): WalletQuery.CompactBlocksInRange lists it without compact parts"
       else
         (if $w.vout != [.vout[] | {value, script_b64}] or $w.vin != [.vin[] | {txid_b64, vout}] then
            "\(.txid): WalletQuery compact data has \($w.vin | length) inputs and \($w.vout | length) outputs, node vin \(.vin | length) and pqvin \(.pqvin | length), vout \(.vout | length) and pqvout \(.pqvout | length)"
