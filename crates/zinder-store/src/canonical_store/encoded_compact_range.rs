@@ -1384,6 +1384,141 @@ mod tests {
     }
 
     #[test]
+    fn ascending_range_stops_before_opening_the_next_segment() -> TestOutcome {
+        let dir = TempDir::new()?;
+        let (db, entries, cache, _) = seed_multi_segment_store(dir.path(), 4, 2, &[])?;
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(&entries),
+        };
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+        let served = encoded_compact_block_range_for_context(
+            ctx,
+            EncodedCompactBlockRangeRequest {
+                range,
+                order: HeightOrder::Ascending,
+                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                include_transparent: false,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: true,
+            },
+            None,
+        )?
+        .ok_or("expected the first settled segment")?;
+        assert_eq!(served.covered, range);
+        assert_eq!(cache.open_count(SettledSegmentKind::Shielded), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn descending_range_does_not_open_settled_history_after_a_partial_live_span() -> TestOutcome {
+        let dir = TempDir::new()?;
+        let (db, entries, cache, _) = seed_multi_segment_store(dir.path(), 5, 3, &[])?;
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(&entries),
+        };
+        let tip = BlockHeight::new(5);
+        let tip_range = BlockHeightRange::inclusive(tip, tip);
+        let request = EncodedCompactBlockRangeRequest {
+            range: tip_range,
+            order: HeightOrder::Descending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: false,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes: usize::MAX,
+            enforce_wire_fee_limit: true,
+        };
+        let tip_only = encoded_compact_block_range_for_context(ctx, request, None)?
+            .ok_or("expected the live tip")?;
+        let EncodedCompactBlockPayload::Blocks(blocks) = tip_only.payload else {
+            return Err("expected Blocks output".into());
+        };
+        let tip_bytes = blocks.first().ok_or("missing encoded tip")?.payload_len();
+        let bounded = EncodedCompactBlockRangeRequest {
+            range: BlockHeightRange::inclusive(BlockHeight::new(3), tip),
+            max_bytes: tip_bytes + 1,
+            ..request
+        };
+        let mut acc = RangeAccumulator::new(bounded);
+        // Isolate the output limit from the cost of reading the full live rows.
+        acc.max_live_read_bytes = usize::MAX;
+        stream_descending(ctx, bounded, None, &mut acc)?;
+        assert!(!acc.is_budget_spent());
+        let served = acc.finish().ok_or("expected the fitting prefix")?;
+        assert_eq!(served.covered, tip_range);
+        assert_eq!(served.block_count, 1);
+        assert_eq!(cache.open_count(SettledSegmentKind::Shielded), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_nullifier_projection_keeps_the_selected_sapling_spend() -> TestOutcome {
+        let dir = TempDir::new()?;
+        let (db, entries, cache, _) = seed_multi_segment_store(dir.path(), 4, 3, &[])?;
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(&entries),
+        };
+        let height = BlockHeight::new(4);
+        let served = encoded_compact_block_range_for_context(
+            ctx,
+            EncodedCompactBlockRangeRequest {
+                range: BlockHeightRange::inclusive(height, height),
+                order: HeightOrder::Ascending,
+                selection: ShieldedProjectionSelection::new(true, false, false, true),
+                include_transparent: false,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: true,
+            },
+            None,
+        )?
+        .ok_or("expected one live block")?;
+        let EncodedCompactBlockPayload::Blocks(blocks) = served.payload else {
+            return Err("expected Blocks output".into());
+        };
+        let nullifiers = decode_blocks(&blocks)?
+            .into_iter()
+            .flat_map(|block| block.vtx)
+            .flat_map(|tx| tx.spends)
+            .map(|spend| spend.nf)
+            .collect::<Vec<_>>();
+        assert_eq!(nullifiers, [vec![4; 32]]);
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_range_steps_must_link_in_both_height_orders() {
+        let lower = EncodedCompactBlockLink {
+            height: BlockHeight::new(1),
+            block_hash: hash_with_tag(1),
+            previous_block_hash: hash_with_tag(0),
+        };
+        let upper = EncodedCompactBlockLink {
+            height: BlockHeight::new(2),
+            block_hash: hash_with_tag(2),
+            previous_block_hash: hash_with_tag(3),
+        };
+        for (order, previous, next) in [
+            (HeightOrder::Ascending, lower, upper),
+            (HeightOrder::Descending, upper, lower),
+        ] {
+            assert!(matches!(
+                verify_step_linkage(order, previous, next),
+                Err(CanonicalStoreError::ArtifactCorrupt {
+                    family: ArtifactFamily::CompactBlock,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn canonical_reader_streams_primary_and_secondary_and_handles_empty_or_bounds() -> TestOutcome {
         let dir = TempDir::new()?;
         let store_path = dir.path().join("primary");

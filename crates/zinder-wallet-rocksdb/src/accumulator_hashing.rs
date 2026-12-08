@@ -895,6 +895,96 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_exactly_fills_the_payload_goes_to_a_worker() -> Result<(), RocksDbWalletError> {
+        let mut accumulators =
+            ConstructionAccumulators::start_with_payload_capacity(NETWORK, workers(2), 4)?;
+        accumulators.append_row(WalletProjectionRowFamily::ReorgUndo, &[1, 2], &[3, 4])?;
+
+        let hashers = accumulators
+            .workers
+            .as_ref()
+            .ok_or(RocksDbWalletError::AccumulatorHashingWorkerStopped)?;
+        assert_eq!(hashers.filling.rows.len(), 1);
+        assert_eq!(hashers.filling.bytes.len(), 4);
+        accumulators.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rows_with_space_for_more_descriptors_stay_in_the_filling_batch()
+    -> Result<(), RocksDbWalletError> {
+        let mut accumulators =
+            ConstructionAccumulators::start_with_payload_capacity(NETWORK, workers(2), 16)?;
+        for key in [1, 2] {
+            accumulators.append_row(WalletProjectionRowFamily::ReorgUndo, &[key], &[0])?;
+        }
+
+        let hashers = accumulators
+            .workers
+            .as_ref()
+            .ok_or(RocksDbWalletError::AccumulatorHashingWorkerStopped)?;
+        assert_eq!(hashers.filling.rows.len(), 2);
+        assert!(hashers.pending.is_empty());
+        accumulators.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn outputs_share_a_batch_until_the_descriptor_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_, outputs) = sample_input();
+        let output = outputs.get(1).ok_or("missing one-byte script fixture")?;
+        let mut accumulators = ConstructionAccumulators::start_with_payload_capacity(
+            NETWORK,
+            workers(2),
+            MAX_BATCH_UNSPENT_OUTPUTS + 2,
+        )?;
+        for _ in 0..MAX_BATCH_UNSPENT_OUTPUTS {
+            accumulators.insert_unspent_output(output)?;
+        }
+        let hashers = accumulators
+            .workers
+            .as_ref()
+            .ok_or(RocksDbWalletError::AccumulatorHashingWorkerStopped)?;
+        assert_eq!(
+            hashers.filling.unspent_outputs.len(),
+            MAX_BATCH_UNSPENT_OUTPUTS
+        );
+        assert!(hashers.pending.is_empty());
+
+        accumulators.insert_unspent_output(output)?;
+        let hashers = accumulators
+            .workers
+            .as_ref()
+            .ok_or(RocksDbWalletError::AccumulatorHashingWorkerStopped)?;
+        assert_eq!(hashers.filling.unspent_outputs.len(), 1);
+        assert_eq!(hashers.pending.len(), 1);
+        accumulators.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn spawning_with_a_full_pending_queue_combines_the_oldest_batch()
+    -> Result<(), RocksDbWalletError> {
+        let mut accumulators = ConstructionAccumulators::start(NETWORK, workers(2))?;
+        let hashers = accumulators
+            .workers
+            .as_mut()
+            .ok_or(RocksDbWalletError::AccumulatorHashingWorkerStopped)?;
+        for _ in 0..=hashers.max_pending {
+            hashers.spawn(
+                &mut accumulators.digest,
+                &mut accumulators.commitment,
+                || RowBatch::with_capacity(0).hash(NETWORK),
+            )?;
+        }
+        assert_eq!(hashers.pending.len(), hashers.max_pending);
+        assert!(hashers.spare.is_some());
+        accumulators.finish()?;
+        Ok(())
+    }
+
+    #[test]
     fn one_batch_allocates_at_most_half_a_mebibyte() {
         // The configuration reference and the storage architecture page state
         // this bound. The descriptors hold pointer-sized offsets, so a batch is

@@ -1285,6 +1285,41 @@ fn secondary_admission_rejects_another_network_activation_table()
 }
 
 #[test]
+fn lowering_the_reorg_window_refuses_admission_before_revising_the_schedule()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let store = published_store(&path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+    let before = store
+        .network_upgrade_schedule()
+        .ok_or("missing admitted schedule")?
+        .clone();
+    drop(store);
+    let extended = extend_with_future_activation(before.activations())?;
+
+    assert!(matches!(
+        RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+            &path,
+            &extended,
+            RawBlobRetention::All,
+            CanonicalReorgPolicy::new(1)?,
+            RocksDbResourceBudget::for_local_tests(),
+        ),
+        Err(CanonicalStoreError::AdmissionRefused { reason, .. })
+            if reason.contains("never lowered in place")
+    ));
+    let reopened = RocksDbCanonicalStore::open_ready(
+        &path,
+        before.activations(),
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(2)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    assert_eq!(reopened.network_upgrade_schedule(), Some(&before));
+    Ok(())
+}
+
+#[test]
 fn a_node_free_secondary_adopts_the_schedule_at_ready_publication()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;

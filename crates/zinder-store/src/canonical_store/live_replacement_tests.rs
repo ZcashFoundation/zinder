@@ -1765,6 +1765,109 @@ fn writer_detects_an_unannounced_replay_row_change_before_it_settles()
 }
 
 #[test]
+fn append_can_settle_the_new_visible_tip_at_the_exact_window_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let store = published_store(
+        &temporary.path().join("canonical"),
+        2,
+        BlockHeight::new(3),
+        BlockHeight::new(2),
+    )?;
+    let tip = BlockId::new(BlockHeight::new(4), BlockHash::from_bytes([4; 32]));
+
+    let appended = append_wallet_block(store, 4, tip)?;
+    assert_eq!(appended.event_fence().visible_tip(), tip);
+    assert_eq!(appended.append_anchor()?.settled_tip(), tip);
+    Ok(())
+}
+
+#[test]
+fn replacement_rejects_a_block_with_the_right_height_and_wrong_parent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let store = published_store(&path, 2, BlockHeight::new(3), BlockHeight::new(2))?;
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let fence = store.event_fence();
+    let detached = replacement_block(BlockHeight::new(3), [33; 32], [0xff; 32], 203)?;
+
+    assert!(matches!(
+        store.commit_live_replacement(
+            CanonicalLiveReplacement::new(
+                fence,
+                vec![CanonicalReplacementBlock::new(detached, Vec::new())],
+                UnixTimestampMillis::new(1_750_000_000_002),
+            ),
+            &activations,
+        ),
+        Err(CanonicalStoreError::LiveCommitRefused { reason })
+            if reason == "replacement block 3 does not extend its admitted parent"
+    ));
+    assert_eq!(open_store(&path, &activations, 2)?.event_fence(), fence);
+    Ok(())
+}
+
+#[test]
+fn replacement_rejects_an_unrelated_frontier_with_matching_tree_sizes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use zinder_core::{
+        CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+        CompactChainMetadata,
+    };
+
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let parent_height = BlockHeight::new(2);
+    let height = BlockHeight::new(3);
+    let store = published_note_commitment_store(&path, 2, height, parent_height, None)?;
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let fence = store.event_fence();
+    let mut block = replacement_block(height, [33; 32], [2; 32], 203)?;
+    let block_id = BlockId::new(height, BlockHash::from_bytes([33; 32]));
+
+    // At height 2 the fixture appends two Sapling commitments, then none at 3.
+    let mut unrelated = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(1),
+        &CommitmentTreeFrontiers::default(),
+        &activations,
+    )?;
+    unrelated.append_block_commitments(parent_height, &[[1; 32], [2; 32]], &[], &[])?;
+    unrelated.append_block_commitments(height, &[], &[], &[])?;
+    block.tip_metadata = unrelated.tip_metadata();
+    block.compact_block = CompactBlockArtifact::empty(
+        block_id,
+        BlockHash::from_bytes([2; 32]),
+        height.value(),
+        CompactChainMetadata {
+            sapling_commitment_tree_size: block.tip_metadata.sapling_commitment_tree_size,
+            orchard_commitment_tree_size: 0,
+            ironwood_commitment_tree_size: 0,
+        },
+    );
+    block.tree_state_checkpoint = Some(CommitmentTreeCheckpoint::new(
+        block_id,
+        height.value(),
+        unrelated.validated_frontiers()?,
+    ));
+
+    assert!(matches!(
+        store.commit_live_replacement(
+            CanonicalLiveReplacement::new(
+                fence,
+                vec![CanonicalReplacementBlock::new(block, Vec::new())],
+                UnixTimestampMillis::new(1_750_000_000_002),
+            ),
+            &activations,
+        ),
+        Err(CanonicalStoreError::LiveCommitRefused { reason })
+            if reason == "replacement checkpoint is not derived from its admitted parent frontier"
+    ));
+    assert_eq!(open_store(&path, &activations, 2)?.event_fence(), fence);
+    Ok(())
+}
+
+#[test]
 fn replacement_rejects_settled_range_without_any_mutation() -> Result<(), Box<dyn std::error::Error>>
 {
     let temporary = TempDir::new()?;

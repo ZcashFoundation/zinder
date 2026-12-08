@@ -5388,6 +5388,91 @@ mod tests {
     }
 
     #[test]
+    fn address_transaction_readback_refuses_heights_outside_the_retained_range()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let builder = RocksDbWalletBuilder::create_fresh(create_test_build_store(
+            &temporary.path().join("wallet"),
+        )?)?;
+        let family = column_family(
+            &builder.bounded_open,
+            TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
+        )?;
+        let retained = BlockHeight::new(2);
+        for height in [BlockHeight::new(1), BlockHeight::new(3)] {
+            let row = WalletAddressTransaction {
+                key: WalletAddressTransactionKey::new(
+                    TransparentLockHash::from_bytes([0x11; 32]),
+                    height,
+                    0,
+                ),
+                transaction_id: TransactionId::from_bytes([0x22; 32]),
+                block_hash: BlockHash::from_bytes([0x33; 32]),
+            };
+            builder
+                .bounded_open
+                .db
+                .put_cf(&family, row.key.as_bytes(), row.encode_value())?;
+            assert!(matches!(
+                read_back_address_transaction_rows(
+                    &builder.bounded_open,
+                    1,
+                    BlockHeightRange::inclusive(retained, retained),
+                    NonZeroU32::MIN,
+                    None,
+                ),
+                Err(RocksDbWalletError::AdmissionChanged {
+                    reason: "address transaction references block height outside retained block hash table",
+                })
+            ));
+            builder
+                .bounded_open
+                .db
+                .delete_cf(&family, row.key.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn primary_output_scan_stops_before_counting_rows_after_a_sibling_failure()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let builder = RocksDbWalletBuilder::create_fresh(create_test_build_store(
+            &temporary.path().join("wallet"),
+        )?)?;
+        let output = sample_output(0x22, 100)?;
+        let family = column_family(
+            &builder.bounded_open,
+            TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY,
+        )?;
+        let key = WalletOutpointKey::new(output.outpoint);
+        builder
+            .bounded_open
+            .db
+            .put_cf(&family, key.as_bytes(), output.encode_value()?)?;
+
+        let height = output.created_at.block.height;
+        let stop = AtomicBool::new(true);
+        let scanned = scan_primary_output_range(
+            &builder.bounded_open,
+            Network::ZcashRegtest,
+            PrimaryScanRange {
+                keys: &HashPrefixKeyRange::ALL,
+                stop: Some(&stop),
+                context: PrimaryValidationContext {
+                    retained_heights: BlockHeightRange::inclusive(height, height),
+                    unsettled_hashes: &BTreeMap::new(),
+                    progress: None,
+                },
+            },
+            None,
+            &SharedExpectedReorgUndoSuffix::new(ExpectedReorgUndoSuffix::new(settled_tip(), 0, 0)?),
+        )?;
+        assert!(scanned.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn a_refused_address_transaction_range_thread_fails_validation_with_a_typed_error()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
