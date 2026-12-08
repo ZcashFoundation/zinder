@@ -752,6 +752,7 @@ impl ScriptedWalletQuery {
             during_call: None,
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
+            holds_at: None,
         }
     }
 
