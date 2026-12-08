@@ -624,6 +624,43 @@ pub struct ReadinessReport {
     /// only when `[node_fallbacks.N]` endpoints are configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_node: Option<ActiveNodeEndpoint>,
+    /// The block the canonical writer holds below because this build cannot
+    /// decode it, or `None` while the writer does not hold.
+    ///
+    /// The hold is recorded apart from [`Self::cause`]. A refusing cause,
+    /// such as `canonical_tip_unconfirmed`, replaces the cause during a hold
+    /// but leaves this field set, so the runtime still refuses the calls
+    /// that answer with the chain tip and ends the streams that serve above
+    /// it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_upgrade_hold"
+    )]
+    pub upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
+}
+
+#[allow(
+    clippy::ref_option,
+    reason = "serde's serialize_with passes the field by reference"
+)]
+pub(crate) fn serialize_upgrade_hold<S: serde::Serializer>(
+    upgrade_hold: &Option<ops_proto::UpgradeNotDecodableDetail>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct UpgradeHold {
+        height: u32,
+        consensus_branch_id: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transaction_version: Option<u32>,
+    }
+    upgrade_hold
+        .map(|hold| UpgradeHold {
+            height: hold.height,
+            consensus_branch_id: hold.consensus_branch_id,
+            transaction_version: hold.transaction_version,
+        })
+        .serialize(serializer)
 }
 
 /// One endpoint of the ordered node list a runtime is configured with.
@@ -656,6 +693,7 @@ impl ReadinessReport {
             served_epoch_age_seconds: None,
             degraded: Vec::new(),
             active_node: None,
+            upgrade_hold: None,
         }
     }
 }
@@ -670,19 +708,26 @@ pub struct Readiness {
     traffic: watch::Sender<TrafficAdmission>,
 }
 
-/// Whether the runtime admits traffic, and how many times that has changed.
+/// Whether the runtime admits traffic, how many times that has changed, and
+/// the canonical writer's upgrade hold.
 ///
-/// Every change of the admission is published while the state lock is held,
-/// so a subscriber that counts `changes` can tell how many changes it did
-/// not observe one by one.
+/// Every change is published while the state lock is held, so a subscriber
+/// that counts `changes` or `upgrade_holds_begun` can tell how many changes
+/// it did not observe one by one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrafficAdmission {
     pub(crate) permits_traffic: bool,
+    /// Counts changes of `permits_traffic` alone.
     pub(crate) changes: u64,
-    /// Whether an `upgrade_not_decodable` cause refuses chain-tip answers.
-    /// It does not count toward `changes`, which counts `permits_traffic`
-    /// alone.
-    pub(crate) refuses_chain_tip_answers: bool,
+    /// The block the canonical writer holds below, published in the same
+    /// update as the admission and cause.
+    pub(crate) upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
+    /// Counts the holds that began: each time `upgrade_hold` becomes `Some`
+    /// or names another block.
+    pub(crate) upgrade_holds_begun: u64,
+    /// The hold that began last, kept after it ends, so a subscriber that
+    /// missed a hold between two observations can still report it.
+    pub(crate) latest_upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
 }
 
 /// One lock covers the state and the dependency causes a composition
@@ -692,6 +737,7 @@ pub(crate) struct TrafficAdmission {
 struct RuntimeReadiness {
     state: ReadinessState,
     dependencies: Vec<ReadinessDependency>,
+    upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
     served_epoch_committed_at: Option<UnixTimestampMillis>,
     served_tip_heights: Option<(u32, u32)>,
 }
@@ -706,15 +752,19 @@ impl Readiness {
     /// Creates a readiness handle seeded with `state`.
     #[must_use]
     pub fn new(state: ReadinessState) -> Self {
+        let upgrade_hold = state.cause.upgrade_not_decodable_detail();
         let (traffic, _) = watch::channel(TrafficAdmission {
             permits_traffic: state.cause.permits_traffic(),
             changes: 0,
-            refuses_chain_tip_answers: state.cause.upgrade_not_decodable_detail().is_some(),
+            upgrade_hold,
+            upgrade_holds_begun: 0,
+            latest_upgrade_hold: upgrade_hold,
         });
         Self {
             inner: Arc::new(Mutex::new(RuntimeReadiness {
                 state,
                 dependencies: Vec::new(),
+                upgrade_hold,
                 served_epoch_committed_at: None,
                 served_tip_heights: None,
             })),
@@ -730,28 +780,38 @@ impl Readiness {
         self.traffic.borrow().permits_traffic
     }
 
-    /// Subscribes to changes of whether the runtime admits traffic.
+    /// Subscribes to changes of whether the runtime admits traffic and of
+    /// the canonical writer's upgrade hold.
     pub(crate) fn subscribe_traffic_admission(&self) -> watch::Receiver<TrafficAdmission> {
         self.traffic.subscribe()
     }
 
-    /// Publishes the admission of `state` to traffic subscribers when it
-    /// changed. Callers hold the state lock, so publications keep its order.
-    fn publish_traffic_admission(&self, state: &ReadinessState) {
+    /// Publishes the admission of `state` and `upgrade_hold` to traffic
+    /// subscribers when either changed. Callers hold the state lock, so
+    /// publications keep its order.
+    fn publish_traffic_admission(
+        &self,
+        state: &ReadinessState,
+        upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
+    ) {
         let permits_traffic = state.cause.permits_traffic();
-        let refuses_chain_tip_answers = state.cause.upgrade_not_decodable_detail().is_some();
         self.traffic.send_if_modified(|admission| {
             let admission_changed = admission.permits_traffic != permits_traffic;
-            if !admission_changed
-                && admission.refuses_chain_tip_answers == refuses_chain_tip_answers
-            {
+            let hold_changed = admission.upgrade_hold != upgrade_hold;
+            if !admission_changed && !hold_changed {
                 return false;
             }
             if admission_changed {
                 admission.permits_traffic = permits_traffic;
                 admission.changes = admission.changes.wrapping_add(1);
             }
-            admission.refuses_chain_tip_answers = refuses_chain_tip_answers;
+            if hold_changed {
+                if upgrade_hold.is_some() {
+                    admission.upgrade_holds_begun = admission.upgrade_holds_begun.wrapping_add(1);
+                    admission.latest_upgrade_hold = upgrade_hold;
+                }
+                admission.upgrade_hold = upgrade_hold;
+            }
             true
         });
     }
@@ -801,17 +861,19 @@ impl Readiness {
         }
     }
 
-    /// Replaces the state and dependency causes with one composition's
-    /// projection.
+    /// Replaces the state, dependency causes, and upgrade hold with one
+    /// composition's projection, in one publication.
     pub(crate) fn publish_composition(
         &self,
         state: ReadinessState,
         dependencies: Vec<ReadinessDependency>,
+        upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
     ) {
         let mut guard = self.inner.lock();
         guard.state = state;
         guard.dependencies = dependencies;
-        self.publish_traffic_admission(&guard.state);
+        guard.upgrade_hold = upgrade_hold;
+        self.publish_traffic_admission(&guard.state, guard.upgrade_hold);
     }
 
     /// Returns every dependency input's latest cause, degraded or not.
@@ -841,10 +903,14 @@ impl Readiness {
     /// upstream target, so they retain the preceding target through the
     /// warning and its transition back to ready. An explicit
     /// [`ReadinessState::with_phase`] on `state` overrides the phase.
+    ///
+    /// Without a composition, the cause is the only record of an upgrade
+    /// hold, so the published hold follows it.
     pub fn set(&self, state: ReadinessState) {
         let mut guard = self.inner.lock();
         guard.state = state.replacing(&guard.state);
-        self.publish_traffic_admission(&guard.state);
+        guard.upgrade_hold = guard.state.cause.upgrade_not_decodable_detail();
+        self.publish_traffic_admission(&guard.state, guard.upgrade_hold);
     }
 
     /// Atomically mutates the current readiness state.
@@ -860,7 +926,8 @@ impl Readiness {
     {
         let mut guard = self.inner.lock();
         update(&mut guard.state);
-        self.publish_traffic_admission(&guard.state);
+        guard.upgrade_hold = guard.state.cause.upgrade_not_decodable_detail();
+        self.publish_traffic_admission(&guard.state, guard.upgrade_hold);
     }
 
     /// Sets the [`IngestPhase`] on the current state without disturbing
@@ -889,15 +956,20 @@ impl Readiness {
         self.inner.lock().state.cause.reorg_window_exceeded_detail()
     }
 
-    /// Returns the block a writer cannot decode when the current cause is
-    /// [`ReadinessCause::UpgradeNotDecodable`], or `None` for any other cause.
+    /// Returns the block the canonical writer holds below because this build
+    /// cannot decode it, as [`ReadinessReport::upgrade_hold`] reports it, or
+    /// `None` while the writer does not hold.
+    ///
+    /// The hold stays set while a refusing cause, such as
+    /// `canonical_tip_unconfirmed`, replaces `upgrade_not_decodable` as the
+    /// cause.
     #[must_use]
     pub fn upgrade_not_decodable(&self) -> Option<ops_proto::UpgradeNotDecodableDetail> {
-        self.inner.lock().state.cause.upgrade_not_decodable_detail()
+        self.traffic.borrow().upgrade_hold
     }
 
     /// Refuses a wallet call whose answer depends on the chain tip while the
-    /// served cause is `upgrade_not_decodable`, and records the refusal for
+    /// canonical writer holds at an upgrade, and records the refusal for
     /// `method` of `surface`.
     ///
     /// [`TrafficReadinessInterceptor`] refuses the methods whose every answer
@@ -930,6 +1002,7 @@ impl Readiness {
         let RuntimeReadiness {
             state,
             dependencies,
+            upgrade_hold,
             served_epoch_committed_at,
             ..
         } = self.inner.lock().clone();
@@ -948,6 +1021,7 @@ impl Readiness {
                 .filter(ReadinessDependency::is_degraded)
                 .collect(),
             active_node,
+            upgrade_hold,
         }
     }
 }
@@ -967,9 +1041,10 @@ fn served_epoch_age_seconds(committed_at: UnixTimestampMillis) -> u64 {
 /// [`end_chain_tip_stream_on_upgrade_hold`](crate::end_chain_tip_stream_on_upgrade_hold),
 /// which ends with the hold's refusal once the hold begins.
 /// Warning states that explicitly permit traffic remain admitted, except that
-/// `upgrade_not_decodable` refuses the wallet calls whose every answer depends
-/// on the chain tip, because the served tip is the canonical writer's last
-/// decodable block rather than the chain tip. Handlers refuse the requests
+/// a recorded upgrade hold ([`ReadinessReport::upgrade_hold`]) refuses the
+/// wallet calls whose every answer depends on the chain tip with
+/// `upgrade_not_decodable`, because the served tip is the canonical writer's
+/// last decodable block rather than the chain tip. Handlers refuse the requests
 /// that depend on the tip only by their shape with
 /// [`Readiness::admit_chain_tip_answer`].
 #[derive(Clone, Debug)]
@@ -992,7 +1067,7 @@ impl Interceptor for TrafficReadinessInterceptor {
             .extensions()
             .get::<crate::public_grpc_server::WalletRpcMethod>()
             .copied();
-        let refuses_tip_call = report.cause.upgrade_not_decodable_detail().is_some()
+        let refuses_tip_call = report.upgrade_hold.is_some()
             && method
                 .is_some_and(crate::public_grpc_server::WalletRpcMethod::answers_with_chain_tip);
         if report.is_ready && !refuses_tip_call {
@@ -1001,7 +1076,11 @@ impl Interceptor for TrafficReadinessInterceptor {
         if let Some(method) = method {
             method.record_readiness_refusal();
         }
-        Err(not_ready_status(&report.cause))
+        let refusal = match report.upgrade_hold {
+            Some(hold) if report.is_ready => ReadinessCause::upgrade_not_decodable(hold),
+            _ => report.cause,
+        };
+        Err(not_ready_status(&refusal))
     }
 }
 
@@ -1939,6 +2018,88 @@ mod tests {
         Ok(())
     }
 
+    /// The request gate and handlers read the published hold, not the cause.
+    ///
+    /// A tip call refuses with the hold while the cause admits traffic, and
+    /// with the refusing cause once one replaces `upgrade_not_decodable`,
+    /// while the report keeps the hold.
+    #[test]
+    fn the_request_gate_reads_the_published_upgrade_hold() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let park = ops_proto::UpgradeNotDecodableDetail {
+            height: 12,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: None,
+        };
+        let readiness = Readiness::default();
+        let composed = crate::ComposedReadiness::new(readiness.clone(), &[]);
+        composed.publish_admission(ReadinessState::ready(Some(11)));
+        composed.publish_writer_upgrade_park(Some(park));
+        let mut interceptor = TrafficReadinessInterceptor::new(readiness.clone());
+        let request = |method| {
+            let mut request = Request::new(());
+            request
+                .extensions_mut()
+                .insert(crate::public_grpc_server::WalletRpcMethod::of(
+                    crate::WalletRpcMetricsLayer::WalletQuery,
+                    method,
+                ));
+            request
+        };
+        let refused_cause = |refusal: &Status| {
+            refusal
+                .get_error_details()
+                .error_info()
+                .and_then(|info| info.metadata.get(READINESS_CAUSE_KEY).cloned())
+        };
+
+        assert!(interceptor.call(request("CompactBlocksInRange")).is_ok());
+        let refused = interceptor
+            .call(request("MempoolEvents"))
+            .err()
+            .ok_or("a tip call passed the gate during a hold")?;
+        assert_eq!(
+            zinder_proto::wire::upgrade_not_decodable_refusal(&refused),
+            Some(park)
+        );
+
+        composed.publish_admission(ReadinessState::not_ready(
+            ReadinessCause::CanonicalTipUnconfirmed,
+        ));
+        let report = readiness.report();
+        assert_eq!(report.cause, ReadinessCause::CanonicalTipUnconfirmed);
+        assert_eq!(report.upgrade_hold, Some(park));
+        assert_eq!(readiness.upgrade_not_decodable(), Some(park));
+        for method in ["MempoolEvents", "CompactBlocksInRange"] {
+            let refused = interceptor
+                .call(request(method))
+                .err()
+                .ok_or("a call passed the gate with an unconfirmed tip")?;
+            assert_eq!(
+                refused_cause(&refused).as_deref(),
+                Some("canonical_tip_unconfirmed")
+            );
+        }
+        let refused = readiness
+            .admit_chain_tip_answer(crate::WalletRpcMetricsLayer::WalletQuery, "VisibleTipBlock")
+            .err()
+            .ok_or("a tip answer was admitted during a hold")?;
+        assert_eq!(
+            zinder_proto::wire::upgrade_not_decodable_refusal(&refused),
+            Some(park)
+        );
+        let rendered = serde_json::to_value(&report)?;
+        assert_eq!(
+            rendered["upgrade_hold"],
+            serde_json::json!({"height": 12, "consensus_branch_id": 0xFFFF_FFF0_u32})
+        );
+
+        composed.publish_admission_and_writer_upgrade_park(ReadinessState::ready(Some(11)), None);
+        assert_eq!(readiness.report().upgrade_hold, None);
+        assert!(interceptor.call(request("MempoolEvents")).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn report_json_omits_phase_when_unset() -> Result<(), serde_json::Error> {
         let readiness = Readiness::new(ReadinessState::ready(Some(10)));
@@ -1947,6 +2108,7 @@ mod tests {
             rendered.get("phase").is_none(),
             "reader binaries must not surface a `phase` field; got {rendered}"
         );
+        assert!(rendered.get("upgrade_hold").is_none(), "{rendered}");
         Ok(())
     }
 
@@ -2548,6 +2710,7 @@ mod tests {
             served_epoch_age_seconds: None,
             degraded: Vec::new(),
             active_node: Some(ActiveNodeEndpoint { position: 2 }),
+            upgrade_hold: None,
         };
 
         let proto = ops_proto::ReadinessReport::from(&report);
@@ -2593,6 +2756,7 @@ mod tests {
             served_epoch_age_seconds: None,
             degraded: Vec::new(),
             active_node: None,
+            upgrade_hold: None,
         };
 
         let proto = ops_proto::ReadinessReport::from(&report);
@@ -2620,6 +2784,7 @@ mod tests {
             served_epoch_age_seconds: None,
             degraded: Vec::new(),
             active_node: None,
+            upgrade_hold: None,
         };
 
         let proto = ops_proto::ReadinessReport::from(&report);

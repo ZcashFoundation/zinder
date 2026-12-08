@@ -47,6 +47,7 @@ A local build reports `git_commit` as `unknown`.
 | `degraded` | Dependencies the runtime serves without, whose cause refuses traffic. Each entry has `input` and `dependency_cause`. |
 | `active_node` | Ingest only, with fallback nodes configured: `{ "position": N }`, where 0 is `[node]`. |
 | `materialized_view_identities` | The Explorer view stores the runtime admitted. |
+| `upgrade_hold` | While ingest holds below a block this release cannot decode: `height`, `consensus_branch_id`, and, when the decoder refused a transaction format, `transaction_version`, as the [`upgrade_not_decodable`](#upgrade-not-decodable) detail reports them. It stays present while another cause, such as `canonical_tip_unconfirmed`, replaces `upgrade_not_decodable`. |
 
 A wallet-serving reader during a node outage answers like this:
 
@@ -492,6 +493,20 @@ a chain epoch with `at_epoch_id` names its own view, so it keeps serving. A
 native `MempoolEvents` or lightwalletd `GetMempoolStream` stream that is
 already open when the hold begins ends with the same refusal.
 
+A lightwalletd block, block-range, or tree-state read at or above the
+undecodable block waits the bounded
+[tip wait](lightwalletd-compatibility.md#waiting-for-a-height-just-past-the-tip)
+and then returns the usual above-tip status, such as `OUT_OF_RANGE` with
+`block N is newer than latest block M`, because the held view never reaches
+that height.
+
+The runtime records the hold apart from its cause and reports it as
+`upgrade_hold` on `/readyz`. A refusing cause, such as
+`canonical_tip_unconfirmed` when the node leaves the held tip, replaces
+`upgrade_not_decodable` and refuses every call, but the hold stays recorded.
+An open stream therefore still ends with the hold's refusal, and the gauge and
+alert keep reporting the hold.
+
 | Surface | Refused while held | Served from the held chain view |
 | --- | --- | --- |
 | Native `WalletQuery` | `VisibleTipBlock` and `LatestTreeStateCheckpoint` without `at_epoch_id`, `ChainValuePoolsAtTip`, `MempoolSnapshot`, `MempoolEvents`, and a `Transaction` lookup without `at_epoch_id` for a transaction the view does not hold | Every other call, including `SettledTipBlock`, block, tree-state, and subtree-root reads, address reads, a mined `Transaction`, `ChainEvents`, and `ServerInfo` |
@@ -505,8 +520,8 @@ old the view is. lightwalletd `GetLightdInfo` answers with the held tip as
 which reports the server as behind the chain, as
 [Lightwalletd compatibility](lightwalletd-compatibility.md#stale-tip)
 describes. `zinder_readiness_upgrade_not_decodable_height` reports the
-undecodable block's height on ingest and on every reader, Explorer and the
-Cipherscan adapter included.
+undecodable block's height from `upgrade_hold` on ingest and on every reader,
+Explorer and the Cipherscan adapter included, whatever the cause.
 
 ### Canonical store replacement
 

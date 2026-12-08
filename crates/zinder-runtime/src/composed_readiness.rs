@@ -289,10 +289,14 @@ impl ComposedReadiness {
     /// The canonical writer records its own hold here, and a reader records
     /// every writer report it accepts. The record is independent of the
     /// admission state, so a node outage or a sync wait during the hold does
-    /// not clear it. While an admission state that admits traffic projects,
-    /// the recorded block replaces its cause with `upgrade_not_decodable`, so
-    /// the runtime keeps serving its chain view but its tip-dependent calls
-    /// refuse. A refusing admission or input still supplies the projection.
+    /// not clear it. The runtime publishes the record as
+    /// [`ReadinessReport::upgrade_hold`](crate::ReadinessReport::upgrade_hold)
+    /// in the same update as the projected cause, whatever that cause is, so
+    /// request gates and open streams read the hold from it. While an
+    /// admission state that admits traffic projects, the recorded block also
+    /// replaces its cause with `upgrade_not_decodable`, so the runtime keeps
+    /// serving its chain view but its tip-dependent calls refuse. A refusing
+    /// admission or input still supplies the projected cause.
     pub fn publish_writer_upgrade_park(&self, park: Option<UpgradeNotDecodableDetail>) {
         self.publish_with(|composition| composition.writer_upgrade_park = park);
     }
@@ -351,8 +355,11 @@ impl ComposedReadiness {
         let mut composition = self.composition.lock();
         update(&mut composition);
         let projected = project(&composition);
-        self.runtime
-            .publish_composition(projected, dependencies(&composition));
+        self.runtime.publish_composition(
+            projected,
+            dependencies(&composition),
+            composition.writer_upgrade_park,
+        );
     }
 }
 

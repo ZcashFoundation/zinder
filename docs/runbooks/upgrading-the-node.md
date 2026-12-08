@@ -52,7 +52,7 @@ Readers keep broadcasting through verified nodes during the rollout; once an upg
 
 If the node activates a network upgrade whose blocks this Zinder release cannot decode, ingest keeps its store at the last block below that upgrade and keeps running ([Chain ingestion](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode)). Ingest holds as soon as its own or the node's upgrade table names the upgrade, before it reads the first block of it. You see:
 
-- `upgrade_not_decodable` as the cause on the `/readyz` of ingest, every reader, Explorer, and the Cipherscan adapter, which stays `200`. Its detail names the `height` of the first block ingest cannot decode and the `consensus_branch_id` the node activates there.
+- `upgrade_not_decodable` as the cause on the `/readyz` of ingest, every reader, Explorer, and the Cipherscan adapter, which stays `200`. Its detail names the `height` of the first block ingest cannot decode and the `consensus_branch_id` the node activates there. The same block appears as `upgrade_hold`, which stays while another cause, such as `canonical_tip_unconfirmed`, replaces `upgrade_not_decodable`.
 - `zinder_readiness_upgrade_not_decodable_height` at that height, and the `ZinderUpgradeNotDecodable` alert after a minute.
 - A `canonical_upgrade_not_decodable` error in ingest's logs.
 - Requests whose answer depends on the chain tip failing with `SERVICE_NOT_READY` and `grpc-retry-pushback-ms: -1`: the latest block and tree state, chain value pools, the mempool, lookups of a transaction the store does not hold, and light-wallet transparent balance and UTXO reads. Block ranges, tree states by height, mined transactions, and address history below the held block keep serving. [Readiness](../reference/readiness.md#upgrade-not-decodable) lists every surface.
@@ -63,7 +63,7 @@ To resume:
 
 1. Upgrade Zinder to a release that decodes the upgrade, following the release notes. Run the same release across every runtime.
 2. Restart ingest and then the readers, as in [Upgrade the node](#upgrade-the-node). Ingest admits the node's table and follows on from the held block. No store rebuild is needed.
-3. Confirm the cause clears on every `/readyz` and `zinder_readiness_upgrade_not_decodable_height` returns to 0.
+3. Confirm `upgrade_hold` and the `upgrade_not_decodable` cause clear on every `/readyz` and `zinder_readiness_upgrade_not_decodable_height` returns to 0.
 
 Ingest reads the node's upgrade table again every 30 seconds. If the node drops the upgrade, ingest resumes on its own, logs `canonical_upgrade_park_released`, and the cause clears.
 

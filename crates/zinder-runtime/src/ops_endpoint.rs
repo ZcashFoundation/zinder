@@ -428,6 +428,11 @@ struct ReadinessResponseBody {
     degraded: Vec<crate::ReadinessDependency>,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_node: Option<crate::ActiveNodeEndpoint>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::readiness::serialize_upgrade_hold"
+    )]
+    upgrade_hold: Option<zinder_proto::v1::ops::UpgradeNotDecodableDetail>,
 }
 
 fn readyz_handler(readiness: &Readiness) -> (StatusCode, Json<ReadinessResponseBody>) {
@@ -451,6 +456,7 @@ fn readyz_handler(readiness: &Readiness) -> (StatusCode, Json<ReadinessResponseB
         served_epoch_age_seconds: report.served_epoch_age_seconds,
         degraded: report.degraded,
         active_node: report.active_node,
+        upgrade_hold: report.upgrade_hold,
     };
 
     (status_code, Json(body))
@@ -542,9 +548,8 @@ fn record_readiness_metrics(state: &MetricsState) {
     )
     .set(
         report
-            .cause
-            .upgrade_not_decodable_detail()
-            .map_or(0.0, |park| f64::from(park.height)),
+            .upgrade_hold
+            .map_or(0.0, |hold| f64::from(hold.height)),
     );
 
     metrics::gauge!(

@@ -42,7 +42,7 @@ both the reference Compose Prometheus and the local
 | `ZinderServiceNotReady` | `zinder_readiness_state` reports a refusing cause for 1 minute. | The runtime refuses traffic. Read its `/readyz`. |
 | `ZinderReadinessWarning` | `cursor_at_risk` for 5 minutes. | A materialized-view cursor has stalled long enough that canonical event retention may expire it. Check the materializer. |
 | `ZinderServingPairStale` | `serving_pair_stale` for 1 minute. | A reader serves an older attested chain view and stops when the staleness ceiling passes. |
-| `ZinderUpgradeNotDecodable` | `upgrade_not_decodable` for 1 minute. | The node activated a network upgrade this Zinder release cannot decode. Ingest holds below it, and readers refuse the requests whose answer depends on the chain tip. Upgrade Zinder, as [Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade) describes. |
+| `ZinderUpgradeNotDecodable` | `zinder_readiness_upgrade_not_decodable_height` above 0 for 1 minute, whatever the readiness cause. | The node activated a network upgrade this Zinder release cannot decode. Ingest holds below it, and readers refuse the requests whose answer depends on the chain tip. Upgrade Zinder, as [Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade) describes. |
 | `ZinderDependencyDegraded` | `zinder_readiness_dependency_state` reports a refusing cause, other than a writer halt, for 2 minutes. | A reader stays ready, but its broadcasts or mempool calls fail. |
 | `ZinderServedChainStale` | `zinder_readiness_served_epoch_age_seconds` is above 1,800 for 5 minutes, outside Regtest. | The served chain stopped advancing. Wallets build transactions that expire. |
 | `ZinderReplicaLag` | `zinder_readiness_replica_lag_chain_epochs` is above 0 for 2 minutes. | A reader trails the writer. |
@@ -125,7 +125,7 @@ Other signals that need attention when they keep rising:
 | `zinder_readiness_sync_lag_blocks` | gauge | `service`, `network` | `lag_blocks` of a current `syncing` cause, otherwise 0. |
 | `zinder_readiness_replica_lag_chain_epochs` | gauge | `service`, `network` | Lag of a current `replica_lagging` or `serving_pair_stale` cause, otherwise 0. |
 | `zinder_readiness_served_epoch_age_seconds` | gauge | `service`, `network` | Wallet-serving readers: seconds since the writer committed the served chain state. |
-| `zinder_readiness_upgrade_not_decodable_height` | gauge | `service`, `network` | Height of the first block ingest cannot decode while the cause is `upgrade_not_decodable`, otherwise 0. Ingest, wallet-serving readers, Explorer, and the Cipherscan adapter export it. |
+| `zinder_readiness_upgrade_not_decodable_height` | gauge | `service`, `network` | Height of the first block ingest cannot decode while ingest holds below it, otherwise 0. It reads the hold that `/readyz` reports as `upgrade_hold`, so it stays set while a refusing cause such as `canonical_tip_unconfirmed` replaces `upgrade_not_decodable`. Ingest, wallet-serving readers, Explorer, and the Cipherscan adapter export it. |
 | `zinder_materialized_view_identity_info` | gauge | `service`, `network`, `identity` | 1 for each Explorer view store identity the runtime admitted. |
 | `zinder_supervisor_ready` | gauge | `mode`, `preset`, `network` | 1 when the `zinder serve` or `zinder index` supervisor's required roles are all ready. |
 | `zinder_supervisor_role_ready` | gauge | `role`, `network` | 1 when the supervised role reports ready on its loopback `/readyz`, 0 otherwise. |

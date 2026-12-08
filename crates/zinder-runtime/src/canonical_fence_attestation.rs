@@ -1625,6 +1625,38 @@ mod tests {
         assert_eq!(runtime.report().cause, ReadinessCause::Ready);
     }
 
+    /// A status that reports a hold and an unconfirmed tip refuses traffic
+    /// with `canonical_tip_unconfirmed` and keeps the hold published in the
+    /// same update, so request gates and open streams still see it.
+    #[test]
+    fn a_hold_with_an_unconfirmed_tip_stays_published_beside_the_refusal() {
+        let runtime = crate::Readiness::default();
+        let admission = ComposedReadiness::new(runtime.clone(), &[]);
+        admission.publish_admission(ReadinessState::ready(Some(7)));
+        let mut attestation = WriterAttestation::new(NETWORK, Duration::from_mins(1))
+            .publishing_upgrade_park_to(admission);
+        let park = UpgradeNotDecodableDetail {
+            height: 8,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: None,
+        };
+        let held_and_unconfirmed = CanonicalWriterStatusResponse {
+            upgrade_not_decodable: Some(park),
+            ..unconfirmed_writer_status()
+        };
+
+        let refusal = attestation.observe(&held_and_unconfirmed, Some(7));
+
+        assert_eq!(
+            refusal.map(|refusal| refusal.cause),
+            Some(ReadinessCause::CanonicalTipUnconfirmed)
+        );
+        let report = runtime.report();
+        assert_eq!(report.cause, ReadinessCause::CanonicalTipUnconfirmed);
+        assert_eq!(report.upgrade_hold, Some(park));
+        assert_eq!(runtime.upgrade_not_decodable(), Some(park));
+    }
+
     /// A held writer that restarts without its hold and with an unconfirmed
     /// tip refuses traffic in the same publication that clears the hold, so
     /// the reader never projects the admitting state it held before.
