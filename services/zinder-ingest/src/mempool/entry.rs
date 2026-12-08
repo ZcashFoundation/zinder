@@ -122,9 +122,10 @@ pub enum MempoolEntryBuildError {
 /// A refusal that names a newer protocol yields an opaque entry and increments
 /// `zinder_mempool_opaque_entries_total`. The node admitted the transaction to
 /// its mempool, which corroborates that the bytes use a protocol this build
-/// does not decode. A decoded entry longer than [`MAX_SNAPSHOT_ENTRY_BYTES`]
-/// in a snapshot response is kept opaque too, because the node relays it in
-/// every snapshot and refusing it would withdraw the mempool until it leaves.
+/// does not decode. A decoded entry that would not fit an otherwise empty
+/// snapshot page, with 4 KiB reserved for the response envelope, is kept
+/// opaque too, because the node relays it in every snapshot and refusing it
+/// would withdraw the mempool until it leaves.
 /// Bytes longer than [`MAX_RAW_TRANSACTION_BYTES`], any other refusal, and
 /// decodable bytes that contradict the source-reported identity are an error.
 pub fn build_mempool_entry(

@@ -6,8 +6,7 @@ use eyre::eyre;
 use tokio::{net::TcpListener, sync::watch};
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Request, transport::Server};
-use tonic_types::StatusExt as _;
+use tonic::{Request, transport::Server};
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_compat_lightwalletd::{
     IngestControlMempoolSurface, LightwalletdGrpcAdapter, WatchTipChangeWatcher,
@@ -21,10 +20,8 @@ use zinder_ingest::{
     canonical_control_channel, follow_canonical_tip_with_control, mempool_ready_channel,
     run_live_mempool_owner,
 };
-use zinder_proto::{
-    ZINDER_ERROR_DOMAIN,
-    compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
-    v1::ops::ErrorReason,
+use zinder_proto::compat::lightwalletd::{
+    self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zinder_query::{
     RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
@@ -175,107 +172,45 @@ async fn lightwalletd_mempool_rpcs_serve_near_two_mib_entries_over_default_grpc(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn lightwalletd_mempool_rpcs_reject_first_page_oversized_entry_with_error_info()
--> TestOutcome<()> {
-    let oversized = synthetic_source_entry(99, 32, OVERSIZED_LOCK_SCRIPT_BYTES)?;
+async fn lightwalletd_mempool_rpcs_serve_an_entry_too_large_to_decode_as_opaque() -> TestOutcome<()>
+{
+    let (normal_entry, opaque_entry) = ordered_normal_then_oversized_entries()?;
+    let expected_ids = sorted_internal_txids(std::slice::from_ref(&normal_entry));
+    let entries = vec![normal_entry, opaque_entry];
+    let expected_raw = sorted_raw_transactions(&entries);
 
-    with_live_compat_grpc(
-        vec![oversized],
-        |mut client, _feed, _tip_sender| async move {
-            let tx_outcome = client
-                .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
-                    exclude_txid_suffixes: Vec::new(),
-                    pool_types: vec![lightwalletd::PoolType::Transparent as i32],
-                }))
-                .await;
-            let tx_status = match tx_outcome {
-                Err(status) => status,
-                Ok(response) => collect_compact_txids(response.into_inner())
-                    .await
-                    .err()
-                    .and_then(|err| err.downcast::<tonic::Status>().ok())
-                    .ok_or_else(|| {
-                        eyre!("GetMempoolTx must fail when the first snapshot entry exceeds budget")
-                    })?,
-            };
-            assert_sanitized_unsupported_wallet_encoding(&tx_status)?;
+    with_live_compat_grpc(entries, |mut client, _feed, tip_sender| async move {
+        let tx_stream = client
+            .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+                exclude_txid_suffixes: Vec::new(),
+                pool_types: vec![lightwalletd::PoolType::Transparent as i32],
+            }))
+            .await?
+            .into_inner();
+        assert_eq!(collect_compact_txids(tx_stream).await?, expected_ids);
 
-            let raw_outcome = client
-                .get_mempool_stream(Request::new(lightwalletd::Empty {}))
-                .await;
-            let (yielded_before_error, raw_status) = match raw_outcome {
-                Err(status) => (Vec::new(), status),
-                Ok(response) => collect_raw_until_stream_error(response.into_inner()).await?,
-            };
-            assert_eq!(yielded_before_error, [] as [Vec<u8>; 0]);
-            assert_sanitized_unsupported_wallet_encoding(&raw_status)?;
-            Ok(())
-        },
-    )
+        let mut raw_stream = client
+            .get_mempool_stream(Request::new(lightwalletd::Empty {}))
+            .await?
+            .into_inner();
+        let mut observed_raw = Vec::with_capacity(expected_raw.len());
+        for _ in 0..expected_raw.len() {
+            let raw_tx = tokio::time::timeout(Duration::from_secs(10), raw_stream.next())
+                .await?
+                .ok_or_else(|| eyre!("GetMempoolStream ended before the opaque entry"))??;
+            assert_eq!(raw_tx.height, 0);
+            observed_raw.push(raw_tx.data);
+        }
+        assert_eq!(observed_raw, expected_raw);
+        tip_sender.send(999)?;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), raw_stream.next())
+                .await?
+                .is_none()
+        );
+        Ok(())
+    })
     .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn lightwalletd_mempool_rpcs_handle_second_page_oversized_entry_deterministically()
--> TestOutcome<()> {
-    let (normal_entry, oversized_entry) = ordered_normal_then_oversized_entries()?;
-    let expected_normal_raw = normal_entry.raw_transaction_bytes.as_slice().to_vec();
-
-    with_live_compat_grpc(
-        vec![normal_entry, oversized_entry],
-        |mut client, _feed, _tip_sender| async move {
-            let tx_outcome = client
-                .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
-                    exclude_txid_suffixes: Vec::new(),
-                    pool_types: vec![lightwalletd::PoolType::Transparent as i32],
-                }))
-                .await;
-            let tx_status = match tx_outcome {
-                Err(status) => status,
-                Ok(response) => collect_compact_txids(response.into_inner())
-                    .await
-                    .err()
-                    .and_then(|err| err.downcast::<tonic::Status>().ok())
-                    .ok_or_else(|| {
-                        eyre!("GetMempoolTx must fail when page 2 encounters an oversized entry")
-                    })?,
-            };
-            assert_sanitized_unsupported_wallet_encoding(&tx_status)?;
-
-            let response = client
-                .get_mempool_stream(Request::new(lightwalletd::Empty {}))
-                .await?;
-            let (yielded_before_error, raw_status) =
-                collect_raw_until_stream_error(response.into_inner()).await?;
-            assert_eq!(
-                yielded_before_error,
-                vec![expected_normal_raw],
-                "GetMempoolStream must emit page 1's valid transaction before failing on page 2"
-            );
-            assert_sanitized_unsupported_wallet_encoding(&raw_status)?;
-            Ok(())
-        },
-    )
-    .await
-}
-
-fn assert_sanitized_unsupported_wallet_encoding(status: &tonic::Status) -> TestOutcome<()> {
-    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
-    let message = status.message();
-    assert!(
-        !message.contains("ingest-control") && !message.contains("MetadataMap"),
-        "public CompactTxStreamer status message leaked internal transport text: {message}"
-    );
-    let details = status.get_error_details();
-    let error_detail = details.error_info().ok_or_else(|| {
-        eyre!("CompactTxStreamer status omitted google.rpc.ErrorInfo: {status:?}")
-    })?;
-    assert_eq!(error_detail.domain, ZINDER_ERROR_DOMAIN);
-    assert_eq!(
-        error_detail.reason,
-        ErrorReason::UnsupportedWalletEncoding.as_str_name()
-    );
-    Ok(())
 }
 
 fn ordered_normal_then_oversized_entries() -> TestOutcome<(MempoolSourceEntry, MempoolSourceEntry)>
@@ -310,24 +245,6 @@ async fn collect_compact_txids(
         ids.push(txid);
     }
     Ok(ids)
-}
-
-async fn collect_raw_until_stream_error(
-    mut stream: tonic::Streaming<lightwalletd::RawTransaction>,
-) -> TestOutcome<(Vec<Vec<u8>>, tonic::Status)> {
-    let mut yielded = Vec::new();
-    while let Some(step) = tokio::time::timeout(Duration::from_secs(10), stream.next()).await? {
-        match step {
-            Ok(raw_tx) => {
-                assert_eq!(raw_tx.height, 0);
-                yielded.push(raw_tx.data);
-            }
-            Err(status) => return Ok((yielded, status)),
-        }
-    }
-    Err(eyre!(
-        "expected GetMempoolStream to terminate with an error status"
-    ))
 }
 
 fn sorted_internal_txids(entries: &[MempoolSourceEntry]) -> Vec<[u8; 32]> {
