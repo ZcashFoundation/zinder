@@ -14,7 +14,9 @@
 //!    hydration.
 //! 2. Builds native structured wallet scan data on the ingest write side.
 //! 3. Extracts the transparent outputs and outpoint spends carried by every
-//!    decoded entry and checked by the index's live-outpoint invariants.
+//!    decoded entry and checked by the index's live-outpoint invariants: the
+//!    script ones from the scan data, then a version 7 transaction's
+//!    post-quantum ones, which the scan data leaves out.
 //! 4. Stamps the visible [`ChainEpoch`] supplied by ingest at observation
 //!    time. The chain epoch is the one stored alongside the source entry's
 //!    wall-clock observation time, not the chain epoch at the moment a
@@ -552,6 +554,39 @@ mod tests {
                 .map(|decoded| decoded.compact_transaction_data().fee_zat),
             Some(Some(21_200))
         );
+        Ok(())
+    }
+
+    /// A pending version 7 transaction lists its post-quantum outputs after
+    /// its script outputs, numbered `n + j`, and its post-quantum spends
+    /// after its script spends.
+    ///
+    /// Block 123's transaction creates one script output and three
+    /// post-quantum outputs; block 125's spends a script coin and a
+    /// post-quantum coin and creates one of each.
+    #[test]
+    fn build_mempool_entry_lists_post_quantum_outputs_and_spends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain = Nu8RegtestChain::load()?;
+        for (height, index) in [(123, 1), (125, 1)] {
+            let height = BlockHeight::new(height);
+            let oracle = chain
+                .oracles(height)
+                .get(index)
+                .ok_or("the fixture transaction has no oracle")?;
+            let entry = build_mempool_entry(
+                observed(
+                    oracle.transaction_id,
+                    oracle.auth_digest,
+                    chain.transaction_bytes(height, index)?,
+                ),
+                synthetic_chain_epoch(),
+            )?;
+            let decoded = entry.decoded().ok_or("the entry is opaque")?;
+
+            assert_eq!(decoded.transparent_outputs(), oracle.mempool_outputs());
+            assert_eq!(decoded.transparent_spends(), oracle.mempool_spends());
+        }
         Ok(())
     }
 

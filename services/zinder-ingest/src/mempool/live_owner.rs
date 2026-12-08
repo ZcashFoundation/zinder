@@ -4461,6 +4461,76 @@ mod tests {
         Ok(())
     }
 
+    /// A pending version 7 transaction's post-quantum outputs and spends
+    /// reach the live index, lookups, and the durable event log, after its
+    /// script ones.
+    ///
+    /// Block 125's transaction of the NU8 fixture spends a script coin and a
+    /// post-quantum coin and creates one of each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_post_quantum_outputs_and_spends_are_indexed_served_and_logged()
+    -> Result<(), Box<dyn Error>> {
+        let chain = zinder_testkit::Nu8RegtestChain::load()?;
+        let height = zinder_core::BlockHeight::new(125);
+        let oracle = chain
+            .oracles(height)
+            .get(1)
+            .ok_or("the fixture transaction has no oracle")?;
+        let transaction_id = oracle.transaction_id;
+        let harness = ServingOwnerHarness::start(fixture_tip(2)).await?;
+        harness.source_control.push_added(MempoolSourceEntry {
+            transaction_id,
+            auth_digest: oracle.auth_digest,
+            raw_transaction_bytes: RawTransactionBytes::new(chain.transaction_bytes(height, 1)?),
+            observed_at_unix_millis: UnixTimestampMillis::new(1_750_000_000_000),
+        })?;
+        let owner = harness.owner.clone();
+        wait_until(|| owner.index.is_in_mempool(transaction_id)).await?;
+
+        let expected = (oracle.mempool_outputs(), oracle.mempool_spends());
+        let indexed = harness
+            .owner
+            .index
+            .entry_for(transaction_id)
+            .ok_or("the transaction is not indexed")?;
+        assert_eq!(transparent_lists(&indexed)?, expected);
+        let (_, served) = harness
+            .owner
+            .entry_at_canonical_tip(&harness.canonical, transaction_id)
+            .await?;
+        let served = served.ok_or("the lookup does not find the transaction")?;
+        assert_eq!(transparent_lists(&served)?, expected);
+        let events = harness
+            .canonical
+            .mempool_event_page(None, NonZeroU32::MAX)
+            .await?;
+        let [envelope] = events.as_slice() else {
+            return Err(format!("expected one durable event, found {}", events.len()).into());
+        };
+        let MempoolEvent::Added { entry: logged } = &envelope.event else {
+            return Err(format!("expected an addition, found {:?}", envelope.event).into());
+        };
+        assert_eq!(transparent_lists(logged)?, expected);
+        harness.shutdown().await;
+        Ok(())
+    }
+
+    fn transparent_lists(
+        entry: &MempoolEntry,
+    ) -> Result<
+        (
+            Vec<zinder_core::TransparentMempoolOutput>,
+            Vec<zinder_core::TransparentMempoolSpend>,
+        ),
+        Box<dyn Error>,
+    > {
+        let decoded = entry.decoded().ok_or("the entry is opaque")?;
+        Ok((
+            decoded.transparent_outputs().to_vec(),
+            decoded.transparent_spends().to_vec(),
+        ))
+    }
+
     /// A decoded `Added` event for a live opaque transaction replaces it and
     /// keeps the opaque entry's first observation in the index and the log.
     #[tokio::test(flavor = "multi_thread")]

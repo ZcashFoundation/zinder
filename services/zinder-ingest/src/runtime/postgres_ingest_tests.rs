@@ -589,6 +589,83 @@ async fn postgres_mempool_abandons_a_generation_when_a_transaction_fails_hydrati
     harness.finish().await
 }
 
+/// A pending version 7 transaction's post-quantum outputs and spends reach
+/// PostgreSQL lookups, snapshot pages, and the event log after its script
+/// ones, as in the `rocksdb` live index.
+///
+/// Block 125's transaction of the NU8 fixture spends a script coin and a
+/// post-quantum coin and creates one of each.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_serves_pending_post_quantum_outputs_and_spends() -> eyre::Result<()> {
+    let chain = zinder_testkit::Nu8RegtestChain::load()?;
+    let height = zinder_core::BlockHeight::new(125);
+    let oracle = chain
+        .oracles(height)
+        .get(1)
+        .ok_or_else(|| eyre::eyre!("the fixture transaction has no oracle"))?;
+    let mut harness = PostgresMempoolHarness::start("mempool_post_quantum").await?;
+    harness
+        .source
+        .push_added(zinder_source::MempoolSourceEntry {
+            transaction_id: oracle.transaction_id,
+            auth_digest: oracle.auth_digest,
+            raw_transaction_bytes: zinder_core::RawTransactionBytes::new(
+                chain.transaction_bytes(height, 1)?,
+            ),
+            observed_at_unix_millis: zinder_core::UnixTimestampMillis::new(1_750_000_000_000),
+        })?;
+    harness.certify_generation().await?;
+
+    let expected = (oracle.mempool_outputs(), oracle.mempool_spends());
+    let lookup = harness
+        .reader
+        .transaction_lookup(oracle.transaction_id)
+        .await?;
+    let zinder_postgres::PostgresMempoolTransactionLookup::Pending(looked_up) = lookup else {
+        return Err(eyre::eyre!(
+            "the lookup does not find the transaction: {lookup:?}"
+        ));
+    };
+    assert_eq!(transparent_lists(&looked_up)?, expected);
+    let page = harness
+        .reader
+        .snapshot_page(
+            None,
+            std::num::NonZeroU32::MAX,
+            zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+        )
+        .await?;
+    let [paged] = page.entries.as_slice() else {
+        return Err(eyre::eyre!(
+            "expected one snapshot entry: {:?}",
+            page.entries
+        ));
+    };
+    assert_eq!(transparent_lists(paged)?, expected);
+    let events = harness.events_after(0).await?;
+    let [(_, zinder_store::MempoolEvent::Added { entry: logged })] = events.as_slice() else {
+        return Err(eyre::eyre!("expected one addition: {events:?}"));
+    };
+    assert_eq!(transparent_lists(logged)?, expected);
+    harness.finish().await
+}
+
+fn transparent_lists(
+    entry: &zinder_core::MempoolEntry,
+) -> eyre::Result<(
+    Vec<zinder_core::TransparentMempoolOutput>,
+    Vec<zinder_core::TransparentMempoolSpend>,
+)> {
+    let decoded = entry
+        .decoded()
+        .ok_or_else(|| eyre::eyre!("the entry is opaque"))?;
+    Ok((
+        decoded.transparent_outputs().to_vec(),
+        decoded.transparent_spends().to_vec(),
+    ))
+}
+
 /// A PostgreSQL mempool worker following a scripted source at the baseline tip.
 struct PostgresMempoolHarness {
     _fixture: PostgresIngestFixture,
