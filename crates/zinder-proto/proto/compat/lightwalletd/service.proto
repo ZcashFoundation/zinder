@@ -116,6 +116,8 @@ message LightdInfo {
     string upgradeName = 16;            // name of next pending network upgrade, empty if none scheduled
     uint64 upgradeHeight = 17;          // height of next pending upgrade, zero if none is scheduled
     string lightwalletProtocolVersion = 18; // version of https://github.com/zcash/lightwallet-protocol served by this server
+    // True when the server serves single-receiver PQ addresses and sets GetAddressUtxosReply.pq.
+    bool pqTransparentSupport = 19;
 }
 
 // TransparentAddressBlockFilter restricts the results of the GRPC methods that
@@ -218,6 +220,13 @@ message GetAddressUtxosArg {
     uint64 startHeight = 2;
     uint32 maxEntries = 3; // zero means unlimited
 }
+// Lock data for a post-quantum transparent output.
+message PqOutputData {
+    uint32 format = 1;
+    uint32 scheme = 2;
+    bytes commitment = 3;
+}
+
 message GetAddressUtxosReply {
     string address = 6;
     bytes txid = 1;
@@ -225,6 +234,8 @@ message GetAddressUtxosReply {
     bytes script = 3;
     int64 valueZat = 4;
     uint64 height = 5;
+    // Present for a post-quantum output, whose script is empty.
+    PqOutputData pq = 7;
 }
 message GetAddressUtxosReplyList {
     repeated GetAddressUtxosReply addressUtxos = 1;

@@ -181,6 +181,7 @@ async fn assert_mature_coinbase(
             script,
             value_zat: i64::try_from(REWARD)?,
             height: u64::from(FORK),
+            pq: None,
         }]
     );
     let before_tip = endpoint

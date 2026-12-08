@@ -538,6 +538,7 @@ async fn lightd_info_and_latest_block_follow_the_identity_contract() -> eyre::Re
         upgrade_name: "NU5".to_owned(),
         upgrade_height: 2,
         lightwallet_protocol_version: lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
+        pq_transparent_support: false,
     };
     assert_eq!(lightd_info, expected);
     assert!(lightd_info.estimated_height >= lightd_info.block_height);

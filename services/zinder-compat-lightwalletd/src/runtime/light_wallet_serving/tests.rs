@@ -4136,6 +4136,7 @@ async fn identity_responses_follow_the_documented_contract()
         upgrade_height: 603,
         lightwallet_protocol_version:
             zinder_proto::compat::lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
+        pq_transparent_support: false,
     };
     assert_eq!(info, expected);
     // The fixture tip is old, so the network estimate runs ahead of it,

@@ -499,6 +499,7 @@ impl BlockMethods {
         &self,
         reads: &Reads,
         transparent_address_support: bool,
+        wallet_address_index: bool,
     ) -> Result<lightwalletd::LightdInfo, Status> {
         let upgrade_park = self
             .serving_readiness
@@ -532,6 +533,7 @@ impl BlockMethods {
             tip_height,
             estimated_height,
             transparent_address_support,
+            wallet_address_index,
         ))
     }
 
@@ -948,6 +950,12 @@ fn block_range_height_from_id(block_id: &lightwalletd::BlockId) -> Result<BlockH
     Ok(BlockHeight::new(height))
 }
 
+pub(crate) fn schedules_post_quantum_transparent(activations: &NetworkUpgradeActivations) -> bool {
+    activations.activations().iter().any(|activation| {
+        zinder_source::decode::admits_transaction_version(activation.branch_id.value(), 7)
+    })
+}
+
 /// Builds `LightdInfo` for a served tip at `tip_height` while the network is
 /// estimated to be at `estimated_height`.
 fn lightd_info(
@@ -955,6 +963,7 @@ fn lightd_info(
     tip_height: BlockHeight,
     estimated_height: BlockHeight,
     transparent_address_support: bool,
+    wallet_address_index: bool,
 ) -> lightwalletd::LightdInfo {
     let consensus_branch_id = activations.active_at(tip_height).map_or_else(
         || "00000000".to_owned(),
@@ -978,6 +987,8 @@ fn lightd_info(
         version: env!("CARGO_PKG_VERSION").to_owned(),
         vendor: "Zinder".to_owned(),
         taddr_support: transparent_address_support,
+        pq_transparent_support: wallet_address_index
+            && schedules_post_quantum_transparent(activations),
         chain_name: encode_bip70_chain_name(activations.network()).to_owned(),
         sapling_activation_height,
         consensus_branch_id,
@@ -1499,7 +1510,7 @@ mod tests {
         let lightd_info_reads = SlowTipHeaderReads::new();
         let lightd_info_response = lightd_info_reads
             .methods()
-            .lightd_info(&lightd_info_reads, true)
+            .lightd_info(&lightd_info_reads, true, false)
             .await;
         assert_eq!(
             lightd_info_response.err().map(|status| status.code()),
@@ -1759,7 +1770,13 @@ mod tests {
                 .map(|activation| encode_branch_id_hex(activation.branch_id))
         };
 
-        let before_nu5 = lightd_info(&activations, BlockHeight::new(1), BlockHeight::new(1), true);
+        let before_nu5 = lightd_info(
+            &activations,
+            BlockHeight::new(1),
+            BlockHeight::new(1),
+            true,
+            false,
+        );
         assert_eq!(Some(before_nu5.consensus_branch_id), branch_hex("Canopy"));
         assert_eq!(before_nu5.upgrade_name, "NU5");
         assert_eq!(before_nu5.upgrade_height, 2);
@@ -1769,6 +1786,7 @@ mod tests {
             BlockHeight::new(602),
             BlockHeight::new(602),
             true,
+            false,
         );
         assert_eq!(Some(before_nu6_3.consensus_branch_id), branch_hex("NU6.2"));
         assert_eq!(before_nu6_3.upgrade_name, "NU6.3");
@@ -1779,6 +1797,7 @@ mod tests {
             BlockHeight::new(603),
             BlockHeight::new(603),
             true,
+            false,
         );
         assert_eq!(Some(before_nu7.consensus_branch_id), branch_hex("NU6.3"));
         assert_eq!(before_nu7.upgrade_name, "NU7");
@@ -1789,6 +1808,7 @@ mod tests {
             BlockHeight::new(703),
             BlockHeight::new(703),
             true,
+            false,
         );
         assert_eq!(Some(none_pending.consensus_branch_id), branch_hex("NU7"));
         assert_eq!(none_pending.upgrade_name, "");
@@ -1798,8 +1818,13 @@ mod tests {
     #[test]
     fn lightd_info_reports_the_shared_build_identity() {
         let activations = zinder_testkit::sample_regtest_upgrade_activations();
-        let lightd_info_response =
-            lightd_info(&activations, BlockHeight::new(1), BlockHeight::new(1), true);
+        let lightd_info_response = lightd_info(
+            &activations,
+            BlockHeight::new(1),
+            BlockHeight::new(1),
+            true,
+            false,
+        );
 
         assert_eq!(lightd_info_response.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(

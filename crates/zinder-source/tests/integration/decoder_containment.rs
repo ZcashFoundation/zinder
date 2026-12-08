@@ -278,12 +278,6 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
         reason: "consensus economics and transparent addresses",
     },
     AllowedItems {
-        source: "services/zinder-compat-lightwalletd/src/grpc.rs",
-        package: "zebra-chain",
-        items: &["transparent::Address"],
-        reason: "validates transparent address text",
-    },
-    AllowedItems {
         source: "services/zinder-compat-lightwalletd/src/network_tip_estimate.rs",
         package: "zebra-chain",
         items: &["parameters::NetworkUpgrade"],

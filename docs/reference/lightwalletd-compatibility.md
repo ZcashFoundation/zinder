@@ -36,7 +36,7 @@ Both `wallet` and `light-wallet` serving support every method in the table below
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `GetLightdInfo` | Served | `taddrSupport` is `true` |
+| `GetLightdInfo` | Served | `taddrSupport` is `true`. See [Post-quantum addresses](#post-quantum-addresses) for `pqTransparentSupport`. |
 | `GetLatestBlock` | Served | Hash in internal byte order |
 | `GetBlock` | Served | Height 0 with an empty hash is `INVALID_ARGUMENT` |
 | `GetBlockNullifiers` | Served | Shielded pools, nullifiers only |
@@ -156,6 +156,7 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `branch`, `buildDate`, `buildUser` | Always empty. Never compare. |
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
 | `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
+| `pqTransparentSupport` | `true` when RocksDB wallet serving has an admitted wallet projection, access to transaction bodies, and an admitted schedule that includes NU8. NU8 can be pending or active. |
 
 Wallet serving uses the first verified node in broadcast preference order. Light-wallet serving uses its verified forwarding node. A wallet request reads the cached identity without calling the node.
 
@@ -477,7 +478,7 @@ Both methods resolve `range` the way lightwalletd does on Zebra:
 
 lightwalletd rejects a span wider than 10,000,000 blocks. Zinder clamps the end to the tip and serves it, so a request with `end = u64::MAX` succeeds.
 
-Wallet serving pins the history to one epoch. It reads 1,000 entries at a time and streams transactions in canonical order, overlapping up to 8 transaction reads ahead of the client (capped at the `history` forwarded-read allowance when bodies are fetched from the node). A stream still reading one minute after a new block replaces its epoch ends with `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+Wallet serving uses the local lock-hash index for script and [post-quantum](#post-quantum-addresses) addresses. It includes funding and spending transactions even when the spend has no output to that address. Both methods return full mined transaction bytes and heights. Wallet serving pins the history to one epoch. It reads 1,000 entries at a time and streams transactions in canonical order, overlapping up to 8 transaction reads ahead of the client (capped at the `history` forwarded-read allowance when bodies are fetched from the node). A stream still reading one minute after a new block replaces its epoch ends with `CHAIN_EPOCH_PIN_UNAVAILABLE`.
 
 Light-wallet serving bounds forwarded history to the captured tip and releases the reader before the node calls. It checks the node's hash at that tip's height before and after each ID lookup. For each returned transaction, it reads the indexed `transaction_location` record first. The location must fall inside the page's height range and follow the previous row in canonical order. The body then comes from the verified cache or the node, checked against the record's block and digest. Rows need no tip check of their own, because each one is bound to the served view through its local record. The stream checks the tip once more before it ends. These checks validate returned rows. Completeness still depends on the node's address index, and a fork the node leaves and returns to between the two hash checks can go undetected. The stream is best-effort.
 
@@ -493,11 +494,13 @@ Both methods return the confirmed balance, the sum of unspent outputs, of up to 
 
 - An empty list is `INVALID_ARGUMENT`.
 - The 257th distinct address is `INVALID_ARGUMENT` with `TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED`. The streaming method refuses as soon as that address arrives, without waiting for the client to finish. lightwalletd bounds the streaming method at 10,000 addresses.
-- An invalid address, an address for another network, or address text longer than 64 bytes is `INVALID_ARGUMENT`.
-- A post-quantum address is `UNIMPLEMENTED`, as [Post-quantum addresses](#post-quantum-addresses) describes.
+- An invalid address, an address for another network, a script address longer than 64 bytes, or a post-quantum address longer than 256 bytes is `INVALID_ARGUMENT`.
+- Wallet serving sums confirmed coins for both script and [post-quantum addresses](#post-quantum-addresses), and counts a repeated lock once.
 - A total above the protocol's `int64` field is `OUT_OF_RANGE`.
 
 ### `GetAddressUtxos` and `GetAddressUtxosStream`
+
+The indexed methods look up script and [post-quantum addresses](#post-quantum-addresses) at one epoch. A post-quantum reply contains `pq` with the format, scheme, and commitment, an empty `script`, and the canonical single-receiver lookup string in `address`. The output index uses the shared transparent outpoint space, where a transaction’s post-quantum outputs follow its script outputs.
 
 Both methods return confirmed unspent outputs mined at or above
 `startHeight`, ordered by block height, transaction position within the block,
@@ -586,9 +589,39 @@ How often forwarded UTXO reads refuse with `SERVED_TIP_MISMATCH` depends on the 
 
 ### Post-quantum addresses
 
-The vendored protocol has no field for a post-quantum coin: `GetAddressUtxosReply` and `TxOut` carry a `scriptPubKey`, which a post-quantum output does not have. Both serving modes therefore refuse a valid post-quantum address, a `tu1`, `tutest1`, or `turegtest1` unified address that [Transparent address data](../architecture/wallet-data-plane.md#transparent-address-data) accepts, on `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressTxids`, and `GetTaddressTransactions`. The refusal is `UNIMPLEMENTED`, sent before any read, with a message that names the native `WalletQuery` API, which serves these addresses. A malformed post-quantum address stays `INVALID_ARGUMENT`.
+Before sending a post-quantum address, check `GetLightdInfo.pqTransparentSupport`.
+When it is true, the RocksDB `wallet` preset serves that address through
+`GetTaddressTransactions`, `GetTaddressTxids`, `GetTaddressBalance`,
+`GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`.
+The address must be the canonical lowercase ZIP 316 Revision 2 string
+(`tu1`, `tutest1`, or `turegtest1` for the served network), with one
+post-quantum receiver (typecode `0x04`, a scheme byte, and a 32-byte
+commitment) and no metadata.
 
-Post-quantum inputs and outputs are likewise absent from `CompactTx.vin` and `CompactTx.vout`. `GetBlockRange` omits a transaction with nothing else left after the requested `poolTypes` apply, so a transaction that only moves post-quantum coins is absent from a transparent selection. Zinder never synthesizes a script for a post-quantum coin.
+RocksDB and PostgreSQL `light-wallet` serving return `UNIMPLEMENTED` before
+forwarding a valid post-quantum address. PostgreSQL supports only
+`light-wallet` on this service. Indexed serving also returns
+`UNIMPLEMENTED` when NU8 is absent from the admitted schedule or when an
+otherwise valid address uses a noncanonical form, including an address with
+a companion receiver. Wrong-network and
+malformed addresses return `INVALID_ARGUMENT`.
+
+The vendored v0.6.0 schema carries two additive fields from the
+[post-quantum protocol draft](https://github.com/zcash/lightwallet-protocol/pull/39).
+`LightdInfo.pqTransparentSupport` uses tag 19, and `GetAddressUtxosReply.pq`
+uses tag 7 with `PqOutputData`. Clients built from the pristine pin
+ignore those fields. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
+
+The output fields follow the ztreamer and wallet-libraries schemas.
+[ztreamer output contract](https://github.com/zcashlabs/ztreamer/blob/f15229d509e9a436b6502b8dc4e0f748c1c53924/crates/protocol/proto/lightwalletd/service.proto#L234-L258)
+· [wallet-libraries output contract](https://github.com/zakura-core/wallet-libraries/blob/e2c304b41257a7b01c84ec1d4ee73d2fe9dd0c63/librustzcash/zcash_client_backend/lightwallet-protocol/walletrpc/service.proto#L221-L245).
+
+Bonsai checks the flag before revealing a receiver, reads full mined history
+with explicit start and end heights and empty `poolTypes`, and rechecks the
+tip hash. Its transaction decoder and the server still need to support the
+same NU8 wire format. [Bonsai history client](https://github.com/zakura-core/wallet-libraries/blob/e2c304b41257a7b01c84ec1d4ee73d2fe9dd0c63/librustzcash/zcash_client_backend/src/pq_transparent/history.rs#L141-L248).
+
+Post-quantum inputs and outputs are absent from `CompactTx.vin` and `CompactTx.vout`. `GetBlockRange` omits a transaction with nothing else left after the requested `poolTypes` apply, so a transaction that only moves post-quantum coins is absent from a transparent selection. Zinder never synthesizes a script for a post-quantum coin.
 
 ### Wallet mempool timing
 

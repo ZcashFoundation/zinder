@@ -5,6 +5,7 @@
 
 use eyre::eyre;
 use prost::Message;
+use prost_types::{DescriptorProto, FileDescriptorSet, field_descriptor_proto::Type};
 use zinder_proto::compat::lightwalletd::{self, LIGHTWALLETD_PROTOCOL_VERSION};
 
 #[test]
@@ -152,6 +153,7 @@ fn lightd_info_decodes_protocol_version_fields() -> eyre::Result<()> {
         upgrade_name: "NU7".to_owned(),
         upgrade_height: 3,
         lightwallet_protocol_version: LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
+        pq_transparent_support: true,
     };
     let decoded_lightd_info = round_trip(&lightd_info)?;
 
@@ -163,6 +165,63 @@ fn lightd_info_decodes_protocol_version_fields() -> eyre::Result<()> {
     assert_eq!(decoded_lightd_info.upgrade_height, 3);
 
     Ok(())
+}
+
+#[test]
+fn post_quantum_extension_round_trips_at_the_published_tags() -> eyre::Result<()> {
+    let descriptor =
+        FileDescriptorSet::decode(zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET)?;
+    let message = |name| {
+        descriptor
+            .file
+            .iter()
+            .flat_map(|file| &file.message_type)
+            .find(|message| message.name() == name)
+            .ok_or_else(|| eyre!("missing {name} descriptor"))
+    };
+    let flag = field(message("LightdInfo")?, "pqTransparentSupport")?;
+    assert_eq!((flag.number(), flag.r#type()), (19, Type::Bool));
+    let pq = field(message("GetAddressUtxosReply")?, "pq")?;
+    assert_eq!((pq.number(), pq.r#type()), (7, Type::Message));
+    assert_eq!(pq.type_name(), ".cash.z.wallet.sdk.rpc.PqOutputData");
+    let lock = message("PqOutputData")?;
+    for (name, number, field_type) in [
+        ("format", 1, Type::Uint32),
+        ("scheme", 2, Type::Uint32),
+        ("commitment", 3, Type::Bytes),
+    ] {
+        let field = field(lock, name)?;
+        assert_eq!((field.number(), field.r#type()), (number, field_type));
+    }
+
+    let lightd_info = lightwalletd::LightdInfo {
+        pq_transparent_support: true,
+        ..Default::default()
+    };
+    assert_eq!(lightd_info.encode_to_vec(), [0x98, 0x01, 0x01]);
+    assert!(round_trip(&lightd_info)?.pq_transparent_support);
+    let output = lightwalletd::GetAddressUtxosReply {
+        pq: Some(lightwalletd::PqOutputData {
+            format: 0,
+            scheme: 1,
+            commitment: vec![0x42; 32],
+        }),
+        ..Default::default()
+    };
+    assert_eq!(output.encode_to_vec().first(), Some(&0x3a));
+    assert_eq!(round_trip(&output)?, output);
+    Ok(())
+}
+
+fn field<'a>(
+    message: &'a DescriptorProto,
+    name: &str,
+) -> eyre::Result<&'a prost_types::FieldDescriptorProto> {
+    message
+        .field
+        .iter()
+        .find(|field| field.name() == name)
+        .ok_or_else(|| eyre!("missing {}.{name} descriptor", message.name()))
 }
 
 #[test]

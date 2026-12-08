@@ -1,0 +1,22 @@
+--- a/service.proto
++++ b/service.proto
+@@ -118,2 +118,4 @@
+     string lightwalletProtocolVersion = 18; // version of https://github.com/zcash/lightwallet-protocol served by this server
++    // True when the server serves single-receiver PQ addresses and sets GetAddressUtxosReply.pq.
++    bool pqTransparentSupport = 19;
+ }
+@@ -220,2 +222,9 @@
+ }
++// Lock data for a post-quantum transparent output.
++message PqOutputData {
++    uint32 format = 1;
++    uint32 scheme = 2;
++    bytes commitment = 3;
++}
++
+ message GetAddressUtxosReply {
+@@ -227,2 +236,4 @@
+     uint64 height = 5;
++    // Present for a post-quantum output, whose script is empty.
++    PqOutputData pq = 7;
+ }

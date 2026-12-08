@@ -688,14 +688,15 @@ jobs:
           tempdir="$(mktemp -d)"
           trap 'rm -rf "${tempdir}"' EXIT
 
+          vendor_dir=crates/zinder-proto/proto/compat/lightwalletd
           for proto in compact_formats.proto service.proto; do
-            perl -pe 's/[ \t]+$//' \
-              "crates/zinder-proto/proto/compat/lightwalletd/${proto}" \
-              > "${tempdir}/${proto}.local"
             curl -fsSL "${upstream_base}/${proto}" \
-              | perl -pe 's/[ \t]+$//' \
-              > "${tempdir}/${proto}.upstream"
-            diff -u "${tempdir}/${proto}.local" "${tempdir}/${proto}.upstream"
+              | perl -pe 's/[ \t]+$//' > "${tempdir}/${proto}"
+          done
+          patch --batch --forward --fuzz=0 -p1 -d "${tempdir}" \
+            < "${vendor_dir}/post-quantum-addresses.patch"
+          for proto in compact_formats.proto service.proto; do
+            diff -u "${tempdir}/${proto}" <(perl -pe 's/[ \t]+$//' "${vendor_dir}/${proto}")
           done
 
       - name: Verify Darkside protocol pin

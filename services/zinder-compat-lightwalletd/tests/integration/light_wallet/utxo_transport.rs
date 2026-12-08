@@ -92,6 +92,7 @@ fn block_ordered_outputs(script: &[u8]) -> impl Iterator<Item = GetAddressUtxosR
                 script: script.to_vec(),
                 value_zat: i64::from(index + 1),
                 height: u64::from(height),
+                pq: None,
             })
         })
     })

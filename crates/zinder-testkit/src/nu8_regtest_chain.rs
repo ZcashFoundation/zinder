@@ -671,6 +671,45 @@ impl Nu8RegtestChain {
     }
 }
 
+/// Replaces a captured NU8 Regtest block's transaction list with its coinbase.
+/// The replacement preserves the previous block hash and recomputes the
+/// Merkle root and block identity.
+///
+/// # Errors
+///
+/// Returns an error if the block cannot be decoded, has no coinbase, or
+/// its transaction count does not have the one-byte encoding the fixture uses.
+pub fn coinbase_only_nu8_block(block: &SourceBlock) -> Result<SourceBlock> {
+    let raw = &block.raw_block_bytes;
+    let decoded = decode_block(raw)?;
+    let coinbase = decoded
+        .transactions()
+        .first()
+        .ok_or_else(|| eyre!("the block has no coinbase"))?;
+    let coinbase_bytes = coinbase.byte_range();
+    let count_offset = coinbase_bytes
+        .start
+        .checked_sub(1)
+        .ok_or_else(|| eyre!("the coinbase starts at the first block byte"))?;
+    let transaction_count = decoded.transactions().len();
+    eyre::ensure!(
+        transaction_count < 253 && usize::from(raw[count_offset]) == transaction_count,
+        "the fixture requires a one-byte transaction count"
+    );
+    let mut replacement = raw[..count_offset].to_vec();
+    replacement.push(1);
+    replacement.extend_from_slice(&raw[coinbase_bytes]);
+    let merkle_root = transaction_merkle_root([coinbase.transaction_id()])
+        .ok_or_else(|| eyre!("one transaction has a Merkle root"))?;
+    replacement[MERKLE_ROOT_OFFSET..MERKLE_ROOT_OFFSET + merkle_root.len()]
+        .copy_from_slice(&merkle_root);
+    Ok(SourceBlock::from_raw_block_bytes(
+        Network::ZcashRegtest,
+        block.height,
+        replacement,
+    )?)
+}
+
 /// Offset of the Merkle root in a serialized block header, after the
 /// version and the previous block hash.
 const MERKLE_ROOT_OFFSET: usize = 4 + 32;

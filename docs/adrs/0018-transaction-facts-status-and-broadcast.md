@@ -123,7 +123,13 @@ matched substrings of node messages broke whenever the wording changed.
     separate keys even if a script matches the bytes of a post-quantum
     lock. A lookup string names a post-quantum receiver in a unified
     address. The [chain data catalog](../reference/chain-data-catalog.md#post-quantum-transparent-coins)
-    lists which surfaces serve these coins.
+    lists which surfaces serve these coins. The lightwalletd adapter
+    exposes the same index on RocksDB wallet serving for canonical
+    single-receiver post-quantum addresses. It advertises support when the
+    admitted serving pair can answer history, balances, and unspent outputs,
+    and its schedule includes NU8. Forwarding compositions refuse those
+    addresses. A post-quantum UTXO carries its lock metadata in `pq`, with
+    an empty script and the shared transparent outpoint index.
 
 Method behavior is in
 [Wallet data plane](../architecture/wallet-data-plane.md), and error reasons
@@ -166,8 +172,11 @@ with their retry rules are in
   arbitrary bytes, so an untagged digest let a payer merge a post-quantum
   key with a chosen script. Serving a post-quantum coin under a synthesized
   script would invent an address no wallet can spend from. Reopen when a
-  lightwalletd protocol release defines post-quantum compact parts, or when
-  the post-quantum receiver encoding changes.
+  lightwalletd protocol release changes the receiver encoding, or when a
+  consumer needs post-quantum compact parts. The lightwalletd fields match
+  [upstream draft #39](https://github.com/zcash/lightwallet-protocol/pull/39)
+  and the schema Bonsai reads. The pinned v0.6.0 schema plus the additive
+  fields is checked by CI.
 
 ## Consequences
 
@@ -221,6 +230,9 @@ with their retry rules are in
   short outputs, and understates it for multisig inputs and long scripts.
 
 ## Revision history
+
+- 2026-12-08. Decision 13 specifies indexed post-quantum lightwalletd
+  address serving and the paired capability and UTXO fields.
 
 - 2026-12-08. Decisions 1 and 11 through 13 define version 7 replay facts,
   opaque mempool entries, shared fee derivations, and tagged lock hashes.

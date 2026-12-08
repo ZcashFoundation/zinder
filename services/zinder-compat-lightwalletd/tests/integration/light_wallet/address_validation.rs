@@ -189,10 +189,10 @@ async fn transparent_method_refusals(
     ])
 }
 
-/// Both compositions distinguish unsupported post-quantum receivers from
-/// invalid addresses before reading anything.
+/// An unscheduled indexed endpoint and a scheduled forwarding endpoint both
+/// distinguish unsupported post-quantum addresses from malformed addresses.
 #[tokio::test]
-async fn every_transparent_method_rejects_post_quantum_lookup_strings() -> Result<()> {
+async fn transparent_methods_refuse_post_quantum_without_an_index_or_schedule() -> Result<()> {
     let chain = zinder_testkit::Nu8RegtestChain::load()?;
     let lookup = chain
         .post_quantum_lookup_strings()
@@ -207,7 +207,25 @@ async fn every_transparent_method_rejects_post_quantum_lookup_strings() -> Resul
         receiver.commitment(),
     );
     let malformed = format!("{lookup}!");
-    let fixture = Fixture::new([])?;
+    let mut activations = super::one_upgrade_per_height()?.activations().to_vec();
+    activations.extend(
+        chain
+            .activations()
+            .activations()
+            .iter()
+            .filter(|upgrade| upgrade.name == "NU8")
+            .cloned(),
+    );
+    let schedule = zinder_core::NetworkUpgradeActivations::new(
+        zinder_core::Network::ZcashRegtest,
+        activations,
+    )?;
+    let fixture = Fixture::from_chain(
+        &zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(1),
+        &schedule,
+        [],
+        std::time::Duration::from_secs(2),
+    )?;
     let (mut store, _) = super::super::transparent_wallet_serving::many_utxo_fixture(1, 1)?;
     let wallet =
         super::super::transparent_wallet_serving::build_wallet_serving_adapter(&mut store)?;
@@ -225,6 +243,11 @@ async fn every_transparent_method_rejects_post_quantum_lookup_strings() -> Resul
     let refuse = async {
         for url in [wallet_url, light_wallet_url] {
             let mut client = CompactTxStreamerClient::connect(url.clone()).await?;
+            let lightd_info = client
+                .get_lightd_info(lightwalletd::Empty {})
+                .await?
+                .into_inner();
+            assert!(!lightd_info.pq_transparent_support);
             for (address, expected) in [
                 (lookup.as_str(), Code::Unimplemented),
                 (malformed.as_str(), Code::InvalidArgument),

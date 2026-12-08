@@ -3,6 +3,8 @@
     reason = "Integration test names describe the production compatibility contract under test."
 )]
 
+mod post_quantum;
+
 use std::{
     collections::HashSet,
     num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64},
@@ -559,14 +561,28 @@ async fn assert_compact_transactions_list_only_script_coins(
 async fn publish_nu8_chain(
     chain: &zinder_testkit::Nu8RegtestChain,
 ) -> eyre::Result<WalletServingStoreFixture> {
+    let temporary = tempfile::TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    let store = publish_nu8_canonical(chain, &store_path, chain.tip()?.height).await?;
+    WalletServingStoreFixture::from_published_canonical(
+        temporary,
+        &store_path,
+        store,
+        chain.activations(),
+    )
+}
+
+async fn publish_nu8_canonical(
+    chain: &zinder_testkit::Nu8RegtestChain,
+    store_path: &std::path::Path,
+    settled_height: BlockHeight,
+) -> eyre::Result<RocksDbCanonicalStore> {
     use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
     use zinder_store::{
         CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
         RocksDbCanonicalBuilder,
     };
 
-    let temporary = tempfile::TempDir::new()?;
-    let store_path = temporary.path().join("canonical");
     let first = chain
         .source_blocks()
         .values()
@@ -575,7 +591,7 @@ async fn publish_nu8_chain(
     let tip = chain.tip()?;
     let tip_id = zinder_core::BlockId::new(tip.height, tip.hash);
     let builder = RocksDbCanonicalBuilder::create_fresh(
-        &store_path,
+        store_path,
         CanonicalStoreBuildPlan::complete(
             chain.activations(),
             first.block_time_seconds.saturating_sub(1),
@@ -594,17 +610,15 @@ async fn publish_nu8_chain(
     );
     let built = load_fresh_canonical(builder, &source, &construction).await?;
     let validated = built.builder.prepare_cold_certified_publication()?;
+    let settled = chain
+        .source_blocks()
+        .get(&settled_height)
+        .ok_or_else(|| eyre::eyre!("fixture lacks settled height {settled_height:?}"))?;
     let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
-        tip_id,
+        zinder_core::BlockId::new(settled.height, settled.hash),
         zinder_core::UnixTimestampMillis::new(1_783_933_200_000),
     ))?;
-    let store = validated.publish_baseline(publication)?;
-    WalletServingStoreFixture::from_published_canonical(
-        temporary,
-        &store_path,
-        store,
-        chain.activations(),
-    )
+    Ok(validated.publish_baseline(publication)?)
 }
 
 /// The refusals of every request whose answer depends on the chain tip.

@@ -34,7 +34,7 @@ use zinder_wallet_rocksdb::{
 };
 
 use super::{
-    Nu8Chain, RecordingParseableSource, TestResult, coinbase_only_block, follow_source_once,
+    Nu8Chain, RecordingParseableSource, TestResult, coinbase_only_nu8_block, follow_source_once,
     publish_parseable_store,
 };
 
@@ -288,7 +288,7 @@ fn coinbase_only_from(
     let mut chain = original.clone();
     let mut previous: Option<BlockHash> = None;
     for (height, block) in original.range(fork..) {
-        let mut replacement = coinbase_only_block(block)?;
+        let mut replacement = coinbase_only_nu8_block(block)?;
         if let Some(previous) = previous {
             let mut raw_block = replacement.raw_block_bytes.clone();
             raw_block[PREVIOUS_HASH_OFFSET..PREVIOUS_HASH_OFFSET + 32]
