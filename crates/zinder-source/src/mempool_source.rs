@@ -382,6 +382,17 @@ pub trait MempoolSource: Send + Sync + 'static {
     /// completion marker because the underlying broadcast channel may have
     /// lagged events.
     async fn events(&self) -> Result<MempoolSourceEventStream, SourceError>;
+
+    /// Opens a source stream that can refresh when the writer publishes a new tip.
+    ///
+    /// Polling sources can use a publication to wake an idle poll. A publication
+    /// alone supplies no evidence about the upstream mempool.
+    async fn events_with_tip_updates(
+        &self,
+        _tip_updates: tokio::sync::watch::Receiver<zinder_core::ChainEpoch>,
+    ) -> Result<MempoolSourceEventStream, SourceError> {
+        self.events().await
+    }
 }
 
 /// A node endpoint that can build the live mempool source ingest follows.

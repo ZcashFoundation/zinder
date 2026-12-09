@@ -1492,6 +1492,107 @@ fn transparent_lists(
     ))
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_tip_publication_refreshes_a_sleeping_mempool_poll() -> eyre::Result<()> {
+    use zinder_core::{BlockHash, BlockHeight, BlockId, TransactionId, UnixTimestampMillis};
+    use zinder_postgres::{LiveAppendCommit, PostgresMempoolTransactionLookup};
+
+    let genesis_tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
+    let next_tip = BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([2; 32]));
+    let (node_tip, observed_tip) = tokio::sync::watch::channel(genesis_tip);
+    let server = polling_mempool_node(observed_tip)?;
+    let node_url = server.url();
+    let fixture =
+        postgres_ingest_fixture(None, "wake_mempool_poll", CancellationToken::new(), server)?;
+    let activations = zinder_testkit::sample_regtest_upgrade_activations();
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(1)?;
+    publish_postgres_ingest_test_baseline(config.clone(), reorg, &activations).await?;
+    let mut writer = open_successor_writer(config.clone(), reorg, &activations).await?;
+    let (reader, _, _) =
+        zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
+            config.pool.clone(),
+            Arc::clone(&config.blob_store),
+            activations.network(),
+        ))
+        .await?;
+    let source = ZebraJsonRpcSource::new(
+        activations.network(),
+        &node_url,
+        zinder_source::NodeAuth::None,
+        Duration::from_secs(2),
+    )?;
+    let (nodes, _) = zinder_source::NodeSet::new(source, Vec::new());
+    let source = nodes.mempool_source(zinder_source::MempoolSourceAdmissionLimits::default());
+    let (ready_signal, mut ready_gate) = crate::mempool_ready_channel();
+    let (epochs, watch) = tokio::sync::watch::channel(writer.visible_epoch());
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(crate::writer::postgres_writer::run_postgres_mempool_worker(
+        source,
+        writer.open_mempool_writer().await?,
+        ready_signal,
+        watch,
+        cancel.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ready_gate.certified_source_tip() != Some(genesis_tip) {
+            ready_gate.changed().await?;
+        }
+        Ok::<_, eyre::Report>(())
+    })
+    .await??;
+
+    node_tip.send_replace(next_tip);
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: test_build_block(next_tip, genesis_tip.hash)?,
+                subtree_roots: Vec::new(),
+                settled_tip: genesis_tip,
+                created_at: UnixTimestampMillis::now(),
+            },
+            &activations,
+        )
+        .await?;
+    let epoch = writer.visible_epoch();
+    epochs.send_replace(epoch);
+    let lookup = reader.mempool_reader();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(1),
+        lookup.transaction_lookup(TransactionId::from_bytes([99; 32])),
+    )
+    .await;
+    cancel.cancel();
+    worker.await??;
+    assert_eq!(
+        answer??,
+        PostgresMempoolTransactionLookup::Absent {
+            chain_epoch_id: epoch.id
+        }
+    );
+    writer.release_lease().await?;
+    drop_fixture_schema(&config.pool).await
+}
+
+fn polling_mempool_node(
+    observed_tip: tokio::sync::watch::Receiver<zinder_core::BlockId>,
+) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+    use serde_json::json;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    JsonRpcTestServer::start([
+        method("getbestblockheightandhash").reply_with(move |_| {
+            let tip = *observed_tip.borrow();
+            RpcReply::result(json!({
+                "height": tip.height.value(),
+                "hash": tip.hash.as_bytes(),
+            }))
+        }),
+        method("getrawmempool").reply_with(|_| RpcReply::result(json!([]))),
+    ])
+}
+
 /// A PostgreSQL mempool worker following a scripted source at the baseline tip.
 struct PostgresMempoolHarness {
     _fixture: PostgresIngestFixture,

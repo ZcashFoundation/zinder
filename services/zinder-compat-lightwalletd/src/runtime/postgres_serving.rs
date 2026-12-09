@@ -810,12 +810,20 @@ mod tests {
         let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(conn);
         verify_stale_mempool_lookup(&writer, &reader, opening.clone(), (&client, &schema)).await?;
-        verify_mempool_tip_transition(&mut writer, &reader, opening, &schedule).await?;
-        verify_mempool_stream_during_reorg(&mut writer, &reader, &schedule).await?;
-        verify_mempool_streams_wait_for_the_first_append_after_reorg(
+        Box::pin(verify_mempool_tip_transition(
             &mut writer,
             &reader,
+            opening,
             &schedule,
+        ))
+        .await?;
+        verify_mempool_stream_during_reorg(&mut writer, &reader, &schedule).await?;
+        Box::pin(
+            verify_mempool_streams_wait_for_the_first_append_after_reorg(
+                &mut writer,
+                &reader,
+                &schedule,
+            ),
         )
         .await?;
         verify_mempool_stream_during_pagination(&mut writer, &reader, &schedule).await?;
@@ -843,21 +851,17 @@ mod tests {
         let cancel = CancellationToken::new();
         let (surface, poller) =
             PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
-        let response = assert_uncertified_transaction_miss(opening, surface).await;
+        let adapter = transaction_fixture_adapter(opening, surface)?;
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            fixture_transaction(&adapter, [0x99; 32]),
+        )
+        .await;
         cancel.cancel();
         poller.await?;
-        response
-    }
-
-    async fn assert_uncertified_transaction_miss(
-        snapshot: PostgresCanonicalSnapshot,
-        surface: PostgresMempoolSurface,
-    ) -> eyre::Result<()> {
-        let adapter = transaction_fixture_adapter(snapshot, surface)?;
-        let status = fixture_transaction(&adapter, [0x99; 32])
-            .await?
+        let status = response?
             .err()
-            .ok_or_else(|| eyre::eyre!("an uncertified mempool cannot settle a canonical miss"))?;
+            .ok_or_else(|| eyre::eyre!("uncertified mempool answered"))?;
         assert_eq!(status.code(), tonic::Code::Unavailable);
         assert!(
             status.message().contains("awaiting certification"),
@@ -878,25 +882,23 @@ mod tests {
     async fn fixture_transaction(
         adapter: &LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>,
         hash: [u8; 32],
-    ) -> eyre::Result<
-        Result<tonic::Response<zinder_proto::compat::lightwalletd::RawTransaction>, tonic::Status>,
-    > {
+    ) -> Result<zinder_proto::compat::lightwalletd::RawTransaction, tonic::Status> {
         use zinder_proto::compat::lightwalletd::{
             TxFilter, compact_tx_streamer_server::CompactTxStreamer,
         };
-        Ok(tokio::time::timeout(
-            Duration::from_secs(1),
-            adapter.get_transaction(tonic::Request::new(TxFilter {
+        Ok(adapter
+            .get_transaction(tonic::Request::new(TxFilter {
                 hash: hash.to_vec(),
                 ..TxFilter::default()
-            })),
-        )
-        .await?)
+            }))
+            .await?
+            .into_inner())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL database"]
-    async fn postgres_transaction_miss_during_writer_handoff_is_retryable() -> eyre::Result<()> {
+    async fn postgres_transaction_waits_for_certification_during_writer_handoff() -> eyre::Result<()>
+    {
         let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
         let schema = format!("zpg_mempool_handoff_{}", std::process::id());
         let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
@@ -931,9 +933,18 @@ mod tests {
         let cancel = CancellationToken::new();
         let (surface, poller) =
             PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
-        assert_uncertified_transaction_miss(opening.clone(), surface.clone()).await?;
-
         let entry = fixture_mempool_entry(opening.chain_epoch(), 7)?;
+        let adapter = transaction_fixture_adapter(opening, surface)?;
+        let lookup = fixture_transaction(
+            &adapter,
+            zinder_core::wire::encode_internal_transaction_id(entry.transaction_id()),
+        );
+        tokio::pin!(lookup);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut lookup)
+                .await
+                .is_err()
+        );
         mempool
             .replace_snapshot(
                 std::slice::from_ref(&entry),
@@ -942,18 +953,15 @@ mod tests {
                 tip,
             )
             .await?;
-        let adapter = transaction_fixture_adapter(opening, surface)?;
-        let pending = fixture_transaction(
-            &adapter,
-            zinder_core::wire::encode_internal_transaction_id(entry.transaction_id()),
-        )
-        .await??
-        .into_inner();
+        let pending = tokio::time::timeout(Duration::from_secs(1), lookup).await??;
         assert_eq!(pending.height, 0);
-        let missing = fixture_transaction(&adapter, [0x99; 32])
-            .await?
-            .err()
-            .ok_or_else(|| eyre::eyre!("certified snapshot should prove absence"))?;
+        let missing = tokio::time::timeout(
+            Duration::from_secs(1),
+            fixture_transaction(&adapter, [0x99; 32]),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| eyre::eyre!("certified snapshot should prove absence"))?;
         assert_eq!(missing.code(), tonic::Code::NotFound);
 
         cancel.cancel();
@@ -1002,9 +1010,17 @@ mod tests {
         assert_eq!(first.data, 7_u32.to_be_bytes().repeat(4));
 
         mempool_writer.withdraw_snapshot_certification().await?;
-        let fence = append_fixture_mempool_tip(writer, schedule, tip).await?;
+        let mined = fixture_mempool_entry(epoch, 42)?;
+        let fence = append_fixture_mempool_tip(writer, schedule, tip, Some(&mined)).await?;
         let (published, _) = reader.refresh_snapshot().await?;
-        assert_uncertified_transaction_miss(published, surface.clone()).await?;
+        let adapter = transaction_fixture_adapter(published, surface.clone())?;
+        let lookup = fixture_transaction(&adapter, [0x99; 32]);
+        tokio::pin!(lookup);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut lookup)
+                .await
+                .is_err()
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(750), stream.next())
                 .await
@@ -1024,6 +1040,12 @@ mod tests {
             surface.mempool_transaction(txid).await?,
             MempoolTransactionLookup::Pending(_)
         ));
+        let missing = tokio::time::timeout(Duration::from_secs(1), lookup)
+            .await?
+            .err()
+            .ok_or_else(|| eyre::eyre!("certified snapshot should prove absence"))?;
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
         assert!(matches!(
             reader
                 .mempool_reader()
@@ -1068,11 +1090,18 @@ mod tests {
         use tokio_stream::StreamExt as _;
         let (opening, _) = reader.refresh_snapshot().await?;
         let epoch = opening.chain_epoch();
+        let orphan = fixture_mempool_entry(epoch, 42)?;
+        let locations = opening
+            .transaction_locations(&[orphan.transaction_id()])
+            .await?;
+        assert!(
+            matches!(locations.as_slice(), [Some(location)] if location.block_height == epoch.visible_tip_height)
+        );
         let cancel = CancellationToken::new();
         let (surface, poller) =
             PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
         let (tip_tx, tip_rx) = watch::channel(epoch.id.value());
-        let mut stream = open_fixture_mempool_stream(opening, surface, tip_rx).await?;
+        let mut stream = open_fixture_mempool_stream(opening, surface.clone(), tip_rx).await?;
         for _ in 0..2 {
             tokio::time::timeout(Duration::from_secs(2), stream.next())
                 .await?
@@ -1097,9 +1126,41 @@ mod tests {
             )
             .await?;
 
+        let (replacement_view, _) = reader.refresh_snapshot().await?;
+        assert_orphan_waits_for_mempool(writer, replacement_view, surface, orphan).await?;
         assert_mempool_stream_waits_for_tip(&mut stream, reader, &tip_tx).await?;
         cancel.cancel();
         poller.await?;
+        Ok(())
+    }
+
+    async fn assert_orphan_waits_for_mempool(
+        writer: &zinder_postgres::PostgresCanonicalWriter,
+        replacement_view: PostgresCanonicalSnapshot,
+        surface: PostgresMempoolSurface,
+        orphan: zinder_core::MempoolEntry,
+    ) -> eyre::Result<()> {
+        let adapter = transaction_fixture_adapter(replacement_view, surface)?;
+        let hash = zinder_core::wire::encode_internal_transaction_id(orphan.transaction_id());
+        let lookup = fixture_transaction(&adapter, hash);
+        tokio::pin!(lookup);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut lookup)
+                .await
+                .is_err()
+        );
+        let mut mempool = writer.open_mempool_writer().await?;
+        mempool
+            .replace_snapshot(
+                std::slice::from_ref(&orphan),
+                &[],
+                UnixTimestampMillis::now(),
+                writer.event_fence().visible_tip(),
+            )
+            .await?;
+        let pending = tokio::time::timeout(Duration::from_secs(1), lookup).await??;
+        assert_eq!(pending.height, 0);
+        assert_eq!(pending.data, orphan.raw_transaction_bytes().as_slice());
         Ok(())
     }
 
@@ -1152,7 +1213,7 @@ mod tests {
         assert!(opening_during_append.is_err(), "{opening_during_append:?}");
         assert!(stream_during_append.is_err(), "{stream_during_append:?}");
 
-        let fence = append_fixture_mempool_tip(writer, schedule, tip).await?;
+        let fence = append_fixture_mempool_tip(writer, schedule, tip, None).await?;
         let (refreshed, _) = reader.refresh_snapshot().await?;
         tip_tx.send_replace(refreshed.chain_epoch().id.value());
         assert!(
@@ -1209,7 +1270,7 @@ mod tests {
 
         // The first page exceeds both stream buffers, so the second page has
         // not been requested when the append commits.
-        append_fixture_mempool_tip(writer, schedule, tip).await?;
+        append_fixture_mempool_tip(writer, schedule, tip, None).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             for number in 1_u32..1024 {
                 let item = stream
@@ -1231,16 +1292,21 @@ mod tests {
         writer: &mut zinder_postgres::PostgresCanonicalWriter,
         schedule: &zinder_core::NetworkUpgradeActivations,
         tip: BlockId,
+        mined: Option<&zinder_core::MempoolEntry>,
     ) -> eyre::Result<CanonicalEventFence> {
         let height = tip.height.value() + 1;
         let chain = zinder_testkit::ChainFixture::new(schedule.network()).extend_blocks(height);
         let block = chain
             .block_at(BlockHeight::new(height))
             .ok_or_else(|| eyre::eyre!("missing fixture block"))?;
+        let mut prepared = fixture_build_block(block, tip.hash)?;
+        if let Some(mined) = mined {
+            add_fixture_mined_transaction(&mut prepared, mined)?;
+        }
         Ok(writer
             .commit_live_append(
                 zinder_postgres::LiveAppendCommit {
-                    block: fixture_build_block(block, tip.hash)?,
+                    block: prepared,
                     subtree_roots: Vec::new(),
                     settled_tip: tip,
                     created_at: UnixTimestampMillis::now(),
@@ -1248,6 +1314,33 @@ mod tests {
                 schedule,
             )
             .await?)
+    }
+
+    fn add_fixture_mined_transaction(
+        block: &mut zinder_store::CanonicalBuildBlock,
+        mined: &zinder_core::MempoolEntry,
+    ) -> eyre::Result<()> {
+        use zinder_testkit::FixtureTransactionRows;
+        let header = &block.facts.block_header;
+        let transactions = [
+            FixtureTransactionRows::coinbase(
+                zinder_core::TransactionId::from_bytes([0xCB; 32]),
+                header.height,
+                header.block_hash,
+                b"coinbase".to_vec(),
+            ),
+            FixtureTransactionRows::from_raw_transaction(
+                mined.transaction_id(),
+                header.height,
+                header.block_hash,
+                1,
+                mined.raw_transaction_bytes().as_slice(),
+            ),
+        ];
+        let replay = zinder_testkit::encode_fixture_block_replay(header, &transactions)?;
+        block.facts = zinder_core::decode_canonical_block_replay(replay.as_bytes())?.into_facts();
+        block.replay_envelope = replay;
+        Ok(())
     }
 
     fn fixture_mempool_entry(
