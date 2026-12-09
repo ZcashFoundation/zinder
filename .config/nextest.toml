@@ -157,7 +157,7 @@ test(/^integration::postgres::/)
 | test(=runtime::postgres_serving::tests::postgres_serving_refresh_exits_after_an_equal_epoch_rebuild)
 | test(=runtime::postgres::expired_lease_tests::startup_reports_the_hold_even_when_the_writer_lease_has_expired)
 | test(=runtime::postgres_serving::tests::postgres_mempool_stream_closes_cleanly_during_tip_recertification)
-| test(=runtime::postgres_serving::tests::postgres_transaction_miss_during_writer_handoff_is_retryable)
+| test(=runtime::postgres_serving::tests::postgres_transaction_waits_for_certification_during_writer_handoff)
 | test(/^integration::light_wallet::postgres_tree_state::/)
 | (package(=zinder-postgres) & (
     test(=connection::tests::unnamed_read_retries_serialization_failure_once)

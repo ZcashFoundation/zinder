@@ -19,10 +19,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
 use tokio_stream::wrappers::ReceiverStream;
-use zinder_core::{MempoolEvictionReason, TransactionId, UnixTimestampMillis};
+use zinder_core::{BlockId, ChainEpoch, MempoolEvictionReason, TransactionId, UnixTimestampMillis};
 
 use crate::{
     MempoolHydrationFailureReason, MempoolSource, MempoolSourceAdmissionLimits,
@@ -99,6 +99,30 @@ impl JsonRpcMempoolSource {
     ) -> Self {
         Self { json_rpc, options }
     }
+    fn open_events(
+        &self,
+        tip_updates: Option<watch::Receiver<ChainEpoch>>,
+    ) -> MempoolSourceEventStream {
+        let (event_sender, event_receiver) = mpsc::channel(self.options.event_channel_capacity);
+        let json_rpc = self.json_rpc.clone();
+        let poll_interval = self.options.poll_interval;
+        let admission = Arc::new(Mutex::new(MempoolSourceAdmission::new(
+            self.options.admission_limits,
+        )));
+
+        tokio::spawn(async move {
+            run_polling_loop(
+                json_rpc,
+                poll_interval,
+                admission,
+                event_sender,
+                tip_updates,
+            )
+            .await;
+        });
+
+        Box::pin(ReceiverStream::new(event_receiver))
+    }
 }
 
 #[async_trait]
@@ -108,18 +132,14 @@ impl MempoolSource for JsonRpcMempoolSource {
     }
 
     async fn events(&self) -> Result<MempoolSourceEventStream, SourceError> {
-        let (event_sender, event_receiver) = mpsc::channel(self.options.event_channel_capacity);
-        let json_rpc = self.json_rpc.clone();
-        let poll_interval = self.options.poll_interval;
-        let admission = Arc::new(Mutex::new(MempoolSourceAdmission::new(
-            self.options.admission_limits,
-        )));
+        Ok(self.open_events(None))
+    }
 
-        tokio::spawn(async move {
-            run_polling_loop(json_rpc, poll_interval, admission, event_sender).await;
-        });
-
-        Ok(Box::pin(ReceiverStream::new(event_receiver)))
+    async fn events_with_tip_updates(
+        &self,
+        tip_updates: watch::Receiver<ChainEpoch>,
+    ) -> Result<MempoolSourceEventStream, SourceError> {
+        Ok(self.open_events(Some(tip_updates)))
     }
 }
 
@@ -128,9 +148,13 @@ async fn run_polling_loop(
     poll_interval: Duration,
     admission: Arc<Mutex<MempoolSourceAdmission>>,
     event_sender: mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
+    mut tip_updates: Option<watch::Receiver<ChainEpoch>>,
 ) {
     let mut certified_source_tip = None;
     loop {
+        let canonical_tip = tip_updates
+            .as_ref()
+            .map(|updates| epoch_tip(*updates.borrow()));
         let observed_at = UnixTimestampMillis::now();
         match poll_once(
             &json_rpc,
@@ -167,8 +191,35 @@ async fn run_polling_loop(
                 return;
             }
         }
-        sleep(poll_interval).await;
+        tokio::select! {
+            () = event_sender.closed() => return,
+            () = sleep(poll_interval) => {}
+            () = wait_for_tip_update(tip_updates.as_mut(), canonical_tip, certified_source_tip) => {}
+        }
     }
+}
+
+const fn epoch_tip(epoch: ChainEpoch) -> BlockId {
+    BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash)
+}
+
+async fn wait_for_tip_update(
+    tip_updates: Option<&mut watch::Receiver<ChainEpoch>>,
+    previous_tip: Option<BlockId>,
+    certified_tip: Option<BlockId>,
+) {
+    if let Some(updates) = tip_updates
+        && updates
+            .wait_for(|epoch| {
+                let tip = Some(epoch_tip(*epoch));
+                tip != previous_tip && tip != certified_tip
+            })
+            .await
+            .is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
 }
 
 /// Whether a poll produced a complete, externally usable snapshot.
@@ -737,6 +788,7 @@ mod tests {
             Duration::from_mins(1),
             admission,
             event_sender,
+            None,
         ));
 
         let event = tokio::time::timeout(Duration::from_secs(1), event_receiver.recv())
@@ -846,7 +898,14 @@ mod tests {
         let admission = empty_admission();
         let (event_sender, mut event_receiver) = mpsc::channel(4);
 
-        run_polling_loop(json_rpc, Duration::ZERO, admission.clone(), event_sender).await;
+        run_polling_loop(
+            json_rpc,
+            Duration::ZERO,
+            admission.clone(),
+            event_sender,
+            None,
+        )
+        .await;
 
         let generation_source_tip = zinder_core::BlockId::new(
             zinder_core::BlockHeight::new(7),
@@ -910,7 +969,7 @@ mod tests {
         let admission = empty_admission();
         let (event_sender, mut event_receiver) = mpsc::channel(4);
 
-        run_polling_loop(json_rpc, Duration::ZERO, admission, event_sender).await;
+        run_polling_loop(json_rpc, Duration::ZERO, admission, event_sender, None).await;
 
         assert!(matches!(
             event_receiver.recv().await,

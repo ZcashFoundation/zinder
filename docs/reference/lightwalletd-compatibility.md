@@ -395,13 +395,6 @@ Light-wallet serving requires every completed root from index zero in each pool 
 
 The request must carry a transaction id; an empty hash is `INVALID_ARGUMENT`. Zinder reads the canonical chain first. On a miss, it asks the writer's live mempool, for up to 8 seconds within the [unary response budget](#rpc-wait-budgets), and never calls the node. On the `rocksdb` topology the mempool answers through ingest control; on the `postgres` topology the reader reads it from PostgreSQL.
 
-A PostgreSQL reader checks the writer heartbeat and the mempool's certification
-at the visible tip in the same database view as the transaction lookup. If the
-heartbeat or certification is unavailable, the reader returns `UNAVAILABLE` with
-[retry pushback](error-vocabulary.md#retry-pushback) after that read. Retry after
-the supplied delay. A new tip or writer handoff can cause this refusal while the
-writer certifies its next snapshot.
-
 - A pending transaction is returned at height 0, the protocol's "in the mempool" marker, as lightwalletd returns it from Zebra.
 - A transaction in neither place is `NOT_FOUND` only when the writer answered at the same chain epoch as the canonical read.
 - On a store whose history starts at a checkpoint, a mempool miss is `FAILED_PRECONDITION` with `CANONICAL_HISTORY_UNAVAILABLE`, because the transaction may be mined below the checkpoint.
@@ -418,6 +411,8 @@ Light-wallet serving uses the admitted store's persisted retention. A missing bo
 In wallet and light-wallet serving, an initial lookup or recovery read that finds the canonical location and then runs out of time reading the forwarded body returns `TRANSACTION_BODY_UNAVAILABLE` with retry pushback.
 
 Forwarded lookups wait for a slot as [Admission](#admission) describes. Reads of retained transaction bodies use the local path.
+
+When the PostgreSQL writer publishes a new tip, it wakes an idle JSON-RPC mempool poll to refresh the snapshot. The lookup can still wait for hydration and certification to finish. Mempool lookups can wait for certification for five seconds after the latest of writer acquisition, certification withdrawal, or visible tip publication. PostgreSQL records these times when it updates the store. Replica replay delay counts toward the window. Further withdrawals while the snapshot is uncertified leave the timestamp in place. The reader shares certification polls across concurrent requests and checks again at the end of the window. If the writer is still uncertified, the lookup returns `UNAVAILABLE`. The wait counts toward the unary deadline.
 
 ### `SendTransaction`
 
@@ -630,7 +625,7 @@ Post-quantum inputs and outputs are absent from `CompactTx.vin` and `CompactTx.v
 
 ### Wallet mempool timing
 
-Set [`node.indexer_grpc_addr`](configuration.md#environment-variables) on ingest for deployments that support zingolib-based clients, including Zingo and Edge. Set the corresponding address on any failover node used for those deployments. Indexer gRPC pushes mempool changes. The five-second JSON-RPC polling interval can exceed the clients' 750 ms settle window and 1.5-second drain ceiling.
+Set [`node.indexer_grpc_addr`](configuration.md#environment-variables) on ingest for deployments that support zingolib-based clients, including Zingo and Edge. Set the corresponding address on any failover node used for those deployments. Indexer gRPC pushes mempool changes. At a stable tip the five-second JSON-RPC polling interval can exceed the clients' 750 ms settle window and 1.5-second drain ceiling. A PostgreSQL canonical tip publication wakes the poll for the new tip.
 
 The [Regtest probe](../runbooks/testing.md#mempool-send-to-visibility-measurement) measures from a successful `SendTransaction` reply to matching pending bytes on an already-open `GetMempoolStream` and to the first successful `GetTransaction` reply. The client probes `GetTransaction` every 10 ms. The table shows the order of magnitude to expect in light-wallet mode on loopback with Zebra 7.1.0, from 100 sends per mempool source.
 
@@ -642,15 +637,12 @@ The [Regtest probe](../runbooks/testing.md#mempool-send-to-visibility-measuremen
 The compatibility integration test holds a quiet stream open for 40 seconds. It then introduces two blocks 25 seconds apart and checks that each stream stays open while the writer is gated and closes cleanly within two seconds of the commit. It uses the public gRPC listener and ingest's committed event feed while the reader stays on its starting view.
 
 With PostgreSQL, opening a snapshot for `GetMempoolTx` or `GetMempoolStream` can
-wait up to five seconds for an active writer to certify the visible tip. The
-window starts at the latest of writer acquisition, certification withdrawal,
-or visible tip publication as recorded by PostgreSQL. Replica replay delay
-counts toward the window. Further withdrawals while the snapshot is uncertified
-keep the original timestamp. Readers share certification polls and return
-`UNAVAILABLE` if the writer still cannot certify the visible tip at the end of
-the window. After a reorg, the reader requires certification at the replacement
-tip. The reader also refuses reads with an expired writer lease or snapshot
-continuation.
+wait for an active writer to certify the visible tip within the
+[certification window](#gettransaction). If the window expires before
+certification, the reader returns `UNAVAILABLE`. After a reorg, the reader
+requires certification at the replacement tip before serving its mempool.
+The reader also refuses reads with an expired writer lease or an expired
+snapshot continuation.
 
 ### `GetMempoolTx`
 
@@ -681,7 +673,7 @@ A timed-out `SendTransaction` may already have reached the node. Check transacti
 | `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState` | 9 s unary limit for local reads | 10 s unary in Zingo, Edge, legacy ZODL Android, and the OHTTP gateway. 30 s in Slipstream |
 | `GetBlock`, `GetBlockNullifiers` | Up to 3 s for tip catch-up within the 9 s unary limit | Same unary budgets |
 | `GetTreeState` | Up to 3 s for tip catch-up. RocksDB allows up to 2 s for replay admission by default. PostgreSQL allows up to 2 s for preparation admission, then reads storage and allows a fresh 2 s for hashing admission. `compat.tree_state_replay_wait_ms` controls each admission wait. All stages share the 9 s unary limit or the earlier deadline derived from `grpc-timeout`. If that deadline expires first, the listener returns `UNAVAILABLE` with `lightwalletd unary response budget expired` | Same unary budgets |
-| `GetTransaction` | Up to 8 s for forwarded-read admission of a mined body the store omits, up to 8 s for the mempool lookup, and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
+| `GetTransaction` | Up to 8 s for forwarded-read admission of a mined body the store omits, up to 8 s for the mempool lookup (including up to 5 s for PostgreSQL tip certification), and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
 | `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | Same unary budgets |
 | `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | Same unary budgets |
 | `Ping` | Requested sleep within the 9 s unary limit, when enabled | Same unary budgets |

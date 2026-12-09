@@ -216,9 +216,9 @@ which is `OperatorActionRequired`.
 | `UNSUPPORTED_WALLET_ENCODING` | A value has no representation in the wallet protocol, or a single mempool entry exceeds the `MempoolSnapshot` response budget. |
 
 On PostgreSQL light-wallet serving, [`GetTransaction`](lightwalletd-compatibility.md#gettransaction)
-returns `UNAVAILABLE` with [retry pushback](#retry-pushback) when a canonical miss
-cannot be resolved because the mempool heartbeat or certification is unavailable.
-This response carries a status message and no typed reason. Retry with backoff.
+returns `UNAVAILABLE` with [retry pushback](#retry-pushback) when the mempool
+heartbeat is unavailable or the certification wait expires. These refusals
+carry a status message. Retry with backoff.
 
 ### `UNIMPLEMENTED`
 

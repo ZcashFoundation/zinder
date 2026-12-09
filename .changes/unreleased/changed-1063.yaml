@@ -1,7 +1,0 @@
-kind: changed
-body: PostgreSQL light-wallet readers return retryable `UNAVAILABLE` for `GetTransaction` misses when the mempool lacks certification at the visible tip, without holding the request for certification.
-time: 2026-12-09T17:00:07.899928021Z
-custom:
-    Bump: patch
-    PR: "1063"
-    Upgrade: compatible
