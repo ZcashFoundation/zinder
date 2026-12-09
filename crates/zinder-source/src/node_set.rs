@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use futures_util::{StreamExt as _, stream};
 use tokio::sync::watch;
 use zinder_core::{
-    BlockHeight, BlockId, BlockValuePoolBalances, ChainValuePools, CommitmentTreeCheckpoint,
-    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange,
+    BlockHeight, BlockId, BlockValuePoolBalances, ChainEpoch, ChainValuePools,
+    CommitmentTreeCheckpoint, NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootIndex,
+    SubtreeRootRange,
 };
 
 use crate::{
@@ -242,6 +243,27 @@ impl ActiveEndpointMempoolSource {
                 reason: "active node endpoint has no mempool source".to_owned(),
             })
     }
+
+    async fn open_events(
+        &self,
+        tip_updates: Option<watch::Receiver<ChainEpoch>>,
+    ) -> Result<MempoolSourceEventStream, SourceError> {
+        let mut switches = self.active.subscribe();
+        let position = *switches.borrow_and_update();
+        let source = self.source_at(position)?;
+        let open = async {
+            match tip_updates {
+                Some(updates) => source.events_with_tip_updates(updates).await,
+                None => source.events().await,
+            }
+        };
+        let events = tokio::select! {
+            biased;
+            Ok(()) = switches.changed() => return Err(active_endpoint_changed()),
+            events = open => events?,
+        };
+        Ok(end_on_switch(events, switches))
+    }
 }
 
 #[async_trait]
@@ -260,15 +282,14 @@ impl MempoolSource for ActiveEndpointMempoolSource {
     /// abandons the open, so an endpoint that stalls never delays the
     /// rebuild from the new one.
     async fn events(&self) -> Result<MempoolSourceEventStream, SourceError> {
-        let mut switches = self.active.subscribe();
-        let position = *switches.borrow_and_update();
-        let source = self.source_at(position)?;
-        let events = tokio::select! {
-            biased;
-            Ok(()) = switches.changed() => return Err(active_endpoint_changed()),
-            events = source.events() => events?,
-        };
-        Ok(end_on_switch(events, switches))
+        self.open_events(None).await
+    }
+
+    async fn events_with_tip_updates(
+        &self,
+        tip_updates: watch::Receiver<ChainEpoch>,
+    ) -> Result<MempoolSourceEventStream, SourceError> {
+        self.open_events(Some(tip_updates)).await
     }
 }
 

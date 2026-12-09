@@ -1,5 +1,5 @@
 kind: changed
-body: PostgreSQL light-wallet readers return retryable `UNAVAILABLE` for `GetTransaction` misses when the mempool lacks certification at the visible tip, without holding the request for certification.
+body: PostgreSQL light-wallet readers spend less time waiting for mempool certification after a new block. Publishing the tip wakes the writer’s JSON-RPC mempool poll, and transaction lookups keep their bounded certification wait.
 time: 2026-12-09T17:00:07.899928021Z
 custom:
     Bump: patch
