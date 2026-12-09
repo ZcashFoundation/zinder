@@ -55,8 +55,8 @@ tonic = { workspace = true, features = ["transport", "tls-ring", "tls-native-roo
 tonic-types = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
-zinder-core = { version = "0.37.0", path = "../zinder-core", default-features = false }
-zinder-proto = { version = "0.37.0", path = "../zinder-proto", default-features = false }
+zinder-core = { version = "0.37.1", path = "../zinder-core", default-features = false }
+zinder-proto = { version = "0.37.1", path = "../zinder-proto", default-features = false }
 
 [dev-dependencies]
 eyre.workspace = true
