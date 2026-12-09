@@ -1,7 +1,0 @@
-kind: added
-body: Wallets can read post-quantum transparent transaction history, confirmed balances, and unspent outputs through lightwalletd on the RocksDB wallet preset. Check GetLightdInfo.pqTransparentSupport before sending a post-quantum address.
-time: 2026-12-08T18:14:35.495918682Z
-custom:
-    Bump: minor
-    PR: "1058"
-    Upgrade: compatible
