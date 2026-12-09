@@ -1,7 +1,0 @@
-kind: changed
-body: Publishing a canonical tip wakes the PostgreSQL writer’s JSON-RPC mempool poll. Light-wallet transaction lookups keep their bounded certification wait.
-time: 2026-12-09T17:30:33.108669651Z
-custom:
-    Bump: patch
-    PR: "1064"
-    Upgrade: compatible
