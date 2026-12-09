@@ -350,7 +350,7 @@ impl PostgresMempoolReader {
         self.tip_certification
             .read(
                 || self.observe_tip_certification(),
-                || self.transaction_lookup_once(txid),
+                || self.transaction_lookup_if_certified(txid),
             )
             .await
     }
@@ -381,7 +381,12 @@ impl PostgresMempoolReader {
         }
     }
 
-    async fn transaction_lookup_once(
+    /// Looks up a transaction without waiting for the writer to certify the visible tip.
+    ///
+    /// Returns [`PostgresStoreError::MempoolTipCertificationPending`] if a live writer
+    /// has yet to certify that tip, or [`PostgresStoreError::MempoolUnavailable`] if
+    /// the writer heartbeat is absent or expired.
+    pub async fn transaction_lookup_if_certified(
         &self,
         txid: TransactionId,
     ) -> Result<PostgresMempoolTransactionLookup, PostgresStoreError> {

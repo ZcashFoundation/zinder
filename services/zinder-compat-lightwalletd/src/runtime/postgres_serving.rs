@@ -809,14 +809,7 @@ mod tests {
         let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
         let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(conn);
-        verify_stale_mempool_lookup(
-            &writer,
-            &reader,
-            opening.clone(),
-            &schedule,
-            (&client, &schema),
-        )
-        .await?;
+        verify_stale_mempool_lookup(&writer, &reader, opening.clone(), (&client, &schema)).await?;
         verify_mempool_tip_transition(&mut writer, &reader, opening, &schedule).await?;
         verify_mempool_stream_during_reorg(&mut writer, &reader, &schedule).await?;
         verify_mempool_streams_wait_for_the_first_append_after_reorg(
@@ -837,41 +830,8 @@ mod tests {
         writer: &zinder_postgres::PostgresCanonicalWriter,
         reader: &PgCanonicalReader,
         opening: PostgresCanonicalSnapshot,
-        schedule: &zinder_core::NetworkUpgradeActivations,
         (client, schema): (&tokio_postgres::Client, &str),
     ) -> eyre::Result<()> {
-        use serde_json::json;
-        use zinder_core::wire::{encode_branch_id_hex, encode_rpc_block_hash_hex};
-        use zinder_proto::compat::lightwalletd::{
-            TxFilter, compact_tx_streamer_server::CompactTxStreamer,
-        };
-
-        use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
-
-        let upgrades: serde_json::Map<_, _> = schedule
-            .activations()
-            .iter()
-            .map(|activation| {
-                (
-                    encode_branch_id_hex(activation.branch_id),
-                    json!({
-                        "name": activation.name,
-                        "activationheight": activation.activation_height.value(),
-                        "status": "active",
-                    }),
-                )
-            })
-            .collect();
-        let tip_hash = encode_rpc_block_hash_hex(opening.chain_epoch().visible_tip_hash);
-        let node = JsonRpcTestServer::start([
-            method("rpc.discover").reply_with(|_| {
-                RpcReply::result(json!({"methods": [{"name": "sendrawtransaction"}]}))
-            }),
-            method("getblockchaininfo")
-                .reply_with(move |_| RpcReply::result(json!({"upgrades": upgrades}))),
-            method("getblockhash").reply_with(move |_| RpcReply::result(json!(tip_hash))),
-        ])?;
-
         let mempool = writer.open_mempool_writer().await?;
         client
             .batch_execute(&format!(
@@ -883,28 +843,127 @@ mod tests {
         let cancel = CancellationToken::new();
         let (surface, poller) =
             PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
-        let (_tip_tx, tip_rx) = watch::channel(opening.chain_epoch().id.value());
-        let adapter = fixture_mempool_adapter(opening, surface, tip_rx, &node.url())?;
-        let response = tokio::time::timeout(
-            Duration::from_secs(1),
-            adapter.get_transaction(tonic::Request::new(TxFilter {
-                hash: vec![0x99; 32],
-                ..TxFilter::default()
-            })),
-        )
-        .await;
+        let response = assert_uncertified_transaction_miss(opening, surface).await;
         cancel.cancel();
         poller.await?;
-        let Err(status) = response? else {
-            return Err(eyre::eyre!(
-                "an uncertified mempool cannot settle a canonical miss"
-            ));
-        };
+        response
+    }
+
+    async fn assert_uncertified_transaction_miss(
+        snapshot: PostgresCanonicalSnapshot,
+        surface: PostgresMempoolSurface,
+    ) -> eyre::Result<()> {
+        let adapter = transaction_fixture_adapter(snapshot, surface)?;
+        let status = fixture_transaction(&adapter, [0x99; 32])
+            .await?
+            .err()
+            .ok_or_else(|| eyre::eyre!("an uncertified mempool cannot settle a canonical miss"))?;
         assert_eq!(status.code(), tonic::Code::Unavailable);
         assert!(
             status.message().contains("awaiting certification"),
             "{status}"
         );
+        assert!(status.metadata().contains_key("grpc-retry-pushback-ms"));
+        Ok(())
+    }
+
+    fn transaction_fixture_adapter(
+        snapshot: PostgresCanonicalSnapshot,
+        surface: PostgresMempoolSurface,
+    ) -> eyre::Result<LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>> {
+        let (_, tip_rx) = watch::channel(snapshot.chain_epoch().id.value());
+        fixture_mempool_adapter(snapshot, surface, tip_rx, "http://127.0.0.1:1")
+    }
+
+    async fn fixture_transaction(
+        adapter: &LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>,
+        hash: [u8; 32],
+    ) -> eyre::Result<
+        Result<tonic::Response<zinder_proto::compat::lightwalletd::RawTransaction>, tonic::Status>,
+    > {
+        use zinder_proto::compat::lightwalletd::{
+            TxFilter, compact_tx_streamer_server::CompactTxStreamer,
+        };
+        Ok(tokio::time::timeout(
+            Duration::from_secs(1),
+            adapter.get_transaction(tonic::Request::new(TxFilter {
+                hash: hash.to_vec(),
+                ..TxFilter::default()
+            })),
+        )
+        .await?)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_transaction_miss_during_writer_handoff_is_retryable() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_mempool_handoff_{}", std::process::id());
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
+            zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
+        );
+        let config = |owner| {
+            zinder_postgres::PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), owner)
+        };
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        let writer = build_slot_store(config("first"), &schedule).await?;
+        let mut mempool = writer.open_mempool_writer().await?;
+        let tip = writer.event_fence().visible_tip();
+        mempool
+            .replace_snapshot(&[], &[], UnixTimestampMillis::now(), tip)
+            .await?;
+        let reader_cfg =
+            PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
+        let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
+        writer.release_lease().await?;
+        let successor = zinder_postgres::PostgresCanonicalWriter::open_ready(
+            config("successor"),
+            schedule.network(),
+            RawBlobRetention::None,
+            zinder_store::CanonicalReorgPolicy::new(1)?,
+            &schedule,
+        )
+        .await?;
+        let mut mempool = successor.open_mempool_writer().await?;
+
+        let cancel = CancellationToken::new();
+        let (surface, poller) =
+            PostgresMempoolSurface::spawn(reader.mempool_reader(), cancel.clone());
+        assert_uncertified_transaction_miss(opening.clone(), surface.clone()).await?;
+
+        let entry = fixture_mempool_entry(opening.chain_epoch(), 7)?;
+        mempool
+            .replace_snapshot(
+                std::slice::from_ref(&entry),
+                &[],
+                UnixTimestampMillis::now(),
+                tip,
+            )
+            .await?;
+        let adapter = transaction_fixture_adapter(opening, surface)?;
+        let pending = fixture_transaction(
+            &adapter,
+            zinder_core::wire::encode_internal_transaction_id(entry.transaction_id()),
+        )
+        .await??
+        .into_inner();
+        assert_eq!(pending.height, 0);
+        let missing = fixture_transaction(&adapter, [0x99; 32])
+            .await?
+            .err()
+            .ok_or_else(|| eyre::eyre!("certified snapshot should prove absence"))?;
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        cancel.cancel();
+        poller.await?;
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        driver.abort();
         Ok(())
     }
 
@@ -943,15 +1002,9 @@ mod tests {
         assert_eq!(first.data, 7_u32.to_be_bytes().repeat(4));
 
         mempool_writer.withdraw_snapshot_certification().await?;
-        let lookup = surface.mempool_transaction(txid);
-        tokio::pin!(lookup);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), &mut lookup)
-                .await
-                .is_err(),
-            "the point lookup completed between withdrawal and canonical publication"
-        );
         let fence = append_fixture_mempool_tip(writer, schedule, tip).await?;
+        let (published, _) = reader.refresh_snapshot().await?;
+        assert_uncertified_transaction_miss(published, surface.clone()).await?;
         assert!(
             tokio::time::timeout(Duration::from_millis(750), stream.next())
                 .await
@@ -968,7 +1021,7 @@ mod tests {
             )
             .await?;
         assert!(matches!(
-            lookup.await?,
+            surface.mempool_transaction(txid).await?,
             MempoolTransactionLookup::Pending(_)
         ));
         assert!(matches!(

@@ -152,7 +152,7 @@ impl MempoolSurface for PostgresMempoolSurface {
     ) -> Result<MempoolTransactionLookup, MempoolSurfaceError> {
         let outcome = self
             .reader
-            .transaction_lookup(transaction_id)
+            .transaction_lookup_if_certified(transaction_id)
             .await
             .map_err(|error| map_pg_mempool_error(&error))?;
         Ok(match outcome {
