@@ -234,7 +234,7 @@ This quickstart builds a small program that connects to a native endpoint, confi
    ```bash
    cargo new zinder-quickstart
    cd zinder-quickstart
-   cargo add 'zinder-client@=0.36.0'
+   cargo add 'zinder-client@=0.37.0'
    cargo add tokio --features macros,rt-multi-thread
    ```
 
