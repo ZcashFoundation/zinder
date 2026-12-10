@@ -58,6 +58,25 @@ impl DecodedBlock {
             .first()
             .and_then(DecodedTransaction::coinbase_height)
     }
+
+    /// Serializes the decoded block header, transaction count, and
+    /// transactions back to Zcash wire bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the header, transaction count, or any
+    /// transaction fails to serialize.
+    pub fn serialize_to_vec(&self) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.header.header.zcash_serialize(&mut bytes)?;
+        let transaction_count =
+            CompactSizeMessage::try_from(self.transactions.len()).map_err(std::io::Error::other)?;
+        transaction_count.zcash_serialize(&mut bytes)?;
+        for transaction in &self.transactions {
+            transaction.write_to(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
 }
 
 /// A decoded block header.

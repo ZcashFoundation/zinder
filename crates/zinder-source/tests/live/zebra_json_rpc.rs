@@ -13,6 +13,7 @@ use zinder_source::{
     JsonRpcMempoolSource, JsonRpcMempoolSourceOptions, MempoolSource, MempoolSourceBackend,
     NodeCapability, NodeSource, SourceError, SourceFailureClass, TransactionBroadcaster,
     UpstreamTransactionLookup, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+    decode::{DecodedBlock, decode_block},
 };
 use zinder_testkit::live::{init, require_live, require_live_for, require_live_mainnet};
 
@@ -35,10 +36,11 @@ async fn fetch_chain_checkpoint_at_tip_reflects_supported_tree_sizes() -> Result
     let mut expected_sizes = (0_usize, 0_usize, 0_usize);
     for height in 1..=tip.value() {
         let block = parse_block(&source, BlockHeight::new(height)).await?;
-        for transaction in &block.transactions {
-            expected_sizes.0 += transaction.sapling_note_commitments().count();
-            expected_sizes.1 += transaction.orchard_note_commitments().count();
-            expected_sizes.2 += transaction.ironwood_note_commitments().count();
+        for transaction in block.transactions() {
+            let counts = transaction.component_counts();
+            expected_sizes.0 += usize::try_from(counts.sapling_output_count)?;
+            expected_sizes.1 += usize::try_from(counts.orchard_action_count)?;
+            expected_sizes.2 += usize::try_from(counts.ironwood_action_count)?;
         }
     }
     assert_eq!(
@@ -126,40 +128,27 @@ async fn read_tip_tree_state_twice(
     }
 }
 
-async fn parse_block(
-    source: &ZebraJsonRpcSource,
-    height: BlockHeight,
-) -> Result<zebra_chain::block::Block> {
+async fn parse_block(source: &ZebraJsonRpcSource, height: BlockHeight) -> Result<DecodedBlock> {
     parse_raw_block(
         &source.fetch_block_at(height).await?.raw_block_bytes,
         height,
     )
 }
 
-fn parse_raw_block(
-    raw_block_bytes: &[u8],
-    height: BlockHeight,
-) -> Result<zebra_chain::block::Block> {
-    use zebra_chain::serialization::ZcashDeserializeInto;
-    raw_block_bytes.zcash_deserialize_into().map_err(|error| {
-        eyre!(
-            "zebra-chain block parse failed at {}: {error}",
-            height.value()
-        )
-    })
+fn parse_raw_block(raw_block_bytes: &[u8], height: BlockHeight) -> Result<DecodedBlock> {
+    decode_block(raw_block_bytes)
+        .map_err(|error| eyre!("block decode failed at {}: {error}", height.value()))
 }
 
 /// Every block from genesis to the tip round-trips through Zinder's parser.
 ///
-/// Each block decodes with `zebra-chain` and re-serializes to exactly the
-/// bytes the node returned. A node that serves stored bytes and a node that
-/// re-serializes its own block model must both agree with the parser Zinder
-/// indexes with.
+/// Each block decodes through `zinder_source::decode` and re-serializes to
+/// exactly the bytes the node returned. A node that serves stored bytes and a
+/// node that re-serializes its own block model must both agree with the parser
+/// Zinder indexes with.
 #[tokio::test]
 #[ignore = "live test; see CLAUDE.md §Live Node Tests"]
 async fn source_blocks_reencode_to_node_bytes_across_the_chain() -> Result<()> {
-    use zebra_chain::serialization::ZcashSerialize as _;
-
     let _guard = init();
     let Some(env) = require_live_for(&[Network::ZcashRegtest])? else {
         return Ok(());
@@ -171,7 +160,7 @@ async fn source_blocks_reencode_to_node_bytes_across_the_chain() -> Result<()> {
         let height = BlockHeight::new(height);
         let source_block = source.fetch_block_at(height).await?;
         let block = parse_raw_block(&source_block.raw_block_bytes, height)?;
-        let reencoded = block.zcash_serialize_to_vec()?;
+        let reencoded = block.serialize_to_vec()?;
         if let Some(offset) = first_difference(&reencoded, &source_block.raw_block_bytes) {
             return Err(eyre!(
                 "block at height {} re-encodes to different bytes than the node served: \
@@ -183,8 +172,8 @@ async fn source_blocks_reencode_to_node_bytes_across_the_chain() -> Result<()> {
         }
         if height == tip.height {
             assert_eq!(
-                block.hash().0,
-                tip.hash.as_bytes(),
+                block.header().block_hash(),
+                tip.hash,
                 "the tip block's bytes must hash to the node's best block hash"
             );
         }
@@ -279,14 +268,14 @@ async fn upgrade_activations_keep_advertised_order() -> Result<()> {
         if height > tip {
             continue;
         }
-        let block = parse_block(&source, height).await?;
-        let coinbase = block
-            .transactions
-            .first()
-            .ok_or_else(|| eyre!("block at height {} has no coinbase", height.value()))?;
-        if let Some(coinbase_upgrade) = coinbase.network_upgrade() {
+        if let Some(branch_id) = parse_coinbase(&source, height)
+            .await?
+            .public_facts(None, &activations)
+            .map_err(|error| eyre!("coinbase facts failed at {}: {error}", height.value()))?
+            .consensus_branch_id
+        {
             assert_eq!(
-                coinbase_upgrade,
+                upgrade_of(branch_id, "coinbase")?,
                 latest,
                 "coinbase consensus branch at height {}",
                 height.value()
@@ -558,23 +547,24 @@ async fn json_rpc_mempool_source_runs_one_poll_cycle_without_panic() -> Result<(
     Ok(())
 }
 
+async fn parse_coinbase(
+    source: &ZebraJsonRpcSource,
+    height: BlockHeight,
+) -> Result<zinder_source::decode::DecodedTransaction> {
+    parse_block(source, height)
+        .await?
+        .transactions()
+        .first()
+        .filter(|transaction| transaction.is_coinbase())
+        .cloned()
+        .ok_or_else(|| eyre!("block at height {} has no coinbase", height.value()))
+}
+
 async fn parse_coinbase_transaction_id(
     source: &ZebraJsonRpcSource,
     height: BlockHeight,
 ) -> Result<TransactionId> {
-    use zebra_chain::serialization::ZcashDeserializeInto;
-    let source_block = source.fetch_block_at(height).await?;
-    let parsed_block: zebra_chain::block::Block = source_block
-        .raw_block_bytes
-        .as_slice()
-        .zcash_deserialize_into()
-        .map_err(|error| eyre!("zebra-chain block parse failed: {error}"))?;
-    let coinbase_transaction = parsed_block
-        .transactions
-        .first()
-        .ok_or_else(|| eyre!("block has no coinbase transaction"))?;
-    let transaction_hash_bytes = coinbase_transaction.hash().0;
-    Ok(TransactionId::from_bytes(transaction_hash_bytes))
+    Ok(parse_coinbase(source, height).await?.transaction_id())
 }
 
 #[tokio::test]

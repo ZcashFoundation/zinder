@@ -4,8 +4,6 @@
 )]
 
 use eyre::{Result, eyre};
-use zebra_chain::block::Block as ZebraBlock;
-use zebra_chain::serialization::{ZcashDeserializeInto, ZcashSerialize as _};
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata, Network,
     RawTransactionBytes, TransactionId, UnixTimestampMillis,
@@ -13,6 +11,7 @@ use zinder_core::{
 use zinder_ingest::build_mempool_entry;
 use zinder_source::{
     MempoolSourceEntry, NodeSource, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+    decode::decode_block,
 };
 use zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION;
 use zinder_testkit::live::{LiveTestEnv, init, require_live};
@@ -21,8 +20,7 @@ use zinder_testkit::live::{LiveTestEnv, init, require_live};
 ///
 /// The decoded `MempoolEntry` must have raw bytes that round-trip,
 /// structured wallet scan data and transparent overlays that match the parsed
-/// transaction. The parsed identifiers must
-/// agree with `zebra-chain`'s view.
+/// transaction, and identifiers that agree with the decoded block.
 ///
 /// This exercises the parsing pipeline used for an observed `Added` event
 /// against the tip's coinbase transaction, so it needs no wallet setup. A
@@ -118,25 +116,27 @@ async fn fetch_tip_coinbase(
     tip_height: BlockHeight,
 ) -> Result<ZebraCoinbase> {
     let source_block = json_rpc.fetch_block_at(tip_height).await?;
-    let parsed_block: ZebraBlock = source_block
-        .raw_block_bytes
-        .as_slice()
-        .zcash_deserialize_into()
-        .map_err(|error| eyre!("zebra-chain block parse failed: {error}"))?;
+    let parsed_block = decode_block(&source_block.raw_block_bytes)
+        .map_err(|error| eyre!("block decode failed at {}: {error}", tip_height.value()))?;
     let coinbase_transaction = parsed_block
-        .transactions
+        .transactions()
         .first()
+        .filter(|transaction| transaction.is_coinbase())
         .ok_or_else(|| eyre!("tip block has no coinbase transaction"))?;
-    let raw_bytes = coinbase_transaction
-        .zcash_serialize_to_vec()
-        .map_err(|error| eyre!("coinbase serialize failed: {error}"))?;
+    let raw_bytes = source_block
+        .raw_block_bytes
+        .get(coinbase_transaction.byte_range())
+        .ok_or_else(|| eyre!("coinbase byte range out of bounds"))?
+        .to_vec();
     Ok(ZebraCoinbase {
-        transaction_id: TransactionId::from_bytes(coinbase_transaction.hash().0),
-        auth_digest: coinbase_transaction
-            .auth_digest()
-            .map(|digest| AuthDigest::from_bytes(digest.0)),
+        transaction_id: coinbase_transaction.transaction_id(),
+        auth_digest: coinbase_transaction.auth_digest(),
         raw_bytes,
-        transparent_output_count: coinbase_transaction.outputs().len(),
+        transparent_output_count: usize::try_from(
+            coinbase_transaction
+                .component_counts()
+                .transparent_output_count,
+        )?,
     })
 }
 

@@ -249,6 +249,13 @@ impl DecodedTransaction {
         self.byte_range.clone()
     }
 
+    pub(super) fn write_to(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+        match &self.transaction {
+            LibraryTransaction::Zebra(transaction) => transaction.zcash_serialize(writer),
+            LibraryTransaction::Nu8(transaction) => nu8::write_transaction(transaction, writer),
+        }
+    }
+
     /// Returns whether this is a coinbase transaction.
     #[must_use]
     pub fn is_coinbase(&self) -> bool {
