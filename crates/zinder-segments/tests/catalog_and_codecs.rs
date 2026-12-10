@@ -1196,6 +1196,14 @@ fn cross_segment_shielded_slice_and_step_mismatches_fail_closed() -> Result<()> 
         ),
         Err(SettledShieldedSegmentError::InvalidFormat(_))
     ));
+    ensure!(matches!(
+        sh_table_a.decode_block_hash_from_verified_slice(block_a.height(), idx_b),
+        Err(SettledShieldedSegmentError::InvalidFormat(_))
+    ));
+    ensure!(
+        sh_table_a.decode_block_hash_from_verified_slice(block_a.height(), idx_a)?
+            == block_a.block_hash()
+    );
     sh_table_a.mark_step_invalid(&plan_b.steps()[0]);
     sh_table_a.block_hash_byte_range(block_a.height())?;
     ensure!(

@@ -692,14 +692,19 @@ impl SettledShieldedSegmentIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`SettledShieldedSegmentError`] if `height` is out of range, its
-    /// row failed validation, `verified` does not cover `height`, or the stored
-    /// hash is non-canonical.
+    /// Returns [`SettledShieldedSegmentError`] if `verified` belongs to a
+    /// different segment, `height` is out of range, its row failed validation,
+    /// `verified` does not cover `height`, or the stored hash is non-canonical.
     pub fn decode_block_hash_from_verified_slice(
         &self,
         height: BlockHeight,
         verified: VerifiedShieldedIndexSlice<'_>,
     ) -> Result<BlockHash, SettledShieldedSegmentError> {
+        if verified.segment_sha256 != self.identity.sha256 {
+            return Err(SettledShieldedSegmentError::InvalidFormat(
+                "verified shielded index slice belongs to a different segment".to_owned(),
+            ));
+        }
         let range = self.resolve_index_range(BlockHeightRange::inclusive(height, height))?;
         let row_idx = range.start;
         if self.rows[row_idx].validation_state() == VALIDATION_INVALID {
