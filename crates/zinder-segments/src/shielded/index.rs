@@ -440,7 +440,10 @@ impl SettledShieldedSegmentIndex {
     }
 
     /// Returns `true` when lazy index slices rely on external immutable storage verification.
-    const fn externally_authenticated(&self) -> bool {
+    /// Returns `true` when index pages are authenticated externally (such as
+    /// through Linux `fs-verity`) rather than via per-page SHA-256 digests.
+    #[must_use]
+    pub const fn externally_authenticated(&self) -> bool {
         matches!(self.integrity, IndexPageIntegrity::ExternallyAuthenticated)
     }
 
@@ -682,6 +685,34 @@ impl SettledShieldedSegmentIndex {
             SettledShieldedSegmentError::InvalidFormat("short block hash bytes".to_owned())
         })?;
         decode_wire_hash(wire, "row.block_hash")
+    }
+
+    /// Decodes `height`'s authenticated [`BlockHash`] from a previously verified
+    /// index slice covering `height`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] if `verified` belongs to a
+    /// different segment, `height` is out of range, its row failed validation,
+    /// `verified` does not cover `height`, or the stored hash is non-canonical.
+    pub fn decode_block_hash_from_verified_slice(
+        &self,
+        height: BlockHeight,
+        verified: VerifiedShieldedIndexSlice<'_>,
+    ) -> Result<BlockHash, SettledShieldedSegmentError> {
+        if verified.segment_sha256 != self.identity.sha256 {
+            return Err(SettledShieldedSegmentError::InvalidFormat(
+                "verified shielded index slice belongs to a different segment".to_owned(),
+            ));
+        }
+        let range = self.resolve_index_range(BlockHeightRange::inclusive(height, height))?;
+        let row_idx = range.start;
+        if self.rows[row_idx].validation_state() == VALIDATION_INVALID {
+            return Err(SettledShieldedSegmentError::PayloadIntegrity(
+                "shielded segment frame previously failed validation".to_owned(),
+            ));
+        }
+        decode_wire_hash(&verified.block_hash_wire(row_idx)?, "row.block_hash")
     }
 
     /// Authenticates raw index bytes covering full `64`-row pages (when

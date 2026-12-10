@@ -15,7 +15,8 @@ use crate::{
         synthesize_empty_nullifier_payload,
     },
     settled_supplement_segment::{
-        CompactBlockSpliceSelection, SupplementSpliceRequest, splice_compact_block_wire,
+        CompactBlockSpliceSelection, SupplementSplicePlan, SupplementSpliceRequest,
+        splice_compact_block_wire,
     },
 };
 
@@ -168,17 +169,16 @@ fn read_settled_unary_compact_block(
         None
     };
     let has_tag1 = if let Some(sup) = &sup_reader {
-        if sup
-            .has_wide_fee_at(height)
-            .map_err(map_supplement_read_error)?
-        {
+        let (has_wide_fee, has_transparent) = sup
+            .unary_splice_flags_at(height)
+            .map_err(map_supplement_read_error)?;
+        if has_wide_fee {
             return Err(CanonicalStoreError::ArtifactCorrupt {
                 family: ArtifactFamily::CompactBlock,
                 reason: "supplement compact transaction fee exceeds u32".to_owned(),
             });
         }
-        sup.has_transparent_at(height)
-            .map_err(map_supplement_read_error)?
+        has_transparent
     } else {
         false
     };
@@ -401,14 +401,14 @@ fn read_settled_segment_step(
     if let Some(prev) = acc.last_link {
         verify_step_linkage(params.request.order, prev, step_first)?;
     }
-    let sup_reader =
+    let sup_plan =
         if params.request.include_transparent && !params.request.selection.nullifiers_only {
             open_needed_supplement_for_span(ctx, entry, &bounded)?
         } else {
             None
         };
-    if let Some(sup) = sup_reader {
-        emit_settled_spliced_step(&reader, &sup, &bounded, params, acc)?;
+    if let Some(resolved_sup) = sup_plan {
+        emit_settled_spliced_step(&reader, &resolved_sup, &bounded, params, acc)?;
     } else {
         emit_settled_shielded_step(&reader, &bounded, params, acc)?;
     }
@@ -425,15 +425,20 @@ fn read_settled_segment_step(
     Ok(completed_sub_range)
 }
 
+struct ResolvedSupplementSplice {
+    reader: std::sync::Arc<crate::SettledSupplementSegmentReader>,
+    plan: SupplementSplicePlan,
+}
+
 fn open_needed_supplement_for_span(
     ctx: SegmentStoreContext<'_>,
     entry: &SettledSegmentIndexEntry,
     bounded: &BoundedShieldedRangePlan,
-) -> Result<Option<std::sync::Arc<crate::SettledSupplementSegmentReader>>, CanonicalStoreError> {
-    let Some(sup) = open_supplement_segment_reader(ctx, entry)? else {
+) -> Result<Option<ResolvedSupplementSplice>, CanonicalStoreError> {
+    let Some(reader) = open_supplement_segment_reader(ctx, entry)? else {
         return Ok(None);
     };
-    let splice_plan = sup
+    let plan = reader
         .index()
         .plan_splice_range(
             bounded.lowest_height,
@@ -441,7 +446,9 @@ fn open_needed_supplement_for_span(
             CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
         )
         .map_err(map_supplement_read_error)?;
-    Ok(splice_plan.needs_any_chunk().then_some(sup))
+    Ok(plan
+        .needs_any_chunk()
+        .then_some(ResolvedSupplementSplice { reader, plan }))
 }
 
 fn emit_settled_shielded_step(
@@ -478,7 +485,7 @@ fn emit_settled_shielded_step(
 
 fn emit_settled_spliced_step(
     reader: &crate::SettledShieldedSegmentReader,
-    sup: &crate::SettledSupplementSegmentReader,
+    resolved_sup: &ResolvedSupplementSplice,
     bounded: &BoundedShieldedRangePlan,
     params: SegmentStepParams<'_>,
     acc: &mut RangeAccumulator<'_>,
@@ -491,8 +498,10 @@ fn emit_settled_spliced_step(
     let shielded_blocks = reader
         .read_bounded_projected_blocks_for_plan(bounded, asc_execution, &mut acc.scratch)
         .map_err(map_shielded_read_error)?;
-    let completed = sup
-        .splice_encoded_range_into(
+    let completed = resolved_sup
+        .reader
+        .splice_encoded_range_with_plan_into(
+            &resolved_sup.plan,
             SupplementSpliceRequest {
                 start_height: bounded.lowest_height,
                 selection: CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
@@ -517,20 +526,11 @@ fn read_segment_boundary_links(
     bounded: &BoundedShieldedRangePlan,
     order: HeightOrder,
 ) -> Result<(EncodedCompactBlockLink, EncodedCompactBlockLink), CanonicalStoreError> {
-    let low_link = link_from_pair(
-        reader
-            .block_link_at(bounded.lowest_height)
-            .map_err(map_shielded_read_error)?,
-    );
-    let high_link = if bounded.highest_height == bounded.lowest_height {
-        low_link
-    } else {
-        link_from_pair(
-            reader
-                .block_link_at(bounded.highest_height)
-                .map_err(map_shielded_read_error)?,
-        )
-    };
+    let (low_pair, high_pair) = reader
+        .block_link_pair(bounded.lowest_height, bounded.highest_height)
+        .map_err(map_shielded_read_error)?;
+    let low_link = link_from_pair(low_pair);
+    let high_link = link_from_pair(high_pair);
     Ok(match order {
         HeightOrder::Ascending => (low_link, high_link),
         HeightOrder::Descending => (high_link, low_link),

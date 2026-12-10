@@ -610,6 +610,21 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(self.index.as_portable().has_wide_fee_at(row_idx))
     }
 
+    /// Returns `(has_wide_fee, has_transparent)` for `height` with a single
+    /// row-index lookup and invalid-state check.
+    pub(crate) fn unary_splice_flags_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<(bool, bool), SettledSupplementSegmentError> {
+        let row_idx = self.index.row_index_for(height)?;
+        self.index.ensure_row_not_invalid(row_idx)?;
+        let portable = self.index.as_portable();
+        Ok((
+            portable.has_wide_fee_at(row_idx),
+            portable.has_transparent_at(row_idx),
+        ))
+    }
+
     /// Reads and verifies the full decoded supplement record for `height`.
     ///
     /// # Errors
@@ -922,6 +937,27 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         self.splice_payloads_into(request, &payloads, &mut emit)
     }
 
+    pub(crate) fn splice_encoded_range_with_plan_into(
+        &self,
+        plan: &SupplementSplicePlan,
+        request: SupplementSpliceRequest<'_>,
+        shielded_blocks: &[EncodedBlock],
+        mut emit: impl FnMut(EncodedBlock) -> Result<(), SettledSupplementSegmentError>,
+    ) -> Result<bool, SettledSupplementSegmentError> {
+        if request
+            .cancel
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Ok(false);
+        }
+        if shielded_blocks.is_empty() {
+            return Ok(true);
+        }
+        let payloads: Vec<bytes::Bytes> =
+            shielded_blocks.iter().map(EncodedBlock::payload).collect();
+        self.splice_payloads_with_plan_into(plan, request, &payloads, &mut emit)
+    }
+
     fn splice_payloads_into<P: AsRef<[u8]>>(
         &self,
         request: SupplementSpliceRequest<'_>,
@@ -933,6 +969,19 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         let plan =
             self.index
                 .plan_splice_range(request.start_height, end_height, request.selection)?;
+        self.splice_payloads_with_plan_into(&plan, request, shielded_payloads, emit)
+    }
+
+    fn splice_payloads_with_plan_into<P: AsRef<[u8]>>(
+        &self,
+        plan: &SupplementSplicePlan,
+        request: SupplementSpliceRequest<'_>,
+        shielded_payloads: &[P],
+        emit: &mut impl FnMut(EncodedBlock) -> Result<(), SettledSupplementSegmentError>,
+    ) -> Result<bool, SettledSupplementSegmentError> {
+        for row_idx in plan.first_row()..=plan.last_row() {
+            self.index.ensure_row_not_invalid(row_idx)?;
+        }
         let row_range = plan.row_index_range();
         let raw_row_index = read_range_or_latch(&self.source, row_range, || {
             mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
@@ -946,7 +995,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         let mut scratch = SpliceScratch::default();
         let mut ctx = OrderedSpliceContext {
             verified_rows,
-            plan: &plan,
+            plan,
             shielded_payloads,
             selection: request.selection,
             order: request.order,

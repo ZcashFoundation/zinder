@@ -4,7 +4,7 @@
 //! grouped single-decompression raw-tx reads, live-tail conversion, consensus
 //! tail-slicing, and segment manifest sync.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 
 use rust_rocksdb::{BoundColumnFamily, DB, DBPinnableSlice, Direction, IteratorMode, ReadOptions};
 use zinder_core::{
@@ -77,16 +77,16 @@ pub(in crate::canonical_store) fn find_sealed_segment_in_slice(
 }
 
 /// Resolves the settled segment covering `height`, preferring the in-memory `O(log N)`
-/// index when supplied by an open store handle.
-pub(in crate::canonical_store) fn resolve_settled_segment_for_height(
+/// index when supplied by an open store handle without cloning the entry.
+pub(in crate::canonical_store) fn resolve_settled_segment_for_height<'a>(
     db: &DB,
-    sealed_segments: Option<&[SettledSegmentIndexEntry]>,
+    sealed_segments: Option<&'a [SettledSegmentIndexEntry]>,
     height: BlockHeight,
-) -> Result<Option<SettledSegmentIndexEntry>, CanonicalStoreError> {
+) -> Result<Option<Cow<'a, SettledSegmentIndexEntry>>, CanonicalStoreError> {
     if let Some(entries) = sealed_segments {
-        return Ok(find_sealed_segment_in_slice(entries, height).cloned());
+        return Ok(find_sealed_segment_in_slice(entries, height).map(Cow::Borrowed));
     }
-    find_settled_segment_for_height(db, height)
+    Ok(find_settled_segment_for_height(db, height)?.map(Cow::Owned))
 }
 
 /// Reads and validates every [`SettledSegmentIndexEntry`] from `settled_segment_index`.
@@ -1134,7 +1134,7 @@ pub(in crate::canonical_store) fn populate_raw_transaction_blobs_batch(
         if let Some(entry) =
             resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)?
         {
-            settled_entries.push(entry);
+            settled_entries.push(entry.into_owned());
             settled_groups
                 .entry(height)
                 .or_default()
