@@ -4,13 +4,15 @@
 )]
 
 use eyre::{Result, eyre};
+use zebra_chain::amount::Amount;
 use zebra_chain::parameters::Network as ZebraNetwork;
-use zebra_chain::serialization::ZcashDeserializeInto;
-use zebra_chain::transparent::Address as ZebraTransparentAddress;
-use zinder_core::{BlockHeight, Network, TransactionId, TransparentOutPoint};
+use zebra_chain::transparent::{
+    Address as ZebraTransparentAddress, Output as ZebraTransparentOutput, Script as ZebraScript,
+};
+use zinder_core::{BlockHeight, Network, TransparentOutPoint};
 use zinder_source::{
     NodeSource, TransparentAddressLookup, TransparentAddressRowLimit, TransparentReceiver,
-    ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+    ZebraJsonRpcSource, ZebraJsonRpcSourceOptions, decode::decode_block,
 };
 use zinder_testkit::live::{LiveTestEnv, init, require_live_for};
 
@@ -86,30 +88,34 @@ async fn find_transparent_coinbase_output(
     source: &ZebraJsonRpcSource,
 ) -> Result<MinedCoinbaseOutput> {
     let tip_height = NodeSource::tip_id(source).await?.height.value();
+    let activations = source.fetch_network_upgrade_activations().await?;
     let address_network = ZebraNetwork::new_default_testnet();
     for height in (1..=tip_height).rev().take(COINBASE_SEARCH_DEPTH) {
         let block_height = BlockHeight::new(height);
-        let block: zebra_chain::block::Block = source
-            .fetch_block_at(block_height)
-            .await?
-            .raw_block_bytes
-            .as_slice()
-            .zcash_deserialize_into()
+        let block = decode_block(&source.fetch_block_at(block_height).await?.raw_block_bytes)
             .map_err(|error| eyre!("block {height} does not parse: {error}"))?;
         let coinbase = block
-            .transactions
+            .transactions()
             .first()
+            .filter(|transaction| transaction.is_coinbase())
             .ok_or_else(|| eyre!("block {height} has no coinbase"))?;
-        let transaction_id = TransactionId::from_bytes(coinbase.hash().0);
-        for (output_index, output) in (0_u32..).zip(coinbase.outputs()) {
-            let value_zat = u64::from(output.value());
-            if let Some(address) = output.address(&address_network)
-                && value_zat > 0
+        let transaction_id = coinbase.transaction_id();
+        let fact_set = coinbase
+            .public_fact_set(Some(block_height), &activations)
+            .map_err(|error| eyre!("block {height} coinbase facts failed: {error}"))?;
+        for output in &fact_set.transparent_outputs {
+            let Some(script_pub_key) = output.lock.script_pub_key() else {
+                continue;
+            };
+            let zebra_output =
+                ZebraTransparentOutput::new(Amount::zero(), ZebraScript::new(script_pub_key));
+            if let Some(address) = zebra_output.address(&address_network)
+                && output.value_zat > 0
             {
                 return Ok(MinedCoinbaseOutput {
                     address,
-                    outpoint: TransparentOutPoint::new(transaction_id, output_index),
-                    value_zat,
+                    outpoint: TransparentOutPoint::new(transaction_id, output.output_index),
+                    value_zat: output.value_zat,
                     block_height,
                 });
             }

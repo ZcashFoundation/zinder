@@ -98,6 +98,7 @@ fn assert_parse_matches_zebra(raw_block_bytes: &[u8]) -> Result<bool, Box<dyn Er
     match (expected, parsed) {
         (ZebraBlockParse::Complete(expected), Ok(decoded)) => {
             assert_eq!(expected.zcash_serialize_to_vec()?, raw_block_bytes);
+            assert_eq!(decoded.serialize_to_vec()?, raw_block_bytes);
             assert_transaction_ranges(&decoded, &expected, raw_block_bytes)?;
             Ok(true)
         }

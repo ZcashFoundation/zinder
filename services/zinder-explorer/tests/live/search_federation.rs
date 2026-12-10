@@ -10,8 +10,6 @@
 
 use eyre::{Result, eyre};
 use tonic::Request;
-use zebra_chain::block::Block as ZebraBlock;
-use zebra_chain::serialization::ZcashDeserializeInto as _;
 use zinder_core::wire::{
     encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
 };
@@ -22,7 +20,10 @@ use zinder_proto::v1::explorer::{
     NotPubliclyIndexableReason, SearchRequest, SearchResponse,
     explorer_query_server::ExplorerQuery as ExplorerQueryService, search_candidate,
 };
-use zinder_source::{NodeSource as _, SourceBlock, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
+use zinder_source::{
+    NodeSource as _, SourceBlock, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+    decode::decode_block,
+};
 use zinder_testkit::live::{LiveTestEnv, init, require_live_for};
 
 use crate::common::{LiveWalletEndpoint, serve_live_wallet_endpoint};
@@ -345,14 +346,16 @@ async fn sample_block_at(env: &LiveTestEnv, height: BlockHeight) -> Result<Sampl
 }
 
 fn sample_tip(block: &SourceBlock) -> Result<SampleBlock> {
-    let parsed: ZebraBlock = block.raw_block_bytes.as_slice().zcash_deserialize_into()?;
+    let parsed = decode_block(&block.raw_block_bytes)
+        .map_err(|error| eyre!("block decode failed at {}: {error}", block.height.value()))?;
     let coinbase = parsed
-        .transactions
+        .transactions()
         .first()
+        .filter(|transaction| transaction.is_coinbase())
         .ok_or_else(|| eyre!("tip block has no coinbase transaction"))?;
     Ok(SampleBlock {
         block_height: block.height,
         block_hash: block.hash,
-        coinbase_transaction_id: TransactionId::from_bytes(coinbase.hash().0),
+        coinbase_transaction_id: coinbase.transaction_id(),
     })
 }

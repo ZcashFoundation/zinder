@@ -206,6 +206,14 @@ pub(super) fn read_transaction(
     Ok(Arc::new(Nu8Transaction(transaction)))
 }
 
+/// Serializes a decoded NU8 transaction back to Zcash wire bytes.
+pub(super) fn write_transaction(
+    transaction: &Nu8Transaction,
+    writer: impl std::io::Write,
+) -> std::io::Result<()> {
+    transaction.inner().write(writer)
+}
+
 /// Reads and validates a version 7 transaction, classifying typed validation
 /// errors into `DecodeError`.
 fn read_v7_transaction(

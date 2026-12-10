@@ -46,6 +46,12 @@ fn decoded_fixture_chain() -> Result<Vec<DecodedFixtureTransaction>, Box<dyn Err
             .raw_block_bytes(height)
             .ok_or_else(|| format!("fixture has no block at height {}", height.value()))?;
         let block = decode_block(raw_block)?;
+        assert_eq!(
+            block.serialize_to_vec()?,
+            raw_block,
+            "block at height {} must re-serialize byte-for-byte",
+            height.value()
+        );
         let oracles = fixture.oracles(height);
         assert_eq!(
             block.transactions().len(),
