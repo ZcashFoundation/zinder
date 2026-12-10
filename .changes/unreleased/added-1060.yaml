@@ -1,7 +1,10 @@
 kind: added
-body: The experimental NU8 preview decodes ZIP 248 version 7 transactions (group ID 0x8787A320), post-quantum transparent components, and ZIP 233 NSM value pool deltas using the published librustzcash pre-releases. Build a dedicated fork store for this preview.
+body: |-
+  The experimental NU8 preview decodes ZIP 248 version 7 transactions (group ID 0x8787A320), post-quantum transparent components, and ZIP 233 NSM value pool deltas using the published librustzcash pre-releases. Canonical schema 4 for RocksDB and PostgreSQL adopts replay format version 3 and facts digest version 3 to persist and authenticate version 7 ZIP 233 NSM removal amounts (`zip233_amount_zat`), and Explorer `value_pool_flow_history` schema 2 excludes NSM removals from deshielding transparent flows.
+
+  Build fresh canonical, wallet, and Explorer materialized-view stores in clean paths. Keep the matching previous stores or a matching backup for rollback.
 time: 2026-12-08T22:15:26.410989597Z
 custom:
     Bump: minor
     PR: "1060"
-    Upgrade: compatible
+    Upgrade: canonical-layout

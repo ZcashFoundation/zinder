@@ -1,4 +1,4 @@
-//! PostgreSQL canonical schema definition (`postgres-canonical-v3`) and least-privilege setup.
+//! PostgreSQL canonical schema definition (`postgres-canonical-v4`) and least-privilege setup.
 
 use tokio_postgres::types::Type;
 
@@ -6,7 +6,7 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 3;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 4;
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -46,7 +46,7 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all `postgres-canonical-v3` tables exist or creates them when absent.
+/// Verifies all `postgres-canonical-v4` tables exist or creates them when absent.
 ///
 /// Pre-provisioned least-privilege schemas owned by a separate role (where the
 /// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.

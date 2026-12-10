@@ -9260,7 +9260,7 @@ fn cipherscan_linkability_source(
             "Transaction-intrinsic value-pool balances are unavailable.",
         ));
     };
-    let net_zat = balances
+    let shielded_net_zat = balances
         .sprout_zat
         .checked_add(balances.sapling_zat)
         .and_then(|total| total.checked_add(balances.orchard_zat))
@@ -9268,7 +9268,7 @@ fn cipherscan_linkability_source(
         .ok_or(CipherscanRestError::InvalidUpstreamField(
             "transaction_detail.intrinsic_value_balances",
         ))?;
-    if net_zat == 0 {
+    if shielded_net_zat == 0 {
         return Ok(CipherscanLinkabilitySource::NoFlow);
     }
     let mined = mined_location(detail.location.as_ref()).ok_or(
@@ -9289,6 +9289,16 @@ fn cipherscan_linkability_source(
                 "transaction_detail.location.mined.chain_context",
             ))?;
     validate_transaction_detail_outputs(facts, detail)?;
+    let Some(net_zat) =
+        cipherscan_linkability_transparent_net_zat(facts, counts, detail, shielded_net_zat)?
+    else {
+        return Ok(CipherscanLinkabilitySource::Unavailable(
+            "Version 7 deshielding flow requires resolved input values and paid fee to exclude ZIP 233 NSM removals.",
+        ));
+    };
+    if net_zat == 0 {
+        return Ok(CipherscanLinkabilitySource::NoFlow);
+    }
     let direction = if net_zat < 0 {
         ValuePoolFlowDirection::Shield
     } else {
@@ -9307,6 +9317,48 @@ fn cipherscan_linkability_source(
             omits_post_quantum_inputs: linkability_omits_post_quantum_inputs(direction, detail),
         },
     ))
+}
+
+fn cipherscan_linkability_transparent_net_zat(
+    facts: &explorer::TransactionPublicFacts,
+    counts: &explorer::TransactionComponentCounts,
+    detail: &explorer::TransactionDetailResponse,
+    shielded_net_zat: i64,
+) -> Result<Option<i64>, CipherscanRestError> {
+    let is_v7 = facts
+        .version
+        .as_ref()
+        .is_some_and(|version| version.kind == explorer::TransactionVersionKind::V7 as i32);
+    if shielded_net_zat <= 0 || !is_v7 {
+        return Ok(Some(shielded_net_zat));
+    }
+    let expected_inputs = usize::try_from(counts.transparent_input_count).ok();
+    let listed_inputs = detail.transparent_inputs.len() + detail.post_quantum_inputs.len();
+    if expected_inputs != Some(listed_inputs) {
+        return Ok(None);
+    }
+    let totals = cipherscan_transaction_detail_totals(detail, None);
+    let (Some(input_zat), Some(output_zat), Some(paid_fee_zat)) =
+        (totals.input, totals.output, detail.paid_fee_zat)
+    else {
+        return Ok(None);
+    };
+    let zip233_signed = i128::from(input_zat) + i128::from(shielded_net_zat)
+        - i128::from(output_zat)
+        - i128::from(paid_fee_zat);
+    if zip233_signed < 0 {
+        return Err(CipherscanRestError::InvalidUpstreamField(
+            "transaction_detail.intrinsic_value_balances",
+        ));
+    }
+    let remaining = i128::from(shielded_net_zat) - zip233_signed;
+    if remaining <= 0 {
+        return Ok(Some(0));
+    }
+    let net_zat = i64::try_from(remaining).map_err(|_| {
+        CipherscanRestError::InvalidUpstreamField("transaction_detail.intrinsic_value_balances")
+    })?;
+    Ok(Some(net_zat))
 }
 
 fn cipherscan_linkability_pool(
@@ -21379,6 +21431,90 @@ mod tests {
         assert_eq!(candidates[0].ambiguity_score, 0);
         assert_eq!(candidates[0].time_delta_seconds, 600);
         assert_eq!(cipherscan_linkability_time_delta(600), "10 minutes after");
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_linkability_source_excludes_v7_zip233_nsm_from_deshield()
+    -> Result<(), CipherscanRestError> {
+        let base_detail = |ironwood_zat: i64, output_zat: u64, paid_fee_zat: Option<u64>| {
+            explorer::TransactionDetailResponse {
+                facts: Some(explorer::TransactionPublicFacts {
+                    transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
+                    version: Some(explorer::TransactionVersion {
+                        kind: explorer::TransactionVersionKind::V7 as i32,
+                        effective_version: 7,
+                        version_group_id: Some(0x8787_A320),
+                    }),
+                    counts: Some(explorer::TransactionComponentCounts {
+                        transparent_output_count: 1,
+                        ironwood_action_count: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                location: Some(wallet::TransactionLocation {
+                    location: Some(transaction_location::Location::Mined(
+                        wallet::MinedTransaction {
+                            location: Some(wallet::MinedBlockLocation {
+                                block_height: 133,
+                                ..Default::default()
+                            }),
+                            chain_context: Some(wallet::MinedTransactionChainContext {
+                                block_time: 1_700_000_133,
+                                ..Default::default()
+                            }),
+                            raw_transaction_bytes: None,
+                        },
+                    )),
+                }),
+                paid_fee_zat,
+                transparent_outputs: vec![explorer::TransparentOutput {
+                    output: Some(zinder_proto::v1::wallet::TransparentOutput {
+                        value_zat: output_zat,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                intrinsic_value_balances: Some(explorer::TransactionIntrinsicValueBalances {
+                    ironwood_zat,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        // Zero fee: 80,000 Ironwood -> 79,200 transparent + 800 NSM => Deshield 79,200.
+        let zero_fee = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &base_detail(80_000, 79_200, Some(0)),
+        )?;
+        assert!(matches!(
+            zero_fee,
+            CipherscanLinkabilitySource::Flow(flow)
+                if flow.direction == ValuePoolFlowDirection::Deshield && flow.amount_zat == 79_200
+        ));
+
+        // Nonzero fee: 80,000 Ironwood -> 78,200 transparent + 800 NSM + 1,000 fee => Deshield 79,200.
+        let nonzero_fee = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &base_detail(80_000, 78_200, Some(1_000)),
+        )?;
+        assert!(matches!(
+            nonzero_fee,
+            CipherscanLinkabilitySource::Flow(flow)
+                if flow.direction == ValuePoolFlowDirection::Deshield && flow.amount_zat == 79_200
+        ));
+
+        // Unresolved fee on v7 deshielding fails closed as Unavailable.
+        let missing_fee = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &base_detail(80_000, 79_200, None),
+        )?;
+        assert!(matches!(
+            missing_fee,
+            CipherscanLinkabilitySource::Unavailable(_)
+        ));
         Ok(())
     }
 

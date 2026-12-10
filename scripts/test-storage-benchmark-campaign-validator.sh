@@ -107,7 +107,8 @@ write_lifecycle_evidence() {
     --argjson wallet_schema "$wallet_schema" \
     --argjson projection_schema "$projection_schema" \
     --argjson value_encoding "$value_encoding" \
-    --argjson replay_format "$replay_format" '
+    --argjson replay_format "$replay_format" \
+    --argjson block_digest "$block_digest" '
     def canonical_budget: {
       block_cache_bytes: 536870912,
       max_wal_bytes: 268435456,
@@ -252,7 +253,7 @@ write_lifecycle_evidence() {
           subtree_root_count: 0,
           replay_format_version: $replay_format,
           sequence_digest: {
-            block_digest_version: 2,
+            block_digest_version: $block_digest,
             sequence_digest_version: 1,
             block_count: 205,
             sha256: ("e" * 64)
@@ -275,7 +276,7 @@ write_lifecycle_evidence() {
         source_tip: {height: 205, hash_hex: ("c" * 64)},
         source_event_sequence: 1,
         source_sequence_digest: {
-          block_digest_version: 2,
+          block_digest_version: $block_digest,
           sequence_digest_version: 1,
           block_count: 205,
           sha256: ("e" * 64)

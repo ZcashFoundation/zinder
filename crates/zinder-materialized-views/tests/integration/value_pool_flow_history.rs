@@ -489,3 +489,85 @@ fn fresh_replay_initializes_and_advances_live_tail_coverage() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn apply_excludes_zip233_nsm_from_deshield_flow_with_zero_and_nonzero_fees() -> TestResult {
+    let (_tempdir, store) = open_store()?;
+    let mut mixed_block = block(
+        133,
+        1_700_000_133,
+        &[
+            // Shielded withdrawal funding 79,200 zat transparent output + 800 zat NSM + 0 fee.
+            TransactionIntrinsicValueBalances::new(0, 0, 0, 80_000),
+            // Mixed shielded withdrawal funding 78,200 zat transparent output + 800 zat NSM + 1,000 zat fee.
+            TransactionIntrinsicValueBalances::new(0, 30_000, 0, 50_000),
+            // Shielded withdrawal fully absorbed by NSM (no transparent credit).
+            TransactionIntrinsicValueBalances::new(0, 0, 0, 800),
+            // Shielding transaction carrying NSM alongside transparent inputs.
+            TransactionIntrinsicValueBalances::new(0, 0, 0, -100_000),
+        ],
+    );
+    let specs = [
+        (0_u32, 1_u32, Some(0_u64), Some(800_u64)),
+        (0_u32, 1_u32, Some(1_000_u64), Some(800_u64)),
+        (1_u32, 1_u32, Some(0_u64), Some(800_u64)),
+        (1_u32, 0_u32, Some(1_000_u64), Some(800_u64)),
+    ];
+    for (tx, (t_in, t_out, explicit_fee, zip233_amount)) in
+        mixed_block.transactions.iter_mut().zip(specs)
+    {
+        tx.public_facts.version = TransactionVersion::V7;
+        tx.public_facts.counts.transparent_input_count = t_in;
+        tx.public_facts.counts.transparent_output_count = t_out;
+        tx.public_facts.explicit_fee_zat = explicit_fee;
+        tx.public_facts.zip233_amount_zat = zip233_amount;
+    }
+
+    // Paid fee derivation remains unchanged for both the zero-fee and nonzero-fee transactions.
+    assert_eq!(
+        zinder_core::transaction_fee_zat(
+            &mixed_block.transactions[0].public_facts,
+            Some(TransactionIntrinsicValueBalances::new(0, 0, 0, 80_000)),
+            std::iter::empty(),
+            [79_200],
+        )?,
+        Some(0)
+    );
+    assert_eq!(
+        zinder_core::transaction_fee_zat(
+            &mixed_block.transactions[1].public_facts,
+            Some(TransactionIntrinsicValueBalances::new(0, 30_000, 0, 50_000)),
+            std::iter::empty(),
+            [78_200],
+        )?,
+        Some(1_000)
+    );
+
+    apply(&store, &[mixed_block])?;
+
+    let stored = events(&store)?;
+    assert_eq!(stored.len(), 3);
+
+    // Events are ordered newest-first, descending by transaction index within the block.
+    assert_eq!(stored[0].transaction_index_in_block, 3);
+    assert_eq!(stored[0].direction()?, ValuePoolFlowDirection::Shield);
+    assert_eq!(stored[0].amount_zat()?, 100_000);
+    assert_eq!(stored[0].pool_balances.ironwood_zat, -100_000);
+    assert_eq!(stored[0].zip233_amount_zat, 800);
+
+    assert_eq!(stored[1].transaction_index_in_block, 1);
+    assert_eq!(stored[1].direction()?, ValuePoolFlowDirection::Deshield);
+    assert_eq!(stored[1].pool(), ValuePoolFlowPool::Mixed);
+    assert_eq!(stored[1].amount_zat()?, 79_200);
+    assert_eq!(stored[1].pool_balances.sapling_zat, 30_000);
+    assert_eq!(stored[1].pool_balances.ironwood_zat, 50_000);
+    assert_eq!(stored[1].zip233_amount_zat, 800);
+
+    assert_eq!(stored[2].transaction_index_in_block, 0);
+    assert_eq!(stored[2].direction()?, ValuePoolFlowDirection::Deshield);
+    assert_eq!(stored[2].pool(), ValuePoolFlowPool::Ironwood);
+    assert_eq!(stored[2].amount_zat()?, 79_200);
+    assert_eq!(stored[2].pool_balances.ironwood_zat, 80_000);
+    assert_eq!(stored[2].zip233_amount_zat, 800);
+    Ok(())
+}

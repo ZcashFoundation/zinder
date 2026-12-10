@@ -224,7 +224,7 @@ fn canonical_block_facts_digest_is_stable_and_content_sensitive() -> Result<(), 
     );
     assert_eq!(
         hex::encode(digest.as_bytes()),
-        "c681058ff3938140e310bd4a84c975092caa582fd995a8c15920c60be5d3ba8c"
+        "b7072061194ec3ab557d7072334c0412abc47eb53251a1a367712ab3559fc821"
     );
 
     let mut changed_facts = facts;
@@ -248,7 +248,7 @@ fn canonical_block_facts_digest_is_stable_and_content_sensitive() -> Result<(), 
     );
     assert_eq!(
         hex::encode(reference_sequence_digest.as_bytes()),
-        "7a20754829beddaadcfe799f7805ff9c307590608fcb07328cea50d42a15c069"
+        "9215244667542183611ed065f0e22c90081b7070ca81b68f3346975d6cf9cd42"
     );
 
     let mut repeated_builder = CanonicalBlockFactsSequenceDigestBuilder::new(
@@ -292,7 +292,7 @@ fn ironwood_canonical_block_facts_digest_matches_known_answer() -> Result<(), Bo
                 .digest(CanonicalBlockFactsDigestVersion::CURRENT)
                 .as_bytes()
         ),
-        "e74305892aaba0bc04669ee37a666647407bb7644ea6a22033ab4c4bf7b97ece"
+        "7e75eae060d031f4e3e91736325da5d2675477d04913326f58648c43f62ad63d"
     );
 
     Ok(())
@@ -362,43 +362,43 @@ fn historical_fixture_blocks_keep_known_facts_and_compact_block_bytes() -> Resul
         [
             (
                 1,
-                "c681058ff3938140e310bd4a84c975092caa582fd995a8c15920c60be5d3ba8c".to_owned(),
+                "b7072061194ec3ab557d7072334c0412abc47eb53251a1a367712ab3559fc821".to_owned(),
                 215,
                 "0bc6254121524d279308856f11d27f5e758b7786e405446108ef3004c262c740".to_owned(),
             ),
             (
                 603,
-                "e74305892aaba0bc04669ee37a666647407bb7644ea6a22033ab4c4bf7b97ece".to_owned(),
+                "7e75eae060d031f4e3e91736325da5d2675477d04913326f58648c43f62ad63d".to_owned(),
                 613,
                 "fa06b824eeed703ed33a0e277fc2a352f2cb3d2804a8ed19c7997f7f0afc73cb".to_owned(),
             ),
             (
                 1_842_432,
-                "79e080866a00151a13b8f6bf740c63a57d5ec0be066106b9b9784a5d2151a4aa".to_owned(),
+                "0e8ea072aaea165a065b493952612a8f746e2730b02a6062be732f93d697bffb".to_owned(),
                 2_282,
                 "6b45d365d02561d69a8ab566fd8c34dbf27d4d0247d20a8be6cd9a233ee35408".to_owned(),
             ),
             (
                 1_842_462,
-                "80dd9d3a54761f4975811dc2d2811ee7c1dc6fb18dcb70f5f3c28e641e1fd88e".to_owned(),
+                "2675afe6df01ce2aba12a642008ebec6ce56a7759ce4b419bb4c38a662d6ec81".to_owned(),
                 748,
                 "48abd79ee8d53c7b9101d919d9d7ea0aad40dca27d996b90a1acb1beac8f3fae".to_owned(),
             ),
             (
                 111,
-                "a8ee41b0ff3a560cc3c41b3ded10705eee69d478512e89aae626617754c1d6e0".to_owned(),
+                "ca2ff75a039e61512518a4fd8953829a855c53a96d8b27972d1034fddeff5c9c".to_owned(),
                 645,
                 "d3ce1093a06e9dc81e987b2ba96c97f4ba6708053747bb84baf337b18ea5f802".to_owned(),
             ),
             (
                 132,
-                "f018fdeac01586fdb21dd14dbb60561c37b5ea3b40cdbd234a58ebe0730a2912".to_owned(),
+                "2b94174816d05385a2a030fae360727c52fe4f41ae848fcdbf5ba8c4bbbfdd75".to_owned(),
                 883,
                 "886fbc3f112e5fd1a6da25bcf9e760884153e5aa329f20acd2c8f939fe68faa9".to_owned(),
             ),
             (
                 162,
-                "6625481d0ebb97dc762dd9b195b836be8b082a58ba077ab1623c14229fb94d0f".to_owned(),
+                "a2442aa6caaa1c616b7f25f221dee6bd1a7e7d005e3c4fb1b91e7e294add5900".to_owned(),
                 883,
                 "95d3954a2e03f65fe986d5260ebb5267fc87ceb03f2c5378d369fc7ebb108978".to_owned(),
             ),
@@ -478,7 +478,7 @@ fn mainnet_sprout_and_sapling_spend_blocks_keep_known_facts_and_compact_block_by
                 vec![-14_250_000],
                 0,
                 vec![],
-                "6afeba16f9ba8e0b162a0b0d648ec18f3986c186f9fd50e51dcd7b54e9057789".to_owned(),
+                "3e51f71abac9f21f437fcaa8b15b9db6b15b62321b15368a5e6a8a6bc31c6d89".to_owned(),
                 333,
                 "df6d949c85cd7df946da4d4b0bf4c49ca43e2b531b25593097717d5f276cffa2".to_owned(),
             ),
@@ -487,7 +487,7 @@ fn mainnet_sprout_and_sapling_spend_blocks_keep_known_facts_and_compact_block_by
                 vec![-165_594_882],
                 1,
                 vec![10_000],
-                "01f7da83c377b32355196f05c4fbcbe1ad4c16453f9510bef436f2454e3f1336".to_owned(),
+                "16bc7bf6c25e9a4d99e02abf94f205d3f9323ed785decea2cc6acb880fef3b79".to_owned(),
                 2_479,
                 "c4b5d8e8fb8ce495f2a04ead9659fb9708f577a25e7e8b65a8feabf26d8ab61c".to_owned(),
             ),

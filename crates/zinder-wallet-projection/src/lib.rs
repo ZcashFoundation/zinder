@@ -43,7 +43,7 @@ pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 5;
 pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 4;
 
 /// Canonical store schema admitted by this projection schema.
-pub const REQUIRED_CANONICAL_STORE_SCHEMA_VERSION: u16 = 3;
+pub const REQUIRED_CANONICAL_STORE_SCHEMA_VERSION: u16 = 4;
 
 /// Canonical replay format admitted by this projection schema: the format
 /// canonical writers record.
