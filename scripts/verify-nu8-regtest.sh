@@ -1295,11 +1295,11 @@ listing_definitions='
     value: (if length == 1 then .[0] else {listed: length} end)}) | from_entries;
 '
 
-# E7 (mined): the node reports a fee bundle for each non-coinbase version 7
-# transaction, and its fee equals the negated bundle delta at every mined fee
-# surface, within the range a compact surface can serve. Both compact surfaces
-# omit a transaction with no compact parts, such as one that only spends and
-# creates post-quantum coins.
+# E7 (mined): each non-coinbase version 7 transaction's fee equals the negated
+# fee bundle delta, or 0 when ZIP 248 elides a zero fee delta, at every mined
+# fee surface, within the range a compact surface can serve. Both compact
+# surfaces omit a transaction with no compact parts, such as one that only
+# spends and creates post-quantum coins.
 check_e7_mined() {
   local lines total
   total=$(jq -s '[.[] | select(.version == 7 and .index > 0)] | length * 4' "$work/v7-transactions.jsonl")
@@ -1310,8 +1310,8 @@ check_e7_mined() {
     "$fee_definitions$listing_definitions"'
     ([$native[].txs[]] | by_id(.txid_b64)) as $n | ([$lwd[].txs[]] | by_id(.txid_b64)) as $l | $reads[0] as $r
     | $txs[] | select(.version == 7 and .index > 0)
-    | (if .fee_delta == null then null else -.fee_delta end) as $fee | ($fee | compact_fee) as $compact_fee
-    | (if $fee == null then "\(.txid): the node reports no fee bundle for it" else empty end),
+    | (-(.fee_delta // 0)) as $fee | ($fee | compact_fee) as $compact_fee
+    | (if $fee < 0 then "\(.txid): the node reports a positive fee delta \(.fee_delta)" else empty end),
       (if $n[.txid_b64] == null then
          (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
        elif $n[.txid_b64].listed then
@@ -1553,10 +1553,11 @@ check_mempool_surfaces() {
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "pending version 7 fees" jq -rn "${inputs[@]}" --slurpfile mempool "$mempool" "$prelude"'
     | ($mempool[0][.txid].fee // null | if . == null then null else (. * 100000000 | round) end) as $fee
+    | (-(.fee_delta // 0)) as $mined_fee
     | ($fee | compact_fee) as $compact_fee
     | (if $fee == null then "\(.txid): node getrawmempool reports no fee"
-       elif .fee_delta == null then "\(.txid): node getrawmempool fee \($fee), but the mined copy has no fee bundle"
-       elif $fee != -.fee_delta then "\(.txid): node getrawmempool fee \($fee), mined fee bundle \(-.fee_delta)"
+       elif $mined_fee < 0 then "\(.txid): the mined copy reports a positive fee delta \(.fee_delta)"
+       elif $fee != $mined_fee then "\(.txid): node getrawmempool fee \($fee), mined fee \($mined_fee)"
        else empty end),
       (if $e[.txid].listed then "\(.txid): ExplorerQuery.MempoolActivity lists it \($e[.txid].listed) times"
        else ($e[.txid].paidFeeZat // null | zat) as $z | if $z != $fee then
@@ -2114,7 +2115,8 @@ check_displaced_blocks() {
 # E16: mined version 7 transactions carrying a ZIP 233 NSM delta (bundle
 # type 6, variant 0) are served with the node's raw bytes at their mined
 # location, decode as version 7 in Explorer, and keep paid_fee_zat equal to
-# the negated fee bundle delta rather than folding in the NSM delta.
+# the negated fee bundle delta (or 0 when ZIP 248 elides a zero fee delta)
+# rather than folding in the NSM delta.
 check_e16() {
   local count lines total_nsm
   count=$(jq -s '[.[] | select(.nsm_delta != null)] | length' "$work/v7-transactions.jsonl")
@@ -2128,7 +2130,7 @@ check_e16() {
     $reads[0] as $r
     | $txs[] | select(.nsm_delta != null)
     | ($r[.txid].native.location.mined // null) as $m | ($r[.txid].detail // null) as $d
-    | (if .fee_delta == null then null else -.fee_delta end) as $fee
+    | (-(.fee_delta // 0)) as $fee
     | (if $m == null then "\(.txid): WalletQuery.Transaction does not report it mined"
        elif $m.location.blockHeight != .height or $m.location.txIndexInBlock != .index then
          "\(.txid): WalletQuery.Transaction location \($m.location), node height \(.height) index \(.index)"
@@ -2142,7 +2144,7 @@ check_e16() {
        else empty end),
       (if $d != null and .index > 0 then
          (($d.paidFeeZat // null | zat) as $paid
-          | if $fee == null then "\(.txid): the node reports no fee bundle for it"
+          | if $fee < 0 then "\(.txid): the node reports a positive fee delta \(.fee_delta)"
             elif $paid != $fee then
               "\(.txid): ExplorerQuery.TransactionDetail paid_fee_zat \($paid), node fee \($fee) (nsm_delta \(.nsm_delta))"
             else empty end)

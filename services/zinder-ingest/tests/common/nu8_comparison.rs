@@ -79,8 +79,9 @@ impl NodeTransaction {
     }
 
     /// The fee a non-coinbase version 7 transaction states, which the node
-    /// reports as a negative fee bundle delta.
-    fn stated_fee_zat(&self) -> Result<Option<u64>> {
+    /// reports as a non-positive fee bundle delta or omits when zero per
+    /// ZIP 248.
+    fn stated_fee_zat(&self) -> Result<u64> {
         let deltas = self
             .value_pool_deltas
             .iter()
@@ -88,12 +89,19 @@ impl NodeTransaction {
             .map(|delta| delta.value_zat)
             .collect::<Vec<_>>();
         match deltas.as_slice() {
-            [] => Ok(None),
-            [delta] => Ok(Some(u64::try_from(
-                delta
-                    .checked_neg()
-                    .ok_or_else(|| eyre!("fee delta overflows"))?,
-            )?)),
+            [] => Ok(0),
+            [delta] => {
+                ensure!(
+                    *delta <= 0,
+                    "{} reports positive ZIP 248 fee delta {delta}",
+                    self.txid
+                );
+                Ok(u64::try_from(
+                    delta
+                        .checked_neg()
+                        .ok_or_else(|| eyre!("fee delta overflows"))?,
+                )?)
+            }
             _ => Err(eyre!("{} reports {} fee bundles", self.txid, deltas.len())),
         }
     }
@@ -247,12 +255,7 @@ pub(crate) fn assert_stored_block_matches_node(
                 coverage.nsm_transactions += 1;
             }
             if index > 0 {
-                let node_fee = oracle.stated_fee_zat()?.ok_or_else(|| {
-                    eyre!(
-                        "the node reports no fee bundle for {}, a version 7 transaction that is not a coinbase",
-                        oracle.txid
-                    )
-                })?;
+                let node_fee = oracle.stated_fee_zat()?;
                 ensure_matches(
                     &public_facts.explicit_fee_zat,
                     &Some(node_fee),

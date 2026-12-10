@@ -579,7 +579,10 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
         }),
     );
     // Fields that only a version 7 transaction can carry are encoded only when
-    // present, so every earlier transaction keeps its digest.
+    // present, so earlier transactions keep the same per-transaction field
+    // encoding within one digest version. Because `tagged_reference_encoding`
+    // writes the digest version into field 1, bumping the digest version still
+    // changes every block's reference preimage and digest.
     if let Some(explicit_fee_zat) = explicit_fee_zat {
         fields.field(16, &explicit_fee_zat.to_le_bytes());
     }

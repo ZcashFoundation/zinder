@@ -970,14 +970,15 @@ struct ValuePoolDelta {
 /// `compactSize` count. Value pool deltas are a `compactSize` type, a
 /// `compactSize` variant, and an 8-byte little-endian signed integer each.
 ///
-/// This walks the layout without the Zakura packages, which only the decode
-/// module may use.
+/// This walks the layout without the NU8 librustzcash pre-release packages,
+/// which only the decode module may use.
 fn value_pool_deltas_and_effects_offset(
     transaction: &[u8],
 ) -> Result<(Vec<ValuePoolDelta>, usize)> {
     const VERSION_7_HEADER: [u8; 8] = [0x07, 0, 0, 0x80, 0x20, 0xA3, 0x87, 0x87];
     const HEADER_BYTES: usize = 16;
     const VALUE_POOL_DELTA_BYTES: usize = 8;
+    const MIN_VALUE_POOL_DELTA_ENTRY_BYTES: usize = 1 + 1 + VALUE_POOL_DELTA_BYTES;
     if !transaction.starts_with(&VERSION_7_HEADER) {
         return Err(eyre!(
             "the fixture transaction lacks the ZIP 248 version 7 header"
@@ -985,6 +986,12 @@ fn value_pool_deltas_and_effects_offset(
     }
     let mut position = HEADER_BYTES;
     let delta_count = usize::try_from(compact_size_at(transaction, &mut position)?)?;
+    let remaining_bytes = transaction.len().saturating_sub(position);
+    if delta_count > remaining_bytes / MIN_VALUE_POOL_DELTA_ENTRY_BYTES {
+        return Err(eyre!(
+            "value pool delta count {delta_count} exceeds remaining transaction bytes"
+        ));
+    }
     let mut deltas = Vec::with_capacity(delta_count);
     for _ in 0..delta_count {
         let bundle_type = compact_size_at(transaction, &mut position)?;

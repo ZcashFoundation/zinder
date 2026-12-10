@@ -142,6 +142,9 @@ validate_postgres_report() {
     and .storage_candidate.topology == "postgres"
     and .fixture.contract_identity == "canonical-fixture"
     and .fixture.fixture_format_version == 1
+    and .fixture.canonical_block_facts_digest_evidence.block_digest_version == 3
+    and .fixture.canonical_block_facts_digest_evidence.sequence_digest_version == 1
+    and .fixture.canonical_block_facts_digest_evidence.block_count == .fixture.block_count
     and (.fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256 | lowercase_sha256)
     and .server_settings.fsync == true
     and .server_settings.full_page_writes == true

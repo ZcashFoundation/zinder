@@ -77,6 +77,12 @@ check_lifecycle_pin wallet_value_encoding_version "$value_encoding"
 check_lifecycle_pin replay_format_version "$replay_format"
 check_lifecycle_pin block_digest_version "$block_digest"
 
+postgres_block_digest_pin="$(sed -nE \
+  -e 's/^[[:space:]]+and [.]fixture[.]canonical_block_facts_digest_evidence[.]block_digest_version == ([0-9]+)[[:space:]]*$/\1/p' \
+  "$validator")"
+[[ "$postgres_block_digest_pin" == "$block_digest" ]] ||
+  fail "campaign validator pins postgres block_digest_version to ${postgres_block_digest_pin:-<missing>}, producer requires $block_digest"
+
 mutate_json_artifact() {
   local artifact_path="$1"
   local jq_filter="$2"
@@ -600,7 +606,7 @@ cat >"$postgres_valid_report" <<'JSON'
     "contract_identity": "canonical-fixture",
     "fixture_format_version": 1,
     "canonical_block_facts_digest_evidence": {
-      "block_digest_version": 2,
+      "block_digest_version": 3,
       "sequence_digest_version": 1,
       "block_count": 10,
       "sequence_digest_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
@@ -901,6 +907,10 @@ expect_postgres_rejected corrupt-digest '.validation.fixture_sequence_digest_mat
 expect_postgres_rejected altered-persisted-digest '.validation.persisted_sequence_digest_hex = "9999999999999999999999999999999999999999999999999999999999999999"'
 expect_postgres_rejected missing-persisted-digest 'del(.validation.persisted_sequence_digest_hex)'
 expect_postgres_rejected missing-fixture-digest 'del(.fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256)'
+expect_postgres_rejected retired-v2-block-digest '.fixture.canonical_block_facts_digest_evidence.block_digest_version = 2'
+expect_postgres_rejected missing-block-digest-version 'del(.fixture.canonical_block_facts_digest_evidence.block_digest_version)'
+expect_postgres_rejected unsupported-sequence-digest-version '.fixture.canonical_block_facts_digest_evidence.sequence_digest_version = 2'
+expect_postgres_rejected mismatched-digest-block-count '.fixture.canonical_block_facts_digest_evidence.block_count = 9'
 expect_postgres_rejected malformed-digest '.validation.persisted_sequence_digest_hex = "abcd" | .fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256 = "abcd"'
 expect_postgres_rejected uppercase-digest '.validation.persisted_sequence_digest_hex = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" | .fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"'
 expect_postgres_rejected bulk-build-seconds-mismatch '.timings.bulk_build_seconds = 5.0'
@@ -996,6 +1006,7 @@ jq "$timed_commits_jq"'
   | .fixture.from_height = 11
   | .fixture.to_height = 210
   | .fixture.block_count = 200
+  | .fixture.canonical_block_facts_digest_evidence.block_count = 200
   | .fixture.tip_hash_hex = ("7" * 64)
   | .validation.first_height = 1
   | .validation.tip_height = 210
@@ -1078,7 +1089,7 @@ expect_attach_rejected phase-heights-disagree-with-samples '.tip_follow.unconten
 expect_attach_rejected split-with-uncontended-copy '.attached_build.uncontended_copy_attach_seconds = 1.0'
 expect_attach_rejected split-with-copies-checkpoint '.attached_build.checkpoint_between_copies_seconds = 0.5'
 expect_attach_rejected unknown-phase-layout '.configuration.tip_phase_layout = "interleaved"'
-expect_attach_rejected tip-fixture-gap '.fixture.from_height = 12 | .fixture.block_count = 199 | .configuration.tip_follow_block_count = 199 | .configuration.total_block_count = 199'
+expect_attach_rejected tip-fixture-gap '.fixture.from_height = 12 | .fixture.block_count = 199 | .fixture.canonical_block_facts_digest_evidence.block_count = 199 | .configuration.tip_follow_block_count = 199 | .configuration.total_block_count = 199'
 expect_attach_rejected rebuilt-prefix '.configuration.bulk_block_count = 1 | .configuration.tip_follow_block_count = 199'
 expect_attach_rejected validation-from-tip-fixture '.validation.first_height = 11'
 expect_attach_rejected attach-with-build-baseline '.baseline_reports.rocksdb_build_report_sha256 = ("a" * 64)'

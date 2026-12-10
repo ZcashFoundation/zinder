@@ -90,29 +90,60 @@ fn compare_v7_block(
     Ok(coverage)
 }
 
-/// A version 7 transaction that is not a coinbase states a fee, so a node
-/// answer without its fee bundle fails the comparison, even when the stored
-/// transaction has no fee either.
+/// Validates an elided zero fee delta on a non-coinbase version 7 transaction.
+///
+/// ZIP 248 elides zero deltas, so a non-coinbase version 7 transaction without
+/// a type 5 fee delta has a stated fee of zero. A stored transaction must
+/// match `Some(0)`, while a missing stored fee, a nonzero fee, a positive fee
+/// delta, or duplicate fee bundles fail the comparison.
 #[test]
-fn a_version_7_transaction_without_a_node_fee_bundle_fails() -> Result<()> {
+fn a_version_7_transaction_with_elided_zero_fee_delta_compares_as_zero() -> Result<()> {
     compare_v7_block(
         Some(1_000),
         None,
         &json!([{"bundleType": 5, "bundleVariant": 0, "valueZat": -1_000}]),
     )?;
+    // Zero-fee non-coinbase v7 transaction without NSM.
+    compare_v7_block(Some(0), None, &json!([]))?;
     ensure!(
         compare_v7_block(None, None, &json!([])).is_err(),
-        "a version 7 transaction matched a node answer without a fee bundle"
+        "a missing stored fee matched an elided zero fee delta"
+    );
+    ensure!(
+        compare_v7_block(Some(1_000), None, &json!([])).is_err(),
+        "a nonzero stored fee matched an elided zero fee delta"
+    );
+    ensure!(
+        compare_v7_block(
+            Some(0),
+            None,
+            &json!([{"bundleType": 5, "bundleVariant": 0, "valueZat": 1_000}]),
+        )
+        .is_err(),
+        "a positive non-coinbase fee delta matched"
+    );
+    ensure!(
+        compare_v7_block(
+            Some(1_000),
+            None,
+            &json!([
+                {"bundleType": 5, "bundleVariant": 0, "valueZat": -400},
+                {"bundleType": 5, "bundleVariant": 0, "valueZat": -600},
+            ]),
+        )
+        .is_err(),
+        "duplicate fee bundles matched"
     );
     Ok(())
 }
 
-/// Validates a version 7 transaction carrying a ZIP 233 NSM delta.
+/// Validates a version 7 transaction carrying a ZIP 233 NSM delta, both with a
+/// nonzero fee bundle and with a zero fee (elided type 5 delta).
 ///
 /// The bundle type 6, variant 0 delta is validated separately from the fee
 /// bundle (bundle type 5, variant 0), compared against `zip233_amount_zat`,
 /// rejects positive or duplicate NSM deltas, and keeps `explicit_fee_zat`
-/// equal to the negated fee delta alone.
+/// equal to the negated fee delta alone (or zero when elided).
 #[test]
 fn a_version_7_transaction_with_a_node_nsm_bundle_is_validated() -> Result<()> {
     let valid_deltas = json!([
@@ -121,6 +152,21 @@ fn a_version_7_transaction_with_a_node_nsm_bundle_is_validated() -> Result<()> {
     ]);
     let coverage = compare_v7_block(Some(10_000), Some(500_000), &valid_deltas)?;
     assert_eq!(coverage.nsm_transactions(), 1);
+
+    // Zero-fee NSM transaction: type 5 delta is elided by ZIP 248.
+    let zero_fee_nsm_deltas = json!([
+        {"bundleType": 6, "bundleVariant": 0, "valueZat": -500_000},
+    ]);
+    let zero_fee_coverage = compare_v7_block(Some(0), Some(500_000), &zero_fee_nsm_deltas)?;
+    assert_eq!(zero_fee_coverage.nsm_transactions(), 1);
+    ensure!(
+        compare_v7_block(None, Some(500_000), &zero_fee_nsm_deltas).is_err(),
+        "a missing stored fee matched a zero-fee NSM transaction"
+    );
+    ensure!(
+        compare_v7_block(Some(500_000), Some(500_000), &zero_fee_nsm_deltas).is_err(),
+        "a fee that folded in the NSM delta matched a zero-fee NSM transaction"
+    );
 
     ensure!(
         compare_v7_block(Some(10_000), None, &valid_deltas).is_err(),
