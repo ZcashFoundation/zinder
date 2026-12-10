@@ -48,7 +48,18 @@ use super::{
 };
 
 /// A transaction the librustzcash NU8 pre-release library decoded.
-pub(super) type Nu8Transaction = Nu8LibraryTransaction;
+///
+/// Kept as an opaque newtype with a private field so no pre-release type
+/// leaves `decode::nu8`, even through a chain of private type aliases in
+/// sibling modules.
+#[derive(Debug)]
+pub(super) struct Nu8Transaction(Nu8LibraryTransaction);
+
+impl Nu8Transaction {
+    const fn inner(&self) -> &Nu8LibraryTransaction {
+        &self.0
+    }
+}
 
 /// Version group ID of a version 7 transaction.
 ///
@@ -137,7 +148,7 @@ pub(super) fn backend_for(bytes: &[u8]) -> Backend {
 /// Returns the fewest bytes a valid transaction of `transaction`'s version
 /// occupies, which bounds how many transactions a block's bytes can hold.
 pub(super) fn minimum_transaction_size(transaction: &Nu8Transaction) -> u64 {
-    match transaction.version() {
+    match transaction.inner().version() {
         Nu8TransactionVersion::V7 => MIN_V7_TRANSACTION_SIZE,
         Nu8TransactionVersion::Sprout(_)
         | Nu8TransactionVersion::V3
@@ -187,12 +198,12 @@ pub(super) fn read_transaction(
     }
     // The branch argument applies only to versions before 5, which the
     // selection rule never routes here.
-    let transaction = Nu8Transaction::read(reader.take(MAX_BLOCK_BYTES), Nu8BranchId::Nu8)
+    let transaction = Nu8LibraryTransaction::read(reader.take(MAX_BLOCK_BYTES), Nu8BranchId::Nu8)
         .map_err(|error| {
-            DecodeError::from_transaction_refusal(transaction_bytes, error.to_string())
-        })?;
+        DecodeError::from_transaction_refusal(transaction_bytes, error.to_string())
+    })?;
     check_legacy_transaction_rules(&transaction)?;
-    Ok(Arc::new(transaction))
+    Ok(Arc::new(Nu8Transaction(transaction)))
 }
 
 /// Reads and validates a version 7 transaction, classifying typed validation
@@ -211,7 +222,7 @@ fn read_v7_transaction(
     let transaction = parsed_bytes
         .validate_v7()
         .map_err(|error| v7_refusal(&parsed_bytes, &error))?;
-    Ok(Arc::new(transaction))
+    Ok(Arc::new(Nu8Transaction(transaction)))
 }
 
 /// Outer ZIP 248 framing fields needed to classify a refused v7 transaction
@@ -430,7 +441,7 @@ fn read_compact_size(cursor: &mut Cursor<&[u8]>) -> Option<u64> {
 ///
 /// Only a coinbase transaction may spend the null outpoint, and its input
 /// script must encode a block height.
-fn check_legacy_transaction_rules(transaction: &Nu8Transaction) -> Result<(), DecodeError> {
+fn check_legacy_transaction_rules(transaction: &Nu8LibraryTransaction) -> Result<(), DecodeError> {
     let Some(bundle) = transaction.transparent_bundle() else {
         return Ok(());
     };
@@ -567,18 +578,18 @@ fn validates_with_defined_post_quantum_outputs(parsed_bytes: &TransactionBytes) 
 }
 
 pub(super) fn transaction_id(transaction: &Nu8Transaction) -> TransactionId {
-    TransactionId::from_bytes(*transaction.txid().as_ref())
+    TransactionId::from_bytes(*transaction.inner().txid().as_ref())
 }
 
 pub(super) fn auth_digest(transaction: &Nu8Transaction) -> Option<AuthDigest> {
-    let digest = transaction.auth_commitment(&()).ok()?;
+    let digest = transaction.inner().auth_commitment(&()).ok()?;
     <[u8; 32]>::try_from(digest.as_bytes())
         .ok()
         .map(AuthDigest::from_bytes)
 }
 
 pub(super) fn version(transaction: &Nu8Transaction) -> TransactionVersion {
-    match transaction.version() {
+    match transaction.inner().version() {
         Nu8TransactionVersion::Sprout(1) => TransactionVersion::V1,
         Nu8TransactionVersion::Sprout(2) => TransactionVersion::V2,
         Nu8TransactionVersion::Sprout(effective_version) => TransactionVersion::Unsupported {
@@ -594,12 +605,13 @@ pub(super) fn version(transaction: &Nu8Transaction) -> TransactionVersion {
 }
 
 pub(super) fn is_coinbase(transaction: &Nu8Transaction) -> bool {
-    is_nu8_coinbase(transaction)
+    is_nu8_coinbase(transaction.inner())
 }
 
 pub(super) fn has_transparent_inputs(transaction: &Nu8Transaction) -> bool {
-    transaction.coinbase_bundle().is_some()
-        || transaction
+    let inner = transaction.inner();
+    inner.coinbase_bundle().is_some()
+        || inner
             .transparent_bundle()
             .is_some_and(|bundle| !bundle.vin().is_empty() || !bundle.pq_inputs().is_empty())
 }
@@ -611,10 +623,11 @@ pub(super) fn has_transparent_inputs(transaction: &Nu8Transaction) -> bool {
 /// Decoding refused a coinbase input script that encodes no height, so
 /// `None` means the transaction is not a coinbase transaction.
 pub(super) fn coinbase_height(transaction: &Nu8Transaction) -> Option<BlockHeight> {
-    if let Some(bundle) = transaction.coinbase_bundle() {
+    let inner = transaction.inner();
+    if let Some(bundle) = inner.coinbase_bundle() {
         return Some(BlockHeight::new(u32::from(bundle.block_height())));
     }
-    match legacy_coinbase_input(transaction).ok().flatten()? {
+    match legacy_coinbase_input(inner).ok().flatten()? {
         ZebraTransparentInput::Coinbase { height, .. } => Some(BlockHeight::new(height.0)),
         ZebraTransparentInput::PrevOut { .. } => None,
     }
@@ -624,10 +637,11 @@ pub(super) fn coinbase_height(transaction: &Nu8Transaction) -> Option<BlockHeigh
 /// coinbase data for version 7, otherwise the coinbase script after its
 /// encoded height.
 pub(super) fn coinbase_miner_data(transaction: &Nu8Transaction) -> Option<Vec<u8>> {
-    if let Some(bundle) = transaction.coinbase_bundle() {
+    let inner = transaction.inner();
+    if let Some(bundle) = inner.coinbase_bundle() {
         return Some(bundle.coinbase_data().to_vec());
     }
-    legacy_coinbase_input(transaction)
+    legacy_coinbase_input(inner)
         .ok()
         .flatten()?
         .miner_data()
@@ -640,7 +654,7 @@ pub(super) fn coinbase_miner_data(transaction: &Nu8Transaction) -> Option<Vec<u8
 /// Returns `None` for a transaction that is not a coinbase transaction, and
 /// refuses a coinbase input script that does not encode a block height.
 fn legacy_coinbase_input(
-    transaction: &Nu8Transaction,
+    transaction: &Nu8LibraryTransaction,
 ) -> Result<Option<ZebraTransparentInput>, DecodeError> {
     if !is_nu8_coinbase(transaction) {
         return Ok(None);
@@ -677,7 +691,7 @@ const OUTPUT_VALUE_SIZE: usize = 8;
 /// post-quantum input also counts the 2-byte `sighashInfo` of its
 /// authorizing data, and a post-quantum output is a fixed 42 bytes, matching
 /// `zcash_primitives`'s ZIP 317 fee rule.
-fn transparent_sizes(transaction: &Nu8Transaction) -> (u32, u32) {
+fn transparent_sizes(transaction: &Nu8LibraryTransaction) -> (u32, u32) {
     let Some(bundle) = transaction.transparent_bundle() else {
         return (0, 0);
     };
@@ -714,6 +728,7 @@ fn transparent_sizes(transaction: &Nu8Transaction) -> (u32, u32) {
 }
 
 pub(super) fn component_counts(transaction: &Nu8Transaction) -> TransactionComponentCounts {
+    let transaction = transaction.inner();
     let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
     let (legacy_inputs, legacy_outputs, pq_inputs, pq_outputs) = transaction
         .transparent_bundle()
@@ -764,7 +779,7 @@ pub(super) fn public_facts(
 ) -> Result<TransactionPublicFacts, DecodeError> {
     let version = version(transaction);
     let counts = component_counts(transaction);
-    let is_coinbase = is_nu8_coinbase(transaction);
+    let is_coinbase = is_coinbase(transaction);
     let transaction_id = transaction_id(transaction);
     let auth_digest = auth_digest(transaction).ok_or_else(|| DecodeError::Malformed {
         reason: "witnessed transaction has no 32-byte auth digest".to_owned(),
@@ -774,28 +789,29 @@ pub(super) fn public_facts(
     wtxid_bytes[32..].copy_from_slice(&auth_digest.as_bytes());
     let explicit_fee_zat = stated_fee_zat(transaction)?;
     let zip233_amount_zat = zip233_amount_zat(transaction);
+    let inner = transaction.inner();
     Ok(TransactionPublicFacts {
         transaction_id,
         auth_digest: Some(auth_digest),
         wtxid: Some(Wtxid::from_bytes(wtxid_bytes)),
         version,
         consensus_branch_id: Some(ConsensusBranchId::new(u32::from(
-            transaction.consensus_branch_id(),
+            inner.consensus_branch_id(),
         ))),
-        lock_time: lock_time(transaction),
-        expiry_height: match u32::from(transaction.expiry_height()) {
+        lock_time: lock_time(inner),
+        expiry_height: match u32::from(inner.expiry_height()) {
             0 => None,
             height => Some(BlockHeight::new(height)),
         },
         size_bytes: u32::try_from(serialized_size_bytes).unwrap_or(u32::MAX),
         counts,
-        orchard_value_balance_zat: transaction
+        orchard_value_balance_zat: inner
             .orchard_bundle()
             .map(|bundle| i64::from(*bundle.value_balance())),
-        orchard_anchor: transaction
+        orchard_anchor: inner
             .orchard_bundle()
             .map(|bundle| bundle.anchor().to_bytes()),
-        ironwood_value_balance_zat: transaction
+        ironwood_value_balance_zat: inner
             .ironwood_bundle()
             .map(|bundle| i64::from(*bundle.value_balance())),
         privacy_shape: classify_privacy_shape(counts, is_coinbase, version),
@@ -813,10 +829,11 @@ pub(super) fn public_facts(
 /// a zero-zatoshi fee, because ZIP 248 omits zero entries from
 /// `mValuePoolDeltas`.
 pub(super) fn stated_fee_zat(transaction: &Nu8Transaction) -> Result<Option<u64>, DecodeError> {
-    if transaction.version() != Nu8TransactionVersion::V7 || is_nu8_coinbase(transaction) {
+    let inner = transaction.inner();
+    if inner.version() != Nu8TransactionVersion::V7 || is_nu8_coinbase(inner) {
         return Ok(None);
     }
-    let fee_delta = transaction
+    let fee_delta = inner
         .value_pool_deltas()
         .value_delta(BundleType::FEE)
         .map_or(0_i64, i64::from);
@@ -830,18 +847,16 @@ pub(super) fn stated_fee_zat(transaction: &Nu8Transaction) -> Result<Option<u64>
 /// Returns the ZIP 233 NSM removal amount a version 7 transaction states in
 /// its bundle type 6 value pool delta, or `None` when absent.
 pub(super) fn zip233_amount_zat(transaction: &Nu8Transaction) -> Option<u64> {
-    if transaction.version() != Nu8TransactionVersion::V7 {
+    let inner = transaction.inner();
+    if inner.version() != Nu8TransactionVersion::V7 {
         return None;
     }
-    transaction
-        .value_pool_deltas()
-        .zip233_amount()
-        .map(u64::from)
+    inner.value_pool_deltas().zip233_amount().map(u64::from)
 }
 
 /// Applies the lock-time rule `zebra-chain` applies: a zero lock time, or one
 /// that every input's final sequence number disables, is no lock time.
-fn lock_time(transaction: &Nu8Transaction) -> LockTime {
+fn lock_time(transaction: &Nu8LibraryTransaction) -> LockTime {
     let raw_lock_time = transaction.lock_time();
     let enabled = transaction.transparent_bundle().is_some_and(|bundle| {
         bundle
@@ -866,38 +881,37 @@ pub(super) fn public_fact_set(
     serialized_size_bytes: usize,
 ) -> Result<TransactionPublicFactSet, DecodeError> {
     let public_facts = public_facts(transaction, serialized_size_bytes)?;
+    let inner = transaction.inner();
     let intrinsic_value_balances = TransactionIntrinsicValueBalances::new(
         0,
-        i64::from(transaction.sapling_value_balance()),
-        transaction
+        i64::from(inner.sapling_value_balance()),
+        inner
             .orchard_bundle()
             .map_or(0, |bundle| i64::from(*bundle.value_balance())),
-        transaction
+        inner
             .ironwood_bundle()
             .map_or(0, |bundle| i64::from(*bundle.value_balance())),
     );
-    let lockbox_deposits = transaction
-        .coinbase_bundle()
-        .map_or(Ok(Vec::new()), |bundle| {
-            bundle
-                .lockbox_deposits()
-                .iter()
-                .map(|&(lockbox_id, amount)| {
-                    let lockbox_id = u32::try_from(lockbox_id.to_u64()).map_err(|_| {
-                        DecodeError::ComponentIndexOverflow {
-                            component: "lockbox id",
-                        }
-                    })?;
-                    Ok(LockboxDeposit::new(lockbox_id, u64::from(amount)))
-                })
-                .collect::<Result<Vec<_>, DecodeError>>()
-        })?;
+    let lockbox_deposits = inner.coinbase_bundle().map_or(Ok(Vec::new()), |bundle| {
+        bundle
+            .lockbox_deposits()
+            .iter()
+            .map(|&(lockbox_id, amount)| {
+                let lockbox_id = u32::try_from(lockbox_id.to_u64()).map_err(|_| {
+                    DecodeError::ComponentIndexOverflow {
+                        component: "lockbox id",
+                    }
+                })?;
+                Ok(LockboxDeposit::new(lockbox_id, u64::from(amount)))
+            })
+            .collect::<Result<Vec<_>, DecodeError>>()
+    })?;
     Ok(TransactionPublicFactSet {
         public_facts,
         intrinsic_value_balances,
-        transparent_inputs: transparent_inputs(transaction)?,
-        transparent_outputs: transparent_outputs(transaction)?,
-        post_quantum_inputs: post_quantum_inputs(transaction)?,
+        transparent_inputs: transparent_inputs(inner)?,
+        transparent_outputs: transparent_outputs(inner)?,
+        post_quantum_inputs: post_quantum_inputs(inner)?,
         lockbox_deposits,
     })
 }
@@ -907,7 +921,7 @@ fn component_index(position: usize, component: &'static str) -> Result<u32, Deco
 }
 
 fn transparent_inputs(
-    transaction: &Nu8Transaction,
+    transaction: &Nu8LibraryTransaction,
 ) -> Result<Vec<TransparentInputFact>, DecodeError> {
     let Some(bundle) = transaction.transparent_bundle() else {
         return Ok(Vec::new());
@@ -932,7 +946,7 @@ fn transparent_inputs(
 pub(super) fn post_quantum_transparent_facts(
     transaction: &Nu8Transaction,
 ) -> PostQuantumTransparentFacts {
-    let Some(bundle) = transaction.transparent_bundle() else {
+    let Some(bundle) = transaction.inner().transparent_bundle() else {
         return PostQuantumTransparentFacts::default();
     };
     PostQuantumTransparentFacts {
@@ -960,7 +974,7 @@ pub(super) fn post_quantum_transparent_facts(
 /// Returns the outpoints the post-quantum inputs spend, each numbered by its
 /// position among them.
 fn post_quantum_inputs(
-    transaction: &Nu8Transaction,
+    transaction: &Nu8LibraryTransaction,
 ) -> Result<Vec<TransparentInputFact>, DecodeError> {
     let Some(bundle) = transaction.transparent_bundle() else {
         return Ok(Vec::new());
@@ -983,7 +997,7 @@ fn post_quantum_inputs(
 /// output indexes after the `n` legacy outputs: post-quantum output `j` has
 /// index `n + j`.
 fn transparent_outputs(
-    transaction: &Nu8Transaction,
+    transaction: &Nu8LibraryTransaction,
 ) -> Result<Vec<TransparentOutputFact>, DecodeError> {
     let Some(bundle) = transaction.transparent_bundle() else {
         return Ok(Vec::new());
@@ -1050,6 +1064,7 @@ macro_rules! compact_actions {
 pub(super) fn compact_transaction_data(
     transaction: &Nu8Transaction,
 ) -> Result<CompactTransactionData, DecodeError> {
+    let transaction = transaction.inner();
     let (sapling_spends, sapling_outputs) = match transaction.sapling_bundle() {
         Some(bundle) => (
             bundle

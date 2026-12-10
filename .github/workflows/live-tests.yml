@@ -305,7 +305,14 @@ jobs:
         timeout-minutes: 8
         run: |
           scripts/install-ci-tool.sh grpcurl
-          cargo build --locked -p zinder
+          # `cargo nextest run --locked --workspace --profile=ci-live --no-run`
+          # above already compiles `target/debug/zinder` for `services/zinder`'s
+          # integration tests; reusing it avoids a redundant `cargo build -p zinder`
+          # under a different feature set.
+          if [[ ! -x target/debug/zinder ]]; then
+            echo "::error::Expected target/debug/zinder from the live-test build"
+            exit 1
+          fi
           scratch="$(mktemp -d)"
           trap 'rm -rf -- "$scratch"' EXIT
           install -D -m 0755 target/debug/zinder "$scratch/bin/zinder"

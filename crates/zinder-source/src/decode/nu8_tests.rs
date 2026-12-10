@@ -1,6 +1,7 @@
 use std::{error::Error, io::Cursor};
 
 use zcash_primitives_nu8::transaction::{
+    Transaction as Nu8LibraryTransaction,
     bytes::{
         BundleType, BundleVariant, OpaqueEffectBundleBytes, TransactionBytes, V7AuthBundleBytes,
         V7EffectBundleBytes, V7TransactionBodyBytes, ValuePoolDeltaBytes,
@@ -18,7 +19,7 @@ use zinder_core::{
 };
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle};
 
-use super::{Backend, Nu8Transaction, backend_for};
+use super::{Backend, backend_for};
 use crate::decode::{
     DecodeError, DecodedTransaction, NewerProtocol, decode_block, decode_transaction,
     decode_transaction_prefix, transaction_merkle_root,
@@ -1292,7 +1293,7 @@ fn an_input_past_the_byte_limit_never_names_a_newer_protocol() -> Result<(), Box
 fn version_7_transaction_rule_violation_is_malformed() -> Result<(), Box<dyn Error>> {
     let expires_elsewhere = zero_subsidy_coinbase(116, 117, 0)?;
     assert!(
-        Nu8Transaction::read(
+        Nu8LibraryTransaction::read(
             Cursor::new(&expires_elsewhere),
             zcash_protocol_nu8::consensus::BranchId::Nu8
         )
