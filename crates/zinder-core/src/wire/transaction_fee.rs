@@ -81,6 +81,7 @@ mod tests {
                 is_coinbase,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_bytes([0; 32]),
             intrinsic_value_balances: balances,
@@ -154,6 +155,7 @@ mod tests {
         let mut spend = transaction(balances, 2, &[10], false);
         spend.public_facts.version = TransactionVersion::V7;
         spend.public_facts.explicit_fee_zat = Some(1_200);
+        spend.public_facts.zip233_amount_zat = Some(100);
         assert_eq!(derive_lightwalletd_compact_fee(&spend), Some(1_200));
 
         // A version 7 coinbase has no coinbase input and states no fee.

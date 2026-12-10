@@ -13,7 +13,7 @@ use zinder_core::{
     },
 };
 
-use super::zakura;
+use super::nu8;
 
 /// Why [`decode_block`](super::decode_block),
 /// [`decode_transaction`](super::decode_transaction), or a fact read from a
@@ -55,8 +55,7 @@ pub enum DecodeError {
     },
 
     /// A version 7 transaction carries a bundle type this build does not
-    /// decode: one the ZIP 248 registry does not list, or one the decoding
-    /// library does not activate (the ZIP 233 bundle).
+    /// decode: one the ZIP 248 registry does not list or marks reserved.
     #[error("{reason} (bundle type {bundle_type})")]
     UnsupportedBundleType {
         /// The bundle type the transaction carries.
@@ -190,7 +189,7 @@ impl NewerProtocol {
             Self::TransactionVersion { version, .. } => Some(version),
             Self::BundleType { .. }
             | Self::BundleVariant { .. }
-            | Self::PostQuantumScheme { .. } => Some(zakura::V7_HEADER & 0x7FFF_FFFF),
+            | Self::PostQuantumScheme { .. } => Some(nu8::V7_HEADER & 0x7FFF_FFFF),
         }
     }
 }
@@ -199,17 +198,17 @@ impl NewerProtocol {
 /// branch `branch_id`: whether either decoding library knows the branch.
 #[must_use]
 pub fn decodes_consensus_branch(branch_id: u32) -> bool {
-    LibrustzcashBranchId::try_from(branch_id).is_ok() || zakura::knows_consensus_branch(branch_id)
+    LibrustzcashBranchId::try_from(branch_id).is_ok() || nu8::knows_consensus_branch(branch_id)
 }
 
 /// Returns whether consensus branch `branch_id` admits overwintered
-/// transactions of `version`, by the rules of Zakura's library.
+/// transactions of `version`, by the rules of the NU8 pre-release library.
 ///
 /// Version 7 is admitted only under NU8. A branch that library does not
 /// know admits no version.
 #[must_use]
 pub fn admits_transaction_version(branch_id: u32, version: u32) -> bool {
-    zakura::admits_transaction_version(branch_id, version)
+    nu8::admits_transaction_version(branch_id, version)
 }
 
 impl DecodeError {
@@ -219,15 +218,14 @@ impl DecodeError {
     /// It is `Some` only for a consensus branch that neither decoding library
     /// knows, for an overwintered transaction version above 7, the newest
     /// either library decodes, for version 7 under a version group ID other
-    /// than `0x8787A320`, the one Zakura's library decodes, for a version 7
+    /// than `0x8787A320`, the one the NU8 pre-release decodes, for a version 7
     /// bundle type or variant this build does not decode, and for a version 7
     /// post-quantum output whose format and scheme pair this build does not
-    /// define in a transaction that otherwise decodes. ZIP 248 has fixed
-    /// neither that ID nor its bundle registry, and NU8 is a draft, so another
-    /// ID, another bundle, or another post-quantum scheme belongs to another
-    /// draft, such as one that activates the ZIP 233 bundle. Garbage can still
-    /// match, so a caller that acts on it corroborates it with an independent
-    /// source, such as the node's upgrade schedule.
+    /// define in a transaction that otherwise decodes. ZIP 248 has an open
+    /// bundle registry and NU8 is a draft, so another ID, another bundle, or
+    /// another post-quantum scheme belongs to a later revision. Garbage can
+    /// still match, so a caller that acts on it corroborates it with an
+    /// independent source, such as the node's upgrade schedule.
     #[must_use]
     pub const fn newer_protocol(&self) -> Option<NewerProtocol> {
         match *self {
@@ -334,8 +332,8 @@ impl DecodeError {
 /// it name a transaction format that only another build decodes.
 const fn is_undecoded_format(header: u32, version_group_id: u32) -> bool {
     header >> 31 == 1
-        && (header & 0x7FFF_FFFF > zakura::NEWEST_TRANSACTION_VERSION
-            || (header == zakura::V7_HEADER && version_group_id != zakura::V7_VERSION_GROUP_ID))
+        && (header & 0x7FFF_FFFF > nu8::NEWEST_TRANSACTION_VERSION
+            || (header == nu8::V7_HEADER && version_group_id != nu8::V7_VERSION_GROUP_ID))
 }
 
 /// Names the transaction version and version group ID of a refused header,
@@ -381,7 +379,8 @@ pub(super) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 mod tests {
     use super::{DecodeError, NewerProtocol, admits_transaction_version, decodes_consensus_branch};
 
-    /// The draft NU8 consensus branch, which only the Zakura library knows.
+    /// The draft NU8 consensus branch, which only the NU8 pre-release library
+    /// knows.
     const NU8_BRANCH_ID: u32 = 0x42E1_3092;
 
     fn header_bytes(fields: &[u32]) -> Vec<u8> {

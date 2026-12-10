@@ -61,10 +61,12 @@ pub enum TransactionFeeError {
 /// - an input spends the null outpoint, which only a coinbase input may; or
 /// - any transparent input value is `None`.
 ///
-/// A version 7 transaction states its fee, so the result is its
+/// A version 7 transaction states its fee explicitly in its fee bundle, so the
+/// result is its
 /// [`explicit_fee_zat`](TransactionPublicFacts::explicit_fee_zat) whatever
-/// input and output values are passed, as [`TransactionFeeBasis::new`]
-/// describes.
+/// input values, output values, or
+/// [`zip233_amount_zat`](TransactionPublicFacts::zip233_amount_zat) NSM removal
+/// it carries, as [`TransactionFeeBasis::new`] describes.
 ///
 /// # Errors
 ///
@@ -392,6 +394,7 @@ mod tests {
             is_coinbase,
             unsupported_sections: Vec::new(),
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         }
     }
 
@@ -844,6 +847,25 @@ mod tests {
         assert_eq!(
             transaction_fee_zat(&stated, None, inputs([None, Some(1)]), []),
             Ok(Some(21_200))
+        );
+        // A ZIP 233 NSM removal is distinct from the paid fee: it does not
+        // add to the fee even when the fee itself is zero.
+        let with_nsm = TransactionPublicFacts {
+            zip233_amount_zat: Some(100),
+            ..stated.clone()
+        };
+        assert_eq!(
+            transaction_fee_zat(&with_nsm, None, inputs([None, Some(1)]), []),
+            Ok(Some(21_200))
+        );
+        let zero_fee_with_nsm = TransactionPublicFacts {
+            explicit_fee_zat: Some(0),
+            zip233_amount_zat: Some(100),
+            ..stated.clone()
+        };
+        assert_eq!(
+            transaction_fee_zat(&zero_fee_with_nsm, None, inputs([None, Some(1)]), []),
+            Ok(Some(0))
         );
         assert_eq!(
             zip317_conventional_fee_zat(&stated, Network::ZcashRegtest, height),

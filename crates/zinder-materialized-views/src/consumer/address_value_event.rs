@@ -204,6 +204,7 @@ mod tests {
             is_coinbase,
             unsupported_sections: Vec::new(),
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         }
     }
 

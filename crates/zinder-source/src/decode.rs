@@ -8,14 +8,14 @@
 //! The module decodes each transaction with one of two libraries, chosen from
 //! the transaction header alone:
 //!
-//! - A version 7 transaction goes to Zakura's published fork of the
-//!   librustzcash stack, `zakura-primitives`, which decodes ZIP 248 with version
-//!   group ID `0x8787A320` at Common revision `dd494910abb2`,
-//!   with post-quantum transparent input and output lists. Version 7 under
-//!   any other version group ID is refused as a newer protocol.
-//! - A version 5 or 6 transaction goes to `zakura-primitives` when it names a
-//!   consensus branch that `zakura-protocol` knows and `zcash_protocol` does
-//!   not, such as NU8.
+//! - A version 7 transaction goes to the published librustzcash NU8
+//!   pre-release (`zcash_primitives =0.32.0-pre.0`), which decodes ZIP 248
+//!   with version group ID `0x8787A320`, post-quantum transparent input and
+//!   output lists, and ZIP 233 NSM value pool deltas (bundle type 6). Version
+//!   7 under any other version group ID is refused as a newer protocol.
+//! - A version 5 or 6 transaction goes to the NU8 pre-release decoder when it
+//!   names a consensus branch that `zcash_protocol =0.12.0-pre.0` knows and
+//!   the `zebra-chain`-aligned `zcash_protocol` does not, such as NU8.
 //! - Every other transaction goes to `zebra-chain`, whose transaction type
 //!   wraps the `zcash_primitives` parser.
 //!
@@ -49,6 +49,9 @@
 //!   the script inputs.
 //! - Its fee is the negated value of its fee bundle, which
 //!   `TransactionPublicFacts::explicit_fee_zat` carries.
+//! - Any ZIP 233 NSM removal (bundle type 6) is the negated value of its NSM
+//!   value pool delta, which `TransactionPublicFacts::zip233_amount_zat`
+//!   carries.
 //! - A coinbase states its height and its lockbox deposits in its coinbase
 //!   bundle.
 //!
@@ -61,8 +64,8 @@
 
 mod block;
 mod error;
+mod nu8;
 mod transaction;
-mod zakura;
 
 pub use block::{
     DecodedBlock, DecodedBlockHeader, decode_block, decode_block_header,

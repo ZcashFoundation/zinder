@@ -542,6 +542,7 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
         is_coinbase,
         unsupported_sections,
         explicit_fee_zat,
+        zip233_amount_zat,
     } = facts;
     let mut fields = TaggedFactsEncoder::new();
     fields.field(1, &transaction_id.as_bytes());
@@ -580,6 +581,9 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
     // present, so every earlier transaction keeps its digest.
     if let Some(explicit_fee_zat) = explicit_fee_zat {
         fields.field(16, &explicit_fee_zat.to_le_bytes());
+    }
+    if let Some(zip233_amount_zat) = zip233_amount_zat {
+        fields.field(17, &zip233_amount_zat.to_le_bytes());
     }
     fields.into_bytes()
 }

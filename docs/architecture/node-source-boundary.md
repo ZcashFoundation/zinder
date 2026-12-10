@@ -113,23 +113,24 @@ The decoder chooses a library for each transaction from its header
 
 | Transaction | Library |
 |---|---|
-| Version 7 | `zakura-primitives` |
-| Version 5 or 6 under a branch only `zakura-protocol` knows, such as NU8 | `zakura-primitives` |
+| Version 7 | `zcash_primitives` (`0.32.0-pre.0`) |
+| Version 5 or 6 under a branch only `zcash_protocol` (`0.12.0-pre.0`) knows, such as NU8 | `zcash_primitives` (`0.32.0-pre.0`) |
 | Every other transaction | `zebra-chain` |
 
 Both libraries read the same version 5 and 6 bytes to the same facts.
 `decodes_consensus_branch` checks both libraries. For version 7, Zinder reads
-the ZIP 248 format with group ID `0x8787A320` and the post-quantum transparent
-input and output lists in Zakura Common revision
-`dd494910abb255f38016dc5ee2307d22daaedbff`. The older `0xFFFFFFF7` placeholder
-triggers an upgrade hold on this branch.
+the ZIP 248 format with group ID `0x8787A320`, post-quantum transparent input
+and output lists, and ZIP 233 NSM value pool deltas (bundle type 6) using the
+published `zcash_primitives =0.32.0-pre.0` and `zcash_protocol =0.12.0-pre.0`
+pre-releases. The older `0xFFFFFFF7` placeholder triggers an upgrade hold on
+this branch.
 
 `DecodeError::newer_protocol` identifies these refusals.
 
 - A version 5 or later transaction names a consensus branch neither library knows.
 - An Overwintered transaction uses a version above 7.
 - A version 7 transaction uses a different version group ID.
-- A version 7 transaction uses an inactive or unregistered bundle type, such as the ZIP 233 bundle, or a bundle variant other than 0.
+- A version 7 transaction uses an unregistered or reserved bundle type, or a bundle variant other than 0.
 - A version 7 post-quantum output uses a format and scheme pair other than format 0, scheme 1 (Bonsai). The decoder identifies the pair only when replacing it with a defined pair lets the transaction decode. A transaction whose bytes still fail to decode is malformed.
 
 The decoder applies the pinned library's version 7 transaction rules. Each
@@ -152,6 +153,8 @@ A version 7 transaction adds facts that earlier versions lack:
 - Post-quantum inputs spend outpoints. The decoder lists them apart from
   script inputs.
 - The fee is explicit: the negated value of the fee bundle.
+- Any ZIP 233 NSM removal (bundle type 6) is explicit: the negated value of
+  its value pool delta, carried separately from the paid fee.
 - A coinbase states its height and its lockbox deposits in its coinbase
   bundle.
 
@@ -161,7 +164,8 @@ items compiled only for tests. It fails in four cases:
 
 - Production code outside `zinder_source::decode` names a decode type or
   decode function from a parsing library: `zebra-chain`, `zcash_primitives`,
-  `zcash_transparent`, `orchard`, `sapling-crypto`, or Zakura's fork.
+  `zcash_transparent`, `orchard`, or `sapling-crypto` (including the renamed
+  NU8 pre-release dependencies).
 - Production code names another item from a parsing library that the test's
   allowlist does not list for that file with its reason, such as deriving a
   transparent address from a script or encoding a commitment tree. An
@@ -170,7 +174,7 @@ items compiled only for tests. It fails in four cases:
   They build test blocks and benchmark forks, so they are the only crates that
   decode outside the decode module.
 - Code outside the decode module, production or test, lists or names
-  `zakura-primitives` or `zakura-protocol`.
+  `zcash_primitives_nu8` or `zcash_protocol_nu8`.
 
 ## Transparent address lookups
 

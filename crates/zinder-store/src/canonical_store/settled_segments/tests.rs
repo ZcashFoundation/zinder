@@ -1627,6 +1627,7 @@ fn build_tx_facts(
                 Vec::new()
             },
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(raw_tx),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, 0, -10, 0),

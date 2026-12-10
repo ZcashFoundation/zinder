@@ -1,5 +1,5 @@
 kind: added
-body: The experimental NU8 preview follows Nu8PowTestnet1 with the final ZIP 248 version 7 group ID. Build a dedicated fork store for this preview.
+body: The experimental NU8 preview decodes ZIP 248 version 7 transactions (group ID 0x8787A320), post-quantum transparent components, and ZIP 233 NSM value pool deltas using the published librustzcash pre-releases. Build a dedicated fork store for this preview.
 time: 2026-12-08T22:15:26.410989597Z
 custom:
     Bump: minor

@@ -676,14 +676,14 @@ fn assert_reader_serves_below_the_hold(
 /// A version 7 transaction under NU8 that carries a bundle this build does
 /// not decode holds the writer below its block instead of stopping it.
 ///
-/// The bundles are the ZIP 233 bundle, which the decoding library does not
-/// activate, a bundle type the ZIP 248 registry does not list, and the fee
-/// bundle under a variant other than 0. The writer commits the block once
-/// the node serves one there that it decodes.
+/// The bundles are a bundle type the ZIP 248 registry does not list, the fee
+/// bundle under a variant other than 0, and the ZIP 233 NSM bundle under a
+/// variant other than 0. The writer commits the block once the node serves one
+/// there that it decodes.
 #[tokio::test(start_paused = true)]
 async fn an_undecoded_bundle_under_nu8_holds_the_writer_below_it()
 -> Result<(), Box<dyn std::error::Error>> {
-    for bundle in [[6, 0], [7, 0], [5, 1]] {
+    for bundle in [[7, 0], [5, 1], [6, 1]] {
         let activations = Arc::new(sample_regtest_upgrade_activations());
         let honest = parseable_multi_block_chain()?;
         let checkpoints = checkpoints_for_parseable_chain(&honest, &activations)?;

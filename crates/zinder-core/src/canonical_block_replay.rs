@@ -428,10 +428,11 @@ fn check_format_facts(facts: &CanonicalBlockFacts) -> Result<(), (&'static str, 
 }
 
 /// Returns whether the transaction carries a fact only a version 7
-/// transaction has: a stated fee, a post-quantum input or output, or a
-/// lockbox deposit.
+/// transaction has: a stated fee, a ZIP 233 NSM removal amount, a post-quantum
+/// input or output, or a lockbox deposit.
 fn carries_version_7_only_facts(transaction: &CanonicalTransactionFacts) -> bool {
     transaction.public_facts.explicit_fee_zat.is_some()
+        || transaction.public_facts.zip233_amount_zat.is_some()
         || !transaction.post_quantum_inputs.is_empty()
         || !transaction.lockbox_deposits.is_empty()
         || transaction
@@ -611,6 +612,7 @@ fn transaction_public_facts_record(facts: &TransactionPublicFacts) -> Transactio
             .map(unsupported_section_id)
             .collect(),
         explicit_fee_zat: facts.explicit_fee_zat,
+        zip233_amount_zat: facts.zip233_amount_zat,
     }
 }
 
@@ -665,6 +667,7 @@ fn transaction_public_facts_from_record(
             .map(unsupported_section_from_id)
             .collect::<Result<Vec<_>, _>>()?,
         explicit_fee_zat: record.explicit_fee_zat,
+        zip233_amount_zat: record.zip233_amount_zat,
     })
 }
 
@@ -1125,6 +1128,8 @@ struct TransactionPublicFactsRecord {
     unsupported_sections: Vec<u32>,
     #[prost(uint64, optional, tag = "16")]
     explicit_fee_zat: Option<u64>,
+    #[prost(uint64, optional, tag = "17")]
+    zip233_amount_zat: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Message)]
@@ -1524,10 +1529,15 @@ mod tests {
         ));
 
         // Each version 7 fact, added alone to a version 5 payload record.
-        let edits: [fn(&mut super::CanonicalTransactionRecord); 4] = [
+        let edits: [fn(&mut super::CanonicalTransactionRecord); 5] = [
             |record| {
                 if let Some(public_facts) = record.public_facts.as_mut() {
                     public_facts.explicit_fee_zat = Some(1);
+                }
+            },
+            |record| {
+                if let Some(public_facts) = record.public_facts.as_mut() {
+                    public_facts.zip233_amount_zat = Some(1);
                 }
             },
             |record| {
@@ -1599,6 +1609,7 @@ mod tests {
         }
         if let Some(transaction) = facts.transactions.first_mut() {
             transaction.public_facts.explicit_fee_zat = Some(21_200);
+            transaction.public_facts.zip233_amount_zat = Some(100);
             transaction
                 .transparent_outputs
                 .push(TransparentOutputFact::post_quantum(
@@ -1878,6 +1889,7 @@ mod tests {
                 UnsupportedSection::FutureShieldedProtocol,
             ],
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         }
     }
 
@@ -1903,6 +1915,7 @@ mod tests {
                 is_coinbase: true,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
                 b"sparse transaction",
@@ -1940,6 +1953,7 @@ mod tests {
                 is_coinbase: false,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[marker]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),

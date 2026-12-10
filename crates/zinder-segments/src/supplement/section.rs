@@ -320,6 +320,21 @@ pub fn reconstruct_canonical_block_facts(
                 "Tag 2 public_facts.orchard_anchor disagrees with shielded_anchors".to_owned(),
             ));
         }
+        if tx_sup.public_facts.version == TransactionVersion::V7
+            && tx_sup.public_facts.zip233_amount_zat != tx_sup.fee_and_burn.burn_zat
+        {
+            return Err(SettledSupplementSegmentError::PayloadIntegrity(
+                "Tag 2 public_facts.zip233_amount_zat disagrees with fee_and_burn.burn_zat"
+                    .to_owned(),
+            ));
+        }
+        if tx_sup.public_facts.version != TransactionVersion::V7
+            && tx_sup.public_facts.zip233_amount_zat.is_some()
+        {
+            return Err(SettledSupplementSegmentError::PayloadIntegrity(
+                "Tag 2 zip233_amount_zat requires a version 7 transaction".to_owned(),
+            ));
+        }
         let matched_sup = match_transparent_supplement_tx(
             &record.transparent_transactions,
             &mut sup_cursor,
@@ -491,7 +506,7 @@ fn transaction_supplement_from_facts(
         },
         fee_and_burn: SupplementTxFeeAndBurn {
             fee_zat,
-            burn_zat: None,
+            burn_zat: tx_facts.public_facts.zip233_amount_zat,
         },
         explicit_transparent_facts,
         version_7_facts: (!tx_facts.post_quantum_inputs.is_empty()
@@ -1060,6 +1075,14 @@ fn encode_tag2_section(
                 "Tag 2 public_facts.orchard_anchor disagrees with shielded_anchors".to_owned(),
             ));
         }
+        if tx.public_facts.version == TransactionVersion::V7
+            && tx.public_facts.zip233_amount_zat != tx.fee_and_burn.burn_zat
+        {
+            return Err(SettledSupplementSegmentError::InvalidFormat(
+                "Tag 2 public_facts.zip233_amount_zat disagrees with fee_and_burn.burn_zat"
+                    .to_owned(),
+            ));
+        }
         prev_index = Some(tx.tx_index);
         encode_tag2_tx(&mut out, tx)?;
     }
@@ -1361,6 +1384,10 @@ fn encode_public_facts(
         return Err(SettledSupplementSegmentError::InvalidFormat(
             "Tag 2 explicit fee requires a version 7 transaction".to_owned(),
         ));
+    } else if facts.zip233_amount_zat.is_some() {
+        return Err(SettledSupplementSegmentError::InvalidFormat(
+            "Tag 2 zip233_amount_zat requires a version 7 transaction".to_owned(),
+        ));
     }
     encode_optional_u32(out, facts.consensus_branch_id.map(ConsensusBranchId::value));
     encode_lock_time(out, facts.lock_time);
@@ -1526,6 +1553,9 @@ fn decode_tag2_tx(
         fee_zat: read_optional_u64(cursor, "Tag 2 fee_zat")?,
         burn_zat: read_optional_u64(cursor, "Tag 2 burn_zat")?,
     };
+    if public_facts.version == TransactionVersion::V7 {
+        public_facts.zip233_amount_zat = fee_and_burn.burn_zat;
+    }
     let (explicit_transparent_facts, version_7_facts) =
         decode_tag2_tx_ext_tlvs(cursor, public_facts.version == TransactionVersion::V7)?;
     if version_7_facts.is_some() && public_facts.version != TransactionVersion::V7 {
@@ -1847,6 +1877,7 @@ fn decode_public_facts(
         is_coinbase,
         unsupported_sections,
         explicit_fee_zat,
+        zip233_amount_zat: None,
     })
 }
 

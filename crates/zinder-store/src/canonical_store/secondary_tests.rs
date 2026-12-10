@@ -3230,6 +3230,7 @@ fn boundary_public_facts(
         is_coinbase: true,
         unsupported_sections: Vec::new(),
         explicit_fee_zat: None,
+        zip233_amount_zat: None,
     }
 }
 

@@ -9,8 +9,8 @@
 //! the items compiled only under `cfg(test)`. Tests, examples, and benches may
 //! decode, for example to cross-check the decoder against Zebra.
 //!
-//! The Zakura packages are stricter: no code outside the decode module,
-//! production or test, depends on them or names them.
+//! The NU8 pre-release dependencies are stricter: no code outside the decode
+//! module, production or test, depends on them or names them.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -36,9 +36,8 @@ struct ParsingPackage {
 /// Packages the containment covers.
 ///
 /// List every package whose library parses transactions, blocks, or their
-/// parts. A fork that keeps upstream library names, such as a `zakura-*`
-/// package whose library is `zcash_primitives`, gets its own entry with its
-/// package name and that library name.
+/// parts. Renamed dependencies that resolve to one of these packages are
+/// covered automatically under their renamed crate name.
 const PARSING_PACKAGES: &[ParsingPackage] = &[
     ParsingPackage {
         package: "zebra-chain",
@@ -60,20 +59,12 @@ const PARSING_PACKAGES: &[ParsingPackage] = &[
         package: "sapling-crypto",
         library: "sapling_crypto",
     },
-    ParsingPackage {
-        package: "zakura-primitives",
-        library: "zcash_primitives",
-    },
-    ParsingPackage {
-        package: "zakura-protocol",
-        library: "zcash_protocol",
-    },
 ];
 
-/// Zakura's fork of the librustzcash stack, which decodes what `zebra-chain`
-/// cannot. Only the decode module depends on these packages or names them,
-/// in production code or in tests.
-const DECODE_MODULE_ONLY_PACKAGES: &[&str] = &["zakura-primitives", "zakura-protocol"];
+/// Renamed librustzcash NU8 pre-release dependencies that decode what
+/// `zebra-chain` cannot. Only the decode module depends on these entries or
+/// names them, in production code or in tests.
+const DECODE_MODULE_ONLY_DEPENDENCY_KEYS: &[&str] = &["zcash_primitives_nu8", "zcash_protocol_nu8"];
 
 /// The workspace member that holds the decode module.
 const DECODE_MODULE_MEMBER: &str = "crates/zinder-source";
@@ -393,25 +384,25 @@ fn only_non_release_members_decode_outside_the_decode_module() -> Result<()> {
 }
 
 #[test]
-fn only_the_decode_module_uses_the_zakura_packages() -> Result<()> {
+fn only_the_decode_module_uses_the_nu8_prerelease_dependencies() -> Result<()> {
     let workspace = Workspace::read()?;
     let mut offenders = Vec::new();
     let mut decode_member_crate_names = Vec::new();
     for member in &workspace.members {
         for dependency in &member.dependencies {
-            if !DECODE_MODULE_ONLY_PACKAGES.contains(&dependency.package.as_str()) {
+            if !DECODE_MODULE_ONLY_DEPENDENCY_KEYS.contains(&dependency.key.as_str()) {
                 continue;
             }
-            if member.path != DECODE_MODULE_MEMBER {
-                offenders.push(format!("{} lists `{}`", member.path, dependency.package));
-            } else if let Some(parsing) = parsing_package(&dependency.package) {
-                decode_member_crate_names.push(dependency.crate_name(parsing));
+            if member.path == DECODE_MODULE_MEMBER {
+                decode_member_crate_names.push(dependency.key.replace('-', "_"));
+            } else {
+                offenders.push(format!("{} lists `{}`", member.path, dependency.key));
             }
         }
     }
     ensure!(
         !decode_member_crate_names.is_empty(),
-        "{DECODE_MODULE_MEMBER} lists no Zakura package; update DECODE_MODULE_ONLY_PACKAGES"
+        "{DECODE_MODULE_MEMBER} lists no NU8 pre-release dependency; update DECODE_MODULE_ONLY_DEPENDENCY_KEYS"
     );
     let mut files = Vec::new();
     collect_rust_sources(&workspace.root.join(DECODE_MODULE_MEMBER), &mut files)?;
@@ -432,7 +423,7 @@ fn only_the_decode_module_uses_the_zakura_packages() -> Result<()> {
     }
     ensure!(
         offenders.is_empty(),
-        "only `zinder_source::decode` may use the Zakura packages:\n  {}",
+        "only `zinder_source::decode` may use the NU8 pre-release dependencies:\n  {}",
         offenders.join("\n  "),
     );
     Ok(())
@@ -464,7 +455,7 @@ fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
 
         [dev-dependencies]
         orchard = "0.16.0"
-        zakura_primitives = { package = "zakura-primitives", version = "=7.0.0-alpha.5" }
+        zcash_primitives_nu8 = { package = "zcash_primitives", version = "=0.32.0-pre.0" }
     "#
     .parse()?;
 
@@ -485,7 +476,7 @@ fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
         ("zcash_primitives", "zcash_primitives", true),
         ("sapling-crypto", "sapling", true),
         ("orchard", "orchard", false),
-        ("zakura-primitives", "zakura_primitives", false),
+        ("zcash_primitives", "zcash_primitives_nu8", false),
     ]
     .into_iter()
     .map(|(package, crate_name, production)| {

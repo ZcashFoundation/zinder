@@ -101,8 +101,8 @@ shielding spends use fresh randomness.
 
 ## Refresh the NU8 draft fixture
 
-Advance the Zakura decoder pins in `Cargo.toml` and `Cargo.lock` together
-with a capture from a Zakura node that implements the same draft. The
+Advance the NU8 pre-release decoder pins in `Cargo.toml` and `Cargo.lock`
+together with a capture from a Zakura node that implements the same draft. The
 [node source boundary](../architecture/node-source-boundary.md#decoding-blocks-and-transactions)
 lists the version group and refusal rules.
 
@@ -113,8 +113,8 @@ lists the version group and refusal rules.
    post-quantum funding and spends, including address results on the original
    and replacement branches. Preserve the large post-quantum spend case.
 2. Update the draft reader and its refusal tests in
-   `crates/zinder-source/src/decode/zakura.rs` and
-   `crates/zinder-source/src/decode/zakura_tests.rs` if the draft changes.
+   `crates/zinder-source/src/decode/nu8.rs` and
+   `crates/zinder-source/src/decode/nu8_tests.rs` if the draft changes.
    Check the branch and format expectations in
    `crates/zinder-core/src/wire/version_group_id.rs` and
    `crates/zinder-source/src/decode/error.rs`. Check the draft reference in

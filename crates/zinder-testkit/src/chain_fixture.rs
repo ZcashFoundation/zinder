@@ -525,6 +525,7 @@ pub fn synthetic_transaction_public_facts(
         is_coinbase: false,
         unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
         explicit_fee_zat: None,
+        zip233_amount_zat: None,
     }
 }
 

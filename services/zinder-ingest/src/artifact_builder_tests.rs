@@ -564,3 +564,73 @@ fn has_payload_keeps_an_ironwood_only_transaction() {
          components must not be dropped from the compact block's transaction list"
     );
 }
+
+#[test]
+fn version_7_zip_233_nsm_block_preserves_nsm_fact_and_compact_fee() -> Result<(), Box<dyn Error>> {
+    // Version 7 transaction with transparent delta +800, fee delta -700, and
+    // ZIP 233 NSM delta -100 (bundle type 6).
+    const NSM_VECTOR_HEX: &str = "0700008020a387879230e142000000000300002003000000000000050044fdffffffffffff06009cffffffffffffff0100007201dc3d8fcea28e30673ee844428e12c960d19c18f068464571b2bbd845d52606dd00000000ffffffff02002d3101000000001976a914d7dc7ca52a897e7e7c1a52b6449acbd4b91d163588ac222d5c000000000017a914da1745e9b549bd0bfa1a569971c77eba30cd5a4b87000000000000010000050100020151";
+
+    let fixture = zinder_testkit::Nu8RegtestChain::load()?;
+    let height = BlockHeight::new(116);
+    let raw_block = fixture
+        .raw_block_bytes(height)
+        .ok_or("NU8 fixture has no block 116")?;
+    let decoded = decode_block_without_merkle_check(raw_block)?;
+    let coinbase = decoded
+        .transactions()
+        .first()
+        .ok_or("NU8 fixture block 116 has no coinbase")?;
+    let count_offset = coinbase.byte_range().start - 1;
+    let coinbase_bytes = raw_block
+        .get(coinbase.byte_range())
+        .ok_or("coinbase byte range leaves the block")?;
+    let nsm_tx_bytes = hex::decode(NSM_VECTOR_HEX)?;
+
+    let mut block_bytes = raw_block
+        .get(..count_offset)
+        .ok_or("block header slice missing")?
+        .to_vec();
+    block_bytes.push(2);
+    block_bytes.extend_from_slice(coinbase_bytes);
+    block_bytes.extend_from_slice(&nsm_tx_bytes);
+    let merkle_root = transaction_merkle_root(
+        decode_block_without_merkle_check(&block_bytes)?
+            .transactions()
+            .iter()
+            .map(DecodedTransaction::transaction_id),
+    )
+    .ok_or("block has no transactions")?;
+    block_bytes
+        .get_mut(36..68)
+        .ok_or("block header is shorter than its Merkle root")?
+        .copy_from_slice(&merkle_root);
+
+    let source_block =
+        SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, block_bytes)?;
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let prepared = prepare_canonical_block(&source_block, &activations, RawBlobPolicy::None)?;
+    let positioned =
+        super::position_canonical_block(prepared, &mut CommitmentTreeSizes::default())?;
+
+    let nsm_facts = positioned
+        .facts
+        .transactions
+        .get(1)
+        .ok_or("prepared block is missing the NSM transaction")?;
+    assert_eq!(nsm_facts.public_facts.explicit_fee_zat, Some(700));
+    assert_eq!(nsm_facts.public_facts.zip233_amount_zat, Some(100));
+
+    let replayed =
+        zinder_core::decode_canonical_block_replay(positioned.replay_envelope.as_bytes())?;
+    assert_eq!(replayed.facts(), &positioned.facts);
+
+    let compact_nsm = positioned
+        .compact_block
+        .transactions()
+        .iter()
+        .find(|transaction| transaction.index == 1)
+        .ok_or("compact block is missing the NSM transaction")?;
+    assert_eq!(compact_nsm.data.fee_zat, Some(700));
+    Ok(())
+}

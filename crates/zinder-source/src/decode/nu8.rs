@@ -1,28 +1,32 @@
-//! The Zakura backend: transactions that `zebra-chain` cannot name.
+//! The librustzcash NU8 pre-release backend: transactions that `zebra-chain`
+//! cannot name yet.
 //!
 //! [`backend_for`] applies the selection rule the module documentation of
-//! [`decode`](super) states. Every function here reads a Zakura library
-//! transaction and answers with `zinder-core` values.
+//! [`decode`](super) states. Every function here reads a
+//! `zcash_primitives` NU8 pre-release transaction and answers with
+//! `zinder-core` values.
 
 use std::{
     io::{Cursor, Read},
     sync::Arc,
 };
 
-use zakura_primitives::transaction::{
-    Authorization, Authorized, Transaction as ZakuraLibraryTransaction,
-    TxVersion as ZakuraTransactionVersion,
-    v7::{
-        BundleId, BundleType, BundleVariant, Envelope, PQ_FORMAT_0, PqTxIn, PqTxOut,
-        SIGHASH_INFO_V0, pq_parameters,
+use zcash_primitives_nu8::transaction::{
+    Transaction as Nu8LibraryTransaction, TxVersion as Nu8TransactionVersion, V7ConsensusError,
+    V7ValidationError,
+    bytes::{
+        PqOutputBytes, TransactionBytes, TransparentEffectsBytes, V7EffectBundleBytes,
+        V7TransactionBodyBytes,
     },
-};
-use zakura_protocol::{
-    consensus::BranchId as ZakuraBranchId,
-    constants::{V3_TX_VERSION, V4_TX_VERSION, V5_TX_VERSION, V6_TX_VERSION, V7_TX_VERSION},
-    encoding::CompactSize,
+    coinbase::is_coinbase as is_nu8_coinbase,
+    components::transparent::{script_serialized_size, write_txin},
+    zip248::BundleType,
 };
 use zcash_protocol::consensus::BranchId as LibrustzcashBranchId;
+use zcash_protocol_nu8::{
+    consensus::BranchId as Nu8BranchId,
+    constants::{V3_TX_VERSION, V4_TX_VERSION, V5_TX_VERSION, V6_TX_VERSION, V7_TX_VERSION},
+};
 use zebra_chain::{
     block::MAX_BLOCK_BYTES, serialization::ZcashDeserialize as _,
     transaction::MIN_TRANSPARENT_TX_SIZE, transparent::Input as ZebraTransparentInput,
@@ -42,20 +46,20 @@ use super::{
     transaction::{TransactionPublicFactSet, compact_note_ciphertext_prefix},
 };
 
-/// A transaction the Zakura library decoded.
-pub(super) type ZakuraTransaction = ZakuraLibraryTransaction;
+/// A transaction the librustzcash NU8 pre-release library decoded.
+pub(super) type Nu8Transaction = Nu8LibraryTransaction;
 
 /// Version group ID of a version 7 transaction.
 ///
-/// ZIP 248 assigns `0x8787A320`. Use the value from the pinned Zakura
-/// protocol crate so header classification follows the decoder.
-pub(super) const V7_VERSION_GROUP_ID: u32 = zakura_protocol::constants::V7_VERSION_GROUP_ID;
+/// ZIP 248 assigns `0x8787A320`. Use the value from the pinned NU8 protocol
+/// pre-release so header classification follows the decoder.
+pub(super) const V7_VERSION_GROUP_ID: u32 = zcash_protocol_nu8::constants::V7_VERSION_GROUP_ID;
 
 /// Header field of an overwintered version 7 transaction.
 pub(super) const V7_HEADER: u32 = 0x8000_0007;
 
-/// The newest transaction version this build decodes: the newest the Zakura
-/// library names, which no `zebra-chain` version exceeds.
+/// The newest transaction version this build decodes: the newest the NU8
+/// pre-release library names, which no `zebra-chain` version exceeds.
 ///
 /// [`version`] matches every library version exhaustively, so a library
 /// release that names a newer version fails to build until this follows it.
@@ -76,14 +80,28 @@ pub(super) const MIN_V7_TRANSACTION_SIZE: u64 = 53;
 /// Lock times below this value are block heights; the rest are Unix times.
 const LOCK_TIME_THRESHOLD: u32 = 500_000_000;
 
+/// Format byte of ZIP 273 format-0 post-quantum outputs, the only format
+/// defined by the NU8 pre-release library.
+const POST_QUANTUM_FORMAT_0: u8 = 0;
+
+/// Scheme byte of ZIP 273 Bonsai signatures within format 0.
+const POST_QUANTUM_SCHEME_BONSAI: u8 = 1;
+
+/// Fixed wire size of a version 7 post-quantum output: an 8-byte value,
+/// 1-byte format, 1-byte scheme, and 32-byte commitment.
+const POST_QUANTUM_OUTPUT_SIZE: usize = 42;
+
+/// Fixed wire size of ZIP 248 variant-0 transparent `sighashInfo`.
+const SIGHASH_INFO_V0_SIZE: usize = 2;
+
 /// The library that decodes one transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Backend {
     /// `zebra-chain`, for every transaction it can name.
     Zebra,
-    /// Zakura's library, for version 7 and for versions 5 and 6 under a
-    /// consensus branch only it knows.
-    Zakura,
+    /// The librustzcash NU8 pre-release library, for version 7 and for
+    /// versions 5 and 6 under a consensus branch only it knows.
+    Nu8,
 }
 
 /// Chooses the library for the transaction at the start of `bytes` from its
@@ -94,13 +112,13 @@ pub(super) fn backend_for(bytes: &[u8]) -> Backend {
     };
     let overwintered = header >> 31 == 1;
     match (overwintered, header & 0x7FFF_FFFF) {
-        (true, 7) => Backend::Zakura,
+        (true, 7) => Backend::Nu8,
         (true, 5 | 6) => match read_u32_le(bytes, 8) {
             Some(branch_id)
                 if LibrustzcashBranchId::try_from(branch_id).is_err()
-                    && ZakuraBranchId::try_from(branch_id).is_ok() =>
+                    && Nu8BranchId::try_from(branch_id).is_ok() =>
             {
-                Backend::Zakura
+                Backend::Nu8
             }
             Some(_) | None => Backend::Zebra,
         },
@@ -110,262 +128,262 @@ pub(super) fn backend_for(bytes: &[u8]) -> Backend {
 
 /// Returns the fewest bytes a valid transaction of `transaction`'s version
 /// occupies, which bounds how many transactions a block's bytes can hold.
-pub(super) fn minimum_transaction_size(transaction: &ZakuraTransaction) -> u64 {
+pub(super) fn minimum_transaction_size(transaction: &Nu8Transaction) -> u64 {
     match transaction.version() {
-        ZakuraTransactionVersion::V7 => MIN_V7_TRANSACTION_SIZE,
-        ZakuraTransactionVersion::Sprout(_)
-        | ZakuraTransactionVersion::V3
-        | ZakuraTransactionVersion::V4
-        | ZakuraTransactionVersion::V5
-        | ZakuraTransactionVersion::V6 => MIN_TRANSPARENT_TX_SIZE,
+        Nu8TransactionVersion::V7 => MIN_V7_TRANSACTION_SIZE,
+        Nu8TransactionVersion::Sprout(_)
+        | Nu8TransactionVersion::V3
+        | Nu8TransactionVersion::V4
+        | Nu8TransactionVersion::V5
+        | Nu8TransactionVersion::V6 => MIN_TRANSPARENT_TX_SIZE,
     }
 }
 
-/// Returns whether the Zakura library knows consensus branch `branch_id`.
+/// Returns whether the NU8 pre-release library knows consensus branch
+/// `branch_id`.
 pub(super) fn knows_consensus_branch(branch_id: u32) -> bool {
-    ZakuraBranchId::try_from(branch_id).is_ok()
+    Nu8BranchId::try_from(branch_id).is_ok()
 }
 
-/// Returns whether the Zakura library admits overwintered transactions of
-/// `version` under consensus branch `branch_id`.
+/// Returns whether the NU8 pre-release library admits overwintered
+/// transactions of `version` under consensus branch `branch_id`.
 pub(super) fn admits_transaction_version(branch_id: u32, version: u32) -> bool {
-    let Ok(branch) = ZakuraBranchId::try_from(branch_id) else {
+    let Ok(branch) = Nu8BranchId::try_from(branch_id) else {
         return false;
     };
     let version = match version {
-        V3_TX_VERSION => ZakuraTransactionVersion::V3,
-        V4_TX_VERSION => ZakuraTransactionVersion::V4,
-        V5_TX_VERSION => ZakuraTransactionVersion::V5,
-        V6_TX_VERSION => ZakuraTransactionVersion::V6,
-        V7_TX_VERSION => ZakuraTransactionVersion::V7,
+        V3_TX_VERSION => Nu8TransactionVersion::V3,
+        V4_TX_VERSION => Nu8TransactionVersion::V4,
+        V5_TX_VERSION => Nu8TransactionVersion::V5,
+        V6_TX_VERSION => Nu8TransactionVersion::V6,
+        V7_TX_VERSION => Nu8TransactionVersion::V7,
         _ => return false,
     };
     version.valid_in_branch(branch)
 }
 
-/// Decodes the transaction `reader` yields with the Zakura library.
+/// Decodes the transaction `reader` yields with the NU8 pre-release library.
 ///
 /// `transaction_bytes` starts with the same transaction and classifies a
-/// refusal. Like `zebra-chain`'s parser, every read of either stops at
-/// `MAX_BLOCK_BYTES`, and a transaction that breaks a rule it can decide
-/// alone is refused: [`check_transaction_rules`] lists them.
+/// refusal. Like `zebra-chain`'s parser, every read stops at `MAX_BLOCK_BYTES`,
+/// and a transaction that breaks a rule it can decide alone is refused:
+/// version 7 transactions run through `TransactionBytes::validate_v7`, and
+/// version 5 or 6 transactions check the null-outpoint and coinbase-height
+/// rules `zebra-chain` enforces.
 pub(super) fn read_transaction(
     reader: impl Read,
     transaction_bytes: &[u8],
-) -> Result<Arc<ZakuraTransaction>, DecodeError> {
+) -> Result<Arc<Nu8Transaction>, DecodeError> {
+    if read_u32_le(transaction_bytes, 0) == Some(V7_HEADER) {
+        return read_v7_transaction(reader, transaction_bytes);
+    }
     // The branch argument applies only to versions before 5, which the
     // selection rule never routes here.
-    let transaction = ZakuraTransaction::read(reader.take(MAX_BLOCK_BYTES), ZakuraBranchId::Nu8)
-        .map_err(|error| refusal(transaction_bytes, error.to_string()))?;
-    check_transaction_rules(&transaction)?;
+    let transaction = Nu8Transaction::read(reader.take(MAX_BLOCK_BYTES), Nu8BranchId::Nu8)
+        .map_err(|error| {
+            DecodeError::from_transaction_refusal(transaction_bytes, error.to_string())
+        })?;
+    check_legacy_transaction_rules(&transaction)?;
     Ok(Arc::new(transaction))
 }
 
-/// Refuses a transaction that breaks a rule it decides by itself.
+/// Reads and validates a version 7 transaction, classifying typed validation
+/// errors into `DecodeError`.
+fn read_v7_transaction(
+    reader: impl Read,
+    transaction_bytes: &[u8],
+) -> Result<Arc<Nu8Transaction>, DecodeError> {
+    let parsed_bytes = TransactionBytes::read(reader.take(MAX_BLOCK_BYTES)).map_err(|error| {
+        if read_u32_le(transaction_bytes, 4) == Some(V7_VERSION_GROUP_ID) {
+            DecodeError::Malformed {
+                reason: error.to_string(),
+            }
+        } else {
+            DecodeError::from_transaction_refusal(transaction_bytes, error.to_string())
+        }
+    })?;
+    let transaction = parsed_bytes
+        .validate_v7()
+        .map_err(|error| v7_refusal(&parsed_bytes, &error))?;
+    Ok(Arc::new(transaction))
+}
+
+/// Refuses a version 5 or 6 transaction that breaks `zebra-chain`'s input rules.
 ///
-/// A version 7 transaction must pass the library's ZIP 248 transaction
-/// rules, which include that no legacy or post-quantum input spends the null
-/// outpoint. A version 5 or 6 transaction gets the checks `zebra-chain`'s
-/// parser applies to its inputs: only a coinbase transaction spends the null
-/// outpoint, and its input script must encode a block height.
-fn check_transaction_rules(transaction: &ZakuraTransaction) -> Result<(), DecodeError> {
-    transaction
-        .check_v7_transaction_rules()
-        .map_err(|error| DecodeError::Malformed {
-            reason: format!("version 7 transaction breaks a ZIP 248 rule: {error}"),
-        })?;
+/// Only a coinbase transaction may spend the null outpoint, and its input
+/// script must encode a block height.
+fn check_legacy_transaction_rules(transaction: &Nu8Transaction) -> Result<(), DecodeError> {
     let Some(bundle) = transaction.transparent_bundle() else {
         return Ok(());
     };
-    let spends_null_outpoint = bundle.vin.iter().any(|input| {
+    let spends_null_outpoint = bundle.vin().iter().any(|input| {
         let prevout = input.prevout();
         is_null_outpoint(prevout.hash(), prevout.n())
     });
     if !spends_null_outpoint {
         return Ok(());
     }
-    if !bundle.is_coinbase() {
+    if !is_nu8_coinbase(transaction) {
         return Err(DecodeError::null_outpoint_spend());
     }
     legacy_coinbase_input(transaction).map(|_| ())
 }
 
-/// Classifies the Zakura library's refusal of `transaction_bytes`.
+/// Classifies a typed ZIP 248 validation failure into [`DecodeError`].
 ///
-/// A header other than version 7 under its version group gets the
-/// classification a `zebra-chain` refusal gets. A version 7 transaction is
-/// parsed again as a bare ZIP 248 envelope, which keeps every bundle opaque,
-/// so a bundle type or variant this build does not decode, or a post-quantum
-/// output format and scheme pair it does not define, is named rather than
-/// reported as malformed bytes. The envelope parser has no size limit of its
-/// own, so an envelope longer than `MAX_BLOCK_BYTES` is malformed.
-fn refusal(transaction_bytes: &[u8], reason: String) -> DecodeError {
-    if read_u32_le(transaction_bytes, 0) != Some(V7_HEADER)
-        || read_u32_le(transaction_bytes, 4) != Some(V7_VERSION_GROUP_ID)
-    {
-        return DecodeError::from_transaction_refusal(transaction_bytes, reason);
-    }
-    let Ok(envelope) = Envelope::read(Cursor::new(transaction_bytes).take(MAX_BLOCK_BYTES)) else {
-        return DecodeError::Malformed { reason };
-    };
-    let branch_id = envelope.header().consensus_branch_id;
-    if ZakuraBranchId::try_from(branch_id).is_err() {
-        return DecodeError::UnknownConsensusBranch { branch_id, reason };
-    }
-    let bundles = envelope
-        .value_pool_deltas()
-        .iter()
-        .map(|delta| delta.bundle)
-        .chain(envelope.effect_bundles().iter().map(|bundle| bundle.bundle))
-        .chain(envelope.auth_bundles().iter().map(|bundle| bundle.bundle));
-    for bundle in bundles {
-        if let Some(error) = undecoded_bundle(bundle, &reason) {
-            return error;
+/// Unrecognized consensus branches, unregistered or reserved bundle types,
+/// unregistered bundle variants, and undefined post-quantum output pairs in
+/// transactions that otherwise validate are reported as newer-protocol
+/// refusals. Every other violation is reported as malformed bytes.
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "V7ValidationError and V7ConsensusError are non-exhaustive; every other violation is malformed bytes"
+)]
+fn v7_refusal(parsed_bytes: &TransactionBytes, error: &V7ValidationError) -> DecodeError {
+    let reason = error.to_string();
+    match *error {
+        V7ValidationError::UnrecognizedBranchId { branch_id } => {
+            DecodeError::UnknownConsensusBranch { branch_id, reason }
         }
-    }
-    match undefined_post_quantum_pair(envelope) {
-        Some((format, scheme)) => DecodeError::UnsupportedPostQuantumScheme {
+        V7ValidationError::UnknownBundleType { bundle_type }
+        | V7ValidationError::ReservedBundleType { bundle_type } => {
+            match u32::try_from(bundle_type.to_u64()) {
+                Ok(bundle_type) => DecodeError::UnsupportedBundleType {
+                    bundle_type,
+                    reason,
+                },
+                Err(_) => DecodeError::Malformed { reason },
+            }
+        }
+        V7ValidationError::UnknownBundleVariant {
+            bundle_type,
+            bundle_variant,
+        } => match (
+            u32::try_from(bundle_type.to_u64()),
+            u32::try_from(bundle_variant.to_u64()),
+        ) {
+            (Ok(bundle_type), Ok(variant)) => DecodeError::UnsupportedBundleVariant {
+                bundle_type,
+                variant,
+                reason,
+            },
+            _ => DecodeError::Malformed { reason },
+        },
+        V7ValidationError::Consensus(V7ConsensusError::UndefinedPqOutputProtocol {
             format,
             scheme,
-            reason,
-        },
-        None => DecodeError::Malformed { reason },
-    }
-}
-
-/// Names the first post-quantum output pair this build does not define.
-///
-/// It returns that output's format and scheme only when the transaction
-/// decodes once every such pair is replaced by a defined one. Bytes that stay
-/// refused after the replacement are at fault themselves, so they return
-/// `None`.
-fn undefined_post_quantum_pair(envelope: Envelope) -> Option<(u8, u8)> {
-    let defined_scheme =
-        (0..=u8::MAX).find(|scheme| pq_parameters(PQ_FORMAT_0, *scheme).is_some())?;
-    let (header, deltas, mut effects, auths) = envelope.into_parts();
-    let transparent = effects
-        .iter_mut()
-        .find(|bundle| bundle.bundle == BundleId::TRANSPARENT)?;
-    let mut first_undefined = None;
-    for offset in post_quantum_pair_offsets(&transparent.data)? {
-        let pair = transparent.data.get_mut(offset..offset.checked_add(2)?)?;
-        if let [format, scheme] = pair
-            && pq_parameters(*format, *scheme).is_none()
-        {
-            first_undefined.get_or_insert((*format, *scheme));
-            pair.copy_from_slice(&[PQ_FORMAT_0, defined_scheme]);
+            ..
+        }) => {
+            if validates_with_defined_post_quantum_outputs(parsed_bytes) {
+                DecodeError::UnsupportedPostQuantumScheme {
+                    format: format.to_byte(),
+                    scheme: scheme.to_byte(),
+                    reason,
+                }
+            } else {
+                DecodeError::Malformed {
+                    reason: format!("version 7 transaction breaks a ZIP 248 rule: {reason}"),
+                }
+            }
         }
+        _ => DecodeError::Malformed {
+            reason: format!("version 7 transaction breaks a ZIP 248 rule: {reason}"),
+        },
     }
-    let undefined = first_undefined?;
-    let mut defined = Vec::new();
-    Envelope::new(header, deltas, effects, auths)
-        .ok()?
-        .write(&mut defined)
-        .ok()?;
-    let transaction = ZakuraTransaction::read(
-        Cursor::new(&defined).take(MAX_BLOCK_BYTES),
-        ZakuraBranchId::Nu8,
-    )
-    .ok()?;
-    check_transaction_rules(&transaction).ok()?;
-    Some(undefined)
 }
 
-/// Returns where each post-quantum output's format byte sits in the
-/// effecting data of a version 7 transparent bundle, or `None` when the
-/// data ends before the post-quantum output list does.
+/// Returns whether `parsed_bytes` validates once every post-quantum output uses
+/// format 0, scheme 1.
 ///
-/// The data lists the legacy inputs (a 36-byte outpoint and a 4-byte
-/// sequence each), the legacy outputs (an 8-byte value and a
-/// `compactSize`-prefixed script each), the post-quantum inputs (40 bytes
-/// each), and the post-quantum outputs (an 8-byte value, the format, the
-/// scheme, and a 32-byte commitment each), every list after a
-/// `compactSize` count.
-fn post_quantum_pair_offsets(payload: &[u8]) -> Option<Vec<usize>> {
-    let input_bytes = u64::try_from(OUTPOINT_AND_SEQUENCE_SIZE).ok()?;
-    let value_bytes = u64::try_from(OUTPUT_VALUE_SIZE).ok()?;
-    let post_quantum_output_bytes = u64::try_from(PqTxOut::SERIALIZED_SIZE).ok()?;
-    let mut reader = Cursor::new(payload);
-    let skip = |reader: &mut Cursor<&[u8]>, byte_count: u64| {
-        let end = reader.position().checked_add(byte_count)?;
-        (end <= u64::try_from(payload.len()).ok()?).then(|| reader.set_position(end))
+/// Bytes that stay refused after that replacement are malformed rather than an
+/// unsupported post-quantum scheme.
+fn validates_with_defined_post_quantum_outputs(parsed_bytes: &TransactionBytes) -> bool {
+    let Some(branch_id) = parsed_bytes.raw_consensus_branch_id() else {
+        return false;
     };
-    let legacy_inputs = CompactSize::read(&mut reader).ok()?;
-    skip(&mut reader, legacy_inputs.checked_mul(input_bytes)?)?;
-    for _ in 0..CompactSize::read(&mut reader).ok()? {
-        skip(&mut reader, value_bytes)?;
-        let script_bytes = CompactSize::read(&mut reader).ok()?;
-        skip(&mut reader, script_bytes)?;
+    let Some(body) = parsed_bytes.body().as_v7() else {
+        return false;
+    };
+    let mut effects = body.effect_bundles().to_vec();
+    let Some(V7EffectBundleBytes::Transparent(transparent)) = effects
+        .iter_mut()
+        .find(|bundle| matches!(bundle, V7EffectBundleBytes::Transparent(_)))
+    else {
+        return false;
+    };
+    let mut defined_outputs = Vec::with_capacity(transparent.pq_outputs().len());
+    for output in transparent.pq_outputs() {
+        let mut encoded = Vec::with_capacity(POST_QUANTUM_OUTPUT_SIZE);
+        if output.write(&mut encoded).is_err() {
+            return false;
+        }
+        let Some(pair) = encoded.get_mut(OUTPUT_VALUE_SIZE..OUTPUT_VALUE_SIZE + 2) else {
+            return false;
+        };
+        pair.copy_from_slice(&[POST_QUANTUM_FORMAT_0, POST_QUANTUM_SCHEME_BONSAI]);
+        let Ok(defined) = PqOutputBytes::read(Cursor::new(encoded)) else {
+            return false;
+        };
+        defined_outputs.push(defined);
     }
-    let post_quantum_inputs = CompactSize::read(&mut reader).ok()?;
-    skip(&mut reader, post_quantum_inputs.checked_mul(input_bytes)?)?;
-    let post_quantum_outputs = CompactSize::read(&mut reader).ok()?;
-    let mut offsets = Vec::new();
-    for _ in 0..post_quantum_outputs {
-        let output_start = reader.position();
-        skip(&mut reader, post_quantum_output_bytes)?;
-        offsets.push(usize::try_from(output_start.checked_add(value_bytes)?).ok()?);
-    }
-    Some(offsets)
+    *transparent = TransparentEffectsBytes::from_parts(
+        transparent.inputs().to_vec(),
+        transparent.outputs().to_vec(),
+        transparent.pq_inputs().to_vec(),
+        defined_outputs,
+        transparent.lock_time(),
+    );
+    let Ok(rewritten_body) = V7TransactionBodyBytes::from_parts(
+        body.value_pool_deltas().to_vec(),
+        effects,
+        body.auth_bundles().to_vec(),
+    ) else {
+        return false;
+    };
+    let Ok(rewritten) =
+        TransactionBytes::from_v7_parts(branch_id, parsed_bytes.expiry_height(), rewritten_body)
+    else {
+        return false;
+    };
+    rewritten.validate_v7().is_ok()
 }
 
-/// Names a bundle this build does not decode, or returns `None` for one it
-/// decodes.
-fn undecoded_bundle(bundle: BundleId, reason: &str) -> Option<DecodeError> {
-    let bundle_type = bundle.bundle_type.id();
-    let variant_zero = BundleId::new(bundle.bundle_type, BundleVariant::V0);
-    if variant_zero.registration().is_none() || bundle.bundle_type == BundleType::NSM {
-        return Some(DecodeError::UnsupportedBundleType {
-            bundle_type,
-            reason: reason.to_owned(),
-        });
-    }
-    (bundle.variant != BundleVariant::V0).then(|| DecodeError::UnsupportedBundleVariant {
-        bundle_type,
-        variant: bundle.variant.id(),
-        reason: reason.to_owned(),
-    })
-}
-
-pub(super) fn transaction_id(transaction: &ZakuraTransaction) -> TransactionId {
+pub(super) fn transaction_id(transaction: &Nu8Transaction) -> TransactionId {
     TransactionId::from_bytes(*transaction.txid().as_ref())
 }
 
-pub(super) fn auth_digest(transaction: &ZakuraTransaction) -> Option<AuthDigest> {
-    let digest = transaction.auth_commitment();
+pub(super) fn auth_digest(transaction: &Nu8Transaction) -> Option<AuthDigest> {
+    let digest = transaction.auth_commitment(&()).ok()?;
     <[u8; 32]>::try_from(digest.as_bytes())
         .ok()
         .map(AuthDigest::from_bytes)
 }
 
-pub(super) fn version(transaction: &ZakuraTransaction) -> TransactionVersion {
+pub(super) fn version(transaction: &Nu8Transaction) -> TransactionVersion {
     match transaction.version() {
-        ZakuraTransactionVersion::Sprout(1) => TransactionVersion::V1,
-        ZakuraTransactionVersion::Sprout(2) => TransactionVersion::V2,
-        ZakuraTransactionVersion::Sprout(effective_version) => TransactionVersion::Unsupported {
+        Nu8TransactionVersion::Sprout(1) => TransactionVersion::V1,
+        Nu8TransactionVersion::Sprout(2) => TransactionVersion::V2,
+        Nu8TransactionVersion::Sprout(effective_version) => TransactionVersion::Unsupported {
             effective_version,
             version_group_id: None,
         },
-        ZakuraTransactionVersion::V3 => TransactionVersion::V3,
-        ZakuraTransactionVersion::V4 => TransactionVersion::V4,
-        ZakuraTransactionVersion::V5 => TransactionVersion::V5,
-        ZakuraTransactionVersion::V6 => TransactionVersion::V6,
-        ZakuraTransactionVersion::V7 => TransactionVersion::V7,
+        Nu8TransactionVersion::V3 => TransactionVersion::V3,
+        Nu8TransactionVersion::V4 => TransactionVersion::V4,
+        Nu8TransactionVersion::V5 => TransactionVersion::V5,
+        Nu8TransactionVersion::V6 => TransactionVersion::V6,
+        Nu8TransactionVersion::V7 => TransactionVersion::V7,
     }
 }
 
-pub(super) fn is_coinbase(transaction: &ZakuraTransaction) -> bool {
-    transaction.is_coinbase()
+pub(super) fn is_coinbase(transaction: &Nu8Transaction) -> bool {
+    is_nu8_coinbase(transaction)
 }
 
-pub(super) fn has_transparent_inputs(transaction: &ZakuraTransaction) -> bool {
+pub(super) fn has_transparent_inputs(transaction: &Nu8Transaction) -> bool {
     transaction.coinbase_bundle().is_some()
         || transaction
             .transparent_bundle()
-            .is_some_and(|bundle| !bundle.vin.is_empty())
-        || transaction
-            .pq_parts()
-            .is_some_and(|parts| !parts.inputs().is_empty())
+            .is_some_and(|bundle| !bundle.vin().is_empty() || !bundle.pq_inputs().is_empty())
 }
 
 /// Returns the height a coinbase transaction states: the coinbase bundle's
@@ -374,7 +392,7 @@ pub(super) fn has_transparent_inputs(transaction: &ZakuraTransaction) -> bool {
 ///
 /// Decoding refused a coinbase input script that encodes no height, so
 /// `None` means the transaction is not a coinbase transaction.
-pub(super) fn coinbase_height(transaction: &ZakuraTransaction) -> Option<BlockHeight> {
+pub(super) fn coinbase_height(transaction: &Nu8Transaction) -> Option<BlockHeight> {
     if let Some(bundle) = transaction.coinbase_bundle() {
         return Some(BlockHeight::new(u32::from(bundle.block_height())));
     }
@@ -387,7 +405,7 @@ pub(super) fn coinbase_height(transaction: &ZakuraTransaction) -> Option<BlockHe
 /// Returns the miner data of a coinbase transaction: the coinbase bundle's
 /// coinbase data for version 7, otherwise the coinbase script after its
 /// encoded height.
-pub(super) fn coinbase_miner_data(transaction: &ZakuraTransaction) -> Option<Vec<u8>> {
+pub(super) fn coinbase_miner_data(transaction: &Nu8Transaction) -> Option<Vec<u8>> {
     if let Some(bundle) = transaction.coinbase_bundle() {
         return Some(bundle.coinbase_data().to_vec());
     }
@@ -404,12 +422,14 @@ pub(super) fn coinbase_miner_data(transaction: &ZakuraTransaction) -> Option<Vec
 /// Returns `None` for a transaction that is not a coinbase transaction, and
 /// refuses a coinbase input script that does not encode a block height.
 fn legacy_coinbase_input(
-    transaction: &ZakuraTransaction,
+    transaction: &Nu8Transaction,
 ) -> Result<Option<ZebraTransparentInput>, DecodeError> {
+    if !is_nu8_coinbase(transaction) {
+        return Ok(None);
+    }
     let Some(input) = transaction
         .transparent_bundle()
-        .filter(|bundle| bundle.is_coinbase())
-        .and_then(|bundle| bundle.vin.first())
+        .and_then(|bundle| bundle.vin().first())
     else {
         return Ok(None);
     };
@@ -417,9 +437,7 @@ fn legacy_coinbase_input(
         reason: format!("coinbase input does not encode a block height: {reason}"),
     };
     let mut input_bytes = Vec::new();
-    input
-        .write(&mut input_bytes)
-        .map_err(|error| malformed(error.to_string()))?;
+    write_txin(&mut input_bytes, input).map_err(|error| malformed(error.to_string()))?;
     ZebraTransparentInput::zcash_deserialize(input_bytes.as_slice())
         .map(Some)
         .map_err(|error| malformed(error.to_string()))
@@ -439,43 +457,35 @@ const OUTPUT_VALUE_SIZE: usize = 8;
 /// `scriptSig`, and sequence number, and a legacy output its value and
 /// `compactSize`-prefixed `scriptPubKey`, as in a version 5 transaction. A
 /// post-quantum input also counts the 2-byte `sighashInfo` of its
-/// authorizing data, and a post-quantum output is a fixed 42 bytes. Zakura's
-/// transaction builder counts each part the same way when it computes the
-/// ZIP 317 fee.
-fn transparent_sizes(transaction: &ZakuraTransaction) -> (u32, u32) {
-    let legacy = transaction.transparent_bundle();
-    let post_quantum = transaction.pq_parts();
-    let legacy_inputs = legacy.map_or(0, |bundle| {
-        bundle
-            .vin
-            .iter()
-            .map(|input| OUTPOINT_AND_SEQUENCE_SIZE + input.script_sig().serialized_size())
-            .sum()
-    });
-    let post_quantum_inputs = post_quantum.map_or(0, |parts| {
-        parts
-            .inputs()
-            .iter()
-            .map(|input| {
-                OUTPOINT_AND_SEQUENCE_SIZE
-                    + SIGHASH_INFO_V0.len()
-                    + input.script_sig().serialized_size()
-            })
-            .sum()
-    });
-    let legacy_outputs = legacy.map_or(0, |bundle| {
-        bundle
-            .vout
-            .iter()
-            .map(|output| OUTPUT_VALUE_SIZE + output.script_pubkey().serialized_size())
-            .sum()
-    });
-    let post_quantum_outputs = post_quantum.map_or(0, |parts| {
-        parts
-            .outputs()
-            .len()
-            .saturating_mul(PqTxOut::SERIALIZED_SIZE)
-    });
+/// authorizing data, and a post-quantum output is a fixed 42 bytes, matching
+/// `zcash_primitives`'s ZIP 317 fee rule.
+fn transparent_sizes(transaction: &Nu8Transaction) -> (u32, u32) {
+    let Some(bundle) = transaction.transparent_bundle() else {
+        return (0, 0);
+    };
+    let legacy_inputs: usize = bundle
+        .vin()
+        .iter()
+        .map(|input| OUTPOINT_AND_SEQUENCE_SIZE + script_serialized_size(input.script_sig()))
+        .sum();
+    let post_quantum_inputs: usize = bundle
+        .pq_inputs()
+        .iter()
+        .map(|input| {
+            OUTPOINT_AND_SEQUENCE_SIZE
+                + SIGHASH_INFO_V0_SIZE
+                + script_serialized_size(input.script_sig())
+        })
+        .sum();
+    let legacy_outputs: usize = bundle
+        .vout()
+        .iter()
+        .map(|output| OUTPUT_VALUE_SIZE + script_serialized_size(output.script_pubkey()))
+        .sum();
+    let post_quantum_outputs = bundle
+        .pq_outputs()
+        .len()
+        .saturating_mul(POST_QUANTUM_OUTPUT_SIZE);
     let size = |legacy: usize, post_quantum: usize| {
         u32::try_from(legacy.saturating_add(post_quantum)).unwrap_or(u32::MAX)
     };
@@ -485,14 +495,18 @@ fn transparent_sizes(transaction: &ZakuraTransaction) -> (u32, u32) {
     )
 }
 
-pub(super) fn component_counts(transaction: &ZakuraTransaction) -> TransactionComponentCounts {
+pub(super) fn component_counts(transaction: &Nu8Transaction) -> TransactionComponentCounts {
     let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
-    let (legacy_inputs, legacy_outputs) = transaction
+    let (legacy_inputs, legacy_outputs, pq_inputs, pq_outputs) = transaction
         .transparent_bundle()
-        .map_or((0, 0), |bundle| (bundle.vin.len(), bundle.vout.len()));
-    let (pq_inputs, pq_outputs) = transaction.pq_parts().map_or((0, 0), |parts| {
-        (parts.inputs().len(), parts.outputs().len())
-    });
+        .map_or((0, 0, 0, 0), |bundle| {
+            (
+                bundle.vin().len(),
+                bundle.vout().len(),
+                bundle.pq_inputs().len(),
+                bundle.pq_outputs().len(),
+            )
+        });
     let (transparent_input_size_bytes, transparent_output_size_bytes) =
         transparent_sizes(transaction);
     let (sapling_spends, sapling_outputs) = transaction.sapling_bundle().map_or((0, 0), |bundle| {
@@ -527,12 +541,12 @@ pub(super) fn component_counts(transaction: &ZakuraTransaction) -> TransactionCo
 }
 
 pub(super) fn public_facts(
-    transaction: &ZakuraTransaction,
+    transaction: &Nu8Transaction,
     serialized_size_bytes: usize,
 ) -> Result<TransactionPublicFacts, DecodeError> {
     let version = version(transaction);
     let counts = component_counts(transaction);
-    let is_coinbase = transaction.is_coinbase();
+    let is_coinbase = is_nu8_coinbase(transaction);
     let transaction_id = transaction_id(transaction);
     let auth_digest = auth_digest(transaction).ok_or_else(|| DecodeError::Malformed {
         reason: "witnessed transaction has no 32-byte auth digest".to_owned(),
@@ -541,6 +555,7 @@ pub(super) fn public_facts(
     wtxid_bytes[..32].copy_from_slice(&transaction_id.as_bytes());
     wtxid_bytes[32..].copy_from_slice(&auth_digest.as_bytes());
     let explicit_fee_zat = stated_fee_zat(transaction)?;
+    let zip233_amount_zat = zip233_amount_zat(transaction);
     Ok(TransactionPublicFacts {
         transaction_id,
         auth_digest: Some(auth_digest),
@@ -569,37 +584,57 @@ pub(super) fn public_facts(
         is_coinbase,
         unsupported_sections: Vec::new(),
         explicit_fee_zat,
+        zip233_amount_zat,
     })
 }
 
 /// Returns the fee a version 7 transaction that is not a coinbase states, and
 /// `None` for any other transaction.
-pub(super) fn stated_fee_zat(transaction: &ZakuraTransaction) -> Result<Option<u64>, DecodeError> {
-    match transaction.v7_fields() {
-        Some(fields) if !transaction.is_coinbase() => {
-            u64::try_from(-i64::from(fields.value_deltas.fee))
-                .map(Some)
-                .map_err(|_| DecodeError::Malformed {
-                    reason: "version 7 fee bundle delta is not a fee".to_owned(),
-                })
-        }
-        Some(_) | None => Ok(None),
+///
+/// An absent fee bundle delta in a non-coinbase version 7 transaction states
+/// a zero-zatoshi fee, because ZIP 248 omits zero entries from
+/// `mValuePoolDeltas`.
+pub(super) fn stated_fee_zat(transaction: &Nu8Transaction) -> Result<Option<u64>, DecodeError> {
+    if transaction.version() != Nu8TransactionVersion::V7 || is_nu8_coinbase(transaction) {
+        return Ok(None);
     }
+    let fee_delta = transaction
+        .value_pool_deltas()
+        .value_delta(BundleType::FEE)
+        .map_or(0_i64, i64::from);
+    u64::try_from(-fee_delta)
+        .map(Some)
+        .map_err(|_| DecodeError::Malformed {
+            reason: "version 7 fee bundle delta is not a fee".to_owned(),
+        })
+}
+
+/// Returns the ZIP 233 NSM removal amount a version 7 transaction states in
+/// its bundle type 6 value pool delta, or `None` when absent.
+pub(super) fn zip233_amount_zat(transaction: &Nu8Transaction) -> Option<u64> {
+    if transaction.version() != Nu8TransactionVersion::V7 {
+        return None;
+    }
+    transaction
+        .value_pool_deltas()
+        .zip233_amount()
+        .map(u64::from)
 }
 
 /// Applies the lock-time rule `zebra-chain` applies: a zero lock time, or one
 /// that every input's final sequence number disables, is no lock time.
-fn lock_time(transaction: &ZakuraTransaction) -> LockTime {
+fn lock_time(transaction: &Nu8Transaction) -> LockTime {
     let raw_lock_time = transaction.lock_time();
-    let enabled = transaction
-        .transparent_bundle()
-        .is_some_and(|bundle| bundle.vin.iter().any(|input| input.sequence() != u32::MAX))
-        || transaction.pq_parts().is_some_and(|parts| {
-            parts
-                .inputs()
+    let enabled = transaction.transparent_bundle().is_some_and(|bundle| {
+        bundle
+            .vin()
+            .iter()
+            .any(|input| input.sequence() != u32::MAX)
+            || bundle
+                .pq_inputs()
                 .iter()
                 .any(|input| input.sequence() != u32::MAX)
-        });
+    });
     match raw_lock_time {
         0 => LockTime::Unlocked,
         _ if !enabled => LockTime::Unlocked,
@@ -609,7 +644,7 @@ fn lock_time(transaction: &ZakuraTransaction) -> LockTime {
 }
 
 pub(super) fn public_fact_set(
-    transaction: &ZakuraTransaction,
+    transaction: &Nu8Transaction,
     serialized_size_bytes: usize,
 ) -> Result<TransactionPublicFactSet, DecodeError> {
     let public_facts = public_facts(transaction, serialized_size_bytes)?;
@@ -625,15 +660,20 @@ pub(super) fn public_fact_set(
     );
     let lockbox_deposits = transaction
         .coinbase_bundle()
-        .map_or_else(Vec::new, |bundle| {
+        .map_or(Ok(Vec::new()), |bundle| {
             bundle
                 .lockbox_deposits()
                 .iter()
-                .map(|deposit| {
-                    LockboxDeposit::new(deposit.lockbox_id.id(), u64::from(deposit.value))
+                .map(|&(lockbox_id, amount)| {
+                    let lockbox_id = u32::try_from(lockbox_id.to_u64()).map_err(|_| {
+                        DecodeError::ComponentIndexOverflow {
+                            component: "lockbox id",
+                        }
+                    })?;
+                    Ok(LockboxDeposit::new(lockbox_id, u64::from(amount)))
                 })
-                .collect()
-        });
+                .collect::<Result<Vec<_>, DecodeError>>()
+        })?;
     Ok(TransactionPublicFactSet {
         public_facts,
         intrinsic_value_balances,
@@ -649,13 +689,13 @@ fn component_index(position: usize, component: &'static str) -> Result<u32, Deco
 }
 
 fn transparent_inputs(
-    transaction: &ZakuraTransaction,
+    transaction: &Nu8Transaction,
 ) -> Result<Vec<TransparentInputFact>, DecodeError> {
     let Some(bundle) = transaction.transparent_bundle() else {
         return Ok(Vec::new());
     };
     let mut inputs = Vec::new();
-    for (position, input) in bundle.vin.iter().enumerate() {
+    for (position, input) in bundle.vin().iter().enumerate() {
         let input_index = component_index(position, "transparent input")?;
         let prevout = input.prevout();
         if is_null_outpoint(prevout.hash(), prevout.n()) {
@@ -669,52 +709,53 @@ fn transparent_inputs(
     Ok(inputs)
 }
 
-fn post_quantum_output(output: &PqTxOut) -> PostQuantumOutput {
-    PostQuantumOutput {
-        value_zat: u64::from(output.value()),
-        format: output.format(),
-        scheme: output.scheme(),
-        commitment: *output.commitment(),
-    }
-}
-
-fn post_quantum_prevout(
-    input: &PqTxIn<<Authorized as Authorization>::TransparentAuth>,
-) -> TransparentOutPoint {
-    let prevout = input.prevout();
-    TransparentOutPoint::new(TransactionId::from_bytes(*prevout.hash()), prevout.n())
-}
-
 /// Returns the post-quantum outputs in order, before they take their
 /// outpoint indexes, and the outpoints the post-quantum inputs spend.
 pub(super) fn post_quantum_transparent_facts(
-    transaction: &ZakuraTransaction,
+    transaction: &Nu8Transaction,
 ) -> PostQuantumTransparentFacts {
-    let Some(parts) = transaction.pq_parts() else {
+    let Some(bundle) = transaction.transparent_bundle() else {
         return PostQuantumTransparentFacts::default();
     };
     PostQuantumTransparentFacts {
-        outputs: parts.outputs().iter().map(post_quantum_output).collect(),
-        spent_outpoints: parts.inputs().iter().map(post_quantum_prevout).collect(),
+        outputs: bundle
+            .pq_outputs()
+            .iter()
+            .map(|output| PostQuantumOutput {
+                value_zat: u64::from(output.value()),
+                format: POST_QUANTUM_FORMAT_0,
+                scheme: output.scheme().to_byte(),
+                commitment: *output.commitment().as_bytes(),
+            })
+            .collect(),
+        spent_outpoints: bundle
+            .pq_inputs()
+            .iter()
+            .map(|input| {
+                let prevout = input.prevout();
+                TransparentOutPoint::new(TransactionId::from_bytes(*prevout.hash()), prevout.n())
+            })
+            .collect(),
     }
 }
 
 /// Returns the outpoints the post-quantum inputs spend, each numbered by its
 /// position among them.
 fn post_quantum_inputs(
-    transaction: &ZakuraTransaction,
+    transaction: &Nu8Transaction,
 ) -> Result<Vec<TransparentInputFact>, DecodeError> {
-    let Some(parts) = transaction.pq_parts() else {
+    let Some(bundle) = transaction.transparent_bundle() else {
         return Ok(Vec::new());
     };
-    parts
-        .inputs()
+    bundle
+        .pq_inputs()
         .iter()
         .enumerate()
         .map(|(position, input)| {
+            let prevout = input.prevout();
             Ok(TransparentInputFact::new(
                 component_index(position, "post-quantum input")?,
-                post_quantum_prevout(input),
+                TransparentOutPoint::new(TransactionId::from_bytes(*prevout.hash()), prevout.n()),
             ))
         })
         .collect()
@@ -724,33 +765,36 @@ fn post_quantum_inputs(
 /// output indexes after the `n` legacy outputs: post-quantum output `j` has
 /// index `n + j`.
 fn transparent_outputs(
-    transaction: &ZakuraTransaction,
+    transaction: &Nu8Transaction,
 ) -> Result<Vec<TransparentOutputFact>, DecodeError> {
-    let legacy_outputs = transaction
-        .transparent_bundle()
-        .map_or(&[][..], |bundle| bundle.vout.as_slice());
+    let Some(bundle) = transaction.transparent_bundle() else {
+        return Ok(Vec::new());
+    };
     let mut outputs = Vec::new();
-    for (position, output) in legacy_outputs.iter().enumerate() {
+    for (position, output) in bundle.vout().iter().enumerate() {
         outputs.push(TransparentOutputFact::script(
             component_index(position, "transparent output")?,
             u64::from(output.value()),
             output.script_pubkey().0.0.clone(),
         ));
     }
-    let pq_outputs = transaction
-        .pq_parts()
-        .map_or(&[][..], |parts| parts.outputs());
-    for (position, output) in pq_outputs.iter().enumerate() {
-        let output_index = legacy_outputs.len().checked_add(position).ok_or(
-            DecodeError::ComponentIndexOverflow {
-                component: "post-quantum output",
-            },
-        )?;
-        let output = post_quantum_output(output);
+    for (position, output) in bundle.pq_outputs().iter().enumerate() {
+        let output_index =
+            bundle
+                .pq_output_index(position)
+                .ok_or(DecodeError::ComponentIndexOverflow {
+                    component: "post-quantum output",
+                })?;
+        let post_quantum = PostQuantumOutput {
+            value_zat: u64::from(output.value()),
+            format: POST_QUANTUM_FORMAT_0,
+            scheme: output.scheme().to_byte(),
+            commitment: *output.commitment().as_bytes(),
+        };
         outputs.push(TransparentOutputFact {
-            output_index: component_index(output_index, "post-quantum output")?,
-            value_zat: output.value_zat,
-            lock: output.lock(),
+            output_index,
+            value_zat: post_quantum.value_zat,
+            lock: post_quantum.lock(),
         });
     }
     Ok(outputs)
@@ -786,7 +830,7 @@ macro_rules! compact_actions {
 /// the compact format carries transparent outputs as scripts, and a
 /// post-quantum output has none.
 pub(super) fn compact_transaction_data(
-    transaction: &ZakuraTransaction,
+    transaction: &Nu8Transaction,
 ) -> Result<CompactTransactionData, DecodeError> {
     let (sapling_spends, sapling_outputs) = match transaction.sapling_bundle() {
         Some(bundle) => (
@@ -820,7 +864,7 @@ pub(super) fn compact_transaction_data(
         ironwood_actions: compact_actions!(transaction.ironwood_bundle())?,
         transparent_inputs: transparent
             .into_iter()
-            .flat_map(|bundle| &bundle.vin)
+            .flat_map(|bundle| bundle.vin().iter())
             .filter(|input| !is_null_outpoint(input.prevout().hash(), input.prevout().n()))
             .map(|input| CompactTransparentInput {
                 previous_transaction_id: TransactionId::from_bytes(*input.prevout().hash()),
@@ -829,7 +873,7 @@ pub(super) fn compact_transaction_data(
             .collect(),
         transparent_outputs: transparent
             .into_iter()
-            .flat_map(|bundle| &bundle.vout)
+            .flat_map(|bundle| bundle.vout().iter())
             .map(|output| CompactTransparentOutput {
                 value_zat: u64::from(output.value()),
                 script_pub_key: output.script_pubkey().0.0.clone(),
@@ -839,5 +883,5 @@ pub(super) fn compact_transaction_data(
 }
 
 #[cfg(test)]
-#[path = "zakura_tests.rs"]
+#[path = "nu8_tests.rs"]
 mod tests;

@@ -2219,6 +2219,7 @@ mod tests {
                     is_coinbase: false,
                     unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
                     explicit_fee_zat: None,
+                    zip233_amount_zat: None,
                 },
                 serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[1, 2]),
                 intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),

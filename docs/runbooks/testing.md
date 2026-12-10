@@ -173,7 +173,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-source/src/source_block.rs \
   --file crates/zinder-source/src/decode/block.rs \
   --file crates/zinder-source/src/decode/transaction.rs \
-  --file crates/zinder-source/src/decode/zakura.rs \
+  --file crates/zinder-source/src/decode/nu8.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
   --file crates/zinder-segments/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
@@ -198,7 +198,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --re 'zinder-wallet-rocksdb/src/store\.rs:.*\b(hash_prefix_key_ranges|HashPrefixKeyRange|fold_hash_prefix_ranges|HashPrefixRangeTotals|scan_range_count|primary_output_scan_range_count|address_transaction_scan_range_count|read_back_primary_output_rows|scan_primary_output_range|read_back_address_transaction_rows|scan_address_transaction_range|AddressTransactionTotals|PrimaryOutputTotals|PrimaryScanRange|SharedExpectedReorgUndoSuffix|spawn_validation_scan)\b' \
   --re '(utxo_set_commitment|zinder-wallet-projection/src/digest)\.rs:.*\b(combine|fold_lanes)\b' \
   --re 'decode/(block|transaction)\.rs:.*\b(parse_block|bytes_consumed|verify_transaction_merkle_root|transaction_identifiers|witnessed_transaction_identifiers|transaction_component_counts|serialized_size|compact_transaction_data|compact_sapling_outputs|compact_orchard_actions|compact_note_ciphertext_prefix)\b' \
-  --re 'decode/zakura\.rs:.*\b(backend_for|check_transaction_rules|is_null_outpoint|admits_transaction_version|knows_consensus_branch|minimum_transaction_size|refusal|undecoded_bundle|undefined_post_quantum_pair|post_quantum_pair_offsets|transparent_sizes|compact_transaction_data)\b' \
+  --re 'decode/nu8\.rs:.*\b(backend_for|read_v7_transaction|check_legacy_transaction_rules|v7_refusal|validates_with_defined_post_quantum_outputs|is_null_outpoint|admits_transaction_version|knows_consensus_branch|minimum_transaction_size|stated_fee_zat|zip233_amount_zat|transparent_sizes|compact_transaction_data)\b' \
   --re 'transaction_public_facts\.rs:.*\b(logical_actions|transparent_sizes_fit_counts)\b|canonical_block_replay\.rs:.*\bcheck_format_facts\b' \
   --re 'transaction_fee\.rs:.*\b(derive_lightwalletd_compact_fee|transaction_fee_zat|TransactionFeeBasis::new|TransactionFeeBasis::fee_zat|PendingTransactionFee::fee_zat|reads_value_flow|settled_fee_zat|zip317_fee_reduction_height|zip317_marginal_fee_zat|zip317_fee_for_logical_actions_zat|zip317_conventional_fee_zat)\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
   --re 'upgrade_park\.rs:.*\b(first_undecodable_activation|UpgradeSchedules::boundary|newer_protocol_refusal|classify_preparation_failure|corroborate|UndecodableUpgrade::detail|UndecodableUpgrade::named_by_schedule|UpgradePark::bound|UpgradePark::replacement_bound|lower_boundary|release_unless_scheduled|release_after_commit)\b' \

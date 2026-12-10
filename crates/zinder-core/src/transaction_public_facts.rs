@@ -385,6 +385,14 @@ pub struct TransactionPublicFacts {
     /// `None` for earlier versions, whose fee is derived from their value
     /// flow, and for a coinbase, whose fee bundle holds the fees it collects.
     pub explicit_fee_zat: Option<u64>,
+    /// Value a version 7 transaction removes from circulation into the
+    /// Network Sustainability Mechanism, in zatoshis: the negated value delta
+    /// of its ZIP 233 NSM bundle (bundle type 6,
+    /// [ZIP 233](https://zips.z.cash/zip-0233)).
+    ///
+    /// `None` when the transaction carries no ZIP 233 NSM delta, including
+    /// every transaction before version 7.
+    pub zip233_amount_zat: Option<u64>,
 }
 
 impl TransactionPublicFacts {

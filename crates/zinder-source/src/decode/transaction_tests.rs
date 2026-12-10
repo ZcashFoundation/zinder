@@ -765,14 +765,14 @@ fn transparent_sizes_count_each_script_and_its_length_prefix() -> Result<(), Box
             u32::try_from(expected_input_size)?,
             u32::try_from(expected_output_size)?,
         );
-        let zakura_decoded = DecodedTransaction {
-            transaction: LibraryTransaction::Zakura(crate::decode::zakura::read_transaction(
+        let nu8_decoded = DecodedTransaction {
+            transaction: LibraryTransaction::Nu8(crate::decode::nu8::read_transaction(
                 Cursor::new(&bytes),
                 &bytes,
             )?),
             byte_range: 0..bytes.len(),
         };
-        for decoded in [decode_transaction(&bytes)?, zakura_decoded] {
+        for decoded in [decode_transaction(&bytes)?, nu8_decoded] {
             let counts = decoded.component_counts();
             assert_eq!(
                 (
@@ -829,14 +829,14 @@ fn both_backends_read_version_5_and_6_fixtures_to_the_same_facts() -> Result<(),
             if !matches!(version, TransactionVersion::V5 | TransactionVersion::V6) {
                 continue;
             }
-            let zakura_decoded = DecodedTransaction {
-                transaction: LibraryTransaction::Zakura(crate::decode::zakura::read_transaction(
+            let nu8_decoded = DecodedTransaction {
+                transaction: LibraryTransaction::Nu8(crate::decode::nu8::read_transaction(
                     Cursor::new(&raw_transaction),
                     &raw_transaction,
                 )?),
                 byte_range: zebra_decoded.byte_range(),
             };
-            assert_backends_agree(&zebra_decoded, &zakura_decoded, &activations)?;
+            assert_backends_agree(&zebra_decoded, &nu8_decoded, &activations)?;
             compared_versions.insert(version.effective_version());
         }
     }
@@ -846,39 +846,36 @@ fn both_backends_read_version_5_and_6_fixtures_to_the_same_facts() -> Result<(),
 
 fn assert_backends_agree(
     zebra_decoded: &DecodedTransaction,
-    zakura_decoded: &DecodedTransaction,
+    nu8_decoded: &DecodedTransaction,
     activations: &NetworkUpgradeActivations,
 ) -> Result<(), Box<dyn Error>> {
-    assert!(zakura_decoded.is_zakura_decoded());
+    assert!(nu8_decoded.is_nu8_decoded());
+    assert_eq!(nu8_decoded.transaction_id(), zebra_decoded.transaction_id());
+    assert_eq!(nu8_decoded.auth_digest(), zebra_decoded.auth_digest());
+    assert_eq!(nu8_decoded.version(), zebra_decoded.version());
+    assert_eq!(nu8_decoded.is_coinbase(), zebra_decoded.is_coinbase());
     assert_eq!(
-        zakura_decoded.transaction_id(),
-        zebra_decoded.transaction_id()
-    );
-    assert_eq!(zakura_decoded.auth_digest(), zebra_decoded.auth_digest());
-    assert_eq!(zakura_decoded.version(), zebra_decoded.version());
-    assert_eq!(zakura_decoded.is_coinbase(), zebra_decoded.is_coinbase());
-    assert_eq!(
-        zakura_decoded.has_transparent_inputs(),
+        nu8_decoded.has_transparent_inputs(),
         zebra_decoded.has_transparent_inputs()
     );
     assert_eq!(
-        zakura_decoded.coinbase_height(),
+        nu8_decoded.coinbase_height(),
         zebra_decoded.coinbase_height()
     );
     assert_eq!(
-        zakura_decoded.coinbase_miner_data(),
+        nu8_decoded.coinbase_miner_data(),
         zebra_decoded.coinbase_miner_data()
     );
     assert_eq!(
-        zakura_decoded.component_counts(),
+        nu8_decoded.component_counts(),
         zebra_decoded.component_counts()
     );
     assert_eq!(
-        zakura_decoded.public_fact_set(None, activations)?,
+        nu8_decoded.public_fact_set(None, activations)?,
         zebra_decoded.public_fact_set(None, activations)?
     );
     assert_eq!(
-        zakura_decoded.compact_transaction_data()?,
+        nu8_decoded.compact_transaction_data()?,
         zebra_decoded.compact_transaction_data()?
     );
     Ok(())

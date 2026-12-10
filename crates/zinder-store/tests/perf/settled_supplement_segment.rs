@@ -190,6 +190,7 @@ fn build_dense_canonical_facts(block: &CompactBlockArtifact) -> CanonicalBlockFa
                 is_coinbase: pos == 0,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0x33; 16]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, 0, 25_000, 0),

@@ -506,7 +506,7 @@ mod tests {
             4,
             0xFFFF_FFF7,
         );
-        let zip_233_bundle = version_7_with_zip_233_delta();
+        let unregistered_bundle = version_7_with_unregistered_bundle_type();
         let undefined_post_quantum_scheme =
             Nu8RegtestChain::load()?.with_post_quantum_output_pair(0, 2)?;
         let node_identity = (
@@ -518,7 +518,7 @@ mod tests {
             unknown_branch,
             version_eight,
             other_version_7_draft,
-            zip_233_bundle,
+            unregistered_bundle,
             undefined_post_quantum_scheme,
         ] {
             assert!(
@@ -656,16 +656,16 @@ mod tests {
         Ok(())
     }
 
-    /// A version 7 transaction under NU8 whose only entry is a ZIP 233 value
-    /// pool delta, a bundle the decoding library does not activate.
-    fn version_7_with_zip_233_delta() -> Vec<u8> {
+    /// A version 7 transaction under NU8 whose only entry is an unregistered
+    /// bundle type (bundle type 7), which this build does not decode.
+    fn version_7_with_unregistered_bundle_type() -> Vec<u8> {
         let mut transaction: Vec<u8> = [0x8000_0007_u32, 0x8787_A320, 0x42E1_3092, 0]
             .iter()
             .flat_map(|field| field.to_le_bytes())
             .collect();
-        // One value pool delta of bundle type 6, variant 0, then empty
-        // effecting and authorizing maps.
-        transaction.extend([1, 6, 0]);
+        // One value pool delta of unregistered bundle type 7, variant 0, then
+        // empty effecting and authorizing maps.
+        transaction.extend([1, 7, 0]);
         transaction.extend((-1_i64).to_le_bytes());
         transaction.extend([0, 0]);
         transaction

@@ -23,7 +23,7 @@ use zinder_core::{
 
 use super::{
     DecodeError,
-    zakura::{self, Backend, ZakuraTransaction},
+    nu8::{self, Backend, Nu8Transaction},
 };
 
 /// Bytes of a note ciphertext that a compact output carries for wallet
@@ -66,11 +66,11 @@ pub struct DecodedTransaction {
 }
 
 /// The library value behind a [`DecodedTransaction`], from the backend
-/// [`zakura::backend_for`] chose.
+/// [`nu8::backend_for`] chose.
 #[derive(Clone)]
 pub(super) enum LibraryTransaction {
     Zebra(Arc<ZebraTransaction>),
-    Zakura(Arc<ZakuraTransaction>),
+    Nu8(Arc<Nu8Transaction>),
 }
 
 impl fmt::Debug for DecodedTransaction {
@@ -149,7 +149,7 @@ pub(super) fn read_library_transaction(
     reader: impl std::io::Read,
     transaction_bytes: &[u8],
 ) -> Result<LibraryTransaction, DecodeError> {
-    match zakura::backend_for(transaction_bytes) {
+    match nu8::backend_for(transaction_bytes) {
         Backend::Zebra => {
             let transaction = ZebraTransaction::zcash_deserialize(reader).map_err(|error| {
                 DecodeError::from_transaction_refusal(transaction_bytes, error.to_string())
@@ -159,8 +159,8 @@ pub(super) fn read_library_transaction(
             }
             Ok(LibraryTransaction::Zebra(Arc::new(transaction)))
         }
-        Backend::Zakura => {
-            zakura::read_transaction(reader, transaction_bytes).map(LibraryTransaction::Zakura)
+        Backend::Nu8 => {
+            nu8::read_transaction(reader, transaction_bytes).map(LibraryTransaction::Nu8)
         }
     }
 }
@@ -171,7 +171,7 @@ impl LibraryTransaction {
     pub(super) fn minimum_serialized_size(&self) -> u64 {
         match self {
             Self::Zebra(_) => MIN_TRANSPARENT_TX_SIZE,
-            Self::Zakura(transaction) => zakura::minimum_transaction_size(transaction),
+            Self::Nu8(transaction) => nu8::minimum_transaction_size(transaction),
         }
     }
 }
@@ -184,20 +184,20 @@ impl DecodedTransaction {
         }
     }
 
-    /// Returns the `zebra-chain` value, or `None` when the Zakura backend
+    /// Returns the `zebra-chain` value, or `None` when the NU8 backend
     /// decoded the transaction.
     #[cfg(test)]
     pub(super) fn zebra_transaction(&self) -> Option<&ZebraTransaction> {
         match &self.transaction {
             LibraryTransaction::Zebra(transaction) => Some(transaction),
-            LibraryTransaction::Zakura(_) => None,
+            LibraryTransaction::Nu8(_) => None,
         }
     }
 
-    /// Returns whether the Zakura backend decoded the transaction.
+    /// Returns whether the NU8 backend decoded the transaction.
     #[cfg(test)]
-    pub(super) const fn is_zakura_decoded(&self) -> bool {
-        matches!(self.transaction, LibraryTransaction::Zakura(_))
+    pub(super) const fn is_nu8_decoded(&self) -> bool {
+        matches!(self.transaction, LibraryTransaction::Nu8(_))
     }
 
     /// Returns the transaction ID.
@@ -210,7 +210,7 @@ impl DecodedTransaction {
             LibraryTransaction::Zebra(transaction) => {
                 TransactionId::from_bytes(transaction.hash().0)
             }
-            LibraryTransaction::Zakura(transaction) => zakura::transaction_id(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::transaction_id(transaction),
         }
     }
 
@@ -222,7 +222,7 @@ impl DecodedTransaction {
             LibraryTransaction::Zebra(transaction) => transaction
                 .auth_digest()
                 .map(|digest| AuthDigest::from_bytes(digest.0)),
-            LibraryTransaction::Zakura(transaction) => zakura::auth_digest(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::auth_digest(transaction),
         }
     }
 
@@ -231,7 +231,7 @@ impl DecodedTransaction {
     pub fn version(&self) -> TransactionVersion {
         match &self.transaction {
             LibraryTransaction::Zebra(transaction) => classify_transaction_version(transaction),
-            LibraryTransaction::Zakura(transaction) => zakura::version(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::version(transaction),
         }
     }
 
@@ -254,7 +254,7 @@ impl DecodedTransaction {
     pub fn is_coinbase(&self) -> bool {
         match &self.transaction {
             LibraryTransaction::Zebra(transaction) => transaction.is_coinbase(),
-            LibraryTransaction::Zakura(transaction) => zakura::is_coinbase(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::is_coinbase(transaction),
         }
     }
 
@@ -271,7 +271,17 @@ impl DecodedTransaction {
     pub fn stated_fee_zat(&self) -> Result<Option<u64>, DecodeError> {
         match &self.transaction {
             LibraryTransaction::Zebra(_) => Ok(None),
-            LibraryTransaction::Zakura(transaction) => zakura::stated_fee_zat(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::stated_fee_zat(transaction),
+        }
+    }
+
+    /// Returns the ZIP 233 NSM removal amount a version 7 transaction states
+    /// in its bundle type 6 value pool delta, or `None` when absent.
+    #[must_use]
+    pub fn zip233_amount_zat(&self) -> Option<u64> {
+        match &self.transaction {
+            LibraryTransaction::Zebra(_) => None,
+            LibraryTransaction::Nu8(transaction) => nu8::zip233_amount_zat(transaction),
         }
     }
 
@@ -281,7 +291,7 @@ impl DecodedTransaction {
     pub fn has_transparent_inputs(&self) -> bool {
         match &self.transaction {
             LibraryTransaction::Zebra(transaction) => transaction.has_transparent_inputs(),
-            LibraryTransaction::Zakura(transaction) => zakura::has_transparent_inputs(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::has_transparent_inputs(transaction),
         }
     }
 
@@ -303,7 +313,7 @@ impl DecodedTransaction {
                     }
                     ZebraTransparentInput::PrevOut { .. } => None,
                 }),
-            LibraryTransaction::Zakura(transaction) => zakura::coinbase_height(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::coinbase_height(transaction),
         }
     }
 
@@ -318,7 +328,7 @@ impl DecodedTransaction {
                 .iter()
                 .find_map(ZebraTransparentInput::miner_data)
                 .cloned(),
-            LibraryTransaction::Zakura(transaction) => zakura::coinbase_miner_data(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::coinbase_miner_data(transaction),
         }
     }
 
@@ -332,7 +342,7 @@ impl DecodedTransaction {
     pub fn component_counts(&self) -> TransactionComponentCounts {
         match &self.transaction {
             LibraryTransaction::Zebra(transaction) => transaction_component_counts(transaction),
-            LibraryTransaction::Zakura(transaction) => zakura::component_counts(transaction),
+            LibraryTransaction::Nu8(transaction) => nu8::component_counts(transaction),
         }
     }
 
@@ -358,8 +368,8 @@ impl DecodedTransaction {
                 mined_height,
                 activations,
             ),
-            LibraryTransaction::Zakura(transaction) => {
-                zakura::public_facts(transaction, self.serialized_size())
+            LibraryTransaction::Nu8(transaction) => {
+                nu8::public_facts(transaction, self.serialized_size())
             }
         }
     }
@@ -384,8 +394,8 @@ impl DecodedTransaction {
                 mined_height,
                 activations,
             ),
-            LibraryTransaction::Zakura(transaction) => {
-                zakura::public_fact_set(transaction, self.serialized_size())
+            LibraryTransaction::Nu8(transaction) => {
+                nu8::public_fact_set(transaction, self.serialized_size())
             }
         }
     }
@@ -397,8 +407,8 @@ impl DecodedTransaction {
     pub fn post_quantum_transparent_facts(&self) -> PostQuantumTransparentFacts {
         match &self.transaction {
             LibraryTransaction::Zebra(_) => PostQuantumTransparentFacts::default(),
-            LibraryTransaction::Zakura(transaction) => {
-                zakura::post_quantum_transparent_facts(transaction)
+            LibraryTransaction::Nu8(transaction) => {
+                nu8::post_quantum_transparent_facts(transaction)
             }
         }
     }
@@ -418,8 +428,8 @@ impl DecodedTransaction {
     pub fn compact_transaction_data(&self) -> Result<CompactTransactionData, DecodeError> {
         let transaction = match &self.transaction {
             LibraryTransaction::Zebra(transaction) => transaction,
-            LibraryTransaction::Zakura(transaction) => {
-                return zakura::compact_transaction_data(transaction);
+            LibraryTransaction::Nu8(transaction) => {
+                return nu8::compact_transaction_data(transaction);
             }
         };
         Ok(CompactTransactionData {
@@ -540,6 +550,7 @@ fn transaction_public_facts(
         is_coinbase,
         unsupported_sections,
         explicit_fee_zat: None,
+        zip233_amount_zat: None,
     })
 }
 

@@ -915,6 +915,7 @@ mod tests {
                 is_coinbase: false,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
