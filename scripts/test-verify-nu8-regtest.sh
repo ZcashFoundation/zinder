@@ -322,12 +322,16 @@ transfer_parts() (
             valuePoolDeltas: [
               {bundleType: 5, bundleVariant: 0, valueZat: -1000},
               {bundleType: 5, bundleVariant: 1, valueZat: -1},
+              {bundleType: 6, bundleVariant: 0, valueZat: -500000},
+              {bundleType: 6, bundleVariant: 1, valueZat: 7},
               {bundleType: 4, bundleVariant: 0, valueZat: -2}],
             pqvout: [{n: 0, valueZat: 5, format: 1, scheme: 1, commitment: "cc"}]},
             {txid: "03", version: 7, hex: "0700008020a38787", vin: [{coinbase: "00"}],
               vout: [], pqvout: [{n: 0, valueZat: 6, format: 0, scheme: 1, commitment: "dd"}]}]}
           | if $mode == "old-group" then .tx[0].hex = "07000080f7ffffff"
             elif $mode == "duplicate-fee" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[0]]
+            elif $mode == "duplicate-nsm" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[2]]
+            elif $mode == "positive-nsm" then .tx[0].valuePoolDeltas[2].valueZat = 1
             else . end' ;;
       *) return 1 ;;
     esac
@@ -337,12 +341,12 @@ transfer_parts() (
   eval "$(extract_function base64_map)"
   eval "$(extract_function snapshot_node_chain)"
   snapshot_node_chain "$work/chain.jsonl" 5 5 \
-    && jq -c '.txs[] | {compact, mempool_compact, script_input_count, fee_delta}' "$work/chain.jsonl"
+    && jq -c '.txs[] | {compact, mempool_compact, script_input_count, fee_delta, nsm_delta}' "$work/chain.jsonl"
 )
-parts=$(transfer_parts valid) || fail "the verifier rejected the ZIP 248 group ID and fee"
-[[ "$parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1,"fee_delta":-1000}
-{"compact":0,"mempool_compact":0,"script_input_count":1,"fee_delta":null}' ]] \
-  || fail "the verifier misread the transfer's parts or ZIP 248 fee: $parts"
+parts=$(transfer_parts valid) || fail "the verifier rejected the ZIP 248 group ID, fee, and NSM delta"
+[[ "$parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1,"fee_delta":-1000,"nsm_delta":-500000}
+{"compact":0,"mempool_compact":0,"script_input_count":1,"fee_delta":null,"nsm_delta":null}' ]] \
+  || fail "the verifier misread the transfer's parts, ZIP 248 fee, or ZIP 233 NSM delta: $parts"
 if transfer_parts old-group >"$fixture_root/old-group.log" 2>&1; then
   fail "the verifier accepted the former version 7 group ID"
 fi
@@ -351,6 +355,14 @@ if transfer_parts duplicate-fee >"$fixture_root/duplicate-fee.log" 2>&1; then
   fail "the verifier accepted duplicate fee bundles"
 fi
 grep -Fq 'duplicate ZIP 248 fee bundle' "$fixture_root/duplicate-fee.log" || fail "missing duplicate fee refusal"
+if transfer_parts duplicate-nsm >"$fixture_root/duplicate-nsm.log" 2>&1; then
+  fail "the verifier accepted duplicate NSM bundles"
+fi
+grep -Fq 'duplicate ZIP 233 NSM bundle' "$fixture_root/duplicate-nsm.log" || fail "missing duplicate NSM refusal"
+if transfer_parts positive-nsm >"$fixture_root/positive-nsm.log" 2>&1; then
+  fail "the verifier accepted a positive NSM delta"
+fi
+grep -Fq 'positive ZIP 233 NSM delta' "$fixture_root/positive-nsm.log" || fail "missing positive NSM refusal"
 
 # E8 replaces blocks down to the newest one holding a version 7 transaction
 # that GetMempoolTx serves, which a transfer from only script inputs into
@@ -897,7 +909,7 @@ e1_outcome() {
   )
 }
 [[ "$(e1_outcome populated)" == "passed E1" ]] || fail "E1 rejected a funded and spent post-quantum coin: $(e1_outcome populated)"
-grep -q '^mismatch E1 the node chain after NU8 holds {"version_7":0,"pqvout":0,"pqvin":0}' <<<"$(e1_outcome empty)" \
+grep -q '^mismatch E1 the node chain after NU8 holds {"version_7":0,"pqvout":0,"pqvin":0,"nsm":0}' <<<"$(e1_outcome empty)" \
   || fail "E1 passed a chain without post-quantum coins: $(e1_outcome empty)"
 
 # A block range or block detail read that fails is a mismatch for each block
@@ -1772,5 +1784,53 @@ tip_outcome() {
   || fail "the tip wait accepted services that do not answer: $(tip_outcome unanswered)"
 grep -q 'ExplorerQuery=\[0a0b, and a block at 4\]$' <<<"$(tip_outcome ahead)" \
   || fail "the tip wait accepted an Explorer that serves a block above the tip: $(tip_outcome ahead)"
+
+# E16 checks mined version 7 transactions carrying a ZIP 233 NSM delta (bundle
+# type 6, variant 0): exact mined bytes, v7 decoding, and paidFeeZat matching
+# the fee bundle alone rather than folding in the NSM delta.
+e16_outcome() {
+  local mode=$1
+  (
+    work="$fixture_root/e16-$mode"
+    mkdir -p "$work"
+    declare -A not_run=()
+    if [[ "$mode" == empty ]]; then
+      echo '{"txid":"a","version":7,"index":1,"height":133,"hex_b64":"AA==","fee_delta":-10000,"nsm_delta":null}' \
+        >"$work/v7-transactions.jsonl"
+      echo '{}' >"$work/transaction-reads.json"
+    else
+      echo '{"txid":"a","version":7,"index":1,"height":133,"hex_b64":"AA==","fee_delta":-10000,"nsm_delta":-500000}' \
+        >"$work/v7-transactions.jsonl"
+      local paid_fee="10000"
+      [[ "$mode" != fee-includes-nsm ]] || paid_fee="510000"
+      if [[ "$mode" == missing-read ]]; then
+        echo '{"a": {"native": null, "detail": null}}' >"$work/transaction-reads.json"
+      else
+        jq -nc --arg fee "$paid_fee" '{a: {
+          native: {location: {mined: {location: {blockHeight: 133, txIndexInBlock: 1}, rawTransactionBytes: "AA=="}}},
+          detail: {facts: {version: {kind: "TRANSACTION_VERSION_KIND_V7"}}, paidFeeZat: $fee}
+        }}' >"$work/transaction-reads.json"
+      fi
+    fi
+    eval "$jq_definitions"
+    tally() { printf 'tally %s %s\n%s' "$1" "$2" "$3"; }
+    note() { printf 'note %s %s\n' "$1" "$2"; }
+    eval "$(extract_function check_e16)"
+    check_e16
+    [[ -z "${not_run[E16]:-}" ]] || printf 'not_run E16 %s\n' "${not_run[E16]}"
+  )
+}
+[[ "$(e16_outcome populated)" == "tally E16 4
+note E16 1 ZIP 233 NSM transactions (500000 zat removed from circulation)" ]] \
+  || fail "E16 rejected a valid ZIP 233 NSM transaction: $(e16_outcome populated)"
+grep -Fq 'a: ExplorerQuery.TransactionDetail paid_fee_zat 510000, node fee 10000 (nsm_delta -500000)' \
+  <<<"$(e16_outcome fee-includes-nsm)" \
+  || fail "E16 accepted a paid_fee_zat that folded in the NSM delta: $(e16_outcome fee-includes-nsm)"
+grep -Fq 'a: WalletQuery.Transaction does not report it mined' <<<"$(e16_outcome missing-read)" \
+  || fail "E16 accepted a missing WalletQuery.Transaction read: $(e16_outcome missing-read)"
+grep -Fq 'a: ExplorerQuery.TransactionDetail failed' <<<"$(e16_outcome missing-read)" \
+  || fail "E16 accepted a failed ExplorerQuery.TransactionDetail read: $(e16_outcome missing-read)"
+[[ "$(e16_outcome empty)" == "not_run E16 the node chain holds no ZIP 233 NSM transaction" ]] \
+  || fail "E16 did not mark an NSM-free chain as not run: $(e16_outcome empty)"
 
 echo "verify-nu8-regtest checks passed"

@@ -802,7 +802,7 @@ ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232 \
   scripts/verify-nu8-regtest.sh
 ```
 
-The script prints one line per outcome from E1 to E15, each `pass`, `fail`,
+The script prints one line per outcome from E1 to E16, each `pass`, `fail`,
 or `not run`, and exits 1 when any outcome fails. A request that fails, or an
 answer the script cannot read, is a mismatch for the check that sent it, never
 an empty answer. A `documented gap` line

@@ -328,6 +328,6 @@ ADRs are written in present tense and describe the current decision. When a deci
 
 For the NU8 verifier, check the independent layout readers in
 `scripts/verify-nu8-regtest.sh` and `scripts/test-verify-nu8-regtest.sh`.
-Check the node fee bundle reader in
+Check the node fee and ZIP 233 NSM bundle reader in
 `services/zinder-ingest/tests/common/nu8_comparison.rs` and its stub response
 in `services/zinder-ingest/tests/integration/nu8_comparison.rs`.

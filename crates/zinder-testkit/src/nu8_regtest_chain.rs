@@ -1,11 +1,12 @@
 //! The Zakura NU8 Regtest chain fixture, decoded for tests.
 //!
 //! The fixture holds every block of a Zakura Regtest chain from genesis to
-//! height 133, captured from `zakurad` with `getblock` verbosity 0 and 2. NU8
-//! and post-quantum transparent coins activate at height
-//! [`NU8_ACTIVATION_HEIGHT`]. Each transaction carries the node's own answer
-//! for its identity, version, stated fee, inputs, and outputs, which tests
-//! compare against what Zinder derives from the raw bytes.
+//! height 133, captured from `zakurad` with `getblock` verbosity 0 and 2. NU8,
+//! post-quantum transparent coins, and the ZIP 233 NSM bundle activate at
+//! height [`NU8_ACTIVATION_HEIGHT`]. Each transaction carries the node's own
+//! answer for its identity, version, stated fee, ZIP 233 NSM delta, inputs,
+//! and outputs, which tests compare against what Zinder derives from the raw
+//! bytes.
 //!
 //! The fixture also holds the node's address index answers
 //! (`getaddressutxos`, `getaddressbalance`, and `getaddresstxids`) for every
@@ -74,6 +75,11 @@ pub struct Nu8TransactionOracle {
     pub coinbase_height: Option<BlockHeight>,
     /// Fee a version 7 transaction states, in zatoshis.
     pub explicit_fee_zat: Option<u64>,
+    /// Value a version 7 transaction removes from circulation through the
+    /// [ZIP 233] NSM bundle (bundle type 6, variant 0), in zatoshis.
+    ///
+    /// [ZIP 233]: https://zips.z.cash/zip-0233
+    pub zip233_amount_zat: Option<u64>,
     /// Value each lockbox receives from a version 7 coinbase transaction.
     pub lockbox_deposits: Vec<LockboxDeposit>,
     /// Output index and value of each script output.
@@ -175,8 +181,9 @@ pub enum Nu8ChainState {
     /// The tip at height 133. The answers before and after both
     /// reorganizations are identical to these.
     Final,
-    /// The block at height 133, whose transactions spend a post-quantum coin
-    /// and a zero-value script coin, invalidated: the tip is height 132.
+    /// The block at height 133, whose transactions spend a post-quantum coin,
+    /// spend a zero-value script coin, and remove value through a ZIP 233 NSM
+    /// delta, invalidated: the tip is height 132.
     ShallowReorgedOut,
     /// The block at height 124, whose transaction has two post-quantum
     /// inputs, invalidated: the tip is height 123.
@@ -774,6 +781,7 @@ fn transaction_oracle(transaction: &Value) -> Result<Nu8TransactionOracle> {
             .map(|height| u32::try_from(height).map(BlockHeight::new))
             .transpose()?,
         explicit_fee_zat: optional_unsigned(transaction, "explicit_fee_zat")?,
+        zip233_amount_zat: optional_unsigned(transaction, "zip233_amount_zat")?,
         lockbox_deposits: array(transaction, "lockbox_deposits")?
             .iter()
             .map(|deposit| {
@@ -946,18 +954,27 @@ fn unsigned(object: &Value, name: &str) -> Result<u64> {
         .ok_or_else(|| eyre!("the NU8 fixture field {name} is not an unsigned integer"))
 }
 
-/// Where the transparent effecting data of a version 7 transaction lies: the
-/// offset of its `compactSize` length, and the range of its bytes.
+/// One entry in a version 7 transaction's value pool delta list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ValuePoolDelta {
+    bundle_type: u64,
+    bundle_variant: u64,
+    delta_zat: i64,
+}
+
+/// Walks the header and value pool delta list of a version 7 transaction,
+/// returning each entry and the byte offset where the effect bundle list
+/// begins.
 ///
 /// A version 7 transaction has a 16-byte header, then three lists, each after a
-/// `compactSize` count. Value pool deltas are a bundle ID and 8 bytes each.
-/// Effect bundles, then auth bundles, are a bundle ID and a
-/// `compactSize`-prefixed payload each. A bundle ID is a `compactSize` type and
-/// variant, and the transparent bundle is type 0, variant 0.
+/// `compactSize` count. Value pool deltas are a `compactSize` type, a
+/// `compactSize` variant, and an 8-byte little-endian signed integer each.
 ///
 /// This walks the layout without the Zakura packages, which only the decode
 /// module may use.
-fn transparent_effects(transaction: &[u8]) -> Result<(usize, Range<usize>)> {
+fn value_pool_deltas_and_effects_offset(
+    transaction: &[u8],
+) -> Result<(Vec<ValuePoolDelta>, usize)> {
     const VERSION_7_HEADER: [u8; 8] = [0x07, 0, 0, 0x80, 0x20, 0xA3, 0x87, 0x87];
     const HEADER_BYTES: usize = 16;
     const VALUE_POOL_DELTA_BYTES: usize = 8;
@@ -967,11 +984,37 @@ fn transparent_effects(transaction: &[u8]) -> Result<(usize, Range<usize>)> {
         ));
     }
     let mut position = HEADER_BYTES;
-    for _ in 0..compact_size_at(transaction, &mut position)? {
-        compact_size_at(transaction, &mut position)?;
-        compact_size_at(transaction, &mut position)?;
+    let delta_count = usize::try_from(compact_size_at(transaction, &mut position)?)?;
+    let mut deltas = Vec::with_capacity(delta_count);
+    for _ in 0..delta_count {
+        let bundle_type = compact_size_at(transaction, &mut position)?;
+        let bundle_variant = compact_size_at(transaction, &mut position)?;
+        let raw_delta = transaction
+            .get(position..position + VALUE_POOL_DELTA_BYTES)
+            .ok_or_else(|| eyre!("a value pool delta lies past the end of the transaction"))?;
+        let delta_zat = i64::from_le_bytes(
+            raw_delta
+                .try_into()
+                .map_err(|_| eyre!("a value pool delta is not eight bytes"))?,
+        );
         position += VALUE_POOL_DELTA_BYTES;
+        deltas.push(ValuePoolDelta {
+            bundle_type,
+            bundle_variant,
+            delta_zat,
+        });
     }
+    Ok((deltas, position))
+}
+
+/// Where the transparent effecting data of a version 7 transaction lies: the
+/// offset of its `compactSize` length, and the range of its bytes.
+///
+/// Effect bundles, then auth bundles, are a bundle ID and a
+/// `compactSize`-prefixed payload each. A bundle ID is a `compactSize` type and
+/// variant, and the transparent bundle is type 0, variant 0.
+fn transparent_effects(transaction: &[u8]) -> Result<(usize, Range<usize>)> {
+    let (_, mut position) = value_pool_deltas_and_effects_offset(transaction)?;
     for _ in 0..compact_size_at(transaction, &mut position)? {
         let bundle_type = compact_size_at(transaction, &mut position)?;
         let variant = compact_size_at(transaction, &mut position)?;
@@ -1081,9 +1124,12 @@ fn encode_compact_size(count: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use zinder_core::{BlockHeight, TransparentOutPoint};
-    use zinder_source::decode::decode_block;
+    use zinder_source::decode::{decode_block, decode_transaction};
 
-    use super::{NU8_ACTIVATION_HEIGHT, Nu8ChainState, Nu8RegtestChain};
+    use super::{
+        NU8_ACTIVATION_HEIGHT, Nu8ChainState, Nu8RegtestChain, ValuePoolDelta, transparent_effects,
+        value_pool_deltas_and_effects_offset,
+    };
 
     #[test]
     fn fixture_decodes_with_node_answers_for_every_block() -> eyre::Result<()> {
@@ -1182,6 +1228,105 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![TransparentOutPoint::new(funding, 0)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn independent_layout_reader_walks_bundle_type_6_nsm_delta() -> eyre::Result<()> {
+        let mut envelope = vec![
+            0x07, 0x00, 0x00, 0x80, 0x20, 0xA3, 0x87, 0x87, 0x92, 0x30, 0xE1, 0x42, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        // Three value pool deltas: transparent (0, 0), fee (5, 0), and NSM (6, 0).
+        envelope.push(3);
+        envelope.extend([0, 0]);
+        envelope.extend(510_000_i64.to_le_bytes());
+        envelope.extend([5, 0]);
+        envelope.extend((-10_000_i64).to_le_bytes());
+        envelope.extend([6, 0]);
+        envelope.extend((-500_000_i64).to_le_bytes());
+        // One effect bundle: transparent (0, 0), 4-byte payload.
+        envelope.push(1);
+        envelope.extend([0, 0, 4, 0, 0, 0, 0]);
+        // Zero auth bundles.
+        envelope.push(0);
+
+        let (deltas, _) = value_pool_deltas_and_effects_offset(&envelope)?;
+        assert_eq!(
+            deltas,
+            vec![
+                ValuePoolDelta {
+                    bundle_type: 0,
+                    bundle_variant: 0,
+                    delta_zat: 510_000,
+                },
+                ValuePoolDelta {
+                    bundle_type: 5,
+                    bundle_variant: 0,
+                    delta_zat: -10_000,
+                },
+                ValuePoolDelta {
+                    bundle_type: 6,
+                    bundle_variant: 0,
+                    delta_zat: -500_000,
+                },
+            ]
+        );
+        let (_, payload) = transparent_effects(&envelope)?;
+        assert_eq!(envelope.get(payload), Some([0_u8; 4].as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_carries_a_mined_zip233_nsm_transaction() -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        let nsm_entries = chain
+            .source_blocks()
+            .keys()
+            .flat_map(|height| {
+                chain
+                    .oracles(*height)
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, oracle)| {
+                        oracle
+                            .zip233_amount_zat
+                            .map(|amount| (*height, index, oracle, amount))
+                    })
+            })
+            .collect::<Vec<_>>();
+        let [(height, index, oracle, zip233_amount_zat)] = nsm_entries.as_slice() else {
+            return Err(eyre::eyre!(
+                "expected one ZIP 233 NSM transaction in the fixture, found {}",
+                nsm_entries.len()
+            ));
+        };
+        assert_eq!(height.value(), 133);
+        assert_eq!(*zip233_amount_zat, 500_000);
+        assert_eq!(oracle.explicit_fee_zat, Some(10_000));
+
+        let raw_tx = chain.transaction_bytes(*height, *index)?;
+        let (deltas, _) = value_pool_deltas_and_effects_offset(&raw_tx)?;
+        assert!(deltas.contains(&ValuePoolDelta {
+            bundle_type: 5,
+            bundle_variant: 0,
+            delta_zat: -10_000,
+        }));
+        assert!(deltas.contains(&ValuePoolDelta {
+            bundle_type: 6,
+            bundle_variant: 0,
+            delta_zat: -500_000,
+        }));
+        let (_, payload) = transparent_effects(&raw_tx)?;
+        assert!(!payload.is_empty());
+
+        let decoded = decode_transaction(&raw_tx)?;
+        let fact_set = decoded.public_fact_set(Some(*height), chain.activations())?;
+        assert_eq!(
+            fact_set.public_facts.zip233_amount_zat,
+            Some(*zip233_amount_zat)
+        );
+        assert_eq!(fact_set.public_facts.explicit_fee_zat, Some(10_000));
         Ok(())
     }
 }

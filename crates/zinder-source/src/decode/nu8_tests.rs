@@ -350,6 +350,7 @@ fn version_7_transparent_sizes_reconcile_with_the_transparent_bundle_bytes()
 fn version_7_fees_equal_the_node_fee_bundle_delta() -> Result<(), Box<dyn Error>> {
     let activations = regtest_activations();
     let mut fees = Vec::new();
+    let mut nsm_amounts = Vec::new();
     for transaction in decoded_fixture_chain()? {
         let fact_set = transaction.decoded.public_fact_set(None, &activations)?;
         let public_facts = &fact_set.public_facts;
@@ -359,7 +360,15 @@ fn version_7_fees_equal_the_node_fee_bundle_delta() -> Result<(), Box<dyn Error>
             "explicit fee of {}",
             encode_rpc_transaction_id_hex(transaction.oracle.transaction_id)
         );
-        assert_eq!(public_facts.zip233_amount_zat, None);
+        assert_eq!(
+            public_facts.zip233_amount_zat,
+            transaction.oracle.zip233_amount_zat,
+            "ZIP 233 NSM amount of {}",
+            encode_rpc_transaction_id_hex(transaction.oracle.transaction_id)
+        );
+        if let Some(zip233_amount_zat) = public_facts.zip233_amount_zat {
+            nsm_amounts.push((transaction.height, zip233_amount_zat));
+        }
         if public_facts.version == TransactionVersion::V7 && !public_facts.is_coinbase {
             let fee_zat = transaction_fee_zat(
                 public_facts,
@@ -379,6 +388,7 @@ fn version_7_fees_equal_the_node_fee_bundle_delta() -> Result<(), Box<dyn Error>
     }
     assert!(fees.contains(&(111, Some(1_200))));
     assert!(fees.contains(&(112, Some(21_200))));
+    assert!(nsm_amounts.contains(&(133, 500_000)));
     Ok(())
 }
 

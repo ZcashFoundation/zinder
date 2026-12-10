@@ -337,6 +337,7 @@ fn assert_version_7_fees(
     stored: &BTreeMap<u32, CanonicalBlockFacts>,
 ) -> TestResult {
     let mut paid_fees = Vec::new();
+    let mut nsm_amounts = Vec::new();
     for height in chain.blocks.keys() {
         let facts = stored
             .get(&height.value())
@@ -355,6 +356,10 @@ fn assert_version_7_fees(
             assert_eq!(
                 public_facts.explicit_fee_zat, oracle.explicit_fee_zat,
                 "stored fee of {transaction_id}"
+            );
+            assert_eq!(
+                public_facts.zip233_amount_zat, oracle.zip233_amount_zat,
+                "stored ZIP 233 NSM amount of {transaction_id}"
             );
             let served_transaction = served
                 .transactions()
@@ -376,10 +381,14 @@ fn assert_version_7_fees(
             if let Some(fee_zat) = oracle.explicit_fee_zat {
                 paid_fees.push((height.value(), fee_zat));
             }
+            if let Some(zip233_amount_zat) = oracle.zip233_amount_zat {
+                nsm_amounts.push((height.value(), zip233_amount_zat));
+            }
         }
     }
     assert!(paid_fees.contains(&(111, 1_200)));
     assert!(paid_fees.contains(&(POST_QUANTUM_SPEND_HEIGHT, 21_200)));
+    assert!(nsm_amounts.contains(&(133, 500_000)));
     Ok(())
 }
 

@@ -9,8 +9,8 @@ use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8ChainState, Nu8
 
 use super::*;
 
-const SPENT_ADDRESS: &str = "turegtest19dh9cv45uf56kujrd4ng3vw3ceca8q97ya6j4usqkpkl3r2k6uzfsyd3unt3h72t48hz5tyvkjkxkkf8tuyglwzy";
-const UNSPENT_ADDRESS: &str = "turegtest1pyddy3kesyfpgmnug43epqlam8znp67t5e88wxe4jqx6995fd7kecj7rfl3ghy9dj0w05wy7wvs90s2gggq6d0h7";
+const SPENT_ADDRESS: &str = "turegtest1tfskvad8h4e6w67rky9ftysqf20twdxntuld6cns4ak23c8ncxw823v8zvy0pe7ydm0dgdpzallq383x2qhn4scu";
+const UNSPENT_ADDRESS: &str = "turegtest1890xy3g370vg3rs4j57pawnrap46ezdz87krckvxq5gehuz0xm358nq8ms2tguc5nsphwukeyynczjkaqvawq5gf";
 
 #[tokio::test]
 async fn wallet_preset_serves_captured_post_quantum_history_balances_and_outputs() -> Result<()> {
