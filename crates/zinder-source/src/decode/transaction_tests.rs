@@ -816,9 +816,11 @@ fn librustzcash_transparent_sizes(
     Ok((u32::try_from(inputs.len())?, u32::try_from(outputs.len())?))
 }
 
-/// The Zakura backend reads every version 5 and 6 fixture transaction to the
-/// facts the zebra-chain backend reads, so which library a transaction takes
-/// does not change what Zinder stores for it.
+/// Both backends read version 5 and 6 fixtures to identical facts.
+///
+/// The librustzcash NU8 pre-release backend and the `zebra-chain` backend agree
+/// on every version 5 and 6 fixture transaction, so backend selection does not
+/// change what Zinder stores.
 #[test]
 fn both_backends_read_version_5_and_6_fixtures_to_the_same_facts() -> Result<(), Box<dyn Error>> {
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);

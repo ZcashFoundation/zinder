@@ -1526,3 +1526,120 @@ fn unknown_version_group_is_classified_alike_by_both_backends() -> Result<(), Bo
     }
     Ok(())
 }
+
+/// Inserts one extra byte at the end of the single transparent effect entry in
+/// `NSM_VECTOR_HEX` and increments that entry's declared length by one,
+/// preserving every outer ZIP 248 map boundary.
+fn nsm_vector_with_extra_transparent_effect_byte(
+    branch_id: u32,
+    append_bundle_type_7_delta: bool,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut bytes = hex::decode(NSM_VECTOR_HEX)?;
+    bytes
+        .get_mut(8..12)
+        .ok_or("NSM vector shorter than v7 header")?
+        .copy_from_slice(&branch_id.to_le_bytes());
+    // Effect map starts at byte 47: [count=1, type=0, variant=0, len=0x72, ...114 bytes..., auth].
+    let effect_len_offset = 50_usize;
+    let payload_len = usize::from(*bytes.get(effect_len_offset).ok_or("missing effect len")?);
+    let payload_end = effect_len_offset + 1 + payload_len;
+    bytes[effect_len_offset] = u8::try_from(payload_len + 1)?;
+    bytes.insert(payload_end, 0x00);
+    if append_bundle_type_7_delta {
+        // Delta map starts at byte 16: count=3 followed by three 10-byte entries (17..47).
+        bytes[16] = 4;
+        let mut bundle_7_delta = Vec::with_capacity(10);
+        bundle_7_delta.extend([7_u8, 0_u8]);
+        bundle_7_delta.extend((-1_i64).to_le_bytes());
+        bytes.splice(47..47, bundle_7_delta);
+    }
+    Ok(bytes)
+}
+
+/// Preserves newer-protocol refusals on a fully framed v7 outer envelope.
+///
+/// An unknown consensus branch or unregistered bundle type keeps its refusal
+/// even when a recognized bundle payload fails to parse under today's encoding.
+/// Truncated envelopes, oversized envelopes, branch ID 0, and invalid payloads
+/// on a fully understood protocol remain `Malformed`.
+#[test]
+fn v7_outer_envelope_preserves_newer_protocol_refusal_before_payload_parse()
+-> Result<(), Box<dyn Error>> {
+    let nu8_branch = 0x42E1_3092_u32;
+    let unknown_branch = 0xDEAD_BEEF_u32;
+
+    // Probe 1: unknown branch 0xdeadbeef with one extra byte inside the
+    // transparent effect entry still classifies as `ConsensusBranch`.
+    let unknown_branch_changed_transparent =
+        nsm_vector_with_extra_transparent_effect_byte(unknown_branch, false)?;
+    let refusal = decode_transaction(&unknown_branch_changed_transparent)
+        .err()
+        .ok_or("unknown branch with changed transparent payload decoded")?;
+    assert!(
+        matches!(
+            refusal,
+            DecodeError::UnknownConsensusBranch {
+                branch_id: 0xDEAD_BEEF,
+                ..
+            }
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        refusal.newer_protocol(),
+        Some(NewerProtocol::ConsensusBranch {
+            branch_id: unknown_branch
+        })
+    );
+
+    // Probe 2: current NU8 branch with unregistered bundle type 7 and one extra
+    // byte inside the transparent effect entry still classifies as `BundleType`.
+    let bundle_7_changed_transparent =
+        nsm_vector_with_extra_transparent_effect_byte(nu8_branch, true)?;
+    let refusal = decode_transaction(&bundle_7_changed_transparent)
+        .err()
+        .ok_or("bundle type 7 with changed transparent payload decoded")?;
+    assert!(
+        matches!(
+            refusal,
+            DecodeError::UnsupportedBundleType { bundle_type: 7, .. }
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        refusal.newer_protocol(),
+        Some(NewerProtocol::BundleType { bundle_type: 7 })
+    );
+
+    // Control: recognized branch and recognized bundles with the extra byte
+    // remain `Malformed`.
+    let known_protocol_bad_payload =
+        nsm_vector_with_extra_transparent_effect_byte(nu8_branch, false)?;
+    let refusal = decode_transaction(&known_protocol_bad_payload)
+        .err()
+        .ok_or("known protocol with invalid transparent payload decoded")?;
+    assert!(
+        matches!(refusal, DecodeError::Malformed { .. }),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.newer_protocol(), None);
+
+    // Truncated envelope, oversized envelope, and branch ID 0 remain `Malformed`.
+    let truncated =
+        unknown_branch_changed_transparent[..unknown_branch_changed_transparent.len() - 1].to_vec();
+    let max_block_bytes = usize::try_from(zebra_chain::block::MAX_BLOCK_BYTES)?;
+    let mut oversized = unknown_branch_changed_transparent;
+    oversized.resize(max_block_bytes + 1, 0);
+    let zero_branch = nsm_vector_with_extra_transparent_effect_byte(0, false)?;
+    for malformed in [truncated, oversized, zero_branch] {
+        let refusal = decode_transaction(&malformed)
+            .err()
+            .ok_or("malformed v7 envelope decoded")?;
+        assert!(
+            matches!(refusal, DecodeError::Malformed { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.newer_protocol(), None);
+    }
+    Ok(())
+}

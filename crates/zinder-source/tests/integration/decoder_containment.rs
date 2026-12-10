@@ -61,10 +61,27 @@ const PARSING_PACKAGES: &[ParsingPackage] = &[
     },
 ];
 
-/// Renamed librustzcash NU8 pre-release dependencies that decode what
-/// `zebra-chain` cannot. Only the decode module depends on these entries or
-/// names them, in production code or in tests.
-const DECODE_MODULE_ONLY_DEPENDENCY_KEYS: &[&str] = &["zcash_primitives_nu8", "zcash_protocol_nu8"];
+/// Librustzcash stack packages whose pre-release versions are confined to
+/// `zinder_source::decode`.
+///
+/// Any direct dependency on a pre-release version of one of these packages,
+/// under any manifest key or rename, is rejected outside the decode module
+/// (in production code or tests).
+const LIBRUSTZCASH_STACK_PACKAGES: &[&str] = &[
+    "incrementalmerkletree",
+    "orchard",
+    "sapling-crypto",
+    "zcash_address",
+    "zcash_encoding",
+    "zcash_history",
+    "zcash_note_encryption",
+    "zcash_primitives",
+    "zcash_proofs",
+    "zcash_protocol",
+    "zcash_script",
+    "zcash_transparent",
+    "zip32",
+];
 
 /// The workspace member that holds the decode module.
 const DECODE_MODULE_MEMBER: &str = "crates/zinder-source";
@@ -386,23 +403,11 @@ fn only_non_release_members_decode_outside_the_decode_module() -> Result<()> {
 #[test]
 fn only_the_decode_module_uses_the_nu8_prerelease_dependencies() -> Result<()> {
     let workspace = Workspace::read()?;
-    let mut offenders = Vec::new();
-    let mut decode_member_crate_names = Vec::new();
-    for member in &workspace.members {
-        for dependency in &member.dependencies {
-            if !DECODE_MODULE_ONLY_DEPENDENCY_KEYS.contains(&dependency.key.as_str()) {
-                continue;
-            }
-            if member.path == DECODE_MODULE_MEMBER {
-                decode_member_crate_names.push(dependency.key.replace('-', "_"));
-            } else {
-                offenders.push(format!("{} lists `{}`", member.path, dependency.key));
-            }
-        }
-    }
+    let (mut offenders, decode_member_crate_names) =
+        nu8_prerelease_manifest_offenders(&workspace.members);
     ensure!(
         !decode_member_crate_names.is_empty(),
-        "{DECODE_MODULE_MEMBER} lists no NU8 pre-release dependency; update DECODE_MODULE_ONLY_DEPENDENCY_KEYS"
+        "{DECODE_MODULE_MEMBER} lists no librustzcash pre-release dependency; update this test"
     );
     let mut files = Vec::new();
     collect_rust_sources(&workspace.root.join(DECODE_MODULE_MEMBER), &mut files)?;
@@ -411,20 +416,91 @@ fn only_the_decode_module_uses_the_nu8_prerelease_dependencies() -> Result<()> {
         if DECODE_MODULE.iter().any(|exempt| path.starts_with(exempt)) {
             continue;
         }
-        let code = mask(&fs::read_to_string(&file)?, Literals::Blank);
-        let identifiers: BTreeSet<&str> = code
-            .split(|character: char| !is_identifier_character(character))
-            .collect();
-        for crate_name in &decode_member_crate_names {
-            if identifiers.contains(crate_name.as_str()) {
-                offenders.push(format!("{path} names `{crate_name}`"));
-            }
-        }
+        let source = fs::read_to_string(&file)?;
+        offenders.extend(decode_member_source_offenders(
+            &path,
+            &source,
+            &decode_member_crate_names,
+        ));
     }
     ensure!(
         offenders.is_empty(),
-        "only `zinder_source::decode` may use the NU8 pre-release dependencies:\n  {}",
+        "only `zinder_source::decode` may use librustzcash pre-release dependencies:\n  {}",
         offenders.join("\n  "),
+    );
+    Ok(())
+}
+
+#[test]
+fn renamed_nu8_prerelease_dependency_outside_decode_module_is_rejected() -> Result<()> {
+    let root: Table = r#"
+        [workspace.dependencies]
+        zcash_primitives_nu8 = { package = "zcash_primitives", version = "=0.32.0-pre.0" }
+        zcash_protocol_nu8 = { package = "zcash_protocol", version = "=0.12.0-pre.0" }
+        inherited_preview_orchard = { package = "orchard", version = "=0.17.0-pre.0" }
+    "#
+    .parse()?;
+    let workspace_dependencies = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| eyre!("the fixture has no workspace dependencies"))?;
+    let decode_manifest: Table = r#"
+        [dependencies]
+        zcash_primitives_nu8.workspace = true
+        zcash_protocol_nu8.workspace = true
+        renamed_inside_source = { package = "zcash_transparent", version = "=0.13.0-pre.0" }
+    "#
+    .parse()?;
+    let core_manifest: Table = r#"
+        [dependencies]
+        zcash_protocol = "0.11.0"
+        preview_protocol = { package = "zcash_protocol", version = "=0.12.0-pre.0" }
+        inherited_preview_orchard.workspace = true
+    "#
+    .parse()?;
+    let members = vec![
+        Member {
+            path: DECODE_MODULE_MEMBER.to_owned(),
+            package: "zinder-source".to_owned(),
+            dependencies: dependencies(&decode_manifest, workspace_dependencies),
+        },
+        Member {
+            path: "crates/zinder-core".to_owned(),
+            package: "zinder-core".to_owned(),
+            dependencies: dependencies(&core_manifest, workspace_dependencies),
+        },
+    ];
+
+    let (offenders, decode_crate_names) = nu8_prerelease_manifest_offenders(&members);
+    ensure!(
+        offenders
+            .iter()
+            .any(|offender| offender.contains("crates/zinder-core")
+                && offender.contains("preview_protocol")
+                && offender.contains("zcash_protocol")),
+        "expected renamed zcash_protocol pre-release on zinder-core to fail, got {offenders:?}"
+    );
+    ensure!(
+        offenders
+            .iter()
+            .any(|offender| offender.contains("crates/zinder-core")
+                && offender.contains("inherited_preview_orchard")
+                && offender.contains("orchard")),
+        "expected workspace-inherited orchard pre-release on zinder-core to fail, got {offenders:?}"
+    );
+    ensure!(
+        offenders.len() == 2,
+        "stable zcash_protocol 0.11.0 must not be flagged, got {offenders:?}"
+    );
+    let source_offenders = decode_member_source_offenders(
+        "crates/zinder-source/src/lib.rs",
+        "pub use renamed_inside_source::bundle::TxOut;",
+        &decode_crate_names,
+    );
+    ensure!(
+        source_offenders.len() == 1 && source_offenders[0].contains("renamed_inside_source"),
+        "expected renamed pre-release identifier outside decode/ to fail, got {source_offenders:?}"
     );
     Ok(())
 }
@@ -459,28 +535,41 @@ fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
     "#
     .parse()?;
 
-    let found: BTreeSet<(String, String, bool)> = dependencies(&manifest, workspace_dependencies)
-        .into_iter()
-        .filter_map(|dependency| {
-            let parsing = parsing_package(&dependency.package)?;
-            Some((
-                dependency.package.clone(),
-                dependency.crate_name(parsing),
-                dependency.production,
-            ))
-        })
-        .collect();
-    let expected: BTreeSet<(String, String, bool)> = [
-        ("zebra-chain", "zebra_chain", true),
-        ("zebra-chain", "chain", true),
-        ("zcash_primitives", "zcash_primitives", true),
-        ("sapling-crypto", "sapling", true),
-        ("orchard", "orchard", false),
-        ("zcash_primitives", "zcash_primitives_nu8", false),
+    let found: BTreeSet<(String, String, Option<String>, bool)> =
+        dependencies(&manifest, workspace_dependencies)
+            .into_iter()
+            .filter_map(|dependency| {
+                let parsing = parsing_package(&dependency.package)?;
+                let crate_name = dependency.crate_name(parsing);
+                Some((
+                    dependency.package,
+                    crate_name,
+                    dependency.version,
+                    dependency.production,
+                ))
+            })
+            .collect();
+    let expected: BTreeSet<(String, String, Option<String>, bool)> = [
+        ("zebra-chain", "zebra_chain", Some("17.0.0"), true),
+        ("zebra-chain", "chain", Some("17.0.0"), true),
+        ("zcash_primitives", "zcash_primitives", Some("0.31.1"), true),
+        ("sapling-crypto", "sapling", Some("0.9.0"), true),
+        ("orchard", "orchard", Some("0.16.0"), false),
+        (
+            "zcash_primitives",
+            "zcash_primitives_nu8",
+            Some("=0.32.0-pre.0"),
+            false,
+        ),
     ]
     .into_iter()
-    .map(|(package, crate_name, production)| {
-        (package.to_owned(), crate_name.to_owned(), production)
+    .map(|(package, crate_name, version, production)| {
+        (
+            package.to_owned(),
+            crate_name.to_owned(),
+            version.map(str::to_owned),
+            production,
+        )
     })
     .collect();
     ensure!(
@@ -605,6 +694,72 @@ fn stale_entries(named: &BTreeSet<(String, &'static str, String)>) -> Vec<String
     stale
 }
 
+/// Checks every workspace member's resolved direct dependency edges for
+/// pre-release versions of librustzcash packages, under any manifest key.
+///
+/// Returns `(offenders, decode_member_crate_names)`.
+fn nu8_prerelease_manifest_offenders(members: &[Member]) -> (Vec<String>, Vec<String>) {
+    let mut offenders = Vec::new();
+    let mut decode_member_crate_names = Vec::new();
+    for member in members {
+        for dependency in &member.dependencies {
+            if !is_nu8_prerelease_dependency(dependency) {
+                continue;
+            }
+            if member.path == DECODE_MODULE_MEMBER {
+                decode_member_crate_names.push(dependency.key.replace('-', "_"));
+            } else {
+                let version = dependency.version.as_deref().unwrap_or("<unspecified>");
+                offenders.push(format!(
+                    "{} lists `{}` (resolves to `{} {version}`)",
+                    member.path, dependency.key, dependency.package
+                ));
+            }
+        }
+    }
+    (offenders, decode_member_crate_names)
+}
+
+/// Checks a Rust source file inside `zinder-source` (outside `src/decode/`)
+/// for any identifier naming a librustzcash pre-release crate.
+fn decode_member_source_offenders(
+    path: &str,
+    source: &str,
+    decode_member_crate_names: &[String],
+) -> Vec<String> {
+    let code = mask(source, Literals::Blank);
+    let identifiers: BTreeSet<&str> = code
+        .split(|character: char| !is_identifier_character(character))
+        .collect();
+    decode_member_crate_names
+        .iter()
+        .filter(|crate_name| identifiers.contains(crate_name.as_str()))
+        .map(|crate_name| format!("{path} names `{crate_name}`"))
+        .collect()
+}
+
+/// Whether `dependency` resolves to a pre-release version of any package in
+/// [`LIBRUSTZCASH_STACK_PACKAGES`].
+fn is_nu8_prerelease_dependency(dependency: &Dependency) -> bool {
+    LIBRUSTZCASH_STACK_PACKAGES.contains(&dependency.package.as_str())
+        && dependency
+            .version
+            .as_deref()
+            .is_some_and(is_prerelease_version)
+}
+
+/// Whether a Cargo version requirement names a pre-release (for example
+/// `=0.32.0-pre.0` or `0.17.0-alpha.1`).
+fn is_prerelease_version(requirement: &str) -> bool {
+    requirement.split(',').any(|clause| {
+        let trimmed = clause
+            .trim()
+            .trim_start_matches(['=', '^', '~', '>', '<', ' ']);
+        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        without_build.contains('-')
+    })
+}
+
 fn parsing_package(package: &str) -> Option<&'static ParsingPackage> {
     PARSING_PACKAGES
         .iter()
@@ -632,6 +787,8 @@ struct Dependency {
     key: String,
     /// The package it resolves to, after renames and workspace inheritance.
     package: String,
+    /// The version requirement it resolves to, after workspace inheritance.
+    version: Option<String>,
     /// Whether it reaches builds outside tests: a normal or build dependency,
     /// including a target-specific one.
     production: bool,
@@ -738,6 +895,7 @@ fn dependencies(manifest: &Table, workspace_dependencies: &Table) -> Vec<Depende
                 found.push(Dependency {
                     key: key.clone(),
                     package: dependency_package(key, specification, workspace_dependencies),
+                    version: dependency_version(key, specification, workspace_dependencies),
                     production,
                 });
             }
@@ -746,26 +904,48 @@ fn dependencies(manifest: &Table, workspace_dependencies: &Table) -> Vec<Depende
     found
 }
 
+/// The resolved manifest declaration for a dependency entry, following
+/// `workspace = true` inheritance when set.
+fn resolved_dependency_declaration<'a>(
+    key: &str,
+    specification: &'a toml::Value,
+    workspace_dependencies: &'a Table,
+) -> Option<&'a toml::Value> {
+    let inherits = specification
+        .get("workspace")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if inherits {
+        workspace_dependencies.get(key)
+    } else {
+        Some(specification)
+    }
+}
+
 /// The package a dependency entry resolves to.
 fn dependency_package(
     key: &str,
     specification: &toml::Value,
     workspace_dependencies: &Table,
 ) -> String {
-    let inherits = specification
-        .get("workspace")
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false);
-    let declaration = if inherits {
-        workspace_dependencies.get(key)
-    } else {
-        Some(specification)
-    };
-    declaration
+    resolved_dependency_declaration(key, specification, workspace_dependencies)
         .and_then(|declaration| declaration.get("package"))
         .and_then(toml::Value::as_str)
         .unwrap_or(key)
         .to_owned()
+}
+
+/// The version requirement a dependency entry resolves to.
+fn dependency_version(
+    key: &str,
+    specification: &toml::Value,
+    workspace_dependencies: &Table,
+) -> Option<String> {
+    let declaration = resolved_dependency_declaration(key, specification, workspace_dependencies)?;
+    declaration
+        .as_str()
+        .or_else(|| declaration.get("version").and_then(toml::Value::as_str))
+        .map(str::to_owned)
 }
 
 /// One name a `use` declaration brings into scope.

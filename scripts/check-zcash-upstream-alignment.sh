@@ -40,10 +40,64 @@ require_single_runtime_pin Zakura \
   'docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6' \
   '(docker\.io/)?zakuracore/zakura:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'
 
+# Before pruning the NU8 pre-release subtree from the cohort check, verify that
+# no workspace member other than `zinder-source` has a direct dependency edge
+# (under any rename) to the pre-release roots, and that no workspace member has
+# a direct edge to any of the five transitive pre-release packages they pull in.
+workspace_members="$(
+  cargo tree --workspace --locked --depth 0 --prefix none \
+    | awk '$1 != "" { print $1 }' \
+    | sort -u
+)"
+
+direct_workspace_dependents() {
+  local package_spec="$1"
+  cargo tree --workspace --locked -i "$package_spec" --depth 1 --prefix depth \
+    | awk '
+      /^1/ {
+        name = substr($1, 2)
+        print name
+      }
+    ' \
+    | sort -u \
+    | comm -12 - <(printf '%s\n' "$workspace_members")
+}
+
+for prerelease_root in \
+  zcash_primitives@0.32.0-pre.0 \
+  zcash_protocol@0.12.0-pre.0
+do
+  mapfile -t direct_members < <(direct_workspace_dependents "$prerelease_root")
+  if [[
+    "${#direct_members[@]}" -ne 1 ||
+    "${direct_members[0]:-}" != 'zinder-source'
+  ]]; then
+    echo >&2 \
+      "$prerelease_root must have a direct workspace dependency only from zinder-source; found: ${direct_members[*]:-none}"
+    exit 1
+  fi
+done
+
+for prerelease_transitive in \
+  orchard@0.17.0-pre.0 \
+  sapling-crypto@0.10.0-pre.0 \
+  zcash_encoding@0.6.0-pre.0 \
+  zcash_script@0.7.0-pre.0 \
+  zcash_transparent@0.13.0-pre.0
+do
+  mapfile -t direct_members < <(direct_workspace_dependents "$prerelease_transitive")
+  if [[ "${#direct_members[@]}" -ne 0 ]]; then
+    echo >&2 \
+      "$prerelease_transitive must not be a direct dependency of any workspace member; found: ${direct_members[*]}"
+    exit 1
+  fi
+done
+
 # The published librustzcash NU8 pre-releases, which only
-# `zinder_source::decode` uses, bring their own pre-release cohort beside
-# `zebra-chain 17.0.0`. Their types never reach the `zebra-chain` boundary, so
-# the cohort check excludes exactly these two pre-release packages by version.
+# `zinder_source::decode` uses, bring their own pre-release cohort (seven
+# packages total) beside `zebra-chain 17.0.0`. Their types never reach the
+# `zebra-chain` boundary, so after verifying direct-edge containment above, the
+# cohort check prunes the two pre-release roots by exact version.
 workspace_tree="$(
   cargo tree --workspace --locked --prefix none \
     --prune zcash_primitives@0.32.0-pre.0 --prune zcash_protocol@0.12.0-pre.0

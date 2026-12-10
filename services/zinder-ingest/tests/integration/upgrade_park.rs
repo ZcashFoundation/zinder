@@ -676,14 +676,20 @@ fn assert_reader_serves_below_the_hold(
 /// A version 7 transaction under NU8 that carries a bundle this build does
 /// not decode holds the writer below its block instead of stopping it.
 ///
-/// The bundles are a bundle type the ZIP 248 registry does not list, the fee
-/// bundle under a variant other than 0, and the ZIP 233 NSM bundle under a
-/// variant other than 0. The writer commits the block once the node serves one
-/// there that it decodes.
+/// The bundles are a bundle type the ZIP 248 registry does not list (including
+/// when a recognized transparent effect entry carries an extra trailing byte),
+/// the fee bundle under a variant other than 0, and the ZIP 233 NSM bundle
+/// under a variant other than 0. The writer commits the block once the node
+/// serves one there that it decodes.
 #[tokio::test(start_paused = true)]
 async fn an_undecoded_bundle_under_nu8_holds_the_writer_below_it()
 -> Result<(), Box<dyn std::error::Error>> {
-    for bundle in [[7, 0], [5, 1], [6, 1]] {
+    for transaction in [
+        version_7_with_delta([7, 0]),
+        version_7_with_delta([5, 1]),
+        version_7_with_delta([6, 1]),
+        version_7_with_changed_transparent_effect(NU8_BRANCH, true),
+    ] {
         let activations = Arc::new(sample_regtest_upgrade_activations());
         let honest = parseable_multi_block_chain()?;
         let checkpoints = checkpoints_for_parseable_chain(&honest, &activations)?;
@@ -696,9 +702,7 @@ async fn an_undecoded_bundle_under_nu8_holds_the_writer_below_it()
             UPGRADE_HEIGHT,
         )?);
         source.replace_chain(
-            with_coinbase(&honest, UPGRADE_HEIGHT, |_| {
-                Ok(version_7_with_delta(bundle))
-            })?,
+            with_coinbase(&honest, UPGRADE_HEIGHT, |_| Ok(transaction.clone()))?,
             checkpoints.clone(),
             UPGRADE_HEIGHT,
         );
@@ -727,7 +731,7 @@ async fn an_undecoded_bundle_under_nu8_holds_the_writer_below_it()
                 consensus_branch_id: NU8_BRANCH,
                 transaction_version: Some(7),
             }),
-            "{bundle:?}"
+            "{transaction:?}"
         );
         assert_eq!(held.current_height, Some(2));
         assert_eq!(resumed.cause, ReadinessCause::Ready);
@@ -1062,6 +1066,24 @@ fn version_7_with_delta(bundle: [u8; 2]) -> Vec<u8> {
     transaction.extend(bundle);
     transaction.extend((-1_i64).to_le_bytes());
     transaction.extend([0, 0]);
+    transaction
+}
+
+/// A fully framed version 7 transaction whose recognized transparent effect
+/// entry carries one extra byte that fails today's payload parser.
+fn version_7_with_changed_transparent_effect(
+    branch_id: u32,
+    include_unregistered_bundle_7: bool,
+) -> Vec<u8> {
+    let mut transaction = le_fields(&[VERSION_7_HEADER, DECODED_VERSION_7_GROUP, branch_id, 0]);
+    if include_unregistered_bundle_7 {
+        transaction.extend([1, 7, 0]);
+        transaction.extend((-1_i64).to_le_bytes());
+    } else {
+        transaction.push(0);
+    }
+    transaction.extend([1, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]);
+    transaction.push(0);
     transaction
 }
 

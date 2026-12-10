@@ -507,6 +507,10 @@ mod tests {
             0xFFFF_FFF7,
         );
         let unregistered_bundle = version_7_with_unregistered_bundle_type();
+        let unknown_branch_changed_transparent =
+            version_7_with_changed_transparent_effect(0xDEAD_BEEF, false);
+        let unregistered_bundle_changed_transparent =
+            version_7_with_changed_transparent_effect(0x42E1_3092, true);
         let undefined_post_quantum_scheme =
             Nu8RegtestChain::load()?.with_post_quantum_output_pair(0, 2)?;
         let node_identity = (
@@ -519,6 +523,8 @@ mod tests {
             version_eight,
             other_version_7_draft,
             unregistered_bundle,
+            unknown_branch_changed_transparent,
+            unregistered_bundle_changed_transparent,
             undefined_post_quantum_scheme,
         ] {
             assert!(
@@ -551,7 +557,7 @@ mod tests {
         assert!(
             metrics_handle
                 .render()
-                .contains(r#"zinder_mempool_opaque_entries_total{reason="newer_protocol"} 5"#)
+                .contains(r#"zinder_mempool_opaque_entries_total{reason="newer_protocol"} 7"#)
         );
         Ok(())
     }
@@ -668,6 +674,31 @@ mod tests {
         transaction.extend([1, 7, 0]);
         transaction.extend((-1_i64).to_le_bytes());
         transaction.extend([0, 0]);
+        transaction
+    }
+
+    /// A fully framed v7 transaction whose recognized transparent effect entry
+    /// carries one trailing byte that fails today's payload parser, under
+    /// `branch_id` and optionally carrying unregistered bundle type 7.
+    fn version_7_with_changed_transparent_effect(
+        branch_id: u32,
+        include_unregistered_bundle_7: bool,
+    ) -> Vec<u8> {
+        let mut transaction: Vec<u8> = [0x8000_0007_u32, 0x8787_A320, branch_id, 0]
+            .iter()
+            .flat_map(|field| field.to_le_bytes())
+            .collect();
+        if include_unregistered_bundle_7 {
+            transaction.extend([1, 7, 0]);
+            transaction.extend((-1_i64).to_le_bytes());
+        } else {
+            transaction.push(0);
+        }
+        // Effect map: 1 entry, bundle type 0 (transparent), variant 0, 9 bytes
+        // (empty transparent counts + lock_time + 1 extra trailing byte).
+        transaction.extend([1, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]);
+        // Auth map: empty.
+        transaction.push(0);
         transaction
     }
 
