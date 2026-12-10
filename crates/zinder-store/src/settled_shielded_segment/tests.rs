@@ -2960,3 +2960,133 @@ fn store_projection_wrappers_preserve_store_error_type_via_question_mark()
     }
     Ok(())
 }
+
+fn empty_chain_blocks(count: u32) -> Vec<CompactBlockArtifact> {
+    (1..=count)
+        .map(|height| {
+            CompactBlockArtifact::empty(
+                BlockId::new(BlockHeight::new(height), block_hash(height)),
+                block_hash(height - 1),
+                1_700_000_000 + height,
+                CompactChainMetadata {
+                    sapling_commitment_tree_size: height,
+                    orchard_commitment_tree_size: height,
+                    ironwood_commitment_tree_size: height,
+                },
+            )
+        })
+        .collect()
+}
+
+fn expected_pair(
+    low: u32,
+    high: u32,
+) -> (
+    (BlockId, zinder_core::BlockHash),
+    (BlockId, zinder_core::BlockHash),
+) {
+    (
+        (
+            BlockId::new(BlockHeight::new(low), block_hash(low)),
+            block_hash(low - 1),
+        ),
+        (
+            BlockId::new(BlockHeight::new(high), block_hash(high)),
+            block_hash(high - 1),
+        ),
+    )
+}
+
+#[test]
+fn block_link_pair_coalesces_portable_pages_and_matches_single_reads() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let blocks = empty_chain_blocks(140);
+    let (path, identity) = write_segment(dir.path(), "portable-links.zshrng02", &blocks)?;
+    let raw = fs::read(&path)?;
+    let source = CountingByteSource::new(raw);
+    let reader = SettledShieldedSegmentReader::open_source(
+        Arc::clone(&source),
+        &identity,
+        SettledShieldedSegmentOpenOptions::default(),
+    )?;
+    let _ = source.take_reads();
+
+    assert_eq!(
+        reader.block_link_pair(BlockHeight::new(10), BlockHeight::new(50))?,
+        expected_pair(10, 50)
+    );
+    assert_eq!(source.take_reads().len(), 1);
+
+    assert_eq!(
+        reader.block_link_pair(BlockHeight::new(10), BlockHeight::new(100))?,
+        expected_pair(10, 100)
+    );
+    assert_eq!(source.take_reads().len(), 2);
+
+    assert_eq!(
+        reader.block_link_pair(BlockHeight::new(1), BlockHeight::new(50))?,
+        expected_pair(1, 50)
+    );
+    assert_eq!(source.take_reads().len(), 1);
+
+    assert_eq!(
+        reader.block_link_pair(BlockHeight::new(10), BlockHeight::new(10))?,
+        expected_pair(10, 10)
+    );
+    assert_eq!(source.take_reads().len(), 1);
+
+    assert!(matches!(
+        reader.block_link_pair(BlockHeight::new(50), BlockHeight::new(10)),
+        Err(SettledShieldedSegmentError::InvalidFormat(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn block_link_pair_coalesces_adjacent_external_reads_without_spanning_gaps() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let blocks = empty_chain_blocks(140);
+    let (path, identity) = write_segment(dir.path(), "external-links.zshrng02", &blocks)?;
+    let raw = fs::read(&path)?;
+    let source = CountingByteSource::new(raw);
+    let reader = SettledShieldedSegmentReader::open_externally_authenticated_source_for_test(
+        Arc::clone(&source),
+        &identity,
+    )?;
+    let _ = source.take_reads();
+
+    assert_eq!(
+        reader.block_link_pair(BlockHeight::new(10), BlockHeight::new(11))?,
+        expected_pair(10, 11)
+    );
+    let adjacent_reads = source.take_reads();
+    assert_eq!(adjacent_reads.len(), 1);
+    assert_eq!(adjacent_reads[0].len, 2 * ROW_INDEX_ENTRY_LEN + 32);
+
+    assert_eq!(
+        reader.block_link_pair(BlockHeight::new(10), BlockHeight::new(100))?,
+        expected_pair(10, 100)
+    );
+    let distant_reads = source.take_reads();
+    assert_eq!(distant_reads.len(), 2);
+    assert_eq!(distant_reads[0].len, ROW_INDEX_ENTRY_LEN + 32);
+    assert_eq!(distant_reads[1].len, ROW_INDEX_ENTRY_LEN + 32);
+
+    assert_eq!(
+        reader.block_link_pair(BlockHeight::new(1), BlockHeight::new(100))?,
+        expected_pair(1, 100)
+    );
+    let start_reads = source.take_reads();
+    assert_eq!(start_reads.len(), 2);
+    assert_eq!(start_reads[0].len, 32);
+    assert_eq!(start_reads[1].len, ROW_INDEX_ENTRY_LEN + 32);
+
+    assert_eq!(
+        reader.block_link_pair(BlockHeight::new(10), BlockHeight::new(10))?,
+        expected_pair(10, 10)
+    );
+    let single_reads = source.take_reads();
+    assert_eq!(single_reads.len(), 1);
+    assert_eq!(single_reads[0].len, ROW_INDEX_ENTRY_LEN + 32);
+    Ok(())
+}

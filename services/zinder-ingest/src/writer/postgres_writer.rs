@@ -1861,9 +1861,13 @@ pub(crate) async fn run_postgres_mempool_worker(
     let mut tip_transition = None;
     while !cancel.is_cancelled() {
         let observed_endpoint = ready_signal.observe_node_endpoint();
-        let Some(subscription) =
-            renew_mempool_lease_while(source.events(), &mempool_writer, &mut heartbeat, &cancel)
-                .await?
+        let Some(subscription) = renew_mempool_lease_while(
+            source.events_with_tip_updates(epoch_rx.clone()),
+            &mempool_writer,
+            &mut heartbeat,
+            &cancel,
+        )
+        .await?
         else {
             return Ok(());
         };

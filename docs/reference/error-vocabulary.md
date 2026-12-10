@@ -215,6 +215,11 @@ which is `OperatorActionRequired`.
 | `UNSUPPORTED_TRANSACTION_STATUS` | A transaction status cannot be encoded on the wire. |
 | `UNSUPPORTED_WALLET_ENCODING` | A value has no representation in the wallet protocol, or a single mempool entry exceeds the `MempoolSnapshot` response budget. |
 
+On PostgreSQL light-wallet serving, [`GetTransaction`](lightwalletd-compatibility.md#gettransaction)
+returns `UNAVAILABLE` with [retry pushback](#retry-pushback) when the mempool
+heartbeat is unavailable or the certification wait expires. These refusals
+carry a status message. Retry with backoff.
+
 ### `UNIMPLEMENTED`
 
 `NonRetryable`. Client policy: `OperatorActionRequired`.

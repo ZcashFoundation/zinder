@@ -412,7 +412,7 @@ In wallet and light-wallet serving, an initial lookup or recovery read that find
 
 Forwarded lookups wait for a slot as [Admission](#admission) describes. Reads of retained transaction bodies use the local path.
 
-PostgreSQL mempool lookups can wait for certification for five seconds after the latest of writer acquisition, certification withdrawal, or visible tip publication. PostgreSQL records these times when it updates the store. Replica replay delay counts toward the window. Further withdrawals while the snapshot is uncertified leave the timestamp in place. The reader shares certification polls across concurrent requests and checks again at the end of the window. If the writer is still uncertified, the lookup returns `UNAVAILABLE`. The wait counts toward the unary deadline.
+When the PostgreSQL writer publishes a new tip, it wakes an idle JSON-RPC mempool poll to refresh the snapshot. The lookup can still wait for hydration and certification to finish. Mempool lookups can wait for certification for five seconds after the latest of writer acquisition, certification withdrawal, or visible tip publication. PostgreSQL records these times when it updates the store. Replica replay delay counts toward the window. Further withdrawals while the snapshot is uncertified leave the timestamp in place. The reader shares certification polls across concurrent requests and checks again at the end of the window. If the writer is still uncertified, the lookup returns `UNAVAILABLE`. The wait counts toward the unary deadline.
 
 ### `SendTransaction`
 
@@ -625,7 +625,7 @@ Post-quantum inputs and outputs are absent from `CompactTx.vin` and `CompactTx.v
 
 ### Wallet mempool timing
 
-Set [`node.indexer_grpc_addr`](configuration.md#environment-variables) on ingest for deployments that support zingolib-based clients, including Zingo and Edge. Set the corresponding address on any failover node used for those deployments. Indexer gRPC pushes mempool changes. The five-second JSON-RPC polling interval can exceed the clients' 750 ms settle window and 1.5-second drain ceiling.
+Set [`node.indexer_grpc_addr`](configuration.md#environment-variables) on ingest for deployments that support zingolib-based clients, including Zingo and Edge. Set the corresponding address on any failover node used for those deployments. Indexer gRPC pushes mempool changes. At a stable tip the five-second JSON-RPC polling interval can exceed the clients' 750 ms settle window and 1.5-second drain ceiling. A PostgreSQL canonical tip publication wakes the poll for the new tip.
 
 The [Regtest probe](../runbooks/testing.md#mempool-send-to-visibility-measurement) measures from a successful `SendTransaction` reply to matching pending bytes on an already-open `GetMempoolStream` and to the first successful `GetTransaction` reply. The client probes `GetTransaction` every 10 ms. The table shows the order of magnitude to expect in light-wallet mode on loopback with Zebra 7.1.0, from 100 sends per mempool source.
 

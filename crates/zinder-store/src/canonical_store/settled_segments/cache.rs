@@ -1,13 +1,7 @@
 //! Thread-safe bounded-LRU lazy cache of authenticated settled segment readers
 //! keyed by `(start_height, SettledSegmentKind)` with miss singleflight deduplication.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    fmt, io,
-    num::NonZeroU64,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, fmt, io, num::NonZeroU64, path::Path, sync::Arc};
 
 use parking_lot::{Condvar, Mutex};
 use zinder_core::{BlockHeight, BlockId};
@@ -309,15 +303,17 @@ struct CachedSlot {
     shielded: Option<Arc<SettledShieldedSegmentReader>>,
     supplement: Option<Arc<SettledSupplementSegmentReader>>,
     raw_block: Option<Arc<SettledRawBlockSegmentReader>>,
+    last_used: u64,
 }
 
 impl CachedSlot {
-    const fn empty(pin: CacheIdentityPin) -> Self {
+    const fn empty(pin: CacheIdentityPin, last_used: u64) -> Self {
         Self {
             pin,
             shielded: None,
             supplement: None,
             raw_block: None,
+            last_used,
         }
     }
 
@@ -356,7 +352,7 @@ impl CachedSlot {
 
 struct LruReaderState {
     slots: HashMap<BlockHeight, CachedSlot>,
-    lru_order: VecDeque<BlockHeight>,
+    access_clock: u64,
     inflight: HashMap<InflightKey, Arc<InflightLoad>>,
     generation: u64,
     page_cache: SettledSegmentPageCache,
@@ -366,25 +362,22 @@ impl LruReaderState {
     fn new(capacity: usize) -> Self {
         Self {
             slots: HashMap::with_capacity(capacity),
-            lru_order: VecDeque::with_capacity(capacity),
+            access_clock: 0,
             inflight: HashMap::new(),
             generation: 0,
             page_cache: SettledSegmentPageCache::default(),
         }
     }
 
-    fn touch(&mut self, height: BlockHeight) {
-        if let Some(pos) = self.lru_order.iter().position(|queued| *queued == height) {
-            self.lru_order.remove(pos);
-        }
-        self.lru_order.push_back(height);
+    const fn next_access_tick(&mut self) -> u64 {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        self.access_clock
     }
 
     fn clear_resident_readers(&mut self, metrics: &CacheMetrics) {
         for (_, slot) in self.slots.drain() {
             metrics.remove_slot(&slot, false);
         }
-        self.lru_order.clear();
     }
 }
 
@@ -647,13 +640,6 @@ impl SettledSegmentReaderCache {
     pub(crate) fn evict(&self, start_height: BlockHeight) -> bool {
         let mut guard = self.inner.lock();
         guard.generation = guard.generation.wrapping_add(1);
-        if let Some(pos) = guard
-            .lru_order
-            .iter()
-            .position(|queued| *queued == start_height)
-        {
-            guard.lru_order.remove(pos);
-        }
         let removed = guard.slots.remove(&start_height);
         if let Some(slot) = &removed {
             self.metrics.remove_slot(slot, false);
@@ -851,7 +837,8 @@ impl SettledSegmentReaderCache {
     ) -> Result<MissAcquisition, SettledSegmentsError> {
         let key = InflightKey { start_height, kind };
         let mut guard = self.inner.lock();
-        if let Some(slot) = guard.slots.get(&start_height) {
+        let state = &mut *guard;
+        if let Some(slot) = state.slots.get_mut(&start_height) {
             if slot.pin != *expected_pin {
                 drop(guard);
                 return Err(SettledSegmentsError::ChainLinkage(format!(
@@ -860,7 +847,8 @@ impl SettledSegmentReaderCache {
                 )));
             }
             if let Some(reader) = slot.module(kind) {
-                guard.touch(start_height);
+                state.access_clock = state.access_clock.wrapping_add(1);
+                slot.last_used = state.access_clock;
                 return Ok(MissAcquisition::Hit(reader));
             }
         }
@@ -961,21 +949,27 @@ impl SettledSegmentReaderCache {
                 )));
             }
             existing.set_module(reader, &self.metrics);
-            guard.touch(start_height);
+            guard.access_clock = guard.access_clock.wrapping_add(1);
+            existing.last_used = guard.access_clock;
             return Ok(());
         }
         while guard.slots.len() >= self.max_open_segments {
-            let Some(evict_height) = guard.lru_order.pop_front() else {
+            let Some(&evict_height) = guard
+                .slots
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(height, _)| height)
+            else {
                 break;
             };
             if let Some(slot) = guard.slots.remove(&evict_height) {
                 self.metrics.remove_slot(&slot, true);
             }
         }
-        let mut new_slot = CachedSlot::empty(expected_pin.clone());
+        let tick = guard.next_access_tick();
+        let mut new_slot = CachedSlot::empty(expected_pin.clone(), tick);
         new_slot.set_module(reader, &self.metrics);
         guard.slots.insert(start_height, new_slot);
-        guard.lru_order.push_back(start_height);
         Ok(())
     }
 

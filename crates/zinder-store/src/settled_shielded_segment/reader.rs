@@ -38,6 +38,9 @@ use super::{
     ShieldedSlabDecodeRequest, VerifiedShieldedIndexSlice,
 };
 
+/// Authenticated `(BlockId, previous_block_hash)` boundary pair from a shielded segment index.
+pub(crate) type ShieldedBlockLink = (BlockId, BlockHash);
+
 /// Admission options when opening a [`SettledShieldedSegmentReader`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SettledShieldedSegmentOpenOptions {
@@ -317,6 +320,24 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         Self::from_admitted(admitted, expected, options)
     }
 
+    #[cfg(test)]
+    pub(super) fn open_externally_authenticated_source_for_test(
+        source: S,
+        expected: &ShieldedSegmentIdentity,
+    ) -> Result<Self, SettledShieldedSegmentError> {
+        let mut admitted = open_and_admit_source::<ShieldedSegmentContainer, S>(
+            source,
+            expected,
+            SegmentContainerOpenFlags::default(),
+        )?;
+        admitted.kernel_verified = true;
+        Self::from_admitted(
+            admitted,
+            expected,
+            SettledShieldedSegmentOpenOptions::default(),
+        )
+    }
+
     pub(crate) fn index_heap_bytes(&self) -> usize {
         self.index.heap_metadata_bytes()
     }
@@ -472,13 +493,157 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         &self,
         height: BlockHeight,
     ) -> Result<(BlockId, BlockHash), SettledShieldedSegmentError> {
-        let block_hash = self.block_hash_at(height)?;
-        let previous_block_hash = if height == self.index.identity().start_height {
-            self.first_previous_block_hash()?
-        } else {
-            self.block_hash_at(BlockHeight::new(height.value() - 1))?
-        };
+        if height == self.index.identity().start_height {
+            let block_hash = self.block_hash_at(height)?;
+            let previous_block_hash = self.first_previous_block_hash()?;
+            return Ok((BlockId::new(height, block_hash), previous_block_hash));
+        }
+        let prev_height = BlockHeight::new(height.value().saturating_sub(1));
+        let hashes = self.block_hashes_coalesced(&[prev_height, height])?;
+        let mut iter = hashes.into_iter();
+        let previous_block_hash = iter.next().ok_or_else(|| {
+            SettledShieldedSegmentError::InvalidFormat("missing previous block hash".to_owned())
+        })?;
+        let block_hash = iter.next().ok_or_else(|| {
+            SettledShieldedSegmentError::InvalidFormat("missing block hash".to_owned())
+        })?;
         Ok((BlockId::new(height, block_hash), previous_block_hash))
+    }
+
+    /// Returns the authenticated `(BlockId, previous_block_hash)` pairs for both
+    /// `low` and `high` (`low <= high`), deduplicating shared index pages in
+    /// portable mode and coalescing adjacent index entries in externally
+    /// authenticated mode without spanning gaps between distant endpoints.
+    pub(crate) fn block_link_pair(
+        &self,
+        low: BlockHeight,
+        high: BlockHeight,
+    ) -> Result<(ShieldedBlockLink, ShieldedBlockLink), SettledShieldedSegmentError> {
+        if low > high {
+            return Err(SettledShieldedSegmentError::InvalidFormat(
+                "boundary link pair requires low <= high".to_owned(),
+            ));
+        }
+        if low == high {
+            let link = self.block_link_at(low)?;
+            return Ok((link, link));
+        }
+        let start_height = self.index.identity().start_height;
+        let need_low_prev = low > start_height;
+        let high_prev = BlockHeight::new(high.value() - 1);
+        let mut heights = Vec::with_capacity(4);
+        if need_low_prev {
+            heights.push(BlockHeight::new(low.value() - 1));
+        }
+        heights.push(low);
+        if high_prev > low {
+            heights.push(high_prev);
+        }
+        heights.push(high);
+
+        let mut hashes = self.block_hashes_coalesced(&heights)?.into_iter();
+        let mut next_hash = || {
+            hashes.next().ok_or_else(|| {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "missing coalesced boundary block hash".to_owned(),
+                )
+            })
+        };
+        let low_prev = if need_low_prev {
+            next_hash()?
+        } else {
+            self.first_previous_block_hash()?
+        };
+        let low_hash = next_hash()?;
+        let high_prev_hash = if high_prev > low {
+            next_hash()?
+        } else {
+            low_hash
+        };
+        let high_hash = next_hash()?;
+        Ok((
+            (BlockId::new(low, low_hash), low_prev),
+            (BlockId::new(high, high_hash), high_prev_hash),
+        ))
+    }
+
+    fn block_hashes_coalesced(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<BlockHash>, SettledShieldedSegmentError> {
+        let mut resolved = Vec::with_capacity(heights.len());
+        for &height in heights {
+            resolved.push((height, self.index.block_hash_byte_range(height)?));
+        }
+        if self.index.as_portable().externally_authenticated() {
+            self.read_external_block_hashes_coalesced(&resolved)
+        } else {
+            self.read_portable_block_hashes_coalesced(&resolved)
+        }
+    }
+
+    fn read_portable_block_hashes_coalesced(
+        &self,
+        resolved: &[(BlockHeight, ByteRange)],
+    ) -> Result<Vec<BlockHash>, SettledShieldedSegmentError> {
+        let mut out = Vec::with_capacity(resolved.len());
+        let mut idx = 0;
+        while idx < resolved.len() {
+            let page_range = resolved[idx].1;
+            let mut end = idx + 1;
+            while end < resolved.len() && resolved[end].1 == page_range {
+                end += 1;
+            }
+            let bytes = self.source.read_vec_at(page_range.offset, page_range.len)?;
+            let verified = self
+                .index
+                .authenticate_index_slice(ShieldedIndexSlice::new(page_range.offset, &bytes))?;
+            for &(height, _) in &resolved[idx..end] {
+                out.push(
+                    self.index
+                        .as_portable()
+                        .decode_block_hash_from_verified_slice(height, verified)?,
+                );
+            }
+            idx = end;
+        }
+        Ok(out)
+    }
+
+    fn read_external_block_hashes_coalesced(
+        &self,
+        resolved: &[(BlockHeight, ByteRange)],
+    ) -> Result<Vec<BlockHash>, SettledShieldedSegmentError> {
+        let mut out = Vec::with_capacity(resolved.len());
+        let mut idx = 0;
+        while idx < resolved.len() {
+            let start_offset = resolved[idx].1.offset;
+            let mut end = idx + 1;
+            while end < resolved.len()
+                && resolved[end].0.value() == resolved[end - 1].0.value().saturating_add(1)
+            {
+                end += 1;
+            }
+            let last_range = resolved[end - 1].1;
+            let span_end = last_range
+                .offset
+                .checked_add(last_range.len as u64)
+                .ok_or_else(|| {
+                    SettledShieldedSegmentError::InvalidFormat("index span overflow".to_owned())
+                })?;
+            let span_len = usize::try_from(span_end - start_offset).map_err(|_| {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "index span length exceeds usize".to_owned(),
+                )
+            })?;
+            let bytes = self.source.read_vec_at(start_offset, span_len)?;
+            let slice = ShieldedIndexSlice::new(start_offset, &bytes);
+            for &(height, _) in &resolved[idx..end] {
+                out.push(self.index.decode_block_hash_from_slice(height, slice)?);
+            }
+            idx = end;
+        }
+        Ok(out)
     }
 
     pub(crate) fn read_all_block_hashes(

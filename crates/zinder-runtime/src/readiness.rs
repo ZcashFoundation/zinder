@@ -9,7 +9,15 @@
 //! type below converts to the proto message via [`Into`] for any gRPC
 //! consumer.
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -693,6 +701,23 @@ impl ReadinessReport {
     }
 }
 
+const ADMISSION_PERMITS_TRAFFIC: u8 = 1 << 0;
+const ADMISSION_UPGRADE_HOLD: u8 = 1 << 1;
+
+const fn encode_admission_bits(permits_traffic: bool, has_upgrade_hold: bool) -> u8 {
+    let traffic = if permits_traffic {
+        ADMISSION_PERMITS_TRAFFIC
+    } else {
+        0
+    };
+    let hold = if has_upgrade_hold {
+        ADMISSION_UPGRADE_HOLD
+    } else {
+        0
+    };
+    traffic | hold
+}
+
 /// Internal readiness state guarded by an `Arc<Mutex<_>>` so HTTP handlers
 /// and runtime tasks can update and observe the same value.
 #[derive(Clone, Debug)]
@@ -700,6 +725,7 @@ pub struct Readiness {
     inner: Arc<Mutex<RuntimeReadiness>>,
     materialized_view_identities: Arc<Mutex<Vec<String>>>,
     active_node: Arc<Mutex<Option<ActiveNodeEndpoint>>>,
+    admission_bits: Arc<AtomicU8>,
     traffic: watch::Sender<TrafficAdmission>,
 }
 
@@ -748,8 +774,13 @@ impl Readiness {
     #[must_use]
     pub fn new(state: ReadinessState) -> Self {
         let upgrade_hold = state.cause.upgrade_not_decodable_detail();
+        let permits_traffic = state.cause.permits_traffic();
+        let admission_bits = Arc::new(AtomicU8::new(encode_admission_bits(
+            permits_traffic,
+            upgrade_hold.is_some(),
+        )));
         let (traffic, _) = watch::channel(TrafficAdmission {
-            permits_traffic: state.cause.permits_traffic(),
+            permits_traffic,
             changes: 0,
             upgrade_hold,
             upgrade_holds_begun: 0,
@@ -765,6 +796,7 @@ impl Readiness {
             })),
             materialized_view_identities: Arc::new(Mutex::new(Vec::new())),
             active_node: Arc::new(Mutex::new(None)),
+            admission_bits,
             traffic,
         }
     }
@@ -790,6 +822,10 @@ impl Readiness {
         upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
     ) {
         let permits_traffic = state.cause.permits_traffic();
+        let next_bits = encode_admission_bits(permits_traffic, upgrade_hold.is_some());
+        if self.admission_bits.load(Ordering::Relaxed) != next_bits {
+            self.admission_bits.store(next_bits, Ordering::Release);
+        }
         self.traffic.send_if_modified(|admission| {
             let admission_changed = admission.permits_traffic != permits_traffic;
             let hold_changed = admission.upgrade_hold != upgrade_hold;
@@ -982,7 +1018,10 @@ impl Readiness {
         surface: crate::WalletRpcMetricsLayer,
         method: &'static str,
     ) -> Result<(), Status> {
-        let Some(park) = self.upgrade_not_decodable() else {
+        if (self.admission_bits.load(Ordering::Acquire) & ADMISSION_UPGRADE_HOLD) == 0 {
+            return Ok(());
+        }
+        let Some(park) = self.inner.lock().upgrade_hold else {
             return Ok(());
         };
         crate::public_grpc_server::WalletRpcMethod::of(surface, method).record_readiness_refusal();
@@ -1057,24 +1096,38 @@ impl TrafficReadinessInterceptor {
 
 impl Interceptor for TrafficReadinessInterceptor {
     fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
-        let report = self.readiness.report();
+        let bits = self.readiness.admission_bits.load(Ordering::Acquire);
+        if bits == ADMISSION_PERMITS_TRAFFIC {
+            return Ok(request);
+        }
         let method = request
             .extensions()
             .get::<crate::public_grpc_server::WalletRpcMethod>()
             .copied();
-        let refuses_tip_call = report.upgrade_hold.is_some()
-            && method
-                .is_some_and(crate::public_grpc_server::WalletRpcMethod::answers_with_chain_tip);
-        if report.is_ready && !refuses_tip_call {
+        if bits == (ADMISSION_PERMITS_TRAFFIC | ADMISSION_UPGRADE_HOLD)
+            && !method
+                .is_some_and(crate::public_grpc_server::WalletRpcMethod::answers_with_chain_tip)
+        {
             return Ok(request);
         }
+        let refusal = {
+            let runtime = self.readiness.inner.lock();
+            if runtime.state.cause.permits_traffic() {
+                let Some(hold) = runtime.upgrade_hold.filter(|_| {
+                    method.is_some_and(
+                        crate::public_grpc_server::WalletRpcMethod::answers_with_chain_tip,
+                    )
+                }) else {
+                    return Ok(request);
+                };
+                ReadinessCause::upgrade_not_decodable(hold)
+            } else {
+                runtime.state.cause.clone()
+            }
+        };
         if let Some(method) = method {
             method.record_readiness_refusal();
         }
-        let refusal = match report.upgrade_hold {
-            Some(hold) if report.is_ready => ReadinessCause::upgrade_not_decodable(hold),
-            _ => report.cause,
-        };
         Err(not_ready_status(&refusal))
     }
 }
@@ -3001,5 +3054,184 @@ mod tests {
         let readiness = Readiness::default();
         readiness.set(ReadinessState::ready(Some(3)));
         assert_eq!(readiness.report().phase, None);
+    }
+
+    fn wallet_request(method: Option<crate::public_grpc_server::WalletRpcMethod>) -> Request<()> {
+        let mut req = Request::new(());
+        if let Some(wallet_method) = method {
+            req.extensions_mut().insert(wallet_method);
+        }
+        req
+    }
+
+    fn refused_cause_label(refusal: &Status) -> Option<String> {
+        refusal
+            .get_error_details()
+            .error_info()
+            .and_then(|details| details.metadata.get(READINESS_CAUSE_KEY).cloned())
+    }
+
+    #[test]
+    fn admission_bits_track_ready_and_upgrade_hold_fast_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let park = ops_proto::UpgradeNotDecodableDetail {
+            height: 4_000_000,
+            consensus_branch_id: 0x1122_3344,
+            transaction_version: None,
+        };
+        let readiness = Readiness::new(ReadinessState::ready(Some(10)));
+        assert_eq!(
+            readiness.admission_bits.load(Ordering::Acquire),
+            ADMISSION_PERMITS_TRAFFIC
+        );
+
+        let mut interceptor = TrafficReadinessInterceptor::new(readiness.clone());
+        let tip_method = crate::public_grpc_server::WalletRpcMethod::of(
+            crate::WalletRpcMetricsLayer::Lightwalletd,
+            "GetLatestBlock",
+        );
+        let historical_method = crate::public_grpc_server::WalletRpcMethod::of(
+            crate::WalletRpcMetricsLayer::Lightwalletd,
+            "GetBlock",
+        );
+
+        assert!(interceptor.call(wallet_request(Some(tip_method))).is_ok());
+        assert!(
+            interceptor
+                .call(wallet_request(Some(historical_method)))
+                .is_ok()
+        );
+        assert!(interceptor.call(wallet_request(None)).is_ok());
+        assert!(
+            readiness
+                .admit_chain_tip_answer(
+                    crate::WalletRpcMetricsLayer::Lightwalletd,
+                    "GetLatestBlock",
+                )
+                .is_ok()
+        );
+
+        // set() to UpgradeNotDecodable sets both traffic and hold bits.
+        readiness.set(ReadinessState::upgrade_not_decodable(park, Some(10)));
+        assert_eq!(
+            readiness.admission_bits.load(Ordering::Acquire),
+            ADMISSION_PERMITS_TRAFFIC | ADMISSION_UPGRADE_HOLD
+        );
+        let hold_status = interceptor
+            .call(wallet_request(Some(tip_method)))
+            .err()
+            .ok_or("tip call must be refused during upgrade hold")?;
+        assert_eq!(
+            refused_cause_label(&hold_status).as_deref(),
+            Some("upgrade_not_decodable")
+        );
+        assert!(
+            interceptor
+                .call(wallet_request(Some(historical_method)))
+                .is_ok()
+        );
+        assert!(interceptor.call(wallet_request(None)).is_ok());
+        assert!(
+            readiness
+                .admit_chain_tip_answer(
+                    crate::WalletRpcMetricsLayer::Lightwalletd,
+                    "GetLatestBlock",
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn admission_bits_track_composition_and_update_transitions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let park = ops_proto::UpgradeNotDecodableDetail {
+            height: 4_000_000,
+            consensus_branch_id: 0x1122_3344,
+            transaction_version: None,
+        };
+        let readiness = Readiness::new(ReadinessState::ready(Some(10)));
+        let mut interceptor = TrafficReadinessInterceptor::new(readiness.clone());
+        let tip_method = crate::public_grpc_server::WalletRpcMethod::of(
+            crate::WalletRpcMetricsLayer::Lightwalletd,
+            "GetLatestBlock",
+        );
+        let historical_method = crate::public_grpc_server::WalletRpcMethod::of(
+            crate::WalletRpcMetricsLayer::Lightwalletd,
+            "GetBlock",
+        );
+
+        // publish_composition() with refusing cause + simultaneous hold refuses with cause.
+        readiness.publish_composition(
+            ReadinessState::syncing(Some(5), Some(10), Some(15)),
+            Vec::new(),
+            Some(park),
+        );
+        assert_eq!(
+            readiness.admission_bits.load(Ordering::Acquire),
+            ADMISSION_UPGRADE_HOLD
+        );
+        let tip_status = interceptor
+            .call(wallet_request(Some(tip_method)))
+            .err()
+            .ok_or("tip call must be refused when not ready")?;
+        assert_eq!(refused_cause_label(&tip_status).as_deref(), Some("syncing"));
+        let hist_status = interceptor
+            .call(wallet_request(Some(historical_method)))
+            .err()
+            .ok_or("historical call must be refused when not ready")?;
+        assert_eq!(
+            refused_cause_label(&hist_status).as_deref(),
+            Some("syncing")
+        );
+
+        // update() back to warning state that permits traffic clears hold bit.
+        readiness.update(|state| {
+            state.cause = ReadinessCause::CursorAtRisk {
+                oldest_retained_age_hours: 100,
+                retention_hours: 168,
+            };
+        });
+        assert_eq!(
+            readiness.admission_bits.load(Ordering::Acquire),
+            ADMISSION_PERMITS_TRAFFIC
+        );
+        assert!(interceptor.call(wallet_request(Some(tip_method))).is_ok());
+        assert!(
+            readiness
+                .admit_chain_tip_answer(
+                    crate::WalletRpcMetricsLayer::Lightwalletd,
+                    "GetLatestBlock",
+                )
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn admission_bits_slow_path_rechecks_recovered_state_under_lock() {
+        let readiness = Readiness::new(ReadinessState::ready(Some(10)));
+        let mut interceptor = TrafficReadinessInterceptor::new(readiness.clone());
+        let tip_method = crate::public_grpc_server::WalletRpcMethod::of(
+            crate::WalletRpcMetricsLayer::Lightwalletd,
+            "GetLatestBlock",
+        );
+        let mut request = Request::new(());
+        request.extensions_mut().insert(tip_method);
+
+        // Simulate stale bits after a hold ended between the atomic load and the slow-path lock.
+        readiness.admission_bits.store(
+            ADMISSION_PERMITS_TRAFFIC | ADMISSION_UPGRADE_HOLD,
+            Ordering::Release,
+        );
+        assert!(interceptor.call(request).is_ok());
+        assert!(
+            readiness
+                .admit_chain_tip_answer(
+                    crate::WalletRpcMetricsLayer::Lightwalletd,
+                    "GetLatestBlock",
+                )
+                .is_ok()
+        );
     }
 }

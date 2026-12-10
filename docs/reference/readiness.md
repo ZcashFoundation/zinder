@@ -448,6 +448,11 @@ The readiness report lists reader dependency failures under `degraded`.
 | `wallet_query_tip` | Cipherscan adapter routes, which `WalletQuery` and the Explorer then refuse | The `WalletQuery` the adapter calls refuses with `canonical_tip_unconfirmed`. Listed once the adapter has asked it, and cleared when it answers or reports a hold with a confirmed tip. |
 | `materialized_view_catchup` | Explorer view-backed methods and capabilities | The latest catch-up of the Explorer's view copy failed, or has run for more than 100 milliseconds: `schema_mismatch` when the store's format or consumer schemas no longer match the binary, otherwise `storage_unavailable`. Listed only once a view store is attached, and cleared when a catch-up succeeds. |
 
+A PostgreSQL writer can renew its mempool heartbeat while it certifies a new
+snapshot. The listener can stay ready while a canonical miss from
+[`GetTransaction`](lightwalletd-compatibility.md#gettransaction) waits for
+certification.
+
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)
 for endpoint verification.
 
