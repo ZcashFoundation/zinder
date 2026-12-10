@@ -1798,8 +1798,9 @@ impl<'store> WalletTransitionPlanner<'store> {
                     }
                 };
                 output.check_spending_input_kind(input_kind)?;
-                let encoded_output_len = self.remove_unspent(&output)?;
-                touched_addresses.insert(output.lock_hash().as_bytes());
+                let lock_hash = output.lock_hash();
+                let encoded_output_len = self.remove_unspent(&output, lock_hash)?;
+                touched_addresses.insert(lock_hash.as_bytes());
                 self.insert_spent(
                     key,
                     StoredWalletSpentOutput::new(
@@ -1837,8 +1838,9 @@ impl<'store> WalletTransitionPlanner<'store> {
                     output.value_zat,
                     transaction_position,
                 )?;
-                self.insert_unspent(&unspent)?;
-                touched_addresses.insert(output.lock_hash().as_bytes());
+                let lock_hash = unspent.lock_hash();
+                self.insert_unspent(&unspent, lock_hash)?;
+                touched_addresses.insert(lock_hash.as_bytes());
                 if retains_undo {
                     self.stage_undo_bytes(
                         &mut staged_block_undo_bytes,
@@ -2112,7 +2114,7 @@ impl<'store> WalletTransitionPlanner<'store> {
                     reason: "wallet undo restores a spend from a different block",
                 });
             }
-            self.insert_unspent(output)?;
+            self.insert_unspent(output, output.lock_hash())?;
         }
         self.remove_block_hash(undo.block)?;
         self.remove_undo_row(&undo.encode_key(), encoded_undo)
@@ -2148,7 +2150,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         let spent = self.read_spent(key)?;
         match (unspent, spent) {
             (Some(output), None) if output.created_at.block_height == block.height => {
-                self.remove_unspent(&output).map(|_| ())
+                self.remove_unspent(&output, output.lock_hash()).map(|_| ())
             }
             (None, Some(output)) if output.spent_at.block_height == block.height => {
                 self.remove_spent(key).map(|_| ())
@@ -2190,12 +2192,13 @@ impl<'store> WalletTransitionPlanner<'store> {
     fn insert_unspent(
         &mut self,
         output: &StoredWalletUnspentOutput,
+        lock_hash: TransparentLockHash,
     ) -> Result<(), RocksDbWalletError> {
         let key = WalletOutpointKey::new(output.outpoint);
         if self.read_unspent(key)?.is_some() || self.read_spent(key)?.is_some() {
             return Err(WalletProjectionContractError::DuplicateOutput.into());
         }
-        self.validate_add_unspent(output)?;
+        self.validate_add_unspent(output, lock_hash)?;
         let encoded = output.encode_value()?;
         self.insert_row_after_absence_observed(
             WalletProjectionRowFamily::TransparentUnspentOutput,
@@ -2204,7 +2207,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             encoded,
         )?;
         let address_key = WalletAddressUnspentOutputKey::from_parts(
-            output.lock_hash(),
+            lock_hash,
             output.created_at.block_height,
             output.outpoint,
         );
@@ -2214,7 +2217,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             address_key.as_bytes(),
             Vec::new(),
         )?;
-        self.add_balance(output.lock_hash(), output.value_zat)?;
+        self.add_balance(lock_hash, output.value_zat)?;
         self.commit_add_unspent(output);
         Ok(())
     }
@@ -2222,6 +2225,7 @@ impl<'store> WalletTransitionPlanner<'store> {
     fn remove_unspent(
         &mut self,
         output: &StoredWalletUnspentOutput,
+        lock_hash: TransparentLockHash,
     ) -> Result<usize, RocksDbWalletError> {
         let key = WalletOutpointKey::new(output.outpoint);
         let encoded = output.encode_value()?;
@@ -2237,7 +2241,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         }
         let encoded_len = observed.len();
         let address_key = WalletAddressUnspentOutputKey::from_parts(
-            output.lock_hash(),
+            lock_hash,
             output.created_at.block_height,
             output.outpoint,
         );
@@ -2254,7 +2258,7 @@ impl<'store> WalletTransitionPlanner<'store> {
                 reason: "wallet address index row must have an empty value",
             });
         }
-        self.validate_remove_unspent(output)?;
+        self.validate_remove_unspent(output, lock_hash)?;
         self.remove_row_after_value_observed(
             WalletProjectionRowFamily::TransparentUnspentOutput,
             TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY,
@@ -2267,7 +2271,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             address_key.as_bytes(),
             &address_index,
         )?;
-        self.subtract_balance(output.lock_hash(), output.value_zat)?;
+        self.subtract_balance(lock_hash, output.value_zat)?;
         self.commit_remove_unspent(output);
         Ok(encoded_len)
     }
@@ -2386,6 +2390,7 @@ impl<'store> WalletTransitionPlanner<'store> {
     fn validate_add_unspent(
         &mut self,
         output: &StoredWalletUnspentOutput,
+        lock_hash: TransparentLockHash,
     ) -> Result<(), RocksDbWalletError> {
         self.utxo_summary
             .utxo_count
@@ -2396,7 +2401,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             .checked_add(output.value_zat)
             .ok_or(WalletProjectionContractError::UtxoValueOverflow)?;
         if output.value_zat > 0 {
-            self.current_balance(output.lock_hash())?
+            self.current_balance(lock_hash)?
                 .checked_add(output.value_zat)
                 .ok_or(WalletProjectionContractError::AddressBalanceOverflow)?;
         }
@@ -2406,6 +2411,7 @@ impl<'store> WalletTransitionPlanner<'store> {
     fn validate_remove_unspent(
         &mut self,
         output: &StoredWalletUnspentOutput,
+        lock_hash: TransparentLockHash,
     ) -> Result<(), RocksDbWalletError> {
         self.utxo_summary
             .utxo_count
@@ -2416,7 +2422,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             .checked_sub(output.value_zat)
             .ok_or(WalletProjectionContractError::UtxoValueUnderflow)?;
         if output.value_zat > 0 {
-            self.current_balance(output.lock_hash())?
+            self.current_balance(lock_hash)?
                 .checked_sub(output.value_zat)
                 .ok_or(WalletProjectionContractError::AddressBalanceUnderflow)?;
         }

@@ -865,10 +865,7 @@ where
     let mut cursor = 0;
     while cursor < heights.len() && !state.is_budget_spent() {
         let start = heights[cursor];
-        let segment = match ctx.sealed_segments {
-            Some(entries) => find_sealed_segment_in_slice(entries, start).cloned(),
-            None => resolve_settled_segment_for_height(ctx.db, None, start)?,
-        };
+        let segment = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, start)?;
         let mut run_end = cursor + 1;
         if let Some(entry) = segment {
             while run_end < heights.len()
@@ -1089,10 +1086,7 @@ fn fetch_compact_blocks(
     let mut cursor = 0;
     while cursor < asc_heights.len() {
         let start = asc_heights[cursor];
-        let segment = match ctx.sealed_segments {
-            Some(entries) => find_sealed_segment_in_slice(entries, start).cloned(),
-            None => resolve_settled_segment_for_height(ctx.db, None, start)?,
-        };
+        let segment = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, start)?;
         let mut run_end = cursor + 1;
         if let Some(entry) = segment {
             while run_end < asc_heights.len()
@@ -1634,7 +1628,7 @@ fn read_subtree_roots(
     let family = column_family(db, SUBTREE_ROOT_COLUMN_FAMILY)?;
     let coverage_start = store.serving_first_subtree_root_index(range.protocol);
     let mut indices = range.into_iter();
-    let mut roots = Vec::new();
+    let mut roots = Vec::with_capacity(indices.len().min(SUBTREE_ROOT_PAGE_SIZE));
     let read_point = |index| {
         let key = encode_subtree_root_position(range.protocol, index);
         let row = db.get_cf(&family, key);
@@ -1644,12 +1638,13 @@ fn read_subtree_roots(
     for (_, index) in (range.start_index.value()..coverage_start).zip(indices.by_ref()) {
         roots.push(read_point(index)?);
     }
-    while indices.len() >= SUBTREE_ROOT_PAGE_SIZE {
-        let mut keys = Vec::with_capacity(SUBTREE_ROOT_PAGE_SIZE);
+    while indices.len() > 1 {
+        let batch_len = indices.len().min(SUBTREE_ROOT_PAGE_SIZE);
+        let mut keys = Vec::with_capacity(batch_len);
         keys.extend(
             indices
                 .by_ref()
-                .take(SUBTREE_ROOT_PAGE_SIZE)
+                .take(batch_len)
                 .map(|index| (index, encode_subtree_root_position(range.protocol, index))),
         );
         // Within a pool, big-endian indices are in the column family's bytewise order.
@@ -1664,7 +1659,7 @@ fn read_subtree_roots(
             )?);
         }
     }
-    for index in indices {
+    if let Some(index) = indices.next() {
         roots.push(read_point(index)?);
     }
     Ok(roots)

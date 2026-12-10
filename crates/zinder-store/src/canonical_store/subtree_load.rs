@@ -1115,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn subtree_root_pages_batch_full_pages_and_get_partial_tails_in_index_order()
+    fn subtree_root_pages_batch_multi_root_pages_and_get_single_root_tails_in_index_order()
     -> Result<(), Box<dyn std::error::Error>> {
         let page_size = zinder_core::MAX_SUBTREE_ROOTS_PER_REQUEST;
         let temporary = tempdir()?;
@@ -1123,9 +1123,11 @@ mod tests {
             published_retained_roots(&temporary.path().join("canonical"), 2 * page_size + 3)?;
         for count in [
             1,
+            10,
             page_size - 1,
             page_size,
             page_size + 1,
+            page_size + 2,
             2 * page_size + 1,
         ] {
             let range = SubtreeRootRange::new(
@@ -1143,16 +1145,12 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             let tail = count % page_size;
+            let single_point_gets = u64::from(tail == 1);
+            let batched_calls = u64::from(count / page_size) + u64::from(tail > 1);
+            let batched_keys = u64::from(count) - single_point_gets;
             assert_eq!(
                 std::array::from_fn(|i| after[i] - before[i]),
-                [
-                    u64::from(tail),
-                    u64::from(count / page_size),
-                    u64::from(count - tail),
-                    0,
-                    0,
-                    0
-                ]
+                [single_point_gets, batched_calls, batched_keys, 0, 0, 0]
             );
         }
 
