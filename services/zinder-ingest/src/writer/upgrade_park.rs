@@ -696,6 +696,16 @@ mod tests {
             ConsensusBranchId::new(NU8_BRANCH)
         );
         assert_eq!(bundle_7_upgrade.transaction_version, Some(7));
+
+        // A recognized pre-NU8 branch does not admit v7; even with unregistered
+        // bundle type 7 and a byte-layer failure, it is malformed and must not
+        // park the writer under an NU8 schedule.
+        let pre_nu8_err = zinder_source::decode::decode_transaction(&make_v7(NU7_BRANCH, true))
+            .err()
+            .ok_or("pre-NU8 branch v7 decoded")?;
+        assert!(matches!(pre_nu8_err, DecodeError::Malformed { .. }));
+        assert_eq!(pre_nu8_err.newer_protocol(), None);
+        assert_eq!(classify(&refusal(pre_nu8_err), &nu8_schedule), None);
         Ok(())
     }
 

@@ -25,6 +25,17 @@ const DECODE_MODULE: &[&str] = &[
     "crates/zinder-source/src/decode/",
 ];
 
+/// The private NU8 pre-release backend file, the only production source in the
+/// workspace that may name librustzcash pre-release crates directly.
+const NU8_BACKEND_SOURCE: &str = "crates/zinder-source/src/decode/nu8.rs";
+
+/// Files in `zinder-source` that may name librustzcash pre-release crates
+/// directly: the private `decode::nu8` backend and its unit tests.
+const NU8_BACKEND_FILES: &[&str] = &[
+    NU8_BACKEND_SOURCE,
+    "crates/zinder-source/src/decode/nu8_tests.rs",
+];
+
 /// A package whose library can decode consensus bytes.
 struct ParsingPackage {
     /// Package name, as a manifest's `package` key or dependency key names it.
@@ -413,20 +424,120 @@ fn only_the_decode_module_uses_the_nu8_prerelease_dependencies() -> Result<()> {
     collect_rust_sources(&workspace.root.join(DECODE_MODULE_MEMBER), &mut files)?;
     for file in files {
         let path = relative_path(&workspace.root, &file)?;
-        if DECODE_MODULE.iter().any(|exempt| path.starts_with(exempt)) {
-            continue;
-        }
         let source = fs::read_to_string(&file)?;
-        offenders.extend(decode_member_source_offenders(
-            &path,
-            &source,
-            &decode_member_crate_names,
-        ));
+        if !NU8_BACKEND_FILES.contains(&path.as_str()) {
+            offenders.extend(decode_member_source_offenders(
+                &path,
+                &source,
+                &decode_member_crate_names,
+            ));
+        }
+        if path == NU8_BACKEND_SOURCE {
+            offenders.extend(nu8_backend_visibility_offenders(&path, &source));
+        } else if DECODE_MODULE.iter().any(|exempt| path.starts_with(exempt)) {
+            offenders.extend(decode_sibling_public_api_offenders(
+                &path,
+                &source,
+                &decode_member_crate_names,
+            ));
+        }
     }
     ensure!(
         offenders.is_empty(),
-        "only `zinder_source::decode` may use librustzcash pre-release dependencies:\n  {}",
+        "only `zinder_source::decode::nu8` may use librustzcash pre-release dependencies, \
+         and no pre-release type may escape through `zinder-source`'s public API:\n  {}",
         offenders.join("\n  "),
+    );
+    Ok(())
+}
+
+#[test]
+fn decode_module_cannot_export_nu8_prerelease_types_through_public_api() -> Result<()> {
+    let prerelease_crates = vec![
+        "zcash_primitives_nu8".to_owned(),
+        "zcash_protocol_nu8".to_owned(),
+    ];
+
+    // Direct re-export of a pre-release type in `decode.rs` (the review probe).
+    let decode_reexport = "pub use zcash_protocol_nu8::consensus::BranchId as Nu8BranchId;";
+    ensure!(
+        !decode_member_source_offenders(
+            "crates/zinder-source/src/decode.rs",
+            decode_reexport,
+            &prerelease_crates,
+        )
+        .is_empty(),
+        "expected direct pre-release reference in decode.rs to fail"
+    );
+    ensure!(
+        !decode_sibling_public_api_offenders(
+            "crates/zinder-source/src/decode.rs",
+            decode_reexport,
+            &prerelease_crates,
+        )
+        .is_empty(),
+        "expected public re-export of pre-release type in decode.rs to fail"
+    );
+
+    // Public or pub(crate) item inside `decode/nu8.rs`.
+    let nu8_leak = "pub use zcash_protocol_nu8::consensus::BranchId as Nu8BranchId;\n\
+                    pub(crate) fn branch() -> Nu8BranchId { todo!() }\n\
+                    pub(super) fn ok_internal() {}";
+    let nu8_offenders = nu8_backend_visibility_offenders(NU8_BACKEND_SOURCE, nu8_leak);
+    ensure!(
+        nu8_offenders.len() == 2,
+        "expected both bare `pub` and `pub(crate)` in nu8.rs to fail while allowing `pub(super)`, got {nu8_offenders:?}"
+    );
+
+    // Re-exporting or exposing `nu8` or an imported `nu8` type from a sibling
+    // decode module (`decode.rs` or `decode/transaction.rs`).
+    for (label, source) in [
+        ("pub mod nu8", "pub mod nu8;"),
+        ("pub use nu8", "pub use nu8::Nu8BranchId;"),
+        ("pub(crate) use nu8", "pub(crate) use nu8::Nu8Transaction;"),
+        (
+            "pub fn returning nu8 alias",
+            "use super::nu8::Nu8BranchId;\n\
+             impl DecodedTransaction { pub fn branch(&self) -> Nu8BranchId { todo!() } }",
+        ),
+        (
+            "pub struct field with nu8 alias",
+            "use super::nu8::Nu8BranchId;\n\
+             pub struct Leak { pub branch: Nu8BranchId }",
+        ),
+        (
+            "pub enum variant with nu8 alias",
+            "use super::nu8::Nu8BranchId;\n\
+             pub enum Leak { Branch(Nu8BranchId) }",
+        ),
+    ] {
+        let found = decode_sibling_public_api_offenders(
+            "crates/zinder-source/src/decode/transaction.rs",
+            source,
+            &prerelease_crates,
+        );
+        ensure!(
+            !found.is_empty(),
+            "expected `{label}` to fail public-API containment, got {found:?}"
+        );
+    }
+
+    // Legitimate private use of `nu8` inside method bodies and private enums
+    // must pass cleanly.
+    let valid_sibling = "use super::nu8::{self, Nu8Transaction};\n\
+                         enum LibraryTransaction { Nu8(Nu8Transaction) }\n\
+                         pub struct DecodedTransaction { inner: LibraryTransaction }\n\
+                         impl DecodedTransaction {\n\
+                             pub fn ok(&self) -> u32 { let _ = nu8::V7_HEADER; 0 }\n\
+                         }";
+    let valid_offenders = decode_sibling_public_api_offenders(
+        "crates/zinder-source/src/decode/transaction.rs",
+        valid_sibling,
+        &prerelease_crates,
+    );
+    ensure!(
+        valid_offenders.is_empty(),
+        "expected private nu8 usage inside decode sibling to pass, got {valid_offenders:?}"
     );
     Ok(())
 }
@@ -720,8 +831,9 @@ fn nu8_prerelease_manifest_offenders(members: &[Member]) -> (Vec<String>, Vec<St
     (offenders, decode_member_crate_names)
 }
 
-/// Checks a Rust source file inside `zinder-source` (outside `src/decode/`)
-/// for any identifier naming a librustzcash pre-release crate.
+/// Checks a Rust source file inside `zinder-source` (outside `decode/nu8.rs`
+/// and `decode/nu8_tests.rs`) for any identifier naming a librustzcash
+/// pre-release crate.
 fn decode_member_source_offenders(
     path: &str,
     source: &str,
@@ -736,6 +848,185 @@ fn decode_member_source_offenders(
         .filter(|crate_name| identifiers.contains(crate_name.as_str()))
         .map(|crate_name| format!("{path} names `{crate_name}`"))
         .collect()
+}
+
+/// Checks that `decode/nu8.rs` production code declares no bare `pub` or
+/// `pub(crate)` item, keeping every backend symbol private or `pub(super)`.
+fn nu8_backend_visibility_offenders(path: &str, source: &str) -> Vec<String> {
+    let code = production_code(source);
+    public_declaration_spans(&code)
+        .into_iter()
+        .map(|span| {
+            let preview = span
+                .split_whitespace()
+                .take(4)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{path} declares `{preview}` outside `pub(super)`")
+        })
+        .collect()
+}
+
+/// Checks that a decode-module file outside `decode/nu8.rs` exposes no
+/// pre-release types through `pub` or `pub(crate)` declarations.
+///
+/// Flags any `pub` or `pub(crate)` item, field, enum variant, or re-export that
+/// names `nu8`, a symbol imported from `nu8`, or a librustzcash pre-release
+/// crate.
+fn decode_sibling_public_api_offenders(
+    path: &str,
+    source: &str,
+    decode_member_crate_names: &[String],
+) -> Vec<String> {
+    let code = production_code(source);
+    let mut forbidden: BTreeSet<String> = nu8_imported_names(&code);
+    forbidden.insert("nu8".to_owned());
+    forbidden.extend(decode_member_crate_names.iter().cloned());
+
+    let mut offenders = Vec::new();
+    for span in public_declaration_spans(&code) {
+        let identifiers: BTreeSet<&str> = span
+            .split(|character: char| !is_identifier_character(character))
+            .collect();
+        for name in &forbidden {
+            if identifiers.contains(name.as_str()) {
+                offenders.push(format!(
+                    "{path} exposes `{name}` in a `pub`/`pub(crate)` declaration"
+                ));
+            }
+        }
+    }
+    offenders
+}
+
+/// Local names imported from `nu8` in `code`.
+fn nu8_imported_names(code: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for statement in code.split_inclusive(';') {
+        let Some(start) = use_keyword(statement) else {
+            continue;
+        };
+        let tree = statement[start + "use".len()..].trim_end_matches(';');
+        for import in expand_use_tree(&[], tree) {
+            if import.path.split("::").any(|segment| segment == "nu8")
+                && let Some(local_name) = import.local_name
+            {
+                names.insert(local_name);
+            }
+        }
+    }
+    names
+}
+
+/// Extracts each bare `pub` or `pub(crate)` declaration span in `code`.
+///
+/// Restricted visibilities such as `pub(super)` are skipped. `use` spans run
+/// through `;`, `enum` and `trait` spans include their braced body (because
+/// variants and trait items are public), and other declarations run through
+/// their signature before `{`, `}`, `;`, `,`, or `)`.
+fn public_declaration_spans(code: &str) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Some(found) = code[offset..].find("pub") else {
+            break;
+        };
+        let start = offset + found;
+        let after_pub = start + "pub".len();
+        let preceded =
+            start > 0 && is_identifier_character(code[..start].chars().next_back().unwrap_or(' '));
+        let followed = code[after_pub..]
+            .chars()
+            .next()
+            .is_some_and(is_identifier_character);
+        if preceded || followed {
+            offset = after_pub;
+            continue;
+        }
+        let Some(after_visibility) = after_public_visibility(code, after_pub) else {
+            offset = after_pub;
+            continue;
+        };
+        let end = declaration_span_end(code, after_visibility);
+        spans.push(&code[start..end]);
+        offset = after_visibility;
+    }
+    spans
+}
+
+/// Returns the byte offset after `pub` or `pub(crate)`, or `None` for a more
+/// restricted visibility such as `pub(super)`.
+fn after_public_visibility(code: &str, after_pub: usize) -> Option<usize> {
+    let rest = &code[after_pub..];
+    let trimmed_offset = rest.len() - rest.trim_start().len();
+    let pos = after_pub + trimmed_offset;
+    if !code[pos..].starts_with('(') {
+        return Some(pos);
+    }
+    let close = code[pos..].find(')')?;
+    let inside = code[pos + 1..pos + close].trim();
+    (inside == "crate").then_some(pos + close + 1)
+}
+
+/// Finds the end offset of a declaration starting at `start`.
+fn declaration_span_end(code: &str, start: usize) -> usize {
+    let kind = leading_declaration_keyword(&code[start..]);
+    if kind == Some("use") {
+        return code[start..]
+            .find(';')
+            .map_or(code.len(), |end| start + end + 1);
+    }
+    if matches!(kind, Some("enum" | "trait")) {
+        return braced_body_end(code, start);
+    }
+    let mut paren_depth = 0_u32;
+    let mut angle_depth = 0_u32;
+    let mut bracket_depth = 0_u32;
+    for (rel, ch) in code[start..].char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' if paren_depth > 0 => paren_depth -= 1,
+            '<' => angle_depth += 1,
+            '>' if angle_depth > 0 => angle_depth -= 1,
+            '[' => bracket_depth += 1,
+            ']' if bracket_depth > 0 => bracket_depth -= 1,
+            '{' | '}' | ';' | ',' | ')'
+                if paren_depth == 0 && angle_depth == 0 && bracket_depth == 0 =>
+            {
+                return start + rel + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// First declaration keyword after optional `async`/`const`/`unsafe`/`default`.
+fn leading_declaration_keyword(rest: &str) -> Option<&str> {
+    rest.split(|character: char| !is_identifier_character(character))
+        .filter(|token| !token.is_empty())
+        .find(|token| !matches!(*token, "async" | "const" | "unsafe" | "default" | "extern"))
+}
+
+/// Finds the byte offset just past the closing `}` of the first braced block
+/// starting at or after `start`.
+fn braced_body_end(code: &str, start: usize) -> usize {
+    let mut depth = 0_u32;
+    for (rel, ch) in code[start..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return start + rel + 1;
+                }
+            }
+            ';' if depth == 0 => return start + rel + 1,
+            _ => {}
+        }
+    }
+    code.len()
 }
 
 /// Whether `dependency` resolves to a pre-release version of any package in

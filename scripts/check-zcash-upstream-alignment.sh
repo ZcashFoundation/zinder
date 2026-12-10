@@ -40,19 +40,20 @@ require_single_runtime_pin Zakura \
   'docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6' \
   '(docker\.io/)?zakuracore/zakura:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'
 
-# Before pruning the NU8 pre-release subtree from the cohort check, verify that
-# no workspace member other than `zinder-source` has a direct dependency edge
-# (under any rename) to the pre-release roots, and that no workspace member has
-# a direct edge to any of the five transitive pre-release packages they pull in.
+# Before pruning the NU8 pre-release subtree from the cohort check, verify on
+# the all-target, all-feature graph that no workspace member other than
+# `zinder-source` has a direct dependency edge (under any rename, target cfg,
+# or feature) to the pre-release roots, and that no workspace member has a
+# direct edge to any of the five transitive pre-release packages they pull in.
 workspace_members="$(
-  cargo tree --workspace --locked --depth 0 --prefix none \
+  cargo tree --workspace --locked --target all --all-features --depth 0 --prefix none \
     | awk '$1 != "" { print $1 }' \
     | sort -u
 )"
 
 direct_workspace_dependents() {
   local package_spec="$1"
-  cargo tree --workspace --locked -i "$package_spec" --depth 1 --prefix depth \
+  cargo tree --workspace --locked --target all --all-features -i "$package_spec" --depth 1 --prefix depth \
     | awk '
       /^1/ {
         name = substr($1, 2)

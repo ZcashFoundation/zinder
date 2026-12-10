@@ -559,6 +559,27 @@ mod tests {
                 .render()
                 .contains(r#"zinder_mempool_opaque_entries_total{reason="newer_protocol"} 7"#)
         );
+
+        // A v7 transaction naming a recognized pre-NU8 branch (NU7) with an
+        // unregistered bundle and byte-layer failure is malformed, not a newer
+        // protocol, so mempool hydration refuses it rather than keeping it
+        // opaque.
+        let pre_nu8_v7 = version_7_with_changed_transparent_effect(0x7719_0AD9, true);
+        let pre_nu8_err = build_mempool_entry(
+            observed(node_identity.0, node_identity.1, pre_nu8_v7),
+            synthetic_chain_epoch(),
+        )
+        .err()
+        .ok_or("pre-NU8 v7 transaction was admitted to the mempool")?;
+        assert!(
+            matches!(
+                pre_nu8_err,
+                MempoolEntryBuildError::TransactionDecodeFailed {
+                    source: zinder_source::decode::DecodeError::Malformed { .. }
+                }
+            ),
+            "{pre_nu8_err:?}"
+        );
         Ok(())
     }
 

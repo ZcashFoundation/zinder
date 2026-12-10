@@ -224,20 +224,25 @@ struct V7OuterEnvelope {
 /// Classifies a byte-layer refusal under the decoded v7 version group by
 /// checking the bounded outer ZIP 248 envelope with opaque bundle payloads.
 ///
-/// A fully framed transaction on an unknown consensus branch or carrying an
-/// undecoded bundle type or variant keeps its newer-protocol refusal even when
-/// a recognized bundle payload fails to parse under today's encoding. Truncated
-/// or oversized envelopes, broken outer framing, and invalid payloads under a
-/// fully understood protocol remain [`DecodeError::Malformed`].
+/// A fully framed transaction on an unknown consensus branch, or on a
+/// recognized branch that admits version 7 with an undecoded bundle type or
+/// variant, keeps its newer-protocol refusal even when a recognized bundle
+/// payload fails to parse under today's encoding. Truncated or oversized
+/// envelopes, broken outer framing, recognized branches that do not admit
+/// version 7, and invalid payloads under a fully understood protocol remain
+/// [`DecodeError::Malformed`].
 fn v7_envelope_refusal(transaction_bytes: &[u8], reason: String) -> DecodeError {
     let Some(envelope) = read_v7_outer_envelope(transaction_bytes) else {
         return DecodeError::Malformed { reason };
     };
-    if Nu8BranchId::try_from(envelope.consensus_branch_id).is_err() {
+    if !knows_consensus_branch(envelope.consensus_branch_id) {
         return DecodeError::UnknownConsensusBranch {
             branch_id: envelope.consensus_branch_id,
             reason,
         };
+    }
+    if !admits_transaction_version(envelope.consensus_branch_id, V7_TX_VERSION) {
+        return DecodeError::Malformed { reason };
     }
     for (bundle_type, bundle_variant) in envelope.bundles {
         if let Some(error) = undecoded_v7_bundle(bundle_type, bundle_variant, &reason) {
@@ -343,7 +348,8 @@ fn read_v7_outer_envelope(transaction_bytes: &[u8]) -> Option<V7OuterEnvelope> {
 }
 
 /// Reads one bounded ZIP 248 TLV bundle map (`mEffectBundles` or
-/// `mAuthBundles`), skipping opaque payloads without allocating them.
+/// `mAuthBundles`), skipping opaque payload bytes without copying them while
+/// recording observed bundle identifiers and variants.
 fn read_v7_bundle_map(
     cursor: &mut Cursor<&[u8]>,
     bounded_len: usize,

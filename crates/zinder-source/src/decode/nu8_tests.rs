@@ -1624,6 +1624,21 @@ fn v7_outer_envelope_preserves_newer_protocol_refusal_before_payload_parse()
     );
     assert_eq!(refusal.newer_protocol(), None);
 
+    // Pre-NU8 recognized branches do not admit v7, so even with an unregistered
+    // bundle type and a byte-layer failure they remain `Malformed` rather than
+    // reporting a newer-protocol bundle refusal.
+    for pre_nu8_branch in [0x7719_0AD9_u32, 0x37A5_165B, 0xC8E7_1055] {
+        let pre_nu8_bundle_7 = nsm_vector_with_extra_transparent_effect_byte(pre_nu8_branch, true)?;
+        let refusal = decode_transaction(&pre_nu8_bundle_7)
+            .err()
+            .ok_or("pre-NU8 branch v7 with bundle type 7 decoded")?;
+        assert!(
+            matches!(refusal, DecodeError::Malformed { .. }),
+            "branch {pre_nu8_branch:#x}: {refusal:?}"
+        );
+        assert_eq!(refusal.newer_protocol(), None);
+    }
+
     // Truncated envelope, oversized envelope, and branch ID 0 remain `Malformed`.
     let truncated =
         unknown_branch_changed_transparent[..unknown_branch_changed_transparent.len() - 1].to_vec();
