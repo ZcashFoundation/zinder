@@ -9,7 +9,8 @@ use zinder_client::{
     CapabilityDescriptor as _, ChainIndex as _, EventStreamStart, MempoolEntry, MempoolEvent,
     MempoolSnapshotRequest, Network, OwnedChainSnapshot, RawTransactionBytes, ShieldedProtocol,
     SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
-    TransparentAddressTxIdsQuery, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    TransparentAddressTxIdsQuery, TransparentInputKind, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_core::{
     BlockHash, CompactTransactionData, MempoolObservation, SubtreeRootHash, TreeStateArtifact,
@@ -272,7 +273,7 @@ async fn a_pinned_view_serves_transactions_and_transparent_reads() -> eyre::Resu
     );
 
     let mut unspent_outputs = view
-        .transparent_address_unspent_outputs(chain.address_script_hash, BlockHeight::new(0))
+        .transparent_address_unspent_outputs(chain.lock_hash, BlockHeight::new(0))
         .await?;
     let mut unspent = Vec::new();
     while let Some(output) = unspent_outputs.next().await {
@@ -306,6 +307,7 @@ async fn a_pinned_view_serves_transactions_and_transparent_reads() -> eyre::Resu
             TransparentOutpointSpendStatus::Unspent,
             TransparentOutpointSpendStatus::SpentBy {
                 transaction_id: chain.spending_transaction_id,
+                input_kind: TransparentInputKind::Script,
                 input_index: 0,
                 block: BlockId::new(spending_block.height, spending_block.hash),
             },
@@ -323,7 +325,7 @@ async fn address_history(
 ) -> eyre::Result<Vec<(TransactionId, BlockHeight)>> {
     let mut history = view
         .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
-            address_script_hash: chain.address_script_hash,
+            lock_hash: chain.lock_hash,
             start_height: BlockHeight::new(0),
             end_height: chain.first_tip()?.height,
             max_entries: None,

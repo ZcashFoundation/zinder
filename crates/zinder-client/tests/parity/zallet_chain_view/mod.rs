@@ -33,18 +33,17 @@ use std::{
 
 use eyre::eyre;
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
     body::Body as TonicBody,
     codegen::{Service, http},
     server::NamedService,
-    transport::Server,
+    transport::{Server, server::TcpIncoming},
 };
 use tower::ServiceExt as _;
 use zinder_client::{
     BlockHash, BlockHeight, BlockId, Network, NetworkUpgradeActivations, OwnedChainSnapshot,
     RemoteChainIndex, RemoteOpenOptions, ShieldedProtocol, SubtreeRootIndex, TransactionId,
-    TransparentAddressScriptHash, TransparentOutPoint, TransparentUnspentOutput,
+    TransparentLockHash, TransparentOutPoint, TransparentUnspentOutput,
 };
 use zinder_core::{
     CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, SUBTREE_LEAF_COUNT,
@@ -92,7 +91,7 @@ struct ZalletChain {
     ironwood_height: BlockHeight,
     /// First height the replacement displaced.
     fork_height: BlockHeight,
-    address_script_hash: TransparentAddressScriptHash,
+    lock_hash: TransparentLockHash,
     /// Funds the address at height 2 with outputs 0 and 1.
     funding_transaction_id: TransactionId,
     funding_raw_transaction: Vec<u8>,
@@ -127,9 +126,7 @@ impl ZalletChain {
             replacement_branch,
             ironwood_height,
             fork_height,
-            address_script_hash: TransparentAddressScriptHash::of_script_pub_key(
-                &TRANSPARENT_SCRIPT_PUB_KEY,
-            ),
+            lock_hash: TransparentLockHash::of_script_pub_key(&TRANSPARENT_SCRIPT_PUB_KEY),
             funding_transaction_id: TransactionId::from_bytes([0xa1; 32]),
             funding_raw_transaction: b"zallet-funding-transaction".to_vec(),
             spending_transaction_id: TransactionId::from_bytes([0xa2; 32]),
@@ -167,7 +164,7 @@ impl ZalletChain {
                 spending_block.height,
                 spending_block.hash,
                 7_000,
-                self.address_script_hash,
+                self.lock_hash,
                 funding_block.height,
                 funding_block.hash,
             ));
@@ -176,7 +173,6 @@ impl ZalletChain {
             (self.spent_outpoint(), 7_000),
         ] {
             chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-                self.address_script_hash,
                 TRANSPARENT_SCRIPT_PUB_KEY.to_vec(),
                 outpoint,
                 value_zat,
@@ -477,7 +473,9 @@ where
 {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let incoming = TcpListenerStream::new(listener);
+    // Without TCP_NODELAY, Nagle's algorithm holds each small response
+    // frame until the client's delayed ACK, which stalls every call.
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     tokio::spawn(async move {
         let _server_result = Server::builder()
             .add_service(router)

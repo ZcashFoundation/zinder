@@ -100,7 +100,9 @@ async fn a_locate_after_a_reorg_returns_the_highest_locator_entry_on_the_new_bes
     assert_eq!(find_fork_point(&view, &locator).await?, Some(expected));
 
     // Each displaced entry is the typed absence the backend skips, never an
-    // expired view or another failure it would abort on.
+    // expired view or another failure it would abort on. The exact policy is
+    // pinned so that any change to what a pinned miss returns fails here and
+    // is reviewed against Zallet's backend (#900).
     for displaced in locator
         .iter()
         .filter(|entry| entry.height >= chain.fork_height)
@@ -112,7 +114,7 @@ async fn a_locate_after_a_reorg_returns_the_highest_locator_entry_on_the_new_bes
             .ok_or_else(|| eyre!("displaced block {displaced:?} is still served"))?;
         ensure!(
             matches!(miss, IndexerError::NotFound { resource: "block" })
-                && miss.retry_policy() != RetryPolicy::RefreshChainEpoch,
+                && miss.retry_policy() == RetryPolicy::RetryWithBackoff,
             "displaced block {displaced:?} failed with {miss:?}"
         );
     }

@@ -109,11 +109,8 @@ async fn pinned_read_failures(
         (
             "TransparentAddressUnspentOutputs",
             first_failure(
-                view.transparent_address_unspent_outputs(
-                    chain.address_script_hash,
-                    BlockHeight::new(0),
-                )
-                .await,
+                view.transparent_address_unspent_outputs(chain.lock_hash, BlockHeight::new(0))
+                    .await,
             )
             .await,
         ),
@@ -121,7 +118,7 @@ async fn pinned_read_failures(
             "TransparentAddressTxIdsInRange",
             first_failure(
                 view.transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
-                    address_script_hash: chain.address_script_hash,
+                    lock_hash: chain.lock_hash,
                     start_height: BlockHeight::new(0),
                     end_height: chain.first_tip()?.height,
                     max_entries: None,
