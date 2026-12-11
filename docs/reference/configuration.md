@@ -12,7 +12,7 @@ Most settings have working defaults. A wallet-serving deployment of `zinder-inge
 | `network.name` | all | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest` |
 | `node.json_rpc_addr` | ingest; query and compat to broadcast and serve lean-mode transaction bytes | JSON-RPC URL of a Zebra or Zakura node. Building a store needs an archive node; a pruned node can follow an existing store. See [The node sections](#the-node-sections). |
 | `node.auth.method` | wherever `[node]` is set | `cookie`, with a cookie file in `node.auth.path`; or `basic`, with `node.auth.username` and `node.auth.password` |
-| `ingest.source` | ingest | `"zebra-json-rpc"` (default) or `"zebra-indexer-grpc"` (binary block fetch; requires `node.indexer_grpc_addr`) |
+| `ingest.source` | ingest | `"zebra-json-rpc"` (default) or `"zebra-indexer-grpc"` (binary block fetch; requires `node.indexer_grpc_addr`). See [Block fetch and mempool streaming](#block-fetch-and-mempool-streaming). |
 | `storage.path` | ingest, projector, query, compat, explorer | Canonical store directory |
 | `wallet.path` | projector, query, compat | Wallet store directory |
 | `storage.secondary_path`, `wallet.secondary_path` | projector, query, compat, explorer | A directory for each process, never shared (`wallet.secondary_path` applies to `query` and `compat`) |
@@ -121,6 +121,21 @@ For first-sync failover, configure archive standbys that report `pruned: false` 
 json_rpc_addr = "http://zebra:8232"
 max_concurrent_requests = 32
 ```
+
+### Block fetch and mempool streaming
+
+`ingest.source` selects only how ingest fetches blocks. `node.indexer_grpc_addr` works on its own: with it set, ingest streams mempool events over indexer gRPC whichever source fetches blocks, and without it ingest polls the mempool over JSON-RPC. To stream the mempool and keep the default JSON-RPC block fetch, set only the address:
+
+```toml
+[node]
+json_rpc_addr = "http://zebra:8232"
+indexer_grpc_addr = "http://zebra:8155"
+```
+
+`zebra-indexer-grpc` sends one unary `GetBlock` per block, so it needs a node whose indexer listener sets `TCP_NODELAY` on the connections it accepts. Without it, each response waits for the client's delayed ACK, and a store build over indexer gRPC takes far longer than over `zebra-json-rpc`. Keep `zebra-json-rpc` on these releases:
+
+- Zebra 7.2.0 and earlier. Zebra 7.3.0 sets `TCP_NODELAY` on its indexer and lightwalletd gRPC listeners ([zebra#12666](https://github.com/ZcashFoundation/zebra/pull/12666)).
+- Zakura 1.9.1. Zakura sets it on its indexer listener from 1.9.2 ([zakura#2846](https://github.com/zakura-core/zakura/pull/2846)).
 
 ## Trace export
 
