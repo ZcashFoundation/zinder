@@ -20,7 +20,7 @@ A pinned read answers from an epoch with exactly that visible tip height and has
 
 The older `at_epoch_id` pin takes `chain_view.chain_epoch.chain_epoch_id`. That id counts epochs within one canonical store: every store numbers its first epoch 1 and adds one per commit, so another store, or the same store after a rebuild, can give the same id to a different chain. Use `at_epoch_id` only with one reader that shares its stores. A request that sends both pins must name one epoch with both, or it fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. On this page, a method's `at_epoch_id` parameter stands for either pin.
 
-The response reports the answering reader's epoch, including its own `chain_epoch.id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip.
+The response reports the answering reader's epoch, including its own `chain_epoch_id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip.
 
 The settled tip is the height at or below which ingest never replaces a block. The gap between the visible and settled tips is the reorg window, reported as `reorg_window_blocks` in `ServerInfo` (1,000 blocks by default). Wallets scan to the visible tip and use the settled tip for decisions that must not be reversed.
 
