@@ -37,6 +37,8 @@ mod secondary_tests;
 mod served_tree_state;
 mod settled_prefix;
 pub(crate) mod settled_segments;
+#[cfg(test)]
+mod stored_checkpoint_check_tests;
 mod stored_set;
 #[cfg(test)]
 mod stored_set_tests;
@@ -134,9 +136,11 @@ pub use tree_state_densification::{
 };
 pub use tree_state_replay::{TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome};
 pub use tree_state_verification::{
-    RocksDbTreeStateVerifier, TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
+    CanonicalCheckpointBlock, CanonicalStoreDamage, CanonicalStoreDamageSite,
+    RocksDbTreeStateVerifier, StoredCheckpointFrontier, StoredTreeStateCheckpoint,
+    TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
     TreeStateCheckpointRowVerification, TreeStateCheckpointVerification,
-    TreeStateVerificationError,
+    TreeStateVerificationError, verify_stored_tree_state_checkpoint,
 };
 
 /// Exact persisted identity of the clean canonical store.

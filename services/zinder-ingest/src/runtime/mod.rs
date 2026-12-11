@@ -373,11 +373,12 @@ async fn execute_ingest(
         CanonicalReorgPolicy::new(command_config.runtime_config.reorg_window_blocks)
             .map_err(crate::CanonicalWriterError::from)?;
     let historical_work_gate = HistoricalWorkGate::new(writer_readiness.clone());
+    let on_postgres =
+        command_config.runtime_config.storage_engine == zinder_runtime::StorageEngine::Postgres;
     // Created before the control plane answers, so a restart over a store
     // ingest found damaged reports that damage from its first writer status.
-    let store_damage = if command_config.runtime_config.storage_engine
-        == zinder_runtime::StorageEngine::Postgres
-    {
+    // PostgreSQL readers read recorded damage from the store instead.
+    let store_damage = if on_postgres {
         CanonicalStoreDamageSignal::default()
     } else {
         CanonicalStoreDamageSignal::recorded_in(&command_config.runtime_config.storage_path)
@@ -395,23 +396,26 @@ async fn execute_ingest(
             worker_cancel.clone(),
         ),
         tree_state_densification: None,
-        tree_state_verification: crate::spawn_tree_state_verification_task(
-            tree_state_verification_context(
-                &command_config,
-                Arc::clone(&network_upgrade_activations),
-                canonical_reorg_policy,
-                historical_work_gate.clone(),
-                store_damage.clone(),
-            ),
-            worker_cancel.clone(),
-        ),
+        // The PostgreSQL pass runs under the writer, which holds the store.
+        tree_state_verification: (!on_postgres).then(|| {
+            crate::spawn_tree_state_verification_task(
+                tree_state_verification_context(
+                    &command_config,
+                    Arc::clone(&network_upgrade_activations),
+                    canonical_reorg_policy,
+                    historical_work_gate.clone(),
+                    store_damage.clone(),
+                ),
+                worker_cancel.clone(),
+            )
+        }),
     };
     StartupPhase::Ready.start().complete();
 
     let mut writer_config =
         canonical_writer_config(&command_config, Arc::clone(&network_upgrade_activations));
     writer_config.follow.node_failover = node_failover;
-    if command_config.runtime_config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+    if on_postgres {
         log_canonical_writer_start(&command_config, &writer_config);
         let (writer_outcome, monitor_handle) =
             Box::pin(crate::writer::postgres_writer::run_postgres_ingest(
@@ -423,6 +427,7 @@ async fn execute_ingest(
                     readiness: &writer_readiness,
                     cancel: &worker_cancel,
                     endpoint_monitor: node_endpoint_monitor,
+                    verification: (historical_work_gate, store_damage),
                 },
             ))
             .await;
@@ -847,7 +852,7 @@ struct IngestWorkerTaskHandles {
     upstream_health_probe: Option<JoinHandle<()>>,
     node_endpoint_monitor: Option<JoinHandle<()>>,
     tree_state_densification: Option<JoinHandle<()>>,
-    tree_state_verification: JoinHandle<()>,
+    tree_state_verification: Option<JoinHandle<()>>,
 }
 
 async fn shutdown_ingest_worker_tasks(
@@ -872,11 +877,9 @@ async fn shutdown_ingest_worker_tasks(
     if let Some(tree_state_densification) = worker_tasks.tree_state_densification {
         await_worker_task("tree_state_densification", tree_state_densification).await;
     }
-    await_worker_task(
-        "tree_state_verification",
-        worker_tasks.tree_state_verification,
-    )
-    .await;
+    if let Some(tree_state_verification) = worker_tasks.tree_state_verification {
+        await_worker_task("tree_state_verification", tree_state_verification).await;
+    }
 }
 
 const TREE_STATE_DENSIFICATION_SECONDARY_PATH_SUFFIX: &str = ".tree-state-densification-secondary";

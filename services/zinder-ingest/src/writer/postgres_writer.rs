@@ -50,6 +50,9 @@ use crate::{
         SourceOutage, SourceRecoveryDecision, decide_recovery, default_recovery_backoff,
     },
     spawn_node_endpoint_monitor,
+    tree_state_verification::{
+        CanonicalStoreDamageSignal, PassSettings, run_postgres_tree_state_verification,
+    },
     writer::{
         construction::{
             ConstructionBatchStreamInput, FreshCanonicalLoadOptions,
@@ -180,6 +183,9 @@ pub(crate) struct PostgresRunParams<'a> {
     pub(crate) readiness: &'a ComposedReadiness,
     pub(crate) cancel: &'a CancellationToken,
     pub(crate) endpoint_monitor: Option<NodeEndpointMonitor<IngestNodeEndpoint>>,
+    /// Gate the tree-state verification pass waits on, and the signal it
+    /// reports damage through.
+    pub(crate) verification: (HistoricalWorkGate, CanonicalStoreDamageSignal),
 }
 
 pub(crate) async fn run_postgres_ingest(
@@ -283,7 +289,7 @@ async fn run_postgres_live_loop(
         epoch_rx.clone(),
         mempool_cancel.clone(),
     )));
-    let _gate = HistoricalWorkGate::new(params.readiness.clone());
+    let verification = spawn_tree_state_verification(writer, &params);
     let mut follow_cfg = params.writer_config.follow;
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
     let fees = refresh_postgres_standard_fees(
@@ -316,9 +322,46 @@ async fn run_postgres_live_loop(
             finish_early_mempool_exit(mempool_exit, params.cancel)?
         }
     };
+    stop_tree_state_verification(verification).await;
     match follow_outcome {
         Ok(()) | Err(CanonicalFollowError::Cancelled) => Ok(()),
         Err(error) => Err(CanonicalWriterError::from(error)),
+    }
+}
+
+/// Starts the background tree-state verification pass for the writer's
+/// store, cancelled with the live loop.
+fn spawn_tree_state_verification(
+    writer: &PostgresCanonicalWriter,
+    params: &PostgresRunParams<'_>,
+) -> (AbortOnDropHandle<()>, CancellationToken) {
+    let (gate, store_damage) = params.verification.clone();
+    let cancel = params.cancel.child_token();
+    let handle = AbortOnDropHandle::new(tokio::spawn(run_postgres_tree_state_verification(
+        writer.tree_state_verifier(),
+        PassSettings {
+            network_upgrade_activations: Arc::clone(&params.activations),
+            gate,
+            store_damage,
+            config: params.command_config.tree_state_verification,
+        },
+        cancel.clone(),
+    )));
+    (handle, cancel)
+}
+
+async fn stop_tree_state_verification(
+    (handle, cancel): (AbortOnDropHandle<()>, CancellationToken),
+) {
+    cancel.cancel();
+    if let Err(error) = handle.await {
+        tracing::warn!(
+            target: "zinder::ingest",
+            event = "ingest_worker_join_failed",
+            worker = "tree_state_verification",
+            %error,
+            "ingest worker task did not shut down cleanly"
+        );
     }
 }
 
