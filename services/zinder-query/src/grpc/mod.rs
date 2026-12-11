@@ -7,6 +7,8 @@ mod encode;
 mod request_limits;
 mod shutdown_stream;
 
+use std::time::Duration;
+
 use tonic::Status;
 use tonic_types::{ErrorDetails, FieldViolation, PreconditionViolation};
 use zinder_core::wire::encode_rpc_block_hash_hex;
@@ -26,6 +28,11 @@ pub use encode::{
     compact_blocks_in_range_item, parse_transparent_lock, parse_transparent_lookup,
 };
 pub use request_limits::WALLET_QUERY_FIELD_LIMITS;
+
+/// A served-view refusal sent nothing to the node and usually clears at the
+/// next verification, so it asks for a short fixed delay rather than the
+/// randomized node-outage backoff.
+const SERVED_VIEW_CHANGED_RETRY_PUSHBACK: Duration = Duration::from_millis(250);
 
 /// Maps a [`QueryError`] to a tonic [`Status`] using the canonical mapping
 /// from the [error vocabulary](../../../docs/reference/error-vocabulary.md).
@@ -60,6 +67,9 @@ pub fn status_from_query_error(error: &QueryError) -> Status {
         error.to_string(),
         typed_detail_for(error),
     );
+    if matches!(error, QueryError::ServedViewChanged) {
+        return RetryPushback::After(SERVED_VIEW_CHANGED_RETRY_PUSHBACK).apply(status);
+    }
     if matches!(
         error,
         QueryError::BroadcastBudgetExhausted { .. }

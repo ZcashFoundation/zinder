@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Light-wallet SendTransaction rechecks the node when a block or reorg changes the served view during verification. If all three attempts see a change, Zinder submits nothing and returns SERVED_VIEW_CHANGED with a 250 ms retry delay. Rust callers that exhaustively match QueryError or the generated protobuf ErrorReason must handle ServedViewChanged.'
+time: 2026-12-11T00:00:00Z
+custom:
+  Bump: minor
+  PR: "1095"
+  Upgrade: compatible

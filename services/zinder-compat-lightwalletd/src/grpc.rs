@@ -3344,6 +3344,60 @@ mod tests {
         assert_eq!(corrupt.code(), tonic::Code::DataLoss);
     }
 
+    fn reason_and_pushback(status: &Status) -> (Option<String>, Vec<i32>) {
+        let reason = tonic_types::StatusExt::get_details_error_info(status)
+            .filter(|error_info| error_info.domain == zinder_proto::ZINDER_ERROR_DOMAIN)
+            .map(|error_info| error_info.reason);
+        let pushback = status
+            .metadata()
+            .get_all("grpc-retry-pushback-ms")
+            .iter()
+            .filter_map(|delay| delay.to_str().ok()?.parse().ok())
+            .collect();
+        (reason, pushback)
+    }
+
+    #[test]
+    fn send_transaction_refusals_keep_their_reason_and_pushback() {
+        let served_view_changed = send_transaction_status(&QueryError::ServedViewChanged);
+        assert_eq!(served_view_changed.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            reason_and_pushback(&served_view_changed),
+            (Some("SERVED_VIEW_CHANGED".to_owned()), vec![250])
+        );
+
+        // A send that timed out may have reached the node, so it stays a
+        // node failure with the randomized backoff.
+        let ambiguous_send =
+            send_transaction_status(&QueryError::Node(SourceError::NodeUnavailable {
+                reason: "sendrawtransaction timed out after 30000ms".to_owned(),
+            }));
+        let (reason, pushback) = reason_and_pushback(&ambiguous_send);
+        assert_eq!(ambiguous_send.code(), tonic::Code::Unavailable);
+        assert_eq!(reason.as_deref(), Some("NODE_UNAVAILABLE"));
+        assert!(matches!(pushback[..], [delay] if (500..=1_500).contains(&delay)));
+
+        let rate_limited =
+            send_transaction_status(&QueryError::Node(SourceError::NodeRateLimited {
+                operation: "sendrawtransaction",
+            }));
+        let (reason, pushback) = reason_and_pushback(&rate_limited);
+        assert_eq!(reason.as_deref(), Some("NODE_RATE_LIMITED"));
+        assert!(matches!(pushback[..], [delay] if (500..=1_500).contains(&delay)));
+
+        // A node whose best chain holds another block at a served tip that
+        // did not move is a node disagreement, not served-view churn.
+        let stable_tip_mismatch =
+            send_transaction_status(&QueryError::Node(SourceError::SourceProtocolMismatch {
+                reason: "node best chain holds another block at the served tip height",
+            }));
+        assert_eq!(stable_tip_mismatch.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            reason_and_pushback(&stable_tip_mismatch),
+            (Some("NODE_UNAVAILABLE".to_owned()), Vec::new())
+        );
+    }
+
     fn test_chain_epoch() -> ChainEpoch {
         ChainEpoch {
             id: ChainEpochId::new(1),

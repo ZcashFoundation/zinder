@@ -1450,7 +1450,13 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// during a node outage, the call fails with
     /// [`ErrorReason::NodeUnavailable`](crate::ErrorReason::NodeUnavailable),
     /// which [`RetryPolicy::RetryWithBackoff`](crate::RetryPolicy::RetryWithBackoff)
-    /// covers.
+    /// covers. A failure with that reason can follow a send whose reply was
+    /// lost, so the node may hold the transaction.
+    ///
+    /// If a server returns
+    /// [`ErrorReason::ServedViewChanged`](crate::ErrorReason::ServedViewChanged),
+    /// this attempt submitted nothing. You can resend after the advertised
+    /// delay. The client never resends a broadcast on its own.
     ///
     /// # Examples
     ///

@@ -96,6 +96,58 @@ impl VerifiedNodeTarget {
     }
 }
 
+/// Most node verifications [`LightWalletNodeQuery::verify_current`] makes
+/// when the served reader changes under each of them.
+const SERVED_VIEW_ATTEMPTS: u32 = 3;
+
+/// Shortest interval between two logs of [`CurrentVerificationError::ServedViewChanging`].
+const SERVED_VIEW_CHURN_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Why [`LightWalletNodeQuery::verify_current`] did not admit the node.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CurrentVerificationError {
+    /// The node failed verification, or could not be verified, against a
+    /// served reader.
+    #[error(transparent)]
+    Node(#[from] SourceError),
+    /// The served reader changed during each verification. The node may be
+    /// healthy, and no transaction was sent.
+    #[error("served chain view changed during each of {attempts} node verification attempts")]
+    ServedViewChanging {
+        /// Verifications made.
+        attempts: u32,
+    },
+}
+
+/// Logs [`CurrentVerificationError::ServedViewChanging`] at most once per
+/// [`SERVED_VIEW_CHURN_LOG_INTERVAL`], counting the refusals it skipped.
+#[derive(Default)]
+struct ServedViewChurnLog {
+    /// When the last log was written, and the refusals since then.
+    state: parking_lot::Mutex<(Option<tokio::time::Instant>, u64)>,
+}
+
+impl ServedViewChurnLog {
+    fn record(&self) {
+        let mut state = self.state.lock();
+        let (last_logged, skipped) = &mut *state;
+        if last_logged.is_some_and(|at| at.elapsed() < SERVED_VIEW_CHURN_LOG_INTERVAL) {
+            *skipped += 1;
+            return;
+        }
+        *last_logged = Some(tokio::time::Instant::now());
+        let skipped = std::mem::take(skipped);
+        drop(state);
+        tracing::info!(
+            target: "zinder::wallet_serving",
+            event = "served_view_changed_during_each_node_verification",
+            attempts = SERVED_VIEW_ATTEMPTS,
+            refusals_not_logged = skipped,
+            "the served chain view changed during each node verification attempt, so a request was refused without sending a transaction; this does not indicate a node outage"
+        );
+    }
+}
+
 type ReaderCapture = Arc<dyn Fn() -> Arc<ServedCanonicalReader> + Send + Sync>;
 type CurrentReaderCheck = Arc<dyn Fn(&Arc<ServedCanonicalReader>) -> bool + Send + Sync>;
 
@@ -108,6 +160,7 @@ pub struct LightWalletNodeQuery {
     is_current: Option<CurrentReaderCheck>,
     replays: TreeStateReplayLimit,
     verification: Arc<crate::node_broadcast::LightWalletNodeVerification>,
+    churn_log: Arc<ServedViewChurnLog>,
 }
 
 impl LightWalletNodeQuery {
@@ -124,6 +177,7 @@ impl LightWalletNodeQuery {
             is_current: None,
             source,
             verification: Arc::default(),
+            churn_log: Arc::default(),
             identity: Arc::default(),
             replays: TreeStateReplayLimit::for_available_parallelism(wait)
                 .with_waiters_per_slot(waiters_per_slot),
@@ -220,9 +274,11 @@ impl LightWalletNodeQuery {
             .await
     }
 
-    /// Verifies the configured node against the currently served reader, and
-    /// refuses when that reader changes during verification.
-    pub(crate) async fn verified_current_node(&self) -> Result<&ZebraJsonRpcSource, SourceError> {
+    /// Verifies the configured node against the currently served reader, as
+    /// [`Self::verify_current`] does.
+    pub(crate) async fn verified_current_node(
+        &self,
+    ) -> Result<&ZebraJsonRpcSource, CurrentVerificationError> {
         self.verify_current(&self.source).await
     }
 
@@ -232,9 +288,32 @@ impl LightWalletNodeQuery {
         self.source.for_readiness_probes()
     }
 
+    /// Checks the node's schedule again through `node`'s verification view
+    /// whenever the kept check for the served reader ages, so requests
+    /// rarely wait on the node for it. It never returns.
+    pub(crate) fn keep_schedule_fresh<'a>(
+        &'a self,
+        node: &'a ZebraJsonRpcSource,
+    ) -> impl std::future::Future<Output = std::convert::Infallible> + Send + 'a {
+        self.verification.keep_schedule_fresh(node, || {
+            crate::node_broadcast::VerificationTarget::from_canonical(
+                (self.capture)().as_ref(),
+                crate::node_broadcast::ScheduleAgreement::NewTransactions,
+            )
+            .ok()
+        })
+    }
+
     /// Verifies `node`, the configured node or a view of it, against the
-    /// currently served reader, and refuses when that reader changes during
-    /// verification. Every view shares one schedule verification.
+    /// currently served reader, through the height a new transaction
+    /// targets. Every view shares one schedule verification.
+    ///
+    /// The served reader is read again after the schedule and tip checks.
+    /// When it changed, including a reorg that replaced the tip at the same
+    /// height, the node is verified against the new reader, up to
+    /// [`SERVED_VIEW_ATTEMPTS`] verifications in all. A refusal or node error
+    /// against a reader that held still is returned as it is, and so is a
+    /// node error that does not concern the served view.
     ///
     /// The configured node shares its tip check with concurrent forwarded
     /// requests. Any other view, such as the readiness-probe view, makes its
@@ -243,41 +322,72 @@ impl LightWalletNodeQuery {
     pub(crate) async fn verify_current<'node>(
         &self,
         node: &'node ZebraJsonRpcSource,
-    ) -> Result<&'node ZebraJsonRpcSource, SourceError> {
-        let target = VerifiedNodeTarget::for_new_transactions((self.capture)().as_ref())?;
-        if std::ptr::eq(node, &raw const self.source) {
-            self.verification.verify(node, &target.0).await?;
-        } else {
-            self.verification
-                .verify_with_own_tip_check(node, &target.0)
-                .await?;
+    ) -> Result<&'node ZebraJsonRpcSource, CurrentVerificationError> {
+        let shares_tip_checks = std::ptr::eq(node, &raw const self.source);
+        for attempt in 1..=SERVED_VIEW_ATTEMPTS {
+            let target = VerifiedNodeTarget::for_new_transactions((self.capture)().as_ref())?;
+            let schedule = self
+                .verification
+                .verify_schedule_and_capabilities(node, &target.0)
+                .await;
+            let verified = match schedule {
+                Ok(()) if !target.0.still_served_by((self.capture)().as_ref()) => continue,
+                Ok(()) if shares_tip_checks => {
+                    self.verification.verify_served_tip(node, &target.0).await
+                }
+                Ok(()) => crate::node_broadcast::verify_served_tip(node, &target.0).await,
+                Err(error) => Err(error),
+            };
+            if target.0.still_served_by((self.capture)().as_ref()) {
+                return verified
+                    .map(|()| node)
+                    .map_err(CurrentVerificationError::Node);
+            }
+            if let Err(error) = verified
+                && !crate::node_broadcast::disagrees_with_served_view(&error)
+            {
+                return Err(CurrentVerificationError::Node(error));
+            }
+            tracing::debug!(
+                target: "zinder::wallet_serving",
+                event = "served_view_changed_during_node_verification",
+                attempt,
+                "the served chain view changed during node verification"
+            );
         }
-        if !target.0.still_served_by((self.capture)().as_ref()) {
-            return Err(SourceError::NodeUnavailable {
-                reason:
-                    "served canonical fence or upgrade schedule changed during node verification"
-                        .to_owned(),
-            });
-        }
-        Ok(node)
+        self.churn_log.record();
+        Err(CurrentVerificationError::ServedViewChanging {
+            attempts: SERVED_VIEW_ATTEMPTS,
+        })
     }
 
     /// Submits a transaction through the verified endpoint under the wallet broadcast byte budget.
+    ///
+    /// The transaction is sent at most once, and only after the node passed
+    /// verification against the currently served reader.
     pub async fn broadcast(
         &self,
         bytes: RawTransactionBytes,
     ) -> Result<TransactionBroadcastOutcome, QueryError> {
         let reservation = BroadcastByteBudget::process().try_reserve_transaction(bytes.len())?;
         let verification_started = tokio::time::Instant::now();
-        let node = self.verified_current_node().await.map_err(|error| {
-            log_endpoint_failure(
-                0,
-                BroadcastStage::Verification,
-                verification_started.elapsed(),
-                &error,
-            );
-            QueryError::Node(error)
-        })?;
+        let node = self
+            .verified_current_node()
+            .await
+            .map_err(|refusal| match refusal {
+                CurrentVerificationError::Node(error) => {
+                    log_endpoint_failure(
+                        0,
+                        BroadcastStage::Verification,
+                        verification_started.elapsed(),
+                        &error,
+                    );
+                    QueryError::Node(error)
+                }
+                CurrentVerificationError::ServedViewChanging { .. } => {
+                    QueryError::ServedViewChanged
+                }
+            })?;
         reservation
             .hold_during(async {
                 let send_started = tokio::time::Instant::now();
