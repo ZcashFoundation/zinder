@@ -910,8 +910,8 @@ impl WalletServingPairPublisher {
     }
 
     /// Opens, converges, and authenticates the first serving pair before the
-    /// listener starts. Bootstrap fails closed instead of serving a primary
-    /// handle or a mixed secondary view.
+    /// listener starts. Bootstrap waits out lag instead of serving a primary
+    /// handle or a mixed secondary view, and fails closed on anything else.
     async fn bootstrap_with_writer_status(
         config: WalletServingPairConfig,
         readiness: WalletServingReadiness,
@@ -946,8 +946,7 @@ impl WalletServingPairPublisher {
             #[cfg(test)]
             metrics_recorder: None,
         };
-        publisher.prepare_candidate(0).await?;
-        publisher.converge_and_publish(0).await?;
+        publisher.publish_first_pair().await?;
         publisher.record_resource_gauges().await;
         let Some(serving_pair_slot) = publisher.serving_pair_slot.clone() else {
             return Err(WalletServingPairError::PairSlotUnavailable);
@@ -1528,6 +1527,81 @@ impl WalletServingPairPublisher {
         opened
     }
 
+    /// Publishes the first serving pair, waiting out a writer or projector
+    /// that the reader started ahead of.
+    ///
+    /// A reader starts as soon as the wallet primary is READY, which can be
+    /// while the canonical writer is still reopening its store and while the
+    /// projector trails the writer. Lag, a writer-status outage, and a table
+    /// file that compaction deleted under the candidate therefore retry after
+    /// the catch-up interval instead of ending bootstrap, and readiness
+    /// reports why the reader is not serving yet. A canonical admission
+    /// refusal retries only until the writer first answers writer status:
+    /// the writer revises store control, such as raising the reorg window,
+    /// before it serves status, so a refusal that outlasts an answer is
+    /// final. Every other failure ends bootstrap closed.
+    async fn publish_first_pair(&mut self) -> Result<(), WalletServingPairError> {
+        let mut waiting_on = None;
+        loop {
+            let published = match self.prepare_candidate(0).await {
+                Ok(()) => self.converge_and_publish(0).await,
+                Err(error) => Err(error),
+            };
+            let error = match published {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            if !self.bootstrap_waits_out(&error).await {
+                return Err(error);
+            }
+            self.publish_failure_readiness(&error);
+            let error_class = wallet_serving_pair_error_class(&error);
+            if waiting_on == Some(error_class) {
+                tracing::debug!(
+                    target: "zinder::wallet_serving",
+                    event = "wallet_serving_pair_publisher_bootstrap_waiting",
+                    error_class,
+                    error = %error,
+                    "first wallet-serving pair is still waiting"
+                );
+            } else {
+                tracing::info!(
+                    target: "zinder::wallet_serving",
+                    event = "wallet_serving_pair_publisher_bootstrap_waiting",
+                    error_class,
+                    error = %error_with_sources(&error),
+                    "first wallet-serving pair is waiting for the writer or the projector"
+                );
+                waiting_on = Some(error_class);
+            }
+            tokio::time::sleep(self.config.catchup_interval).await;
+        }
+    }
+
+    /// Returns whether bootstrap retries after `error` instead of failing.
+    async fn bootstrap_waits_out(&mut self, error: &WalletServingPairError) -> bool {
+        if matches!(
+            error,
+            WalletServingPairError::Canonical(CanonicalStoreError::AdmissionRefused { .. })
+        ) {
+            if self.writer_status.has_answered() {
+                return false;
+            }
+            // A writer that answers has finished revising store control, so
+            // the admission of the next open is final.
+            if let Err(status_error) = self.writer_status.fetch().await {
+                tracing::debug!(
+                    target: "zinder::wallet_serving",
+                    event = "wallet_serving_pair_publisher_bootstrap_waiting",
+                    error = %status_error,
+                    "canonical writer has not answered since the candidate admission refusal"
+                );
+            }
+            return true;
+        }
+        candidate_failure_is_transient(error)
+    }
+
     async fn converge_and_publish(
         &mut self,
         generation: usize,
@@ -1849,8 +1923,21 @@ impl WalletServingPairPublisher {
     /// Publishes the readiness a failed refresh leaves behind and returns
     /// whether that readiness still admits traffic on the published pair.
     fn record_refresh_failure(&self, error: &WalletServingPairError) -> bool {
+        let still_admitted = self.publish_failure_readiness(error);
+        metrics::counter!(
+            "zinder_wallet_serving_pair_publisher_refresh_total",
+            "status" => "error",
+            "error_class" => wallet_serving_pair_error_class(error)
+        )
+        .increment(1);
+        still_admitted
+    }
+
+    /// Publishes the pair readiness a failed refresh or bootstrap round leaves
+    /// and returns whether it still admits traffic.
+    fn publish_failure_readiness(&self, error: &WalletServingPairError) -> bool {
         let visible_height = self.published_visible_height();
-        let admitted_while_stale = refresh_failure_retains_attested_pair(error)
+        let admitted_while_stale = candidate_failure_is_transient(error)
             .then(|| self.stale_serving_pair_readiness(visible_height))
             .flatten();
         // A writer last seen parked keeps its halt through any later failure;
@@ -1874,12 +1961,6 @@ impl WalletServingPairPublisher {
             });
         let still_admitted = failure_state.cause.permits_traffic();
         self.readiness.publish_pair_state(failure_state);
-        metrics::counter!(
-            "zinder_wallet_serving_pair_publisher_refresh_total",
-            "status" => "error",
-            "error_class" => wallet_serving_pair_error_class(error)
-        )
-        .increment(1);
         still_admitted
     }
 }
@@ -2073,6 +2154,7 @@ impl<T: ?Sized> GenerationLease<T> {
 /// canonical writer at the service boundary immediately before publication.
 struct CanonicalWriterStatusClient {
     client: zinder_runtime::CanonicalWriterStatusClient,
+    answered: bool,
 }
 
 impl CanonicalWriterStatusClient {
@@ -2084,7 +2166,13 @@ impl CanonicalWriterStatusClient {
         Self {
             client: zinder_runtime::CanonicalWriterStatusClient::from_channel(channel)
                 .with_request_timeout(crate::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT),
+            answered: false,
         }
+    }
+
+    /// Returns whether the writer has answered any writer-status read.
+    const fn has_answered(&self) -> bool {
+        self.answered
     }
 
     async fn fetch(&mut self) -> Result<CanonicalWriterStatusResponse, WalletServingPairError> {
@@ -2094,6 +2182,7 @@ impl CanonicalWriterStatusClient {
             .fetch()
             .await
             .map_err(WalletServingPairError::WriterStatusRpc);
+        self.answered |= outcome.is_ok();
         metrics::histogram!(
             "zinder_wallet_serving_writer_status_duration_seconds",
             "status" => if outcome.is_ok() { "ok" } else { "error" }
@@ -2270,8 +2359,10 @@ fn record_replica_lag(lag_chain_epochs: u64) {
     metrics::gauge!("zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs").set(lag);
 }
 
-/// Returns whether a refresh failure leaves the published pair exactly as the
-/// writer last attested it.
+/// Returns whether a failure describes only the candidate or the status RPC.
+///
+/// A refresh then leaves the published pair exactly as the writer last
+/// attested it, and bootstrap tries the first pair again.
 ///
 /// Only lag, control-plane transport failures, and a candidate that opened,
 /// caught up, or checked its admission evidence while the writer's or the
@@ -2280,7 +2371,7 @@ fn record_replica_lag(lag_chain_epochs: u64) {
 /// published pair. Every failure that impugns the pair itself, its schema, or
 /// the slot holding it is excluded, so those keep failing closed the moment
 /// they occur.
-fn refresh_failure_retains_attested_pair(error: &WalletServingPairError) -> bool {
+fn candidate_failure_is_transient(error: &WalletServingPairError) -> bool {
     matches!(
         error,
         WalletServingPairError::WriterStatusRpc(_)
@@ -2453,11 +2544,10 @@ mod tests {
         SecondaryGenerationState, WalletNodeProbe, WalletServingConvergence,
         WalletServingPairConfig, WalletServingPairError, WalletServingPairPublisher,
         WalletServingPairSlot, WalletServingReadiness, candidate_epoch_read_failure,
-        classify_canonical_writer_fence, classify_pair_admission, error_with_sources,
-        missing_table_file_reported, refresh_failure_is_routine_lag,
-        refresh_failure_not_ready_cause, refresh_failure_retains_attested_pair,
-        spawn_wallet_ingest_control_readiness_probe, spawn_wallet_node_probe,
-        wallet_source_writer_fence,
+        candidate_failure_is_transient, classify_canonical_writer_fence, classify_pair_admission,
+        error_with_sources, missing_table_file_reported, refresh_failure_is_routine_lag,
+        refresh_failure_not_ready_cause, spawn_wallet_ingest_control_readiness_probe,
+        spawn_wallet_node_probe, wallet_source_writer_fence,
     };
     use crate::{
         AdmittedIngestControl, NativeWalletEndpointCapabilities, RocksDbCanonicalReader,
@@ -4055,7 +4145,7 @@ mod tests {
             },
         ] {
             assert!(
-                refresh_failure_retains_attested_pair(&transient),
+                candidate_failure_is_transient(&transient),
                 "{transient} must keep the attested pair serving"
             );
             assert!(
@@ -4086,7 +4176,7 @@ mod tests {
             }),
         ] {
             assert!(
-                !refresh_failure_retains_attested_pair(&fail_closed),
+                !candidate_failure_is_transient(&fail_closed),
                 "{fail_closed} must never keep admitting traffic"
             );
             let cause = refresh_failure_not_ready_cause(&fail_closed);
@@ -4157,6 +4247,134 @@ mod tests {
         cancel.cancel();
         server_task.await??;
         Ok(())
+    }
+
+    /// Bootstrap waits for a projection behind the writer.
+    ///
+    /// A reader starts as soon as the wallet primary is READY, which can be
+    /// while the projector still trails the writer. Bootstrap keeps
+    /// converging past every bounded round, reports the lag, and publishes
+    /// once the projector catches up, instead of exiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bootstrap_waits_for_a_projection_behind_the_writer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let fence = primaries.append_canonical_block()?;
+        let readiness = zinder_runtime::Readiness::default();
+        let bootstrap =
+            primaries.spawn_single_attempt_bootstrap(readiness.clone(), primaries.pair_config()?);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !bootstrap.is_finished(),
+            "bootstrap ended while the projection trailed the writer"
+        );
+        let waiting = readiness.report();
+        assert!(!waiting.is_ready);
+        assert_eq!(waiting.cause.metric_label(), "replica_lagging");
+
+        primaries.project_canonical_tip()?;
+        let (_publisher, slot) =
+            tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+        assert_eq!(
+            slot.capture().canonical_fence().visible_tip(),
+            fence.visible_tip()
+        );
+        primaries.shutdown().await
+    }
+
+    /// The canonical writer answers writer status only once it has reopened
+    /// its store, so a reader that starts during the reopen waits for the
+    /// answer instead of exiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bootstrap_waits_for_a_writer_that_is_still_reopening()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primaries = AdvancingPrimaries::start().await?;
+        primaries.control.set_available(false);
+        let readiness = zinder_runtime::Readiness::default();
+        let bootstrap =
+            primaries.spawn_single_attempt_bootstrap(readiness.clone(), primaries.pair_config()?);
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !bootstrap.is_finished(),
+            "bootstrap ended before the writer answered"
+        );
+        let waiting = readiness.report();
+        assert!(!waiting.is_ready);
+        assert_eq!(waiting.cause.metric_label(), "writer_status_unavailable");
+
+        primaries.control.set_available(true);
+        tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+        primaries.shutdown().await
+    }
+
+    /// Bootstrap waits for the writer to raise its reorg window.
+    ///
+    /// A writer restarted with a larger reorg window raises it at the end of
+    /// its reopen, after a reader may already have opened the store. The
+    /// reader's admission refusal waits for the writer's first answer, and
+    /// the reader then admits the raised store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bootstrap_waits_for_the_writer_to_raise_the_reorg_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        primaries.control.set_available(false);
+        let raised = CanonicalReorgPolicy::new(200)?;
+        let config = WalletServingPairConfig {
+            canonical_reorg_policy: raised,
+            ..primaries.pair_config()?
+        };
+        let bootstrap =
+            primaries.spawn_single_attempt_bootstrap(zinder_runtime::Readiness::default(), config);
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !bootstrap.is_finished(),
+            "bootstrap ended before the writer raised its reorg window"
+        );
+
+        let canonical_primary_path = primaries.close_canonical_primary()?;
+        primaries.canonical_primary = Some(
+            RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+                canonical_primary_path,
+                &primaries.activations,
+                RawBlobRetention::None,
+                raised,
+                RocksDbResourceBudget::for_local_tests(),
+            )?,
+        );
+        primaries.publish_writer_status()?;
+        primaries.control.set_available(true);
+        tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+        primaries.shutdown().await
+    }
+
+    /// Once the writer has answered, it has finished revising store
+    /// control, so a reorg window it never raised refuses the reader.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bootstrap_refuses_a_reorg_window_the_answering_writer_never_raised()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primaries = AdvancingPrimaries::start().await?;
+        let config = WalletServingPairConfig {
+            canonical_reorg_policy: CanonicalReorgPolicy::new(200)?,
+            ..primaries.pair_config()?
+        };
+        let bootstrap =
+            primaries.spawn_single_attempt_bootstrap(zinder_runtime::Readiness::default(), config);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), bootstrap).await??;
+        assert!(
+            matches!(
+                outcome,
+                Err(WalletServingPairError::Canonical(
+                    CanonicalStoreError::AdmissionRefused { .. }
+                ))
+            ),
+            "unexpected bootstrap outcome: {:?}",
+            outcome.map(drop)
+        );
+        primaries.shutdown().await
     }
 
     /// Serves `control` on a loopback port until the returned token is
@@ -8123,7 +8341,7 @@ mod tests {
                 && logged_error.contains(".sst"),
             "the refresh failure must name the missing table file, got {logged_error:?}"
         );
-        assert!(refresh_failure_retains_attested_pair(&failure));
+        assert!(candidate_failure_is_transient(&failure));
         assert_eq!(
             refresh_failure_not_ready_cause(&failure),
             Some(zinder_runtime::ReadinessCause::StorageUnavailable),
@@ -8951,12 +9169,7 @@ mod tests {
         {
             let config = WalletServingPairConfig {
                 catchup_interval,
-                ..wallet_serving_pair_config(
-                    self.temporary.path().join("canonical-primary"),
-                    self.temporary.path().join("canonical-secondaries"),
-                    self.temporary.path().join("wallet-primary"),
-                    self.temporary.path().join("wallet-secondaries"),
-                )?
+                ..self.pair_config()?
             };
             Ok(bootstrap_test_publisher(
                 config,
@@ -8965,6 +9178,37 @@ mod tests {
                 None,
             )
             .await?)
+        }
+
+        fn pair_config(&self) -> Result<WalletServingPairConfig, Box<dyn std::error::Error>> {
+            wallet_serving_pair_config(
+                self.temporary.path().join("canonical-primary"),
+                self.temporary.path().join("canonical-secondaries"),
+                self.temporary.path().join("wallet-primary"),
+                self.temporary.path().join("wallet-secondaries"),
+            )
+        }
+
+        /// Starts bootstrapping a publisher whose every convergence round
+        /// gives up after one attempt, so a test can hold it past many rounds.
+        fn spawn_single_attempt_bootstrap(
+            &self,
+            readiness: zinder_runtime::Readiness,
+            config: WalletServingPairConfig,
+        ) -> tokio::task::JoinHandle<
+            Result<(WalletServingPairPublisher, WalletServingPairSlot), WalletServingPairError>,
+        > {
+            let endpoint = self.endpoint.clone();
+            let config = WalletServingPairConfig {
+                catchup_interval: Duration::from_millis(10),
+                convergence_attempts: std::num::NonZeroU8::MIN,
+                convergence_timeout: Duration::from_millis(100),
+                ..config
+            };
+            tokio::spawn(async move {
+                bootstrap_test_publisher(config, pair_only_readiness(readiness), &endpoint, None)
+                    .await
+            })
         }
 
         /// Closes the canonical primary so the test can act on its files as
@@ -9001,6 +9245,16 @@ mod tests {
         /// Commits the next block, projects it into the wallet primary, and
         /// serves the writer status that attests it.
         fn append_block(&mut self) -> Result<CanonicalEventFence, Box<dyn std::error::Error>> {
+            let fence = self.append_canonical_block()?;
+            self.project_canonical_tip()?;
+            Ok(fence)
+        }
+
+        /// Commits the next block and serves the writer status that attests
+        /// it, leaving the wallet projection behind the writer.
+        fn append_canonical_block(
+            &mut self,
+        ) -> Result<CanonicalEventFence, Box<dyn std::error::Error>> {
             let canonical_primary = self
                 .canonical_primary
                 .take()
@@ -9027,6 +9281,13 @@ mod tests {
                 &self.activations,
             )?;
             self.canonical_primary = Some(canonical_primary);
+            self.publish_writer_status()?;
+            Ok(fence)
+        }
+
+        /// Projects every block the writer committed into the wallet primary.
+        fn project_canonical_tip(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+            let fence = self.canonical_primary()?.event_fence();
             self.projector_secondary.try_catch_up()?;
             self.wallet_source = reconcile_wallet_primary(
                 &mut self.wallet_primary,
@@ -9035,8 +9296,7 @@ mod tests {
                 fence,
                 self.settled_tip,
             )?;
-            self.publish_writer_status()?;
-            Ok(fence)
+            Ok(())
         }
 
         /// Admits a schedule revision that adds NU7 without moving the fence.

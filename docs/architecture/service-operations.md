@@ -27,7 +27,9 @@ Only ingest contacts a node during startup. The projector, `zinder-query`, and `
 
 ### Startup order
 
-Ingest runs first as the sole canonical writer (`zinder-ingest` -> `zinder-projector` -> `zinder-query` and `zinder-compat-lightwalletd`). A reader started behind a parked projector cannot publish its first serving pair and fails before listening; see [Initial sync](../runbooks/initial-sync.md#restarts-during-the-first-sync).
+Ingest runs first as the sole canonical writer (`zinder-ingest` -> `zinder-projector` -> `zinder-query` and `zinder-compat-lightwalletd`). Wallet-serving readers start once the wallet store is READY, not once the projector is ready. A restart finds the store READY at once, so each reader's cold admission overlaps the writer's store reopen and the projector's catch-up. A first build holds the readers until the projector publishes the store.
+
+A reader that starts behind the writer or the projector keeps converging until it publishes its first serving pair, and only then binds its listeners. It also waits for a writer that has not answered yet. The writer raises its reorg window and admits its upgrade schedule before it answers, so a canonical admission refusal is final only after that answer. Behind a parked projector, a reader stays running without listening and logs `wallet_serving_pair_publisher_bootstrap_waiting`. A divergent fence, a schema mismatch, or a store that is not READY still stops the reader before it listens.
 
 ### Shutdown
 

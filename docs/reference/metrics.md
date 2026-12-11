@@ -778,6 +778,7 @@ the full set.
 | `canonical_secondary_live_tail_reopen` | projector | A missing live-tail replay row triggered a reopen attempt. The fields identify the missing height, the admitted tip and event sequence, and the tip of the READY fence being replayed. |
 | `wallet_serving_pair_publisher_published` | query, compatibility | A reader published a fence. The process ID, epoch, sequence, visible tip, and sequence digest identify the observation for the [census](../runbooks/serving-census.md#measure-publication-delay). |
 | `wallet_serving_pair_publisher_refresh_failed` | query, compatibility | A refresh failed. Routine lag logs at debug level. |
+| `wallet_serving_pair_publisher_bootstrap_waiting` | query, compatibility | The first pair is waiting for the writer or the projector. `error_class` names the cause, such as `projection_behind`, `replica_behind`, or `writer_status_rpc`. It logs at info level when the cause changes and at debug level while it holds. |
 | `wallet_projection_following_applied` | projector | The wallet primary applied and verified a retained-event transition at the logged fence. |
 | `wallet_serving_pair_publisher_generation_selected` | query, compatibility | A refresh selected an inactive generation after observing this writer fence. Preparation and convergence follow. |
 | `wallet_serving_pair_publisher_generation_wait_started`, `wallet_serving_pair_publisher_generation_wait_ended` | query, compatibility | The reader first observed occupied slots or ended the observation. A process exit can leave an open interval. |
