@@ -73,7 +73,7 @@ You need an archive Zebra or Zakura node on the same network. Ingest reads every
 
 - **CPU:** 8+ vCPUs on x86-64 or AArch64. The default AMD64 image requires x86-64-v3, ADX, and PCLMULQDQ. If your host lacks any of these, use `ghcr.io/zcashfoundation/zinder:vX.Y.Z-portable` or install the baseline GNU/Linux archive. Both image variants use the same ARM64 binary. Optimized wallet accumulators can use AVX-512F/VL when available. Each release archive's `BUILD-INFO.json` records its CPU baseline in `cpu_baseline` and the extra CPU features it requires in `required_cpu_features`. Hosts with fewer than 8 logical CPUs take longer to sync. See [First sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus).
 - **RAM:** 32 GiB RAM. Give `zinder-index` enough memory for canonical + wallet construction (`14g`–`24g` on Mainnet), keep `4g`+ on `zinder-serve` for private endpoints (raise for high-concurrency range reads), and give single-volume containers (`zinder serve`) at least 8–16 GB.
-- **Disk:** Fast local SSD/NVMe formatted **`ext4 -O verity`** (when protecting canonical settled segments with optional Linux fs-verity). Reserve **240+ GB free** for `wallet`. Both stores keep growing with the chain, and initial wallet construction needs up to ~130 GB of temporary sort spill on top of them, so keep the headroom until the first sync completes. Enabling `--full-blocks` (`storage.full_blocks = true`, `raw_blob_policy = "all"`) stores a single Zstd-compressed copy of full consensus blocks plus 40-byte transaction slice descriptors (`ZSBLKB01` + `live_tail_raw_block`). Budget at least 500 GB free for the `explorer` preset with `--full-blocks`, including spill and growth.
+- **Disk:** Fast local SSD/NVMe formatted **`ext4 -O verity`** (when protecting canonical settled segments with optional Linux fs-verity). Size the volume for the first build's peak, not for the finished stores. [Mainnet disk](#mainnet-disk) gives the measured figures for each preset.
 
 ### Public high-concurrency Mainnet endpoint
 
@@ -103,6 +103,28 @@ materializer's memory. To contain it, run it as its own service and give that
 service a memory limit; the shipped native units set none, as
 [Add Explorer and Cipherscan](deploying-on-a-vm.md#add-explorer-and-cipherscan)
 describes.
+
+### Mainnet disk
+
+The first build needs more space than the finished stores. While the projector builds the wallet store, it writes temporary sort files to `<wallet path>.projection-load-staging`, a directory beside the wallet store on the same volume. It deletes them when construction completes. A build that stops before then starts again from scratch.
+
+The table shows the disk Zinder v0.37.0 used to build its RocksDB stores from an empty index to Mainnet height 3,593,347. The node had its own disk. The projector had 4 GiB of outpoint sort memory, its default under a container memory limit of 10 GiB or more. Sizes are decimal gigabytes. The peak comes from samples taken every 5 seconds, so the true peak can be slightly higher.
+
+| Preset | Peak with Zebra 7.3.0 | Peak with Zakura 1.9.1 | Finished stores |
+| --- | ---: | ---: | ---: |
+| `light-wallet` | 34.32 GB | 34.27 GB | 32.49 GB |
+| `wallet` | 88.29 GB | 91.93 GB | 52.98 GB |
+
+The finished `wallet` stores are the 32.49 GB canonical store and the 20.49 GB wallet store. If you put the wallet store on its own volume, give that volume about 59 GB for the first build: the wallet store and its temporary files used about 59 GB at the peak.
+
+Plan the volume as follows:
+
+- Reserve at least **120 GB** free for `wallet` and **45 GB** for `light-wallet`. These figures add about 30 percent to the highest measured peak, for chain growth and the sampling interval.
+- Keep that space free until the first sync completes. The stores and the build peak both grow with the chain.
+- Do not size the volume from `projector.build.max_temporary_file_bytes_per_sorter`. That setting (192 GiB by default) stops a build when one sorter's temporary files would exceed it. It does not bound total disk use, because several sorters write temporary files at the same time, and the stores share the volume with them.
+- Budget at least **500 GB** free for the `explorer` preset with `--full-blocks`, including temporary files and growth. The full-blocks option (`storage.full_blocks = true`, `raw_blob_policy = "all"`) stores a single Zstd-compressed copy of full consensus blocks plus 40-byte transaction slice descriptors (`ZSBLKB01` + `live_tail_raw_block`).
+
+Builds with less sort memory, and `--full-blocks` builds, have not been measured.
 
 ### Testnet and Regtest baselines
 

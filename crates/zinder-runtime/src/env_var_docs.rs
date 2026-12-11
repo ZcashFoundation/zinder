@@ -1635,8 +1635,12 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-projector"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Temporary spill-file ceiling for each wallet builder sorter. Defaults to \
-                      206158430208.",
+        description: "Temporary spill-file ceiling for each wallet builder sorter. A build stops \
+                      when one sorter's files would exceed it. The sorters write to `<wallet \
+                      path>.projection-load-staging` beside the wallet store, several at a time, \
+                      so the setting does not bound total disk use; [Mainnet \
+                      disk](../runbooks/deploying.md#mainnet-disk) gives the measured peak. \
+                      Defaults to 206158430208 (192 GiB).",
     },
     EnvVarDoc {
         name: "ZINDER_PROJECTOR__BUILD__SST_TARGET_LOGICAL_BYTES",
