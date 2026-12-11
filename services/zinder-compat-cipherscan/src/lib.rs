@@ -14372,15 +14372,16 @@ fn parse_orchard_candidate_scan_range(
         return Err("Viewing keys are not accepted");
     }
     let range = parse_scan_range(body, true)?;
-    if range.end_height.saturating_sub(range.start_height)
-        > u64::from(ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET)
-    {
-        return Err(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE);
-    }
-    Ok(OrchardCandidateScanRange {
+    let range = OrchardCandidateScanRange {
         start_height: u32::try_from(range.start_height).map_err(|_| "Invalid block heights")?,
         end_height: u32::try_from(range.end_height).map_err(|_| "Invalid block heights")?,
-    })
+    };
+    // Both ends are inclusive, so the budget counts blocks, not the distance
+    // between the two heights.
+    if range.total_blocks() > u64::from(ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET) {
+        return Err(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE);
+    }
+    Ok(range)
 }
 
 fn scan_height_field(body: &Value, field: &str) -> ScanHeightField {
@@ -17919,21 +17920,35 @@ mod tests {
                 end_height: 12,
             })
         );
+        // 1..=8,064 is exactly the 8,064 blocks the error text names.
+        let widest = parse_orchard_candidate_scan_range(&json!({
+            "startHeight": 1,
+            "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET,
+        }));
+        assert_eq!(
+            widest,
+            Ok(OrchardCandidateScanRange {
+                start_height: 1,
+                end_height: 8_064,
+            })
+        );
+        assert_eq!(
+            widest.map(OrchardCandidateScanRange::total_blocks),
+            Ok(u64::from(ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET))
+        );
+        // One block more, 1..=8,065, is over the budget.
         assert_eq!(
             parse_orchard_candidate_scan_range(&json!({
                 "startHeight": 1,
                 "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET + 1,
             }))
-            .ok(),
-            Some(OrchardCandidateScanRange {
-                start_height: 1,
-                end_height: 8_065,
-            })
+            .err(),
+            Some(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE)
         );
         assert_eq!(
             parse_orchard_candidate_scan_range(&json!({
-                "startHeight": 1,
-                "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET + 2,
+                "startHeight": 0,
+                "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET,
             }))
             .err(),
             Some(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE)
@@ -22655,40 +22670,81 @@ mod tests {
         assert_usage_clock_covers_thirty_days(tip_height, nu7_height - 23_040)
     }
 
+    /// NU8 height in the node-reported test table, above [`NODE_NU7_HEIGHT`].
+    const NODE_NU8_HEIGHT: u32 = NODE_NU7_HEIGHT + 1_000;
+
+    /// [`node_reported_activations`] plus NU8 at [`NODE_NU8_HEIGHT`] and an
+    /// upgrade the pinned cohort does not know at `unknown_height`.
+    fn activations_with_nu8_and_unknown(
+        unknown_height: u32,
+    ) -> Result<NetworkUpgradeActivations, CipherscanRestError> {
+        let mut entries = node_reported_activations()?.activations().to_vec();
+        entries.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0x42e1_3092),
+            activation_height: BlockHeight::new(NODE_NU8_HEIGHT),
+            name: "NU8".to_owned(),
+        });
+        entries.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0xffff_0001),
+            activation_height: BlockHeight::new(unknown_height),
+            name: "NU9".to_owned(),
+        });
+        NetworkUpgradeActivations::new(Network::ZcashRegtest, entries)
+            .map_err(|error| chain_economics_unavailable(error.to_string()))
+    }
+
+    #[test]
+    fn usage_clock_window_counts_nu8_blocks_at_the_cohort_spacing()
+    -> Result<(), CipherscanRestError> {
+        let activations = activations_with_nu8_and_unknown(NODE_NU8_HEIGHT + 100_000)?;
+        assert_eq!(
+            node_target_spacing_seconds(&activations, NODE_NU8_HEIGHT)?,
+            25
+        );
+
+        // One hour ending inside NU8 is 144 blocks at 25 seconds, and the
+        // window crosses back into NU7 at the same spacing.
+        let tip_height = NODE_NU8_HEIGHT + 99;
+        let window = usage_clock_window(
+            &activations,
+            tip_height,
+            Some(3_600),
+            MAX_USAGE_CLOCK_BLOCKS,
+        )?;
+        assert_eq!(window.start_height, tip_height - 143);
+        assert!((NODE_NU7_HEIGHT..NODE_NU8_HEIGHT).contains(&window.start_height));
+        assert!(!window.block_cap_reached);
+        Ok(())
+    }
+
     #[test]
     fn usage_clock_window_refuses_an_upgrade_the_cohort_has_no_spacing_for()
     -> Result<(), CipherscanRestError> {
-        let mut entries = node_reported_activations()?.activations().to_vec();
-        entries.push(NetworkUpgradeActivation {
-            branch_id: ConsensusBranchId::new(0xffff_0001),
-            activation_height: BlockHeight::new(NODE_NU7_HEIGHT + 1_000),
-            name: "NU8".to_owned(),
-        });
-        let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, entries)
-            .map_err(|error| chain_economics_unavailable(error.to_string()))?;
+        let unknown_height = NODE_NU8_HEIGHT + 1_000;
+        let activations = activations_with_nu8_and_unknown(unknown_height)?;
 
         // An announced upgrade above the tip does not affect the window.
         let below_unknown = usage_clock_window(
             &activations,
-            NODE_NU7_HEIGHT + 999,
+            unknown_height - 1,
             usage_clock_period_seconds("30d"),
             MAX_USAGE_CLOCK_BLOCKS,
         )?;
         assert_eq!(
             below_unknown.start_height,
-            NODE_NU7_HEIGHT + 999 - (MAX_USAGE_CLOCK_BLOCKS - 1)
+            unknown_height - 1 - (MAX_USAGE_CLOCK_BLOCKS - 1)
         );
 
         // Once it is active, the adapter fails instead of guessing a spacing.
         let past_unknown = usage_clock_window(
             &activations,
-            NODE_NU7_HEIGHT + 1_000,
+            unknown_height,
             usage_clock_period_seconds("30d"),
             MAX_USAGE_CLOCK_BLOCKS,
         );
         assert!(matches!(
             past_unknown,
-            Err(CipherscanRestError::ChainEconomicsUnavailable(reason)) if reason.contains("NU8")
+            Err(CipherscanRestError::ChainEconomicsUnavailable(reason)) if reason.contains("NU9")
         ));
         Ok(())
     }

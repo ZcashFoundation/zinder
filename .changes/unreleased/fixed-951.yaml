@@ -1,5 +1,5 @@
 kind: fixed
-body: 'Cipherscan `/api/analytics/usage-clock` now sizes its period from the target block spacing at each height. When the 20,000-block sampling cap shortens the period, the response says so: it sets `periodCapped`, reports the block time it covers in `coveredSeconds`, and names the cap in `unavailable`.'
+body: 'Cipherscan `/api/analytics/usage-clock` now sizes its period from the target block spacing at each height. When the 20,000-block sampling cap shortens the period, the response says so: it sets `periodCapped`, reports the block time it covers in `coveredSeconds`, and names the cap in `unavailable`. `/api/scan/orchard` now accepts at most the 8,064 blocks its error message names, counting both `startHeight` and `endHeight`, where it accepted 8,065 before.'
 time: 2026-12-01T22:49:48Z
 custom:
     Bump: patch
