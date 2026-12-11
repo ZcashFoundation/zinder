@@ -10,7 +10,7 @@ use zinder_client::{
     MempoolSnapshotRequest, Network, OwnedChainSnapshot, RawTransactionBytes, ShieldedProtocol,
     SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
     TransparentAddressTxIdsQuery, TransparentInputKind, TransparentOutPoint,
-    TransparentOutpointSpendStatus, TxStatus,
+    TransparentOutpointSpendStatus, TransparentUnspentOutput, TxStatus,
 };
 use zinder_core::{
     BlockHash, CompactTransactionData, MempoolObservation, SubtreeRootHash, TreeStateArtifact,
@@ -20,7 +20,10 @@ use zinder_core::{
 use zinder_proto::{v1::wallet, wire::mempool_entry_message};
 use zinder_testkit::{FixtureBlock, completed_subtree_frontier};
 
-use super::{SUBTREE_ROOT_BYTES, ZalletChain, ZalletDeployment, block_at, full_block_page};
+use super::{
+    SUBTREE_ROOT_BYTES, TRANSPARENT_SCRIPT_PUB_KEY, ZalletChain, ZalletDeployment, block_at,
+    full_block_page,
+};
 
 // The first 16 entries are copied from zcash/wallet `backends/zinder/src/lib.rs`
 // (`ZINDER_BACKEND_REQUIRED_CAPABILITIES`) at
@@ -279,9 +282,18 @@ async fn a_pinned_view_serves_transactions_and_transparent_reads() -> eyre::Resu
     while let Some(output) = unspent_outputs.next().await {
         let output = output?;
         assert_eq!(output.chain_epoch, view.chain_epoch());
-        unspent.push((output.output.outpoint, output.output.value_zat));
+        unspent.push(output.output);
     }
-    assert_eq!(unspent, vec![(chain.unspent_outpoint(), 5_000)]);
+    assert_eq!(
+        unspent,
+        vec![TransparentUnspentOutput::new(
+            TRANSPARENT_SCRIPT_PUB_KEY.to_vec(),
+            chain.unspent_outpoint(),
+            5_000,
+            funding_block.height,
+            funding_block.hash,
+        )]
+    );
 
     assert_eq!(
         address_history(&view, chain).await?,
