@@ -6,6 +6,7 @@
 mod compact_block_ranges;
 mod range_admission;
 mod range_rewind;
+mod snapshot_settlement_ceiling;
 
 use std::{
     convert::Infallible,

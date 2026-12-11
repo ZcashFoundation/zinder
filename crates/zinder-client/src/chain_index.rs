@@ -464,6 +464,20 @@ where
         self.chain_epoch
     }
 
+    /// Caps the settlement cutoff of every error `stream` reports at the
+    /// snapshot's settled tip. Every stream a snapshot returns goes through
+    /// it, because a same-tip reader with a smaller reorg window can answer
+    /// the stream and report a higher settled tip.
+    fn below_settlement_ceiling<T: 'static>(&self, stream: IndexStream<T>) -> IndexStream<T> {
+        Box::pin(SettlementCeiling {
+            blocks: stream,
+            ceiling: BlockId::new(
+                self.chain_epoch.settled_tip_height,
+                self.chain_epoch.settled_tip_hash,
+            ),
+        })
+    }
+
     /// Returns the captured epoch's visible-tip block identity.
     pub async fn visible_tip_block(&self) -> Result<BlockId, IndexerError> {
         self.index()
@@ -543,13 +557,7 @@ where
             .index()
             .compact_blocks_in_range(block_range, Some(self.chain_epoch.pin()))
             .await?;
-        Ok(Box::pin(SettlementCeiling {
-            blocks,
-            ceiling: BlockId::new(
-                self.chain_epoch.settled_tip_height,
-                self.chain_epoch.settled_tip_hash,
-            ),
-        }))
+        Ok(self.below_settlement_ceiling(blocks))
     }
 
     /// Requests one retained full block from the captured canonical epoch.
@@ -573,9 +581,11 @@ where
         &self,
         block_range: BlockHeightRange,
     ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
-        self.index()
+        let blocks = self
+            .index()
             .full_blocks_in_range(block_range, Some(self.chain_epoch.pin()))
-            .await
+            .await?;
+        Ok(self.below_settlement_ceiling(blocks))
     }
 
     /// Reads the tree state at one height from the captured canonical epoch.
@@ -627,7 +637,8 @@ where
         mut query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
         query.at_epoch = Some(self.chain_epoch.pin());
-        self.index().scan_compact_blocks(query).await
+        let blocks = self.index().scan_compact_blocks(query).await?;
+        Ok(self.below_settlement_ceiling(blocks))
     }
 
     /// Streams selected shielded nullifiers from the captured epoch.
@@ -636,7 +647,8 @@ where
         mut query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockNullifiers>, IndexerError> {
         query.at_epoch = Some(self.chain_epoch.pin());
-        self.index().scan_compact_nullifiers(query).await
+        let blocks = self.index().scan_compact_nullifiers(query).await?;
+        Ok(self.below_settlement_ceiling(blocks))
     }
 
     /// Returns the confirmed balance across the selected addresses.
@@ -655,13 +667,15 @@ where
         addresses: &[TransparentLockHash],
         start_height: BlockHeight,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
-        self.index()
+        let outputs = self
+            .index()
             .transparent_addresses_unspent_outputs(
                 addresses,
                 start_height,
                 Some(self.chain_epoch.pin()),
             )
-            .await
+            .await?;
+        Ok(self.below_settlement_ceiling(outputs))
     }
 
     /// Streams one address's unspent outputs from the captured canonical
@@ -671,13 +685,15 @@ where
         lock_hash: TransparentLockHash,
         start_height: BlockHeight,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
-        self.index()
+        let outputs = self
+            .index()
             .transparent_address_unspent_outputs(TransparentAddressUnspentOutputsQuery {
                 lock_hash,
                 start_height,
                 at_epoch: Some(self.chain_epoch.pin()),
             })
-            .await
+            .await?;
+        Ok(self.below_settlement_ceiling(outputs))
     }
 
     /// Streams address transaction history from the captured epoch.
@@ -689,9 +705,11 @@ where
         mut query: TransparentAddressTxIdsQuery,
     ) -> Result<TransparentAddressTxIdsStream, IndexerError> {
         query.at_epoch = Some(self.chain_epoch.pin());
-        self.index()
+        let transactions = self
+            .index()
             .transparent_address_tx_ids_in_range(query)
-            .await
+            .await?;
+        Ok(self.below_settlement_ceiling(transactions))
     }
 
     /// Reports whether each transparent outpoint is unspent, spent by a mined
