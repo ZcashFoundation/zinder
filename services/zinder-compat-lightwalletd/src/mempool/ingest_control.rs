@@ -41,7 +41,8 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpochId, TransactionId, wire::encode_rpc_transaction_id_hex,
+    BlockHeight, BlockId, ChainEpochId, TransactionId, UnixTimestampMillis,
+    wire::encode_rpc_transaction_id_hex,
 };
 use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
@@ -55,7 +56,7 @@ use zinder_proto::{
 use zinder_query::{
     AdmittedIngestControl, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request,
 };
-use zinder_runtime::AuthenticatedChannel;
+use zinder_runtime::{AuthenticatedChannel, ChainTipVisibilityStage};
 use zinder_store::{
     EventStreamStartPosition, StreamCursorTokenV1, event_stream_start_message,
     mempool_entry_from_message, mempool_event_envelope_from_message,
@@ -468,9 +469,18 @@ async fn run_ingest_control_tip_change_session(
         }
     };
     let mut response_stream = response.into_inner();
+    let visibility = ChainTipVisibilityStage::EventReceived.observe_from_now();
     while let Some(message_outcome) = tokio_stream::StreamExt::next(&mut response_stream).await {
         match message_outcome {
             Ok(envelope) => {
+                if let Some(committed_at) = envelope
+                    .chain_view
+                    .as_ref()
+                    .and_then(|chain_view| chain_view.chain_epoch.as_ref())
+                    .map(|chain_epoch| UnixTimestampMillis::new(chain_epoch.created_at_millis))
+                {
+                    visibility.observe_commit(committed_at);
+                }
                 tip_sender.send_if_modified(|latest_event_sequence| {
                     if envelope.event_sequence > *latest_event_sequence {
                         *latest_event_sequence = envelope.event_sequence;
@@ -579,8 +589,11 @@ mod tests {
         Ok(())
     }
 
-    /// An ingest control whose mempool lookup never answers and whose event
-    /// stream stays idle, reporting when the stream's subscriber goes away.
+    /// An ingest control whose mempool lookup never answers.
+    ///
+    /// Its mempool event stream stays idle and reports when its subscriber
+    /// goes away. Its chain-event stream sends one event committed a minute
+    /// from now, then stays open.
     struct IdleIngestControl {
         endpoint: String,
         events_released: tokio::sync::oneshot::Receiver<()>,
@@ -698,7 +711,25 @@ mod tests {
             &self,
             _request: Request<wallet::EventStreamStart>,
         ) -> Result<tonic::Response<Self::VisibleChainEventsStream>, tonic::Status> {
-            Err(tonic::Status::unimplemented("unused in unit test"))
+            let envelope = wallet::ChainEventEnvelope {
+                event_sequence: 1,
+                chain_view: Some(wallet::ChainView {
+                    chain_epoch: Some(wallet::ChainEpoch {
+                        created_at_millis: UnixTimestampMillis::now()
+                            .value()
+                            .saturating_add(60_000),
+                        ..wallet::ChainEpoch::default()
+                    }),
+                    ..wallet::ChainView::default()
+                }),
+                ..wallet::ChainEventEnvelope::default()
+            };
+            Ok(tonic::Response::new(Box::pin(
+                tokio_stream::StreamExt::chain(
+                    tokio_stream::once(Ok(envelope)),
+                    tokio_stream::pending(),
+                ),
+            )))
         }
 
         async fn mempool_snapshot(
@@ -731,6 +762,40 @@ mod tests {
         ) -> Result<tonic::Response<wallet::ChainValuePoolsAtTipResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused in unit test"))
         }
+    }
+
+    /// The tip-change publisher records the delay from the writer's commit to
+    /// receiving its chain event, as the `event_received` stage of
+    /// `zinder_chain_tip_visibility_delay_seconds`.
+    #[tokio::test]
+    async fn tip_change_session_records_the_event_received_stage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let control = IdleIngestControl::spawn().await?;
+        let channel = connect_zinder_grpc(&control.endpoint, None).await?;
+        let (tip_sender, mut tip_receiver) = watch::channel(0_u64);
+
+        tokio::select! {
+            () = run_ingest_control_tip_change_session(channel, &tip_sender) => {
+                return Err("tip-change session ended before publishing the event".into());
+            }
+            changed = tokio::time::timeout(Duration::from_secs(5), tip_receiver.changed()) => {
+                changed??;
+            }
+        }
+
+        assert_eq!(*tip_receiver.borrow(), 1);
+        let event_received = rendered_metrics.render().lines().find_map(|line| {
+            line.strip_prefix(
+                "zinder_chain_tip_visibility_delay_seconds_count{stage=\"event_received\"} ",
+            )
+            .map(str::to_owned)
+        });
+        assert_eq!(event_received, Some("1".to_owned()));
+        control.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

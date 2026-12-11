@@ -271,6 +271,10 @@ pub(crate) enum BlockRangeStage {
     /// the chunks after the first have this stage, because the first chunk
     /// is part of the response itself.
     Send,
+    /// Waiting for one of the process's 16 encoded range reader permits
+    /// before the chunk is read. Only chunks read as encoded frames take a
+    /// permit, so this stage counts those chunks.
+    ReaderWait,
 }
 
 impl BlockRangeStage {
@@ -279,6 +283,7 @@ impl BlockRangeStage {
             Self::Read => "read",
             Self::Convert => "convert",
             Self::Send => "send",
+            Self::ReaderWait => "reader_wait",
         }
     }
 
@@ -333,14 +338,16 @@ impl BlockRangeStreamLimit {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn try_encoded_range_read_permit(&self) -> Option<OwnedSemaphorePermit> {
         self.encoded_range_reads.clone().try_acquire_owned().ok()
     }
 
+    /// Waits for an encoded range reader permit and records the wait as the
+    /// `reader_wait` stage.
     pub(crate) async fn encoded_range_read_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
-        self.encoded_range_reads
-            .clone()
-            .acquire_owned()
+        BlockRangeStage::ReaderWait
+            .time_async(self.encoded_range_reads.clone().acquire_owned())
             .await
             .map_err(|_| Status::unavailable("encoded range reader closed"))
     }

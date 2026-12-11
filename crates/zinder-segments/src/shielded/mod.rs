@@ -34,9 +34,10 @@ pub use format::{
 };
 pub use index::{
     BoundedShieldedRangePlan, SettledShieldedSegmentIndex, ShieldedBatchReadRequest,
-    ShieldedBoundedBatchReadRequest, ShieldedFetchedSlab, ShieldedIndexSlice,
-    ShieldedPlanExecution, ShieldedRangeByteBudget, ShieldedRangePlan, ShieldedReadScratch,
-    ShieldedReadStep, ShieldedSlabDecodeRequest, VerifiedShieldedIndexSlice, validate_entries,
+    ShieldedBoundedBatchReadRequest, ShieldedFetchedSlab, ShieldedFrameCheck,
+    ShieldedFrameCheckTimer, ShieldedIndexSlice, ShieldedPlanExecution, ShieldedRangeByteBudget,
+    ShieldedRangePlan, ShieldedReadScratch, ShieldedReadStep, ShieldedSlabDecodeRequest,
+    VerifiedShieldedIndexSlice, validate_entries,
 };
 pub use wire_projection::{
     EncodedShieldedBlock, ExpectedShieldedBlock, encode_default_shielded_block_with_options,

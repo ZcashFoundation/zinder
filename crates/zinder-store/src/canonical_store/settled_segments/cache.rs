@@ -12,6 +12,7 @@ use crate::{
         RawBlockSegmentIdentity, SettledRawBlockSegmentError, SettledRawBlockSegmentOpenOptions,
         SettledRawBlockSegmentReader,
     },
+    settled_segment_metrics::{SettledSegmentIntegrity, record_reader_open},
     settled_shielded_segment::{
         SettledShieldedSegmentError, SettledShieldedSegmentOpenOptions,
         SettledShieldedSegmentReader, ShieldedSegmentIdentity,
@@ -97,6 +98,14 @@ impl LoadedModuleReader {
             Self::Shielded(_) => SettledSegmentKind::Shielded,
             Self::Supplement(_) => SettledSegmentKind::Supplement,
             Self::RawBlock(_) => SettledSegmentKind::RawBlock,
+        }
+    }
+
+    fn kernel_verified(&self) -> bool {
+        match self {
+            Self::Shielded(reader) => reader.kernel_verified(),
+            Self::Supplement(reader) => reader.kernel_verified(),
+            Self::RawBlock(reader) => reader.kernel_verified(),
         }
     }
 
@@ -893,8 +902,16 @@ impl SettledSegmentReaderCache {
                 hook(kind);
             }
         }
+        let open_started = std::time::Instant::now();
         let loaded = open_single_module(self, entry, kind)
             .map_err(|err| CachedOpenFailure::from_error(&err));
+        if let Ok(reader) = &loaded {
+            record_reader_open(
+                kind.metric_label(),
+                SettledSegmentIntegrity::from_kernel_verified(reader.kernel_verified()),
+                open_started.elapsed(),
+            );
+        }
         let final_result = self.commit_leader_outcome(key, expected_pin, inflight, loaded);
 
         let mut state_guard = inflight.state.lock();
@@ -1011,8 +1028,8 @@ fn open_single_module(
     let constrained = cache.constrained();
 
     match kind {
-        SettledSegmentKind::Shielded => Ok(LoadedModuleReader::Shielded(Arc::new(
-            SettledShieldedSegmentReader::open_file_with_scan_policy(
+        SettledSegmentKind::Shielded => {
+            let mut reader = SettledShieldedSegmentReader::open_file_with_scan_policy(
                 file,
                 &entry.shielded_identity,
                 SettledShieldedSegmentOpenOptions {
@@ -1020,8 +1037,10 @@ fn open_single_module(
                     verify_full_payload: false,
                 },
                 constrained,
-            )?,
-        ))),
+            )?;
+            reader.time_frame_checks();
+            Ok(LoadedModuleReader::Shielded(Arc::new(reader)))
+        }
         SettledSegmentKind::Supplement => {
             let sup_id = entry.supplement_identity.as_ref().ok_or_else(|| {
                 SettledSegmentsError::InvalidFormat(

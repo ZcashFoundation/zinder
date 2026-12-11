@@ -3173,6 +3173,15 @@ pub(crate) mod test_support {
     pub(crate) fn published_fixture_store(
         path: &std::path::Path,
     ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+        published_fixture_store_created_at(path, UnixTimestampMillis::new(1_750_000_000_000))
+    }
+
+    /// Publishes the fixture store with its one chain epoch created at
+    /// `created_at`.
+    pub(crate) fn published_fixture_store_created_at(
+        path: &std::path::Path,
+        created_at: UnixTimestampMillis,
+    ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
         let activations = fixture_activations()?;
         let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
         let plan = CanonicalStoreBuildPlan::complete(
@@ -3195,10 +3204,8 @@ pub(crate) mod test_support {
             zinder_core::CommitmentTreeFrontiers::default(),
         ))?;
         let validated = builder.prepare_cold_certified_publication()?;
-        let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
-            tip,
-            UnixTimestampMillis::new(1_750_000_000_000),
-        ))?;
+        let publication =
+            validated.prepare_baseline(CanonicalBaselinePublication::new(tip, created_at))?;
         Ok(validated.publish_baseline(publication)?)
     }
 

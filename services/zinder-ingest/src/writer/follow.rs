@@ -19,7 +19,8 @@ use zinder_core::{
 };
 use zinder_proto::v1::ops::ReorgWindowExceededDetail;
 use zinder_runtime::{
-    ComposedReadiness, FollowWaitReason, IngestPhase, ReadinessCause, ReadinessState,
+    ChainTipVisibilityStage, ComposedReadiness, FollowWaitReason, IngestPhase, ReadinessCause,
+    ReadinessState,
 };
 use zinder_source::{NodeSource, SourceBlock, SourceError};
 use zinder_store::{
@@ -794,6 +795,7 @@ where
             return Ok(store);
         }
 
+        let poll_started = std::time::Instant::now();
         let retained_history_gate = retained_history
             .as_ref()
             .map_or(RetainedHistoryGate::NotDue, RetainedHistoryCheck::gate);
@@ -988,6 +990,7 @@ where
                 // The appended block's parent was the visible tip, so the
                 // committed store extends the node's branch.
                 store = follower.commit_append(store, *append, observed_tip)?;
+                ChainTipVisibilityStage::WriterCommit.record(poll_started.elapsed());
                 status.tip_confirmation = TipConfirmation::Confirmed;
                 status
                     .upgrade_park
@@ -1004,6 +1007,7 @@ where
                     common_parent,
                     observed_tip,
                 )?;
+                ChainTipVisibilityStage::WriterCommit.record(poll_started.elapsed());
                 status.tip_confirmation = TipConfirmation::Confirmed;
                 status
                     .upgrade_park

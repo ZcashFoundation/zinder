@@ -64,11 +64,11 @@ use zinder_proto::{
 use zinder_runtime::{
     AuthenticatedChannel, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
     CanonicalFenceConvergencePolicy, CanonicalFenceDivergence, CanonicalFenceLag,
-    CanonicalFenceProbe, CanonicalFenceRelation, ComposedReadiness, NodeUnavailableDetail,
-    Readiness, ReadinessCause, ReadinessInput, ReadinessState, UpstreamHealth,
-    UpstreamNotReadyDetail, WriterAttestation, classify_canonical_writer_fence,
-    converge_on_canonical_writer_fence, refresh_within_stale_deadline,
-    writer_attests_network_upgrade_schedule,
+    CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityObserver,
+    ChainTipVisibilityStage, ComposedReadiness, NodeUnavailableDetail, Readiness, ReadinessCause,
+    ReadinessInput, ReadinessState, UpstreamHealth, UpstreamNotReadyDetail, WriterAttestation,
+    classify_canonical_writer_fence, converge_on_canonical_writer_fence,
+    refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
 use zinder_source::{
     BroadcastNodeProbe, NodeCapability, NodeSource, SourceError, SourceFailureClass,
@@ -891,6 +891,8 @@ pub struct WalletServingPairPublisher {
     writer_attestation: WriterAttestation,
     /// Writer lag observed at the last successful writer-status fetch.
     observed_lag_chain_epochs: u64,
+    /// Records how long each commit took to reach a published pair.
+    visibility: ChainTipVisibilityObserver,
     #[cfg(test)]
     candidate_preparations: CandidatePreparationCounts,
     #[cfg(test)]
@@ -941,6 +943,7 @@ impl WalletServingPairPublisher {
             retired_pairs: Vec::with_capacity(SECONDARY_GENERATION_COUNT),
             writer_attestation,
             observed_lag_chain_epochs: 0,
+            visibility: ChainTipVisibilityStage::ReaderPublished.observe_from_now(),
             #[cfg(test)]
             candidate_preparations: CandidatePreparationCounts::default(),
             #[cfg(test)]
@@ -1699,7 +1702,9 @@ impl WalletServingPairPublisher {
         if refusal.is_none() {
             self.writer_attestation.attest();
         }
-        self.readiness.publish_served_epoch(&pair.chain_epoch());
+        let served_epoch = pair.chain_epoch();
+        self.readiness.publish_served_epoch(&served_epoch);
+        self.visibility.observe_commit(served_epoch.created_at);
         self.readiness
             .publish_pair_state(refusal.unwrap_or_else(|| ReadinessState::ready(visible_height)));
         metrics::counter!("zinder_wallet_serving_pair_publisher_publications_total").increment(1);
@@ -7235,6 +7240,41 @@ mod tests {
         line.rsplit_once(' ')?.1.trim().parse().ok()
     }
 
+    /// Publishing a pair for a commit records the commit's delay as the
+    /// `reader_published` chain-tip visibility stage. The bootstrap pair,
+    /// whose commit predates the publisher, records none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publishing_a_new_commit_records_its_visibility_delay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let reader_published = |exposition: &str| {
+            exposition.lines().find_map(|line| {
+                line.strip_prefix(
+                    "zinder_chain_tip_visibility_delay_seconds_count{stage=\"reader_published\"} ",
+                )
+                .map(str::to_owned)
+            })
+        };
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let (mut publisher, slot) = primaries
+            .bootstrap_publisher(zinder_runtime::Readiness::default())
+            .await?;
+        assert_eq!(reader_published(&rendered_metrics.render()), None);
+
+        let fence = primaries.append_block()?;
+        publisher.refresh_once().await?;
+        assert_eq!(slot.capture().canonical_fence(), fence);
+        assert_eq!(
+            reader_published(&rendered_metrics.render()),
+            Some("1".to_owned())
+        );
+        drop(slot);
+        drop(publisher);
+        primaries.shutdown().await
+    }
+
     /// Reads one `generation_wait_total` series from a Prometheus exposition.
     fn generation_waits(exposition: &str, reason: &str) -> u64 {
         let series = format!(
@@ -9022,7 +9062,7 @@ mod tests {
                     )?,
                     Vec::new(),
                     self.settled_tip,
-                    UnixTimestampMillis::new(1_750_000_000_000 + u64::from(height.value())),
+                    UnixTimestampMillis::now(),
                 ),
                 &self.activations,
             )?;

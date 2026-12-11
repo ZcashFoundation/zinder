@@ -25,6 +25,7 @@ mod raw_blob_retention;
 mod rocksdb_resource_budget;
 mod segment_verity;
 mod settled_raw_block_segment;
+mod settled_segment_metrics;
 mod settled_shielded_segment;
 mod settled_supplement_segment;
 mod store_error;
@@ -123,6 +124,7 @@ pub use settled_raw_block_segment::{
     RawBlockSegmentIdentity, SettledRawBlockSegmentError, SettledRawBlockSegmentIndex,
     SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader, SettledRawBlockSegmentWriter,
 };
+pub use settled_segment_metrics::{SettledSegmentIntegrity, SettledShieldedFrameCheckMetrics};
 pub use settled_shielded_segment::{
     SettledShieldedSegmentError, SettledShieldedSegmentIndex, SettledShieldedSegmentOpenOptions,
     SettledShieldedSegmentReader, SettledShieldedSegmentWriter, ShieldedProjectionSelection,

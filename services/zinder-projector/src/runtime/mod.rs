@@ -23,10 +23,10 @@ use zinder_core::{
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
-    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, MergedConfig,
-    OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState, RoleCommand,
-    RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard, cancel_on_terminating_signal,
-    classify_canonical_writer_fence, compare_canonical_writer_fences,
+    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityStage,
+    MergedConfig, OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState,
+    RoleCommand, RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard,
+    cancel_on_terminating_signal, classify_canonical_writer_fence, compare_canonical_writer_fences,
     converge_on_canonical_writer_fence, expected_writer_fence, install_metrics_recorder,
     run_role_process, spawn_ops_endpoint, writer_attests_network_upgrade_schedule,
 };
@@ -485,6 +485,7 @@ async fn run_continuous_wallet_following(
             .height
             .value(),
     );
+    let visibility = ChainTipVisibilityStage::ProjectorApplied.observe_from_now();
     loop {
         control.require_running(&cancel)?;
         if cancel.is_cancelled() {
@@ -563,6 +564,7 @@ async fn run_continuous_wallet_following(
             Err(error) => return Err(rebuild_required_for_expired_cursor(error)),
         };
         let transition = plan_next_wallet_transition(canonical.get()?, &retained_events)?;
+        let resulting_epoch_id = transition.resulting_fence().chain_epoch_id();
         let reconciled_source = match apply_wallet_transition_with_recovery(
             &mut wallet,
             &mut canonical,
@@ -575,6 +577,12 @@ async fn run_continuous_wallet_following(
         .await?
         {
             WalletTransitionOutcome::Applied(source) => {
+                if let Ok(epoch) = canonical
+                    .get()
+                    .and_then(|secondary| Ok(secondary.chain_epoch_at(resulting_epoch_id)?))
+                {
+                    visibility.observe_commit(epoch.created_at);
+                }
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
                     &mut parked_lease,
