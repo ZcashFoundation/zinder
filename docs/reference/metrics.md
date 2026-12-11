@@ -57,7 +57,7 @@ both the reference Compose Prometheus and the local
 | `ZinderIngestOnFallbackNode` | `zinder_ingest_node_endpoint_active{position="0"}` is 0 for 5 minutes. | Ingest runs on a fallback node and stays there until that node fails or ingest restarts. |
 | `ZinderIngestMemoryPressureHigh` | `zinder_ingest_memory_pressure_ratio` is above 0.85 for 5 minutes. | Ingest anonymous memory is close to its cgroup memory limit. |
 | `ZinderCompatBlockRangeRefusals` | `zinder_compat_block_range_stream_refusals_total` grows for 2 minutes. | Compatibility refuses block-range streams. Check `compat.max_concurrent_block_range_streams` and your proxy's per-client limits. |
-| `ZinderForwardedReadRefusals` | `zinder_forwarded_read_refusals_total` grows for 2 minutes. | Reads forwarded to the node are refused. Check `forwarded_read_max_concurrent` and the node's JSON-RPC capacity. |
+| `ZinderForwardedReadRefusals` | `zinder_forwarded_read_refusals_total` grows for 2 minutes. | Reads forwarded to the node are refused. The `reason` label says which setting binds, as [Forwarded reads](#forwarded-reads) describes. |
 | `ZinderWalletRpcReadinessRefusals` | `zinder_wallet_rpc_readiness_refusals_total` grows for 2 minutes. | The readiness gate refuses wallet RPCs. The `surface` and `method` labels say which. |
 
 The **Scrape Targets** panel reads `zinder:target_scrape_status`. Each
@@ -465,18 +465,40 @@ Every gauge and refusal series starts at zero when the process starts.
 | `zinder_forwarded_read_refusals_total` | counter | `kind`, `reason` | Reads refused: `waiters_full` when every waiting place was taken, `wait_timeout` when no slot freed within `forwarded_read_wait_ms`, and `node_rate_limited` when the node refused the call with HTTP 429. |
 | `zinder_forwarded_transaction_cache_lookups_total` | counter | `outcome` | Mined transaction body lookups: `hit` from the verified cache, `coalesced` onto a node call already running for the same transaction, or `miss` starting a node call. |
 
-A sustained `zinder_forwarded_read_queued` near the kind's waiting places, or
-growth in `waiters_full` or `wait_timeout` refusals, means wallets need more
-node calls than the budget allows. Raise `forwarded_read_max_concurrent` only
-while the node has spare JSON-RPC connections. `node_rate_limited` refusals
-mean the node itself is at its connection limit. A high `miss` share on a busy
-public deployment is the case for retaining transaction bodies locally.
+For a node-call kind, `waiters_full` refusals mean a burst arrived faster than
+the kind's waiting places hold it. Raise `forwarded_read_waiters_per_slot`.
+`wait_timeout` refusals, or a sustained `zinder_forwarded_read_queued` near the
+kind's waiting places, mean wallets need more node calls than the budget
+allows. Raise `forwarded_read_max_concurrent` only while the node has spare
+JSON-RPC connections. `node_rate_limited` refusals mean the node itself is at
+its connection limit. A high `miss` share on a busy public deployment is the
+case for retaining transaction bodies locally.
 
-For `utxo_response` and `history_stream`, the same signals mean wallets hold
-more responses at once than the response pool allows. Raise
+For `utxo_response` and `history_stream`, `waiters_full` refusals mean a burst
+outgrew the pool's waiting places. Raise
+`compat.forwarded_utxo_response_max_waiters` or
+`compat.forwarded_history_stream_max_waiters`. `wait_timeout` refusals mean
+wallets hold more responses at once than the pool allows. Raise
 `compat.forwarded_utxo_response_max_concurrent` or
 `compat.forwarded_history_stream_max_concurrent` within the server's memory,
 as [Response pools](lightwalletd-compatibility.md#response-pools) describes.
+
+Refusals are also logged, so a server without a metrics scraper still shows
+them. Every 30 seconds, and once when the runtime stops, the process logs one
+`forwarded_read_refused` warning for each kind and reason refused since the
+last warning. Its fields are `kind`, `reason`, `count`, and `config_key`, the
+setting that bounds the refusal in the runtime's own section (`query` or
+`compat`):
+
+| `reason` | `config_key` for a node-call kind | `config_key` for a response kind |
+| --- | --- | --- |
+| `waiters_full` | `forwarded_read_waiters_per_slot` | `forwarded_utxo_response_max_waiters` or `forwarded_history_stream_max_waiters` |
+| `wait_timeout` | `forwarded_read_wait_ms` | `forwarded_read_wait_ms` |
+
+A `wait_timeout` warning names the longest configured wait. A request with a
+shorter deadline of its own stops waiting sooner, so raising
+`forwarded_read_wait_ms` does not always clear it. `node_rate_limited` refusals
+and requests whose clients left produce no warning.
 
 ### Serving pair
 
@@ -788,6 +810,7 @@ the full set.
 | `broadcast_endpoint_failed` | query, compatibility | A broadcast failed at a node endpoint, with its `position`, the `stage` that failed (`verification`, the light-wallet check before sending, or `send`), `failure_class`, `elapsed_ms`, and the reason. The completion event records only the error class. |
 | `compat_started` | compatibility | Startup, with its stream limits. |
 | `wallet_rpc_completed` | query, compatibility | A call on the public listener finished. Off unless `observability.wallet_rpc_log_sampling_rate` is above 0. See [Wallet RPC completion events](#wallet-rpc-completion-events). |
+| `forwarded_read_refused` | query, compatibility | Forwarded reads were refused for want of a slot since the last warning, at most one warning per kind and reason every 30 seconds. See [Forwarded reads](#forwarded-reads). |
 | `compat_block_range_ended_by_reorg` | compatibility | A block-range stream ended at a reorg. |
 | `compat_block_range_continued_at_newer_epoch` | compatibility | Debug level: a stream continued across a publication. |
 | `block_range_wait_timeout_under_cgroup_memory_pressure` | compatibility | A block-range request timed out waiting for a stream slot while the cgroup used at least 80% of its memory limit. It logs at most once every 30 seconds, with the cgroup's current memory, limit, and file cache. See [Public high-concurrency Mainnet endpoint](../runbooks/deploying.md#public-high-concurrency-mainnet-endpoint). |

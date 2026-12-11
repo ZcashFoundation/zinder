@@ -36,14 +36,15 @@ const CONCURRENT_UTXO_CALLS: usize = SIMULATED_WALLETS * STREAMS_PER_WALLET;
 const CLIENT_CHANNELS: usize = 32;
 const DEFAULT_UTXO_NODE_SLOT_CAP: usize = 8;
 
-struct ActiveRpcCounter {
+/// Counts node calls in flight and the most ever in flight at once.
+pub(super) struct ActiveRpcCounter {
     active: AtomicUsize,
     peak: AtomicUsize,
     total: AtomicUsize,
 }
 
 impl ActiveRpcCounter {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -51,23 +52,23 @@ impl ActiveRpcCounter {
         }
     }
 
-    fn enter(self: &Arc<Self>) -> ActiveRpcGuard {
+    pub(super) fn enter(self: &Arc<Self>) -> ActiveRpcGuard {
         let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now_active, Ordering::SeqCst);
         self.total.fetch_add(1, Ordering::SeqCst);
         ActiveRpcGuard(Arc::clone(self))
     }
 
-    fn peak(&self) -> usize {
+    pub(super) fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
 
-    fn active(&self) -> usize {
+    pub(super) fn active(&self) -> usize {
         self.active.load(Ordering::SeqCst)
     }
 }
 
-struct ActiveRpcGuard(Arc<ActiveRpcCounter>);
+pub(super) struct ActiveRpcGuard(Arc<ActiveRpcCounter>);
 
 impl Drop for ActiveRpcGuard {
     fn drop(&mut self) {
@@ -149,7 +150,7 @@ fn burst_fixture() -> Result<(Fixture, Arc<ActiveRpcCounter>)> {
     Ok((fixture, counter))
 }
 
-async fn connect_channels(
+pub(super) async fn connect_channels(
     endpoint: &str,
     count: usize,
 ) -> Result<Vec<CompactTxStreamerClient<Channel>>> {

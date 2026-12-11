@@ -109,7 +109,7 @@ fn response_pools_take_operator_values_within_their_bounds() -> Result<()> {
             defaults.response_max_concurrent(history).get(),
             defaults.response_max_waiters(history),
         ),
-        (64, 1_024, 32, 128)
+        (64, 1_024, 32, 1_024)
     );
 
     let unset = defaults
@@ -1266,5 +1266,190 @@ async fn unrelated_cache_insertions_preserve_arrival_order_for_waiting_lookup() 
     drop((younger_slot, held_b));
     assert_eq!(node.calls().len(), 3);
     assert_eq!(limit.node_call_counts(ForwardedReadKind::History), (0, 0));
+    Ok(())
+}
+
+/// The `forwarded_read_refused` warnings captured so far, as their kind,
+/// reason, count, and configuration key.
+fn refusal_warnings(capture: &zinder_testkit::LogCapture) -> Vec<(String, String, String, String)> {
+    capture
+        .events()
+        .into_iter()
+        .filter(|event| event.field("event") == Some("forwarded_read_refused"))
+        .map(|event| {
+            assert_eq!(event.level, tracing::Level::WARN);
+            let field = |name| event.field(name).unwrap_or_default().to_owned();
+            (
+                field("kind"),
+                field("reason"),
+                field("count"),
+                field("config_key"),
+            )
+        })
+        .collect()
+}
+
+fn warning(
+    kind: &str,
+    reason: &str,
+    count: u64,
+    config_key: &str,
+) -> (String, String, String, String) {
+    (
+        kind.to_owned(),
+        reason.to_owned(),
+        count.to_string(),
+        config_key.to_owned(),
+    )
+}
+
+/// The r37 burst refused 1,276 history streams in under a second and logged
+/// nothing. One window later, a single warning reports the whole burst, and
+/// the next window stays silent.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_burst_logs_one_warning_with_its_count_after_one_window() -> Result<()> {
+    const BURST: u64 = 1_276;
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let rendered = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let limit = ForwardedReadLimit::new(ForwardedReadConfig::default().with_response_limit(
+        ForwardedResponseKind::HistoryStream,
+        NonZeroU32::MIN,
+        0,
+    ));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let warnings = limit.spawn_refusal_warnings(ForwardedReadConfigSection::Compat, stop.clone());
+    let _held = limit
+        .admit_response(ForwardedResponseKind::HistoryStream, limit.deadline())
+        .await?;
+    // Clones share one count, as every request of a server holds its own.
+    let clone = limit.clone();
+    for request in 0..BURST {
+        let refused = if request % 2 == 0 { &limit } else { &clone };
+        let refusal = refused
+            .admit_response(ForwardedResponseKind::HistoryStream, refused.deadline())
+            .await;
+        assert!(refusal.is_err(), "request {request} was admitted");
+    }
+    assert!(
+        refusal_warnings(&capture).is_empty(),
+        "the burst logged a warning before its window ended"
+    );
+    assert!(
+        rendered.render().contains(&format!(
+            "zinder_forwarded_read_refusals_total{{kind=\"history_stream\",reason=\"waiters_full\"}} {BURST}"
+        )),
+        "{}",
+        rendered.render()
+    );
+
+    // Wake just after the window ends, so the warning task runs first.
+    let past_a_window = FORWARDED_READ_REFUSAL_WARNING_INTERVAL + Duration::from_millis(1);
+    tokio::time::sleep(past_a_window).await;
+    let expected = [warning(
+        "history_stream",
+        "waiters_full",
+        BURST,
+        "compat.forwarded_history_stream_max_waiters",
+    )];
+    assert_eq!(refusal_warnings(&capture), expected);
+
+    tokio::time::sleep(past_a_window).await;
+    assert_eq!(refusal_warnings(&capture), expected);
+    stop.cancel();
+    warnings.await?;
+    assert_eq!(refusal_warnings(&capture), expected);
+    Ok(())
+}
+
+/// Refusals pending at shutdown are logged when the warning task stops.
+///
+/// Each kind and reason gets its own warning naming the key of the runtime's
+/// section, and neither a cancelled wait nor a node's HTTP 429 is logged as a
+/// refusal.
+#[tokio::test(start_paused = true)]
+async fn shutdown_logs_pending_refusals_by_kind_and_reason_only() -> Result<()> {
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
+    let limit = ForwardedReadLimit::new(config(3, 1_000, 1)?);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let warnings = limit.spawn_refusal_warnings(ForwardedReadConfigSection::Query, stop.clone());
+
+    let deadline = limit.deadline();
+    let _transaction = limit
+        .node_call_slot(ForwardedReadKind::Transaction, deadline)
+        .await?;
+    let timed_out = tokio::spawn({
+        let limit = limit.clone();
+        async move {
+            limit
+                .node_call_slot(ForwardedReadKind::Transaction, deadline)
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limit.node_call_counts(ForwardedReadKind::Transaction) != (1, 1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let full = limit
+        .node_call_slot(ForwardedReadKind::Transaction, deadline)
+        .await;
+    assert!(full.is_err(), "a second waiter fit one waiting place");
+    assert!(timed_out.await?.is_err(), "the waiter outlived its wait");
+
+    let _utxo = limit
+        .node_call_slot(ForwardedReadKind::Utxo, limit.deadline())
+        .await?;
+    let cancelled = tokio::spawn({
+        let limit = limit.clone();
+        async move {
+            limit
+                .node_call_slot(ForwardedReadKind::Utxo, limit.deadline())
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limit.node_call_counts(ForwardedReadKind::Utxo) != (1, 1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    cancelled.abort();
+    assert!(cancelled.await.is_err(), "the waiter was not cancelled");
+
+    let rate_limited = limit
+        .node_call(ForwardedReadKind::History, limit.deadline(), async {
+            Err::<(), _>(SourceError::NodeRateLimited {
+                operation: "getaddresstxids",
+            })
+        })
+        .await?;
+    assert!(rate_limited.is_err());
+
+    stop.cancel();
+    warnings.await?;
+    let mut logged = refusal_warnings(&capture);
+    logged.sort();
+    assert_eq!(
+        logged,
+        [
+            warning(
+                "transaction",
+                "wait_timeout",
+                1,
+                "query.forwarded_read_wait_ms"
+            ),
+            warning(
+                "transaction",
+                "waiters_full",
+                1,
+                "query.forwarded_read_waiters_per_slot"
+            ),
+        ]
+    );
     Ok(())
 }

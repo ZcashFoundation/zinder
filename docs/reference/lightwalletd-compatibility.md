@@ -116,9 +116,11 @@ Light-wallet serving has two response pools, sized separately from the node-call
 | Pool | Methods | Held at once | Waiting places |
 | --- | --- | --- | --- |
 | Unspent-output responses | `GetAddressUtxos`, `GetAddressUtxosStream` | `compat.forwarded_utxo_response_max_concurrent`: 64 by default, 1 to 2,048 | `compat.forwarded_utxo_response_max_waiters`: 1,024 by default, 0 to 2,048 |
-| Address-history streams | `GetTaddressTxids`, `GetTaddressTransactions` | `compat.forwarded_history_stream_max_concurrent`: 32 by default, 1 to 1,024 | `compat.forwarded_history_stream_max_waiters`: 128 by default, 0 to 2,048 |
+| Address-history streams | `GetTaddressTxids`, `GetTaddressTransactions` | `compat.forwarded_history_stream_max_concurrent`: 32 by default, 1 to 1,024 | `compat.forwarded_history_stream_max_waiters`: 1,024 by default, 0 to 2,048 |
 
 A request waits for a response slot in arrival order for up to `compat.forwarded_read_wait_ms`. With 0 waiting places, a request that finds every slot taken fails at once with `UNAVAILABLE`.
+
+Both pools default to 1,024 waiting places, so a burst of 512 wallets that start together and each open two requests of a kind queues without a refusal. Wallets open address history this way at startup. Address history keeps 32 streams open at once by default, because its node calls bind first: history pages run at most 16 node calls at the default budget, so more open streams only move the queue from the stream pool to the node-call budget, whose 1,024 history waiting places also hold the burst.
 
 The unspent-output pool bounds memory in two parts:
 

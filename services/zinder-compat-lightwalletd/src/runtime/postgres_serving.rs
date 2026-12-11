@@ -10,8 +10,8 @@ use zinder_postgres::{
     PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
 use zinder_query::{
-    ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader, build_postgres_pool_config,
-    build_segment_blob_store,
+    ForwardedReadConfigSection, ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader,
+    build_postgres_pool_config, build_segment_blob_store,
 };
 use zinder_runtime::{
     ConfigError, Readiness, ReadinessCause, ReadinessInput, ReadinessState, RuntimeService,
@@ -152,6 +152,7 @@ fn build_server_and_tasks(
         CancellationToken,
     ),
 ) -> Result<(GrpcServer, SupervisedTasks), LightwalletdConfigError> {
+    let forwarded_reads = ForwardedReadLimit::new(config.forwarded_reads);
     let (mempool, mempool_poller) =
         PostgresMempoolSurface::spawn(pg_reader.mempool_reader(), cancel.clone());
     let publisher_handle = spawn_postgres_refresh_task(
@@ -172,7 +173,7 @@ fn build_server_and_tasks(
         source.clone(),
         config.tree_state_replay_wait,
         config.tree_state_replay_waiters_per_slot,
-        ForwardedReadLimit::new(config.forwarded_reads),
+        forwarded_reads.clone(),
     )
     .with_max_concurrent_block_range_streams(config.max_concurrent_block_range_streams)
     .with_stale_tip_limit(config.stale_tip_limit)
@@ -191,10 +192,15 @@ fn build_server_and_tasks(
     );
     let witness_task =
         spawn_direct_node_tip_witness(source, node_tip_witness, poll_interval, cancel);
+    let forwarded_read_warnings = forwarded_reads.spawn_refusal_warnings(
+        ForwardedReadConfigSection::Compat,
+        runtime.serving_drained(),
+    );
     let tasks = SupervisedTasks::new()
         .with_fallible("postgres-canonical publisher", publisher_handle)
         .with("postgres mempool poller", mempool_poller)
         .with("light-wallet node probe", node_probe)
+        .with("forwarded-read refusal warnings", forwarded_read_warnings)
         .with("node-tip witness", witness_task)
         .with_operations_endpoint(ops_handle);
     Ok((
