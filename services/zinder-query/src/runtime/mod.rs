@@ -20,9 +20,10 @@ use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
 use self::listener::{QueryListener, serve_listener};
 use crate::{
-    AdmittedIngestControl, ForwardedReadLimit, OrderedBroadcaster, WalletEndpointMetadata,
-    WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairConfig, WalletServingPairPublisher,
-    WalletServingQuery, WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
+    AdmittedIngestControl, ForwardedReadConfigSection, ForwardedReadLimit, OrderedBroadcaster,
+    WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairConfig,
+    WalletServingPairPublisher, WalletServingQuery, WalletServingReadiness,
+    spawn_wallet_ingest_control_readiness_probe,
 };
 
 pub use config::{
@@ -278,10 +279,11 @@ async fn serve_query(
         .value();
     open_storage_phase.complete();
 
+    let forwarded_reads = ForwardedReadLimit::new(query_config.forwarded_reads);
     let query =
         WalletServingQuery::from_admitted_native_serving_pair(pair_slot, ingest_control.clone())
             .with_node_broadcast(node_broadcast)
-            .with_verified_cold_transactions(ForwardedReadLimit::new(query_config.forwarded_reads))
+            .with_verified_cold_transactions(forwarded_reads.clone())
             .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
             .with_tree_state_replay_waiters_per_slot(
                 query_config.tree_state_replay_waiters_per_slot,
@@ -346,6 +348,11 @@ async fn serve_query(
         &QueryListener::new(&query_config),
         &readiness,
     )?;
+    let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Query,
+            &runtime.serving_drained(),
+        );
 
     tracing::info!(
         target: "zinder::query",
@@ -363,6 +370,7 @@ async fn serve_query(
             SupervisedTasks::new()
                 .with_fallible("serving-pair publisher", publisher_handle)
                 .with("node-readiness probe", node_readiness_handle)
+                .with("forwarded-read refusal warnings", forwarded_read_warnings)
                 .with(
                     "ingest-control readiness probe",
                     ingest_control_readiness_handle,

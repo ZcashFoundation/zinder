@@ -11,6 +11,7 @@ use super::light_wallet_serving::LightWalletServingError;
 pub(crate) struct WalletServingTasks {
     pub(crate) serving_pair_publisher: JoinHandle<Result<(), WalletServingPairTeardownError>>,
     pub(crate) node_readiness_probe: JoinHandle<()>,
+    pub(crate) forwarded_read_warnings: JoinHandle<()>,
     pub(crate) ingest_control_readiness_probe: JoinHandle<()>,
     pub(crate) tip_change_publisher: JoinHandle<()>,
     pub(crate) node_tip_witness: JoinHandle<()>,
@@ -22,6 +23,10 @@ impl WalletServingTasks {
         SupervisedTasks::new()
             .with_fallible("serving-pair publisher", self.serving_pair_publisher)
             .with("node-readiness probe", self.node_readiness_probe)
+            .with(
+                "forwarded-read refusal warnings",
+                self.forwarded_read_warnings,
+            )
             .with(
                 "ingest-control readiness probe",
                 self.ingest_control_readiness_probe,
@@ -36,6 +41,7 @@ impl WalletServingTasks {
 pub(crate) struct LightWalletServingTasks {
     pub(crate) canonical_publisher: JoinHandle<Result<(), LightWalletServingError>>,
     pub(crate) node_readiness_probe: JoinHandle<()>,
+    pub(crate) forwarded_read_warnings: JoinHandle<()>,
     pub(crate) ingest_control_readiness_probe: JoinHandle<()>,
     pub(crate) tip_change_publisher: JoinHandle<()>,
     pub(crate) node_tip_witness: JoinHandle<()>,
@@ -47,6 +53,10 @@ impl LightWalletServingTasks {
         SupervisedTasks::new()
             .with_fallible("canonical publisher", self.canonical_publisher)
             .with("light-wallet node probe", self.node_readiness_probe)
+            .with(
+                "forwarded-read refusal warnings",
+                self.forwarded_read_warnings,
+            )
             .with(
                 "light-wallet ingest probe",
                 self.ingest_control_readiness_probe,
@@ -155,6 +165,7 @@ mod tests {
         for ended_task in [
             "serving-pair publisher",
             "node-readiness probe",
+            "forwarded-read refusal warnings",
             "ingest-control readiness probe",
             "tip-change publisher",
             "node-tip witness",
@@ -173,6 +184,11 @@ mod tests {
                             runtime,
                         ),
                         node_readiness_probe: task_for("node-readiness probe", ended_task, runtime),
+                        forwarded_read_warnings: task_for(
+                            "forwarded-read refusal warnings",
+                            ended_task,
+                            runtime,
+                        ),
                         ingest_control_readiness_probe: task_for(
                             "ingest-control readiness probe",
                             ended_task,
@@ -194,6 +210,7 @@ mod tests {
         for ended_task in [
             "canonical publisher",
             "light-wallet node probe",
+            "forwarded-read refusal warnings",
             "light-wallet ingest probe",
             "tip-change publisher",
             "node-tip witness",
@@ -213,6 +230,11 @@ mod tests {
                         ),
                         node_readiness_probe: task_for(
                             "light-wallet node probe",
+                            ended_task,
+                            runtime,
+                        ),
+                        forwarded_read_warnings: task_for(
+                            "forwarded-read refusal warnings",
                             ended_task,
                             runtime,
                         ),
@@ -252,6 +274,7 @@ mod tests {
         let wallet_tasks = WalletServingTasks {
             serving_pair_publisher: tokio::spawn(async { Ok(()) }),
             node_readiness_probe: tokio::spawn(async {}),
+            forwarded_read_warnings: tokio::spawn(async {}),
             ingest_control_readiness_probe: tokio::spawn(async {}),
             tip_change_publisher: tokio::spawn(async {}),
             node_tip_witness: tokio::spawn(async {}),
@@ -261,6 +284,7 @@ mod tests {
         let light_wallet_tasks = LightWalletServingTasks {
             canonical_publisher: tokio::spawn(async { Ok(()) }),
             node_readiness_probe: tokio::spawn(async {}),
+            forwarded_read_warnings: tokio::spawn(async {}),
             ingest_control_readiness_probe: tokio::spawn(async {}),
             tip_change_publisher: tokio::spawn(async {}),
             node_tip_witness: tokio::spawn(async {}),

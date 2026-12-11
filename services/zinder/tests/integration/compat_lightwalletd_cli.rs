@@ -879,7 +879,7 @@ const FORWARDED_READ_SETTINGS: [(&str, &str, &str, &str, &str); 8] = [
     (
         "FORWARDED_HISTORY_STREAM_MAX_WAITERS",
         "forwarded_history_stream_max_waiters",
-        "128",
+        "1024",
         "2048",
         "2049",
     ),
