@@ -1,7 +1,0 @@
-kind: added
-body: Wallet readers log `broadcast_endpoint_failed` when a transaction broadcast fails at a node endpoint, with the endpoint position, whether the check before sending or the send itself failed, the failure class, the elapsed time, and the reason.
-time: 2026-12-11T13:10:20.871672777Z
-custom:
-    Bump: patch
-    PR: "1068"
-    Upgrade: compatible
