@@ -59,14 +59,19 @@ async fn stalled_owner_returns_storage_unavailable_through_native_wallet_query()
         WalletEndpointMetadata::default(),
     );
     let stall = async {
-        let mut held = Vec::new();
-        for _ in 0..3 {
-            held.push(
-                commands
-                    .recv()
-                    .await
-                    .ok_or("writer command channel closed")?,
-            );
+        // The three requests reach the stalled owner as up to three commands:
+        // argument-free reads they share are queued once. Hold every command
+        // until none arrives for a moment.
+        let mut held = vec![
+            tokio::time::timeout(Duration::from_secs(30), commands.recv())
+                .await
+                .map_err(|_| "no request reached the writer")?
+                .ok_or("writer command channel closed")?,
+        ];
+        while let Ok(command) =
+            tokio::time::timeout(Duration::from_millis(100), commands.recv()).await
+        {
+            held.push(command.ok_or("writer command channel closed")?);
         }
         tokio::time::pause();
         tokio::time::advance(
