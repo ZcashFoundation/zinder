@@ -2374,6 +2374,51 @@ mod tests {
         })
     }
 
+    /// A settled `GetBlock` records its read phases in the histograms its
+    /// reader cache bound when it was created, not ones looked up per read.
+    #[test]
+    fn settled_block_read_phases_use_the_histograms_bound_with_the_cache() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
+        let entries = read_all_settled_segment_entries(&db)?;
+        let first = entries.first().ok_or("expected a settled segment")?;
+        let bound = PrometheusBuilder::new().build_recorder();
+        let cache = metrics::with_local_recorder(&bound, || {
+            SettledSegmentReaderCache::new(dir.path(), 4, false)
+        })?;
+        let later = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&later, || {
+            super::super::super::encoded_compact_range::encoded_compact_block_at_for_context(
+                SegmentStoreContext {
+                    db: &db,
+                    segment_cache: Some(&cache),
+                    sealed_segments: None,
+                },
+                first.start_height,
+                crate::settled_supplement_segment::CompactBlockSpliceSelection::FULL_BLOCK,
+            )
+        })?;
+        let phase_count = |rendered: &str| {
+            rendered
+                .lines()
+                .find(|line| {
+                    line.starts_with(
+                        "zinder_store_settled_unary_read_phase_duration_seconds_count{phase=\"shielded_slab\"}",
+                    )
+                })
+                .and_then(|line| line.rsplit_once(' '))
+                .and_then(|(_, count)| count.parse::<u64>().ok())
+        };
+        assert_eq!(phase_count(&bound.handle().render()), Some(1));
+        assert_eq!(phase_count(&later.handle().render()), None);
+        Ok(())
+    }
+
     #[test]
     fn settled_segment_residency_gauges_preserve_other_caches_on_drop() -> TestResult {
         let dir = TempDir::new()?;

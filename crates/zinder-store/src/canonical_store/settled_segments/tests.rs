@@ -3539,6 +3539,60 @@ fn reader_cache_deduplicates_concurrent_cold_misses_via_singleflight() -> TestRe
     Ok(())
 }
 
+/// A reader whose admission fails, because another identity took its slot
+/// while it opened, records no open; the next successful open records one.
+#[test]
+fn a_reader_open_that_fails_admission_records_no_open() -> TestResult {
+    let dir = TempDir::new()?;
+    let modules = SettledSegmentModules {
+        supplement: false,
+        raw_bodies: false,
+    };
+    let entry = seal_test_stride(dir.path(), 1..=4, 4, modules, None)?;
+    let conflicting_reader = SettledSegmentReaderCache::with_default_capacity(dir.path(), false)?
+        .get_or_open_shielded(&entry)?;
+    let mut conflicting = entry.clone();
+    conflicting.shielded_identity.sha256[0] ^= 0xff;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let rendered = recorder.handle();
+    let opens = || {
+        rendered
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with("zinder_store_settled_segment_reader_open_duration_seconds_count{")
+                    && line.contains("kind=\"shielded\"")
+                    && line.contains("integrity=\"portable\"")
+            })
+            .and_then(|line| line.rsplit_once(' '))
+            .and_then(|(_, count)| count.parse::<u64>().ok())
+    };
+    metrics::with_local_recorder(&recorder, || -> TestResult {
+        let cache = SettledSegmentReaderCache::with_default_capacity(dir.path(), false)?;
+        let hook_cache = Arc::clone(&cache);
+        cache.set_on_disk_open_hook(Some(Arc::new(move |_| {
+            let _ = hook_cache.insert_verified_readers(
+                &conflicting,
+                Arc::clone(&conflicting_reader),
+                None,
+                None,
+            );
+        })));
+        let refused = cache.get_or_open_shielded(&entry);
+        cache.set_on_disk_open_hook(None);
+        assert!(matches!(
+            refused,
+            Err(SettledSegmentsError::ChainLinkage(_))
+        ));
+        assert_eq!(opens(), Some(0), "a refused admission records no open");
+
+        assert!(cache.evict(entry.start_height));
+        cache.get_or_open_shielded(&entry)?;
+        assert_eq!(opens(), Some(1));
+        Ok(())
+    })
+}
+
 fn assert_singleflight_module<T, F>(
     threads: usize,
     fetch: F,

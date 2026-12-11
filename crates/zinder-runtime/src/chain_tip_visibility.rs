@@ -1,16 +1,16 @@
 //! Delays between a writer commit and each stage that makes it visible.
 //!
-//! A new tip passes from the node to the writer, from the writer's commit to
-//! the `IngestControl.VisibleChainEvents` stream, to the wallet projector,
-//! and to the readers that publish it. Each runtime records the stage it owns
-//! in `zinder_chain_tip_visibility_delay_seconds{stage}`.
+//! A committed tip reaches readers along independent paths: the
+//! `IngestControl.VisibleChainEvents` stream, the wallet projector, and the
+//! readers that publish it. Each runtime records the stages it observes in
+//! `zinder_chain_tip_visibility_delay_seconds{stage}`.
 //!
-//! The writer stamps each chain epoch with its wall-clock creation time when
-//! it finishes preparing the block, before its last pre-commit checks. Every
-//! stage after the commit measures from that stamp, so it includes those
-//! checks, and each stage includes the ones before it. The stages compare
-//! wall clocks, so roles on different hosts need synchronized clocks, and a
-//! stage that reads an earlier time than the stamp records zero.
+//! The writer's stage runs from the node tip poll that found the block to the
+//! durable commit. Every other stage measures wall-clock time from the
+//! epoch's creation time, which the writer stamps when it finishes preparing
+//! the block, before its last pre-commit checks. Those stages compare wall
+//! clocks, so roles on different hosts need synchronized clocks, and a stage
+//! that reads an earlier time than the stamp records zero.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -27,8 +27,8 @@ pub(crate) const CHAIN_TIP_VISIBILITY_DELAY_METRIC: &str =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ChainTipVisibilityStage {
-    /// The writer, from the start of the node poll that found the new tip
-    /// to the durable commit that made it visible.
+    /// The writer, from the start of the node tip poll that found the block
+    /// to the durable commit returning.
     WriterCommit,
     /// The writer's `VisibleChainEvents` stream, from the commit to sending
     /// the commit's event to one subscriber.

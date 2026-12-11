@@ -17,8 +17,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, ChainEpoch,
-    UnixTimestampMillis, wire::encode_zinder_native_chain_name,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, UnixTimestampMillis,
+    wire::encode_zinder_native_chain_name,
 };
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
 use zinder_runtime::{
@@ -578,10 +578,12 @@ async fn run_continuous_wallet_following(
         )
         .await?
         {
-            WalletTransitionOutcome::Applied(source) => {
-                if let Some(epoch) = applied_wallet_epoch(&canonical, &source) {
-                    visibility.observe_commit(epoch.id, epoch.created_at);
-                }
+            WalletTransitionOutcome::Applied(applied) => {
+                let source = applied.source;
+                visibility.observe_commit(
+                    source.source_position().chain_epoch_id,
+                    applied.committed_at,
+                );
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
                     &mut parked_lease,
@@ -936,7 +938,7 @@ fn raise_wallet_reorg_depth(
 
 #[derive(Debug)]
 enum WalletTransitionOutcome {
-    Applied(WalletCanonicalSourceIdentity),
+    Applied(AppliedWalletTransition),
     Cancelled,
     Reconverge,
     Refused(Box<RefusedTransition>),
@@ -944,10 +946,10 @@ enum WalletTransitionOutcome {
 
 fn wallet_transition_outcome(
     transition: &NextWalletTransition,
-    outcome: Result<Option<WalletCanonicalSourceIdentity>, ProjectorError>,
+    outcome: Result<Option<AppliedWalletTransition>, ProjectorError>,
 ) -> Result<WalletTransitionOutcome, ProjectorError> {
     match outcome {
-        Ok(Some(source)) => Ok(WalletTransitionOutcome::Applied(source)),
+        Ok(Some(applied)) => Ok(WalletTransitionOutcome::Applied(applied)),
         Ok(None) => Ok(WalletTransitionOutcome::Cancelled),
         Err(ProjectorError::WalletTransitionLogicalByteLimit {
             limit_bytes,
@@ -1078,16 +1080,14 @@ fn secondary_slot_empty() -> ProjectorError {
 
 struct CanonicalSecondarySlot(Option<RocksDbCanonicalSecondary>);
 
-/// The chain epoch a wallet transition applied, if it is still retained.
-///
-/// It reads the source position the wallet reached rather than the epoch the
-/// transition first planned, because recovery can replan onto a later epoch.
-fn applied_wallet_epoch(
-    canonical: &CanonicalSecondarySlot,
-    applied: &WalletCanonicalSourceIdentity,
-) -> Option<ChainEpoch> {
-    let epoch_id = applied.source_position().chain_epoch_id;
-    canonical.get().ok()?.chain_epoch_at(epoch_id).ok()
+/// A wallet transition the projector applied and verified.
+#[derive(Clone, Copy, Debug)]
+struct AppliedWalletTransition {
+    /// The canonical source the wallet reached.
+    source: WalletCanonicalSourceIdentity,
+    /// When the writer created the epoch the wallet reached, as the apply
+    /// already read it to find the resulting settled tip.
+    committed_at: UnixTimestampMillis,
 }
 
 impl CanonicalSecondarySlot {
@@ -1230,9 +1230,10 @@ fn apply_next_wallet_transition(
     supported_reorg_depth: u32,
     max_logical_bytes: std::num::NonZeroU64,
     cancel: &CancellationToken,
-) -> Result<Option<WalletCanonicalSourceIdentity>, ProjectorError> {
+) -> Result<Option<AppliedWalletTransition>, ProjectorError> {
     let transition_fence = transition.resulting_fence();
-    let resulting_settled_tip = settled_tip_for_transition(canonical, transition)?;
+    let (resulting_settled_tip, committed_at) =
+        resulting_epoch_for_transition(canonical, transition)?;
     let expected_result =
         wallet_source_identity_from_fence(transition_fence, resulting_settled_tip);
     let transition_result = match transition {
@@ -1304,13 +1305,17 @@ fn apply_next_wallet_transition(
         sequence_digest = ?observed.source_sequence_digest().as_bytes(),
         "applied and verified the following wallet fence"
     );
-    Ok(Some(observed))
+    Ok(Some(AppliedWalletTransition {
+        source: observed,
+        committed_at,
+    }))
 }
 
-fn settled_tip_for_transition(
+/// The settled tip and creation time of the epoch a transition results in.
+fn resulting_epoch_for_transition(
     canonical: &RocksDbCanonicalSecondary,
     transition: &NextWalletTransition,
-) -> Result<BlockId, ProjectorError> {
+) -> Result<(BlockId, UnixTimestampMillis), ProjectorError> {
     let event =
         match transition {
             NextWalletTransition::ApplyOne(event) => *event,
@@ -1321,7 +1326,11 @@ fn settled_tip_for_transition(
                     reason: "collapsed reconciliation has no final retained event",
                 })?,
         };
-    settled_tip_for_event(canonical, event)
+    let epoch = canonical.chain_epoch_at(event.resulting_epoch_id())?;
+    Ok((
+        BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+        epoch.created_at,
+    ))
 }
 
 async fn wait_for_follow_poll(cancel: &CancellationToken) -> bool {
@@ -1706,17 +1715,6 @@ fn wallet_source_identity_from_fence(
         fence.sequence_digest(),
         settled_tip,
     )
-}
-
-fn settled_tip_for_event(
-    canonical: &RocksDbCanonicalSecondary,
-    event: CanonicalRetainedEvent,
-) -> Result<BlockId, ProjectorError> {
-    let epoch = canonical.chain_epoch_at(event.resulting_epoch_id())?;
-    Ok(BlockId::new(
-        epoch.settled_tip_height,
-        epoch.settled_tip_hash,
-    ))
 }
 
 /// One authenticated `EventPage` covers the local secondary fence.
@@ -2204,8 +2202,8 @@ mod tests {
         WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
         converge_without_deadline_exit, encode_zinder_native_chain_name, expected_writer_fence,
         plan_next_wallet_transition, reconciliation_ranges, report_writer_fence_lag,
-        require_bounded_reconciliation_replay, secondary_holds_unapplied_events,
-        settled_tip_for_transition, validate_one_retained_event_page,
+        require_bounded_reconciliation_replay, resulting_epoch_for_transition,
+        secondary_holds_unapplied_events, validate_one_retained_event_page,
         wallet_source_identity_from_fence,
     };
     use zinder_proto::v1::ingest::{
@@ -2349,7 +2347,7 @@ mod tests {
             "the current checkpoint must be ahead of the historical event settlement",
         );
         assert_eq!(
-            settled_tip_for_transition(&secondary, &transition)?,
+            resulting_epoch_for_transition(&secondary, &transition)?.0,
             block_one_id,
         );
         Ok(())

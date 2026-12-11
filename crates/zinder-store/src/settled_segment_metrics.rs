@@ -92,18 +92,17 @@ impl ShieldedFrameCheckTimer for SettledShieldedFrameCheckMetrics {
     }
 }
 
-/// Records that opening one reader of segment kind `kind` took `elapsed`.
-pub(crate) fn record_reader_open(
+/// The histogram of opening and admitting readers of segment kind `kind`
+/// that authenticate with `integrity`, bound once by its cache.
+pub(crate) fn reader_open_histogram(
     kind: &'static str,
     integrity: SettledSegmentIntegrity,
-    elapsed: Duration,
-) {
+) -> metrics::Histogram {
     metrics::histogram!(
         READER_OPEN_DURATION_METRIC,
         "kind" => kind,
         "integrity" => integrity.as_str()
     )
-    .record(elapsed);
 }
 
 /// A phase of reading one block from settled segments, timed in
@@ -124,6 +123,13 @@ pub(crate) enum UnaryReadPhase {
 }
 
 impl UnaryReadPhase {
+    const ALL: [Self; 4] = [
+        Self::ShieldedReader,
+        Self::SupplementReader,
+        Self::ShieldedSlab,
+        Self::SupplementChunk,
+    ];
+
     const fn label(self) -> &'static str {
         match self {
             Self::ShieldedReader => "shielded_reader",
@@ -133,12 +139,39 @@ impl UnaryReadPhase {
         }
     }
 
-    /// Runs `phase` and records how long it took.
-    pub(crate) fn time<Output>(self, phase: impl FnOnce() -> Output) -> Output {
+    const fn index(self) -> usize {
+        match self {
+            Self::ShieldedReader => 0,
+            Self::SupplementReader => 1,
+            Self::ShieldedSlab => 2,
+            Self::SupplementChunk => 3,
+        }
+    }
+}
+
+/// The single-block read phase histograms, bound once so a read records
+/// each phase without a registry lookup.
+#[derive(Clone)]
+pub(crate) struct UnaryReadPhaseMetrics([metrics::Histogram; 4]);
+
+impl UnaryReadPhaseMetrics {
+    /// Binds one histogram per phase in the current recorder.
+    pub(crate) fn new() -> Self {
+        Self(UnaryReadPhase::ALL.map(
+            |phase| metrics::histogram!(UNARY_READ_PHASE_DURATION_METRIC, "phase" => phase.label()),
+        ))
+    }
+
+    /// Runs `phase_work` and records how long it took as `phase`.
+    pub(crate) fn time<Output>(
+        &self,
+        phase: UnaryReadPhase,
+        phase_work: impl FnOnce() -> Output,
+    ) -> Output {
         let started_at = Instant::now();
-        let output = phase();
-        metrics::histogram!(UNARY_READ_PHASE_DURATION_METRIC, "phase" => self.label())
-            .record(started_at.elapsed());
+        let output = phase_work();
+        let elapsed = started_at.elapsed();
+        self.0[phase.index()].record(elapsed);
         output
     }
 }

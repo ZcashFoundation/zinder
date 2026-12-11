@@ -53,8 +53,7 @@ use zinder_wallet_rocksdb::{
 
 use super::super::{
     CanonicalSecondarySlot, NextWalletTransition, ProjectorControlTasks,
-    RetainedEventPageValidation, WalletTransitionOutcome, applied_wallet_epoch,
-    apply_next_wallet_transition,
+    RetainedEventPageValidation, WalletTransitionOutcome, apply_next_wallet_transition,
     canonical_writer_control::{CanonicalWriterControlClient, CanonicalWriterControlError},
     config::{
         DEFAULT_PARKED_RETENTION_LEASE_DURATION, ProjectorBuildConfig, ProjectorConfig,
@@ -200,7 +199,8 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
         budget,
         &cancel,
     )?
-    .ok_or("fixture wallet must advance to height two")?;
+    .ok_or("fixture wallet must advance to height two")?
+    .source;
 
     let writer = RecordingCanonicalControl::new(writer);
     writer.append(empty_canonical_block(3, [0x22; 32], [0x33; 32])?)?;
@@ -231,10 +231,14 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
         matches!(initial, NextWalletTransition::ReconcileOverwritten { .. }),
         initial_reconciliation,
     );
-    writer.replace_from_height_two(vec![
-        empty_canonical_block(2, [0x11; 32], [0x52; 32])?,
-        empty_canonical_block(3, [0x52; 32], [0x53; 32])?,
-    ])?;
+    let replanned_created_at = UnixTimestampMillis::new(30);
+    writer.replace_from_height_two_created_at(
+        vec![
+            empty_canonical_block(2, [0x11; 32], [0x52; 32])?,
+            empty_canonical_block(3, [0x52; 32], [0x53; 32])?,
+        ],
+        replanned_created_at,
+    )?;
     let expected = writer.with_writer(|writer| Ok(writer.event_fence()))?;
     let height = initial.resulting_fence().visible_tip().height;
     let mut canonical = CanonicalSecondarySlot(Some(secondary));
@@ -289,20 +293,17 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
         let WalletTransitionOutcome::Applied(applied) = outcome? else {
             return Err("the replacement branch must be applied".into());
         };
+        assert_eq!(
+            applied.committed_at, replanned_created_at,
+            "the visibility delay uses the replanned commit, not the first plan"
+        );
+        let applied = applied.source;
         assert_eq!(applied.source_position().tip, expected.visible_tip());
         assert_eq!(
             applied.source_position().event_sequence,
             expected.chain_event_sequence()
         );
         assert_eq!(applied.source_sequence_digest(), expected.sequence_digest());
-        let applied_epoch =
-            applied_wallet_epoch(&canonical, &applied).ok_or("the applied epoch is retained")?;
-        assert_eq!(applied_epoch.id, expected.chain_epoch_id());
-        assert_ne!(
-            applied_epoch.id,
-            initial.resulting_fence().chain_epoch_id(),
-            "the visibility delay uses the replanned commit, not the first plan"
-        );
     }
     Ok(())
 }
@@ -1102,6 +1103,14 @@ impl RecordingCanonicalControl {
     }
 
     fn replace_from_height_two(&self, blocks: Vec<CanonicalBuildBlock>) -> TestResult {
+        self.replace_from_height_two_created_at(blocks, UnixTimestampMillis::new(20))
+    }
+
+    fn replace_from_height_two_created_at(
+        &self,
+        blocks: Vec<CanonicalBuildBlock>,
+        created_at: UnixTimestampMillis,
+    ) -> TestResult {
         self.commit(|writer, fence| {
             let replacement = blocks
                 .into_iter()
@@ -1109,7 +1118,7 @@ impl RecordingCanonicalControl {
                 .collect();
             Ok(writer
                 .commit_live_replacement(
-                    CanonicalLiveReplacement::new(fence, replacement, UnixTimestampMillis::new(20)),
+                    CanonicalLiveReplacement::new(fence, replacement, created_at),
                     &zinder_testkit::sample_regtest_upgrade_activations(),
                 )?
                 .0)

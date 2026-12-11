@@ -1,7 +1,10 @@
 //! Direct canonical compact-block wire-frame streaming across `ZSHRNG02`
 //! settled shielded segments and `live_tail_block` (`ZSLVTL01`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use bytes::Bytes;
 use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, wire::encode_internal_block_hash};
@@ -9,7 +12,7 @@ use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher, Enco
 
 use crate::{
     ArtifactFamily, HeightOrder,
-    settled_segment_metrics::UnaryReadPhase,
+    settled_segment_metrics::{UnaryReadPhase, UnaryReadPhaseMetrics},
     settled_shielded_segment::{
         BoundedShieldedRangePlan, ShieldedPlanExecution, ShieldedProjectionSelection,
         ShieldedRangeByteBudget, ShieldedReadScratch, project_shielded_block_wire_with_scratch,
@@ -162,11 +165,18 @@ fn read_settled_unary_compact_block(
     height: BlockHeight,
     selection: CompactBlockSpliceSelection,
 ) -> Result<EncodedBlock, CanonicalStoreError> {
-    let shielded =
-        UnaryReadPhase::ShieldedReader.time(|| open_shielded_segment_reader(ctx, entry))?;
+    let phases = ctx.segment_cache.map_or_else(
+        || Cow::Owned(UnaryReadPhaseMetrics::new()),
+        |cache| Cow::Borrowed(cache.unary_read_phases()),
+    );
+    let shielded = phases.time(UnaryReadPhase::ShieldedReader, || {
+        open_shielded_segment_reader(ctx, entry)
+    })?;
     let may_need_supplement = selection.include_transparent || selection.retain_all_transactions;
     let sup_reader = if may_need_supplement {
-        UnaryReadPhase::SupplementReader.time(|| open_supplement_segment_reader(ctx, entry))?
+        phases.time(UnaryReadPhase::SupplementReader, || {
+            open_supplement_segment_reader(ctx, entry)
+        })?
     } else {
         None
     };
@@ -191,8 +201,10 @@ fn read_settled_unary_compact_block(
         } else {
             ShieldedProjectionSelection::DEFAULT_SHIELDED
         };
-        let mut blocks = UnaryReadPhase::ShieldedSlab
-            .time(|| shielded.read_projected_range(single_range, HeightOrder::Ascending, proj))
+        let mut blocks = phases
+            .time(UnaryReadPhase::ShieldedSlab, || {
+                shielded.read_projected_range(single_range, HeightOrder::Ascending, proj)
+            })
             .map_err(map_shielded_read_error)?;
         return blocks
             .pop()
@@ -204,14 +216,18 @@ fn read_settled_unary_compact_block(
             height.value()
         ),
     })?;
-    let mut blocks = UnaryReadPhase::ShieldedSlab
-        .time(|| shielded.read_default_range(single_range, HeightOrder::Ascending))
+    let mut blocks = phases
+        .time(UnaryReadPhase::ShieldedSlab, || {
+            shielded.read_default_range(single_range, HeightOrder::Ascending)
+        })
         .map_err(map_shielded_read_error)?;
     let shielded_block = blocks
         .pop()
         .ok_or_else(|| missing_compact_block_row(height))?;
-    UnaryReadPhase::SupplementChunk
-        .time(|| sup.splice_block_wire(height, &shielded_block.payload(), selection))
+    phases
+        .time(UnaryReadPhase::SupplementChunk, || {
+            sup.splice_block_wire(height, &shielded_block.payload(), selection)
+        })
         .map_err(map_supplement_read_error)
 }
 

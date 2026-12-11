@@ -734,7 +734,10 @@ async fn first_chunk_view<Reads: CompactBlockReads>(
     let tip_view = reads.capture_ephemeral_view().await?;
     reject_future_block_height(end, Reads::view_chain_epoch(&tip_view).visible_tip_height)?;
     drop(tip_view);
-    let permit = limit.encoded_range_read_permit().await?;
+    let permit = match limit.try_encoded_range_read_permit() {
+        Some(permit) => permit,
+        None => limit.encoded_range_read_permit().await?,
+    };
     Ok((checked_first_view(reads, end).await?, Some(permit)))
 }
 
@@ -1379,6 +1382,7 @@ mod tests {
         time::Duration,
     };
 
+    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
     use tonic::{Code, Status};
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
@@ -1696,8 +1700,7 @@ mod tests {
     -> Result<(), Status> {
         let one_stream = NonZeroU32::new(1).ok_or_else(|| Status::internal("zero streams"))?;
         let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream);
-        let mut held: Vec<_> =
-            std::iter::from_fn(|| limit.try_encoded_range_read_permit()).collect();
+        let mut held = limit.hold_free_encoded_range_read_permits();
         let reads =
             ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
         let waiting = tokio::spawn({
@@ -1719,31 +1722,33 @@ mod tests {
         Ok(())
     }
 
-    /// A first chunk records its wait for an encoded range reader permit as
-    /// the `reader_wait` stage, whether it queued behind the 16 readers or
-    /// found a permit free.
+    fn reader_wait_stage(handle: &PrometheusHandle, suffix: &str) -> Option<f64> {
+        let series = format!(
+            "zinder_compat_block_range_stage_duration_seconds_{suffix}{{stage=\"reader_wait\"}} "
+        );
+        handle.render().lines().find_map(|line| {
+            line.strip_prefix(series.as_str())?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+    }
+
+    /// A first chunk that queues behind the 16 encoded range readers records
+    /// its wait as the `reader_wait` stage, in the histogram its limit bound
+    /// when it was created rather than one looked up per wait.
     #[tokio::test]
-    async fn a_first_chunk_records_its_encoded_range_reader_wait()
+    async fn a_queued_first_chunk_records_its_reader_wait_in_the_bound_histogram()
     -> Result<(), Box<dyn std::error::Error>> {
         const HOLD: Duration = Duration::from_millis(50);
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let rendered_metrics = recorder.handle();
-        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
-        let reader_wait = |suffix: &str| {
-            let series = format!(
-                "zinder_compat_block_range_stage_duration_seconds_{suffix}{{stage=\"reader_wait\"}} "
-            );
-            rendered_metrics.render().lines().find_map(|line| {
-                line.strip_prefix(series.as_str())?
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-            })
-        };
+        let bound = PrometheusBuilder::new().build_recorder();
         let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
-        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream);
-        let mut held: Vec<_> =
-            std::iter::from_fn(|| limit.try_encoded_range_read_permit()).collect();
+        let limit = metrics::with_local_recorder(&bound, || {
+            crate::block_range::BlockRangeStreamLimit::new(one_stream)
+        });
+        let later = PrometheusBuilder::new().build_recorder();
+        let _later_guard = metrics::set_default_local_recorder(&later);
+        let mut held = limit.hold_free_encoded_range_read_permits();
         let reads =
             ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
         let waiting = tokio::spawn({
@@ -1757,24 +1762,59 @@ mod tests {
         }
         tokio::time::sleep(HOLD).await;
         assert_eq!(
-            reader_wait("count"),
-            None,
+            reader_wait_stage(&bound.handle(), "count"),
+            Some(0.0),
             "the queued chunk has not taken a permit"
         );
         drop(held.pop());
         let (_view, permit) = waiting.await??;
         drop(permit);
-        assert_eq!(reader_wait("count"), Some(1.0));
+        assert_eq!(reader_wait_stage(&bound.handle(), "count"), Some(1.0));
         assert!(
-            reader_wait("sum").is_some_and(|waited| waited >= HOLD.as_secs_f64()),
+            reader_wait_stage(&bound.handle(), "sum")
+                .is_some_and(|waited| waited >= HOLD.as_secs_f64()),
             "the queued chunk must record at least the time the permits were held"
         );
-
-        let (_view, permit) =
-            super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit)).await?;
-        assert!(permit.is_some());
-        assert_eq!(reader_wait("count"), Some(2.0));
+        assert_eq!(
+            reader_wait_stage(&later.handle(), "count"),
+            None,
+            "the wait must use the histogram bound with the limit"
+        );
         drop(held);
+        Ok(())
+    }
+
+    /// A first chunk that finds an encoded range reader permit free takes it
+    /// without yielding, even when its task's cooperative budget is spent,
+    /// and records a zero `reader_wait`.
+    #[tokio::test]
+    async fn a_first_chunk_with_a_free_permit_takes_it_without_yielding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
+        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream);
+        let reads =
+            ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
+        let mut first = std::pin::pin!(super::first_chunk_view(
+            &reads,
+            BlockHeight::new(10),
+            Some(&limit)
+        ));
+        let polled = std::future::poll_fn(|context| {
+            while let std::task::Poll::Ready(progress) = tokio::task::coop::poll_proceed(context) {
+                progress.made_progress();
+            }
+            std::task::Poll::Ready(first.as_mut().poll(context))
+        })
+        .await;
+        let std::task::Poll::Ready(admitted) = polled else {
+            return Err("a first chunk with a free permit must not yield".into());
+        };
+        let (_view, permit) = admitted?;
+        assert!(permit.is_some());
+        assert_eq!(reader_wait_stage(&recorder.handle(), "count"), Some(1.0));
+        assert_eq!(reader_wait_stage(&recorder.handle(), "sum"), Some(0.0));
         Ok(())
     }
 
