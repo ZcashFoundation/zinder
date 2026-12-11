@@ -16,10 +16,9 @@
 //! requires a consumer to ignore, so Zinder accepts that address too.
 //!
 //! `zcash_address` decodes the receiver and refuses a P2PKH, P2SH, or Sapling
-//! receiver beside it. It still accepts the receiver under a `zu` prefix,
-//! refuses uppercase, and skips the padding bits, so this module adds those
-//! rules. The typecode is provisional; lookup strings change when the ZIP
-//! process assigns one.
+//! receiver beside it. It still accepts the receiver under a `zu` prefix and
+//! skips the padding bits, so this module adds those rules. The typecode is
+//! provisional; lookup strings change when the ZIP process assigns one.
 //!
 //! [ZIP 316]: https://zips.z.cash/zip-0316
 //! [zcash/zips#1518]: https://github.com/zcash/zips/pull/1518
@@ -255,8 +254,8 @@ pub fn parse_post_quantum_lookup(
         .map_err(|_| PostQuantumLookupError::InvalidPadding)?;
 
     // The container decoder enforces item order and uniqueness, the Address
-    // Expiry encodings, the MUST-understand rule, and the F4Jumble padding. It
-    // accepts lowercase only, and the Bech32m checks above already passed.
+    // Expiry encodings, the MUST-understand rule, and the F4Jumble padding.
+    // Lowercasing normalizes all-uppercase inputs whose Bech32m checks already passed.
     let lowercase = text.to_ascii_lowercase();
     let (_, _, address) = UnifiedAddress::decode(&lowercase).map_err(|error| {
         if let ParseError::NotPermittedBesidePqP2sh(typecode) = &error {

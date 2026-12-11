@@ -322,3 +322,27 @@ fn refused_lookup_strings_are_not_transparent_candidates() -> Result<()> {
     );
     Ok(())
 }
+
+/// All-uppercase Bech32/Bech32m addresses decode identically to their lowercase
+/// forms, while mixed-case inputs remain unclassified.
+#[test]
+fn uppercase_bech32_addresses_classify_like_lowercase() {
+    let upper_sapling = MAINNET_SAPLING.to_ascii_uppercase();
+    assert_eq!(
+        classify_search_input(&upper_sapling, Network::ZcashMainnet),
+        classify_search_input(MAINNET_SAPLING, Network::ZcashMainnet)
+    );
+
+    let upper_unified = MAINNET_UNIFIED.to_ascii_uppercase();
+    assert_eq!(
+        classify_search_input(&upper_unified, Network::ZcashMainnet),
+        classify_search_input(MAINNET_UNIFIED, Network::ZcashMainnet)
+    );
+
+    let mut mixed_unified = MAINNET_UNIFIED.to_owned();
+    mixed_unified.replace_range(..1, "U");
+    assert!(matches!(
+        classify_search_input(&mixed_unified, Network::ZcashMainnet).as_slice(),
+        [SearchClassification::Unclassified { .. }]
+    ));
+}

@@ -1,6 +1,6 @@
 # Zebra 8 Regtest configuration through the draft NU8 upgrade.
 #
-# Runs docker.io/zfnd/zebra:8.0.0-rc.0@sha256:b7c3137f2550e45bdfdf2e1135d8acc36b2c3f1cb34c430f74f675b809ce059d
+# Runs docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10
 # on the schedule of deploy/zebra/regtest.toml, then activates NU8:
 #
 #   height 1   Canopy  (Sapling coinbase from a unified miner address)

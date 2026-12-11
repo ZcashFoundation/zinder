@@ -390,8 +390,7 @@ fn version_7_fees_equal_the_node_fee_bundle_delta() -> Result<(), Box<dyn Error>
 /// Version 7 transaction with a ZIP 233 NSM delta (bundle type 6).
 ///
 /// Value pool deltas: transparent `+800`, fee `-700`, ZIP 233 NSM `-100`.
-/// Verified against both `zcash_primitives 0.32.0-pre.0` and Zakura Common
-/// `main` (`b8d7b60e1`).
+/// Verified against `zcash_primitives 0.32.0-pre.1` (`ZTxAuthTransH_v7`).
 const NSM_VECTOR_HEX: &str = "0700008020a387879230e142000000000300002003000000000000050044fdffffffffffff06009cffffffffffffff0100007201dc3d8fcea28e30673ee844428e12c960d19c18f068464571b2bbd845d52606dd00000000ffffffff02002d3101000000001976a914d7dc7ca52a897e7e7c1a52b6449acbd4b91d163588ac222d5c000000000017a914da1745e9b549bd0bfa1a569971c77eba30cd5a4b87000000000000010000050100020151";
 
 /// Decodes a ZIP 233 NSM transaction and keeps its paid fee distinct from the
@@ -402,7 +401,7 @@ fn zip_233_nsm_transaction_decodes_and_keeps_fee_distinct_from_nsm_delta()
     const EXPECTED_TXID_HEX: &str =
         "a39e9668fc8be70e2f0948a2be62332cede0685eaa9d2d0f3c8bcd4ddc809108";
     const EXPECTED_AUTH_HEX: &str =
-        "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72";
+        "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a";
 
     let raw = hex::decode(NSM_VECTOR_HEX)?;
     let decoded = decode_transaction(&raw)?;
@@ -1097,6 +1096,102 @@ fn zero_subsidy_coinbase(
     // Empty authorizing bundles map.
     transaction.push(0);
     Ok(transaction)
+}
+
+/// A version 7 coinbase transaction at `height` with no block subsidy, one
+/// zero-value legacy output, and one zero-value post-quantum output with the
+/// given `(format, scheme)` and `commitment`.
+fn zero_subsidy_coinbase_with_post_quantum_output(
+    height: u32,
+    format: u8,
+    scheme: u8,
+    commitment: [u8; 32],
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut transaction = Vec::new();
+    transaction.extend(V7_HEADER.to_le_bytes());
+    transaction.extend(V7_VERSION_GROUP_ID.to_le_bytes());
+    transaction.extend(0x42E1_3092_u32.to_le_bytes());
+    transaction.extend(height.to_le_bytes());
+
+    // Empty value pool deltas map.
+    transaction.push(0);
+
+    // Two effect bundles: transparent (0, 0) and coinbase (1, 0).
+    transaction.push(2);
+
+    // No legacy inputs, one empty-script legacy output, no PQ inputs, one PQ output.
+    let mut transparent_effects = vec![0, 1];
+    transparent_effects.extend(0_u64.to_le_bytes());
+    transparent_effects.push(0);
+    transparent_effects.extend([0, 1]);
+    transparent_effects.extend(0_u64.to_le_bytes());
+    transparent_effects.extend([format, scheme]);
+    transparent_effects.extend_from_slice(&commitment);
+    transaction.extend([0, 0]);
+    transaction.extend(compact_size(transparent_effects.len())?);
+    transaction.extend_from_slice(&transparent_effects);
+
+    // Height and subsidy, then no lockbox deposits, coinbase data, or poll.
+    let mut coinbase_effects = height.to_le_bytes().to_vec();
+    coinbase_effects.extend(0_u64.to_le_bytes());
+    coinbase_effects.extend([0, 0, 0]);
+    transaction.extend([1, 0]);
+    transaction.extend(compact_size(coinbase_effects.len())?);
+    transaction.extend_from_slice(&coinbase_effects);
+
+    // Empty authorizing bundles map.
+    transaction.push(0);
+    Ok(transaction)
+}
+
+/// Version 7 coinbase transactions may carry post-quantum outputs.
+///
+/// An undefined post-quantum scheme in a version 7 coinbase is classified as
+/// an unsupported scheme rather than malformed bytes.
+#[test]
+fn version_7_coinbase_with_post_quantum_output_decodes_and_classifies_undefined_scheme()
+-> Result<(), Box<dyn Error>> {
+    let commitment = [0xAB_u8; 32];
+    let coinbase = zero_subsidy_coinbase_with_post_quantum_output(116, 0, 1, commitment)?;
+    let decoded = decode_transaction(&coinbase)?;
+    assert!(decoded.is_coinbase());
+    assert_eq!(decoded.version(), TransactionVersion::V7);
+    assert_eq!(decoded.coinbase_height(), Some(BlockHeight::new(116)));
+
+    let pq_facts = decoded.post_quantum_transparent_facts();
+    assert_eq!(pq_facts.outputs.len(), 1);
+    assert_eq!(pq_facts.outputs[0].format, 0);
+    assert_eq!(pq_facts.outputs[0].scheme, 1);
+    assert_eq!(pq_facts.outputs[0].commitment, commitment);
+
+    let fact_set = decoded.public_fact_set(None, &regtest_activations())?;
+    assert_eq!(fact_set.transparent_outputs.len(), 2);
+    assert_eq!(fact_set.transparent_outputs[1].output_index, 1);
+    assert_eq!(
+        fact_set.transparent_outputs[1].lock,
+        TransparentLock::PostQuantum {
+            format: 0,
+            scheme: 1,
+            commitment,
+        }
+    );
+
+    let undefined = zero_subsidy_coinbase_with_post_quantum_output(116, 0, 2, commitment)?;
+    let refusal = decode_transaction(&undefined)
+        .err()
+        .ok_or("version 7 coinbase with undefined PQ scheme decoded")?;
+    assert!(
+        matches!(
+            refusal,
+            DecodeError::UnsupportedPostQuantumScheme {
+                format: 0,
+                scheme: 2,
+                ..
+            }
+        ),
+        "expected UnsupportedPostQuantumScheme, got {refusal:?}"
+    );
+    Ok(())
 }
 
 /// The NU8 fixture block at `height` with its transactions replaced by

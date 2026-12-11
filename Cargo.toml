@@ -136,12 +136,12 @@ url = "2.5.9"
 # These protocol crates share concrete types with Zebra. Keep them on the
 # release line selected by `zebra-chain`, and advance the entire stack
 # together so Cargo cannot resolve incompatible duplicate type families.
-zcash_address = { version = "=0.15.0-pre.0", default-features = false }
-zcash_keys = { version = "=0.18.0-pre.0", default-features = false }
-zcash_primitives = { version = "=0.32.0-pre.0", default-features = false }
-zcash_protocol = { version = "=0.12.0-pre.0", default-features = false }
-zcash_transparent = { version = "=0.13.0-pre.0", default-features = false }
-zebra-chain = "18.0.0"
+zcash_address = { version = "=0.15.0-pre.1", default-features = false }
+zcash_keys = { version = "=0.18.0-pre.1", default-features = false }
+zcash_primitives = { version = "=0.32.0-pre.1", default-features = false }
+zcash_protocol = { version = "=0.12.0-pre.1", default-features = false }
+zcash_transparent = { version = "=0.13.0-pre.1", default-features = false }
+zebra-chain = "19.0.0"
 zip32 = "0.3.0"
 zstd = "0.14"
 zinder-core = { version = "0.37.1", path = "crates/zinder-core" }
