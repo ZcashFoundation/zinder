@@ -188,6 +188,7 @@ fn render_tree_state_verification_ddl(schema: &str) -> String {
             damage_height INT8 NULL CHECK (damage_height BETWEEN 0 AND 4294967295),
             damage_pool TEXT NULL,
             lease_term INT8 NOT NULL,
+            revision INT8 NOT NULL CHECK (revision >= 1),
             recorded_at TIMESTAMPTZ NOT NULL,
             CHECK ((damage_height IS NULL) = (damage_site IS NULL OR damage_site = 'unknown'))
         );"

@@ -12,6 +12,8 @@
 //! any damage it found, in the `tree_state_verification` table. Every reader
 //! reads that record with its writer status and refuses traffic while it
 //! names damage, so the record is how PostgreSQL readers learn of damage.
+//! Every write raises the record's revision, and a reader never goes back to
+//! an older revision than one it has seen.
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
@@ -269,9 +271,10 @@ impl PostgresTreeStateVerifier {
                         &format!(
                             "INSERT INTO {schema}.tree_state_verification
                                  (id, next_height, damage_site, damage_height, damage_pool,
-                                  lease_term, recorded_at)
-                             VALUES (1, $1, $2, $3, $4, $5, clock_timestamp())
+                                  lease_term, revision, recorded_at)
+                             VALUES (1, $1, $2, $3, $4, $5, 1, clock_timestamp())
                              ON CONFLICT (id) DO UPDATE SET
+                                revision = {schema}.tree_state_verification.revision + 1,
                                 next_height = EXCLUDED.next_height,
                                 damage_site = EXCLUDED.damage_site,
                                 damage_height = EXCLUDED.damage_height,
@@ -455,41 +458,79 @@ fn is_corruption(error: &PostgresStoreError) -> bool {
     )
 }
 
+/// The verification record as a reader observed it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ObservedVerification {
+    /// Revision of the record, which every record write raises, or 0 when
+    /// no record exists.
+    pub(crate) revision: i64,
+    /// Damage the record names, or damage at an unknown height when the
+    /// record cannot be used.
+    pub(crate) damage: Option<CanonicalStoreDamage>,
+}
+
+impl ObservedVerification {
+    /// Keeps the later of two observations of one store.
+    ///
+    /// A reader can move to an endpoint, such as a lagging standby, that has
+    /// not replayed the last record write it saw. The older record it reads
+    /// there must not clear damage, so only a record at least as recent as
+    /// the newest one seen replaces it.
+    #[must_use]
+    pub(crate) const fn newer(self, observed: Self) -> Self {
+        if observed.revision >= self.revision {
+            observed
+        } else {
+            self
+        }
+    }
+}
+
 /// Reads the verification record inside `txn`.
 pub(crate) async fn read_verification_record(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<PostgresTreeStateVerificationRecord, PostgresStoreError> {
-    let sql = format!(
-        "SELECT next_height, damage_site, damage_height, damage_pool
-         FROM {schema}.tree_state_verification WHERE id = 1"
-    );
-    let Some(row) = txn
-        .query_typed_opt(&sql, &[])
-        .await
-        .map_err(|err| PostgresStoreError::sql("reading tree_state_verification", &err))?
-    else {
-        return Ok(PostgresTreeStateVerificationRecord::Absent);
-    };
-    Ok(decode_verification_record(
-        row.get(0),
-        row.get(1),
-        row.get(2),
-        row.get(3),
+    Ok(read_verification_row(txn, schema).await?.map_or(
+        PostgresTreeStateVerificationRecord::Absent,
+        |(_, record)| record,
     ))
 }
 
-/// Returns the damage the verification record names, damage at an unknown
-/// height when the record cannot be used, or `None`.
-pub(crate) async fn read_recorded_damage(
+/// Reads the verification record and its revision, as a reader observes it.
+pub(crate) async fn read_observed_verification(
     txn: &Transaction<'_>,
     schema: &str,
-) -> Result<Option<CanonicalStoreDamage>, PostgresStoreError> {
-    Ok(match read_verification_record(txn, schema).await? {
+) -> Result<ObservedVerification, PostgresStoreError> {
+    let Some((revision, record)) = read_verification_row(txn, schema).await? else {
+        return Ok(ObservedVerification::default());
+    };
+    let damage = match record {
         PostgresTreeStateVerificationRecord::Absent => None,
         PostgresTreeStateVerificationRecord::Unreadable(_) => Some(CanonicalStoreDamage::UNKNOWN),
         PostgresTreeStateVerificationRecord::Recorded { damage, .. } => damage,
-    })
+    };
+    Ok(ObservedVerification { revision, damage })
+}
+
+async fn read_verification_row(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<Option<(i64, PostgresTreeStateVerificationRecord)>, PostgresStoreError> {
+    let sql = format!(
+        "SELECT next_height, damage_site, damage_height, damage_pool, revision
+         FROM {schema}.tree_state_verification WHERE id = 1"
+    );
+    let row = txn
+        .query_typed_opt(&sql, &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading tree_state_verification", &err))?;
+    Ok(row.map(|row| {
+        (
+            row.get(4),
+            decode_verification_record(row.get(0), row.get(1), row.get(2), row.get(3)),
+        )
+    }))
 }
 
 fn decode_verification_record(
@@ -574,6 +615,26 @@ mod tests {
                 damage: Some(CanonicalStoreDamage::UNKNOWN),
             }
         );
+    }
+
+    #[test]
+    fn a_reader_keeps_the_newest_verification_record_it_observed() {
+        let damaged = ObservedVerification {
+            revision: 2,
+            damage: Some(CanonicalStoreDamage::UNKNOWN),
+        };
+        let older = ObservedVerification {
+            revision: 1,
+            damage: None,
+        };
+        let newer = ObservedVerification {
+            revision: 3,
+            damage: None,
+        };
+
+        assert_eq!(damaged.newer(older), damaged);
+        assert_eq!(damaged.newer(newer), newer);
+        assert_eq!(ObservedVerification::default().newer(damaged), damaged);
     }
 
     /// Only a missing row reads as a store never found damaged.

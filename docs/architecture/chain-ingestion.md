@@ -562,7 +562,10 @@ where it records:
   the Explorer read the record together with the writer fence on every
   refresh, and refuse traffic with `canonical_store_damaged` while it names
   damage, without the staleness allowance. A record they cannot decode is
-  damage at an unknown height.
+  damage at an unknown height. Every record write raises the record's
+  revision, and a reader keeps the newest revision it has read, so an
+  endpoint that has not replayed that write, such as a lagging standby,
+  cannot clear damage the reader has seen.
 
 The pass checks each row on its own and does not replay blocks. It cannot see
 two kinds of damage:

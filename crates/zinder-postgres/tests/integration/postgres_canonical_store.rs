@@ -1561,6 +1561,56 @@ async fn the_upgrade_park_reads_under_a_backend_statement_timeout() -> Result<()
     env.cleanup().await
 }
 
+/// A reader never takes back damage it has read from an older verification
+/// record, such as one a lagging standby still serves after the reader saw a
+/// newer record elsewhere. Only a newer record clears it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_reader_keeps_damage_an_older_verification_record_does_not_name() -> Result<()> {
+    let env = PostgresTestEnv::setup("tsv_revision").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let writer = build_fee_test_writer(&env).await?;
+    let verifier = writer.tree_state_verifier();
+    let (reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    let damage = zinder_store::CanonicalStoreDamage {
+        site: zinder_store::CanonicalStoreDamageSite::Row(BlockHeight::new(1)),
+        pool: Some(ShieldedProtocol::Sapling),
+    };
+    verifier.record(BlockHeight::new(1), Some(damage)).await?;
+    verifier.record(BlockHeight::new(1), Some(damage)).await?;
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.canonical_store_damaged,
+        Some(damage)
+    );
+
+    // An endpoint that replayed only the first write serves an older
+    // revision; this one also names no damage.
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "UPDATE {}.tree_state_verification
+             SET revision = 1, damage_site = NULL, damage_height = NULL, damage_pool = NULL",
+            env.schema_name
+        ))
+        .await?;
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.canonical_store_damaged,
+        Some(damage)
+    );
+
+    verifier.record(BlockHeight::new(0), None).await?;
+    verifier.record(BlockHeight::new(0), None).await?;
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.canonical_store_damaged,
+        None
+    );
+    driver.abort();
+    env.cleanup().await
+}
+
 /// The writer park table is part of the schema: a reader of a store without
 /// it fails instead of reporting no hold, and a writer refuses to open it.
 #[tokio::test]
