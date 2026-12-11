@@ -19,6 +19,22 @@ Name one of these levels in release notes and operator docs, and claim the highe
 
 A named wallet is supported once it passes end-to-end certification against a release on the claimed network. Method coverage by itself is not a support claim. When you call the adapter a drop-in replacement, name the protocol pin, the claimed methods, and the level.
 
+### Wallet kits that cannot follow NU7
+
+Some installed wallets still run SDK generations that have no NU7 code. After NU7 activates they disconnect from every correct server, Go lightwalletd included. Against Zinder this is the expected behavior of those kits, not a Zinder defect.
+
+| SDK generation | Evidence that it has no NU7 code |
+| --- | --- |
+| horizontalsystems Android kit (`horizontalsystems/zcash-android-wallet-sdk`, `main`) | At `29a99b31`, its `service.proto` has no `ironwoodTree` ([`TreeState`](https://github.com/horizontalsystems/zcash-android-wallet-sdk/blob/29a99b31037c19adf260fd7fe479e6a4814f6ee8/lightwallet-client-lib/src/main/proto/service.proto#L117-L120)), and its source has no NU7 or Ironwood code. |
+| horizontalsystems iOS kit (`horizontalsystems/ZcashLightClientKit`, `master`) | At `e8b9e78`, its `service.proto` has no `ironwoodTree` ([`service.proto`](https://github.com/horizontalsystems/ZcashLightClientKit/blob/e8b9e784c2f2f74662d9f751cb1b8f6c0cc68b3e/Sources/ZcashLightClientKit/Modules/Service/GRPC/ProtoBuf/proto/service.proto)), and its source has no NU7 or Ironwood code. |
+| ECC SDK path in `EdgeApp/react-native-zcash` `master`, used by older Edge builds | It ships the ECC SDKs (Swift `fb9f6cf`, 2.7.0-rc.4), which support Ironwood but not NU7. The attempt to move it to the NU7 SDKs ([#76](https://github.com/EdgeApp/react-native-zcash/pull/76)) and the zingolib port ([#79](https://github.com/EdgeApp/react-native-zcash/pull/79)) closed unmerged. |
+
+Each kit compares the server's `consensusBranchId` with the branch it computes locally for the server's `blockHeight`. The Swift kits read `GetLightdInfo` on every sync and stop unless `chainName` maps to the wallet's network, `saplingActivationHeight` matches exactly, and the branch matches ([`ValidateServerAction.swift`](https://github.com/horizontalsystems/ZcashLightClientKit/blob/e8b9e784c2f2f74662d9f751cb1b8f6c0cc68b3e/Sources/ZcashLightClientKit/Block/Actions/ValidateServerAction.swift#L30-L56); react-native-zcash hit the same branch mismatch at NU6 on Testnet in [issue #59](https://github.com/EdgeApp/react-native-zcash/issues/59)). The Android kit checks the branch and the network once, when the synchronizer starts, and fails unless the app's `onSetupErrorHandler` chooses to ignore the error ([`CompactBlockProcessor.verifySetup`](https://github.com/horizontalsystems/zcash-android-wallet-sdk/blob/29a99b31037c19adf260fd7fe479e6a4814f6ee8/sdk-lib/src/main/java/cash/z/ecc/android/sdk/block/processor/CompactBlockProcessor.kt#L974-L1036)). A kit without NU7 computes a pre-NU7 branch for a post-NU7 height, while a correct server reports the NU7 branch, so the check fails with a branch mismatch.
+
+Zinder reports the branch active at the tip on the admitted schedule, as [`GetLightdInfo`](#getlightdinfo-and-getlatestblock) describes, and will not report a pre-NU7 branch to keep these kits connected. No certification lane is planned for them, and porting them to NU7 is upstream work.
+
+Edge's current Zcash engine is `zcash-native`, built on zingolib with the NU7 crates. It ships in edge-react-gui 4.52.3 (edge-currency-accountbased 4.104.0). Point Edge users to a release that uses it. `zcash-native` is not yet certified against Zinder; [#845](https://github.com/ZcashFoundation/zinder/issues/845) tracks its certification with zingolib and zingo-mobile.
+
 ## Runtime serving selection
 
 Select the [light-wallet profile](configuration.md#light-wallet-profile) to configure ingest and compatibility together, or select a serving mode with `compat.serving`, `ZINDER_COMPAT__SERVING`, or `--serving`. The default without a profile is `wallet`.
