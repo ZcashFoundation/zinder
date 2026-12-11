@@ -130,6 +130,7 @@ Other signals that need attention when they keep rising:
 | `zinder_supervisor_ready` | gauge | `mode`, `preset`, `network` | 1 when the `zinder serve` or `zinder index` supervisor's required roles are all ready. |
 | `zinder_supervisor_role_ready` | gauge | `role`, `network` | 1 when the supervised role reports ready on its loopback `/readyz`, 0 otherwise. |
 | `zinder_startup_phase_duration_seconds` | histogram | `phase`, `outcome` | Duration of each [startup phase](../architecture/service-operations.md). |
+| `zinder_chain_tip_visibility_delay_seconds` | histogram | `stage` | How long a new tip took to reach one stage of becoming visible to wallets. See [Chain-tip visibility](#chain-tip-visibility). |
 
 Process gauges use scrape target labels. An unavailable kernel field is absent.
 A process that starts and exits between scrapes needs lifecycle event evidence.
@@ -141,6 +142,33 @@ Besides these series, the projector exports only its
 `zinder_store_*` metrics. `zinder-compat-cipherscan` exports only the series in
 this table, on its operational endpoint (`127.0.0.1:9108` when it runs
 standalone).
+
+### Chain-tip visibility
+
+`zinder_chain_tip_visibility_delay_seconds` answers where the time goes between
+the node announcing a block and a wallet reading it. Each runtime records the
+stages it owns:
+
+| `stage` | Runtime | Measures |
+| --- | --- | --- |
+| `writer_commit` | ingest | From the start of the node poll that found the new tip to the commit that makes it visible. |
+| `event_sent` | ingest | From that commit to sending its chain event to one `VisibleChainEvents` subscriber. Each subscriber adds a sample. |
+| `event_received` | lightwalletd compatibility | From that commit to its tip-change publisher receiving the event. |
+| `projector_applied` | projector | From that commit to applying it to the wallet store. |
+| `reader_published` | lightwalletd compatibility, query | From that commit to the reader publishing a view that serves it. |
+
+The writer stamps each chain epoch with its wall-clock time when it finishes
+preparing the block, before its last pre-commit checks, and every stage after
+`writer_commit` measures from that stamp. Those stages therefore include the
+checks, which take one node round trip when retained-history checks run. Each
+stage includes the ones before it, so comparing one quantile across stages
+shows roughly where the time goes. Runtimes on different hosts need
+synchronized clocks; a stage that reads a clock earlier than the stamp records
+zero. Each runtime counts only commits made after it started, and each chain
+epoch once, so replayed history and a reader republishing the same epoch add
+no samples. The time between the node accepting a block and the writer's next
+poll is outside Zinder and needs an external probe. Buckets run from 5
+milliseconds to 30 seconds.
 
 ## zinder-ingest
 
@@ -568,7 +596,7 @@ every request.
 | `zinder_compat_block_range_streams_admitted_total` | counter | | Block-range requests that took a slot. |
 | `zinder_compat_block_range_stream_refusals_total` | counter | `reason` | Block-range requests refused with `UNAVAILABLE`: `wait_timeout` when no slot returned within 10 seconds, `waiters_full` when three times as many requests already waited as the limit has slots. Both `reason` series are registered and start at zero when the process starts. |
 | `zinder_compat_block_range_slot_wait_duration_seconds` | histogram | `outcome` | Time a block-range request waited before it took a slot (`admitted`), was refused (`refused`), or its client went away (`cancelled`). |
-| `zinder_compat_block_range_stage_duration_seconds` | histogram | `stage` | Time one chunk of a block-range stream spent reading from storage (`read`), converting to lightwalletd messages (`convert`), or, for each chunk after the first, waiting for room for it before its read (`send`). The adapter holds two chunks of a stream, so a chunk waits until the gRPC server has taken every block of the chunk two before it to send. A later read that finds a height outside retained history and gives way to a read of heights an earlier read checked records a `read` sample for each. In light-wallet mode `read` is the storage read alone; in wallet mode it is the wallet query, including its wait for a blocking thread, and ends when the query returns, so it leaves out the conversion's wait for one. |
+| `zinder_compat_block_range_stage_duration_seconds` | histogram | `stage` | Time one chunk of a block-range stream spent reading from storage (`read`), converting to lightwalletd messages (`convert`), or, for each chunk after the first, waiting for room for it before its read (`send`). Direct encoded-range chunks also record `reader_wait`, the wait for one of the listener's 16 encoded-range read permits before the read. The adapter holds two chunks of a stream, so a chunk waits until the gRPC server has taken every block of the chunk two before it to send. A later read that finds a height outside retained history and gives way to a read of heights an earlier read checked records a `read` sample for each. In light-wallet mode `read` is the storage read alone; in wallet mode it is the wallet query, including its wait for a blocking thread, and ends when the query returns, so it leaves out the conversion's wait for one. |
 | `zinder_compat_tip_wait_total` | counter | `method`, `outcome`, `blocks_ahead` | Height-selected block reads and light-wallet forwarded UTXO and balance reads that observed a tip just past the visible tip, by how the [tip wait](lightwalletd-compatibility.md#waiting-for-a-height-just-past-the-tip) ended. `method` is snake_case, such as `get_block`, `get_block_range`, `get_tree_state`, `get_address_utxos`, `get_address_utxos_stream`, `get_taddress_balance`, or `get_taddress_balance_stream`. `outcome` is `served` (the height arrived), `expired` (the wait ran out), `cancelled` (the client left, shutdown began, or the publisher stopped), `waiters_full` (every waiting place was taken), `left_window` (the tip moved down out of the window), or `refused` (reading the tip failed, and the request failed with that status). `blocks_ahead` is `1` to `4`, or `over_4`. |
 | `zinder_compat_tip_wait_duration_seconds` | histogram | `outcome` | Time a read waited for the tip, by the same outcomes. |
 | `zinder_compat_tip_waiters` | gauge | | Reads waiting for a tip or writer epoch now, against `compat.tip_wait_max_waiters`. |
@@ -727,6 +755,23 @@ canonical settled-segment reader caches.
 | `zinder_store_settled_segment_cache_evictions_total` | counter | `kind` | Reader entries removed by LRU capacity eviction. Each removed segment can contribute one entry per kind. |
 | `zinder_store_settled_segment_pread_bytes_total` | counter | `kind` | Bytes returned by successful positional file reads, including headers and indexes read during admission. |
 | `zinder_store_settled_segment_pread_duration_seconds` | histogram | `kind` | Wall time per non-empty positional file read, including failed reads and retries within the operation. |
+| `zinder_store_settled_segment_reader_open_duration_seconds` | histogram | `kind`, `integrity` | Time to open and admit one reader after a cache miss, including its index authentication. Failed opens and lookups that joined an open in flight record nothing. |
+| `zinder_store_settled_segment_frame_check_duration_seconds` | histogram | `check`, `integrity` | Time one `ZSHRNG02` frame read spent in one check: `payload_digest` (the SHA-256 of the row's payload) or `wire` (validating the `CompactBlock` wire fields, on a row's first read only). |
+| `zinder_store_settled_unary_read_phase_duration_seconds` | histogram | `phase` | Time one settled single-block read spent getting its shielded reader (`shielded_reader`) or supplement reader (`supplement_reader`) from the cache, reading its shielded slab (`shielded_slab`), or reading and splicing its supplement chunk (`supplement_chunk`). The reader phases include any open on a miss. |
+
+`integrity` names how a reader authenticates what it reads: `kernel` when
+Linux `fs-verity` verified the file, so the payload digest runs only on a
+row's first read; `portable` when the reader checks in-process page digests
+and the payload digest on every read; and `resident` for PostgreSQL readers,
+whose admitted index pages stay in memory and which check the payload digest
+on every read. PostgreSQL readers record frame checks but no reader opens.
+
+Together these answer three questions. The open histogram and the hit and miss
+counters give the cost of a reader cache miss. The unary phases show whether a
+slow `GetBlock` spends its time in the cache, the shielded slab, or the
+supplement. The frame-check histogram splits per-block verification into
+hashing and wire validation, by integrity mode. Raw-block and supplement index
+hashing are not timed.
 
 The cache gauges count only resident entries. Requests can hold a reader after
 eviction, in which case its file and index stay live until the last reference

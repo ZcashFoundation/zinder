@@ -21,9 +21,10 @@ use zinder_query::{
 use zinder_runtime::{
     BearerToken, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
     CanonicalFenceConvergencePolicy, CanonicalFenceProbe, CanonicalFenceRelation,
-    CanonicalWriterStatusClient, Readiness, ReadinessCause, ReadinessState, WriterAttestation,
-    classify_canonical_writer_fence, converge_on_canonical_writer_fence, expected_writer_fence,
-    refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
+    CanonicalWriterStatusClient, ChainTipVisibilityObserver, ChainTipVisibilityStage, Readiness,
+    ReadinessCause, ReadinessState, WriterAttestation, classify_canonical_writer_fence,
+    converge_on_canonical_writer_fence, expected_writer_fence, refresh_within_stale_deadline,
+    writer_attests_network_upgrade_schedule,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalReorgPolicy, CanonicalStoreError,
@@ -212,6 +213,8 @@ pub(crate) struct LightWalletPublisher {
     /// confirmed tip, and the halt the writer last reported, which
     /// writer-status failures republish.
     writer_attestation: WriterAttestation,
+    /// Records how long each commit took to reach a published generation.
+    visibility: ChainTipVisibilityObserver,
     #[cfg(test)]
     metrics_recorder: Option<Arc<metrics_exporter_prometheus::PrometheusRecorder>>,
 }
@@ -279,6 +282,7 @@ impl LightWalletPublisher {
             resources,
             instance_memory_throttle: ResourceGaugeThrottle::for_instance_memory(),
             writer_attestation,
+            visibility: ChainTipVisibilityStage::ReaderPublished.observe_from_now(),
             #[cfg(test)]
             metrics_recorder: None,
         };
@@ -541,6 +545,9 @@ impl LightWalletPublisher {
         self.retired = Some(std::mem::replace(&mut self.active, Arc::clone(&reader)));
         self.active_generation = candidate_generation;
         self.readiness.publish_served_epoch(&reader);
+        let served_epoch = reader.chain_epoch();
+        self.visibility
+            .observe_commit(served_epoch.id, served_epoch.created_at);
         // The writer can park between the first fetch and the one that
         // attested the candidate; the attesting status decides, as at bootstrap.
         let visible_height = reader.event_fence().visible_tip().height.value();

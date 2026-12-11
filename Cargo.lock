@@ -6844,6 +6844,8 @@ dependencies = [
  "eyre",
  "getrandom 0.4.3",
  "hex",
+ "metrics",
+ "metrics-exporter-prometheus",
  "parking_lot 0.13.0",
  "rayon",
  "rust-rocksdb",

@@ -1,6 +1,6 @@
 //! Sans-I/O range planner, verifier, and decoder for `ZSHRNG02` segments.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -318,6 +318,30 @@ impl ShieldedRangePlan {
     }
 }
 
+/// A check that [`SettledShieldedSegmentIndex`] runs on a slab frame before
+/// it serves the frame's block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShieldedFrameCheck {
+    /// The SHA-256 of the payload, compared with the digest in the row's
+    /// index entry.
+    PayloadDigest,
+    /// The payload's wire fields, compared with the row's height, hashes,
+    /// block time, and pool presence.
+    Wire,
+}
+
+/// Times the frame checks a [`SettledShieldedSegmentIndex`] runs.
+///
+/// The index has no clock of its own, so the timer supplies it. The index
+/// always runs every check it requires; the timer only observes them.
+pub trait ShieldedFrameCheckTimer: Send + Sync {
+    /// Returns the time elapsed since an origin the timer chooses.
+    fn now(&self) -> Duration;
+
+    /// Records that one frame spent `elapsed` in `check`.
+    fn record(&self, check: ShieldedFrameCheck, elapsed: Duration);
+}
+
 /// Compact in-memory `ZSHRNG02` index (`12 B/block` externally authenticated,
 /// `12.5 B/block` portable) supporting sans-I/O range planning and verification.
 pub struct SettledShieldedSegmentIndex {
@@ -331,6 +355,7 @@ pub struct SettledShieldedSegmentIndex {
     first_prev_hash_wire: [u8; 32],
     rows: Box<[CompactShieldedRow]>,
     index_page_digests: Option<Box<[[u8; 32]]>>,
+    frame_check_timer: Option<Arc<dyn ShieldedFrameCheckTimer>>,
 }
 
 impl SettledShieldedSegmentIndex {
@@ -425,12 +450,33 @@ impl SettledShieldedSegmentIndex {
             first_prev_hash_wire: header.first_prev_hash_wire,
             rows,
             index_page_digests,
+            frame_check_timer: None,
         })
     }
 
     pub(super) fn for_http_downloads(mut self) -> Self {
         self.latch_failed_rows = false;
         self
+    }
+
+    /// Times every payload-digest and wire check this index runs with
+    /// `timer`.
+    pub fn set_frame_check_timer(&mut self, timer: Arc<dyn ShieldedFrameCheckTimer>) {
+        self.frame_check_timer = Some(timer);
+    }
+
+    fn timed_frame_check<Output>(
+        &self,
+        check: ShieldedFrameCheck,
+        run: impl FnOnce() -> Output,
+    ) -> Output {
+        let Some(timer) = &self.frame_check_timer else {
+            return run();
+        };
+        let started = timer.now();
+        let output = run();
+        timer.record(check, timer.now().saturating_sub(started));
+        output
     }
 
     /// Returns the lazy index-page integrity mode configured for this index.
@@ -1338,7 +1384,10 @@ impl SettledShieldedSegmentIndex {
             )
         })?;
         let entry = index_view.entry(row_idx)?;
-        if <[u8; 32]>::from(Sha256::digest(payload)) != entry.payload_sha256 {
+        let payload_digest = self.timed_frame_check(ShieldedFrameCheck::PayloadDigest, || {
+            <[u8; 32]>::from(Sha256::digest(payload))
+        });
+        if payload_digest != entry.payload_sha256 {
             return Err(SettledShieldedSegmentError::PayloadIntegrity(
                 "shielded segment payload SHA-256 mismatch on read".to_owned(),
             ));
@@ -1350,16 +1399,18 @@ impl SettledShieldedSegmentIndex {
             } else {
                 index_view.block_hash_wire(row_idx - 1)?
             };
-            validate_shielded_block_wire(
-                payload,
-                ExpectedShieldedBlock {
-                    height,
-                    block_hash_wire: &entry.block_hash_wire,
-                    prev_hash_wire: &prev_hash_wire,
-                    block_time: entry.block_time,
-                    pool_presence: row.pool_presence,
-                },
-            )?;
+            self.timed_frame_check(ShieldedFrameCheck::Wire, || {
+                validate_shielded_block_wire(
+                    payload,
+                    ExpectedShieldedBlock {
+                        height,
+                        block_hash_wire: &entry.block_hash_wire,
+                        prev_hash_wire: &prev_hash_wire,
+                        block_time: entry.block_time,
+                        pool_presence: row.pool_presence,
+                    },
+                )
+            })?;
             row.mark_valid();
         }
         Ok(())

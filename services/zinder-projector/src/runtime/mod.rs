@@ -17,16 +17,16 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, UnixTimestampMillis,
-    wire::encode_zinder_native_chain_name,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, ChainEpoch,
+    UnixTimestampMillis, wire::encode_zinder_native_chain_name,
 };
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
-    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, MergedConfig,
-    OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState, RoleCommand,
-    RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard, cancel_on_terminating_signal,
-    classify_canonical_writer_fence, compare_canonical_writer_fences,
+    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityStage,
+    MergedConfig, OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState,
+    RoleCommand, RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard,
+    cancel_on_terminating_signal, classify_canonical_writer_fence, compare_canonical_writer_fences,
     converge_on_canonical_writer_fence, expected_writer_fence, install_metrics_recorder,
     run_role_process, spawn_ops_endpoint, writer_attests_network_upgrade_schedule,
 };
@@ -488,6 +488,7 @@ async fn run_continuous_wallet_following(
             .height
             .value(),
     );
+    let visibility = ChainTipVisibilityStage::ProjectorApplied.observe_from_now();
     loop {
         control.require_running(&cancel)?;
         if cancel.is_cancelled() {
@@ -578,6 +579,9 @@ async fn run_continuous_wallet_following(
         .await?
         {
             WalletTransitionOutcome::Applied(source) => {
+                if let Some(epoch) = applied_wallet_epoch(&canonical, &source) {
+                    visibility.observe_commit(epoch.id, epoch.created_at);
+                }
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
                     &mut parked_lease,
@@ -1073,6 +1077,18 @@ fn secondary_slot_empty() -> ProjectorError {
 }
 
 struct CanonicalSecondarySlot(Option<RocksDbCanonicalSecondary>);
+
+/// The chain epoch a wallet transition applied, if it is still retained.
+///
+/// It reads the source position the wallet reached rather than the epoch the
+/// transition first planned, because recovery can replan onto a later epoch.
+fn applied_wallet_epoch(
+    canonical: &CanonicalSecondarySlot,
+    applied: &WalletCanonicalSourceIdentity,
+) -> Option<ChainEpoch> {
+    let epoch_id = applied.source_position().chain_epoch_id;
+    canonical.get().ok()?.chain_epoch_at(epoch_id).ok()
+}
 
 impl CanonicalSecondarySlot {
     fn get(&self) -> Result<&RocksDbCanonicalSecondary, ProjectorError> {
