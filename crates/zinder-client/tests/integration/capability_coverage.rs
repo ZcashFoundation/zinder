@@ -165,6 +165,8 @@ fn typed_capability_variants_match_table_strings() {
         Capability::BlockIdBySelector,
         Capability::NetworkUpgradeActivations,
         Capability::TransparentOutpointSpendStatus,
+        Capability::TransactionBytes,
+        Capability::TransactionBytesForProcessLifetime,
     ] {
         assert!(
             advertised.contains(capability.as_str()),
