@@ -547,8 +547,9 @@ cycles, rate, damage order, and recheck rules. It differs in how it reads and
 where it records:
 
 - It reads through one database connection of its own, one bounded range
-  query per step, joined to the canonical block header of each row. Each row
-  must also name the canonical block's hash at its height.
+  query per step, joined to the stored block header of each row. It decodes
+  the header bytes as readers do, and each row must also name the decoded
+  block hash.
 - Every read and record write runs under the pool's statement timeout and a
   client deadline just past it, so a connection that stops answering fails
   the call, which the pass retries. Shutdown abandons a call in flight.

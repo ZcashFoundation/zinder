@@ -2,10 +2,10 @@
 //!
 //! A stored tree-state read serves a `tree_state_checkpoint` row after
 //! checking only its framing. [`PostgresTreeStateVerifier`] reads settled rows
-//! again in bounded pages, each with the canonical header at its height, and
-//! checks every row with [`verify_stored_tree_state_checkpoint`], the check
-//! `RocksDB` stores share. A row must also name the canonical block hash at
-//! its height. A read that PostgreSQL refuses because a data page or index
+//! again in bounded pages, each with the stored header bytes at its height,
+//! decoded as readers decode them, and checks every row with
+//! [`verify_stored_tree_state_checkpoint`], the check `RocksDB` stores share.
+//! A row must also name the decoded block hash. A read that PostgreSQL refuses because a data page or index
 //! fails its checksum is damage at or above the page's first height.
 //!
 //! The pass that drives the verifier records where its cycle continues, and
@@ -29,7 +29,10 @@ use zinder_store::{
 use crate::{
     PostgresStoreError,
     connection::PostgresClientPool,
-    encoding::{decode_stored_checkpoint_frontiers, i64_to_u32, slice_to_array32, u64_to_i64},
+    encoding::{
+        decode_block_header_bytes, decode_stored_checkpoint_frontiers, i64_to_u32,
+        slice_to_array32, u64_to_i64,
+    },
     writer::verify_and_renew_fence_txn,
 };
 
@@ -84,8 +87,13 @@ struct CheckpointRow {
     block_hash: Vec<u8>,
     block_time: i64,
     frontiers_bytes: Vec<u8>,
-    canonical_hash: Option<Vec<u8>>,
-    canonical_block_time: Option<i64>,
+    /// Hash and time of the history predecessor, when the row is its
+    /// checkpoint.
+    predecessor_hash: Option<Vec<u8>>,
+    predecessor_time: Option<i64>,
+    /// The stored header at the row's height, which readers serve, for every
+    /// other row.
+    header_bytes: Option<Vec<u8>>,
 }
 
 impl PostgresTreeStateVerifier {
@@ -311,9 +319,11 @@ fn checkpoint_rows_sql(schema: &str) -> String {
     format!(
         "SELECT c.height, c.block_hash, c.block_time, c.frontiers_bytes, \
                 CASE WHEN c.height = m.history_predecessor_height \
-                     THEN m.history_predecessor_hash ELSE h.block_hash END, \
+                     THEN m.history_predecessor_hash END, \
                 CASE WHEN c.height = m.history_predecessor_height \
-                     THEN m.history_predecessor_timestamp ELSE h.block_time END \
+                     THEN m.history_predecessor_timestamp END, \
+                CASE WHEN c.height = m.history_predecessor_height \
+                     THEN NULL ELSE h.header_bytes END \
          FROM {schema}.store_metadata m \
          JOIN {schema}.tree_state_checkpoint c ON TRUE \
          LEFT JOIN {schema}.block_header h ON h.height = c.height \
@@ -337,8 +347,9 @@ impl CheckpointRow {
             block_hash: row.get(1),
             block_time: row.get(2),
             frontiers_bytes: row.get(3),
-            canonical_hash: row.get(4),
-            canonical_block_time: row.get(5),
+            predecessor_hash: row.get(4),
+            predecessor_time: row.get(5),
+            header_bytes: row.get(6),
         })
     }
 
@@ -379,31 +390,52 @@ impl CheckpointRow {
     }
 
     /// The canonical block the row must match: the history predecessor,
-    /// which has no retained header, or the canonical header at its height,
-    /// whose hash must be the one the row names.
+    /// which has no retained header, or the stored header at its height,
+    /// decoded as readers decode it, whose hash must be the one the row
+    /// names.
     fn canonical_block(&self) -> CanonicalCheckpointBlock {
-        let (Some(canonical_hash), Some(canonical_block_time)) =
-            (self.canonical_hash.as_deref(), self.canonical_block_time)
-        else {
-            return CanonicalCheckpointBlock::Unusable(
-                "no canonical block header is stored at the checkpoint's height".to_owned(),
-            );
+        let canonical = match (
+            self.predecessor_hash.as_deref(),
+            self.predecessor_time,
+            self.header_bytes.as_deref(),
+        ) {
+            (Some(hash), Some(block_time), _) => slice_to_array32(
+                hash,
+                ArtifactFamily::BlockHeader,
+                "store_metadata.history_predecessor_hash",
+            )
+            .map(|hash| (BlockHash::from_bytes(hash), block_time)),
+            (_, _, Some(header_bytes)) => match decode_block_header_bytes(header_bytes) {
+                Ok(header) if header.height == self.height => {
+                    Ok((header.block_hash, header.block_time))
+                }
+                Ok(header) => {
+                    return CanonicalCheckpointBlock::Unusable(format!(
+                        "the canonical block header at the checkpoint's height records height {}",
+                        header.height.value()
+                    ));
+                }
+                Err(error) => {
+                    return CanonicalCheckpointBlock::Unusable(format!(
+                        "the canonical block header at the checkpoint's height does not decode: {error}"
+                    ));
+                }
+            },
+            _ => {
+                return CanonicalCheckpointBlock::Unusable(
+                    "no canonical block header is stored at the checkpoint's height".to_owned(),
+                );
+            }
         };
-        let canonical_hash = slice_to_array32(
-            canonical_hash,
-            ArtifactFamily::BlockHeader,
-            "block_header.block_hash",
-        )
-        .map(BlockHash::from_bytes);
         let row_hash = slice_to_array32(
             &self.block_hash,
             ArtifactFamily::TreeState,
             "tree_state_checkpoint.block_hash",
         )
         .map(BlockHash::from_bytes);
-        match (row_hash, canonical_hash) {
-            (Ok(row_hash), Ok(canonical_hash)) if row_hash == canonical_hash => {
-                CanonicalCheckpointBlock::BlockTime(canonical_block_time)
+        match (row_hash, canonical) {
+            (Ok(row_hash), Ok((canonical_hash, block_time))) if row_hash == canonical_hash => {
+                CanonicalCheckpointBlock::BlockTime(block_time)
             }
             (Ok(_), Ok(_)) => CanonicalCheckpointBlock::Unusable(
                 "the checkpoint names another block than the canonical block at its height"

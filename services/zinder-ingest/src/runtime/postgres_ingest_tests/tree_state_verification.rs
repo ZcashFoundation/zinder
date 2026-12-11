@@ -56,6 +56,38 @@ async fn postgres_ingest_verifies_every_settled_checkpoint_of_an_intact_store() 
     store.drop_schema().await
 }
 
+/// The pass checks a row against the stored header readers serve, so damage
+/// confined to the header's encoded bytes is damage at that row.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_pass_reports_damage_confined_to_the_stored_header_bytes() -> eyre::Result<()> {
+    let store = VerifiedStore::publish("verify_header_bytes").await?;
+    // The block time ends at byte 139 of the encoded header, after the
+    // height and four 32-byte fields.
+    store
+        .flip_low_bit("block_header", "header_bytes", 139, DAMAGED_HEIGHT)
+        .await?;
+    let gate = following_tip_gate();
+    let store_damage = CanonicalStoreDamageSignal::default();
+
+    store.run_pass(&gate, &store_damage).await?;
+
+    let damage = CanonicalStoreDamage {
+        site: CanonicalStoreDamageSite::Row(BlockHeight::new(DAMAGED_HEIGHT)),
+        pool: None,
+    };
+    eyre::ensure!(
+        store_damage.current() == Some(damage),
+        "the pass must report the row whose header bytes are damaged, got {:?}",
+        store_damage.current()
+    );
+    eyre::ensure!(
+        store.reader_damage().await? == Some(damage),
+        "readers must refuse traffic over damaged header bytes"
+    );
+    store.drop_schema().await
+}
+
 /// A damaged row parks ingest readiness, and the record the pass leaves
 /// makes every reader refuse traffic. A later pass finds the restored row
 /// intact and clears the record.
@@ -322,6 +354,20 @@ impl VerifiedStore {
 
     /// Flips the first byte of the first stored root at `height`, Sapling's.
     async fn flip_first_root_byte(&self, height: u32) -> eyre::Result<()> {
+        // Byte 0 flags the Sapling frontier present, and its root follows.
+        self.flip_low_bit("tree_state_checkpoint", "frontiers_bytes", 1, height)
+            .await
+    }
+
+    /// Flips the low bit of byte `index` of `column` in the `table` row at
+    /// `height`.
+    async fn flip_low_bit(
+        &self,
+        table: &str,
+        column: &str,
+        index: i32,
+        height: u32,
+    ) -> eyre::Result<()> {
         let schema = &self.config.pool.schema_name;
         let (client, connection) = tokio_postgres::connect(
             self.config.pool.database_url.expose_secret(),
@@ -329,19 +375,18 @@ impl VerifiedStore {
         )
         .await?;
         let driver = tokio::spawn(connection);
-        // Byte 0 flags the Sapling frontier present, and its root follows.
         let updated = client
             .execute(
                 &format!(
-                    "UPDATE {schema}.tree_state_checkpoint
-                     SET frontiers_bytes = set_byte(frontiers_bytes, 1, get_byte(frontiers_bytes, 1) # 1)
+                    "UPDATE {schema}.{table}
+                     SET {column} = set_byte({column}, {index}, get_byte({column}, {index}) # 1)
                      WHERE height = $1"
                 ),
                 &[&i64::from(height)],
             )
             .await;
         driver.abort();
-        eyre::ensure!(updated? == 1, "no checkpoint is stored at {height}");
+        eyre::ensure!(updated? == 1, "no {table} row is stored at {height}");
         Ok(())
     }
 
