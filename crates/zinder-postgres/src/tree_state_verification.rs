@@ -538,6 +538,14 @@ impl ObservedVerification {
                 damage: self.damage.or(observed.damage),
                 ..self
             },
+            // An older record that names damage the newest one does not shows
+            // that the newest record is at or after a repair.
+            std::cmp::Ordering::Less if observed.damage.is_some() && self.damage.is_none() => {
+                Self {
+                    repaired_revision: self.repaired_revision.max(self.revision),
+                    ..self
+                }
+            }
             std::cmp::Ordering::Less => self,
         }
     }
@@ -738,7 +746,6 @@ mod tests {
         assert_eq!(ObservedVerification::default().newer(damaged), damaged);
 
         // A lagging endpoint at an older damaged revision still refuses.
-        assert_eq!(newer.newer(damaged), newer);
         assert_eq!(newer.damage_with(damaged), damaged.damage);
         // A readable copy at the same revision cannot clear damage.
         let same_revision_clean = ObservedVerification {
@@ -759,6 +766,15 @@ mod tests {
             Some(CanonicalStoreDamage::UNKNOWN)
         );
         assert_eq!(repaired.damage_with(damaged), damaged.damage);
+
+        // A reader that first sees the repaired record and then an older
+        // damaged one learns of the repair, and refuses a pre-detection copy.
+        let learned = newer.newer(damaged);
+        assert_eq!(learned.repaired_revision, 3);
+        assert_eq!(
+            learned.damage_with(older),
+            Some(CanonicalStoreDamage::UNKNOWN)
+        );
     }
 
     /// Only a missing row reads as a store never found damaged.
