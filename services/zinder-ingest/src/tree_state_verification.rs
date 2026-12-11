@@ -297,19 +297,33 @@ pub(crate) async fn run_postgres_tree_state_verification(
         log_disabled(None);
         return;
     }
+    // Cancellation drops whatever database call is in flight, so shutdown
+    // never waits on one. A dropped transaction discards its connection; a
+    // record write cut off at its commit may or may not have landed, and the
+    // next start reads whichever record the store holds.
+    cancel
+        .run_until_cancelled(run_postgres_pass(verifier, settings, &cancel))
+        .await;
+}
+
+async fn run_postgres_pass(
+    verifier: PostgresTreeStateVerifier,
+    settings: PassSettings,
+    cancel: &CancellationToken,
+) {
     let recorded = loop {
         match verifier.recorded().await {
             Ok(recorded) => break RecordedProgress::from(recorded),
             Err(error) => {
                 log_retry(&error.to_string());
-                if sleep_or_cancel(RETRY_INTERVAL, &cancel).await {
+                if sleep_or_cancel(RETRY_INTERVAL, cancel).await {
                     return;
                 }
             }
         }
     };
     VerificationPass::resume(verifier, recorded, settings)
-        .run(&cancel)
+        .run(cancel)
         .await;
 }
 

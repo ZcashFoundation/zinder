@@ -549,6 +549,9 @@ where it records:
 - It reads through one database connection of its own, one bounded range
   query per step, joined to the canonical block header of each row. Each row
   must also name the canonical block's hash at its height.
+- Every read and record write runs under the pool's statement timeout and a
+  client deadline just past it, so a connection that stops answering fails
+  the call, which the pass retries. Shutdown abandons a call in flight.
 - A step that PostgreSQL refuses with a data-corruption error, SQLSTATE
   `XX001` or `XX002`, is damage at the step's first height.
 - It records its progress and damage in the `tree_state_verification` table

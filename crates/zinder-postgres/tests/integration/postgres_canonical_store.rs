@@ -43,6 +43,7 @@ mod fee_commit_proxy;
 mod memory_seal_parity;
 mod mempool_membership;
 mod replica_admission;
+mod stalled_tree_state_verification;
 mod tree_state_replay;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];

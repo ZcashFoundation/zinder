@@ -35,6 +35,14 @@ use crate::{
 /// checksum or structure checks.
 const CORRUPTION_SQLSTATES: [&str; 2] = ["XX001", "XX002"];
 
+const PAGE_OPERATION: &str = "reading tree-state checkpoints for verification";
+const ROW_OPERATION: &str = "reading one tree-state checkpoint for verification";
+const RECORD_OPERATION: &str = "recording tree-state verification progress";
+
+/// Time past the statement timeout a record write waits for the server to
+/// report its own timeout before the client gives up on the connection.
+const RECORD_RESPONSE_GRACE: Duration = Duration::from_secs(1);
+
 const DAMAGE_SITE_ROW: &str = "row";
 const DAMAGE_SITE_AT_OR_ABOVE: &str = "at_or_above";
 const DAMAGE_SITE_UNKNOWN: &str = "unknown";
@@ -113,13 +121,20 @@ impl PostgresTreeStateVerifier {
             "{} AND c.height >= $1 AND c.height <= m.settled_tip_height ORDER BY c.height LIMIT $2",
             checkpoint_rows_sql(schema)
         );
+        let from_height = i64::from(from.value());
+        // A read transaction applies the statement timeout and a client read
+        // deadline, so a blocked read cannot hold the pass or shutdown.
         let rows = match self
             .pool
-            .query_typed(
-                "reading tree-state checkpoints for verification",
-                &sql,
-                &[(&i64::from(from.value()), Type::INT8), (&limit, Type::INT8)],
-            )
+            .with_read_transaction(PAGE_OPERATION, move |txn| {
+                Box::pin(async move {
+                    let rows = txn
+                        .query_typed(&sql, &[(&from_height, Type::INT8), (&limit, Type::INT8)])
+                        .await
+                        .map_err(|err| PostgresStoreError::sql(PAGE_OPERATION, &err))?;
+                    Ok((txn, rows))
+                })
+            })
             .await
         {
             Ok(rows) => rows,
@@ -160,13 +175,18 @@ impl PostgresTreeStateVerifier {
             "{} AND c.height = $1",
             checkpoint_rows_sql(self.pool.schema_name())
         );
+        let row_height = i64::from(height.value());
         let row = match self
             .pool
-            .query_typed_opt(
-                "reading one tree-state checkpoint for verification",
-                &sql,
-                &[(&i64::from(height.value()), Type::INT8)],
-            )
+            .with_read_transaction(ROW_OPERATION, move |txn| {
+                Box::pin(async move {
+                    let row = txn
+                        .query_typed_opt(&sql, &[(&row_height, Type::INT8)])
+                        .await
+                        .map_err(|err| PostgresStoreError::sql(ROW_OPERATION, &err))?;
+                    Ok((txn, row))
+                })
+            })
             .await
         {
             Ok(Some(row)) => CheckpointRow::decode(&row)?,
@@ -236,8 +256,13 @@ impl PostgresTreeStateVerifier {
         let pool_name = damage
             .and_then(|damage| damage.pool)
             .map(ShieldedProtocol::rpc_pool_name);
-        self.pool
-            .with_write_transaction("recording tree-state verification progress", move |txn| {
+        let write_deadline = self
+            .pool
+            .statement_timeout()
+            .saturating_add(RECORD_RESPONSE_GRACE);
+        let write = self
+            .pool
+            .with_write_transaction(RECORD_OPERATION, move |txn| {
                 Box::pin(async move {
                     verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
                     txn.execute_typed(
@@ -263,13 +288,17 @@ impl PostgresTreeStateVerifier {
                         ],
                     )
                     .await
-                    .map_err(|err| {
-                        PostgresStoreError::sql("recording tree-state verification progress", &err)
-                    })?;
+                    .map_err(|err| PostgresStoreError::sql(RECORD_OPERATION, &err))?;
                     Ok((txn, ()))
                 })
-            })
+            });
+        // A connection that stops answering fails the write instead of
+        // holding the pass, and the shutdown that waits for it.
+        tokio::time::timeout(write_deadline, write)
             .await
+            .map_err(|_| PostgresStoreError::WriteDeadlineElapsed {
+                operation: RECORD_OPERATION,
+            })?
     }
 }
 
