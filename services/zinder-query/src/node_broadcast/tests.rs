@@ -409,6 +409,32 @@ async fn concurrent_callers_share_the_node_error_of_one_schedule_check() -> Resu
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn expired_schedule_discovery_cannot_admit_the_node() -> Result<()> {
+    let (_store, target) = target()?;
+    let gate = Arc::new(Notify::new());
+    let node = CountingNode {
+        schedule_gate: Some(Arc::clone(&gate)),
+        ..CountingNode::new(sample_regtest_upgrade_activations())
+    };
+    let verification = LightWalletNodeVerification::default();
+    let delayed_discovery = async {
+        yield_until(|| node.counts().0 == 1).await?;
+        tokio::time::advance(super::STALE_VERIFICATION_GRACE).await;
+        gate.notify_one();
+        Ok::<_, eyre::Report>(())
+    };
+    let (verified, advanced) = tokio::join!(verification.verify(&node, &target), delayed_discovery);
+    advanced?;
+    assert!(matches!(verified, Err(SourceError::NodeUnavailable { .. })));
+    assert!(verification.schedule.load().is_none());
+    assert_eq!(node.counts(), (1, 1, 0));
+    gate.notify_one();
+    verification.verify(&node, &target).await?;
+    assert_eq!(node.counts(), (2, 2, 1));
+    Ok(())
+}
+
 /// Requests and the served node identity keep reading the kept check while
 /// the background check runs, so neither waits on the node nor flickers.
 #[tokio::test(start_paused = true)]

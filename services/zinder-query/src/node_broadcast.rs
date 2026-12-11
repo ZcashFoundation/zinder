@@ -1407,11 +1407,22 @@ impl ScheduleCheck {
         self.started_at.elapsed() < STALE_VERIFICATION_GRACE
     }
 
+    fn ensure_live(&self) -> Result<(), SourceError> {
+        if self.is_live() {
+            Ok(())
+        } else {
+            Err(SourceError::NodeUnavailable {
+                reason: "node schedule verification expired".to_owned(),
+            })
+        }
+    }
+
     fn answers(&self, basis: VerificationBasis) -> bool {
         self.basis == basis && self.is_live()
     }
 
     fn answer(&self, target: &VerificationTarget) -> Result<(), SourceError> {
+        self.ensure_live()?;
         match &self.evidence {
             ScheduleEvidence::Listed(node_activations) if target.agrees_with(node_activations) => {
                 Ok(())
@@ -1527,6 +1538,7 @@ impl LightWalletNodeVerification {
                     evidence,
                     started_at,
                 });
+                check.ensure_live()?;
                 kept.store(Some(Arc::clone(&check)));
                 Ok(check)
             })
