@@ -1,5 +1,5 @@
 kind: changed
-body: On RocksDB storage, the Light Wallet profile answers `GetLatestTreeState` from a tree state it reads once per chain epoch instead of reading storage on every call, which brings its latency in line with the Wallet profile.
+body: On RocksDB storage, the Light Wallet profile answers `GetLatestTreeState` from a tree state it reads once per chain epoch, instead of reading and decoding it from storage on every call.
 time: 2026-12-11T17:13:21Z
 custom:
     Bump: patch
