@@ -1,0 +1,7 @@
+kind: added
+body: 'Query and compatibility readers log a `forwarded_read_refused` warning when forwarded reads are refused for want of a slot: at most one every 30 seconds for each kind and reason, and once at shutdown, with the refusal count and the configuration key that bounds it, such as `compat.forwarded_history_stream_max_waiters` or `query.forwarded_read_waiters_per_slot`. A server without a metrics scraper now shows these refusals in its log.'
+time: 2026-12-11T16:44:19.028930353Z
+custom:
+    Bump: patch
+    PR: "1085"
+    Upgrade: compatible

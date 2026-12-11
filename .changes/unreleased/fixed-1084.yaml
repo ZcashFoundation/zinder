@@ -1,0 +1,7 @@
+kind: fixed
+body: Public gRPC listeners no longer refuse or evict small requests when many clients send at once. A unary or server-streaming request whose message is 16 KiB or smaller now takes none of the 32 receive slots, and instead charges its decode memory to a 32 MiB budget shared by the process, so wallets opening more than 32 calls together, such as a burst of `GetTreeState` reads, no longer get `UNAVAILABLE`. Requests the budget cannot cover, and larger or compressed messages, take a slot as before. Every request still has to arrive within 20 seconds. The new `zinder_grpc_request_receive_slot_free_bytes_held` gauge reports the budget in use, and on the `request` pool, `zinder_grpc_request_receive_slots_held_at_admission` and `zinder_grpc_request_receive_slot_hold_duration_seconds` now count only requests that take a slot.
+time: 2026-12-11T16:42:40.983423037Z
+custom:
+    Bump: minor
+    PR: "1084"
+    Upgrade: compatible

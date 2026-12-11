@@ -1,0 +1,7 @@
+kind: changed
+body: On the `wallet` and `explorer` presets, `zinder serve` starts `zinder-query` and wallet-mode compatibility once the wallet store is READY instead of once the projector reports ready, so a restart opens the readers while the canonical writer reopens its store. A reader that starts behind the writer or the projector now waits for them, logging `wallet_serving_pair_publisher_bootstrap_waiting`, instead of exiting after `storage.initial_catchup_timeout_ms`, which now bounds each startup convergence round. The projector and the readers also wait for a restarted canonical writer to raise a larger `reorg_window_blocks` instead of exiting, and a termination signal stops a reader that is still waiting.
+time: 2026-12-11T18:00:00.000000000Z
+custom:
+    Bump: minor
+    PR: "1083"
+    Upgrade: compatible
