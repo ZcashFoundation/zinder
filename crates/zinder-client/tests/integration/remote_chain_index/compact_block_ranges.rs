@@ -184,8 +184,12 @@ enum CallFailure {
     DropsBeforeHeader,
     /// Drops the call after its header, before the first block.
     DropsAfterHeader,
-    /// Sends a header for the pinned epoch with another settled tip.
-    OtherSettledTip,
+    /// Sends a header for the pinned epoch with the settled tip at this
+    /// height, as a reader with another reorg window reports it.
+    ReportsSettledTip(u32),
+    /// Sends a header for the pinned epoch with another block at the settled
+    /// tip's height.
+    ContradictsSettledTip,
     /// Sends a matching header, a block from another fork at the call's
     /// first height, and then that height again.
     RepeatsWrongForkBlock,
@@ -251,6 +255,30 @@ impl RangeEndpoint {
 
 fn chain_view(chain: &TestChain, epoch: u64) -> wallet::ChainView {
     chain_view_reporting(chain, epoch, chain.tips(epoch))
+}
+
+/// Header of `epoch` reporting a settled tip at `settled`, with another
+/// block there when `contradicts`.
+fn settled_tip_view(
+    chain: &TestChain,
+    epoch: u64,
+    settled: u32,
+    contradicts: bool,
+) -> wallet::ChainView {
+    let tips = TestTips {
+        settled,
+        ..chain.tips(epoch)
+    };
+    let mut header = chain_view_reporting(chain, epoch, tips);
+    if contradicts
+        && let Some(settled_tip) = header
+            .chain_epoch
+            .as_mut()
+            .and_then(|chain_epoch| chain_epoch.settled_tip.as_mut())
+    {
+        settled_tip.hash = "ee".repeat(32);
+    }
+    header
 }
 
 fn chain_view_reporting(chain: &TestChain, epoch: u64, tips: TestTips) -> wallet::ChainView {
@@ -519,14 +547,12 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
                 let dropped = vec![Err(Status::unavailable("connection reset by peer"))];
                 return ready(Ok(Response::new(futures_util::stream::iter(dropped))));
             }
-            Some(CallFailure::OtherSettledTip) => chain_view_reporting(
-                &self.chain,
-                epoch,
-                TestTips {
-                    settled: SETTLED_TIP - 1,
-                    ..self.chain.tips(epoch)
-                },
-            ),
+            Some(CallFailure::ReportsSettledTip(settled)) => {
+                settled_tip_view(&self.chain, epoch, settled, false)
+            }
+            Some(CallFailure::ContradictsSettledTip) => {
+                settled_tip_view(&self.chain, epoch, SETTLED_TIP, true)
+            }
             Some(CallFailure::RepeatsWrongForkBlock) => {
                 let block = wrong_fork_chunk(&self.chain, epoch, start);
                 return ready(Ok(Response::new(
@@ -1420,6 +1446,53 @@ async fn compact_block_sync_stops_after_repeated_interruptions_without_progress(
     Ok(())
 }
 
+/// A same-tip replica may report another settled tip.
+///
+/// A reader with another reorg window reports another settled tip for the
+/// pinned visible tip. The sync accepts its header and saves the lower of
+/// that settled tip and the opening epoch's in each checkpoint.
+#[tokio::test]
+async fn compact_block_sync_keeps_the_lowest_settled_tip_across_same_tip_replicas() -> Result<()> {
+    let last_good = 13;
+    for (reported, expected) in [
+        (SETTLED_TIP - 5, SETTLED_TIP - 5),
+        (SETTLED_TIP + 5, SETTLED_TIP),
+    ] {
+        let chain = TestChain {
+            retire_after: Some(last_good),
+            ..TestChain::default()
+        };
+        let (index, mut requests) = RangeEndpoint::spawn_with_chain(
+            true,
+            Some((last_good + 1, CallFailure::ReportsSettledTip(reported))),
+            chain.clone(),
+        )
+        .await?;
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
+        let delivered: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
+        assert_eq!(delivered.len(), usize::try_from(RANGE_END)?);
+        for synced in &delivered {
+            let settled = if synced.block.height().value() <= last_good {
+                SETTLED_TIP
+            } else {
+                expected
+            };
+            assert_eq!(
+                synced.checkpoint.settled_tip,
+                chain.block_id(settled, EPOCH_ID)?
+            );
+        }
+        assert_eq!(
+            recorded(&mut requests),
+            [
+                (1, RANGE_END, Some(EPOCH_ID)),
+                (last_good + 1, RANGE_END, Some(EPOCH_ID + 1))
+            ]
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn compact_block_sync_keeps_verified_progress_when_the_next_wide_call_is_invalid()
 -> Result<()> {
@@ -1430,7 +1503,7 @@ async fn compact_block_sync_keeps_verified_progress_when_the_next_wide_call_is_i
     };
     let (index, mut requests) = RangeEndpoint::spawn_with_chain(
         true,
-        Some((last_good + 1, CallFailure::OtherSettledTip)),
+        Some((last_good + 1, CallFailure::ContradictsSettledTip)),
         chain.clone(),
     )
     .await?;

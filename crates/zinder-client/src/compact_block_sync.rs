@@ -8,10 +8,7 @@ use zinder_core::{
 use crate::{
     Capability, ChainIndex, CompactBlockSyncCheckpoint, CompactRangeQuery, IndexStream,
     IndexerError, RemoteChainIndex, RetryPolicy,
-    remote::{
-        AdmittedChannel, CompactRangeFailure, CompactRangeStream, compact_range_needs_wide,
-        settled_tip_error,
-    },
+    remote::{AdmittedChannel, CompactRangeFailure, CompactRangeStream, compact_range_needs_wide},
     retry::ReadBackoff,
 };
 
@@ -150,7 +147,7 @@ struct PinnedCompactRange {
 
 struct ActiveCompactCall {
     opened_from: Option<CompactBlockSyncCheckpoint>,
-    blocks: CompactRangeStream<CompactBlockArtifact>,
+    blocks: CompactRangeStream<(BlockId, CompactBlockArtifact)>,
 }
 
 /// Additional refreshes permitted without delivering another block.
@@ -218,7 +215,7 @@ impl CompactBlockSync {
                 return Ok(None);
             };
             let next = active.blocks.next().await.transpose().and_then(|block| {
-                if let Some(block) = &block
+                if let Some((_, block)) = &block
                     && self
                         .checkpoint
                         .is_some_and(|saved| block.previous_block_hash() != saved.block.hash)
@@ -231,15 +228,19 @@ impl CompactBlockSync {
                 }
                 Ok(block)
             });
-            let Some(block) = next.map_err(|failure| {
+            let Some((header_settled_tip, block)) = next.map_err(|failure| {
                 failure.map_error(|error| call_error(error, pin, active.opened_from))
             })?
             else {
                 self.active = None;
                 continue;
             };
-            let checkpoint =
-                Self::delivered_checkpoint(self.range.start, self.checkpoint, &block, epoch);
+            let checkpoint = Self::delivered_checkpoint(
+                self.range.start,
+                self.checkpoint,
+                &block,
+                lowest_settled_tip(settled_tip(epoch), header_settled_tip),
+            );
             self.checkpoint = Some(checkpoint);
             return Ok(Some(SyncedCompactBlock {
                 block,
@@ -253,7 +254,7 @@ impl CompactBlockSync {
         first: BlockHeight,
         saved: Option<CompactBlockSyncCheckpoint>,
         block: &CompactBlockArtifact,
-        epoch: ChainEpoch,
+        settled_tip: BlockId,
     ) -> CompactBlockSyncCheckpoint {
         let previous_block = block
             .height()
@@ -268,7 +269,7 @@ impl CompactBlockSync {
         CompactBlockSyncCheckpoint {
             range_start: first,
             block: BlockId::new(block.height(), block.block_hash()),
-            settled_tip: settled_tip(epoch),
+            settled_tip,
             previous_block,
             range_parent,
         }
@@ -458,6 +459,19 @@ const fn settled_tip(epoch: ChainEpoch) -> BlockId {
     BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash)
 }
 
+/// Returns the lower of two settled tips of one pinned range.
+///
+/// Readers with different `reorg_window_blocks` report different settled
+/// tips for the same visible tip. A range read across them keeps the lowest
+/// one, so it never treats a block as settled that one of them may replace.
+fn lowest_settled_tip(opening: BlockId, reported: BlockId) -> BlockId {
+    if reported.height < opening.height {
+        reported
+    } else {
+        opening
+    }
+}
+
 fn next_height(
     first: BlockHeight,
     checkpoint: Option<CompactBlockSyncCheckpoint>,
@@ -470,12 +484,7 @@ fn call_error(
     pin: &PinnedCompactRange,
     opened_from: Option<CompactBlockSyncCheckpoint>,
 ) -> IndexerError {
-    let cutoff = settled_tip(pin.epoch);
-    let error = if error.compact_range_settled_tip().is_some() {
-        settled_tip_error(error, cutoff)
-    } else {
-        error
-    };
+    let error = error.with_lowest_compact_range_settled_tip(settled_tip(pin.epoch));
     if error.breaks_stream_contract()
         || (matches!(error, IndexerError::CompactRangeInterrupted { .. })
             && error.compact_range_settled_tip().is_none())

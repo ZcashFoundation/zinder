@@ -690,20 +690,27 @@ impl RemoteChainIndex {
             .compact_block_range_call_with_retry_hint(query, None, admitted, required_capabilities)
             .await
             .map_err(|failure| failure.error)?;
-        Ok(Box::pin(
-            blocks.map(|block| block.map_err(|failure| failure.error)),
-        ))
+        Ok(Box::pin(blocks.map(|block| {
+            block
+                .map(|(_, block)| block)
+                .map_err(|failure| failure.error)
+        })))
     }
 
-    /// Opens one `CompactBlocksInRange` call for `query` whose header must
-    /// report `settled_tip`, when given.
+    /// Opens one `CompactBlocksInRange` call for `query`, yielding each block
+    /// with the settled tip its call's header reports.
+    ///
+    /// With `settled_tip`, a header that reports another block at that height
+    /// is malformed: both settled tips are ancestors of the pinned visible
+    /// tip. A header at another height comes from a reader with another
+    /// reorg window and is accepted.
     pub(super) async fn compact_block_range_call_with_retry_hint(
         &self,
         query: CompactRangeQuery,
         settled_tip: Option<BlockId>,
         admitted: Option<&AdmittedChannel>,
         required_capabilities: &[Capability],
-    ) -> Result<CompactRangeStream<CompactBlockArtifact>, CompactRangeFailure> {
+    ) -> Result<CompactRangeStream<(BlockId, CompactBlockArtifact)>, CompactRangeFailure> {
         let pinned_admission = if query.at_epoch.is_some() {
             let required = pinned_capabilities(required_capabilities, true);
             let admitted = match admitted {
@@ -766,7 +773,7 @@ impl RemoteChainIndex {
                 BlockHeightRange::inclusive(query.start_height, query.end_height),
             )
             .with_settled_tip(settled_tip),
-            CompactBlockRangeStreamState::accept,
+            CompactBlockRangeStreamState::accept_with_settled_tip,
         ))
     }
 
@@ -2705,7 +2712,7 @@ pub(super) fn compact_range_needs_wide(start: BlockHeight, end: BlockHeight) -> 
 struct CompactBlockRangeStreamState {
     expected_network: Network,
     expected_pin: Option<ChainEpochPin>,
-    /// Settled tip a header must report when opening from a known pin.
+    /// Settled tip of the pinned range, which a header must not contradict.
     expected_settled_tip: Option<BlockId>,
     block_range: BlockHeightRange,
     chain_epoch: Option<ChainEpoch>,
@@ -2728,7 +2735,8 @@ impl CompactBlockRangeStreamState {
         }
     }
 
-    /// Requires the header to report `settled_tip`, when given.
+    /// Rejects a header that reports another block at `settled_tip`'s
+    /// height, when given.
     const fn with_settled_tip(mut self, settled_tip: Option<BlockId>) -> Self {
         self.expected_settled_tip = settled_tip;
         self
@@ -2753,6 +2761,20 @@ impl CompactBlockRangeStreamState {
                 Ok(Some(artifact))
             }
         }
+    }
+
+    /// Decodes one chunk, pairing a block with its header's settled tip.
+    fn accept_with_settled_tip(
+        &mut self,
+        chunk: wallet::CompactBlocksInRangeChunk,
+    ) -> Result<Option<(BlockId, CompactBlockArtifact)>, IndexerError> {
+        let Some(block) = self.accept(chunk)? else {
+            return Ok(None);
+        };
+        let chain_epoch = self.require_header()?;
+        let settled_tip =
+            BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash);
+        Ok(Some((settled_tip, block)))
     }
 
     fn accept_nullifiers(
@@ -2792,11 +2814,11 @@ impl CompactBlockRangeStreamState {
         let reported = BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash);
         if self
             .expected_settled_tip
-            .is_some_and(|expected| expected != reported)
+            .is_some_and(|expected| expected.height == reported.height && expected != reported)
         {
             return Err(IndexerError::malformed(
                 "chain_view.chain_epoch.settled_tip",
-                "the call reported a settled tip other than the pinned range's",
+                "the call reported another block at the pinned range's settled tip height",
             ));
         }
         self.chain_epoch = Some(chain_epoch);
@@ -4044,6 +4066,38 @@ mod tests {
             network: Network::ZcashRegtest,
         })
         .expect("connect_lazy never errors for a syntactically valid URI")
+    }
+
+    #[test]
+    fn interrupted_ranges_keep_the_lowest_settled_tip_of_the_pinned_range() {
+        let block = |height: u32, byte: u8| {
+            BlockId::new(BlockHeight::new(height), BlockHash::from_bytes([byte; 32]))
+        };
+        let interrupted = |settled_tip: BlockId| IndexerError::CompactRangeInterrupted {
+            settled_tip,
+            cause: Box::new(IndexerError::ServiceUnavailable {
+                reason: "connection reset".to_owned(),
+            }),
+        };
+        let opening = block(90, 1);
+
+        let higher = interrupted(block(95, 2)).with_lowest_compact_range_settled_tip(opening);
+        assert_eq!(higher.compact_range_settled_tip(), Some(opening));
+        let lower = IndexerError::CompactRangeEpochUnavailable {
+            settled_tip: block(85, 3),
+        }
+        .with_lowest_compact_range_settled_tip(opening);
+        assert_eq!(lower.compact_range_settled_tip(), Some(block(85, 3)));
+        assert!(matches!(
+            interrupted(block(90, 4)).with_lowest_compact_range_settled_tip(opening),
+            IndexerError::MalformedResponse {
+                field: "error_info.metadata.settled_tip",
+                ..
+            }
+        ));
+        let unrelated =
+            IndexerError::ChainEpochPinUnavailable.with_lowest_compact_range_settled_tip(opening);
+        assert!(matches!(unrelated, IndexerError::ChainEpochPinUnavailable));
     }
 
     fn current_client_ptr(index: &RemoteChainIndex) -> usize {

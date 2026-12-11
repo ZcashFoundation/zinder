@@ -61,7 +61,10 @@ pub struct CompactBlockSyncCheckpoint {
     pub range_start: BlockHeight,
     /// Last compact block applied by the wallet.
     pub block: BlockId,
-    /// Settlement cutoff of the opening epoch. It can include unread heights.
+    /// Settlement cutoff of the range: the lower of the opening epoch's
+    /// settled tip and the one the answering call's header reported, which
+    /// differ when same-tip readers use different `reorg_window_blocks`. It
+    /// can include unread heights.
     pub settled_tip: BlockId,
     /// Identity of the applied block's parent, when known. The SDK can verify
     /// it as a nearby rewind point.
@@ -399,6 +402,30 @@ pub struct ChainSnapshot<H> {
     chain_epoch: ChainEpoch,
 }
 
+/// Range stream that reports at most the snapshot's settled tip as its
+/// settlement cutoff, even when a same-tip reader with a smaller reorg
+/// window answered it.
+struct SettlementCeiling<T> {
+    blocks: IndexStream<T>,
+    ceiling: BlockId,
+}
+
+impl<T> Stream for SettlementCeiling<T> {
+    type Item = Result<T, IndexerError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let ceiling = self.ceiling;
+        self.blocks.as_mut().poll_next(cx).map(|block| {
+            block.map(|block| {
+                block.map_err(|error| error.with_lowest_compact_range_settled_tip(ceiling))
+            })
+        })
+    }
+}
+
 /// Owned, cloneable chain view pinned to one [`ChainEpoch`].
 ///
 /// This is [`ChainSnapshot`] over an [`Arc`], for consumer APIs that must
@@ -487,9 +514,10 @@ where
     /// On an endpoint that serves wide
     /// ranges, one call covers a whole first sync and keeps reading after
     /// the snapshot's epoch leaves retention. The snapshot's
-    /// [`ChainEpoch::settled_tip_height`] is the range's settlement cutoff
-    /// when the stream ends early, including on a dropped connection. Stream
-    /// errors follow [`ChainIndex::compact_blocks_in_range`].
+    /// [`ChainEpoch::settled_tip_height`], or a lower settled tip that the
+    /// answering reader reported, is the range's settlement cutoff when the
+    /// stream ends early, including on a dropped connection. Stream errors
+    /// follow [`ChainIndex::compact_blocks_in_range`].
     ///
     /// # Examples
     ///
@@ -511,9 +539,17 @@ where
         &self,
         block_range: BlockHeightRange,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        self.index()
+        let blocks = self
+            .index()
             .compact_blocks_in_range(block_range, Some(self.chain_epoch.pin()))
-            .await
+            .await?;
+        Ok(Box::pin(SettlementCeiling {
+            blocks,
+            ceiling: BlockId::new(
+                self.chain_epoch.settled_tip_height,
+                self.chain_epoch.settled_tip_hash,
+            ),
+        }))
     }
 
     /// Requests one retained full block from the captured canonical epoch.
