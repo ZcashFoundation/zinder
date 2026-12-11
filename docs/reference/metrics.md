@@ -182,8 +182,10 @@ To compare the stages:
   with `event_received`, or `projector_applied` with a wallet-serving
   `reader_published`. The difference is roughly the time spent between them.
 - Do not subtract one path's stage from another's.
-- Adding `writer_commit` to a later stage approximates the whole delay from the
-  poll, counting the pre-commit checks twice.
+- Do not add `writer_commit` to a later stage as the whole delay from the
+  poll. Both cover the time from the `created_at` stamp until the commit
+  returns, including the pre-commit checks and the durable commit itself, so
+  the sum overstates the delay, most when storage is slow.
 - Tell the compatibility and query `reader_published` series apart by scrape
   target.
 
