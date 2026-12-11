@@ -358,11 +358,15 @@ where
             if !self.inner.verifications.is_verified(position) {
                 continue;
             }
+            let started_at = Instant::now();
             let outcome = zinder_runtime::trace_node_rpc(
                 source.broadcast_transaction(raw_transaction.clone()),
             )
             .await;
             record_attempt(position, &outcome);
+            if let Err(error) = &outcome {
+                log_endpoint_failure(position, started_at.elapsed(), error);
+            }
             match outcome {
                 Ok(TransactionBroadcastOutcome::Rejected(rejected))
                     if rejected.kind == BroadcastRejectionReason::BadConsensusBranch =>
@@ -558,6 +562,20 @@ impl BroadcastAttempt {
             .map(TransactionBroadcastOutcome::Rejected)
             .ok_or_else(no_verified_endpoint)
     }
+}
+
+/// The wallet sees only the gRPC code of a failed broadcast, so this event is
+/// the only record of the node's reason.
+fn log_endpoint_failure(position: usize, elapsed: Duration, error: &SourceError) {
+    tracing::warn!(
+        target: "zinder::wallet_serving",
+        event = "broadcast_endpoint_failed",
+        position,
+        failure_class = error.upstream_classification().label(),
+        elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        error = %error,
+        "a node endpoint did not answer a transaction broadcast"
+    );
 }
 
 fn no_verified_endpoint() -> SourceError {
