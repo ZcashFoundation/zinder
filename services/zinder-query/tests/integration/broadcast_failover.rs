@@ -358,12 +358,14 @@ async fn broadcast_logs_why_each_endpoint_failed() -> eyre::Result<()> {
         .collect();
     assert_eq!(failures.len(), 1, "one endpoint failed: {failures:?}");
     assert!(
-        failures.iter().all(|event| event.field("position") == Some("0")
-            && event.field("stage") == Some("send")
-            && event.field("failure_class") == Some("node_unreachable")
-            && event
-                .field("error")
-                .is_some_and(|error| error.contains("connection closed before message completed"))),
+        failures
+            .iter()
+            .all(|event| event.field("position") == Some("0")
+                && event.field("stage") == Some("send")
+                && event.field("failure_class") == Some("node_unreachable")
+                && event.field("error").is_some_and(
+                    |error| error.contains("connection closed before message completed")
+                )),
         "the failure names its endpoint, stage, class, and reason: {failures:?}"
     );
     Ok(())

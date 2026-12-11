@@ -1348,11 +1348,13 @@ async fn check_publication_during_tip_lookup(
     );
     assert!(node.requests_for("sendrawtransaction")?.is_empty());
     assert!(
-        capture.any(|event| event.field("event") == Some("broadcast_endpoint_failed")
-            && event.field("stage") == Some("verification")
-            && event
-                .field("error")
-                .is_some_and(|error| error.contains("changed during node verification"))),
+        capture.any(
+            |event| event.field("event") == Some("broadcast_endpoint_failed")
+                && event.field("stage") == Some("verification")
+                && event
+                    .field("error")
+                    .is_some_and(|error| error.contains("changed during node verification"))
+        ),
         "a refused broadcast logs its verification failure: {:?}",
         capture.events()
     );
