@@ -496,7 +496,7 @@ metadata, and `grpc-retry-pushback-ms: -1`, as
 [Error vocabulary](error-vocabulary.md#unavailable) lists. When ingest refused
 a transaction format or bundle, the metadata adds `transaction_version`, and
 the message names that version instead of an unsupported branch. A request pinned to
-a chain epoch with `at_epoch_id` names its own view, so it keeps serving. A
+a chain epoch with `at_visible_tip` or `at_epoch_id` names its own view, so it keeps serving. A
 native `MempoolEvents` or lightwalletd `GetMempoolStream` stream that is
 already open when the hold begins ends with the same refusal.
 
@@ -517,7 +517,7 @@ for what to check on `/readyz` after a restart.
 
 | Surface | Refused while held | Served from the held chain view |
 | --- | --- | --- |
-| Native `WalletQuery` | `VisibleTipBlock` and `LatestTreeStateCheckpoint` without `at_epoch_id`, `ChainValuePoolsAtTip`, `MempoolSnapshot`, `MempoolEvents`, and a `Transaction` lookup without `at_epoch_id` for a transaction the view does not hold | Every other call, including `SettledTipBlock`, block, tree-state, and subtree-root reads, address reads, a mined `Transaction`, `ChainEvents`, and `ServerInfo` |
+| Native `WalletQuery` | `VisibleTipBlock` and `LatestTreeStateCheckpoint` without an epoch pin, `ChainValuePoolsAtTip`, `MempoolSnapshot`, `MempoolEvents`, and a `Transaction` lookup without an epoch pin for a transaction the view does not hold | Every other call, including `SettledTipBlock`, block, tree-state, and subtree-root reads, address reads, a mined `Transaction`, `ChainEvents`, and `ServerInfo` |
 | lightwalletd compatibility | `GetLatestBlock`, `GetLatestTreeState`, `GetMempoolTx`, `GetMempoolStream`, a `GetTransaction` for a transaction the view does not hold, and, on light-wallet readers, `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`, which the node answers at its own tip | Every other call, including block ranges, tree states and subtree roots by height, a mined `GetTransaction`, address history, and `GetLightdInfo` |
 | Explorer | The methods [Explorer plane](../architecture/explorer-plane.md#while-the-writer-holds-at-an-upgrade) lists | Every other method |
 | Cipherscan adapter | The routes [Cipherscan adapter](../architecture/cipherscan-adapter.md#while-the-writer-holds-at-an-upgrade) lists, with HTTP 503 and `upgrade_not_decodable` | Every other route |

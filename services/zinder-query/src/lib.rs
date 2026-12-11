@@ -16,8 +16,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-    ChainEpoch, ChainEpochId, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
-    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
+    ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockArtifact, CompactBlockNullifiers,
+    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
     ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
@@ -164,6 +164,26 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// epoch through [`Self::visible_tip_block`].
     fn current_chain_epoch(&self) -> Option<ChainEpoch> {
         None
+    }
+
+    /// Returns the id of the current or retained epoch that `pin` names on
+    /// this reader, or `None` when no such epoch is readable.
+    ///
+    /// With `chain_epoch_id`, only the epoch with that id qualifies, so a
+    /// request that sets both pins reads the epoch its id names even when a
+    /// reorg restored the same visible tip in a newer epoch. The id is local
+    /// to this reader, so a caller passes it straight to a pinned read here.
+    /// The default resolves against [`Self::current_chain_epoch`] only.
+    fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Option<ChainEpochId> {
+        self.current_chain_epoch()
+            .filter(|chain_epoch| {
+                pin.names(chain_epoch) && chain_epoch_id.is_none_or(|id| id == chain_epoch.id)
+            })
+            .map(|chain_epoch| chain_epoch.id)
     }
 
     /// Returns the immutable structural capability set derived when this query
@@ -758,7 +778,10 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
             "transparent_history_cursor_invalid"
         }
         Some(QueryError::InvalidAddress { .. }) => "invalid_address",
-        Some(QueryError::ChainEpochPinUnavailable { .. }) => "chain_epoch_pin_unavailable",
+        Some(
+            QueryError::ChainEpochPinUnavailable { .. }
+            | QueryError::VisibleTipPinUnavailable { .. },
+        ) => "chain_epoch_pin_unavailable",
         Some(QueryError::CompactRangeEpochUnavailable { .. }) => "compact_range_epoch_unavailable",
         Some(QueryError::CanonicalHistoryUnavailable { .. }) => "canonical_history_unavailable",
         Some(QueryError::UnsupportedChainEvent { .. }) => "unsupported_chain_event",
@@ -1267,6 +1290,14 @@ pub enum QueryError {
         chain_epoch_id: ChainEpochId,
     },
 
+    /// No current or retained epoch of this reader has the pinned visible
+    /// tip.
+    #[error("chain-epoch pin is unavailable: {pin:?}")]
+    VisibleTipPinUnavailable {
+        /// Requested pin.
+        pin: ChainEpochPin,
+    },
+
     /// A compact-block range met requested blocks above its header epoch's
     /// settled tip that the current chain no longer holds.
     ///
@@ -1530,9 +1561,9 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::EndpointCapabilityUnavailable
             }
             Self::ChainEventCursorExpired { .. } => ErrorReason::ChainEventCursorExpired,
-            Self::ChainEpochPinUnavailable { .. } | Self::CompactRangeEpochUnavailable { .. } => {
-                ErrorReason::ChainEpochPinUnavailable
-            }
+            Self::ChainEpochPinUnavailable { .. }
+            | Self::VisibleTipPinUnavailable { .. }
+            | Self::CompactRangeEpochUnavailable { .. } => ErrorReason::ChainEpochPinUnavailable,
             Self::CanonicalHistoryUnavailable { .. } => ErrorReason::CanonicalHistoryUnavailable,
             Self::ArtifactUnavailable { .. } => ErrorReason::ArtifactUnavailable,
             Self::CompactBlockPayloadMalformed { .. } => ErrorReason::CompactBlockPayloadMalformed,

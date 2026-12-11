@@ -204,6 +204,7 @@ async fn drive_transparent_and_transaction_methods(
             address: Some(by_address()),
             start_height: utxo_height,
             at_epoch_id: None,
+            at_visible_tip: None,
         },
     ))
     .await;
@@ -211,6 +212,7 @@ async fn drive_transparent_and_transaction_methods(
         wallet.transparent_address_balances(wallet::TransparentAddressBalancesRequest {
             addresses: vec![by_address(), by_lock_hash()],
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await;
@@ -219,6 +221,7 @@ async fn drive_transparent_and_transaction_methods(
             addresses: vec![by_lock_hash()],
             start_height: utxo_height,
             at_epoch_id: None,
+            at_visible_tip: None,
         },
     ))
     .await
@@ -242,12 +245,14 @@ async fn drive_transparent_and_transaction_methods(
                 output_index: 3,
             }],
             at_epoch_id: None,
+            at_visible_tip: None,
         },
     ))
     .await;
     settle(wallet.transaction(wallet::TransactionRequest {
         transaction_id: LOOKED_UP_TRANSACTION.to_owned(),
         at_epoch_id: None,
+        at_visible_tip: None,
     }))
     .await;
     let broadcast = settle(
@@ -343,6 +348,7 @@ async fn a_served_tree_state_names_no_requested_height_in_a_metric_label() -> Re
             wallet::TreeStateAtHeightRequest {
                 height: GENESIS,
                 at_epoch_id: None,
+                at_visible_tip: None,
             },
         ),
     )

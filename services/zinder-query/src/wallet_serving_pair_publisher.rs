@@ -3855,7 +3855,7 @@ mod tests {
         );
 
         let outage_tip = wallet_client
-            .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
             .await?
             .into_inner()
             .visible_tip_block
@@ -3865,6 +3865,7 @@ mod tests {
             .compact_block(wallet::CompactBlockRequest {
                 height: visible_height,
                 at_epoch_id: None,
+                at_visible_tip: None,
             })
             .await?
             .into_inner()
@@ -6019,7 +6020,7 @@ mod tests {
             ])
         );
         wallet_client
-            .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
             .await?;
         serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let ingest_control_probe_cancel = CancellationToken::new();
@@ -6034,7 +6035,7 @@ mod tests {
         })
         .await?;
         let visible_response = wallet_client
-            .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
             .await?
             .into_inner();
         let mut compact_blocks = wallet_client
@@ -6042,6 +6043,7 @@ mod tests {
                 start_height: visible_tip.height.value(),
                 end_height: visible_tip.height.value(),
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
+                at_visible_tip: None,
                 pool_types: Vec::new(),
             })
             .await?
@@ -6068,7 +6070,7 @@ mod tests {
                 if block.height == visible_tip.height.value()
         ));
         let settled_response = wallet_client
-            .settled_tip_block(wallet::SettledTipBlockRequest { at_epoch_id: None })
+            .settled_tip_block(wallet::SettledTipBlockRequest::default())
             .await?
             .into_inner();
         let server_info = wallet_client
@@ -6185,7 +6187,7 @@ mod tests {
         assert_eq!(outage_healthz, healthy_healthz);
 
         let outage_tip = wallet_client
-            .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
             .await?
             .into_inner()
             .visible_tip_block
@@ -6219,6 +6221,7 @@ mod tests {
             .compact_block(wallet::CompactBlockRequest {
                 height: visible_tip.height.value(),
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
+                at_visible_tip: None,
             })
             .await?
             .into_inner()
@@ -6231,6 +6234,7 @@ mod tests {
         let latest_checkpoint = wallet_client
             .latest_tree_state_checkpoint(wallet::LatestTreeStateCheckpointRequest {
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
+                at_visible_tip: None,
             })
             .await?
             .into_inner();
@@ -6242,6 +6246,7 @@ mod tests {
                 start_index: 0,
                 max_entries: 1,
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
+                at_visible_tip: None,
             })
             .await?
             .into_inner();
@@ -6254,6 +6259,7 @@ mod tests {
                 address: Some(address.clone()),
                 start_height: 0,
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
+                at_visible_tip: None,
             })
             .await?
             .into_inner();

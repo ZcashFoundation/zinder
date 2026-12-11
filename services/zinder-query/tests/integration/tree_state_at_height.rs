@@ -326,13 +326,14 @@ async fn native_tree_state_rpcs_emit_the_literal_three_pool_payload_bytes() -> e
         Request::new(wallet::TreeStateAtHeightRequest {
             height: tip_height.value(),
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await?
     .into_inner();
     let latest = WalletQueryService::latest_tree_state_checkpoint(
         &served.adapter,
-        Request::new(wallet::LatestTreeStateCheckpointRequest { at_epoch_id: None }),
+        Request::new(wallet::LatestTreeStateCheckpointRequest::default()),
     )
     .await?
     .into_inner();
@@ -459,6 +460,7 @@ impl NodelessQuery {
             Request::new(wallet::TreeStateAtHeightRequest {
                 height: height.value(),
                 at_epoch_id,
+                at_visible_tip: None,
             }),
         )
         .await?
@@ -479,6 +481,7 @@ impl NodelessQuery {
                     selector: Some(wallet::block_selector::Selector::Height(height.value())),
                 }),
                 at_epoch_id: Some(chain_epoch_id),
+                at_visible_tip: None,
             }),
         )
         .await?
@@ -488,6 +491,7 @@ impl NodelessQuery {
             Request::new(wallet::CompactBlockRequest {
                 height: height.value(),
                 at_epoch_id: Some(chain_epoch_id),
+                at_visible_tip: None,
             }),
         )
         .await?

@@ -25,7 +25,7 @@ use tonic::{
     transport::Server,
 };
 use zinder_client::{
-    BlockHeight, BlockHeightRange, BlockId, ChainEpochId, ChainIndex, IndexerError, Network,
+    BlockHeight, BlockHeightRange, BlockId, ChainEpochPin, ChainIndex, IndexerError, Network,
     RemoteChainIndex, RemoteOpenOptions, RetryPolicy,
 };
 use zinder_core::wire::decode_rpc_block_hash_hex;
@@ -74,6 +74,11 @@ fn block_id(epoch: u64, height: u32) -> Result<BlockId> {
         BlockHeight::new(height),
         decode_rpc_block_hash_hex(&hash_hex(epoch, height))?,
     ))
+}
+
+fn opening_pin() -> Result<ChainEpochPin> {
+    let tip = block_id(OPENING_EPOCH, TIP)?;
+    Ok(ChainEpochPin::new(tip.height, tip.hash))
 }
 
 fn branch(epoch: u64, heights: std::ops::RangeInclusive<u32>) -> Result<Vec<BlockId>> {
@@ -173,6 +178,11 @@ impl Service<http::Request<Body>> for ReorgedEndpoint {
         Box::pin(async move {
             let path = request.uri().path().to_owned();
             Ok(match path.as_str() {
+                "/zinder.v1.wallet.WalletQuery/ServerInfo" => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(VisibleTipPinServerInfo, request)
+                        .await
+                }
                 "/zinder.v1.wallet.WalletQuery/VisibleTipBlock" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(ReorgedTip, request)
@@ -185,6 +195,21 @@ impl Service<http::Request<Body>> for ReorgedEndpoint {
                 }
             })
         })
+    }
+}
+
+/// Server info of a reader that serves visible-tip pins.
+#[derive(Clone, Copy)]
+struct VisibleTipPinServerInfo;
+
+impl UnaryService<wallet::ServerInfoRequest> for VisibleTipPinServerInfo {
+    type Response = wallet::ServerInfoResponse;
+    type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
+
+    fn call(&mut self, _: Request<wallet::ServerInfoRequest>) -> Self::Future {
+        ready(Ok(Response::new(
+            super::super::visible_tip_pin_server_info(),
+        )))
     }
 }
 
@@ -218,7 +243,10 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ReorgedEndp
 
     fn call(&mut self, request: Request<wallet::CompactBlocksInRangeRequest>) -> Self::Future {
         let request = request.into_inner();
-        let epoch = request.at_epoch_id.unwrap_or(OPENING_EPOCH);
+        let epoch = match request.at_visible_tip {
+            Some(tip) if tip.hash == hash_hex(REORGED_EPOCH, TIP) => REORGED_EPOCH,
+            Some(_) | None => OPENING_EPOCH,
+        };
         let last = if epoch == OPENING_EPOCH {
             request.end_height.min(LAST_SENT)
         } else {
@@ -245,12 +273,12 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ReorgedEndp
 /// epoch, as the endpoint's current epoch when the call starts.
 async fn read_opening_range(
     index: &RemoteChainIndex,
-    at_epoch_id: Option<ChainEpochId>,
+    at_epoch: Option<ChainEpochPin>,
 ) -> Result<(Vec<BlockId>, IndexerError)> {
     let mut blocks = index
         .compact_blocks_in_range(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(TIP)),
-            at_epoch_id,
+            at_epoch,
         )
         .await?;
     let mut sent = Vec::new();
@@ -335,8 +363,7 @@ async fn rewinding_to_the_settled_tip_ends_on_one_branch() -> Result<()> {
         OpeningEnd::Silent,
     ] {
         let index = ReorgedEndpoint::spawn(named).await?;
-        let (sent, error) =
-            read_opening_range(&index, Some(ChainEpochId::new(OPENING_EPOCH))).await?;
+        let (sent, error) = read_opening_range(&index, Some(opening_pin()?)).await?;
         assert_eq!(sent, branch(OPENING_EPOCH, 1..=LAST_SENT)?);
         assert!(
             !sent.contains(&block_id(REORGED_EPOCH, FORK_HEIGHT)?),
@@ -360,7 +387,7 @@ async fn rewinding_to_the_settled_tip_ends_on_one_branch() -> Result<()> {
 async fn a_reported_settled_tip_off_the_header_is_malformed() -> Result<()> {
     let index =
         ReorgedEndpoint::spawn(OpeningEnd::Reports(block_id(OPENING_EPOCH, LAST_SENT)?)).await?;
-    let (_, error) = read_opening_range(&index, Some(ChainEpochId::new(OPENING_EPOCH))).await?;
+    let (_, error) = read_opening_range(&index, Some(opening_pin()?)).await?;
     assert!(
         matches!(error, IndexerError::MalformedResponse { field, .. } if field == "error_info.metadata.settled_tip"),
         "unexpected range end {error:?}"
@@ -413,7 +440,7 @@ fn dispatch(error: &IndexerError) -> Recovery {
 #[tokio::test]
 async fn the_documented_dispatcher_resumes_a_dropped_pinned_range_at_a_new_epoch() -> Result<()> {
     let index = ReorgedEndpoint::spawn(OpeningEnd::Disconnects).await?;
-    let opening = Some(ChainEpochId::new(OPENING_EPOCH));
+    let opening = Some(opening_pin()?);
     let (sent, error) = read_opening_range(&index, opening).await?;
 
     let recovery = dispatch(&error);

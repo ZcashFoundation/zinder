@@ -49,7 +49,7 @@ async fn held_chain_epoch(
 ) -> Result<wallet::ChainEpoch, Status> {
     within_wallet_query_deadline(
         "SettledTipBlock",
-        wallet_client.settled_tip_block(Request::new(SettledTipBlockRequest { at_epoch_id: None })),
+        wallet_client.settled_tip_block(Request::new(SettledTipBlockRequest::default())),
     )
     .await??
     .into_inner()
@@ -94,7 +94,10 @@ async fn visible_tip_response(
 ) -> Result<wallet::VisibleTipBlockResponse, Status> {
     Ok(within_wallet_query_deadline(
         "VisibleTipBlock",
-        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id })),
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest {
+            at_epoch_id,
+            at_visible_tip: None,
+        })),
     )
     .await??
     .into_inner())
@@ -125,6 +128,7 @@ pub(crate) async fn epoch_block(
                 selector: Some(selector),
             }),
             at_epoch_id: Some(chain_epoch.chain_epoch_id),
+            at_visible_tip: None,
         })),
     )
     .await??

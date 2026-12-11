@@ -221,6 +221,7 @@ async fn native_compact_range_preserves_stream_items_and_message_size_limit() ->
                 start_height: 1,
                 end_height: 2,
                 at_epoch_id: Some(blocks.chain_epoch.id.value()),
+                at_visible_tip: None,
                 pool_types: Vec::new(),
             })
             .await?
@@ -388,9 +389,7 @@ async fn visible_tip_block_response_uses_native_wallet_proto_shape() -> eyre::Re
     let chain_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
     let response = native_adapter(wallet_query)
-        .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest {
-            at_epoch_id: None,
-        }))
+        .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
         .await?
         .into_inner();
     let encoded_response = response.encode_to_vec();
@@ -432,6 +431,7 @@ async fn tree_state_checkpoint_response_uses_native_wallet_proto_shape() -> eyre
         .tree_state_at_height(Request::new(wallet::TreeStateAtHeightRequest {
             height: 1,
             at_epoch_id: None,
+            at_visible_tip: None,
         }))
         .await?
         .into_inner();
@@ -466,9 +466,9 @@ async fn latest_tree_state_checkpoint_response_uses_tip_tree_state() -> eyre::Re
         .ok_or_else(|| eyre!("fixture must contain height 2"))?;
 
     let response = native_adapter(wallet_query)
-        .latest_tree_state_checkpoint(Request::new(wallet::LatestTreeStateCheckpointRequest {
-            at_epoch_id: None,
-        }))
+        .latest_tree_state_checkpoint(Request::new(
+            wallet::LatestTreeStateCheckpointRequest::default(),
+        ))
         .await?
         .into_inner();
     let encoded_response = response.encode_to_vec();
@@ -676,6 +676,7 @@ fn sapling_subtree_roots_request(max_entries: u32) -> Request<wallet::SubtreeRoo
         start_index: 0,
         max_entries,
         at_epoch_id: None,
+        at_visible_tip: None,
     })
 }
 
@@ -854,6 +855,7 @@ async fn serving_pair_compact_range_outside_retained_history_is_artifact_unavail
                 start_height,
                 end_height,
                 at_epoch_id: None,
+                at_visible_tip: None,
                 pool_types: Vec::new(),
             }),
         )
@@ -965,6 +967,7 @@ async fn native_dense_range_compresses_only_when_the_listener_enables_it() -> ey
         start_height: 2,
         end_height: 2,
         at_epoch_id: None,
+        at_visible_tip: None,
         pool_types: Vec::new(),
     }
     .encode_to_vec();
@@ -1056,15 +1059,16 @@ async fn native_wallet_clients_round_trip_compressed_calls_with_bounded_decoding
     let mut identity = WalletQueryClient::connect(format!("http://{address}")).await?;
     let block_request = wallet::CompactBlockRequest {
         height: 2,
-        at_epoch_id: None,
+        ..Default::default()
     };
     let range_request = wallet::CompactBlocksInRangeRequest {
         start_height: 2,
         end_height: 1,
-        at_epoch_id: None,
         pool_types: vec![wallet::CompactPool::Sapling.into()],
+        ..Default::default()
     };
-    let expected_block = identity.compact_block(block_request).await?.into_inner();
+    let expected_block = identity.compact_block(block_request.clone());
+    let expected_block = expected_block.await?.into_inner();
     let expected_range = identity
         .compact_blocks_in_range(range_request.clone())
         .await?
@@ -1077,7 +1081,7 @@ async fn native_wallet_clients_round_trip_compressed_calls_with_bounded_decoding
             .clone()
             .accept_compressed(encoding)
             .send_compressed(encoding);
-        let block = client.compact_block(block_request).await?;
+        let block = client.compact_block(block_request.clone()).await?;
         assert_eq!(
             block
                 .metadata()
@@ -1133,6 +1137,7 @@ async fn assert_nullifier_range_compression(
         start_height: 2,
         end_height: 1,
         at_epoch_id: None,
+        at_visible_tip: None,
         pool_types: vec![wallet::CompactPool::Sapling.into()],
     };
     let expected_range = identity
@@ -1202,6 +1207,7 @@ async fn native_compact_range_streams_past_the_bounded_width_in_one_call() -> ey
             start_height: 1,
             end_height: tip,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         }),
     )
@@ -1266,6 +1272,7 @@ async fn native_compact_block_streams_are_refused_past_the_stream_limit() -> eyr
             start_height: 1,
             end_height: 3,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         })
     };

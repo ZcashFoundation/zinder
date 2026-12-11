@@ -595,6 +595,7 @@ async fn native_endpoint_advertises_and_serves_spend_status_over_grpc() -> eyre:
         Request::new(wallet::TransparentOutpointSpendStatusRequest {
             outpoints: outpoints.iter().map(outpoint_message).collect(),
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await?
@@ -638,6 +639,7 @@ async fn native_endpoint_rejects_invalid_outpoint_requests_as_invalid_argument()
                 MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST + 1
             ],
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await
@@ -668,6 +670,7 @@ async fn native_endpoint_rejects_invalid_outpoint_requests_as_invalid_argument()
                 output_index: 0,
             }],
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await

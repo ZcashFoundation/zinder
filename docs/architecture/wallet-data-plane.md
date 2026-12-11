@@ -12,11 +12,15 @@ Each stored chain lookup answers from exactly one epoch. A unary response carrie
 
 To make several reads agree, pin them to one epoch:
 
-1. Make the first read without `at_epoch_id`. The server answers from the current epoch.
-2. Copy `chain_view.chain_epoch.chain_epoch_id` from that response.
-3. Send it as `at_epoch_id` on every later read in the same workflow.
+1. Make the first read without a pin. The server answers from the current epoch.
+2. Copy `chain_view.chain_epoch.visible_tip` from that response.
+3. Send it as `at_visible_tip` on every later read in the same workflow.
 
-A pinned read answers from that epoch or fails. It never answers from a newer chain instead.
+A pinned read answers from an epoch with exactly that visible tip height and hash, or fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. It never answers from a newer chain instead. A block hash commits to every block below it, so the pin names the same chain on every reader: a read that a load balancer sends to another replica, or that reaches a rebuilt store, answers from the same chain or fails. Servers that accept this pin advertise `wallet.read.visible_tip_pin_v1`. A server without it ignores `at_visible_tip` and answers unpinned, so `zinder-client` sends a pinned read, including each retry, only to a server that advertises the capability and otherwise fails with `IndexerError::FailedPrecondition`. A `ChainSnapshot` pins its reads this way.
+
+The older `at_epoch_id` pin takes `chain_view.chain_epoch.chain_epoch_id`. That id counts epochs within one canonical store: every store numbers its first epoch 1 and adds one per commit, so another store, or the same store after a rebuild, can give the same id to a different chain. Use `at_epoch_id` only with one reader that shares its stores. A request that sends both pins reads the epoch its id names, if that epoch is current or retained and has the pinned visible tip, and otherwise fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A reorg can restore an earlier visible tip in a newer epoch, and a request with only `at_visible_tip` then reads the newest epoch with that tip. On this page, a method's `at_epoch_id` parameter stands for either pin.
+
+The response reports the answering reader's epoch, including its own `chain_epoch_id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip. `zinder-client` accepts that difference and keeps the lowest settled tip it saw for a pinned range: a `ChainSnapshot` range and `sync_compact_blocks` checkpoints and settlement cutoffs never report a settled tip above the one any answering reader reported. Two settled tips at the same height with different hashes cannot both be ancestors of the pinned visible tip, so the client rejects that response as malformed.
 
 The settled tip is the height at or below which ingest never replaces a block. The gap between the visible and settled tips is the reorg window, reported as `reorg_window_blocks` in `ServerInfo` (1,000 blocks by default). Wallets scan to the visible tip and use the settled tip for decisions that must not be reversed.
 
@@ -26,7 +30,7 @@ A replaced epoch that a response exposed stays readable for the [configured epoc
 
 A retained epoch still answers after a reorg replaces its blocks, because a pin promises that epoch's view, not the current best chain.
 
-An epoch id is numbered by one canonical store. Replicas that read the same store share its ids. A server backed by another store can return the same number for a different chain, so keep a pinned workflow on servers of one store. A server that has not yet published the epoch, or no longer retains it, refuses the pin with `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+A server that has not yet published the pinned epoch, or no longer retains it, refuses the pin with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A visible-tip pin can move between servers backed by different stores, because each server checks the tip itself.
 
 ### Reads at one height during a reorg
 
@@ -265,7 +269,7 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 - `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `wallet.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#wallet-capabilities).
 - `in_mempool`: the live `MempoolEntry`, including raw bytes. The [opaque-entry rules](#opaque-mempool-entries) describe when decoded facts are available.
 
-Without `at_epoch_id`, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With `at_epoch_id`, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
+Without an epoch pin, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With a pin, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
 ### Absence
 
@@ -275,7 +279,7 @@ Without `at_epoch_id`, the server reads the canonical chain first. On a miss, it
 - the store retains complete history from height 1;
 - for an unpinned lookup, the writer's mempool, answering at the same epoch, has no record either.
 
-`ErrorInfo.metadata` carries `chain_epoch_id`, `first_covered_height` (always `1`), `visible_tip_height`, and `covers_mempool`. The genesis coinbase at height 0 is never indexed and reads as absent. The mempool half of an unpinned absence is best effort around block boundaries; the canonical half is exact. [ADR-0018](../adrs/0018-transaction-facts-status-and-broadcast.md) records why.
+`ErrorInfo.metadata` carries `chain_epoch_id`, `first_covered_height` (always `1`), `visible_tip_height`, `visible_tip_hash`, and `covers_mempool`. The genesis coinbase at height 0 is never indexed and reads as absent. The mempool half of an unpinned absence is best effort around block boundaries; the canonical half is exact. [ADR-0018](../adrs/0018-transaction-facts-status-and-broadcast.md) records why.
 
 Every other miss is an error. Treat none of these as "the transaction does not exist":
 
@@ -388,7 +392,7 @@ index to order one height at a time for [height-complete pages](../reference/lig
 - Only the last item of a page carries a cursor. It is non-empty when more entries may follow. Pass it as `from_cursor` to read the next page.
 - If the connection drops mid-page, request the page again from its start.
 - A cursor resumes on the epoch that issued it. Once that epoch is released, the next page fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. Restart the history from its first page.
-- The request has no `at_epoch_id`. `zinder-client` checks the header epoch against its snapshot instead and reports a mismatch as `ChainEpochPinUnavailable`.
+- The request has no epoch pin. `zinder-client` checks the header epoch against its snapshot instead and reports a mismatch as `ChainEpochPinUnavailable`.
 
 History is in ascending order. For newest-first address history, use `ExplorerQuery.TransparentAddressActivity`.
 

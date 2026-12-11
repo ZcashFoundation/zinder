@@ -18,7 +18,8 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, ChainEpochId, Network, NetworkUpgradeActivations,
+    BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainEpochPin, Network,
+    NetworkUpgradeActivations,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventFence, RawBlobRetention, ServedTreeState,
@@ -664,6 +665,30 @@ impl PublishedPairs {
     }
 }
 
+impl PublishedPairs {
+    /// Returns the id of the pair a pin names at `now`: the current pair,
+    /// else the newest retained pair inside its window without a missing
+    /// table file. With `chain_epoch_id`, only the pair at that epoch
+    /// qualifies.
+    fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+        now: Instant,
+        retention: EpochPinRetention,
+    ) -> Option<ChainEpochId> {
+        let readable_retained = self.retained.iter().filter(|retained| {
+            retained.is_within_window(now, retention) && !retained.pair.has_missing_table_file()
+        });
+        std::iter::once(self.current.chain_epoch())
+            .chain(readable_retained.map(|retained| retained.pair.chain_epoch()))
+            .find(|chain_epoch| {
+                pin.names(chain_epoch) && chain_epoch_id.is_none_or(|id| id == chain_epoch.id)
+            })
+            .map(|chain_epoch| chain_epoch.id)
+    }
+}
+
 impl fmt::Debug for WalletServingPairSlot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let published = self.published.load();
@@ -781,6 +806,25 @@ impl WalletServingPairSlot {
         std::ptr::eq(
             candidate.as_ptr(),
             Arc::as_ptr(&self.published.load().current),
+        )
+    }
+
+    /// Returns the id of the current or retained epoch whose visible tip
+    /// `pin` names, without keeping any pair readable.
+    ///
+    /// Two epochs share a visible tip only when a reorg restores an earlier
+    /// tip. They hold the same chain, so the current or newest one answers.
+    #[must_use]
+    pub(crate) fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Option<ChainEpochId> {
+        self.published.load().chain_epoch_id_for_pin(
+            pin,
+            chain_epoch_id,
+            Instant::now(),
+            self.epoch_pin_retention,
         )
     }
 
@@ -1080,11 +1124,13 @@ mod tests {
     use std::sync::Arc;
 
     use tokio::time::Instant;
-    use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
+    use zinder_core::{
+        BlockHash, BlockHeight, ChainEpochPin, Network, NetworkUpgradeActivations, TransactionId,
+    };
     use zinder_store::RawBlobRetention;
     use zinder_testkit::{
-        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
-        sample_regtest_upgrade_activations,
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
+        WalletServingStoreFixture, sample_regtest_upgrade_activations,
     };
 
     use super::{
@@ -1217,6 +1263,135 @@ mod tests {
             slot.capture_at(Some(matching.chain_epoch().id))
                 .chain_epoch(),
             later.chain_epoch()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn visible_tip_pins_resolve_retained_epochs_and_refuse_another_stores_chain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(4);
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
+            &activations,
+        )?;
+        let (_s1, initial) = serving_pair_from_writer(&mut writer)?;
+        writer.append_live_block(&chain)?;
+        let (_s2, current) = serving_pair_from_writer(&mut writer)?;
+
+        // A store built later through height 3 numbers its first epoch as
+        // the initial one, at another visible tip.
+        let mut other_writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let (_s3, other_store) = serving_pair_from_writer(&mut other_writer)?;
+        assert_eq!(other_store.chain_epoch().id, initial.chain_epoch().id);
+
+        let (slot, updater) =
+            WalletServingPairSlot::with_updater(Arc::clone(&initial), EpochPinRetention::default());
+        let _observed_initial = slot.capture();
+        assert!(updater.publish(Arc::clone(&current))?.is_empty());
+
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(current.chain_epoch().pin(), None),
+            Some(current.chain_epoch().id)
+        );
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(initial.chain_epoch().pin(), None),
+            Some(initial.chain_epoch().id)
+        );
+        // The other store's epoch 1 has a tip at height 3, which this slot's
+        // epoch 2 also has, so its pin resolves to that same chain here.
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(other_store.chain_epoch().pin(), None),
+            Some(current.chain_epoch().id)
+        );
+        let initial_tip = initial.chain_epoch();
+        let other_chain = ChainEpochPin::new(
+            initial_tip.visible_tip_height,
+            BlockHash::from_bytes([0xee; 32]),
+        );
+        assert_eq!(slot.chain_epoch_id_for_pin(other_chain, None), None);
+
+        let _evicted = updater.evict_retained();
+        assert_eq!(slot.chain_epoch_id_for_pin(initial_tip.pin(), None), None);
+        Ok(())
+    }
+
+    fn with_coinbase(
+        chain: ChainFixture,
+        height: u32,
+        marker: u8,
+    ) -> Result<ChainFixture, Box<dyn std::error::Error>> {
+        let block = chain
+            .block_at(BlockHeight::new(height))
+            .ok_or("the fixture chain has no block at the coinbase height")?;
+        let (block_height, block_hash) = (block.height, block.hash);
+        let mut transaction_id = [marker; 32];
+        transaction_id[..4].copy_from_slice(&height.to_le_bytes());
+        Ok(
+            chain.with_transaction_rows(FixtureTransactionRows::coinbase(
+                TransactionId::from_bytes(transaction_id),
+                block_height,
+                block_hash,
+                [marker],
+            )),
+        )
+    }
+
+    #[test]
+    fn both_pins_resolve_the_named_retained_epoch_after_a_reorg_restores_its_tip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(3);
+        let chain = with_coinbase(chain, 3, 0x31)?;
+        let fork = with_coinbase(
+            chain.fork_at(BlockHeight::new(3))?.extend_blocks(1),
+            3,
+            0x32,
+        )?;
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(2)),
+            &activations,
+        )?;
+        let (_s1, original) = serving_pair_from_writer(&mut writer)?;
+        writer.replace_live_blocks(&fork, BlockHeight::new(3))?;
+        let (_s2, reorged) = serving_pair_from_writer(&mut writer)?;
+        writer.replace_live_blocks(&chain, BlockHeight::new(3))?;
+        let (_s3, restored) = serving_pair_from_writer(&mut writer)?;
+        let (slot, updater) = WalletServingPairSlot::with_updater(
+            Arc::clone(&original),
+            EpochPinRetention::default(),
+        );
+        let _observed_original = slot.capture();
+        assert!(updater.publish(Arc::clone(&reorged))?.is_empty());
+        let _observed_reorged = slot.capture();
+        assert!(updater.publish(Arc::clone(&restored))?.is_empty());
+
+        let (original, reorged, restored) = (
+            original.chain_epoch(),
+            reorged.chain_epoch(),
+            restored.chain_epoch(),
+        );
+        assert_eq!(original.pin(), restored.pin());
+        assert_ne!(original.id, restored.id);
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(original.pin(), None),
+            Some(restored.id)
+        );
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(original.pin(), Some(original.id)),
+            Some(original.id)
+        );
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(original.pin(), Some(reorged.id)),
+            None
         );
         Ok(())
     }

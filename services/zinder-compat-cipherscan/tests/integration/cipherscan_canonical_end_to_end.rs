@@ -242,9 +242,7 @@ impl WalletQuery for TestWalletQuery {
         };
         let tip = self
             .inner
-            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest {
-                at_epoch_id: None,
-            }))
+            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
             .await?
             .into_inner();
         Ok(Response::new(wallet::TransactionStatusResponse {
@@ -305,9 +303,7 @@ impl WalletQuery for TestWalletQuery {
     ) -> std::result::Result<Response<wallet::MempoolSnapshotResponse>, Status> {
         let tip = self
             .inner
-            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest {
-                at_epoch_id: None,
-            }))
+            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
             .await?
             .into_inner();
         Ok(Response::new(wallet::MempoolSnapshotResponse {
@@ -360,9 +356,7 @@ impl WalletQuery for TestWalletQuery {
     ) -> std::result::Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
         let tip = self
             .inner
-            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest {
-                at_epoch_id: None,
-            }))
+            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
             .await?
             .into_inner();
         let source_tip = tip.visible_tip_block.map(|block_id| wallet::BlockTip {

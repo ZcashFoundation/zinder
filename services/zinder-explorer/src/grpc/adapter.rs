@@ -389,9 +389,7 @@ impl ExplorerQueryGrpcAdapter {
                 async move {
                     connect_wallet_client(&channel)
                         .await?
-                        .visible_tip_block(Request::new(VisibleTipBlockRequest {
-                            at_epoch_id: None,
-                        }))
+                        .visible_tip_block(Request::new(VisibleTipBlockRequest::default()))
                         .await
                         .map(drop)
                 }

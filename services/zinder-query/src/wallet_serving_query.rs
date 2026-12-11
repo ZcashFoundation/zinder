@@ -13,11 +13,11 @@ use tracing::Instrument as _;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlockNullifiers, CompactPool,
-    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction, MinedTransactionChainContext,
-    NetworkUpgradeActivations, RawTransactionBytes, StandardFee, TransactionId,
-    TransparentAddressBalance, TransparentAddressTxIndexArtifact, TransparentLockHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockNullifiers,
+    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
+    MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
+    TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
+    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
     WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
@@ -1177,6 +1177,15 @@ where
             self.serving_pair_slot
                 .with_ephemeral(|pair| pair.chain_epoch()),
         )
+    }
+
+    fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Option<ChainEpochId> {
+        self.serving_pair_slot
+            .chain_epoch_id_for_pin(pin, chain_epoch_id)
     }
 
     fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {
@@ -3351,6 +3360,7 @@ mod compact_block_stream_tests {
             start_height: 1,
             end_height,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         })
     }
@@ -3631,6 +3641,7 @@ mod compact_block_stream_tests {
                     start_height: start,
                     end_height: end,
                     at_epoch_id: Some(self.pair.chain_epoch().id.value()),
+                    at_visible_tip: None,
                     pool_types: vec![wallet::CompactPool::Orchard as i32],
                 }),
             )
@@ -3729,6 +3740,7 @@ mod compact_block_stream_tests {
             start_height: start,
             end_height: end,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: vec![wallet::CompactPool::Orchard as i32],
         })
     }
