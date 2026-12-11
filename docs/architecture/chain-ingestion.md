@@ -566,8 +566,11 @@ where it records:
   damage at an unknown height. Every record write raises the record's
   revision. A reader keeps the newest revision it has read, and only a
   strictly newer record clears damage it has seen. It also refuses while the
-  endpoint it is reading names damage, because an endpoint that has not
+  endpoint it is reading names damage, or holds a record older than the one
+  that cleared damage the reader saw, because an endpoint that has not
   replayed a repair, such as a lagging standby, still serves the damaged row.
+  A record PostgreSQL refuses to read as corrupt is damage at an unknown
+  height.
 
 The pass checks each row on its own and does not replay blocks. It cannot see
 two kinds of damage:

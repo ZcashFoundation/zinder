@@ -236,6 +236,15 @@ impl PostgresTreeStateVerifier {
                 })
             })
             .await
+            .or_else(|error| {
+                if is_corruption(&error) {
+                    Ok(PostgresTreeStateVerificationRecord::Unreadable(format!(
+                        "PostgreSQL refused the record as corrupt: {error}"
+                    )))
+                } else {
+                    Err(error)
+                }
+            })
     }
 
     /// Records that the cycle continues from `next_height`, with the damage
@@ -499,6 +508,10 @@ pub(crate) struct ObservedVerification {
     /// Damage the record names, or damage at an unknown height when the
     /// record cannot be used.
     pub(crate) damage: Option<CanonicalStoreDamage>,
+    /// Revision of the newest record seen that cleared damage an older record
+    /// named, or 0. An endpoint whose record is older has not replayed that
+    /// repair, so it may still hold the damaged rows.
+    pub(crate) repaired_revision: i64,
 }
 
 impl ObservedVerification {
@@ -512,10 +525,18 @@ impl ObservedVerification {
     #[must_use]
     pub(crate) fn newer(self, observed: Self) -> Self {
         match observed.revision.cmp(&self.revision) {
-            std::cmp::Ordering::Greater => observed,
+            std::cmp::Ordering::Greater => Self {
+                revision: observed.revision,
+                damage: observed.damage,
+                repaired_revision: if self.damage.is_some() && observed.damage.is_none() {
+                    observed.revision
+                } else {
+                    self.repaired_revision.max(observed.repaired_revision)
+                },
+            },
             std::cmp::Ordering::Equal => Self {
-                revision: self.revision,
                 damage: self.damage.or(observed.damage),
+                ..self
             },
             std::cmp::Ordering::Less => self,
         }
@@ -523,24 +544,15 @@ impl ObservedVerification {
 
     /// Returns the damage a reader reports after observing `current`.
     ///
-    /// The newest record governs what the store has cleared, but an endpoint
-    /// that has not replayed a repair still serves its unrepaired rows, so
-    /// damage that `current` names is reported too.
+    /// The newest record governs what the store has cleared. An endpoint that
+    /// names damage, or whose record predates a repair the reader has seen,
+    /// may still serve damaged rows, so the reader refuses it too.
     #[must_use]
     pub(crate) fn damage_with(self, current: Self) -> Option<CanonicalStoreDamage> {
-        self.damage.or(current.damage)
+        self.damage.or(current.damage).or_else(|| {
+            (current.revision < self.repaired_revision).then_some(CanonicalStoreDamage::UNKNOWN)
+        })
     }
-}
-
-/// Reads the verification record inside `txn`.
-pub(crate) async fn read_verification_record(
-    txn: &Transaction<'_>,
-    schema: &str,
-) -> Result<PostgresTreeStateVerificationRecord, PostgresStoreError> {
-    Ok(read_verification_row(txn, schema).await?.map_or(
-        PostgresTreeStateVerificationRecord::Absent,
-        |(_, record)| record,
-    ))
 }
 
 /// Reads the verification record and its revision, as a reader observes it.
@@ -556,7 +568,22 @@ pub(crate) async fn read_observed_verification(
         PostgresTreeStateVerificationRecord::Unreadable(_) => Some(CanonicalStoreDamage::UNKNOWN),
         PostgresTreeStateVerificationRecord::Recorded { damage, .. } => damage,
     };
-    Ok(ObservedVerification { revision, damage })
+    Ok(ObservedVerification {
+        revision,
+        damage,
+        repaired_revision: 0,
+    })
+}
+
+/// Reads the verification record inside `txn`.
+pub(crate) async fn read_verification_record(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<PostgresTreeStateVerificationRecord, PostgresStoreError> {
+    Ok(read_verification_row(txn, schema).await?.map_or(
+        PostgresTreeStateVerificationRecord::Absent,
+        |(_, record)| record,
+    ))
 }
 
 async fn read_verification_row(
@@ -687,18 +714,27 @@ mod tests {
         let damaged = ObservedVerification {
             revision: 2,
             damage: Some(CanonicalStoreDamage::UNKNOWN),
+            repaired_revision: 0,
         };
         let older = ObservedVerification {
             revision: 1,
             damage: None,
+            repaired_revision: 0,
         };
         let newer = ObservedVerification {
             revision: 3,
             damage: None,
+            repaired_revision: 0,
         };
 
         assert_eq!(damaged.newer(older), damaged);
-        assert_eq!(damaged.newer(newer), newer);
+        assert_eq!(
+            damaged.newer(newer),
+            ObservedVerification {
+                repaired_revision: 3,
+                ..newer
+            }
+        );
         assert_eq!(ObservedVerification::default().newer(damaged), damaged);
 
         // A lagging endpoint at an older damaged revision still refuses.
@@ -708,9 +744,21 @@ mod tests {
         let same_revision_clean = ObservedVerification {
             revision: 2,
             damage: None,
+            repaired_revision: 0,
         };
         assert_eq!(damaged.newer(same_revision_clean), damaged);
         assert_eq!(same_revision_clean.newer(damaged), damaged);
+
+        // A repair the reader has seen refuses an endpoint that predates it,
+        // including one from before the damage was found.
+        let repaired = damaged.newer(newer);
+        assert_eq!(repaired.repaired_revision, 3);
+        assert_eq!(repaired.damage_with(newer), None);
+        assert_eq!(
+            repaired.damage_with(older),
+            Some(CanonicalStoreDamage::UNKNOWN)
+        );
+        assert_eq!(repaired.damage_with(damaged), damaged.damage);
     }
 
     /// Only a missing row reads as a store never found damaged.
