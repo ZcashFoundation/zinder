@@ -420,12 +420,12 @@ impl PostgresCanonicalReader {
         if !state.ready {
             return Err(PostgresStoreError::StoreNotReady { schema });
         }
-        let verification = {
+        let damage = {
             let mut newest = self.shared.verification.lock();
             *newest = newest.newer(state.verification);
-            *newest
+            newest.damage_with(state.verification)
         };
-        state.fence_status.canonical_store_damaged = verification.damage;
+        state.fence_status.canonical_store_damaged = damage;
         if self.shared.require_raw_blobs && state.raw_blob_retention == RawBlobRetention::None {
             return Err(PostgresStoreError::admission(
                 "raw block retention is disabled in store_metadata while require_raw_blobs is set",

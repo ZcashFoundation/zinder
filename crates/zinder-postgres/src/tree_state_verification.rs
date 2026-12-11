@@ -505,16 +505,30 @@ impl ObservedVerification {
     /// Keeps the later of two observations of one store.
     ///
     /// A reader can move to an endpoint, such as a lagging standby, that has
-    /// not replayed the last record write it saw. The older record it reads
-    /// there must not clear damage, so only a record at least as recent as
-    /// the newest one seen replaces it.
+    /// not replayed the last record write it saw. Only a strictly newer record
+    /// replaces the newest one seen. Two copies at the same revision keep the
+    /// damage either names, so a copy that decodes cannot clear damage another
+    /// copy of the same write could not be read as.
     #[must_use]
-    pub(crate) const fn newer(self, observed: Self) -> Self {
-        if observed.revision >= self.revision {
-            observed
-        } else {
-            self
+    pub(crate) fn newer(self, observed: Self) -> Self {
+        match observed.revision.cmp(&self.revision) {
+            std::cmp::Ordering::Greater => observed,
+            std::cmp::Ordering::Equal => Self {
+                revision: self.revision,
+                damage: self.damage.or(observed.damage),
+            },
+            std::cmp::Ordering::Less => self,
         }
+    }
+
+    /// Returns the damage a reader reports after observing `current`.
+    ///
+    /// The newest record governs what the store has cleared, but an endpoint
+    /// that has not replayed a repair still serves its unrepaired rows, so
+    /// damage that `current` names is reported too.
+    #[must_use]
+    pub(crate) fn damage_with(self, current: Self) -> Option<CanonicalStoreDamage> {
+        self.damage.or(current.damage)
     }
 }
 
@@ -686,6 +700,17 @@ mod tests {
         assert_eq!(damaged.newer(older), damaged);
         assert_eq!(damaged.newer(newer), newer);
         assert_eq!(ObservedVerification::default().newer(damaged), damaged);
+
+        // A lagging endpoint at an older damaged revision still refuses.
+        assert_eq!(newer.newer(damaged), newer);
+        assert_eq!(newer.damage_with(damaged), damaged.damage);
+        // A readable copy at the same revision cannot clear damage.
+        let same_revision_clean = ObservedVerification {
+            revision: 2,
+            damage: None,
+        };
+        assert_eq!(damaged.newer(same_revision_clean), damaged);
+        assert_eq!(same_revision_clean.newer(damaged), damaged);
     }
 
     /// Only a missing row reads as a store never found damaged.

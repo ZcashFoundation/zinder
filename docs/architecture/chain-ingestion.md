@@ -564,9 +564,10 @@ where it records:
   refresh, and refuse traffic with `canonical_store_damaged` while it names
   damage, without the staleness allowance. A record they cannot decode is
   damage at an unknown height. Every record write raises the record's
-  revision, and a reader keeps the newest revision it has read, so an
-  endpoint that has not replayed that write, such as a lagging standby,
-  cannot clear damage the reader has seen.
+  revision. A reader keeps the newest revision it has read, and only a
+  strictly newer record clears damage it has seen. It also refuses while the
+  endpoint it is reading names damage, because an endpoint that has not
+  replayed a repair, such as a lagging standby, still serves the damaged row.
 
 The pass checks each row on its own and does not replay blocks. It cannot see
 two kinds of damage:
