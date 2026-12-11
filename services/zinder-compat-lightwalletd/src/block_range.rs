@@ -273,7 +273,8 @@ pub(crate) enum BlockRangeStage {
     Send,
     /// Waiting for one of the process's 16 encoded range reader permits
     /// before the chunk is read. Only chunks read as encoded frames take a
-    /// permit, so this stage counts those chunks.
+    /// permit, so this stage counts those chunks. A first chunk that finds a
+    /// permit free takes it without waiting and records zero.
     ReaderWait,
 }
 
@@ -287,9 +288,14 @@ impl BlockRangeStage {
         }
     }
 
+    /// The histogram this stage records in.
+    fn histogram(self) -> metrics::Histogram {
+        metrics::histogram!(STAGE_DURATION_HISTOGRAM, "stage" => self.label())
+    }
+
     /// Records that one chunk spent `elapsed` in this stage.
     pub(crate) fn record(self, elapsed: Duration) {
-        metrics::histogram!(STAGE_DURATION_HISTOGRAM, "stage" => self.label()).record(elapsed);
+        self.histogram().record(elapsed);
     }
 
     /// Awaits `stage_work` and records how long it took.
@@ -318,6 +324,9 @@ impl BlockRangeStage {
 #[derive(Clone, Debug)]
 pub(crate) struct BlockRangeStreamLimit {
     encoded_range_reads: Arc<Semaphore>,
+    /// The `reader_wait` stage histogram, bound once so a chunk records its
+    /// wait without a registry lookup.
+    reader_wait: metrics::Histogram,
     slots: Arc<Semaphore>,
     waiters: Arc<AtomicUsize>,
     max_streams: NonZeroU32,
@@ -338,18 +347,28 @@ impl BlockRangeStreamLimit {
         )
     }
 
-    #[cfg(test)]
+    /// Takes a free encoded range reader permit without waiting or yielding,
+    /// and records a zero `reader_wait`.
     pub(crate) fn try_encoded_range_read_permit(&self) -> Option<OwnedSemaphorePermit> {
-        self.encoded_range_reads.clone().try_acquire_owned().ok()
+        let permit = self.encoded_range_reads.clone().try_acquire_owned().ok()?;
+        self.reader_wait.record(Duration::ZERO);
+        Some(permit)
+    }
+
+    /// Takes every free encoded range reader permit without recording any.
+    #[cfg(test)]
+    pub(crate) fn hold_free_encoded_range_read_permits(&self) -> Vec<OwnedSemaphorePermit> {
+        std::iter::from_fn(|| self.encoded_range_reads.clone().try_acquire_owned().ok()).collect()
     }
 
     /// Waits for an encoded range reader permit and records the wait as the
     /// `reader_wait` stage.
     pub(crate) async fn encoded_range_read_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
-        BlockRangeStage::ReaderWait
-            .time_async(self.encoded_range_reads.clone().acquire_owned())
-            .await
-            .map_err(|_| Status::unavailable("encoded range reader closed"))
+        let started_at = Instant::now();
+        let permit = self.encoded_range_reads.clone().acquire_owned().await;
+        let waited = started_at.elapsed();
+        self.reader_wait.record(waited);
+        permit.map_err(|_| Status::unavailable("encoded range reader closed"))
     }
 
     /// Creates a limit that admits at most `max_streams` streams at once and
@@ -365,6 +384,7 @@ impl BlockRangeStreamLimit {
         register_refusal_counter();
         Self {
             encoded_range_reads: Arc::new(Semaphore::new(ENCODED_RANGE_READERS)),
+            reader_wait: BlockRangeStage::ReaderWait.histogram(),
             slots: Arc::new(Semaphore::new(permits)),
             waiters: Arc::new(AtomicUsize::new(0)),
             max_streams,

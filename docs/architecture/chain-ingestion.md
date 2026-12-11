@@ -140,12 +140,12 @@ completes a shielded subtree, ingest also compares the derived root with the
 node's. A contradiction stops the writer with `SourceCheckpointMismatch` or
 `SourceSubtreeRootMismatch`, and nothing is committed for that block.
 
-A committed tip reaches wallets through the chain-event stream, the wallet
-projector, and the readers that publish it.
+A committed tip reaches wallets along independent paths: the chain-event
+stream, the wallet projector, and the readers that publish it.
 [`zinder_chain_tip_visibility_delay_seconds`](../reference/metrics.md#chain-tip-visibility)
-records how long each of these stages takes, from the poll that found the tip
-to the reader serving it, so a slow tip can be traced to the stage that held
-it.
+times each stage, from the node tip poll that found the block to a reader
+serving it, so a slow tip can be traced to the stage that held it. Only the
+RocksDB storage engine records these stages today.
 
 Ingest is ready when the store is within `ingest.follow.lag_threshold_blocks`
 (1 by default) of the node's tip and the mempool owner, when it runs, has
