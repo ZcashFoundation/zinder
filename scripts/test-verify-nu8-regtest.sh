@@ -307,19 +307,32 @@ fi
 
 # A transfer from a script input into a post-quantum output carries its
 # script input in a mined compact block, but GetMempoolTx serves no part of it.
-transfer_parts=$(
-  work="$fixture_root/transfer-parts"
+transfer_parts() (
+  local mode=$1
+  work="$fixture_root/transfer-parts-$mode"
   mkdir -p "$work"
   rpc() {
     case "$1 $2" in
       'getblockhash [5]') echo '"00"' ;;
       'getblock ["00",0]') echo '"0a0b"' ;;
       'getblock ["00",2]')
-        echo '{"height": 5, "hash": "00", "tx": [{"txid": "01", "version": 7, "hex": "aa",
-          "vin": [{"txid": "02", "vout": 0}], "vout": [],
-          "pqvout": [{"n": 0, "valueZat": 5, "format": 1, "scheme": 1, "commitment": "cc"}]},
-          {"txid": "03", "version": 7, "hex": "bb", "vin": [{"coinbase": "00"}], "vout": [],
-            "pqvout": [{"n": 0, "valueZat": 6, "format": 0, "scheme": 1, "commitment": "dd"}]}]}' ;;
+        jq -nc --arg mode "$mode" '
+          {height: 5, hash: "00", tx: [{txid: "01", version: 7, hex: "0700008020a38787",
+            vin: [{txid: "02", vout: 0}], vout: [],
+            valuePoolDeltas: [
+              {bundleType: 5, bundleVariant: 0, valueZat: -1000},
+              {bundleType: 5, bundleVariant: 1, valueZat: -1},
+              {bundleType: 6, bundleVariant: 0, valueZat: -500000},
+              {bundleType: 6, bundleVariant: 1, valueZat: 7},
+              {bundleType: 4, bundleVariant: 0, valueZat: -2}],
+            pqvout: [{n: 0, valueZat: 5, format: 1, scheme: 1, commitment: "cc"}]},
+            {txid: "03", version: 7, hex: "0700008020a38787", vin: [{coinbase: "00"}],
+              vout: [], pqvout: [{n: 0, valueZat: 6, format: 0, scheme: 1, commitment: "dd"}]}]}
+          | if $mode == "old-group" then .tx[0].hex = "07000080f7ffffff"
+            elif $mode == "duplicate-fee" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[0]]
+            elif $mode == "duplicate-nsm" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[2]]
+            elif $mode == "positive-nsm" then .tx[0].valuePoolDeltas[2].valueZat = 1
+            else . end' ;;
       *) return 1 ;;
     esac
   }
@@ -327,11 +340,29 @@ transfer_parts=$(
   eval "$(extract_function block_hash_at)"
   eval "$(extract_function base64_map)"
   eval "$(extract_function snapshot_node_chain)"
-  snapshot_node_chain "$work/chain.jsonl" 5 5 && jq -c '.txs[] | {compact, mempool_compact, script_input_count}' "$work/chain.jsonl"
+  snapshot_node_chain "$work/chain.jsonl" 5 5 \
+    && jq -c '.txs[] | {compact, mempool_compact, script_input_count, fee_delta, nsm_delta}' "$work/chain.jsonl"
 )
-[[ "$transfer_parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1}
-{"compact":0,"mempool_compact":0,"script_input_count":1}' ]] \
-  || fail "a transfer from a script input into a post-quantum output counts its parts as $transfer_parts"
+parts=$(transfer_parts valid) || fail "the verifier rejected the ZIP 248 group ID, fee, and NSM delta"
+[[ "$parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1,"fee_delta":-1000,"nsm_delta":-500000}
+{"compact":0,"mempool_compact":0,"script_input_count":1,"fee_delta":null,"nsm_delta":null}' ]] \
+  || fail "the verifier misread the transfer's parts, ZIP 248 fee, or ZIP 233 NSM delta: $parts"
+if transfer_parts old-group >"$fixture_root/old-group.log" 2>&1; then
+  fail "the verifier accepted the former version 7 group ID"
+fi
+grep -Fq 'lacks the ZIP 248 group ID' "$fixture_root/old-group.log" || fail "missing old group ID refusal"
+if transfer_parts duplicate-fee >"$fixture_root/duplicate-fee.log" 2>&1; then
+  fail "the verifier accepted duplicate fee bundles"
+fi
+grep -Fq 'duplicate ZIP 248 fee bundle' "$fixture_root/duplicate-fee.log" || fail "missing duplicate fee refusal"
+if transfer_parts duplicate-nsm >"$fixture_root/duplicate-nsm.log" 2>&1; then
+  fail "the verifier accepted duplicate NSM bundles"
+fi
+grep -Fq 'duplicate ZIP 233 NSM bundle' "$fixture_root/duplicate-nsm.log" || fail "missing duplicate NSM refusal"
+if transfer_parts positive-nsm >"$fixture_root/positive-nsm.log" 2>&1; then
+  fail "the verifier accepted a positive NSM delta"
+fi
+grep -Fq 'positive ZIP 233 NSM delta' "$fixture_root/positive-nsm.log" || fail "missing positive NSM refusal"
 
 # E8 replaces blocks down to the newest one holding a version 7 transaction
 # that GetMempoolTx serves, which a transfer from only script inputs into
@@ -683,24 +714,89 @@ e4_spent_values() {
 [[ "$(e4_spent_values null)" == "mismatch E4 ExplorerQuery.TransactionDetail resolves the spent value of none of 2 post-quantum inputs" ]] \
   || fail "E4 passed although Explorer resolved no post-quantum input value: $(e4_spent_values null)"
 
-# A version 7 transaction that is not a coinbase states a fee, so a missing
-# node fee bundle fails E7 even when every surface omits the fee as well.
-no_fee_bundle=$(
-  work="$fixture_root/e7-no-fee-bundle"
-  mkdir -p "$work"
-  echo '{"txid":"a","txid_b64":"YQ==","version":7,"index":1,"fee_delta":null,"compact":1}' \
-    >"$work/v7-transactions.jsonl"
-  echo '{"txs":[{"txid_b64":"YQ==","fee":null}]}' >"$work/native-compact.jsonl"
-  echo '{"txs":[{"txid_b64":"YQ==","fee":0}]}' >"$work/lightwalletd-compact.jsonl"
-  echo '{"a":{"detail":{}}}' >"$work/transaction-reads.json"
-  eval "$jq_definitions"
-  tally() { printf '%s %s\n%s' "$1" "$2" "$3"; }
-  note() { :; }
-  eval "$(extract_function check_e7_mined)"
-  check_e7_mined
-)
-[[ "$no_fee_bundle" == "E7 4
-a: the node reports no fee bundle for it" ]] || fail "E7 accepted a version 7 transaction without a node fee bundle: $no_fee_bundle"
+# ZIP 248 elides zero deltas, so a non-coinbase version 7 transaction with no
+# fee bundle has fee 0. Every surface must report 0 (omitted fees fail), and a
+# positive non-coinbase fee delta still fails E7.
+e7_zero_fee_outcome() {
+  local mode=$1
+  (
+    work="$fixture_root/e7-zero-fee-$mode"
+    mkdir -p "$work"
+    local fee_delta=null native_fee=0 lwd_fee=0 explorer_fee='"0"'
+    case "$mode" in
+      valid) ;;
+      missing-explorer-fee) explorer_fee=null ;;
+      missing-native-fee) native_fee=null ;;
+      positive-delta) fee_delta=100 ;;
+      *) fail "unknown e7_zero_fee_outcome mode: $mode" ;;
+    esac
+    jq -nc --argjson delta "$fee_delta" \
+      '{txid:"a",txid_b64:"YQ==",version:7,index:1,fee_delta:$delta,compact:1}' \
+      >"$work/v7-transactions.jsonl"
+    jq -nc --argjson fee "$native_fee" '{txs:[{txid_b64:"YQ==",fee:$fee}]}' \
+      >"$work/native-compact.jsonl"
+    jq -nc --argjson fee "$lwd_fee" '{txs:[{txid_b64:"YQ==",fee:$fee}]}' \
+      >"$work/lightwalletd-compact.jsonl"
+    if [[ "$explorer_fee" == null ]]; then
+      echo '{"a":{"detail":{}}}' >"$work/transaction-reads.json"
+    else
+      jq -nc --argjson fee "$explorer_fee" '{a:{detail:{paidFeeZat:$fee}}}' \
+        >"$work/transaction-reads.json"
+    fi
+    eval "$jq_definitions"
+    tally() { printf '%s %s\n%s' "$1" "$2" "$3"; }
+    note() { :; }
+    eval "$(extract_function check_e7_mined)"
+    check_e7_mined
+  )
+}
+[[ "$(e7_zero_fee_outcome valid)" == "E7 4" ]] \
+  || fail "E7 rejected a zero-fee version 7 transaction without NSM: $(e7_zero_fee_outcome valid)"
+grep -Fq 'a: ExplorerQuery.TransactionDetail paid_fee_zat null, node fee 0' \
+  <<<"$(e7_zero_fee_outcome missing-explorer-fee)" \
+  || fail "E7 accepted an omitted Explorer paid_fee_zat for a zero-fee transaction: $(e7_zero_fee_outcome missing-explorer-fee)"
+grep -Fq 'a: WalletQuery.CompactBlocksInRange fee_zat null, node fee 0' \
+  <<<"$(e7_zero_fee_outcome missing-native-fee)" \
+  || fail "E7 accepted an omitted WalletQuery fee_zat for a zero-fee transaction: $(e7_zero_fee_outcome missing-native-fee)"
+grep -Fq 'a: the node reports a positive fee delta 100' \
+  <<<"$(e7_zero_fee_outcome positive-delta)" \
+  || fail "E7 accepted a positive non-coinbase fee delta: $(e7_zero_fee_outcome positive-delta)"
+
+# Pending mempool comparison treats a mined copy with an elided zero fee delta
+# as fee 0 and fails if getrawmempool reports a nonzero fee.
+mempool_zero_fee_outcome() {
+  local node_fee=$1
+  (
+    work="$fixture_root/mempool-zero-fee-$node_fee"
+    mkdir -p "$work"
+    echo '{"txid":"u","txid_b64":"dQ==","version":7,"index":1,"hex_b64":"aGV4","fee_delta":null,"mempool_compact":0,"vout":[],"pqvout":[]}' \
+      >"$work/resubmitted.jsonl"
+    jq -nc --argjson fee "$node_fee" '{u: {fee: $fee}}' >"$work/node-mempool.json"
+    all_pools='["TRANSPARENT"]'
+    wallet() { echo '{"entries": [{"transactionId": "u", "rawTransactionBytes": "aGV4", "compactTransactionData": {"feeZat": "0"}}]}'; }
+    explorer() {
+      echo '{"entries": [{"transactionId": "u", "version": {"kind": "TRANSACTION_VERSION_KIND_V7"}, "paidFeeZat": "0"}]}'
+    }
+    lightwalletd() { :; }
+    read_transactions() {
+      cat >/dev/null
+      echo '{"u": {"native": {"location": {"inMempool": {"compactTransactionData": {"feeZat": "0"}}}},
+        "detail": {"location": {"inMempool": {}}, "paidFeeZat": "0"}}}' >"$1"
+    }
+    tally() { [[ "$1" != E7 ]] || printf '%s %s\n%s' "$1" "$2" "$3"; }
+    note() { :; }
+    eval "$jq_definitions"
+    eval "$(extract_function pages)"
+    eval "$(extract_function read_mempool_surfaces)"
+    eval "$(extract_function check_mempool_surfaces)"
+    check_mempool_surfaces "$work/node-mempool.json"
+  )
+}
+[[ "$(mempool_zero_fee_outcome 0)" == "E7 5" ]] \
+  || fail "mempool E7 rejected a zero-fee version 7 transaction with elided mined fee delta: $(mempool_zero_fee_outcome 0)"
+grep -Fq 'u: node getrawmempool fee 1000, mined fee 0' \
+  <<<"$(mempool_zero_fee_outcome 0.00001)" \
+  || fail "mempool E7 accepted a mismatched getrawmempool fee against an elided mined fee delta: $(mempool_zero_fee_outcome 0.00001)"
 
 # A transaction with only post-quantum parts has no compact parts, so a compact
 # surface that lists it fails E11 even though its empty lists match the node.
@@ -878,7 +974,7 @@ e1_outcome() {
   )
 }
 [[ "$(e1_outcome populated)" == "passed E1" ]] || fail "E1 rejected a funded and spent post-quantum coin: $(e1_outcome populated)"
-grep -q '^mismatch E1 the node chain after NU8 holds {"version_7":0,"pqvout":0,"pqvin":0}' <<<"$(e1_outcome empty)" \
+grep -q '^mismatch E1 the node chain after NU8 holds {"version_7":0,"pqvout":0,"pqvin":0,"nsm":0}' <<<"$(e1_outcome empty)" \
   || fail "E1 passed a chain without post-quantum coins: $(e1_outcome empty)"
 
 # A block range or block detail read that fails is a mismatch for each block
@@ -1753,5 +1849,80 @@ tip_outcome() {
   || fail "the tip wait accepted services that do not answer: $(tip_outcome unanswered)"
 grep -q 'ExplorerQuery=\[0a0b, and a block at 4\]$' <<<"$(tip_outcome ahead)" \
   || fail "the tip wait accepted an Explorer that serves a block above the tip: $(tip_outcome ahead)"
+
+# E16 checks mined version 7 transactions carrying a ZIP 233 NSM delta (bundle
+# type 6, variant 0): exact mined bytes, v7 decoding, and paidFeeZat matching
+# the fee bundle alone rather than folding in the NSM delta.
+e16_outcome() {
+  local mode=$1
+  (
+    work="$fixture_root/e16-$mode"
+    mkdir -p "$work"
+    declare -A not_run=()
+    if [[ "$mode" == empty ]]; then
+      echo '{"txid":"a","version":7,"index":1,"height":133,"hex_b64":"AA==","fee_delta":-10000,"nsm_delta":null}' \
+        >"$work/v7-transactions.jsonl"
+      echo '{}' >"$work/transaction-reads.json"
+    else
+      local fee_delta="-10000" paid_fee="10000"
+      case "$mode" in
+        populated) ;;
+        fee-includes-nsm) paid_fee="510000" ;;
+        zero-fee) fee_delta="null"; paid_fee="0" ;;
+        zero-fee-includes-nsm) fee_delta="null"; paid_fee="500000" ;;
+        zero-fee-omitted) fee_delta="null"; paid_fee="null" ;;
+        positive-fee) fee_delta="100"; paid_fee="0" ;;
+        missing-read) ;;
+        *) fail "unknown e16_outcome mode: $mode" ;;
+      esac
+      jq -nc --argjson delta "$fee_delta" \
+        '{txid:"a",version:7,index:1,height:133,hex_b64:"AA==",fee_delta:$delta,nsm_delta:-500000}' \
+        >"$work/v7-transactions.jsonl"
+      if [[ "$mode" == missing-read ]]; then
+        echo '{"a": {"native": null, "detail": null}}' >"$work/transaction-reads.json"
+      elif [[ "$paid_fee" == null ]]; then
+        jq -nc '{a: {
+          native: {location: {mined: {location: {blockHeight: 133, txIndexInBlock: 1}, rawTransactionBytes: "AA=="}}},
+          detail: {facts: {version: {kind: "TRANSACTION_VERSION_KIND_V7"}}}
+        }}' >"$work/transaction-reads.json"
+      else
+        jq -nc --arg fee "$paid_fee" '{a: {
+          native: {location: {mined: {location: {blockHeight: 133, txIndexInBlock: 1}, rawTransactionBytes: "AA=="}}},
+          detail: {facts: {version: {kind: "TRANSACTION_VERSION_KIND_V7"}}, paidFeeZat: $fee}
+        }}' >"$work/transaction-reads.json"
+      fi
+    fi
+    eval "$jq_definitions"
+    tally() { printf 'tally %s %s\n%s' "$1" "$2" "$3"; }
+    note() { printf 'note %s %s\n' "$1" "$2"; }
+    eval "$(extract_function check_e16)"
+    check_e16
+    [[ -z "${not_run[E16]:-}" ]] || printf 'not_run E16 %s\n' "${not_run[E16]}"
+  )
+}
+[[ "$(e16_outcome populated)" == "tally E16 4
+note E16 1 ZIP 233 NSM transactions (500000 zat removed from circulation)" ]] \
+  || fail "E16 rejected a valid ZIP 233 NSM transaction: $(e16_outcome populated)"
+[[ "$(e16_outcome zero-fee)" == "tally E16 4
+note E16 1 ZIP 233 NSM transactions (500000 zat removed from circulation)" ]] \
+  || fail "E16 rejected a valid zero-fee ZIP 233 NSM transaction: $(e16_outcome zero-fee)"
+grep -Fq 'a: ExplorerQuery.TransactionDetail paid_fee_zat 510000, node fee 10000 (nsm_delta -500000)' \
+  <<<"$(e16_outcome fee-includes-nsm)" \
+  || fail "E16 accepted a paid_fee_zat that folded in the NSM delta: $(e16_outcome fee-includes-nsm)"
+grep -Fq 'a: ExplorerQuery.TransactionDetail paid_fee_zat 500000, node fee 0 (nsm_delta -500000)' \
+  <<<"$(e16_outcome zero-fee-includes-nsm)" \
+  || fail "E16 accepted a zero-fee NSM transaction whose paid_fee_zat folded in the NSM delta: $(e16_outcome zero-fee-includes-nsm)"
+grep -Fq 'a: ExplorerQuery.TransactionDetail paid_fee_zat null, node fee 0 (nsm_delta -500000)' \
+  <<<"$(e16_outcome zero-fee-omitted)" \
+  || fail "E16 accepted a zero-fee NSM transaction with omitted paid_fee_zat: $(e16_outcome zero-fee-omitted)"
+grep -Fq 'a: the node reports a positive fee delta 100' \
+  <<<"$(e16_outcome positive-fee)" \
+  || fail "E16 accepted a positive non-coinbase fee delta: $(e16_outcome positive-fee)"
+grep -Fq 'a: WalletQuery.Transaction does not report it mined' <<<"$(e16_outcome missing-read)" \
+  || fail "E16 accepted a missing WalletQuery.Transaction read: $(e16_outcome missing-read)"
+grep -Fq 'a: ExplorerQuery.TransactionDetail failed' <<<"$(e16_outcome missing-read)" \
+  || fail "E16 accepted a failed ExplorerQuery.TransactionDetail read: $(e16_outcome missing-read)"
+[[ "$(e16_outcome empty)" == "not_run E16 the node chain holds no ZIP 233 NSM transaction" ]] \
+  || fail "E16 did not mark an NSM-free chain as not run: $(e16_outcome empty)"
 
 echo "verify-nu8-regtest checks passed"

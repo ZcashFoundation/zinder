@@ -1665,6 +1665,21 @@ fn validate_canonical_block_supplement_limits(
                 "canonical supplement orchard anchor disagrees with public_facts".to_owned(),
             ));
         }
+        if tx_sup.public_facts.version == TransactionVersion::V7
+            && tx_sup.public_facts.zip233_amount_zat != tx_sup.fee_and_burn.burn_zat
+        {
+            return Err(SettledSegmentsError::Integrity(
+                "canonical supplement burn_zat disagrees with public_facts.zip233_amount_zat"
+                    .to_owned(),
+            ));
+        }
+        if tx_sup.public_facts.version != TransactionVersion::V7
+            && tx_sup.public_facts.zip233_amount_zat.is_some()
+        {
+            return Err(SettledSegmentsError::InvalidFormat(
+                "zip233_amount_zat requires a version 7 transaction".to_owned(),
+            ));
+        }
         ensure_within_limit(
             tx_sup.public_facts.unsupported_sections.len(),
             MAX_LIVE_TAIL_UNSUPPORTED_SECTIONS,
@@ -1939,7 +1954,7 @@ fn decode_canonical_tx_supplement(
     cursor: &mut ByteReader<'_>,
 ) -> Result<CanonicalTransactionSupplement, SettledSegmentsError> {
     let tx_index = cursor.read_u64_be("canonical_tx_sup.tx_index")?;
-    let public_facts = decode_public_facts(cursor)?;
+    let mut public_facts = decode_public_facts(cursor)?;
     let serialized_bytes_digest = SerializedBytesDigest::from_bytes(
         cursor.read_array::<32>("canonical_tx_sup.serialized_bytes_digest")?,
     );
@@ -1963,6 +1978,9 @@ fn decode_canonical_tx_supplement(
         fee_zat: decode_opt_u64(cursor, "canonical_tx_sup.fee_zat")?,
         burn_zat: decode_opt_u64(cursor, "canonical_tx_sup.burn_zat")?,
     };
+    if public_facts.version == TransactionVersion::V7 {
+        public_facts.zip233_amount_zat = fee_and_burn.burn_zat;
+    }
     let explicit_transparent_facts =
         decode_explicit_transparent_facts(cursor, public_facts.version == TransactionVersion::V7)?;
     let version_7_facts = if public_facts.version == TransactionVersion::V7 {
@@ -2092,6 +2110,7 @@ fn decode_public_facts(
         is_coinbase,
         unsupported_sections,
         explicit_fee_zat,
+        zip233_amount_zat: None,
     })
 }
 
@@ -2681,6 +2700,7 @@ mod tests {
                 is_coinbase: true,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
             serialized_bytes_digest: SerializedBytesDigest::from_bytes([0x77; 32]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
@@ -2825,6 +2845,7 @@ mod tests {
         transaction.public_facts.version = TransactionVersion::V7;
         transaction.public_facts.consensus_branch_id = Some(ConsensusBranchId::new(0x42E1_3092));
         transaction.public_facts.explicit_fee_zat = Some(21_200);
+        transaction.public_facts.zip233_amount_zat = Some(100);
         transaction
             .transparent_outputs
             .push(TransparentOutputFact::post_quantum(
@@ -2865,6 +2886,8 @@ mod tests {
             .and_then(|meta| meta.transactions.first())
             .ok_or("canonical metadata missing")?;
         assert_eq!(transaction.public_facts.explicit_fee_zat, Some(21_200));
+        assert_eq!(transaction.public_facts.zip233_amount_zat, Some(100));
+        assert_eq!(transaction.fee_and_burn.burn_zat, Some(100));
         let mut raw_explicit = Vec::new();
         encode_explicit_transparent_facts(
             &mut raw_explicit,
@@ -2926,6 +2949,12 @@ mod tests {
         let mut earlier = version_7.clone();
         earlier.public_facts.version = TransactionVersion::V5;
         earlier.public_facts.explicit_fee_zat = None;
+        let refusal = encode_record_of(&earlier)
+            .err()
+            .ok_or("zip233_amount_zat on version 5 encoded")?;
+        assert!(is_invalid_format(&refusal, "zip233_amount_zat"));
+        earlier.public_facts.zip233_amount_zat = None;
+        earlier.fee_and_burn.burn_zat = None;
 
         // Post-quantum inputs or lockbox deposits on a version 5 transaction.
         let refusal = encode_record_of(&earlier)

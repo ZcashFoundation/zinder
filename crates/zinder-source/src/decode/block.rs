@@ -12,7 +12,7 @@ use zebra_chain::{
         CompactSizeMessage, SerializationError, TrustedPreallocate as _, ZcashDeserialize as _,
         ZcashDeserializeInto as _, ZcashSerialize as _,
     },
-    transaction::{Hash as ZebraTransactionHash, Transaction as ZebraTransaction},
+    transaction::{Hash as ZebraTransactionHash, MIN_TX_SIZE, Transaction as ZebraTransaction},
 };
 use zinder_core::{
     BlockHash, BlockHeader, BlockHeaderArtifact, BlockHeight, BlockId, TransactionId,
@@ -21,7 +21,7 @@ use zinder_core::{
 
 use super::{
     DecodeError, DecodedTransaction,
-    transaction::{LibraryTransaction, read_library_transaction, within_block_byte_limit},
+    transaction::{read_transaction, within_block_byte_limit},
 };
 
 /// One block the decoder accepted, with each transaction and the bytes it
@@ -57,6 +57,25 @@ impl DecodedBlock {
         self.transactions
             .first()
             .and_then(DecodedTransaction::coinbase_height)
+    }
+
+    /// Serializes the decoded block header, transaction count, and
+    /// transactions back to Zcash wire bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the header, transaction count, or any
+    /// transaction fails to serialize.
+    pub fn serialize_to_vec(&self) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.header.header.zcash_serialize(&mut bytes)?;
+        let transaction_count =
+            CompactSizeMessage::try_from(self.transactions.len()).map_err(std::io::Error::other)?;
+        transaction_count.zcash_serialize(&mut bytes)?;
+        for transaction in &self.transactions {
+            transaction.write_to(&mut bytes)?;
+        }
+        Ok(bytes)
     }
 }
 
@@ -259,13 +278,7 @@ fn malformed(error: SerializationError) -> DecodeError {
 ///
 /// The limits match `Block::zcash_deserialize` in the pinned `zebra-chain`: at most
 /// `MAX_BLOCK_BYTES`, a transaction count within `max_allocation`, and
-/// transactions that together take at least the smallest valid size of each.
-/// Each transaction goes through the deserializer of the backend its header
-/// selects, and that deserializer's checks. The smallest valid size is
-/// `MIN_TRANSPARENT_TX_SIZE` for the versions `zebra-chain` decodes, and one
-/// byte less for version 7, a size only a coinbase transaction reaches. A
-/// block has one coinbase transaction, so the count limit `zebra-chain`
-/// derives from `MIN_TRANSPARENT_TX_SIZE` still holds.
+/// transactions that average at least `MIN_TX_SIZE` bytes.
 fn parse_block(raw_block_bytes: &[u8]) -> Result<DecodedBlock, DecodeError> {
     let source_byte_count = raw_block_bytes.len();
     let mut reader = Cursor::new(raw_block_bytes).take(MAX_BLOCK_BYTES);
@@ -290,24 +303,20 @@ fn parse_block(raw_block_bytes: &[u8]) -> Result<DecodedBlock, DecodeError> {
     let readable_bytes = within_block_byte_limit(raw_block_bytes);
     let remaining_at_first_transaction = reader.limit();
     let mut transactions = Vec::new();
-    let mut minimum_byte_count = 0_u64;
-    for _ in 0..transaction_count {
+    for parsed_count in 1..=transaction_count {
         let transaction_offset = bytes_consumed(&reader);
-        let transaction = read_library_transaction(
+        let transaction = read_transaction(
             &mut reader,
             readable_bytes.get(transaction_offset..).unwrap_or_default(),
         )
         .map_err(|error| error.for_input_of_length(source_byte_count))?;
         let transaction_end = bytes_consumed(&reader);
-        if let LibraryTransaction::Zebra(zebra_transaction) = &transaction {
-            debug_assert_eq!(
-                zebra_transaction.zcash_serialized_size(),
-                transaction_end - transaction_offset,
-                "a transaction's parsed byte count must equal its serialized size",
-            );
-        }
-        minimum_byte_count += transaction.minimum_serialized_size();
-        if remaining_at_first_transaction - reader.limit() < minimum_byte_count {
+        debug_assert_eq!(
+            transaction.zcash_serialized_size(),
+            transaction_end - transaction_offset,
+            "a transaction's parsed byte count must equal its serialized size",
+        );
+        if remaining_at_first_transaction - reader.limit() < parsed_count * MIN_TX_SIZE {
             return Err(malformed(SerializationError::Parse(
                 "block transactions are smaller than the smallest valid transaction",
             )));

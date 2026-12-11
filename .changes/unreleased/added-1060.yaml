@@ -1,0 +1,10 @@
+kind: added
+body: |-
+  The experimental NU8 preview reads version 7 transactions, post-quantum transparent outputs, and ZIP 233 burns through `zebra-chain` 18.0.0, the release Zebra 8.0.0-rc.0 uses. Explorer value-pool flow accounting excludes ZIP 233 burns from deshielding transparent flows. Cipherscan reports the ZIP 1018 FDLDF lockbox pool as a known lockbox, so Zebra 8 value-pool responses keep supply and privacy statistics complete.
+
+  This release changes the canonical and Explorer store layouts. Rebuild canonical, wallet, and Explorer stores in clean paths, or use a fresh PostgreSQL database or schema. Keep the previous stores or a matching backup to roll back.
+time: 2026-12-08T22:15:26.410989597Z
+custom:
+    Bump: minor
+    PR: "1060"
+    Upgrade: canonical-layout

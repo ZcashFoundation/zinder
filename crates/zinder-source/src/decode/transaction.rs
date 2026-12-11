@@ -2,29 +2,56 @@
 
 use std::{fmt, io::Cursor, ops::Range, sync::Arc};
 
-use zcash_primitives::transaction::TxVersion as LibrustzcashTransactionVersion;
+use zcash_primitives::transaction::{
+    TxVersion as LibrustzcashTransactionVersion, components::transparent::script_serialized_size,
+    zip248::BundleType,
+};
+use zcash_protocol::{constants::V7_TX_VERSION, value::Zatoshis};
+use zcash_transparent::bundle::{Authorized, Bundle, OutPoint, TxIn, pq};
 use zebra_chain::{
     block::MAX_BLOCK_BYTES,
     parameters::NetworkUpgrade as ZebraNetworkUpgrade,
-    serialization::{ZcashDeserialize as _, ZcashSerialize},
-    transaction::{
-        LockTime as ZebraLockTime, MIN_TRANSPARENT_TX_SIZE, Transaction as ZebraTransaction,
-    },
+    serialization::{ZcashDeserialize as _, ZcashSerialize as _},
+    transaction::Transaction as ZebraTransaction,
     transparent::Input as ZebraTransparentInput,
 };
 use zinder_core::{
     AuthDigest, BlockHeight, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
-    LockTime, LockboxDeposit, NetworkUpgradeActivations, PostQuantumTransparentFacts,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
-    TransparentOutputFact, UnsupportedSection, Wtxid, classify_privacy_shape,
+    LockTime, LockboxDeposit, NetworkUpgradeActivations, PostQuantumOutput,
+    PostQuantumTransparentFacts, TransactionComponentCounts, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
+    classify_privacy_shape,
 };
 
 use super::{
     DecodeError,
-    zakura::{self, Backend, ZakuraTransaction},
+    error::read_u32_le,
+    v7_refusal::{V7_HEADER, classify_v7_refusal},
 };
+
+/// The newest transaction version this build decodes.
+///
+/// [`classify_transaction_version`] matches every library version
+/// exhaustively, so a library release that names a newer version fails to
+/// build until this follows it.
+pub(super) const NEWEST_TRANSACTION_VERSION: u32 = V7_TX_VERSION;
+
+/// Lock times below this value are block heights; the rest are Unix times.
+const LOCK_TIME_THRESHOLD: u32 = 500_000_000;
+
+/// Bytes of a transparent input's previous output and sequence number: a
+/// 32-byte transaction ID, a 4-byte output index, and a 4-byte `nSequence`.
+const OUTPOINT_AND_SEQUENCE_SIZE: usize = 32 + 4 + 4;
+
+/// Bytes of a transparent output's value.
+const OUTPUT_VALUE_SIZE: usize = 8;
+
+/// Fixed wire size of ZIP 248 variant-0 transparent `sighashInfo`.
+const SIGHASH_INFO_V0_SIZE: usize = 2;
+
+type TransparentBundle = Bundle<Authorized, Zatoshis>;
 
 /// Bytes of a note ciphertext that a compact output carries for wallet
 /// trial decryption.
@@ -61,16 +88,8 @@ pub struct TransactionPublicFactSet {
 /// pays for nothing else.
 #[derive(Clone)]
 pub struct DecodedTransaction {
-    transaction: LibraryTransaction,
+    transaction: Arc<ZebraTransaction>,
     byte_range: Range<usize>,
-}
-
-/// The library value behind a [`DecodedTransaction`], from the backend
-/// [`zakura::backend_for`] chose.
-#[derive(Clone)]
-pub(super) enum LibraryTransaction {
-    Zebra(Arc<ZebraTransaction>),
-    Zakura(Arc<ZakuraTransaction>),
 }
 
 impl fmt::Debug for DecodedTransaction {
@@ -120,7 +139,7 @@ pub fn decode_transaction(raw_transaction_bytes: &[u8]) -> Result<DecodedTransac
 pub fn decode_transaction_prefix(bytes: &[u8]) -> Result<DecodedTransaction, DecodeError> {
     let readable_bytes = within_block_byte_limit(bytes);
     let mut cursor = Cursor::new(readable_bytes);
-    let transaction = read_library_transaction(&mut cursor, readable_bytes)?;
+    let transaction = read_transaction(&mut cursor, readable_bytes)?;
     let consumed_byte_count = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
     Ok(DecodedTransaction::new(transaction, 0..consumed_byte_count))
 }
@@ -136,68 +155,53 @@ pub(super) fn within_block_byte_limit(bytes: &[u8]) -> &[u8] {
         .unwrap_or(bytes)
 }
 
-/// Decodes the transaction `reader` yields with the backend its header
-/// selects. `transaction_bytes` starts with the same transaction and
-/// classifies a refusal; it holds only bytes `reader` can reach.
+/// Decodes the transaction `reader` yields. `transaction_bytes` starts with
+/// the same transaction and classifies a refusal; it holds only bytes
+/// `reader` can reach.
 ///
-/// Both backends refuse a transaction that is not a coinbase transaction but
-/// spends the null outpoint. `zebra-chain`'s parser reads such an input as a
-/// coinbase input and leaves the refusal to Zebra's verifier, so no block
-/// holds one; refusing it here keeps every input of a decoded non-coinbase
+/// `zebra-chain`'s parser leaves transaction-local rules to Zebra's verifier,
+/// so two refusals happen here. A version 7 transaction must pass the ZIP 248
+/// rules it decides by itself, such as the sign of its fee and the balance of
+/// its value pool deltas. A transaction that is not a coinbase transaction
+/// must not spend the null outpoint, which the parser reads as a coinbase
+/// input; refusing it keeps every input of a decoded non-coinbase
 /// transaction a spend.
-pub(super) fn read_library_transaction(
+pub(super) fn read_transaction(
     reader: impl std::io::Read,
     transaction_bytes: &[u8],
-) -> Result<LibraryTransaction, DecodeError> {
-    match zakura::backend_for(transaction_bytes) {
-        Backend::Zebra => {
-            let transaction = ZebraTransaction::zcash_deserialize(reader).map_err(|error| {
-                DecodeError::from_transaction_refusal(transaction_bytes, error.to_string())
-            })?;
-            if !transaction.is_coinbase() && !transaction.is_valid_non_coinbase() {
-                return Err(DecodeError::null_outpoint_spend());
-            }
-            Ok(LibraryTransaction::Zebra(Arc::new(transaction)))
+) -> Result<Arc<ZebraTransaction>, DecodeError> {
+    let refusal = |reason: String| {
+        if read_u32_le(transaction_bytes, 0) == Some(V7_HEADER) {
+            classify_v7_refusal(transaction_bytes, reason)
+        } else {
+            DecodeError::from_transaction_refusal(transaction_bytes, reason)
         }
-        Backend::Zakura => {
-            zakura::read_transaction(reader, transaction_bytes).map(LibraryTransaction::Zakura)
-        }
+    };
+    let transaction =
+        ZebraTransaction::zcash_deserialize(reader).map_err(|error| refusal(error.to_string()))?;
+    if transaction.tx_version() == LibrustzcashTransactionVersion::V7 {
+        transaction
+            .check_v7_consensus_rules()
+            .map_err(|error| refusal(error.to_string()))?;
     }
-}
-
-impl LibraryTransaction {
-    /// Returns the fewest bytes a valid transaction of this version occupies,
-    /// according to the backend that decoded it.
-    pub(super) fn minimum_serialized_size(&self) -> u64 {
-        match self {
-            Self::Zebra(_) => MIN_TRANSPARENT_TX_SIZE,
-            Self::Zakura(transaction) => zakura::minimum_transaction_size(transaction),
-        }
+    if !transaction.is_coinbase() && !transaction.is_valid_non_coinbase() {
+        return Err(DecodeError::null_outpoint_spend());
     }
+    Ok(Arc::new(transaction))
 }
 
 impl DecodedTransaction {
-    pub(super) const fn new(transaction: LibraryTransaction, byte_range: Range<usize>) -> Self {
+    pub(super) const fn new(transaction: Arc<ZebraTransaction>, byte_range: Range<usize>) -> Self {
         Self {
             transaction,
             byte_range,
         }
     }
 
-    /// Returns the `zebra-chain` value, or `None` when the Zakura backend
-    /// decoded the transaction.
+    /// Returns the `zebra-chain` value.
     #[cfg(test)]
-    pub(super) fn zebra_transaction(&self) -> Option<&ZebraTransaction> {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => Some(transaction),
-            LibraryTransaction::Zakura(_) => None,
-        }
-    }
-
-    /// Returns whether the Zakura backend decoded the transaction.
-    #[cfg(test)]
-    pub(super) const fn is_zakura_decoded(&self) -> bool {
-        matches!(self.transaction, LibraryTransaction::Zakura(_))
+    pub(super) fn zebra_transaction(&self) -> &ZebraTransaction {
+        &self.transaction
     }
 
     /// Returns the transaction ID.
@@ -206,33 +210,22 @@ impl DecodedTransaction {
     /// it is the ZIP 244 digest, which leaves out authorizing data.
     #[must_use]
     pub fn transaction_id(&self) -> TransactionId {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => {
-                TransactionId::from_bytes(transaction.hash().0)
-            }
-            LibraryTransaction::Zakura(transaction) => zakura::transaction_id(transaction),
-        }
+        TransactionId::from_bytes(self.transaction.hash().0)
     }
 
     /// Returns the ZIP 244 authorizing-data digest of a version 5 or later
     /// transaction, or `None` for an earlier version.
     #[must_use]
     pub fn auth_digest(&self) -> Option<AuthDigest> {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => transaction
-                .auth_digest()
-                .map(|digest| AuthDigest::from_bytes(digest.0)),
-            LibraryTransaction::Zakura(transaction) => zakura::auth_digest(transaction),
-        }
+        self.transaction
+            .auth_digest()
+            .map(|digest| AuthDigest::from_bytes(digest.0))
     }
 
     /// Returns the transaction version.
     #[must_use]
     pub fn version(&self) -> TransactionVersion {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => classify_transaction_version(transaction),
-            LibraryTransaction::Zakura(transaction) => zakura::version(transaction),
-        }
+        classify_transaction_version(&self.transaction)
     }
 
     /// Returns the number of bytes the transaction occupies.
@@ -249,40 +242,63 @@ impl DecodedTransaction {
         self.byte_range.clone()
     }
 
+    pub(super) fn write_to(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.transaction.zcash_serialize(writer)
+    }
+
     /// Returns whether this is a coinbase transaction.
     #[must_use]
     pub fn is_coinbase(&self) -> bool {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => transaction.is_coinbase(),
-            LibraryTransaction::Zakura(transaction) => zakura::is_coinbase(transaction),
-        }
+        self.transaction.is_coinbase()
     }
 
     /// Returns the fee the transaction states: the fee bundle of a version 7
     /// transaction that is not a coinbase.
     ///
     /// Returns `None` for a coinbase and for every earlier version, which
-    /// states no fee.
+    /// states no fee. An absent fee bundle delta states a zero-zatoshi fee,
+    /// because ZIP 248 omits zero entries from `mValuePoolDeltas`.
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::Malformed`] when a version 7 fee bundle adds
     /// value instead of paying a fee.
     pub fn stated_fee_zat(&self) -> Result<Option<u64>, DecodeError> {
-        match &self.transaction {
-            LibraryTransaction::Zebra(_) => Ok(None),
-            LibraryTransaction::Zakura(transaction) => zakura::stated_fee_zat(transaction),
+        let transaction = &self.transaction;
+        if transaction.tx_version() != LibrustzcashTransactionVersion::V7
+            || transaction.is_coinbase()
+        {
+            return Ok(None);
         }
+        let fee_delta = transaction
+            .value_pool_deltas()
+            .value_delta(BundleType::FEE)
+            .map_or(0_i64, i64::from);
+        u64::try_from(-fee_delta)
+            .map(Some)
+            .map_err(|_| DecodeError::Malformed {
+                reason: "version 7 fee bundle delta is not a fee".to_owned(),
+            })
+    }
+
+    /// Returns the ZIP 233 NSM removal amount a version 7 transaction states
+    /// in its bundle type 6 value pool delta, or `None` when absent.
+    #[must_use]
+    pub fn zip233_amount_zat(&self) -> Option<u64> {
+        if self.transaction.tx_version() != LibrustzcashTransactionVersion::V7 {
+            return None;
+        }
+        self.transaction
+            .value_pool_deltas()
+            .zip233_amount()
+            .map(u64::from)
     }
 
     /// Returns whether the transaction has transparent inputs, counting a
     /// coinbase input, a version 7 coinbase bundle, and post-quantum inputs.
     #[must_use]
     pub fn has_transparent_inputs(&self) -> bool {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => transaction.has_transparent_inputs(),
-            LibraryTransaction::Zakura(transaction) => zakura::has_transparent_inputs(transaction),
-        }
+        self.transaction.coinbase_bundle().is_some() || self.transaction.has_transparent_inputs()
     }
 
     /// Returns the block height a coinbase transaction states, or `None` for
@@ -292,19 +308,15 @@ impl DecodedTransaction {
     /// a version 7 coinbase bundle states it as a field.
     #[must_use]
     pub fn coinbase_height(&self) -> Option<BlockHeight> {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => transaction
-                .inputs()
-                .into_iter()
-                .next()
-                .and_then(|input| match input {
-                    ZebraTransparentInput::Coinbase { height, .. } => {
-                        Some(BlockHeight::new(height.0))
-                    }
-                    ZebraTransparentInput::PrevOut { .. } => None,
-                }),
-            LibraryTransaction::Zakura(transaction) => zakura::coinbase_height(transaction),
+        if let Some(bundle) = self.transaction.coinbase_bundle() {
+            return Some(BlockHeight::new(u32::from(bundle.block_height())));
         }
+        if !self.transaction.is_coinbase() {
+            return None;
+        }
+        self.transaction
+            .coinbase_height()
+            .map(|height| BlockHeight::new(height.0))
     }
 
     /// Returns the miner data of a coinbase transaction: the coinbase script
@@ -312,14 +324,17 @@ impl DecodedTransaction {
     /// data.
     #[must_use]
     pub fn coinbase_miner_data(&self) -> Option<Vec<u8>> {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => transaction
-                .inputs()
-                .iter()
-                .find_map(ZebraTransparentInput::miner_data)
-                .cloned(),
-            LibraryTransaction::Zakura(transaction) => zakura::coinbase_miner_data(transaction),
+        if let Some(bundle) = self.transaction.coinbase_bundle() {
+            return Some(bundle.coinbase_data().to_vec());
         }
+        if !self.transaction.is_coinbase() {
+            return None;
+        }
+        self.transaction
+            .inputs()
+            .iter()
+            .find_map(ZebraTransparentInput::miner_data)
+            .cloned()
     }
 
     /// Counts the transparent and shielded components of the transaction.
@@ -330,10 +345,7 @@ impl DecodedTransaction {
     /// billion of any component would not validate, so the cap is defensive.
     #[must_use]
     pub fn component_counts(&self) -> TransactionComponentCounts {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => transaction_component_counts(transaction),
-            LibraryTransaction::Zakura(transaction) => zakura::component_counts(transaction),
-        }
+        transaction_component_counts(&self.transaction)
     }
 
     /// Reads the scalar public facts.
@@ -345,27 +357,63 @@ impl DecodedTransaction {
     ///
     /// Returns [`DecodeError::UnknownConsensusBranch`] or
     /// [`DecodeError::Malformed`] when a version 5 or later transaction's
-    /// branch ID and authorizing digest are inconsistent.
+    /// branch ID and authorizing digest are inconsistent, and
+    /// [`DecodeError::Malformed`] when a version 7 fee bundle adds value.
     pub fn public_facts(
         &self,
         mined_height: Option<BlockHeight>,
         activations: &NetworkUpgradeActivations,
     ) -> Result<TransactionPublicFacts, DecodeError> {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => transaction_public_facts(
-                transaction,
-                self.serialized_size(),
-                mined_height,
-                activations,
-            ),
-            LibraryTransaction::Zakura(transaction) => {
-                zakura::public_facts(transaction, self.serialized_size())
-            }
-        }
+        let transaction = &self.transaction;
+        let version = classify_transaction_version(transaction);
+        let counts = transaction_component_counts(transaction);
+        let orchard_value_balance_zat = transaction.has_orchard_shielded_data().then(|| {
+            transaction
+                .orchard_value_balance()
+                .orchard_amount()
+                .zatoshis()
+        });
+        let orchard_anchor = transaction.orchard_anchor().map(<[u8; 32]>::from);
+        let ironwood_value_balance_zat = transaction.has_ironwood_shielded_data().then(|| {
+            transaction
+                .ironwood_value_balance()
+                .ironwood_amount()
+                .zatoshis()
+        });
+        let is_coinbase = transaction.is_coinbase();
+        let unsupported_sections = if version.is_supported() {
+            Vec::new()
+        } else {
+            vec![UnsupportedSection::FutureVersionHeader]
+        };
+        let consensus_branch_id =
+            resolve_consensus_branch_id(transaction, mined_height, activations);
+        let (transaction_id, auth_digest, wtxid) = transaction_identifiers(transaction)?;
+
+        Ok(TransactionPublicFacts {
+            transaction_id,
+            auth_digest,
+            wtxid,
+            version,
+            consensus_branch_id,
+            lock_time: extract_lock_time(transaction),
+            expiry_height: extract_expiry_height(transaction),
+            size_bytes: u32::try_from(self.serialized_size()).unwrap_or(u32::MAX),
+            counts,
+            orchard_value_balance_zat,
+            orchard_anchor,
+            ironwood_value_balance_zat,
+            privacy_shape: classify_privacy_shape(counts, is_coinbase, version),
+            is_coinbase,
+            unsupported_sections,
+            explicit_fee_zat: self.stated_fee_zat()?,
+            zip233_amount_zat: self.zip233_amount_zat(),
+        })
     }
 
-    /// Reads the scalar facts, the intrinsic value balances, and the ordered
-    /// transparent inputs and outputs.
+    /// Reads the scalar facts, the intrinsic value balances, the ordered
+    /// transparent inputs and outputs, and a version 7 coinbase's lockbox
+    /// deposits.
     ///
     /// # Errors
     ///
@@ -377,17 +425,16 @@ impl DecodedTransaction {
         mined_height: Option<BlockHeight>,
         activations: &NetworkUpgradeActivations,
     ) -> Result<TransactionPublicFactSet, DecodeError> {
-        match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => zebra_public_fact_set(
-                transaction,
-                self.serialized_size(),
-                mined_height,
-                activations,
-            ),
-            LibraryTransaction::Zakura(transaction) => {
-                zakura::public_fact_set(transaction, self.serialized_size())
-            }
-        }
+        let transaction = &self.transaction;
+        let bundle = transaction.transparent_bundle();
+        Ok(TransactionPublicFactSet {
+            public_facts: self.public_facts(mined_height, activations)?,
+            intrinsic_value_balances: transaction_intrinsic_value_balances(transaction)?,
+            transparent_inputs: bundle.map_or(Ok(Vec::new()), transparent_inputs)?,
+            transparent_outputs: bundle.map_or(Ok(Vec::new()), transparent_outputs)?,
+            post_quantum_inputs: bundle.map_or(Ok(Vec::new()), post_quantum_inputs)?,
+            lockbox_deposits: lockbox_deposits(transaction)?,
+        })
     }
 
     /// Reads a version 7 transaction's post-quantum outputs and the outpoints
@@ -395,11 +442,20 @@ impl DecodedTransaction {
     /// leaves out. Both lists are empty for any other transaction.
     #[must_use]
     pub fn post_quantum_transparent_facts(&self) -> PostQuantumTransparentFacts {
-        match &self.transaction {
-            LibraryTransaction::Zebra(_) => PostQuantumTransparentFacts::default(),
-            LibraryTransaction::Zakura(transaction) => {
-                zakura::post_quantum_transparent_facts(transaction)
-            }
+        let Some(bundle) = self.transaction.transparent_bundle() else {
+            return PostQuantumTransparentFacts::default();
+        };
+        PostQuantumTransparentFacts {
+            outputs: bundle
+                .pq_outputs()
+                .iter()
+                .map(post_quantum_output)
+                .collect(),
+            spent_outpoints: bundle
+                .pq_inputs()
+                .iter()
+                .map(|input| transparent_outpoint(input.prevout()))
+                .collect(),
         }
     }
 
@@ -416,46 +472,18 @@ impl DecodedTransaction {
     /// Returns [`DecodeError::Malformed`] only when a note ciphertext is
     /// shorter than the compact prefix.
     pub fn compact_transaction_data(&self) -> Result<CompactTransactionData, DecodeError> {
-        let transaction = match &self.transaction {
-            LibraryTransaction::Zebra(transaction) => transaction,
-            LibraryTransaction::Zakura(transaction) => {
-                return zakura::compact_transaction_data(transaction);
-            }
-        };
+        let transaction = &self.transaction;
+        let bundle = transaction.transparent_bundle();
         Ok(CompactTransactionData {
             fee_zat: None,
             sapling_spends: compact_sapling_spends(transaction),
             sapling_outputs: compact_sapling_outputs(transaction)?,
             orchard_actions: compact_orchard_actions(transaction)?,
             ironwood_actions: compact_ironwood_actions(transaction)?,
-            transparent_inputs: compact_transparent_inputs(transaction),
-            transparent_outputs: compact_transparent_outputs(transaction),
+            transparent_inputs: bundle.map_or_else(Vec::new, compact_transparent_inputs),
+            transparent_outputs: bundle.map_or_else(Vec::new, compact_transparent_outputs),
         })
     }
-}
-
-fn zebra_public_fact_set(
-    transaction: &ZebraTransaction,
-    serialized_size_bytes: usize,
-    mined_height: Option<BlockHeight>,
-    activations: &NetworkUpgradeActivations,
-) -> Result<TransactionPublicFactSet, DecodeError> {
-    let public_facts = transaction_public_facts(
-        transaction,
-        serialized_size_bytes,
-        mined_height,
-        activations,
-    )?;
-    let intrinsic_value_balances = transaction_intrinsic_value_balances(transaction)?;
-    let (transparent_inputs, transparent_outputs) = transaction_transparent_facts(transaction)?;
-    Ok(TransactionPublicFactSet {
-        public_facts,
-        intrinsic_value_balances,
-        transparent_inputs,
-        transparent_outputs,
-        post_quantum_inputs: Vec::new(),
-        lockbox_deposits: Vec::new(),
-    })
 }
 
 fn transaction_intrinsic_value_balances(
@@ -489,91 +517,109 @@ fn transaction_intrinsic_value_balances(
     ))
 }
 
-fn transaction_public_facts(
-    transaction: &ZebraTransaction,
-    serialized_size_bytes: usize,
-    mined_height: Option<BlockHeight>,
-    activations: &NetworkUpgradeActivations,
-) -> Result<TransactionPublicFacts, DecodeError> {
-    let version = classify_transaction_version(transaction);
-    let counts = transaction_component_counts(transaction);
-    let orchard_value_balance_zat = transaction.has_orchard_shielded_data().then(|| {
-        transaction
-            .orchard_value_balance()
-            .orchard_amount()
-            .zatoshis()
-    });
-    let orchard_anchor = transaction.orchard_anchor().map(<[u8; 32]>::from);
-    let ironwood_value_balance_zat = transaction.has_ironwood_shielded_data().then(|| {
-        transaction
-            .ironwood_value_balance()
-            .ironwood_amount()
-            .zatoshis()
-    });
-    let is_coinbase = transaction.is_coinbase();
-    let unsupported_sections = if version.is_supported() {
-        Vec::new()
-    } else {
-        vec![UnsupportedSection::FutureVersionHeader]
-    };
-    let consensus_branch_id = resolve_consensus_branch_id(transaction, mined_height, activations);
-    let (transaction_id, auth_digest, wtxid) = transaction_identifiers(transaction)?;
-    let lock_time = extract_lock_time(transaction);
-    let expiry_height = extract_expiry_height(transaction);
-    let size_bytes = u32::try_from(serialized_size_bytes).unwrap_or(u32::MAX);
-    let privacy_shape = classify_privacy_shape(counts, is_coinbase, version);
-
-    Ok(TransactionPublicFacts {
-        transaction_id,
-        auth_digest,
-        wtxid,
-        version,
-        consensus_branch_id,
-        lock_time,
-        expiry_height,
-        size_bytes,
-        counts,
-        orchard_value_balance_zat,
-        orchard_anchor,
-        ironwood_value_balance_zat,
-        privacy_shape,
-        is_coinbase,
-        unsupported_sections,
-        explicit_fee_zat: None,
-    })
-}
-
-fn transaction_transparent_facts(
-    transaction: &ZebraTransaction,
-) -> Result<(Vec<TransparentInputFact>, Vec<TransparentOutputFact>), DecodeError> {
-    let mut inputs = Vec::new();
-    for (input_index, input) in transaction.inputs().iter().enumerate() {
-        let input_index =
-            u32::try_from(input_index).map_err(|_| DecodeError::ComponentIndexOverflow {
-                component: "transparent input",
-            })?;
-        let ZebraTransparentInput::PrevOut { outpoint, .. } = input else {
+/// Returns the outpoints the legacy inputs spend, each numbered by its
+/// position among them. A coinbase input spends nothing and is skipped.
+fn transparent_inputs(
+    bundle: &TransparentBundle,
+) -> Result<Vec<TransparentInputFact>, DecodeError> {
+    let mut inputs = Vec::with_capacity(bundle.vin().len());
+    for (position, input) in bundle.vin().iter().enumerate() {
+        let input_index = component_index(position, "transparent input")?;
+        if *input.prevout() == OutPoint::NULL {
             continue;
-        };
+        }
         inputs.push(TransparentInputFact::new(
             input_index,
-            TransparentOutPoint::new(TransactionId::from_bytes(outpoint.hash.0), outpoint.index),
+            transparent_outpoint(input.prevout()),
         ));
     }
+    Ok(inputs)
+}
 
-    let mut outputs = Vec::new();
-    for (output_index, output) in transaction.outputs().iter().enumerate() {
-        let output_index =
-            u32::try_from(output_index).map_err(|_| DecodeError::ComponentIndexOverflow {
-                component: "transparent output",
-            })?;
+/// Returns the outpoints the post-quantum inputs spend, each numbered by its
+/// position among them.
+fn post_quantum_inputs(
+    bundle: &TransparentBundle,
+) -> Result<Vec<TransparentInputFact>, DecodeError> {
+    bundle
+        .pq_inputs()
+        .iter()
+        .enumerate()
+        .map(|(position, input)| {
+            Ok(TransparentInputFact::new(
+                component_index(position, "post-quantum input")?,
+                transparent_outpoint(input.prevout()),
+            ))
+        })
+        .collect()
+}
+
+/// Returns the legacy outputs, then the post-quantum outputs, which take the
+/// output indexes after the `n` legacy outputs: post-quantum output `j` has
+/// index `n + j`.
+fn transparent_outputs(
+    bundle: &TransparentBundle,
+) -> Result<Vec<TransparentOutputFact>, DecodeError> {
+    let mut outputs = Vec::with_capacity(bundle.vout().len() + bundle.pq_outputs().len());
+    for (position, output) in bundle.vout().iter().enumerate() {
         outputs.push(TransparentOutputFact::script(
-            output_index,
+            component_index(position, "transparent output")?,
             u64::from(output.value()),
-            output.lock_script.as_raw_bytes(),
+            output.script_pubkey().0.0.as_slice(),
         ));
     }
-    Ok((inputs, outputs))
+    for (position, output) in bundle.pq_outputs().iter().enumerate() {
+        let output_index =
+            bundle
+                .pq_output_index(position)
+                .ok_or(DecodeError::ComponentIndexOverflow {
+                    component: "post-quantum output",
+                })?;
+        let post_quantum = post_quantum_output(output);
+        outputs.push(TransparentOutputFact {
+            output_index,
+            value_zat: post_quantum.value_zat,
+            lock: post_quantum.lock(),
+        });
+    }
+    Ok(outputs)
+}
+
+fn post_quantum_output(output: &pq::Output<Zatoshis>) -> PostQuantumOutput {
+    PostQuantumOutput {
+        value_zat: u64::from(output.value()),
+        format: pq::Format::V0.to_byte(),
+        scheme: output.scheme().to_byte(),
+        commitment: *output.commitment().as_bytes(),
+    }
+}
+
+fn transparent_outpoint(outpoint: &OutPoint) -> TransparentOutPoint {
+    TransparentOutPoint::new(TransactionId::from_bytes(*outpoint.hash()), outpoint.n())
+}
+
+fn component_index(position: usize, component: &'static str) -> Result<u32, DecodeError> {
+    u32::try_from(position).map_err(|_| DecodeError::ComponentIndexOverflow { component })
+}
+
+/// Returns the lockbox deposits a version 7 coinbase bundle states, in
+/// ascending lockbox order.
+fn lockbox_deposits(transaction: &ZebraTransaction) -> Result<Vec<LockboxDeposit>, DecodeError> {
+    let Some(bundle) = transaction.coinbase_bundle() else {
+        return Ok(Vec::new());
+    };
+    bundle
+        .lockbox_deposits()
+        .iter()
+        .map(|&(lockbox_id, amount)| {
+            let lockbox_id = u32::try_from(lockbox_id.to_u64()).map_err(|_| {
+                DecodeError::ComponentIndexOverflow {
+                    component: "lockbox id",
+                }
+            })?;
+            Ok(LockboxDeposit::new(lockbox_id, u64::from(amount)))
+        })
+        .collect()
 }
 
 fn classify_transaction_version(transaction: &ZebraTransaction) -> TransactionVersion {
@@ -590,42 +636,73 @@ fn classify_transaction_version(transaction: &ZebraTransaction) -> TransactionVe
         LibrustzcashTransactionVersion::V4 => TransactionVersion::V4,
         LibrustzcashTransactionVersion::V5 => TransactionVersion::V5,
         LibrustzcashTransactionVersion::V6 => TransactionVersion::V6,
+        LibrustzcashTransactionVersion::V7 => TransactionVersion::V7,
     }
 }
 
 fn transaction_component_counts(transaction: &ZebraTransaction) -> TransactionComponentCounts {
-    let inputs = transaction.inputs();
-    let outputs = transaction.outputs();
-    let transparent_input_count = u32::try_from(inputs.len()).unwrap_or(u32::MAX);
-    let transparent_output_count = u32::try_from(outputs.len()).unwrap_or(u32::MAX);
-    let sapling_spend_count = u32::try_from(transaction.sapling_spends_count()).unwrap_or(u32::MAX);
-    let sapling_output_count =
-        u32::try_from(transaction.sapling_outputs().count()).unwrap_or(u32::MAX);
-    let orchard_action_count =
-        u32::try_from(transaction.orchard_actions().count()).unwrap_or(u32::MAX);
-    let ironwood_action_count =
-        u32::try_from(transaction.ironwood_actions().count()).unwrap_or(u32::MAX);
-    let sprout_joinsplit_count = u32::try_from(transaction.joinsplit_count()).unwrap_or(u32::MAX);
+    let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+    let bundle = transaction.transparent_bundle();
+    let (transparent_input_count, transparent_output_count) = bundle.map_or((0, 0), |bundle| {
+        (
+            bundle.vin().len().saturating_add(bundle.pq_inputs().len()),
+            bundle
+                .vout()
+                .len()
+                .saturating_add(bundle.pq_outputs().len()),
+        )
+    });
+    let (transparent_input_size_bytes, transparent_output_size_bytes) =
+        bundle.map_or((0, 0), transparent_sizes);
     TransactionComponentCounts {
-        transparent_input_count,
-        transparent_output_count,
-        sapling_spend_count,
-        sapling_output_count,
-        orchard_action_count,
-        ironwood_action_count,
-        sprout_joinsplit_count,
-        transparent_input_size_bytes: serialized_size(&inputs),
-        transparent_output_size_bytes: serialized_size(&outputs),
+        transparent_input_count: count(transparent_input_count),
+        transparent_output_count: count(transparent_output_count),
+        sapling_spend_count: count(transaction.sapling_spends_count()),
+        sapling_output_count: count(transaction.sapling_outputs().count()),
+        orchard_action_count: count(transaction.orchard_actions().count()),
+        ironwood_action_count: count(transaction.ironwood_actions().count()),
+        sprout_joinsplit_count: count(transaction.joinsplit_count()),
+        transparent_input_size_bytes,
+        transparent_output_size_bytes,
     }
 }
 
-/// Total serialized size of `components` in bytes, saturating at `u32::MAX`.
-fn serialized_size<Component: ZcashSerialize>(components: &[Component]) -> u32 {
-    let total: usize = components
+/// The ZIP 317 sizes of a transaction's transparent inputs and outputs, in
+/// bytes, saturating at `u32::MAX`.
+///
+/// A legacy input counts its previous output, `compactSize`-prefixed
+/// `scriptSig`, and sequence number, and a legacy output its value and
+/// `compactSize`-prefixed `scriptPubKey`. A post-quantum input also counts
+/// the 2-byte `sighashInfo` of its authorizing data, and a post-quantum
+/// output is a fixed 42 bytes, matching `zcash_primitives`'s ZIP 317 fee rule.
+fn transparent_sizes(bundle: &TransparentBundle) -> (u32, u32) {
+    let legacy_inputs: usize = bundle
+        .vin()
         .iter()
-        .map(ZcashSerialize::zcash_serialized_size)
+        .map(|input| OUTPOINT_AND_SEQUENCE_SIZE + script_serialized_size(input.script_sig()))
         .sum();
-    u32::try_from(total).unwrap_or(u32::MAX)
+    let post_quantum_inputs: usize = bundle
+        .pq_inputs()
+        .iter()
+        .map(|input| {
+            OUTPOINT_AND_SEQUENCE_SIZE
+                + SIGHASH_INFO_V0_SIZE
+                + script_serialized_size(input.script_sig())
+        })
+        .sum();
+    let legacy_outputs: usize = bundle
+        .vout()
+        .iter()
+        .map(|output| OUTPUT_VALUE_SIZE + script_serialized_size(output.script_pubkey()))
+        .sum();
+    let post_quantum_outputs = bundle.pq_outputs().len().saturating_mul(pq::OUTPUT_BYTES);
+    let size = |legacy: usize, post_quantum: usize| {
+        u32::try_from(legacy.saturating_add(post_quantum)).unwrap_or(u32::MAX)
+    };
+    (
+        size(legacy_inputs, post_quantum_inputs),
+        size(legacy_outputs, post_quantum_outputs),
+    )
 }
 
 fn transaction_identifiers(
@@ -638,13 +715,16 @@ fn transaction_identifiers(
         | LibrustzcashTransactionVersion::V4 => {
             Ok((TransactionId::from_bytes(transaction_id_bytes), None, None))
         }
-        LibrustzcashTransactionVersion::V5 | LibrustzcashTransactionVersion::V6 => {
+        LibrustzcashTransactionVersion::V5
+        | LibrustzcashTransactionVersion::V6
+        | LibrustzcashTransactionVersion::V7 => {
             witnessed_transaction_identifiers(transaction, transaction_id_bytes)
         }
     }
 }
 
-/// Returns the authorizing digest and witnessed ID of a v5 or v6 transaction.
+/// Returns the authorizing digest and witnessed ID of a v5 or later
+/// transaction.
 ///
 /// A `zebra-chain` transaction wraps the librustzcash transaction its parse
 /// built. That parse computed the ZIP-244 transaction ID, so
@@ -684,13 +764,24 @@ fn witnessed_transaction_identifiers(
     ))
 }
 
+/// Applies the lock-time rule `zebra-chain` applies.
+///
+/// A zero lock time, or one that every legacy and post-quantum input's final
+/// sequence number disables, is no lock time.
 fn extract_lock_time(transaction: &ZebraTransaction) -> LockTime {
-    match transaction.lock_time() {
-        Some(ZebraLockTime::Height(height)) => LockTime::Height(BlockHeight::new(height.0)),
-        Some(ZebraLockTime::Time(timestamp)) => {
-            LockTime::UnixSeconds(u64::try_from(timestamp.timestamp()).unwrap_or(0))
-        }
-        None => LockTime::Unlocked,
+    let enabled = transaction.transparent_bundle().is_some_and(|bundle| {
+        bundle
+            .vin()
+            .iter()
+            .map(TxIn::sequence)
+            .chain(bundle.pq_inputs().iter().map(pq::Input::sequence))
+            .any(|sequence| sequence != u32::MAX)
+    });
+    match transaction.raw_lock_time() {
+        0 => LockTime::Unlocked,
+        _ if !enabled => LockTime::Unlocked,
+        height if height < LOCK_TIME_THRESHOLD => LockTime::Height(BlockHeight::new(height)),
+        seconds => LockTime::UnixSeconds(u64::from(seconds)),
     }
 }
 
@@ -713,7 +804,8 @@ fn resolve_consensus_branch_id(
         LibrustzcashTransactionVersion::V3
         | LibrustzcashTransactionVersion::V4
         | LibrustzcashTransactionVersion::V5
-        | LibrustzcashTransactionVersion::V6 => {
+        | LibrustzcashTransactionVersion::V6
+        | LibrustzcashTransactionVersion::V7 => {
             mined_height.map(|height| activations.consensus_branch_id_at(height))
         }
     }
@@ -798,27 +890,26 @@ pub(super) fn compact_note_ciphertext_prefix(
         })
 }
 
-fn compact_transparent_inputs(transaction: &ZebraTransaction) -> Vec<CompactTransparentInput> {
-    transaction
-        .inputs()
+fn compact_transparent_inputs(bundle: &TransparentBundle) -> Vec<CompactTransparentInput> {
+    bundle
+        .vin()
         .iter()
-        .filter_map(|input| match input {
-            ZebraTransparentInput::PrevOut { outpoint, .. } => Some(CompactTransparentInput {
-                previous_transaction_id: TransactionId::from_bytes(outpoint.hash.0),
-                previous_output_index: outpoint.index,
-            }),
-            ZebraTransparentInput::Coinbase { .. } => None,
+        .map(TxIn::prevout)
+        .filter(|prevout| **prevout != OutPoint::NULL)
+        .map(|prevout| CompactTransparentInput {
+            previous_transaction_id: TransactionId::from_bytes(*prevout.hash()),
+            previous_output_index: prevout.n(),
         })
         .collect()
 }
 
-fn compact_transparent_outputs(transaction: &ZebraTransaction) -> Vec<CompactTransparentOutput> {
-    transaction
-        .outputs()
+fn compact_transparent_outputs(bundle: &TransparentBundle) -> Vec<CompactTransparentOutput> {
+    bundle
+        .vout()
         .iter()
         .map(|output| CompactTransparentOutput {
             value_zat: u64::from(output.value()),
-            script_pub_key: output.lock_script.as_raw_bytes().to_vec(),
+            script_pub_key: output.script_pubkey().0.0.clone(),
         })
         .collect()
 }

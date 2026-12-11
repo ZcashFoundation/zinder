@@ -52,10 +52,7 @@ use zebra_chain::{
     block::Height as ZebraHeight,
     parameters::{
         Network as ZebraNetwork, NetworkUpgrade, POST_BLOSSOM_POW_TARGET_SPACING,
-        subsidy::{
-            self, FundingStreamReceiver, block_subsidy, funding_stream_values, height_for_halving,
-            miner_subsidy,
-        },
+        subsidy::{self, block_subsidy, funding_stream_values, height_for_halving, miner_subsidy},
         testnet::RegtestParameters,
     },
     transparent,
@@ -198,6 +195,9 @@ const CIPHERSCAN_VALUE_POOL_IDS: [&str; 6] = [
     "ironwood",
     "lockbox",
 ];
+/// Known transparent lockbox pools that only some nodes report: the ZIP 1018
+/// FDLDF lockbox, which Zebra 8 reports and Zakura 1.9.1 does not.
+const OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS: [&str; 1] = ["fdldf"];
 const VALUE_POOL_TOTALS_UNAVAILABLE: &str = "One or more monitored value-pool totals are unavailable, so incomplete supply fields are null.";
 const UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE: &str = "The current value-pool response contains a non-zero pool whose shielded semantics are unknown to Cipherscan.";
 const TRANSACTION_HISTORY_COUNT_CACHE_TTL: StdDuration = StdDuration::from_secs(30);
@@ -5251,7 +5251,12 @@ fn privacy_history_chain_supply_zat(
     total_optional_u64(
         CIPHERSCAN_VALUE_POOL_IDS
             .into_iter()
-            .map(|id| history_pool_value(&point.pools, id)),
+            .map(|id| history_pool_value(&point.pools, id))
+            .chain(
+                OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS
+                    .into_iter()
+                    .map(|id| Some(history_pool_value(&point.pools, id).unwrap_or_default())),
+            ),
     )
 }
 
@@ -5263,7 +5268,8 @@ fn privacy_history_pool_values_are_known(
         if CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str()) {
             continue;
         }
-        if pool.value_zat.is_some_and(|value_zat| value_zat != 0)
+        if (!is_known_value_pool(&pool.id)
+            && pool.value_zat.is_some_and(|value_zat| value_zat != 0))
             || (pool.monitored && pool.value_zat.is_none())
         {
             return Ok(false);
@@ -9260,7 +9266,7 @@ fn cipherscan_linkability_source(
             "Transaction-intrinsic value-pool balances are unavailable.",
         ));
     };
-    let net_zat = balances
+    let shielded_net_zat = balances
         .sprout_zat
         .checked_add(balances.sapling_zat)
         .and_then(|total| total.checked_add(balances.orchard_zat))
@@ -9268,7 +9274,7 @@ fn cipherscan_linkability_source(
         .ok_or(CipherscanRestError::InvalidUpstreamField(
             "transaction_detail.intrinsic_value_balances",
         ))?;
-    if net_zat == 0 {
+    if shielded_net_zat == 0 {
         return Ok(CipherscanLinkabilitySource::NoFlow);
     }
     let mined = mined_location(detail.location.as_ref()).ok_or(
@@ -9289,6 +9295,16 @@ fn cipherscan_linkability_source(
                 "transaction_detail.location.mined.chain_context",
             ))?;
     validate_transaction_detail_outputs(facts, detail)?;
+    let Some(net_zat) =
+        cipherscan_linkability_transparent_net_zat(facts, counts, detail, shielded_net_zat)?
+    else {
+        return Ok(CipherscanLinkabilitySource::Unavailable(
+            "Version 7 deshielding flow requires resolved input values and paid fee to exclude ZIP 233 NSM removals.",
+        ));
+    };
+    if net_zat == 0 {
+        return Ok(CipherscanLinkabilitySource::NoFlow);
+    }
     let direction = if net_zat < 0 {
         ValuePoolFlowDirection::Shield
     } else {
@@ -9307,6 +9323,48 @@ fn cipherscan_linkability_source(
             omits_post_quantum_inputs: linkability_omits_post_quantum_inputs(direction, detail),
         },
     ))
+}
+
+fn cipherscan_linkability_transparent_net_zat(
+    facts: &explorer::TransactionPublicFacts,
+    counts: &explorer::TransactionComponentCounts,
+    detail: &explorer::TransactionDetailResponse,
+    shielded_net_zat: i64,
+) -> Result<Option<i64>, CipherscanRestError> {
+    let is_v7 = facts
+        .version
+        .as_ref()
+        .is_some_and(|version| version.kind == explorer::TransactionVersionKind::V7 as i32);
+    if shielded_net_zat <= 0 || !is_v7 {
+        return Ok(Some(shielded_net_zat));
+    }
+    let expected_inputs = usize::try_from(counts.transparent_input_count).ok();
+    let listed_inputs = detail.transparent_inputs.len() + detail.post_quantum_inputs.len();
+    if expected_inputs != Some(listed_inputs) {
+        return Ok(None);
+    }
+    let totals = cipherscan_transaction_detail_totals(detail, None);
+    let (Some(input_zat), Some(output_zat), Some(paid_fee_zat)) =
+        (totals.input, totals.output, detail.paid_fee_zat)
+    else {
+        return Ok(None);
+    };
+    let zip233_signed = i128::from(input_zat) + i128::from(shielded_net_zat)
+        - i128::from(output_zat)
+        - i128::from(paid_fee_zat);
+    if zip233_signed < 0 {
+        return Err(CipherscanRestError::InvalidUpstreamField(
+            "transaction_detail.intrinsic_value_balances",
+        ));
+    }
+    let remaining = i128::from(shielded_net_zat) - zip233_signed;
+    if remaining <= 0 {
+        return Ok(Some(0));
+    }
+    let net_zat = i64::try_from(remaining).map_err(|_| {
+        CipherscanRestError::InvalidUpstreamField("transaction_detail.intrinsic_value_balances")
+    })?;
+    Ok(Some(net_zat))
 }
 
 fn cipherscan_linkability_pool(
@@ -13172,9 +13230,13 @@ fn value_pools_are_complete(pools: &[wallet::ChainValuePool]) -> bool {
         .all(|id| value_pool_zat(pools, id).is_some())
 }
 
+fn is_known_value_pool(id: &str) -> bool {
+    CIPHERSCAN_VALUE_POOL_IDS.contains(&id) || OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS.contains(&id)
+}
+
 fn has_unknown_nonzero_value_pool(pools: &[wallet::ChainValuePool]) -> bool {
     pools.iter().any(|pool| {
-        !CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str())
+        !is_known_value_pool(&pool.id)
             && pool
                 .chain_value_zat
                 .is_some_and(|chain_value_zat| chain_value_zat != 0)
@@ -14792,13 +14854,16 @@ fn derive_chain_subsidy_summary(
     let funding_stream_values =
         funding_stream_values(current_height, &zebra_network, current_subsidy)
             .map_err(chain_economics_error)?;
-    let current_lockbox_zec = funding_stream_values
-        .get(&FundingStreamReceiver::Deferred)
-        .map_or(0.0, |amount| zec_from_amount(*amount));
+    let (lockbox_values, funding_stream_values): (Vec<_>, Vec<_>) = funding_stream_values
+        .into_iter()
+        .partition(|(receiver, _)| subsidy::lockbox_id(*receiver).is_some());
+    let current_lockbox_zec = lockbox_values
+        .into_iter()
+        .map(|(_, amount)| zec_from_amount(amount))
+        .sum();
     let current_funding_streams_zec = funding_stream_values
-        .iter()
-        .filter(|(receiver, _)| **receiver != FundingStreamReceiver::Deferred)
-        .map(|(_, amount)| zec_from_amount(*amount))
+        .into_iter()
+        .map(|(_, amount)| zec_from_amount(amount))
         .sum();
     let current_halving = subsidy::halving(current_height, &zebra_network);
     let next_halving = current_halving
@@ -20801,6 +20866,96 @@ mod tests {
         Ok(())
     }
 
+    const KNOWN_POOL_VALUES_ZAT: [(&str, u64); 6] = [
+        ("transparent", 1_000),
+        ("sprout", 0),
+        ("sapling", 100),
+        ("orchard", 200),
+        ("ironwood", 300),
+        ("lockbox", 400),
+    ];
+
+    /// Zakura 1.9.1 reports six value pools, and Zebra 8 adds the ZIP 1018
+    /// FDLDF lockbox as a seventh.
+    fn known_value_pools(
+        fdldf_zat: Option<u64>,
+    ) -> Result<Vec<wallet::ChainValuePool>, CipherscanRestError> {
+        KNOWN_POOL_VALUES_ZAT
+            .into_iter()
+            .chain(fdldf_zat.map(|fdldf_zat| ("fdldf", fdldf_zat)))
+            .map(|(id, value_zat)| {
+                Ok(wallet::ChainValuePool {
+                    id: id.to_owned(),
+                    monitored: true,
+                    chain_value_zat: Some(i64::try_from(value_zat).map_err(|_| {
+                        CipherscanRestError::InvalidUpstreamField("chain_value_zat")
+                    })?),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn value_pools_with_and_without_the_fdldf_lockbox_are_complete()
+    -> Result<(), CipherscanRestError> {
+        for (fdldf_zat, chain_supply_zat, chain_supply_zec) in
+            [(None, 2_000, 0.000_02), (Some(500), 2_500, 0.000_025)]
+        {
+            let pools = known_value_pools(fdldf_zat)?;
+            let supply = network_supply_json("zcash-regtest", "NU8", &pools)?;
+            let overview = pool_overview_json(
+                &explorer::ValuePoolSummaryResponse {
+                    freshness: Some(rich_list_freshness(10)),
+                    pools,
+                    source_tip: Some(value_pool_test_source_tip(10)),
+                },
+                &value_pool_history_test_response(10, false, Vec::new()),
+            )?;
+
+            assert_eq!(supply["chainSupply"], json!(chain_supply_zec));
+            assert_eq!(supply["degraded"], json!(false));
+            assert_eq!(supply["unavailable"], json!([]));
+            assert_eq!(overview["current"]["chainSupply"], json!(chain_supply_zat));
+            assert!(overview["unavailable"].as_array().is_some_and(|reasons| {
+                !reasons
+                    .iter()
+                    .any(|reason| reason == UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE)
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_history_supply_includes_a_reported_fdldf_lockbox() -> Result<(), CipherscanRestError>
+    {
+        let point = |fdldf_zat: Option<u64>| explorer::ValuePoolBalanceHistoryPoint {
+            day_start_unix_seconds: 0,
+            block_height: 10,
+            block_hash: SAMPLE_BLOCK_HASH.to_owned(),
+            block_time_unix_seconds: 1,
+            pools: KNOWN_POOL_VALUES_ZAT
+                .into_iter()
+                .chain(fdldf_zat.map(|fdldf_zat| ("fdldf", fdldf_zat)))
+                .map(|(id, value_zat)| explorer::ValuePoolBalance {
+                    id: id.to_owned(),
+                    monitored: true,
+                    value_zat: Some(value_zat),
+                })
+                .collect(),
+        };
+
+        assert_eq!(privacy_history_chain_supply_zat(&point(None))?, Some(2_000));
+        assert_eq!(
+            privacy_history_chain_supply_zat(&point(Some(500)))?,
+            Some(2_500)
+        );
+        assert_eq!(
+            privacy_history_shielded_pool_zat(&point(Some(500)))?,
+            Some(600)
+        );
+        Ok(())
+    }
+
     #[test]
     fn network_supply_json_rejects_unvalued_monitored_unknown_pool() {
         let pools = vec![
@@ -21379,6 +21534,90 @@ mod tests {
         assert_eq!(candidates[0].ambiguity_score, 0);
         assert_eq!(candidates[0].time_delta_seconds, 600);
         assert_eq!(cipherscan_linkability_time_delta(600), "10 minutes after");
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_linkability_source_excludes_v7_zip233_nsm_from_deshield()
+    -> Result<(), CipherscanRestError> {
+        let base_detail = |ironwood_zat: i64, output_zat: u64, paid_fee_zat: Option<u64>| {
+            explorer::TransactionDetailResponse {
+                facts: Some(explorer::TransactionPublicFacts {
+                    transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
+                    version: Some(explorer::TransactionVersion {
+                        kind: explorer::TransactionVersionKind::V7 as i32,
+                        effective_version: 7,
+                        version_group_id: Some(0x8787_A320),
+                    }),
+                    counts: Some(explorer::TransactionComponentCounts {
+                        transparent_output_count: 1,
+                        ironwood_action_count: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                location: Some(wallet::TransactionLocation {
+                    location: Some(transaction_location::Location::Mined(
+                        wallet::MinedTransaction {
+                            location: Some(wallet::MinedBlockLocation {
+                                block_height: 133,
+                                ..Default::default()
+                            }),
+                            chain_context: Some(wallet::MinedTransactionChainContext {
+                                block_time: 1_700_000_133,
+                                ..Default::default()
+                            }),
+                            raw_transaction_bytes: None,
+                        },
+                    )),
+                }),
+                paid_fee_zat,
+                transparent_outputs: vec![explorer::TransparentOutput {
+                    output: Some(zinder_proto::v1::wallet::TransparentOutput {
+                        value_zat: output_zat,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                intrinsic_value_balances: Some(explorer::TransactionIntrinsicValueBalances {
+                    ironwood_zat,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        // Zero fee: 80,000 Ironwood -> 79,200 transparent + 800 NSM => Deshield 79,200.
+        let zero_fee = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &base_detail(80_000, 79_200, Some(0)),
+        )?;
+        assert!(matches!(
+            zero_fee,
+            CipherscanLinkabilitySource::Flow(flow)
+                if flow.direction == ValuePoolFlowDirection::Deshield && flow.amount_zat == 79_200
+        ));
+
+        // Nonzero fee: 80,000 Ironwood -> 78,200 transparent + 800 NSM + 1,000 fee => Deshield 79,200.
+        let nonzero_fee = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &base_detail(80_000, 78_200, Some(1_000)),
+        )?;
+        assert!(matches!(
+            nonzero_fee,
+            CipherscanLinkabilitySource::Flow(flow)
+                if flow.direction == ValuePoolFlowDirection::Deshield && flow.amount_zat == 79_200
+        ));
+
+        // Unresolved fee on v7 deshielding fails closed as Unavailable.
+        let missing_fee = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &base_detail(80_000, 79_200, None),
+        )?;
+        assert!(matches!(
+            missing_fee,
+            CipherscanLinkabilitySource::Unavailable(_)
+        ));
         Ok(())
     }
 

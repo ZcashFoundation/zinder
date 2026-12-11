@@ -2613,6 +2613,7 @@ pub(super) fn canonical_block(
             is_coinbase: true,
             unsupported_sections: vec![UnsupportedSection::FutureVersionHeader],
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
             &raw_transaction_bytes,

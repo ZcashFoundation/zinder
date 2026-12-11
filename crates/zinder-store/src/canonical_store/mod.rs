@@ -146,10 +146,11 @@ pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
 /// The schema binds the initial activation schedule, effective reorg window,
 /// and construction manifest in the control record, persisting settled history
 /// in external segment files (`settled_segment_index`) and unsealed tail blocks
-/// in `live_tail_block` and `live_tail_raw_block`. Schema 3 adds the opaque
-/// mempool entry record, which schema 2 readers cannot decode. Store admission
-/// requires this exact layout.
-pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 3;
+/// in `live_tail_block` and `live_tail_raw_block`. Schema 4 adopts replay
+/// format version 3 and block facts digest version 3 to persist and authenticate
+/// version 7 ZIP 233 NSM removal amounts (`zip233_amount_zat`), which schema 3
+/// readers cannot decode. Store admission requires this exact layout.
+pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 4;
 /// Durable artifact schema version written by this binary.
 ///
 /// The current artifact contract includes structured compact blocks and shared

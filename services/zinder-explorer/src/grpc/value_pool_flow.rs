@@ -1262,6 +1262,7 @@ mod tests {
             block_time_unix_seconds: time,
             transaction_index_in_block: 1,
             pool_balances: balances,
+            zip233_amount_zat: 0,
         }
     }
 
@@ -1717,6 +1718,38 @@ mod tests {
         .err()
         .ok_or("amount-threshold summary scan unexpectedly succeeded")?;
         assert_eq!(threshold_error.code(), Code::Internal);
+        Ok(())
+    }
+
+    #[test]
+    fn wire_mapping_and_summaries_exclude_zip233_nsm_while_preserving_pool_balances()
+    -> Result<(), Status> {
+        let mut deshield = event(
+            7_200,
+            TransactionIntrinsicValueBalances::new(0, 0, 0, 80_000),
+        );
+        deshield.zip233_amount_zat = 800;
+
+        let wire = map_event(deshield)?;
+        assert_eq!(wire.direction, ValuePoolFlowDirection::Deshield as i32);
+        assert_eq!(wire.pool, ValuePoolFlowPool::Ironwood as i32);
+        assert_eq!(wire.amount_zat, 79_200);
+        assert_eq!(
+            wire.pool_balances,
+            Some(
+                zinder_proto::v1::explorer::TransactionIntrinsicValueBalances {
+                    sprout_zat: 0,
+                    sapling_zat: 0,
+                    orchard_zat: 0,
+                    ironwood_zat: 80_000,
+                }
+            )
+        );
+
+        let buckets = summarize_events(vec![deshield], PoolFilter(0), SummaryResolution::Hour)?;
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].deshield_event_count, 1);
+        assert_eq!(buckets[0].deshield_amount_zat, 79_200);
         Ok(())
     }
 }

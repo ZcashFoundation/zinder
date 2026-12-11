@@ -632,6 +632,7 @@ mod tests {
                 ironwood_value_balance_zat: None,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
         )
     }
@@ -719,6 +720,7 @@ mod tests {
                 ironwood_value_balance_zat: None,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
         )
         .with_transparent_facts(

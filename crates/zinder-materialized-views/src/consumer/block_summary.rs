@@ -523,6 +523,7 @@ mod tests {
                 is_coinbase,
                 unsupported_sections: Vec::new(),
                 explicit_fee_zat: None,
+                zip233_amount_zat: None,
             },
             serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[
                 seed,

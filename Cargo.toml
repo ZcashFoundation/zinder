@@ -69,12 +69,12 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "server", "service", "tokio"] }
 ipnet = "2.12.2"
-incrementalmerkletree = "0.9.1"
+incrementalmerkletree = "0.9.2"
 jsonrpsee = { version = "0.26.2", default-features = false, features = ["http-client", "server"] }
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 parking_lot = "0.13.0"
-orchard = { version = "0.16.0", default-features = false }
+orchard = { version = "=0.17.0-pre.0", default-features = false }
 # Pin the Pasta field-arithmetic crate so `--features pasta_curves/asm` selects
 # the version already locked transitively through `orchard`. Release archives,
 # Docker images, and Compose builds enable `asm` by default (`ZINDER_PASTA_ASM=1`;
@@ -106,7 +106,7 @@ serde = "1.0.229"
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 slab = "0.4.12"
-sapling = { package = "sapling-crypto", version = "0.9.0", default-features = false }
+sapling = { package = "sapling-crypto", version = "=0.10.0-pre.0", default-features = false }
 subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
@@ -136,17 +136,12 @@ url = "2.5.9"
 # These protocol crates share concrete types with Zebra. Keep them on the
 # release line selected by `zebra-chain`, and advance the entire stack
 # together so Cargo cannot resolve incompatible duplicate type families.
-zcash_address = { version = "0.14.0", default-features = false }
-zcash_primitives = { version = "0.31.1", default-features = false }
-zcash_protocol = { version = "0.11.0", default-features = false }
-zcash_transparent = { version = "0.11.1", default-features = false }
-zebra-chain = "17.0.0"
-# Zakura's published fork of the librustzcash stack. Only
-# `zinder_source::decode` uses it, for transactions zebra-chain cannot decode.
-# The renamed packages keep the librustzcash library names, so callers import
-# them under these `zakura_*` names.
-zakura_primitives = { package = "zakura-primitives", version = "=7.0.0-alpha.5", default-features = false }
-zakura_protocol = { package = "zakura-protocol", version = "=7.0.0-alpha.5", default-features = false }
+zcash_address = { version = "=0.15.0-pre.0", default-features = false }
+zcash_keys = { version = "=0.18.0-pre.0", default-features = false }
+zcash_primitives = { version = "=0.32.0-pre.0", default-features = false }
+zcash_protocol = { version = "=0.12.0-pre.0", default-features = false }
+zcash_transparent = { version = "=0.13.0-pre.0", default-features = false }
+zebra-chain = "18.0.0"
 zip32 = "0.3.0"
 zstd = "0.14"
 zinder-core = { version = "0.37.1", path = "crates/zinder-core" }

@@ -101,8 +101,9 @@ shielding spends use fresh randomness.
 
 ## Refresh the NU8 draft fixture
 
-Advance the Zakura decoder pins in `Cargo.toml` and `Cargo.lock` together
-with a capture from a Zakura node that implements the same draft. The
+Advance the `zebra-chain` and librustzcash pre-release pins in `Cargo.toml`
+and `Cargo.lock` together with a capture from a Zakura node that implements the
+same draft. The
 [node source boundary](../architecture/node-source-boundary.md#decoding-blocks-and-transactions)
 lists the version group and refusal rules.
 
@@ -110,11 +111,12 @@ lists the version group and refusal rules.
    `services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json`.
    Record the node revision, features, and activation heights in its
    provenance. Capture raw blocks and decoded node answers with script and
-   post-quantum funding and spends, including address results on the original
-   and replacement branches. Preserve the large post-quantum spend case.
-2. Update the draft reader and its refusal tests in
-   `crates/zinder-source/src/decode/zakura.rs` and
-   `crates/zinder-source/src/decode/zakura_tests.rs` if the draft changes.
+   post-quantum funding and spends, a mined ZIP 233 NSM transaction (bundle
+   type 6, variant 0), and address results on the original and replacement
+   branches. Preserve the large post-quantum spend case.
+2. Update the version 7 refusal classifier and its tests in
+   `crates/zinder-source/src/decode/v7_refusal.rs` and
+   `crates/zinder-source/src/decode/nu8_tests.rs` if the draft changes.
    Check the branch and format expectations in
    `crates/zinder-core/src/wire/version_group_id.rs` and
    `crates/zinder-source/src/decode/error.rs`. Check the draft reference in
@@ -144,9 +146,9 @@ lists the version group and refusal rules.
 
 6. Check the independent Python lookup encoder and decoded-node comparisons
    in `scripts/verify-nu8-regtest.sh` and their cases in
-   `scripts/test-verify-nu8-regtest.sh`. Check the fee bundle reader in
-   `services/zinder-ingest/tests/common/nu8_comparison.rs` and its stub
-   response in `services/zinder-ingest/tests/integration/nu8_comparison.rs`.
+   `scripts/test-verify-nu8-regtest.sh`. Check the fee and ZIP 233 NSM bundle
+   reader in `services/zinder-ingest/tests/common/nu8_comparison.rs` and its
+   stub response in `services/zinder-ingest/tests/integration/nu8_comparison.rs`.
    Run `scripts/test-verify-nu8-regtest.sh` and the
    [live NU8 verification](testing.md#nu8-regtest-verification) with the
    same draft node.

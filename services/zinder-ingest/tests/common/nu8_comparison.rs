@@ -13,7 +13,13 @@ use zinder_core::{
 };
 
 /// Value pool delta bundle type that carries a version 7 transaction's fee.
-const FEE_BUNDLE_TYPE: u32 = 5;
+const FEE_BUNDLE_ID: (u32, u32) = (5, 0);
+
+/// Value pool delta bundle type that carries a version 7 transaction's
+/// [ZIP 233] NSM removal amount.
+///
+/// [ZIP 233]: https://zips.z.cash/zip-0233
+const NSM_BUNDLE_ID: (u32, u32) = (6, 0);
 
 /// What the node's `getblock` verbosity 2 answer says about one block.
 #[derive(Deserialize)]
@@ -61,6 +67,8 @@ struct NodePostQuantumOutput {
 struct NodeValuePoolDelta {
     #[serde(rename = "bundleType")]
     bundle_type: u32,
+    #[serde(rename = "bundleVariant")]
+    bundle_variant: u32,
     #[serde(rename = "valueZat")]
     value_zat: i64,
 }
@@ -71,18 +79,58 @@ impl NodeTransaction {
     }
 
     /// The fee a non-coinbase version 7 transaction states, which the node
-    /// reports as a negative fee bundle delta.
-    fn stated_fee_zat(&self) -> Result<Option<u64>> {
+    /// reports as a non-positive fee bundle delta or omits when zero per
+    /// ZIP 248.
+    fn stated_fee_zat(&self) -> Result<u64> {
         let deltas = self
             .value_pool_deltas
             .iter()
-            .filter(|delta| delta.bundle_type == FEE_BUNDLE_TYPE)
+            .filter(|delta| (delta.bundle_type, delta.bundle_variant) == FEE_BUNDLE_ID)
+            .map(|delta| delta.value_zat)
+            .collect::<Vec<_>>();
+        match deltas.as_slice() {
+            [] => Ok(0),
+            [delta] => {
+                ensure!(
+                    *delta <= 0,
+                    "{} reports positive ZIP 248 fee delta {delta}",
+                    self.txid
+                );
+                Ok(u64::try_from(
+                    delta
+                        .checked_neg()
+                        .ok_or_else(|| eyre!("fee delta overflows"))?,
+                )?)
+            }
+            _ => Err(eyre!("{} reports {} fee bundles", self.txid, deltas.len())),
+        }
+    }
+
+    /// The value a version 7 transaction removes from circulation through the
+    /// [ZIP 233] NSM bundle, which the node reports as a non-positive bundle
+    /// type 6, variant 0 delta.
+    fn zip233_amount_zat(&self) -> Result<Option<u64>> {
+        let deltas = self
+            .value_pool_deltas
+            .iter()
+            .filter(|delta| (delta.bundle_type, delta.bundle_variant) == NSM_BUNDLE_ID)
             .map(|delta| delta.value_zat)
             .collect::<Vec<_>>();
         match deltas.as_slice() {
             [] => Ok(None),
-            [delta] => Ok(Some(u64::try_from(-delta)?)),
-            _ => Err(eyre!("{} reports {} fee bundles", self.txid, deltas.len())),
+            [delta] => {
+                ensure!(
+                    *delta <= 0,
+                    "{} reports positive ZIP 233 NSM delta {delta}",
+                    self.txid
+                );
+                Ok(Some(u64::try_from(
+                    delta
+                        .checked_neg()
+                        .ok_or_else(|| eyre!("NSM delta overflows"))?,
+                )?))
+            }
+            _ => Err(eyre!("{} reports {} NSM bundles", self.txid, deltas.len())),
         }
     }
 
@@ -110,9 +158,19 @@ pub(crate) struct Coverage {
     post_quantum_outputs: usize,
     post_quantum_inputs: usize,
     stated_fees: usize,
+    nsm_transactions: usize,
 }
 
 impl Coverage {
+    /// Returns how many version 7 transactions carried a ZIP 233 NSM delta.
+    #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "Used by unit tests and live comparisons; some targets compile only one."
+    )]
+    pub(crate) const fn nsm_transactions(&self) -> usize {
+        self.nsm_transactions
+    }
     pub(crate) fn assert_crosses_nu8_with_a_post_quantum_spend(
         &self,
         nu8_height: BlockHeight,
@@ -186,19 +244,25 @@ pub(crate) fn assert_stored_block_matches_node(
             format_args!("post-quantum inputs of {}", oracle.txid),
         )?;
         coverage.post_quantum_inputs += expected_inputs.len();
-        if public_facts.version == TransactionVersion::V7 && index > 0 {
-            let node_fee = oracle.stated_fee_zat()?.ok_or_else(|| {
-                eyre!(
-                    "the node reports no fee bundle for {}, a version 7 transaction that is not a coinbase",
-                    oracle.txid
-                )
-            })?;
+        if public_facts.version == TransactionVersion::V7 {
+            let node_zip233_amount = oracle.zip233_amount_zat()?;
             ensure_matches(
-                &public_facts.explicit_fee_zat,
-                &Some(node_fee),
-                format_args!("stated fee of {}", oracle.txid),
+                &public_facts.zip233_amount_zat,
+                &node_zip233_amount,
+                format_args!("ZIP 233 NSM amount of {}", oracle.txid),
             )?;
-            coverage.stated_fees += 1;
+            if node_zip233_amount.is_some() {
+                coverage.nsm_transactions += 1;
+            }
+            if index > 0 {
+                let node_fee = oracle.stated_fee_zat()?;
+                ensure_matches(
+                    &public_facts.explicit_fee_zat,
+                    &Some(node_fee),
+                    format_args!("stated fee of {}", oracle.txid),
+                )?;
+                coverage.stated_fees += 1;
+            }
         }
     }
     Ok(())

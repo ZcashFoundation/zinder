@@ -8,9 +8,6 @@
 //! Production code is each workspace member's `src/` tree and `build.rs`, less
 //! the items compiled only under `cfg(test)`. Tests, examples, and benches may
 //! decode, for example to cross-check the decoder against Zebra.
-//!
-//! The Zakura packages are stricter: no code outside the decode module,
-//! production or test, depends on them or names them.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -36,9 +33,7 @@ struct ParsingPackage {
 /// Packages the containment covers.
 ///
 /// List every package whose library parses transactions, blocks, or their
-/// parts. A fork that keeps upstream library names, such as a `zakura-*`
-/// package whose library is `zcash_primitives`, gets its own entry with its
-/// package name and that library name.
+/// parts.
 const PARSING_PACKAGES: &[ParsingPackage] = &[
     ParsingPackage {
         package: "zebra-chain",
@@ -60,23 +55,7 @@ const PARSING_PACKAGES: &[ParsingPackage] = &[
         package: "sapling-crypto",
         library: "sapling_crypto",
     },
-    ParsingPackage {
-        package: "zakura-primitives",
-        library: "zcash_primitives",
-    },
-    ParsingPackage {
-        package: "zakura-protocol",
-        library: "zcash_protocol",
-    },
 ];
-
-/// Zakura's fork of the librustzcash stack, which decodes what `zebra-chain`
-/// cannot. Only the decode module depends on these packages or names them,
-/// in production code or in tests.
-const DECODE_MODULE_ONLY_PACKAGES: &[&str] = &["zakura-primitives", "zakura-protocol"];
-
-/// The workspace member that holds the decode module.
-const DECODE_MODULE_MEMBER: &str = "crates/zinder-source";
 
 /// Decode types and traits, as paths inside their package. Naming one, or
 /// anything under it, is decoding.
@@ -238,8 +217,6 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
             "builder::TransparentSigningSet",
             "bundle::OutPoint",
             "bundle::TxOut",
-            "keys::AccountPrivKey",
-            "keys::NonHardenedChildIndex",
         ],
         reason: "builds and signs test transactions",
     },
@@ -393,52 +370,6 @@ fn only_non_release_members_decode_outside_the_decode_module() -> Result<()> {
 }
 
 #[test]
-fn only_the_decode_module_uses_the_zakura_packages() -> Result<()> {
-    let workspace = Workspace::read()?;
-    let mut offenders = Vec::new();
-    let mut decode_member_crate_names = Vec::new();
-    for member in &workspace.members {
-        for dependency in &member.dependencies {
-            if !DECODE_MODULE_ONLY_PACKAGES.contains(&dependency.package.as_str()) {
-                continue;
-            }
-            if member.path != DECODE_MODULE_MEMBER {
-                offenders.push(format!("{} lists `{}`", member.path, dependency.package));
-            } else if let Some(parsing) = parsing_package(&dependency.package) {
-                decode_member_crate_names.push(dependency.crate_name(parsing));
-            }
-        }
-    }
-    ensure!(
-        !decode_member_crate_names.is_empty(),
-        "{DECODE_MODULE_MEMBER} lists no Zakura package; update DECODE_MODULE_ONLY_PACKAGES"
-    );
-    let mut files = Vec::new();
-    collect_rust_sources(&workspace.root.join(DECODE_MODULE_MEMBER), &mut files)?;
-    for file in files {
-        let path = relative_path(&workspace.root, &file)?;
-        if DECODE_MODULE.iter().any(|exempt| path.starts_with(exempt)) {
-            continue;
-        }
-        let code = mask(&fs::read_to_string(&file)?, Literals::Blank);
-        let identifiers: BTreeSet<&str> = code
-            .split(|character: char| !is_identifier_character(character))
-            .collect();
-        for crate_name in &decode_member_crate_names {
-            if identifiers.contains(crate_name.as_str()) {
-                offenders.push(format!("{path} names `{crate_name}`"));
-            }
-        }
-    }
-    ensure!(
-        offenders.is_empty(),
-        "only `zinder_source::decode` may use the Zakura packages:\n  {}",
-        offenders.join("\n  "),
-    );
-    Ok(())
-}
-
-#[test]
 fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
     let root: Table = r#"
         [workspace.dependencies]
@@ -464,7 +395,6 @@ fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
 
         [dev-dependencies]
         orchard = "0.16.0"
-        zakura_primitives = { package = "zakura-primitives", version = "=7.0.0-alpha.5" }
     "#
     .parse()?;
 
@@ -485,7 +415,6 @@ fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
         ("zcash_primitives", "zcash_primitives", true),
         ("sapling-crypto", "sapling", true),
         ("orchard", "orchard", false),
-        ("zakura-primitives", "zakura_primitives", false),
     ]
     .into_iter()
     .map(|(package, crate_name, production)| {

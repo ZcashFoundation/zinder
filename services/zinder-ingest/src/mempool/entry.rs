@@ -504,9 +504,13 @@ mod tests {
         let other_version_7_draft = with_header_field(
             with_header_field(transaction_bytes, 0, 0x8000_0007),
             4,
-            0x8787_A320,
+            0xFFFF_FFF7,
         );
-        let zip_233_bundle = version_7_with_zip_233_delta();
+        let unregistered_bundle = version_7_with_unregistered_bundle_type();
+        let unknown_branch_changed_transparent =
+            version_7_with_changed_transparent_effect(0xDEAD_BEEF, false);
+        let unregistered_bundle_changed_transparent =
+            version_7_with_changed_transparent_effect(0x42E1_3092, true);
         let undefined_post_quantum_scheme =
             Nu8RegtestChain::load()?.with_post_quantum_output_pair(0, 2)?;
         let node_identity = (
@@ -518,7 +522,9 @@ mod tests {
             unknown_branch,
             version_eight,
             other_version_7_draft,
-            zip_233_bundle,
+            unregistered_bundle,
+            unknown_branch_changed_transparent,
+            unregistered_bundle_changed_transparent,
             undefined_post_quantum_scheme,
         ] {
             assert!(
@@ -551,7 +557,28 @@ mod tests {
         assert!(
             metrics_handle
                 .render()
-                .contains(r#"zinder_mempool_opaque_entries_total{reason="newer_protocol"} 5"#)
+                .contains(r#"zinder_mempool_opaque_entries_total{reason="newer_protocol"} 7"#)
+        );
+
+        // A v7 transaction naming a recognized pre-NU8 branch (NU7) with an
+        // unregistered bundle and byte-layer failure is malformed, not a newer
+        // protocol, so mempool hydration refuses it rather than keeping it
+        // opaque.
+        let pre_nu8_v7 = version_7_with_changed_transparent_effect(0x7719_0AD9, true);
+        let pre_nu8_err = build_mempool_entry(
+            observed(node_identity.0, node_identity.1, pre_nu8_v7),
+            synthetic_chain_epoch(),
+        )
+        .err()
+        .ok_or("pre-NU8 v7 transaction was admitted to the mempool")?;
+        assert!(
+            matches!(
+                pre_nu8_err,
+                MempoolEntryBuildError::TransactionDecodeFailed {
+                    source: zinder_source::decode::DecodeError::Malformed { .. }
+                }
+            ),
+            "{pre_nu8_err:?}"
         );
         Ok(())
     }
@@ -656,18 +683,43 @@ mod tests {
         Ok(())
     }
 
-    /// A version 7 transaction under NU8 whose only entry is a ZIP 233 value
-    /// pool delta, a bundle the decoding library does not activate.
-    fn version_7_with_zip_233_delta() -> Vec<u8> {
-        let mut transaction: Vec<u8> = [0x8000_0007_u32, 0xFFFF_FFF7, 0x42E1_3092, 0]
+    /// A version 7 transaction under NU8 whose only entry is an unregistered
+    /// bundle type (bundle type 7), which this build does not decode.
+    fn version_7_with_unregistered_bundle_type() -> Vec<u8> {
+        let mut transaction: Vec<u8> = [0x8000_0007_u32, 0x8787_A320, 0x42E1_3092, 0]
             .iter()
             .flat_map(|field| field.to_le_bytes())
             .collect();
-        // One value pool delta of bundle type 6, variant 0, then empty
-        // effecting and authorizing maps.
-        transaction.extend([1, 6, 0]);
+        // One value pool delta of unregistered bundle type 7, variant 0, then
+        // empty effecting and authorizing maps.
+        transaction.extend([1, 7, 0]);
         transaction.extend((-1_i64).to_le_bytes());
         transaction.extend([0, 0]);
+        transaction
+    }
+
+    /// A fully framed v7 transaction whose recognized transparent effect entry
+    /// carries one trailing byte that fails today's payload parser, under
+    /// `branch_id` and optionally carrying unregistered bundle type 7.
+    fn version_7_with_changed_transparent_effect(
+        branch_id: u32,
+        include_unregistered_bundle_7: bool,
+    ) -> Vec<u8> {
+        let mut transaction: Vec<u8> = [0x8000_0007_u32, 0x8787_A320, branch_id, 0]
+            .iter()
+            .flat_map(|field| field.to_le_bytes())
+            .collect();
+        if include_unregistered_bundle_7 {
+            transaction.extend([1, 7, 0]);
+            transaction.extend((-1_i64).to_le_bytes());
+        } else {
+            transaction.push(0);
+        }
+        // Effect map: 1 entry, bundle type 0 (transparent), variant 0, 9 bytes
+        // (empty transparent counts + lock_time + 1 extra trailing byte).
+        transaction.extend([1, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]);
+        // Auth map: empty.
+        transaction.push(0);
         transaction
     }
 

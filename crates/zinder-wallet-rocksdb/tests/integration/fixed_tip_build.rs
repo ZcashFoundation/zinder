@@ -2293,6 +2293,7 @@ pub(super) fn transaction_facts(
             is_coinbase,
             unsupported_sections: Vec::new(),
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
             &transaction_id.as_bytes(),

@@ -1,19 +1,30 @@
-use std::{error::Error, io::Cursor, num::NonZeroI64};
+use std::{error::Error, io::Cursor};
 
-use zakura_primitives::transaction::v7::{
-    BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
+use proptest::{
+    arbitrary::any,
+    test_runner::{Config, TestCaseError, TestRng, TestRunner},
 };
+
+use zcash_primitives::transaction::{
+    Transaction as LibrustzcashTransaction,
+    bytes::{
+        BundleType, BundleVariant, OpaqueEffectBundleBytes, TransactionBytes, V7AuthBundleBytes,
+        V7EffectBundleBytes, V7TransactionBodyBytes, ValuePoolDeltaBytes,
+    },
+    zip248::BundleId,
+};
+use zcash_protocol::consensus::{BlockHeight as LibrustzcashBlockHeight, BranchId};
 use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations, TransactionId, TransactionVersion,
     TransparentInputFact, TransparentLock, TransparentOutPoint, transaction_fee_zat,
     wire::{
-        decode_rpc_transaction_id_hex, encode_internal_transaction_id,
+        decode_rpc_auth_digest_hex, decode_rpc_transaction_id_hex, encode_internal_transaction_id,
         encode_rpc_transaction_id_hex,
     },
 };
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle};
 
-use super::{Backend, ZakuraTransaction, backend_for};
+use super::v7_refusal::{V7_HEADER, V7_VERSION_GROUP_ID};
 use crate::decode::{
     DecodeError, DecodedTransaction, NewerProtocol, decode_block, decode_transaction,
     decode_transaction_prefix, transaction_merkle_root,
@@ -40,6 +51,12 @@ fn decoded_fixture_chain() -> Result<Vec<DecodedFixtureTransaction>, Box<dyn Err
             .raw_block_bytes(height)
             .ok_or_else(|| format!("fixture has no block at height {}", height.value()))?;
         let block = decode_block(raw_block)?;
+        assert_eq!(
+            block.serialize_to_vec()?,
+            raw_block,
+            "block at height {} must re-serialize byte-for-byte",
+            height.value()
+        );
         let oracles = fixture.oracles(height);
         assert_eq!(
             block.transactions().len(),
@@ -118,32 +135,15 @@ fn every_nu8_fixture_transaction_has_the_node_transaction_id_and_auth_digest()
 }
 
 #[test]
-fn zakura_decodes_version_7_and_the_nu8_branch_and_zebra_decodes_the_rest()
--> Result<(), Box<dyn Error>> {
-    let mut zakura_versions = Vec::new();
+fn fixture_chain_carries_version_5_and_7_after_nu8_activation() -> Result<(), Box<dyn Error>> {
+    let mut nu8_versions = Vec::new();
     for transaction in decoded_fixture_chain()? {
-        let expected_zakura = transaction.height >= NU8_ACTIVATION_HEIGHT.value();
-        assert_eq!(
-            transaction.decoded.is_zakura_decoded(),
-            expected_zakura,
-            "backend of {} at height {}",
-            encode_rpc_transaction_id_hex(transaction.oracle.transaction_id),
-            transaction.height
-        );
-        assert_eq!(
-            backend_for(&transaction.raw_transaction),
-            if expected_zakura {
-                Backend::Zakura
-            } else {
-                Backend::Zebra
-            }
-        );
-        if expected_zakura {
-            zakura_versions.push(transaction.decoded.version());
+        if transaction.height >= NU8_ACTIVATION_HEIGHT.value() {
+            nu8_versions.push(transaction.decoded.version());
         }
     }
-    assert!(zakura_versions.contains(&TransactionVersion::V7));
-    assert!(zakura_versions.contains(&TransactionVersion::V5));
+    assert!(nu8_versions.contains(&TransactionVersion::V7));
+    assert!(nu8_versions.contains(&TransactionVersion::V5));
     Ok(())
 }
 
@@ -287,10 +287,20 @@ fn version_7_transparent_sizes_reconcile_with_the_transparent_bundle_bytes()
             output_size
         );
 
-        let envelope = Envelope::read(Cursor::new(&transaction.raw_transaction))?;
-        let bundle_bytes = |bundle: Option<&BundleData>| bundle.map_or(0, |data| data.data.len());
-        let transparent_bytes = bundle_bytes(envelope.effect_bundle(BundleType::TRANSPARENT))
-            + bundle_bytes(envelope.auth_bundle(BundleType::TRANSPARENT));
+        let parsed = TransactionBytes::read(Cursor::new(&transaction.raw_transaction))?;
+        let body = parsed
+            .body()
+            .as_v7()
+            .ok_or("version 7 fixture has no v7 body")?;
+        let mut effect_bytes = Vec::new();
+        if let Some(transparent) = body.transparent() {
+            transparent.write(&mut effect_bytes)?;
+        }
+        let mut auth_bytes = Vec::new();
+        if let Some(transparent_auth) = body.transparent_auth() {
+            transparent_auth.write(&mut auth_bytes)?;
+        }
+        let transparent_bytes = effect_bytes.len() + auth_bytes.len();
         let legacy_inputs = oracle.script_inputs.len();
         let post_quantum_inputs = oracle.post_quantum_inputs.len();
         let mut framing = if legacy_inputs + post_quantum_inputs > 0 {
@@ -335,6 +345,7 @@ fn version_7_transparent_sizes_reconcile_with_the_transparent_bundle_bytes()
 fn version_7_fees_equal_the_node_fee_bundle_delta() -> Result<(), Box<dyn Error>> {
     let activations = regtest_activations();
     let mut fees = Vec::new();
+    let mut nsm_amounts = Vec::new();
     for transaction in decoded_fixture_chain()? {
         let fact_set = transaction.decoded.public_fact_set(None, &activations)?;
         let public_facts = &fact_set.public_facts;
@@ -344,6 +355,15 @@ fn version_7_fees_equal_the_node_fee_bundle_delta() -> Result<(), Box<dyn Error>
             "explicit fee of {}",
             encode_rpc_transaction_id_hex(transaction.oracle.transaction_id)
         );
+        assert_eq!(
+            public_facts.zip233_amount_zat,
+            transaction.oracle.zip233_amount_zat,
+            "ZIP 233 NSM amount of {}",
+            encode_rpc_transaction_id_hex(transaction.oracle.transaction_id)
+        );
+        if let Some(zip233_amount_zat) = public_facts.zip233_amount_zat {
+            nsm_amounts.push((transaction.height, zip233_amount_zat));
+        }
         if public_facts.version == TransactionVersion::V7 && !public_facts.is_coinbase {
             let fee_zat = transaction_fee_zat(
                 public_facts,
@@ -363,6 +383,134 @@ fn version_7_fees_equal_the_node_fee_bundle_delta() -> Result<(), Box<dyn Error>
     }
     assert!(fees.contains(&(111, Some(1_200))));
     assert!(fees.contains(&(112, Some(21_200))));
+    assert!(nsm_amounts.contains(&(133, 500_000)));
+    Ok(())
+}
+
+/// Version 7 transaction with a ZIP 233 NSM delta (bundle type 6).
+///
+/// Value pool deltas: transparent `+800`, fee `-700`, ZIP 233 NSM `-100`.
+/// Verified against both `zcash_primitives 0.32.0-pre.0` and Zakura Common
+/// `main` (`b8d7b60e1`).
+const NSM_VECTOR_HEX: &str = "0700008020a387879230e142000000000300002003000000000000050044fdffffffffffff06009cffffffffffffff0100007201dc3d8fcea28e30673ee844428e12c960d19c18f068464571b2bbd845d52606dd00000000ffffffff02002d3101000000001976a914d7dc7ca52a897e7e7c1a52b6449acbd4b91d163588ac222d5c000000000017a914da1745e9b549bd0bfa1a569971c77eba30cd5a4b87000000000000010000050100020151";
+
+/// Decodes a ZIP 233 NSM transaction and keeps its paid fee distinct from the
+/// NSM removal amount.
+#[test]
+fn zip_233_nsm_transaction_decodes_and_keeps_fee_distinct_from_nsm_delta()
+-> Result<(), Box<dyn Error>> {
+    const EXPECTED_TXID_HEX: &str =
+        "a39e9668fc8be70e2f0948a2be62332cede0685eaa9d2d0f3c8bcd4ddc809108";
+    const EXPECTED_AUTH_HEX: &str =
+        "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72";
+
+    let raw = hex::decode(NSM_VECTOR_HEX)?;
+    let decoded = decode_transaction(&raw)?;
+    assert_eq!(decoded.version(), TransactionVersion::V7);
+    assert_eq!(
+        decoded.transaction_id(),
+        decode_rpc_transaction_id_hex(EXPECTED_TXID_HEX)?
+    );
+    assert_eq!(
+        decoded.auth_digest(),
+        Some(decode_rpc_auth_digest_hex(EXPECTED_AUTH_HEX)?)
+    );
+    assert_eq!(decoded.stated_fee_zat()?, Some(700));
+    assert_eq!(decoded.zip233_amount_zat(), Some(100));
+
+    let activations = regtest_activations();
+    let fact_set = decoded.public_fact_set(None, &activations)?;
+    assert_eq!(fact_set.public_facts.explicit_fee_zat, Some(700));
+    assert_eq!(fact_set.public_facts.zip233_amount_zat, Some(100));
+    let fee_zat = transaction_fee_zat(
+        &fact_set.public_facts,
+        Some(fact_set.intrinsic_value_balances),
+        fact_set
+            .transparent_inputs
+            .iter()
+            .map(|input| (input.spent_outpoint, None)),
+        fact_set
+            .transparent_outputs
+            .iter()
+            .map(|output| output.value_zat),
+    )?;
+    assert_eq!(fee_zat, Some(700));
+    Ok(())
+}
+
+/// Checks zero-fee NSM transactions and refuses positive ZIP 233 deltas.
+#[test]
+fn zip_233_zero_fee_decodes_and_positive_delta_is_malformed() -> Result<(), Box<dyn Error>> {
+    let raw = hex::decode(NSM_VECTOR_HEX)?;
+    let activations = regtest_activations();
+
+    // A zero-fee version 7 transaction omits bundle type 5 and moves the full
+    // 800 zatoshis to bundle type 6. Its stated fee is Some(0).
+    let zero_fee_nsm = rewritten_v7_bytes(&raw, |_, _, deltas, _, _| {
+        deltas.retain(|delta| delta.bundle_type() != BundleType::FEE);
+        for delta in deltas.iter_mut() {
+            if delta.bundle_type() == BundleType::ZIP233_NSM
+                && let Ok(updated) = ValuePoolDeltaBytes::from_parts(
+                    BundleType::ZIP233_NSM,
+                    BundleVariant::DEFAULT,
+                    -800,
+                )
+            {
+                *delta = updated;
+            }
+        }
+    })?;
+    let zero_fee_decoded = decode_transaction(&zero_fee_nsm)?;
+    assert_eq!(zero_fee_decoded.stated_fee_zat()?, Some(0));
+    assert_eq!(zero_fee_decoded.zip233_amount_zat(), Some(800));
+    let zero_fee_facts = zero_fee_decoded.public_fact_set(None, &activations)?;
+    assert_eq!(zero_fee_facts.public_facts.explicit_fee_zat, Some(0));
+    assert_eq!(zero_fee_facts.public_facts.zip233_amount_zat, Some(800));
+    assert_eq!(
+        transaction_fee_zat(
+            &zero_fee_facts.public_facts,
+            Some(zero_fee_facts.intrinsic_value_balances),
+            zero_fee_facts
+                .transparent_inputs
+                .iter()
+                .map(|input| (input.spent_outpoint, None)),
+            zero_fee_facts
+                .transparent_outputs
+                .iter()
+                .map(|output| output.value_zat),
+        )?,
+        Some(0)
+    );
+
+    // A positive ZIP 233 NSM delta violates consensus and is malformed, not a
+    // newer protocol.
+    let positive_nsm = rewritten_v7_bytes(&raw, |_, _, deltas, _, _| {
+        for delta in deltas.iter_mut() {
+            if delta.bundle_type() == BundleType::FEE
+                && let Ok(updated) =
+                    ValuePoolDeltaBytes::from_parts(BundleType::FEE, BundleVariant::DEFAULT, -900)
+            {
+                *delta = updated;
+            }
+            if delta.bundle_type() == BundleType::ZIP233_NSM
+                && let Ok(updated) = ValuePoolDeltaBytes::from_parts(
+                    BundleType::ZIP233_NSM,
+                    BundleVariant::DEFAULT,
+                    100,
+                )
+            {
+                *delta = updated;
+            }
+        }
+    })?;
+    let refusal = decode_transaction(&positive_nsm)
+        .err()
+        .ok_or("a positive ZIP 233 NSM delta decoded")?;
+    assert!(
+        matches!(refusal, DecodeError::Malformed { .. }),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.newer_protocol(), None);
     Ok(())
 }
 
@@ -440,19 +588,45 @@ fn coinbase_heights_come_from_the_input_script_then_the_coinbase_bundle()
     Ok(())
 }
 
-/// Rewrites the envelope of the version 7 transaction `raw_transaction`.
-fn rewritten_envelope(
+/// Rewrites the parsed version 7 wire representation of `raw_transaction`.
+fn rewritten_v7_bytes(
     raw_transaction: &[u8],
-    rewrite: impl FnOnce(&mut Header, &mut Vec<ValuePoolDelta>, &mut Vec<BundleData>),
+    rewrite: impl FnOnce(
+        &mut u32,
+        &mut u32,
+        &mut Vec<ValuePoolDeltaBytes>,
+        &mut Vec<V7EffectBundleBytes>,
+        &mut Vec<V7AuthBundleBytes>,
+    ),
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let envelope = Envelope::read(Cursor::new(raw_transaction))?;
-    let (mut header, mut deltas, mut effects, auths) = envelope.into_parts();
-    rewrite(&mut header, &mut deltas, &mut effects);
-    let mut rewritten = Vec::new();
-    Envelope::new(header, deltas, effects, auths)
-        .map_err(|error| error.to_string())?
-        .write(&mut rewritten)?;
-    Ok(rewritten)
+    let parsed = TransactionBytes::read(Cursor::new(raw_transaction))?;
+    let mut branch_id = parsed
+        .raw_consensus_branch_id()
+        .ok_or("version 7 transaction has no branch ID")?;
+    let mut expiry_height = u32::from(parsed.expiry_height());
+    let body = parsed
+        .body()
+        .as_v7()
+        .ok_or("transaction has no version 7 body")?;
+    let mut deltas = body.value_pool_deltas().to_vec();
+    let mut effects = body.effect_bundles().to_vec();
+    let mut auths = body.auth_bundles().to_vec();
+    rewrite(
+        &mut branch_id,
+        &mut expiry_height,
+        &mut deltas,
+        &mut effects,
+        &mut auths,
+    );
+    let rewritten_body = V7TransactionBodyBytes::from_parts(deltas, effects, auths)?;
+    let rewritten = TransactionBytes::from_v7_parts(
+        branch_id,
+        LibrustzcashBlockHeight::from(expiry_height),
+        rewritten_body,
+    )?;
+    let mut encoded = Vec::new();
+    rewritten.write(&mut encoded)?;
+    Ok(encoded)
 }
 
 fn version_7_transaction_without_post_quantum_parts() -> Result<Vec<u8>, Box<dyn Error>> {
@@ -461,9 +635,9 @@ fn version_7_transaction_without_post_quantum_parts() -> Result<Vec<u8>, Box<dyn
 }
 
 #[test]
-fn unchanged_envelope_rewrite_still_decodes() -> Result<(), Box<dyn Error>> {
+fn unchanged_v7_rewrite_still_decodes() -> Result<(), Box<dyn Error>> {
     let raw_transaction = version_7_transaction_without_post_quantum_parts()?;
-    let rewritten = rewritten_envelope(&raw_transaction, |_, _, _| {})?;
+    let rewritten = rewritten_v7_bytes(&raw_transaction, |_, _, _, _, _| {})?;
     assert_eq!(rewritten, raw_transaction);
     assert_eq!(
         decode_transaction(&rewritten)?.version(),
@@ -475,11 +649,13 @@ fn unchanged_envelope_rewrite_still_decodes() -> Result<(), Box<dyn Error>> {
 #[test]
 fn unregistered_bundle_type_is_refused_by_name() -> Result<(), Box<dyn Error>> {
     let raw_transaction = version_7_transaction_without_post_quantum_parts()?;
-    let rewritten = rewritten_envelope(&raw_transaction, |_, _, effects| {
-        effects.push(BundleData {
-            bundle: BundleId::new(BundleType::new(7), BundleVariant::V0),
-            data: Vec::new(),
-        });
+    let bundle_7 = BundleType::new(7).ok_or("bundle type 7 fits CompactSize")?;
+    let opaque = OpaqueEffectBundleBytes::from_parts(
+        BundleId::new(bundle_7, BundleVariant::DEFAULT),
+        Vec::new(),
+    )?;
+    let rewritten = rewritten_v7_bytes(&raw_transaction, |_, _, _, effects, _| {
+        effects.push(V7EffectBundleBytes::Opaque(opaque));
     })?;
     let refusal = decode_transaction(&rewritten)
         .err()
@@ -496,37 +672,16 @@ fn unregistered_bundle_type_is_refused_by_name() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn inactive_zip_233_bundle_is_refused_by_name() -> Result<(), Box<dyn Error>> {
-    let raw_transaction = version_7_transaction_without_post_quantum_parts()?;
-    let rewritten = rewritten_envelope(&raw_transaction, |_, deltas, _| {
-        if let Some(value) = NonZeroI64::new(-1) {
-            deltas.push(ValuePoolDelta {
-                bundle: BundleId::NSM,
-                value,
-            });
-        }
-    })?;
-    let refusal = decode_transaction(&rewritten)
-        .err()
-        .ok_or("the ZIP 233 bundle decoded")?;
-    assert!(matches!(
-        refusal,
-        DecodeError::UnsupportedBundleType { bundle_type: 6, .. }
-    ));
-    assert_eq!(
-        refusal.newer_protocol(),
-        Some(NewerProtocol::BundleType { bundle_type: 6 })
-    );
-    Ok(())
-}
-
-#[test]
 fn nonzero_bundle_variant_is_refused_by_name() -> Result<(), Box<dyn Error>> {
     let raw_transaction = version_7_transaction_without_post_quantum_parts()?;
-    let rewritten = rewritten_envelope(&raw_transaction, |_, deltas, _| {
+    let variant_1 = BundleVariant::new(1).ok_or("bundle variant 1 fits CompactSize")?;
+    let rewritten = rewritten_v7_bytes(&raw_transaction, |_, _, deltas, _, _| {
         for delta in deltas.iter_mut() {
-            if delta.bundle == BundleId::FEE {
-                delta.bundle = BundleId::new(BundleType::FEE, BundleVariant::new(1));
+            if delta.bundle_type() == BundleType::FEE
+                && let Ok(updated) =
+                    ValuePoolDeltaBytes::from_parts(BundleType::FEE, variant_1, delta.value())
+            {
+                *delta = updated;
             }
         }
     })?;
@@ -551,6 +706,85 @@ fn nonzero_bundle_variant_is_refused_by_name() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Reads a Bitcoin `CompactSize` integer at `*offset` in `bytes` and advances
+/// `*offset` past it.
+fn read_compact_size(bytes: &[u8], offset: &mut usize) -> Result<usize, Box<dyn Error>> {
+    let first = *bytes.get(*offset).ok_or("truncated compact size")?;
+    *offset += 1;
+    let decoded = match first {
+        0..=0xFC => usize::from(first),
+        0xFD => {
+            let slice: [u8; 2] = bytes
+                .get(*offset..*offset + 2)
+                .ok_or("truncated u16 compact size")?
+                .try_into()?;
+            *offset += 2;
+            usize::from(u16::from_le_bytes(slice))
+        }
+        0xFE => {
+            let slice: [u8; 4] = bytes
+                .get(*offset..*offset + 4)
+                .ok_or("truncated u32 compact size")?
+                .try_into()?;
+            *offset += 4;
+            usize::try_from(u32::from_le_bytes(slice))?
+        }
+        0xFF => {
+            let slice: [u8; 8] = bytes
+                .get(*offset..*offset + 8)
+                .ok_or("truncated u64 compact size")?
+                .try_into()?;
+            *offset += 8;
+            usize::try_from(u64::from_le_bytes(slice))?
+        }
+    };
+    Ok(decoded)
+}
+
+/// Rewrites a version 7 transparent effecting payload in wire framing.
+///
+/// Allows tests to inject both undefined format/scheme bytes and wire-level
+/// corruption into that bundle payload.
+fn edit_raw_v7_transparent_effects(
+    raw_transaction: &[u8],
+    edit: impl FnOnce(&mut Vec<u8>),
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut offset = 16;
+    let delta_count = read_compact_size(raw_transaction, &mut offset)?;
+    for _ in 0..delta_count {
+        let _bundle_type = read_compact_size(raw_transaction, &mut offset)?;
+        let _bundle_variant = read_compact_size(raw_transaction, &mut offset)?;
+        offset = offset.checked_add(8).ok_or("delta offset overflow")?;
+    }
+    let effect_count = read_compact_size(raw_transaction, &mut offset)?;
+    for _ in 0..effect_count {
+        let bundle_type = read_compact_size(raw_transaction, &mut offset)?;
+        let bundle_variant = read_compact_size(raw_transaction, &mut offset)?;
+        let length_start = offset;
+        let payload_len = read_compact_size(raw_transaction, &mut offset)?;
+        let payload_end = offset
+            .checked_add(payload_len)
+            .ok_or("effect payload offset overflow")?;
+        if bundle_type == 0 && bundle_variant == 0 {
+            let mut payload = raw_transaction
+                .get(offset..payload_end)
+                .ok_or("truncated transparent payload")?
+                .to_vec();
+            edit(&mut payload);
+            let mut rebuilt = raw_transaction
+                .get(..length_start)
+                .ok_or("missing prefix")?
+                .to_vec();
+            rebuilt.extend(compact_size(payload.len())?);
+            rebuilt.extend_from_slice(&payload);
+            rebuilt.extend_from_slice(raw_transaction.get(payload_end..).ok_or("missing suffix")?);
+            return Ok(rebuilt);
+        }
+        offset = payload_end;
+    }
+    Err("version 7 transaction has no transparent effect bundle".into())
+}
+
 /// Returns the first fixture transaction that creates a post-quantum output,
 /// with that output's encoding rewritten to `format` and `scheme`, and
 /// `corrupt` then applied to its transparent effecting data.
@@ -566,15 +800,8 @@ fn with_post_quantum_pair(
         .ok_or("the fixture creates no post-quantum output")?;
     let commitment = funding.oracle.post_quantum_outputs[0].commitment;
     let mut located = false;
-    let rewritten = rewritten_envelope(&funding.raw_transaction, |_, _, effects| {
-        let Some(transparent) = effects
-            .iter_mut()
-            .find(|bundle| bundle.bundle == BundleId::TRANSPARENT)
-        else {
-            return;
-        };
-        let Some(commitment_offset) = transparent
-            .data
+    let rewritten = edit_raw_v7_transparent_effects(&funding.raw_transaction, |payload| {
+        let Some(commitment_offset) = payload
             .windows(commitment.len())
             .position(|window| window == commitment)
         else {
@@ -584,12 +811,12 @@ fn with_post_quantum_pair(
         // commitment.
         if let Some(pair) = commitment_offset
             .checked_sub(2)
-            .and_then(|start| transparent.data.get_mut(start..commitment_offset))
+            .and_then(|start| payload.get_mut(start..commitment_offset))
         {
             pair.copy_from_slice(&[format, scheme]);
             located = true;
         }
-        corrupt(&mut transparent.data);
+        corrupt(payload);
     })?;
     if !located {
         return Err("the post-quantum output's commitment is not in the payload".into());
@@ -599,7 +826,7 @@ fn with_post_quantum_pair(
 
 #[test]
 fn undefined_post_quantum_pair_is_refused_by_name() -> Result<(), Box<dyn Error>> {
-    // Zakura defines only scheme 1 of format 0.
+    // ZIP 273 defines only scheme 1 (Bonsai) of format 0.
     assert_eq!(
         decode_transaction(&with_post_quantum_pair(0, 1, |_| {})?)?.version(),
         TransactionVersion::V7
@@ -641,7 +868,21 @@ fn undefined_post_quantum_pair_in_corrupt_bytes_is_malformed() -> Result<(), Box
     let cut_short = with_post_quantum_pair(0, 2, |payload| {
         payload.pop();
     })?;
-    for corrupt in [trailing_byte, cut_short] {
+    let imbalanced = rewritten_v7_bytes(
+        &with_post_quantum_pair(0, 2, |_| {})?,
+        |_, _, deltas, _, _| {
+            if let Some(first) = deltas.first_mut()
+                && let Ok(shifted) = ValuePoolDeltaBytes::from_parts(
+                    first.bundle_type(),
+                    first.bundle_variant(),
+                    first.value() + 1,
+                )
+            {
+                *first = shifted;
+            }
+        },
+    )?;
+    for corrupt in [trailing_byte, cut_short, imbalanced] {
         let refusal = decode_transaction(&corrupt)
             .err()
             .ok_or("corrupt bytes decoded")?;
@@ -663,8 +904,8 @@ fn undefined_post_quantum_pair_in_corrupt_bytes_is_malformed() -> Result<(), Box
 #[test]
 fn unknown_consensus_branch_is_refused_apart_from_malformed_bytes() -> Result<(), Box<dyn Error>> {
     let raw_transaction = version_7_transaction_without_post_quantum_parts()?;
-    let rewritten = rewritten_envelope(&raw_transaction, |header, _, _| {
-        header.consensus_branch_id = 0xDEAD_BEEF;
+    let rewritten = rewritten_v7_bytes(&raw_transaction, |branch_id, _, _, _, _| {
+        *branch_id = 0xDEAD_BEEF;
     })?;
     assert!(matches!(
         decode_transaction(&rewritten),
@@ -685,10 +926,9 @@ fn unknown_consensus_branch_is_refused_apart_from_malformed_bytes() -> Result<()
 
 #[test]
 fn unknown_version_group_is_an_unsupported_format() -> Result<(), Box<dyn Error>> {
-    // The ID zcash/zips#1519 assigns, and the one zcash/librustzcash#2271
-    // uses, which also drops the post-quantum lists. Only the header differs
-    // here: the decoder stops at the version group ID.
-    for (version_group_id, hex) in [(0x8787_A320_u32, "8787a320"), (0x6E75_5F38, "6e755f38")] {
+    // Exercise the former Zakura placeholder and the group ID from
+    // zcash/librustzcash#2271. The decoder refuses either at the header.
+    for (version_group_id, hex) in [(0xFFFF_FFF7_u32, "fffffff7"), (0x6E75_5F38, "6e755f38")] {
         let mut raw_transaction = version_7_transaction_without_post_quantum_parts()?;
         let version_group = raw_transaction
             .get_mut(4..8)
@@ -725,9 +965,72 @@ fn unknown_version_group_is_an_unsupported_format() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+/// Whether the ZIP 248 byte layer reads all of `raw_transaction` and its
+/// transaction-local version 7 validation accepts it.
+fn upstream_validates_version_7(raw_transaction: &[u8]) -> bool {
+    let mut cursor = Cursor::new(raw_transaction);
+    TransactionBytes::read(&mut cursor).is_ok_and(|transaction_bytes| {
+        u64::try_from(raw_transaction.len()).is_ok_and(|length| cursor.position() == length)
+            && transaction_bytes.validate_v7().is_ok()
+    })
+}
+
+/// The decoder accepts a version 7 transaction only when the upstream ZIP 248
+/// validation accepts it.
+///
+/// The test covers every fixture transaction and single-byte edits and
+/// truncations of them. The decoder may refuse more, because `zebra-chain`
+/// adds consensus checks the byte layer does not make.
 #[test]
-fn version_7_version_group_is_the_draft_constant() {
-    assert_eq!(super::V7_VERSION_GROUP_ID, 0xFFFF_FFF7);
+fn version_7_decoding_agrees_with_upstream_validation() -> Result<(), Box<dyn Error>> {
+    let mut version_7_transactions = vec![hex::decode(NSM_VECTOR_HEX)?];
+    for transaction in decoded_fixture_chain()? {
+        if transaction.decoded.version() == TransactionVersion::V7 {
+            version_7_transactions.push(transaction.raw_transaction);
+        }
+    }
+    for raw_transaction in &version_7_transactions {
+        assert!(upstream_validates_version_7(raw_transaction));
+        decode_transaction(raw_transaction)?;
+    }
+
+    let config = Config {
+        cases: 1024,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let rng = TestRng::deterministic_rng(config.rng_algorithm);
+    let mut runner = TestRunner::new_with_rng(config, rng);
+    runner
+        .run(
+            &(0..version_7_transactions.len(), any::<usize>(), any::<u8>()),
+            |(transaction_index, position, flip)| {
+                let mut edited = version_7_transactions[transaction_index].clone();
+                let position = position % edited.len();
+                // A zero flip truncates the transaction at `position` instead.
+                if flip == 0 {
+                    edited.truncate(position);
+                } else {
+                    edited[position] ^= flip;
+                }
+                let decoded_version_7 = decode_transaction(&edited)
+                    .is_ok_and(|decoded| decoded.version() == TransactionVersion::V7);
+                if decoded_version_7 && !upstream_validates_version_7(&edited) {
+                    return Err(TestCaseError::fail(format!(
+                        "decoded an edit upstream validation refuses: transaction \
+                         {transaction_index}, byte {position}, flip {flip:#04x}"
+                    )));
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn version_7_version_group_matches_zip_248() {
+    assert_eq!(V7_VERSION_GROUP_ID, 0x8787_A320);
 }
 
 #[test]
@@ -759,10 +1062,19 @@ fn zero_subsidy_coinbase(
     expiry_height: u32,
     output_script_len: usize,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let chain = decoded_fixture_chain()?;
-    let fixture_coinbase = &fixture_transaction(&chain, 116, 0)?.raw_transaction;
-    let (mut header, _, _, _) = Envelope::read(Cursor::new(fixture_coinbase))?.into_parts();
-    header.expiry_height = expiry_height;
+    let mut transaction = Vec::new();
+    // Header: version 7 overwintered, ZIP 248 version group ID, NU8 branch,
+    // expiry height.
+    transaction.extend(V7_HEADER.to_le_bytes());
+    transaction.extend(V7_VERSION_GROUP_ID.to_le_bytes());
+    transaction.extend(0x42E1_3092_u32.to_le_bytes());
+    transaction.extend(expiry_height.to_le_bytes());
+
+    // Empty value pool deltas map.
+    transaction.push(0);
+
+    // Two effect bundles: transparent (0, 0) and coinbase (1, 0).
+    transaction.push(2);
 
     // No legacy inputs, one output, then no post-quantum inputs or outputs.
     let mut transparent_effects = vec![0, 1];
@@ -770,25 +1082,20 @@ fn zero_subsidy_coinbase(
     transparent_effects.extend(compact_size(output_script_len)?);
     transparent_effects.extend(std::iter::repeat_n(0x51, output_script_len));
     transparent_effects.extend([0, 0]);
+    transaction.extend([0, 0]);
+    transaction.extend(compact_size(transparent_effects.len())?);
+    transaction.extend_from_slice(&transparent_effects);
+
     // Height and subsidy, then no lockbox deposits, coinbase data, or poll.
     let mut coinbase_effects = height.to_le_bytes().to_vec();
     coinbase_effects.extend(0_u64.to_le_bytes());
     coinbase_effects.extend([0, 0, 0]);
+    transaction.extend([1, 0]);
+    transaction.extend(compact_size(coinbase_effects.len())?);
+    transaction.extend_from_slice(&coinbase_effects);
 
-    let effects = vec![
-        BundleData {
-            bundle: BundleId::TRANSPARENT,
-            data: transparent_effects,
-        },
-        BundleData {
-            bundle: BundleId::COINBASE,
-            data: coinbase_effects,
-        },
-    ];
-    let mut transaction = Vec::new();
-    Envelope::new(header, Vec::new(), effects, Vec::new())
-        .map_err(|error| error.to_string())?
-        .write(&mut transaction)?;
+    // Empty authorizing bundles map.
+    transaction.push(0);
     Ok(transaction)
 }
 
@@ -841,10 +1148,10 @@ fn smallest_version_7_coinbase_decodes_alone_in_a_block() -> Result<(), Box<dyn 
     let coinbase = zero_subsidy_coinbase(116, 116, 0)?;
     assert_eq!(
         u64::try_from(coinbase.len())?,
-        super::MIN_V7_TRANSACTION_SIZE
+        zebra_chain::transaction::MIN_TX_SIZE
     );
     assert_eq!(
-        super::MIN_V7_TRANSACTION_SIZE + 1,
+        zebra_chain::transaction::MIN_TX_SIZE + 1,
         zebra_chain::transaction::MIN_TRANSPARENT_TX_SIZE
     );
     let decoded = decode_transaction(&coinbase)?;
@@ -890,6 +1197,25 @@ fn standalone_version_7_decode_stops_at_the_block_byte_limit() -> Result<(), Box
     Ok(())
 }
 
+/// Appends an empty effect bundle of unregistered bundle type 7 to a version 7
+/// coinbase transaction without passing through the byte-layer payload cap.
+fn append_bundle_7_to_coinbase(mut coinbase: Vec<u8>) -> Result<Vec<u8>, Box<dyn Error>> {
+    // Layout of `zero_subsidy_coinbase`:
+    //   0..16: header
+    //   16:    delta count (0)
+    //   17:    effect count (2)
+    //   ...:   transparent + coinbase effect entries
+    //   last:  auth count (0)
+    let effect_count = coinbase.get_mut(17).ok_or("coinbase has no effect count")?;
+    assert_eq!(*effect_count, 2);
+    *effect_count = 3;
+    let auth_count = coinbase.pop().ok_or("coinbase has no auth count")?;
+    assert_eq!(auth_count, 0);
+    // Bundle type 7, variant 0, empty payload, then auth count 0.
+    coinbase.extend([7, 0, 0, 0]);
+    Ok(coinbase)
+}
+
 /// A block transaction that runs past the block byte limit is malformed, even
 /// when bytes past the limit name a bundle this build does not decode.
 #[test]
@@ -898,12 +1224,7 @@ fn a_block_transaction_past_the_byte_limit_is_malformed_whatever_it_names()
     let max_block_bytes = usize::try_from(zebra_chain::block::MAX_BLOCK_BYTES)?;
     let block_naming_bundle_7 = |output_script_len| {
         let coinbase = zero_subsidy_coinbase(116, 116, output_script_len)?;
-        let transaction = rewritten_envelope(&coinbase, |_, _, effects| {
-            effects.push(BundleData {
-                bundle: BundleId::new(BundleType::new(7), BundleVariant::V0),
-                data: Vec::new(),
-            });
-        })?;
+        let transaction = append_bundle_7_to_coinbase(coinbase)?;
         block_of_one_uncommitted_transaction(116, &transaction)
     };
     assert!(matches!(
@@ -936,12 +1257,7 @@ fn a_standalone_transaction_past_the_byte_limit_is_malformed_whatever_it_names()
     let max_block_bytes = usize::try_from(zebra_chain::block::MAX_BLOCK_BYTES)?;
     let naming_bundle_7 = |output_script_len| {
         let coinbase = zero_subsidy_coinbase(116, 116, output_script_len)?;
-        rewritten_envelope(&coinbase, |_, _, effects| {
-            effects.push(BundleData {
-                bundle: BundleId::new(BundleType::new(7), BundleVariant::V0),
-                data: Vec::new(),
-            });
-        })
+        append_bundle_7_to_coinbase(coinbase)
     };
     let probe = naming_bundle_7(max_block_bytes - 100_000)?;
     let script_len = max_block_bytes - 100_000 + (max_block_bytes - probe.len());
@@ -983,7 +1299,7 @@ fn an_input_past_the_byte_limit_never_names_a_newer_protocol() -> Result<(), Box
     newer_format
         .get_mut(4..8)
         .ok_or("transaction is shorter than its header")?
-        .copy_from_slice(&0x8787_A320_u32.to_le_bytes());
+        .copy_from_slice(&0xFFFF_FFF7_u32.to_le_bytes());
     let padded = |byte_count: usize| {
         let mut bytes = newer_format.clone();
         bytes.resize(byte_count, 0);
@@ -993,7 +1309,7 @@ fn an_input_past_the_byte_limit_never_names_a_newer_protocol() -> Result<(), Box
         |refusal: Result<(), DecodeError>| refusal.err().and_then(|error| error.newer_protocol());
     let newer_version = Some(NewerProtocol::TransactionVersion {
         version: 7,
-        version_group_id: 0x8787_A320,
+        version_group_id: 0xFFFF_FFF7,
     });
 
     assert_eq!(
@@ -1027,17 +1343,12 @@ fn an_input_past_the_byte_limit_never_names_a_newer_protocol() -> Result<(), Box
 }
 
 /// A version 7 transaction that breaks a ZIP 248 rule it decides alone is
-/// refused as malformed, though the library's parser reads it.
+/// refused as malformed, though the library's lenient `Transaction::read`
+/// accepts it.
 #[test]
 fn version_7_transaction_rule_violation_is_malformed() -> Result<(), Box<dyn Error>> {
     let expires_elsewhere = zero_subsidy_coinbase(116, 117, 0)?;
-    assert!(
-        ZakuraTransaction::read(
-            Cursor::new(&expires_elsewhere),
-            zakura_protocol::consensus::BranchId::Nu8
-        )
-        .is_ok()
-    );
+    assert!(LibrustzcashTransaction::read(Cursor::new(&expires_elsewhere), BranchId::Nu8).is_ok());
     let refusal = decode_transaction(&expires_elsewhere)
         .err()
         .ok_or("a coinbase that expires after its block decoded")?;
@@ -1101,7 +1412,7 @@ fn with_second_null_outpoint_input(
 
 /// No input of a transaction that is not a coinbase transaction may spend
 /// the null outpoint: not a legacy or post-quantum input of version 7, and
-/// not a legacy input of version 5 under either backend.
+/// not a legacy input of version 5 before or after NU8.
 #[test]
 fn null_outpoint_spends_are_refused_for_every_input_kind() -> Result<(), Box<dyn Error>> {
     let chain = decoded_fixture_chain()?;
@@ -1125,10 +1436,9 @@ fn null_outpoint_spends_are_refused_for_every_input_kind() -> Result<(), Box<dyn
                 .ok_or("spend has no post-quantum input")?,
         )?,
     ];
-    for (height, zakura_decoded) in [(105, false), (110, true)] {
+    for height in [105, 110] {
         let version_5_spend = fixture_transaction(&chain, height, 1)?;
         assert_eq!(version_5_spend.decoded.version(), TransactionVersion::V5);
-        assert_eq!(version_5_spend.decoded.is_zakura_decoded(), zakura_decoded);
         let edited = with_second_null_outpoint_input(
             &version_5_spend.raw_transaction,
             *version_5_spend
@@ -1172,7 +1482,6 @@ fn an_input_with_half_the_null_outpoint_is_an_ordinary_spend() -> Result<(), Box
     ] {
         let edited = with_spent_outpoint(&legacy_spend.raw_transaction, spent, hash, output_index)?;
         let decoded = decode_transaction(&edited)?;
-        assert!(decoded.is_zakura_decoded());
         let facts = decoded.public_fact_set(None, &activations)?;
         let renamed = TransparentOutPoint::new(TransactionId::from_bytes(hash), output_index);
         assert_eq!(
@@ -1183,8 +1492,7 @@ fn an_input_with_half_the_null_outpoint_is_an_ordinary_spend() -> Result<(), Box
     Ok(())
 }
 
-/// Moves the version 5 or 6 transaction `raw_transaction` to the NU8 branch,
-/// which only the Zakura backend decodes.
+/// Moves the version 5 or 6 transaction `raw_transaction` to the NU8 branch.
 fn under_nu8_branch(raw_transaction: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut edited = raw_transaction.to_vec();
     edited
@@ -1195,16 +1503,14 @@ fn under_nu8_branch(raw_transaction: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 /// A version 5 or 6 coinbase script that encodes no block height is refused
-/// by the Zakura backend as `zebra-chain` refuses it, instead of decoding
-/// with no coinbase height.
+/// under the NU8 branch as under earlier branches, instead of decoding with
+/// no coinbase height.
 #[test]
-fn coinbase_script_without_a_height_is_refused_by_both_backends() -> Result<(), Box<dyn Error>> {
+fn coinbase_script_without_a_height_is_refused_under_every_branch() -> Result<(), Box<dyn Error>> {
     let chain = decoded_fixture_chain()?;
     let version_6_coinbase = fixture_transaction(&chain, 109, 0)?;
     assert_eq!(version_6_coinbase.decoded.version(), TransactionVersion::V6);
-    assert!(!version_6_coinbase.decoded.is_zakura_decoded());
     let nu8_coinbase = decode_transaction(&under_nu8_branch(&version_6_coinbase.raw_transaction)?)?;
-    assert!(nu8_coinbase.is_zakura_decoded());
     assert_eq!(nu8_coinbase.coinbase_height(), Some(BlockHeight::new(109)));
 
     let null_outpoint = [[0_u8; 32].as_slice(), &u32::MAX.to_le_bytes()].concat();
@@ -1217,31 +1523,29 @@ fn coinbase_script_without_a_height_is_refused_by_both_backends() -> Result<(), 
         + 1;
     let mut without_height = version_6_coinbase.raw_transaction.clone();
     without_height[script_start] = 0xFF;
-    for (backend, raw_transaction) in [
-        ("zebra-chain", without_height.clone()),
-        ("Zakura", under_nu8_branch(&without_height)?),
+    for (branch, raw_transaction) in [
+        ("NU6.3", without_height.clone()),
+        ("NU8", under_nu8_branch(&without_height)?),
     ] {
         assert!(
             matches!(
                 decode_transaction(&raw_transaction),
                 Err(DecodeError::Malformed { .. })
             ),
-            "{backend} decoded a coinbase script without a height"
+            "{branch} decoded a coinbase script without a height"
         );
     }
     Ok(())
 }
 
 /// A version 5 header with a version group ID no library knows is
-/// classified the same whichever backend its consensus branch selects.
+/// classified the same before and after NU8.
 #[test]
-fn unknown_version_group_is_classified_alike_by_both_backends() -> Result<(), Box<dyn Error>> {
+fn unknown_version_group_is_classified_alike_under_every_branch() -> Result<(), Box<dyn Error>> {
     let chain = decoded_fixture_chain()?;
-    let zebra_version_5 = fixture_transaction(&chain, 105, 1)?;
-    let zakura_version_5 = fixture_transaction(&chain, 110, 1)?;
-    assert!(!zebra_version_5.decoded.is_zakura_decoded());
-    assert!(zakura_version_5.decoded.is_zakura_decoded());
-    for transaction in [zebra_version_5, zakura_version_5] {
+    let version_5_before_nu8 = fixture_transaction(&chain, 105, 1)?;
+    let version_5_after_nu8 = fixture_transaction(&chain, 110, 1)?;
+    for transaction in [version_5_before_nu8, version_5_after_nu8] {
         let mut raw_transaction = transaction.raw_transaction.clone();
         raw_transaction
             .get_mut(4..8)
@@ -1261,6 +1565,138 @@ fn unknown_version_group_is_classified_alike_by_both_backends() -> Result<(), Bo
             ),
             "{} under an unknown version group: {refusal:?}",
             encode_rpc_transaction_id_hex(transaction.oracle.transaction_id)
+        );
+        assert_eq!(refusal.newer_protocol(), None);
+    }
+    Ok(())
+}
+
+/// Inserts one extra byte at the end of the single transparent effect entry in
+/// `NSM_VECTOR_HEX` and increments that entry's declared length by one,
+/// preserving every outer ZIP 248 map boundary.
+fn nsm_vector_with_extra_transparent_effect_byte(
+    branch_id: u32,
+    append_bundle_type_7_delta: bool,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut bytes = hex::decode(NSM_VECTOR_HEX)?;
+    bytes
+        .get_mut(8..12)
+        .ok_or("NSM vector shorter than v7 header")?
+        .copy_from_slice(&branch_id.to_le_bytes());
+    // Effect map starts at byte 47: [count=1, type=0, variant=0, len=0x72, ...114 bytes..., auth].
+    let effect_len_offset = 50_usize;
+    let payload_len = usize::from(*bytes.get(effect_len_offset).ok_or("missing effect len")?);
+    let payload_end = effect_len_offset + 1 + payload_len;
+    bytes[effect_len_offset] = u8::try_from(payload_len + 1)?;
+    bytes.insert(payload_end, 0x00);
+    if append_bundle_type_7_delta {
+        // Delta map starts at byte 16: count=3 followed by three 10-byte entries (17..47).
+        bytes[16] = 4;
+        let mut bundle_7_delta = Vec::with_capacity(10);
+        bundle_7_delta.extend([7_u8, 0_u8]);
+        bundle_7_delta.extend((-1_i64).to_le_bytes());
+        bytes.splice(47..47, bundle_7_delta);
+    }
+    Ok(bytes)
+}
+
+/// Preserves newer-protocol refusals on a fully framed v7 outer envelope.
+///
+/// An unknown consensus branch or unregistered bundle type keeps its refusal
+/// even when a recognized bundle payload fails to parse under today's encoding.
+/// Truncated envelopes, oversized envelopes, branch ID 0, and invalid payloads
+/// on a fully understood protocol remain `Malformed`.
+#[test]
+fn v7_outer_envelope_preserves_newer_protocol_refusal_before_payload_parse()
+-> Result<(), Box<dyn Error>> {
+    let nu8_branch = 0x42E1_3092_u32;
+    let unknown_branch = 0xDEAD_BEEF_u32;
+
+    // Probe 1: unknown branch 0xdeadbeef with one extra byte inside the
+    // transparent effect entry still classifies as `ConsensusBranch`.
+    let unknown_branch_changed_transparent =
+        nsm_vector_with_extra_transparent_effect_byte(unknown_branch, false)?;
+    let refusal = decode_transaction(&unknown_branch_changed_transparent)
+        .err()
+        .ok_or("unknown branch with changed transparent payload decoded")?;
+    assert!(
+        matches!(
+            refusal,
+            DecodeError::UnknownConsensusBranch {
+                branch_id: 0xDEAD_BEEF,
+                ..
+            }
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        refusal.newer_protocol(),
+        Some(NewerProtocol::ConsensusBranch {
+            branch_id: unknown_branch
+        })
+    );
+
+    // Probe 2: current NU8 branch with unregistered bundle type 7 and one extra
+    // byte inside the transparent effect entry still classifies as `BundleType`.
+    let bundle_7_changed_transparent =
+        nsm_vector_with_extra_transparent_effect_byte(nu8_branch, true)?;
+    let refusal = decode_transaction(&bundle_7_changed_transparent)
+        .err()
+        .ok_or("bundle type 7 with changed transparent payload decoded")?;
+    assert!(
+        matches!(
+            refusal,
+            DecodeError::UnsupportedBundleType { bundle_type: 7, .. }
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        refusal.newer_protocol(),
+        Some(NewerProtocol::BundleType { bundle_type: 7 })
+    );
+
+    // Control: recognized branch and recognized bundles with the extra byte
+    // remain `Malformed`.
+    let known_protocol_bad_payload =
+        nsm_vector_with_extra_transparent_effect_byte(nu8_branch, false)?;
+    let refusal = decode_transaction(&known_protocol_bad_payload)
+        .err()
+        .ok_or("known protocol with invalid transparent payload decoded")?;
+    assert!(
+        matches!(refusal, DecodeError::Malformed { .. }),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.newer_protocol(), None);
+
+    // Pre-NU8 recognized branches do not admit v7, so even with an unregistered
+    // bundle type and a byte-layer failure they remain `Malformed` rather than
+    // reporting a newer-protocol bundle refusal.
+    for pre_nu8_branch in [0x7719_0AD9_u32, 0x37A5_165B, 0xC8E7_1055] {
+        let pre_nu8_bundle_7 = nsm_vector_with_extra_transparent_effect_byte(pre_nu8_branch, true)?;
+        let refusal = decode_transaction(&pre_nu8_bundle_7)
+            .err()
+            .ok_or("pre-NU8 branch v7 with bundle type 7 decoded")?;
+        assert!(
+            matches!(refusal, DecodeError::Malformed { .. }),
+            "branch {pre_nu8_branch:#x}: {refusal:?}"
+        );
+        assert_eq!(refusal.newer_protocol(), None);
+    }
+
+    // Truncated envelope, oversized envelope, and branch ID 0 remain `Malformed`.
+    let truncated =
+        unknown_branch_changed_transparent[..unknown_branch_changed_transparent.len() - 1].to_vec();
+    let max_block_bytes = usize::try_from(zebra_chain::block::MAX_BLOCK_BYTES)?;
+    let mut oversized = unknown_branch_changed_transparent;
+    oversized.resize(max_block_bytes + 1, 0);
+    let zero_branch = nsm_vector_with_extra_transparent_effect_byte(0, false)?;
+    for malformed in [truncated, oversized, zero_branch] {
+        let refusal = decode_transaction(&malformed)
+            .err()
+            .ok_or("malformed v7 envelope decoded")?;
+        assert!(
+            matches!(refusal, DecodeError::Malformed { .. }),
+            "{refusal:?}"
         );
         assert_eq!(refusal.newer_protocol(), None);
     }

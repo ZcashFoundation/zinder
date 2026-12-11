@@ -487,6 +487,7 @@ fn make_tx_facts(
             is_coinbase: pos == 0,
             unsupported_sections: vec![UnsupportedSection::FutureShieldedProtocol],
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0x33; 16]),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, -10, 50_000, 0),
@@ -3428,6 +3429,7 @@ fn synthetic_tx_facts_with_scripts(
             is_coinbase: false,
             unsupported_sections: Vec::new(),
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[pos; 8]),
         intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
@@ -4378,6 +4380,7 @@ fn build_version_7_block(height: u32) -> TestOutcome<(CompactBlockArtifact, Cano
     facts.transactions[0].lockbox_deposits = vec![LockboxDeposit::new(0, 12_500_000)];
     let spend = &mut facts.transactions[1];
     spend.public_facts.explicit_fee_zat = Some(21_200);
+    spend.public_facts.zip233_amount_zat = Some(100);
     spend.post_quantum_inputs = vec![TransparentInputFact::new(
         0,
         TransparentOutPoint::new(det_txid(89), 1),
@@ -4434,6 +4437,11 @@ fn version_7_blocks_roundtrip_post_quantum_facts_and_explicit_fees() -> TestOutc
         meta.transactions[1].public_facts.explicit_fee_zat,
         Some(21_200)
     );
+    assert_eq!(
+        meta.transactions[1].public_facts.zip233_amount_zat,
+        Some(100)
+    );
+    assert_eq!(meta.transactions[1].fee_and_burn.burn_zat, Some(100));
     let reconstructed = reconstruct_canonical_block_facts(facts.block_header.clone(), &record)?;
     assert_eq!(reconstructed, facts);
     Ok(())
@@ -4506,6 +4514,13 @@ fn version_7_facts_on_an_earlier_transaction_version_are_refused() -> TestOutcom
     let error = encode_refusal(env, &record)?;
     assert!(
         error.contains("explicit fee requires a version 7 transaction"),
+        "{error}"
+    );
+    facts.transactions[1].public_facts.explicit_fee_zat = None;
+    let (env, record) = version_7_test_record(&block, &facts)?;
+    let error = encode_refusal(env, &record)?;
+    assert!(
+        error.contains("zip233_amount_zat requires a version 7 transaction"),
         "{error}"
     );
     Ok(())

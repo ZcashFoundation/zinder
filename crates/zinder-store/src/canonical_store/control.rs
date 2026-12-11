@@ -867,7 +867,8 @@ mod tests {
         let block_digest_version = block_count + 8;
         for (version, expected_error) in [
             (1_u16, "unsupported canonical block facts digest version 1"),
-            (3_u16, "unsupported canonical block facts digest version 3"),
+            (2_u16, "unsupported canonical block facts digest version 2"),
+            (4_u16, "unsupported canonical block facts digest version 4"),
         ] {
             let mut wrong_version = encoded.clone();
             wrong_version[block_digest_version..block_digest_version + 2]
@@ -955,7 +956,15 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&2_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 2 does not equal required version 3",
+                    "store schema version 2 does not equal required version 4",
+                )
+            },
+            {
+                let mut encoded = base.clone();
+                encoded[identity_end..identity_end + 2].copy_from_slice(&3_u16.to_le_bytes());
+                (
+                    encoded,
+                    "store schema version 3 does not equal required version 4",
                 )
             },
             {
@@ -963,7 +972,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&7_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 7 does not equal required version 3",
+                    "store schema version 7 does not equal required version 4",
                 )
             },
             {

@@ -38,6 +38,7 @@ tonic-reflection.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zcash_address = { workspace = true, features = ["std"] }
+zcash_keys = { workspace = true, features = ["transparent-inputs", "std"] }
 zcash_primitives = { workspace = true, features = ["circuits", "transparent-inputs", "std", "test-dependencies"] }
 zcash_protocol = { workspace = true, features = ["local-consensus", "std"] }
 zcash_transparent = { workspace = true, features = ["transparent-inputs", "std"] }

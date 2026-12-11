@@ -439,6 +439,7 @@ fn build_case((case, seed): (&FeeCase, u8)) -> BuiltCase {
             is_coinbase: case.is_coinbase,
             unsupported_sections: case.unsupported_sections.to_vec(),
             explicit_fee_zat: None,
+            zip233_amount_zat: None,
         },
         serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[seed]),
         intrinsic_value_balances: case.balances,

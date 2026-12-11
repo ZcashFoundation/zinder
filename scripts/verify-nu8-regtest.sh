@@ -14,7 +14,7 @@
 # breakdown, and the displaced-block archive. The breakdown needs a wallet
 # endpoint that serves chain value pools, which `zinder serve` does not run, so
 # it is a documented gap there. It prints one line per expected outcome (E1 to
-# E15), then each documented gap, and exits 1 when any outcome fails.
+# E16), then each documented gap, and exits 1 when any outcome fails.
 #
 # The script changes the node's chain. It invalidates the blocks after NU8 and
 # reconsiders them up to each block with post-quantum parts in turn, replaces
@@ -358,7 +358,7 @@ sha256_base64() { xxd -r -p <<<"$1" | sha256sum | cut -d' ' -f1 | xxd -r -p | ba
 # Outcome bookkeeping. Every check passes or records a mismatch with its
 # evidence; an outcome with no check is a failure, never a pass.
 declare -A checks=() failures=() not_run=() notes=() gaps=()
-outcome_ids=(E1 E2 E3 E4 E5 E6 E7 E8 E9 E10 E11 E12 E13 E14 E15)
+outcome_ids=(E1 E2 E3 E4 E5 E6 E7 E8 E9 E10 E11 E12 E13 E14 E15 E16)
 passed() { checks[$1]=$(( ${checks[$1]:-0} + ${2:-1} )); }
 mismatch() {
   local id=$1
@@ -598,10 +598,20 @@ snapshot_node_chain() {
     hash=$(block_hash_at "$height") || return 1
     rpc getblock "[\"$hash\",0]" >"$block.raw" || return 1
     rpc getblock "[\"$hash\",2]" | jq -c '
-      def fee_delta: [(.valuePoolDeltas // [])[] | select(.bundleType == 5) | .valueZat]
-        | if length == 0 then null else add end;
+      def fee_delta:
+        [(.valuePoolDeltas // [])[] | select(.bundleType == 5 and .bundleVariant == 0) | .valueZat]
+        | if length > 1 then error("duplicate ZIP 248 fee bundle") else .[0] end;
+      def nsm_delta:
+        [(.valuePoolDeltas // [])[] | select(.bundleType == 6 and .bundleVariant == 0) | .valueZat]
+        | if length > 1 then error("duplicate ZIP 233 NSM bundle")
+          elif length == 1 and .[0] > 0 then error("positive ZIP 233 NSM delta")
+          else .[0] end;
+      def transaction_hex:
+        if .version == 7 and (.hex | ascii_downcase | startswith("0700008020a38787") | not)
+        then error("version 7 transaction lacks the ZIP 248 group ID: \(.txid)")
+        else .hex end;
       {height, hash, txs: [.tx | to_entries[] | .key as $index | .value | {
-        index: $index, txid, version, hex,
+        index: $index, txid, version, hex: transaction_hex,
         script_input_count: ((.vin // []) | length),
         vin: [(.vin // [])[] | select(has("txid")) | {txid, vout}],
         vout: [(.vout // [])[] | {n, value: .valueZat, script: .scriptPubKey.hex,
@@ -609,6 +619,7 @@ snapshot_node_chain() {
         pqvin: [(.pqvin // [])[] | {txid, vout}],
         pqvout: [(.pqvout // [])[] | {n, value: .valueZat, format, scheme, commitment}],
         fee_delta: fee_delta,
+        nsm_delta: nsm_delta,
         ironwood: ((.ironwood.actions // []) | length),
         shielded: (((.vShieldedSpend // []) | length) + ((.vShieldedOutput // []) | length)
           + ((.orchard.actions // []) | length))}
@@ -680,10 +691,11 @@ check_e1() {
   local counts
   counts=$(jq -sc --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] as $txs
     | {version_7: ([$txs[] | select(.version == 7 and .index > 0)] | length),
-       pqvout: ([$txs[].pqvout[]] | length), pqvin: ([$txs[].pqvin[]] | length)}' "$snapshot")
+       pqvout: ([$txs[].pqvout[]] | length), pqvin: ([$txs[].pqvin[]] | length),
+       nsm: ([$txs[] | select(.nsm_delta != null)] | length)}' "$snapshot")
   if jq -e '.version_7 > 0 and .pqvout > 0 and .pqvin > 0' <<<"$counts" >/dev/null; then
     passed E1
-    note E1 "NU8 at $activation; $(jq -r '"\(.version_7) version 7 transactions, \(.pqvout) post-quantum outputs, \(.pqvin) post-quantum inputs"' <<<"$counts")"
+    note E1 "NU8 at $activation; $(jq -r '"\(.version_7) version 7 transactions, \(.pqvout) post-quantum outputs, \(.pqvin) post-quantum inputs, \(.nsm) ZIP 233 NSM transactions"' <<<"$counts")"
   else
     mismatch E1 "the node chain after NU8 holds $counts; expected a funded and spent post-quantum coin"
   fi
@@ -1283,11 +1295,11 @@ listing_definitions='
     value: (if length == 1 then .[0] else {listed: length} end)}) | from_entries;
 '
 
-# E7 (mined): the node reports a fee bundle for each non-coinbase version 7
-# transaction, and its fee equals the negated bundle delta at every mined fee
-# surface, within the range a compact surface can serve. Both compact surfaces
-# omit a transaction with no compact parts, such as one that only spends and
-# creates post-quantum coins.
+# E7 (mined): each non-coinbase version 7 transaction's fee equals the negated
+# fee bundle delta, or 0 when ZIP 248 elides a zero fee delta, at every mined
+# fee surface, within the range a compact surface can serve. Both compact
+# surfaces omit a transaction with no compact parts, such as one that only
+# spends and creates post-quantum coins.
 check_e7_mined() {
   local lines total
   total=$(jq -s '[.[] | select(.version == 7 and .index > 0)] | length * 4' "$work/v7-transactions.jsonl")
@@ -1298,8 +1310,8 @@ check_e7_mined() {
     "$fee_definitions$listing_definitions"'
     ([$native[].txs[]] | by_id(.txid_b64)) as $n | ([$lwd[].txs[]] | by_id(.txid_b64)) as $l | $reads[0] as $r
     | $txs[] | select(.version == 7 and .index > 0)
-    | (if .fee_delta == null then null else -.fee_delta end) as $fee | ($fee | compact_fee) as $compact_fee
-    | (if $fee == null then "\(.txid): the node reports no fee bundle for it" else empty end),
+    | (-(.fee_delta // 0)) as $fee | ($fee | compact_fee) as $compact_fee
+    | (if $fee < 0 then "\(.txid): the node reports a positive fee delta \(.fee_delta)" else empty end),
       (if $n[.txid_b64] == null then
          (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
        elif $n[.txid_b64].listed then
@@ -1541,10 +1553,11 @@ check_mempool_surfaces() {
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "pending version 7 fees" jq -rn "${inputs[@]}" --slurpfile mempool "$mempool" "$prelude"'
     | ($mempool[0][.txid].fee // null | if . == null then null else (. * 100000000 | round) end) as $fee
+    | (-(.fee_delta // 0)) as $mined_fee
     | ($fee | compact_fee) as $compact_fee
     | (if $fee == null then "\(.txid): node getrawmempool reports no fee"
-       elif .fee_delta == null then "\(.txid): node getrawmempool fee \($fee), but the mined copy has no fee bundle"
-       elif $fee != -.fee_delta then "\(.txid): node getrawmempool fee \($fee), mined fee bundle \(-.fee_delta)"
+       elif $mined_fee < 0 then "\(.txid): the mined copy reports a positive fee delta \(.fee_delta)"
+       elif $fee != $mined_fee then "\(.txid): node getrawmempool fee \($fee), mined fee \($mined_fee)"
        else empty end),
       (if $e[.txid].listed then "\(.txid): ExplorerQuery.MempoolActivity lists it \($e[.txid].listed) times"
        else ($e[.txid].paidFeeZat // null | zat) as $z | if $z != $fee then
@@ -2099,6 +2112,48 @@ check_displaced_blocks() {
   note E15 "$count displaced blocks archived, $(jq -s '[.[].block.postQuantumCoinbaseOutputs // [] | .[]] | length' "$work/displaced.jsonl") post-quantum coinbase outputs among them"
 }
 
+# E16: mined version 7 transactions carrying a ZIP 233 NSM delta (bundle
+# type 6, variant 0) are served with the node's raw bytes at their mined
+# location, decode as version 7 in Explorer, and keep paid_fee_zat equal to
+# the negated fee bundle delta (or 0 when ZIP 248 elides a zero fee delta)
+# rather than folding in the NSM delta.
+check_e16() {
+  local count lines total_nsm
+  count=$(jq -s '[.[] | select(.nsm_delta != null)] | length' "$work/v7-transactions.jsonl")
+  if (( count == 0 )); then
+    not_run[E16]="the node chain holds no ZIP 233 NSM transaction"
+    return
+  fi
+  # shellcheck disable=SC2016 # a jq program, not a shell expansion
+  lines=$(compared "mined ZIP 233 NSM transactions" jq -rn --slurpfile txs "$work/v7-transactions.jsonl" \
+    --slurpfile reads "$work/transaction-reads.json" "$fee_definitions"'
+    $reads[0] as $r
+    | $txs[] | select(.nsm_delta != null)
+    | ($r[.txid].native.location.mined // null) as $m | ($r[.txid].detail // null) as $d
+    | (-(.fee_delta // 0)) as $fee
+    | (if $m == null then "\(.txid): WalletQuery.Transaction does not report it mined"
+       elif $m.location.blockHeight != .height or $m.location.txIndexInBlock != .index then
+         "\(.txid): WalletQuery.Transaction location \($m.location), node height \(.height) index \(.index)"
+       else empty end),
+      (if $m != null and $m.rawTransactionBytes != .hex_b64 then
+         "\(.txid): WalletQuery.Transaction bytes differ from node getrawtransaction verbosity 0"
+       else empty end),
+      (if $d == null then "\(.txid): ExplorerQuery.TransactionDetail failed"
+       elif $d.facts.version.kind != "TRANSACTION_VERSION_KIND_V7" then
+         "\(.txid): ExplorerQuery.TransactionDetail version \($d.facts.version)"
+       else empty end),
+      (if $d != null and .index > 0 then
+         (($d.paidFeeZat // null | zat) as $paid
+          | if $fee < 0 then "\(.txid): the node reports a positive fee delta \(.fee_delta)"
+            elif $paid != $fee then
+              "\(.txid): ExplorerQuery.TransactionDetail paid_fee_zat \($paid), node fee \($fee) (nsm_delta \(.nsm_delta))"
+            else empty end)
+       else empty end)')
+  tally E16 $((count * 4)) "$lines"
+  total_nsm=$(jq -s '[.[] | select(.nsm_delta != null) | -.nsm_delta] | add // 0' "$work/v7-transactions.jsonl")
+  note E16 "$count ZIP 233 NSM transactions ($total_nsm zat removed from circulation)"
+}
+
 not_run[E9]="run the Zebra 7.3.0 and Zakura 1.9.1 live suites in the Testing runbook"
 not_run[E10]="covered offline; a Zakura NU8 node schedules no upgrade this build cannot decode"
 checkpoint_count=0
@@ -2156,7 +2211,7 @@ read -r tip hash <<<"$(node_tip)"
 [[ "$tip $hash" == "$start_tip $start_hash" ]] \
   || mismatch E3 "after the last stage the node is at $tip $hash, not its starting tip $start_tip $start_hash"
 
-step "E2, E4, E7, E11: mined chain"
+step "E2, E4, E7, E11, E16: mined chain"
 compare_chain E2 "$snapshot"
 note E2 "served blocks 1 to $tip and the genesis parent"
 jq -c '.height as $h | .txs[] | select(.version == 7 or (.pqvin | length) + (.pqvout | length) > 0)
@@ -2167,6 +2222,7 @@ check_e4
 check_e4_spent_values
 check_e7_mined
 check_e11
+check_e16
 
 step "E8: version 7 transactions in the mempool"
 check_e8

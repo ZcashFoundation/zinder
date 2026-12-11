@@ -68,12 +68,12 @@ directories under the writer's control while processes may be running. See
 
 ## Rebuild a refused wallet store
 
-Zinder opens wallet stores and backups written with schema 5 from a canonical store with facts digest version 2. A refusal leaves the existing store on disk.
+Zinder opens wallet stores and backups written with schema 5 from a canonical store with facts digest version 3. A refusal leaves the existing store on disk.
 
 | Opened by | Message |
 | --- | --- |
 | Projector or reader opening a `wallet.path` written under another schema, such as schema 4 | `wallet store uses projection schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store` |
-| Projector or reader opening a `wallet.path` built against another canonical contract, such as facts digest version 1 | `wallet store was built against canonical facts digest version 1, and canonical stores carry version 2; rebuild the wallet store from the canonical store` |
+| Projector or reader opening a `wallet.path` built against another canonical contract, such as facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 3; rebuild the wallet store from the canonical store` |
 | `zinder backup verify` or `restore` of a backup written under another schema, such as schema 4 | `wallet checkpoint uses wallet schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store and capture a new state bundle` |
 
 To rebuild:
@@ -83,7 +83,7 @@ To rebuild:
 3. Start the writers. The projector builds a schema-5 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
 4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A backup restores only with a release that reads its schema.
 
-To roll back across the canonical schema 2 to 3 upgrade, stop all Zinder
+To roll back across the canonical schema 3 to 4 upgrade, stop all Zinder
 processes and restore the earlier release's compatible canonical store and
 projections together. If you have no matching set, start the earlier release
 with fresh paths for the canonical store, wallet projection, and any Explorer

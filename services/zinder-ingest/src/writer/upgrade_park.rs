@@ -655,6 +655,61 @@ mod tests {
     }
 
     #[test]
+    fn v7_outer_envelope_refusal_with_changed_transparent_payload_corroborates()
+    -> Result<(), String> {
+        let make_v7 = |branch_id: u32, with_bundle_7: bool| -> Vec<u8> {
+            let mut bytes: Vec<u8> = [0x8000_0007_u32, DECODED_VERSION_7_GROUP, branch_id, 0]
+                .iter()
+                .flat_map(|field| field.to_le_bytes())
+                .collect();
+            if with_bundle_7 {
+                bytes.extend([1, 7, 0]);
+                bytes.extend((-1_i64).to_le_bytes());
+            } else {
+                bytes.push(0);
+            }
+            bytes.extend([1, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0]);
+            bytes
+        };
+
+        let unknown_branch_id = 0xDEAD_BEEF_u32;
+        let unknown_err =
+            zinder_source::decode::decode_transaction(&make_v7(unknown_branch_id, false))
+                .err()
+                .ok_or("unknown branch v7 decoded")?;
+        let unknown_schedule = activations(&[(NU7_BRANCH, 1), (unknown_branch_id, 10)])?;
+        let unknown_upgrade = classify(&refusal(unknown_err), &unknown_schedule)
+            .ok_or("unknown branch refusal with changed transparent payload must park")?;
+        assert_eq!(
+            unknown_upgrade.consensus_branch_id,
+            ConsensusBranchId::new(unknown_branch_id)
+        );
+
+        let bundle_7_err = zinder_source::decode::decode_transaction(&make_v7(NU8_BRANCH, true))
+            .err()
+            .ok_or("bundle type 7 v7 decoded")?;
+        let nu8_schedule = activations(&[(NU7_BRANCH, 1), (NU8_BRANCH, 10)])?;
+        let bundle_7_upgrade = classify(&refusal(bundle_7_err), &nu8_schedule)
+            .ok_or("bundle type 7 refusal with changed transparent payload must park")?;
+        assert_eq!(
+            bundle_7_upgrade.consensus_branch_id,
+            ConsensusBranchId::new(NU8_BRANCH)
+        );
+        assert_eq!(bundle_7_upgrade.transaction_version, Some(7));
+
+        // A recognized pre-NU8 branch does not admit v7; even with unregistered
+        // bundle type 7 and a byte-layer failure, it is malformed and must not
+        // park the writer under an NU8 schedule.
+        let pre_nu8_err = zinder_source::decode::decode_transaction(&make_v7(NU7_BRANCH, true))
+            .err()
+            .ok_or("pre-NU8 branch v7 decoded")?;
+        assert!(matches!(pre_nu8_err, DecodeError::Malformed { .. }));
+        assert_eq!(pre_nu8_err.newer_protocol(), None);
+        assert_eq!(classify(&refusal(pre_nu8_err), &nu8_schedule), None);
+        Ok(())
+    }
+
+    #[test]
     fn a_refusal_the_schedule_does_not_corroborate_keeps_its_error() -> Result<(), String> {
         let unknown_active = activations(&[(NU7_BRANCH, 1), (UNKNOWN_BRANCH, 10)])?;
         // A branch other than the one the schedule activates is garbage.
@@ -737,7 +792,7 @@ mod tests {
         let schedule = activations(&[(NU7_BRANCH, 1), (NU8_BRANCH, 10)])?;
         for (version_group_id, hex) in OTHER_VERSION_7_GROUPS
             .into_iter()
-            .zip(["8787a320", "6e755f38"])
+            .zip(["fffffff7", "6e755f38"])
         {
             let upgrade = classify(&version_seven(version_group_id), &schedule)
                 .ok_or("another version 7 draft under NU8 must park")?;
@@ -760,7 +815,7 @@ mod tests {
         }
         // Under a branch this build does not decode, the schedule names it.
         let unknown_active = activations(&[(NU8_BRANCH, 1), (UNKNOWN_BRANCH, 10)])?;
-        let upgrade = classify(&version_seven(0x8787_A320), &unknown_active)
+        let upgrade = classify(&version_seven(0xFFFF_FFF7), &unknown_active)
             .ok_or("a version 7 draft under an unknown active branch must park")?;
         assert_eq!(upgrade.transaction_version, Some(7));
         assert!(upgrade.named_by_schedule());
@@ -1069,10 +1124,10 @@ mod tests {
     }
 
     /// The version 7 version group ID this build decodes.
-    const DECODED_VERSION_7_GROUP: u32 = 0xFFFF_FFF7;
+    const DECODED_VERSION_7_GROUP: u32 = 0x8787_A320;
     /// Version 7 version group IDs this build does not decode: the one
     /// zcash/zips#1519 assigns, and the one zcash/librustzcash#2271 uses.
-    const OTHER_VERSION_7_GROUPS: [u32; 2] = [0x8787_A320, 0x6E75_5F38];
+    const OTHER_VERSION_7_GROUPS: [u32; 2] = [0xFFFF_FFF7, 0x6E75_5F38];
 
     /// A version 7 transaction under `version_group_id`, refused for its
     /// format.

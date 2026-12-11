@@ -36,19 +36,19 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 3` versions its layout
-(`Canonical Schema v3`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 4` versions its layout
+(`Canonical Schema v4`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v3 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v4 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v3`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | Store control (`store_control`: identity, schema `v4`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
@@ -81,25 +81,27 @@ families (`block_hash_index`, `block_header`, `live_tail_block`,
 initial rows across the four post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`).
 
-Canonical Schema v3 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v4 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
 
-Replay format 2 carries each block's `CanonicalBlockFacts`, including the
+Replay format 3 carries each block's `CanonicalBlockFacts`, including the
 serialized sizes of transparent inputs and outputs used to
 [count logical actions](explorer-plane.md#fees). It carries a version 7
-transaction's explicit fee, post-quantum inputs and outputs, and lockbox
-deposits. The encoder and decoder reject payloads that put version 7 facts
-on other transaction versions. Each transparent size is zero when the
-corresponding count is zero. Otherwise the minimum is 41 bytes per input
-and 9 bytes per output. Replay readers require format 2.
+transaction's explicit fee, optional ZIP 233 NSM removal amount, post-quantum
+inputs and outputs, and lockbox deposits. The encoder and decoder reject
+payloads that put version 7 facts on other transaction versions. Each
+transparent size is zero when the corresponding count is zero. Otherwise the
+minimum is 41 bytes per input and 9 bytes per output. Replay readers require
+format 3.
 
-Facts digest version 2 hashes the transparent sizes and encodes each
-version 7 field under its own tag when present. For each output it
-hashes the value, index, and lock. A script lock contributes the
-script bytes directly. Readers reject other digest versions.
+Facts digest version 3 hashes the transparent sizes and encodes each
+version 7 field, including any ZIP 233 NSM removal amount, under its own tag
+when present. For each output it hashes the value, index, and lock. A script
+lock contributes the script bytes directly. Readers reject other digest
+versions.
 
 RocksDB applies these codecs per data column family:
 
@@ -582,8 +584,8 @@ read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 3`);
-- the canonical replay format (`2`) and facts digest (`2`), which canonical
+- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 4`);
+- the canonical replay format (`3`) and facts digest (`3`), which canonical
   READY evidence records. The wallet store's control record binds them as
   `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
   `REQUIRED_CANONICAL_FACTS_DIGEST_VERSION`, which `zinder-wallet-projection`
@@ -595,7 +597,7 @@ differ from what the process expects:
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v3 requires all 12 data column families plus `default` listed
+Canonical Schema v4 requires all 12 data column families plus `default` listed
 above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
