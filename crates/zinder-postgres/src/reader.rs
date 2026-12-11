@@ -2447,7 +2447,11 @@ async fn load_admitted_state(
                     CatalogRead::Skip | CatalogRead::Open => None,
                 };
                 let meta_sql = admission_metadata_sql(&schema_owned);
+                // Responses arrive in statement order, and a failed statement
+                // fails every later one in the transaction. Polling in order
+                // reports the statement that failed first.
                 let (row_opt, fence, upgrade_park, store_damage) = tokio::try_join!(
+                    biased;
                     async {
                         txn.query_typed_opt(&meta_sql, &[(&admission_lsn, Type::TEXT)])
                             .await
