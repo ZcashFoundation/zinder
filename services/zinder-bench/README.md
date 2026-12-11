@@ -913,8 +913,8 @@ identity, the workload's constants, and, over all wallets:
   for rebuilds, so the report uses its observation count on those servers.
   `receive_evictions` counts requests that lost their receive slot to a
   client holding fewer, and `receive_pools` describes each receive pool of
-  the server's public gRPC listener: the requests it admitted, refused, and
-  evicted, the slots it held on average when it admitted a request,
+  the server's public gRPC listener: the requests that took a slot, those it
+  refused and evicted, the slots it held on average when it admitted a request,
   `peak_slots_held_at_most`, the smallest histogram bucket that holds every
   admission, the mean time a request held its slot, and `mean_slots_held`,
   the mean number of slots held at once. The run reads the server's
