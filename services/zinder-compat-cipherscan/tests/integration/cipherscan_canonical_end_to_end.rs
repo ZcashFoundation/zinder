@@ -1844,6 +1844,11 @@ async fn assert_ws_closed_then_eof(
         tokio::time::timeout(Duration::from_secs(10), next_ws_close(stream, buffer)).await??;
     assert_eq!(code, expected_code);
     assert_eq!(reason, expected_reason);
+    assert!(
+        buffer.is_empty(),
+        "expected no bytes after the close frame, found {}",
+        buffer.len()
+    );
     let trailing =
         tokio::time::timeout(Duration::from_secs(10), read_more(stream, buffer)).await??;
     assert_eq!(trailing, 0, "expected EOF after the close frame");
