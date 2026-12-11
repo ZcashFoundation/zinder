@@ -8,7 +8,7 @@ use zinder_core::{
 };
 use zinder_postgres::{PostgresSnapshotInvalidation, PostgresStoreError};
 use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
-use zinder_store::BlockHashLookup;
+use zinder_store::{BlockHashLookup, ServedTreeState};
 
 use crate::{
     CanonicalReader, IntoArcServedReader, QueryError, ServedCanonicalReader, ServedTreeStateHex,
@@ -419,7 +419,7 @@ impl LightWalletNodeQuery {
         let Some(height) = height else {
             return latest_checkpoint(reader.as_ref())
                 .await
-                .map(|checkpoint| checkpoint.to_hex(epoch.network))
+                .map(|checkpoint| checkpoint.into_hex(epoch))
                 .map_err(tree_state_read_error);
         };
         if let Some(ready) =
@@ -440,9 +440,9 @@ impl LightWalletNodeQuery {
         let reader = reader.into_arc_served_reader();
         match height {
             Some(height) => self.tree_state_at(reader, height).await,
-            None => latest_checkpoint(reader.as_ref()).await.map(|checkpoint| {
-                tree_state_response(reader.chain_epoch(), checkpoint.state().clone())
-            }),
+            None => latest_checkpoint(reader.as_ref())
+                .await
+                .map(|checkpoint| checkpoint.into_tree_state(reader.chain_epoch())),
         }
         .map_err(tree_state_read_error)
     }
@@ -574,20 +574,44 @@ fn tree_state_read_error(error: QueryError) -> QueryError {
     }
 }
 
-async fn latest_checkpoint(
-    reader: &ServedCanonicalReader,
-) -> Result<Arc<CachedTreeState>, QueryError> {
+/// The newest tree-state checkpoint at or below a captured reader's tip.
+enum LatestCheckpoint {
+    /// Shared by every request on one `RocksDB` reader generation.
+    Cached(Arc<CachedTreeState>),
+    /// Read for one request, because each `PostgreSQL` read checks its
+    /// pinned tip, which a reorg can replace before the slot publishes a
+    /// new reader.
+    Owned(ServedTreeState),
+}
+
+impl LatestCheckpoint {
+    fn into_tree_state(self, epoch: ChainEpoch) -> TreeState {
+        match self {
+            Self::Cached(cached) => tree_state_response(epoch, cached.state().clone()),
+            Self::Owned(state) => tree_state_response(epoch, state),
+        }
+    }
+
+    fn into_hex(self, epoch: ChainEpoch) -> ServedTreeStateHex {
+        match self {
+            Self::Cached(cached) => cached.to_hex(epoch.network),
+            Self::Owned(state) => {
+                ServedTreeStateHex::from_tree_state(&tree_state_response(epoch, state))
+            }
+        }
+    }
+}
+
+async fn latest_checkpoint(reader: &ServedCanonicalReader) -> Result<LatestCheckpoint, QueryError> {
     match reader {
-        ServedCanonicalReader::RocksDb(rocksdb) => rocksdb.latest_tree_state_checkpoint().await,
-        // A PostgreSQL read checks its pinned tip, which a reorg can replace
-        // before the slot publishes a new reader, so it reads every time.
+        ServedCanonicalReader::RocksDb(rocksdb) => rocksdb
+            .latest_tree_state_checkpoint()
+            .await
+            .map(LatestCheckpoint::Cached),
         ServedCanonicalReader::Postgres(_) => {
-            let checkpoint = canonical_latest_tree_state_checkpoint(
-                reader,
-                reader.chain_epoch().visible_tip_height,
-            )
-            .await?;
-            Ok(Arc::new(CachedTreeState::new(checkpoint)))
+            canonical_latest_tree_state_checkpoint(reader, reader.chain_epoch().visible_tip_height)
+                .await
+                .map(LatestCheckpoint::Owned)
         }
     }
 }

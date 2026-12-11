@@ -240,6 +240,19 @@ async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> 
             .is_some()
     );
 
+    let uncached = tree_state_response(
+        epoch,
+        canonical_latest_tree_state_checkpoint(captured.as_ref(), tip_height).await?,
+    );
+    assert_eq!(
+        query.tree_state_hex(Arc::clone(&captured), None).await?,
+        ServedTreeStateHex::from_tree_state(&uncached)
+    );
+    assert_eq!(
+        query.tree_state(Arc::clone(&captured), None).await?,
+        uncached
+    );
+
     let fork = chain.fork_at(tip_height)?.extend_blocks(1);
     let replacement = postgres_tree_state_blocks(&fork)?
         .pop()
