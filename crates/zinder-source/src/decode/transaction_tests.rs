@@ -15,6 +15,7 @@ use proptest::{
 use zcash_primitives::transaction::{
     Authorized, Transaction as LibrustzcashTransaction,
     TransactionData as LibrustzcashTransactionData, TxVersion as LibrustzcashTransactionVersion,
+    components::transparent::{read_script, write_txin, write_txout},
 };
 use zcash_protocol::consensus::{BlockHeight as LibrustzcashBlockHeight, BranchId};
 use zcash_protocol::value::Zatoshis;
@@ -38,9 +39,8 @@ use zinder_core::{
 use zinder_testkit::{BLOCK_FIXTURES, fixture_block_bytes};
 
 use super::{
-    COMPACT_NOTE_CIPHERTEXT_PREFIX_LEN, DecodeError, DecodedTransaction, LibraryTransaction,
-    TransactionPublicFactSet, compact_note_ciphertext_prefix, decode_transaction,
-    decode_transaction_prefix,
+    COMPACT_NOTE_CIPHERTEXT_PREFIX_LEN, DecodeError, DecodedTransaction, TransactionPublicFactSet,
+    compact_note_ciphertext_prefix, decode_transaction, decode_transaction_prefix,
 };
 use crate::{SourceBlock, SourceError, decode::decode_block, parse_transaction_public_fact_set};
 
@@ -69,7 +69,7 @@ fn decoded_v1_through_v6_transactions_preserve_balances_and_identifiers()
         assert_eq!(decoded.version(), fact_set.public_facts.version);
         assert_eq!(decoded.component_counts(), fact_set.public_facts.counts);
         assert_eq!(decoded.byte_range(), 0..raw_transaction.len());
-        assert_transaction_identifiers_match_zebra(zebra_transaction(&decoded)?, &fact_set);
+        assert_transaction_identifiers_match_zebra(decoded.zebra_transaction(), &fact_set);
     }
 
     Ok(())
@@ -338,7 +338,7 @@ fn second_parse_witnessed_identifiers(
     {
         return Err("second parse disagrees with the Zebra transaction".into());
     }
-    let auth_digest: [u8; 32] = reparsed.auth_commitment().as_bytes().try_into()?;
+    let auth_digest: [u8; 32] = reparsed.auth_commitment(&())?.as_bytes().try_into()?;
     Ok((*reparsed.txid().as_ref(), auth_digest))
 }
 
@@ -349,7 +349,7 @@ fn assert_identifiers_match_second_parse(
 ) -> Result<bool, Box<dyn Error>> {
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
     let decoded = decode_transaction(raw_transaction_bytes)?;
-    let transaction = zebra_transaction(&decoded)?;
+    let transaction = decoded.zebra_transaction();
     let byte_facts = parse_transaction_public_fact_set(raw_transaction_bytes, None, &activations)?;
     let decoded_facts = decoded.public_fact_set(None, &activations)?;
     assert_eq!(decoded_facts, byte_facts);
@@ -413,7 +413,7 @@ fn every_fixture_transaction_keeps_the_identifiers_of_a_second_parse() -> Result
     for fixture_json in BLOCK_FIXTURES {
         for (decoded, raw_transaction_bytes) in fixture_transactions(fixture_json)? {
             assert_identifiers_match_second_parse(&raw_transaction_bytes)?;
-            let transaction = zebra_transaction(&decoded)?;
+            let transaction = decoded.zebra_transaction();
             covered.insert((
                 transaction.version(),
                 transaction.network_upgrade(),
@@ -454,7 +454,7 @@ fn mutated_witnessed_transactions_keep_the_identifiers_of_a_second_parse()
     let mut witnessed = Vec::new();
     for fixture_json in BLOCK_FIXTURES {
         for (decoded, raw_transaction_bytes) in fixture_transactions(fixture_json)? {
-            if zebra_transaction(&decoded)?.network_upgrade().is_some() {
+            if decoded.zebra_transaction().network_upgrade().is_some() {
                 witnessed.push(raw_transaction_bytes);
             }
         }
@@ -523,7 +523,7 @@ fn compact_data_and_coinbase_reads_agree_with_the_library() -> Result<(), Box<dy
         for transaction in block.transactions() {
             let scan = transaction.compact_transaction_data()?;
             let counts = transaction.component_counts();
-            let library = zebra_transaction(transaction)?;
+            let library = transaction.zebra_transaction();
             assert_eq!(scan.fee_zat, None);
             assert_eq!(
                 scan.sapling_spends.len(),
@@ -599,7 +599,7 @@ fn minimal_transaction_encodings() -> Result<[Vec<u8>; 6], Box<dyn Error>> {
                 None,
                 None,
                 None,
-            )
+            )?
             .freeze()?;
             let mut bytes = Vec::new();
             transaction.write(&mut bytes)?;
@@ -625,17 +625,17 @@ fn minimal_transaction_encodings() -> Result<[Vec<u8>; 6], Box<dyn Error>> {
 }
 
 fn large_transparent_v4_transaction(output_count: usize) -> Result<Vec<u8>, Box<dyn Error>> {
-    let transparent_bundle = TransparentBundle {
-        vin: vec![TxIn::from_parts(
+    let transparent_bundle = TransparentBundle::from_legacy_parts(
+        vec![TxIn::from_parts(
             OutPoint::new([0x42; 32], 0),
             Script::default(),
             u32::MAX,
         )],
-        vout: std::iter::repeat_with(|| TxOut::new(Zatoshis::ZERO, Script::default()))
+        std::iter::repeat_with(|| TxOut::new(Zatoshis::ZERO, Script::default()))
             .take(output_count)
             .collect(),
-        authorization: TransparentAuthorized,
-    };
+        TransparentAuthorized,
+    );
     let transaction = LibrustzcashTransactionData::<Authorized>::from_parts(
         LibrustzcashTransactionVersion::V4,
         BranchId::Canopy,
@@ -645,7 +645,7 @@ fn large_transparent_v4_transaction(output_count: usize) -> Result<Vec<u8>, Box<
         None,
         None,
         None,
-    )
+    )?
     .freeze()?;
     let mut bytes = Vec::new();
     transaction.write(&mut bytes)?;
@@ -695,13 +695,6 @@ fn assert_transaction_identifiers_match_zebra(
     }
 }
 
-/// Returns the `zebra-chain` value of a transaction the Zebra backend decoded.
-fn zebra_transaction(decoded: &DecodedTransaction) -> Result<&ZebraTransaction, Box<dyn Error>> {
-    decoded
-        .zebra_transaction()
-        .ok_or_else(|| "the transaction must be Zebra-decoded".into())
-}
-
 #[test]
 fn fixture_transparent_sizes_match_the_librustzcash_encoding() -> Result<(), Box<dyn Error>> {
     let mut sized_inputs = 0_usize;
@@ -725,24 +718,24 @@ fn fixture_transparent_sizes_match_the_librustzcash_encoding() -> Result<(), Box
     Ok(())
 }
 
-/// Both backends count each script with its `compactSize` length prefix,
+/// Transparent sizes count each script with its `compactSize` length prefix,
 /// across the prefix's one- and three-byte encodings.
 #[test]
 fn transparent_sizes_count_each_script_and_its_length_prefix() -> Result<(), Box<dyn Error>> {
     for script_length in [0_usize, 25, 252, 253, 10_000] {
         let length_prefix_size = if script_length < 253 { 1 } else { 3 };
         let script = script_of_length(script_length)?;
-        let transparent_bundle = TransparentBundle {
-            vin: vec![
+        let transparent_bundle = TransparentBundle::from_legacy_parts(
+            vec![
                 TxIn::from_parts(OutPoint::new([0x42; 32], 0), script.clone(), u32::MAX),
                 TxIn::from_parts(OutPoint::new([0x43; 32], 1), Script::default(), 0),
             ],
-            vout: vec![
+            vec![
                 TxOut::new(Zatoshis::ZERO, script),
                 TxOut::new(Zatoshis::ZERO, Script::default()),
             ],
-            authorization: TransparentAuthorized,
-        };
+            TransparentAuthorized,
+        );
         let transaction = LibrustzcashTransactionData::<Authorized>::from_parts(
             LibrustzcashTransactionVersion::V5,
             BranchId::Nu5,
@@ -752,7 +745,7 @@ fn transparent_sizes_count_each_script_and_its_length_prefix() -> Result<(), Box
             None,
             None,
             None,
-        )
+        )?
         .freeze()?;
         let mut bytes = Vec::new();
         transaction.write(&mut bytes)?;
@@ -765,23 +758,14 @@ fn transparent_sizes_count_each_script_and_its_length_prefix() -> Result<(), Box
             u32::try_from(expected_input_size)?,
             u32::try_from(expected_output_size)?,
         );
-        let nu8_decoded = DecodedTransaction {
-            transaction: LibraryTransaction::Nu8(crate::decode::nu8::read_transaction(
-                Cursor::new(&bytes),
-                &bytes,
-            )?),
-            byte_range: 0..bytes.len(),
-        };
-        for decoded in [decode_transaction(&bytes)?, nu8_decoded] {
-            let counts = decoded.component_counts();
-            assert_eq!(
-                (
-                    counts.transparent_input_size_bytes,
-                    counts.transparent_output_size_bytes
-                ),
-                expected
-            );
-        }
+        let counts = decode_transaction(&bytes)?.component_counts();
+        assert_eq!(
+            (
+                counts.transparent_input_size_bytes,
+                counts.transparent_output_size_bytes
+            ),
+            expected
+        );
         assert_eq!(librustzcash_transparent_sizes(&transaction)?, expected);
     }
     Ok(())
@@ -796,7 +780,7 @@ fn script_of_length(script_length: usize) -> Result<Script, Box<dyn Error>> {
         encoded.extend_from_slice(&u16::try_from(script_length)?.to_le_bytes());
     }
     encoded.resize(encoded.len() + script_length, 0x51);
-    Ok(Script::read(&encoded[..])?)
+    Ok(read_script(&encoded[..])?)
 }
 
 fn librustzcash_transparent_sizes(
@@ -806,79 +790,12 @@ fn librustzcash_transparent_sizes(
         return Ok((0, 0));
     };
     let mut inputs = Vec::new();
-    for input in &bundle.vin {
-        input.write(&mut inputs)?;
+    for input in bundle.vin() {
+        write_txin(&mut inputs, input)?;
     }
     let mut outputs = Vec::new();
-    for output in &bundle.vout {
-        output.write(&mut outputs)?;
+    for output in bundle.vout() {
+        write_txout(&mut outputs, output)?;
     }
     Ok((u32::try_from(inputs.len())?, u32::try_from(outputs.len())?))
-}
-
-/// Both backends read version 5 and 6 fixtures to identical facts.
-///
-/// The librustzcash NU8 pre-release backend and the `zebra-chain` backend agree
-/// on every version 5 and 6 fixture transaction, so backend selection does not
-/// change what Zinder stores.
-#[test]
-fn both_backends_read_version_5_and_6_fixtures_to_the_same_facts() -> Result<(), Box<dyn Error>> {
-    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
-    let mut compared_versions = BTreeSet::new();
-    for fixture_json in BLOCK_FIXTURES {
-        for (zebra_decoded, raw_transaction) in fixture_transactions(fixture_json)? {
-            let version = zebra_decoded.version();
-            if !matches!(version, TransactionVersion::V5 | TransactionVersion::V6) {
-                continue;
-            }
-            let nu8_decoded = DecodedTransaction {
-                transaction: LibraryTransaction::Nu8(crate::decode::nu8::read_transaction(
-                    Cursor::new(&raw_transaction),
-                    &raw_transaction,
-                )?),
-                byte_range: zebra_decoded.byte_range(),
-            };
-            assert_backends_agree(&zebra_decoded, &nu8_decoded, &activations)?;
-            compared_versions.insert(version.effective_version());
-        }
-    }
-    assert_eq!(compared_versions, BTreeSet::from([5, 6]));
-    Ok(())
-}
-
-fn assert_backends_agree(
-    zebra_decoded: &DecodedTransaction,
-    nu8_decoded: &DecodedTransaction,
-    activations: &NetworkUpgradeActivations,
-) -> Result<(), Box<dyn Error>> {
-    assert!(nu8_decoded.is_nu8_decoded());
-    assert_eq!(nu8_decoded.transaction_id(), zebra_decoded.transaction_id());
-    assert_eq!(nu8_decoded.auth_digest(), zebra_decoded.auth_digest());
-    assert_eq!(nu8_decoded.version(), zebra_decoded.version());
-    assert_eq!(nu8_decoded.is_coinbase(), zebra_decoded.is_coinbase());
-    assert_eq!(
-        nu8_decoded.has_transparent_inputs(),
-        zebra_decoded.has_transparent_inputs()
-    );
-    assert_eq!(
-        nu8_decoded.coinbase_height(),
-        zebra_decoded.coinbase_height()
-    );
-    assert_eq!(
-        nu8_decoded.coinbase_miner_data(),
-        zebra_decoded.coinbase_miner_data()
-    );
-    assert_eq!(
-        nu8_decoded.component_counts(),
-        zebra_decoded.component_counts()
-    );
-    assert_eq!(
-        nu8_decoded.public_fact_set(None, activations)?,
-        zebra_decoded.public_fact_set(None, activations)?
-    );
-    assert_eq!(
-        nu8_decoded.compact_transaction_data()?,
-        zebra_decoded.compact_transaction_data()?
-    );
-    Ok(())
 }

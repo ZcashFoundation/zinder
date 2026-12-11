@@ -1,14 +1,19 @@
 use std::{error::Error, io::Cursor};
 
-use zcash_primitives_nu8::transaction::{
-    Transaction as Nu8LibraryTransaction,
+use proptest::{
+    arbitrary::any,
+    test_runner::{Config, TestCaseError, TestRng, TestRunner},
+};
+
+use zcash_primitives::transaction::{
+    Transaction as LibrustzcashTransaction,
     bytes::{
         BundleType, BundleVariant, OpaqueEffectBundleBytes, TransactionBytes, V7AuthBundleBytes,
         V7EffectBundleBytes, V7TransactionBodyBytes, ValuePoolDeltaBytes,
     },
     zip248::BundleId,
 };
-use zcash_protocol_nu8::consensus::BlockHeight as Nu8BlockHeight;
+use zcash_protocol::consensus::{BlockHeight as LibrustzcashBlockHeight, BranchId};
 use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations, TransactionId, TransactionVersion,
     TransparentInputFact, TransparentLock, TransparentOutPoint, transaction_fee_zat,
@@ -19,7 +24,7 @@ use zinder_core::{
 };
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle};
 
-use super::{Backend, backend_for};
+use super::v7_refusal::{V7_HEADER, V7_VERSION_GROUP_ID};
 use crate::decode::{
     DecodeError, DecodedTransaction, NewerProtocol, decode_block, decode_transaction,
     decode_transaction_prefix, transaction_merkle_root,
@@ -130,27 +135,10 @@ fn every_nu8_fixture_transaction_has_the_node_transaction_id_and_auth_digest()
 }
 
 #[test]
-fn nu8_decodes_version_7_and_the_nu8_branch_and_zebra_decodes_the_rest()
--> Result<(), Box<dyn Error>> {
+fn fixture_chain_carries_version_5_and_7_after_nu8_activation() -> Result<(), Box<dyn Error>> {
     let mut nu8_versions = Vec::new();
     for transaction in decoded_fixture_chain()? {
-        let expected_nu8 = transaction.height >= NU8_ACTIVATION_HEIGHT.value();
-        assert_eq!(
-            transaction.decoded.is_nu8_decoded(),
-            expected_nu8,
-            "backend of {} at height {}",
-            encode_rpc_transaction_id_hex(transaction.oracle.transaction_id),
-            transaction.height
-        );
-        assert_eq!(
-            backend_for(&transaction.raw_transaction),
-            if expected_nu8 {
-                Backend::Nu8
-            } else {
-                Backend::Zebra
-            }
-        );
-        if expected_nu8 {
+        if transaction.height >= NU8_ACTIVATION_HEIGHT.value() {
             nu8_versions.push(transaction.decoded.version());
         }
     }
@@ -418,7 +406,6 @@ fn zip_233_nsm_transaction_decodes_and_keeps_fee_distinct_from_nsm_delta()
 
     let raw = hex::decode(NSM_VECTOR_HEX)?;
     let decoded = decode_transaction(&raw)?;
-    assert!(decoded.is_nu8_decoded());
     assert_eq!(decoded.version(), TransactionVersion::V7);
     assert_eq!(
         decoded.transaction_id(),
@@ -634,7 +621,7 @@ fn rewritten_v7_bytes(
     let rewritten_body = V7TransactionBodyBytes::from_parts(deltas, effects, auths)?;
     let rewritten = TransactionBytes::from_v7_parts(
         branch_id,
-        Nu8BlockHeight::from(expiry_height),
+        LibrustzcashBlockHeight::from(expiry_height),
         rewritten_body,
     )?;
     let mut encoded = Vec::new();
@@ -978,9 +965,72 @@ fn unknown_version_group_is_an_unsupported_format() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+/// Whether the ZIP 248 byte layer reads all of `raw_transaction` and its
+/// transaction-local version 7 validation accepts it.
+fn upstream_validates_version_7(raw_transaction: &[u8]) -> bool {
+    let mut cursor = Cursor::new(raw_transaction);
+    TransactionBytes::read(&mut cursor).is_ok_and(|transaction_bytes| {
+        u64::try_from(raw_transaction.len()).is_ok_and(|length| cursor.position() == length)
+            && transaction_bytes.validate_v7().is_ok()
+    })
+}
+
+/// The decoder accepts a version 7 transaction only when the upstream ZIP 248
+/// validation accepts it.
+///
+/// The test covers every fixture transaction and single-byte edits and
+/// truncations of them. The decoder may refuse more, because `zebra-chain`
+/// adds consensus checks the byte layer does not make.
+#[test]
+fn version_7_decoding_agrees_with_upstream_validation() -> Result<(), Box<dyn Error>> {
+    let mut version_7_transactions = vec![hex::decode(NSM_VECTOR_HEX)?];
+    for transaction in decoded_fixture_chain()? {
+        if transaction.decoded.version() == TransactionVersion::V7 {
+            version_7_transactions.push(transaction.raw_transaction);
+        }
+    }
+    for raw_transaction in &version_7_transactions {
+        assert!(upstream_validates_version_7(raw_transaction));
+        decode_transaction(raw_transaction)?;
+    }
+
+    let config = Config {
+        cases: 1024,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let rng = TestRng::deterministic_rng(config.rng_algorithm);
+    let mut runner = TestRunner::new_with_rng(config, rng);
+    runner
+        .run(
+            &(0..version_7_transactions.len(), any::<usize>(), any::<u8>()),
+            |(transaction_index, position, flip)| {
+                let mut edited = version_7_transactions[transaction_index].clone();
+                let position = position % edited.len();
+                // A zero flip truncates the transaction at `position` instead.
+                if flip == 0 {
+                    edited.truncate(position);
+                } else {
+                    edited[position] ^= flip;
+                }
+                let decoded_version_7 = decode_transaction(&edited)
+                    .is_ok_and(|decoded| decoded.version() == TransactionVersion::V7);
+                if decoded_version_7 && !upstream_validates_version_7(&edited) {
+                    return Err(TestCaseError::fail(format!(
+                        "decoded an edit upstream validation refuses: transaction \
+                         {transaction_index}, byte {position}, flip {flip:#04x}"
+                    )));
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 #[test]
 fn version_7_version_group_matches_zip_248() {
-    assert_eq!(super::V7_VERSION_GROUP_ID, 0x8787_A320);
+    assert_eq!(V7_VERSION_GROUP_ID, 0x8787_A320);
 }
 
 #[test]
@@ -1015,8 +1065,8 @@ fn zero_subsidy_coinbase(
     let mut transaction = Vec::new();
     // Header: version 7 overwintered, ZIP 248 version group ID, NU8 branch,
     // expiry height.
-    transaction.extend(super::V7_HEADER.to_le_bytes());
-    transaction.extend(super::V7_VERSION_GROUP_ID.to_le_bytes());
+    transaction.extend(V7_HEADER.to_le_bytes());
+    transaction.extend(V7_VERSION_GROUP_ID.to_le_bytes());
     transaction.extend(0x42E1_3092_u32.to_le_bytes());
     transaction.extend(expiry_height.to_le_bytes());
 
@@ -1098,10 +1148,10 @@ fn smallest_version_7_coinbase_decodes_alone_in_a_block() -> Result<(), Box<dyn 
     let coinbase = zero_subsidy_coinbase(116, 116, 0)?;
     assert_eq!(
         u64::try_from(coinbase.len())?,
-        super::MIN_V7_TRANSACTION_SIZE
+        zebra_chain::transaction::MIN_TX_SIZE
     );
     assert_eq!(
-        super::MIN_V7_TRANSACTION_SIZE + 1,
+        zebra_chain::transaction::MIN_TX_SIZE + 1,
         zebra_chain::transaction::MIN_TRANSPARENT_TX_SIZE
     );
     let decoded = decode_transaction(&coinbase)?;
@@ -1298,13 +1348,7 @@ fn an_input_past_the_byte_limit_never_names_a_newer_protocol() -> Result<(), Box
 #[test]
 fn version_7_transaction_rule_violation_is_malformed() -> Result<(), Box<dyn Error>> {
     let expires_elsewhere = zero_subsidy_coinbase(116, 117, 0)?;
-    assert!(
-        Nu8LibraryTransaction::read(
-            Cursor::new(&expires_elsewhere),
-            zcash_protocol_nu8::consensus::BranchId::Nu8
-        )
-        .is_ok()
-    );
+    assert!(LibrustzcashTransaction::read(Cursor::new(&expires_elsewhere), BranchId::Nu8).is_ok());
     let refusal = decode_transaction(&expires_elsewhere)
         .err()
         .ok_or("a coinbase that expires after its block decoded")?;
@@ -1368,7 +1412,7 @@ fn with_second_null_outpoint_input(
 
 /// No input of a transaction that is not a coinbase transaction may spend
 /// the null outpoint: not a legacy or post-quantum input of version 7, and
-/// not a legacy input of version 5 under either backend.
+/// not a legacy input of version 5 before or after NU8.
 #[test]
 fn null_outpoint_spends_are_refused_for_every_input_kind() -> Result<(), Box<dyn Error>> {
     let chain = decoded_fixture_chain()?;
@@ -1392,10 +1436,9 @@ fn null_outpoint_spends_are_refused_for_every_input_kind() -> Result<(), Box<dyn
                 .ok_or("spend has no post-quantum input")?,
         )?,
     ];
-    for (height, nu8_decoded) in [(105, false), (110, true)] {
+    for height in [105, 110] {
         let version_5_spend = fixture_transaction(&chain, height, 1)?;
         assert_eq!(version_5_spend.decoded.version(), TransactionVersion::V5);
-        assert_eq!(version_5_spend.decoded.is_nu8_decoded(), nu8_decoded);
         let edited = with_second_null_outpoint_input(
             &version_5_spend.raw_transaction,
             *version_5_spend
@@ -1439,7 +1482,6 @@ fn an_input_with_half_the_null_outpoint_is_an_ordinary_spend() -> Result<(), Box
     ] {
         let edited = with_spent_outpoint(&legacy_spend.raw_transaction, spent, hash, output_index)?;
         let decoded = decode_transaction(&edited)?;
-        assert!(decoded.is_nu8_decoded());
         let facts = decoded.public_fact_set(None, &activations)?;
         let renamed = TransparentOutPoint::new(TransactionId::from_bytes(hash), output_index);
         assert_eq!(
@@ -1450,8 +1492,7 @@ fn an_input_with_half_the_null_outpoint_is_an_ordinary_spend() -> Result<(), Box
     Ok(())
 }
 
-/// Moves the version 5 or 6 transaction `raw_transaction` to the NU8 branch,
-/// which only the NU8 backend decodes.
+/// Moves the version 5 or 6 transaction `raw_transaction` to the NU8 branch.
 fn under_nu8_branch(raw_transaction: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut edited = raw_transaction.to_vec();
     edited
@@ -1462,16 +1503,14 @@ fn under_nu8_branch(raw_transaction: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 /// A version 5 or 6 coinbase script that encodes no block height is refused
-/// by the NU8 backend as `zebra-chain` refuses it, instead of decoding
-/// with no coinbase height.
+/// under the NU8 branch as under earlier branches, instead of decoding with
+/// no coinbase height.
 #[test]
-fn coinbase_script_without_a_height_is_refused_by_both_backends() -> Result<(), Box<dyn Error>> {
+fn coinbase_script_without_a_height_is_refused_under_every_branch() -> Result<(), Box<dyn Error>> {
     let chain = decoded_fixture_chain()?;
     let version_6_coinbase = fixture_transaction(&chain, 109, 0)?;
     assert_eq!(version_6_coinbase.decoded.version(), TransactionVersion::V6);
-    assert!(!version_6_coinbase.decoded.is_nu8_decoded());
     let nu8_coinbase = decode_transaction(&under_nu8_branch(&version_6_coinbase.raw_transaction)?)?;
-    assert!(nu8_coinbase.is_nu8_decoded());
     assert_eq!(nu8_coinbase.coinbase_height(), Some(BlockHeight::new(109)));
 
     let null_outpoint = [[0_u8; 32].as_slice(), &u32::MAX.to_le_bytes()].concat();
@@ -1484,31 +1523,29 @@ fn coinbase_script_without_a_height_is_refused_by_both_backends() -> Result<(), 
         + 1;
     let mut without_height = version_6_coinbase.raw_transaction.clone();
     without_height[script_start] = 0xFF;
-    for (backend, raw_transaction) in [
-        ("zebra-chain", without_height.clone()),
-        ("librustzcash NU8", under_nu8_branch(&without_height)?),
+    for (branch, raw_transaction) in [
+        ("NU6.3", without_height.clone()),
+        ("NU8", under_nu8_branch(&without_height)?),
     ] {
         assert!(
             matches!(
                 decode_transaction(&raw_transaction),
                 Err(DecodeError::Malformed { .. })
             ),
-            "{backend} decoded a coinbase script without a height"
+            "{branch} decoded a coinbase script without a height"
         );
     }
     Ok(())
 }
 
 /// A version 5 header with a version group ID no library knows is
-/// classified the same whichever backend its consensus branch selects.
+/// classified the same before and after NU8.
 #[test]
-fn unknown_version_group_is_classified_alike_by_both_backends() -> Result<(), Box<dyn Error>> {
+fn unknown_version_group_is_classified_alike_under_every_branch() -> Result<(), Box<dyn Error>> {
     let chain = decoded_fixture_chain()?;
-    let zebra_version_5 = fixture_transaction(&chain, 105, 1)?;
-    let nu8_version_5 = fixture_transaction(&chain, 110, 1)?;
-    assert!(!zebra_version_5.decoded.is_nu8_decoded());
-    assert!(nu8_version_5.decoded.is_nu8_decoded());
-    for transaction in [zebra_version_5, nu8_version_5] {
+    let version_5_before_nu8 = fixture_transaction(&chain, 105, 1)?;
+    let version_5_after_nu8 = fixture_transaction(&chain, 110, 1)?;
+    for transaction in [version_5_before_nu8, version_5_after_nu8] {
         let mut raw_transaction = transaction.raw_transaction.clone();
         raw_transaction
             .get_mut(4..8)

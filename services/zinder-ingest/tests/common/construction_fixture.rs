@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use zcash_primitives::transaction::{Authorized, Transaction as ZcashTransaction, TransactionData};
+use zcash_transparent::bundle::Bundle as TransparentBundle;
 use zebra_chain::{
     block::Block as ZebraBlock,
     serialization::{ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
@@ -213,13 +214,13 @@ fn without_transparent_inputs(
         return Err("fixture shielded transactions must be v4 or v5".into());
     }
 
-    let transparent_bundle = transaction_data
-        .transparent_bundle()
-        .cloned()
-        .map(|mut bundle| {
-            bundle.vin.clear();
-            bundle
-        });
+    let transparent_bundle = transaction_data.transparent_bundle().map(|bundle| {
+        TransparentBundle::from_legacy_parts(
+            Vec::new(),
+            bundle.vout().to_vec(),
+            *bundle.authorization(),
+        )
+    });
     let rebuilt = TransactionData::<Authorized>::from_parts(
         transaction_data.version(),
         transaction_data.consensus_branch_id(),
@@ -229,7 +230,7 @@ fn without_transparent_inputs(
         transaction_data.sprout_bundle().cloned(),
         transaction_data.sapling_bundle().cloned(),
         transaction_data.orchard_bundle().cloned(),
-    )
+    )?
     .freeze()?;
     let mut rebuilt_bytes = Vec::new();
     rebuilt.write(&mut rebuilt_bytes)?;

@@ -12,7 +12,7 @@ use zebra_chain::{
         CompactSizeMessage, SerializationError, TrustedPreallocate as _, ZcashDeserialize,
         ZcashSerialize,
     },
-    transaction::{MIN_TRANSPARENT_TX_SIZE, Transaction as ZebraTransaction},
+    transaction::{MIN_TX_SIZE, Transaction as ZebraTransaction},
 };
 use zinder_core::{BlockHash, TransactionId};
 use zinder_testkit::{BLOCK_FIXTURES, fixture_block_bytes};
@@ -248,21 +248,20 @@ fn is_parse_refusal(error: &DecodeError, parse_reason: &'static str) -> bool {
 }
 
 #[test]
-fn transactions_must_average_the_smallest_transparent_transaction_size()
--> Result<(), Box<dyn Error>> {
-    let minimum = usize::try_from(MIN_TRANSPARENT_TX_SIZE)?;
+fn transactions_must_average_the_smallest_transaction_size() -> Result<(), Box<dyn Error>> {
+    let minimum = usize::try_from(MIN_TX_SIZE)?;
     let empty = v1_transaction(None);
     assert_eq!(empty.len(), 10);
     // A transparent transaction is 60 bytes plus its output script, so a
-    // 38-byte script makes two transactions average exactly the minimum.
-    let at_minimum = v1_transaction(Some(38));
+    // 36-byte script makes two transactions average exactly the minimum.
+    let at_minimum = v1_transaction(Some(36));
     assert_eq!(at_minimum.len() + empty.len(), 2 * minimum);
     assert!(assert_parse_matches_zebra(&block_with_transactions(&[
         at_minimum,
         empty.clone()
     ])?)?);
 
-    let below_minimum = block_with_transactions(&[v1_transaction(Some(37)), empty])?;
+    let below_minimum = block_with_transactions(&[v1_transaction(Some(35)), empty])?;
     assert!(!assert_parse_matches_zebra(&below_minimum)?);
     let error = parse_block(&below_minimum)
         .err()

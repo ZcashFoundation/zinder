@@ -52,10 +52,7 @@ use zebra_chain::{
     block::Height as ZebraHeight,
     parameters::{
         Network as ZebraNetwork, NetworkUpgrade, POST_BLOSSOM_POW_TARGET_SPACING,
-        subsidy::{
-            self, FundingStreamReceiver, block_subsidy, funding_stream_values, height_for_halving,
-            miner_subsidy,
-        },
+        subsidy::{self, block_subsidy, funding_stream_values, height_for_halving, miner_subsidy},
         testnet::RegtestParameters,
     },
     transparent,
@@ -198,6 +195,9 @@ const CIPHERSCAN_VALUE_POOL_IDS: [&str; 6] = [
     "ironwood",
     "lockbox",
 ];
+/// Known transparent lockbox pools that only some nodes report: the ZIP 1018
+/// FDLDF lockbox, which Zebra 8 reports and Zakura 1.9.1 does not.
+const OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS: [&str; 1] = ["fdldf"];
 const VALUE_POOL_TOTALS_UNAVAILABLE: &str = "One or more monitored value-pool totals are unavailable, so incomplete supply fields are null.";
 const UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE: &str = "The current value-pool response contains a non-zero pool whose shielded semantics are unknown to Cipherscan.";
 const TRANSACTION_HISTORY_COUNT_CACHE_TTL: StdDuration = StdDuration::from_secs(30);
@@ -5251,7 +5251,12 @@ fn privacy_history_chain_supply_zat(
     total_optional_u64(
         CIPHERSCAN_VALUE_POOL_IDS
             .into_iter()
-            .map(|id| history_pool_value(&point.pools, id)),
+            .map(|id| history_pool_value(&point.pools, id))
+            .chain(
+                OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS
+                    .into_iter()
+                    .map(|id| Some(history_pool_value(&point.pools, id).unwrap_or_default())),
+            ),
     )
 }
 
@@ -5263,7 +5268,8 @@ fn privacy_history_pool_values_are_known(
         if CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str()) {
             continue;
         }
-        if pool.value_zat.is_some_and(|value_zat| value_zat != 0)
+        if (!is_known_value_pool(&pool.id)
+            && pool.value_zat.is_some_and(|value_zat| value_zat != 0))
             || (pool.monitored && pool.value_zat.is_none())
         {
             return Ok(false);
@@ -13224,9 +13230,13 @@ fn value_pools_are_complete(pools: &[wallet::ChainValuePool]) -> bool {
         .all(|id| value_pool_zat(pools, id).is_some())
 }
 
+fn is_known_value_pool(id: &str) -> bool {
+    CIPHERSCAN_VALUE_POOL_IDS.contains(&id) || OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS.contains(&id)
+}
+
 fn has_unknown_nonzero_value_pool(pools: &[wallet::ChainValuePool]) -> bool {
     pools.iter().any(|pool| {
-        !CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str())
+        !is_known_value_pool(&pool.id)
             && pool
                 .chain_value_zat
                 .is_some_and(|chain_value_zat| chain_value_zat != 0)
@@ -14844,13 +14854,16 @@ fn derive_chain_subsidy_summary(
     let funding_stream_values =
         funding_stream_values(current_height, &zebra_network, current_subsidy)
             .map_err(chain_economics_error)?;
-    let current_lockbox_zec = funding_stream_values
-        .get(&FundingStreamReceiver::Deferred)
-        .map_or(0.0, |amount| zec_from_amount(*amount));
+    let (lockbox_values, funding_stream_values): (Vec<_>, Vec<_>) = funding_stream_values
+        .into_iter()
+        .partition(|(receiver, _)| subsidy::lockbox_id(*receiver).is_some());
+    let current_lockbox_zec = lockbox_values
+        .into_iter()
+        .map(|(_, amount)| zec_from_amount(amount))
+        .sum();
     let current_funding_streams_zec = funding_stream_values
-        .iter()
-        .filter(|(receiver, _)| **receiver != FundingStreamReceiver::Deferred)
-        .map(|(_, amount)| zec_from_amount(*amount))
+        .into_iter()
+        .map(|(_, amount)| zec_from_amount(amount))
         .sum();
     let current_halving = subsidy::halving(current_height, &zebra_network);
     let next_halving = current_halving
@@ -20850,6 +20863,96 @@ mod tests {
                 .iter()
                 .any(|reason| reason == UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE)
         }));
+        Ok(())
+    }
+
+    const KNOWN_POOL_VALUES_ZAT: [(&str, u64); 6] = [
+        ("transparent", 1_000),
+        ("sprout", 0),
+        ("sapling", 100),
+        ("orchard", 200),
+        ("ironwood", 300),
+        ("lockbox", 400),
+    ];
+
+    /// Zakura 1.9.1 reports six value pools, and Zebra 8 adds the ZIP 1018
+    /// FDLDF lockbox as a seventh.
+    fn known_value_pools(
+        fdldf_zat: Option<u64>,
+    ) -> Result<Vec<wallet::ChainValuePool>, CipherscanRestError> {
+        KNOWN_POOL_VALUES_ZAT
+            .into_iter()
+            .chain(fdldf_zat.map(|fdldf_zat| ("fdldf", fdldf_zat)))
+            .map(|(id, value_zat)| {
+                Ok(wallet::ChainValuePool {
+                    id: id.to_owned(),
+                    monitored: true,
+                    chain_value_zat: Some(i64::try_from(value_zat).map_err(|_| {
+                        CipherscanRestError::InvalidUpstreamField("chain_value_zat")
+                    })?),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn value_pools_with_and_without_the_fdldf_lockbox_are_complete()
+    -> Result<(), CipherscanRestError> {
+        for (fdldf_zat, chain_supply_zat, chain_supply_zec) in
+            [(None, 2_000, 0.000_02), (Some(500), 2_500, 0.000_025)]
+        {
+            let pools = known_value_pools(fdldf_zat)?;
+            let supply = network_supply_json("zcash-regtest", "NU8", &pools)?;
+            let overview = pool_overview_json(
+                &explorer::ValuePoolSummaryResponse {
+                    freshness: Some(rich_list_freshness(10)),
+                    pools,
+                    source_tip: Some(value_pool_test_source_tip(10)),
+                },
+                &value_pool_history_test_response(10, false, Vec::new()),
+            )?;
+
+            assert_eq!(supply["chainSupply"], json!(chain_supply_zec));
+            assert_eq!(supply["degraded"], json!(false));
+            assert_eq!(supply["unavailable"], json!([]));
+            assert_eq!(overview["current"]["chainSupply"], json!(chain_supply_zat));
+            assert!(overview["unavailable"].as_array().is_some_and(|reasons| {
+                !reasons
+                    .iter()
+                    .any(|reason| reason == UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE)
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_history_supply_includes_a_reported_fdldf_lockbox() -> Result<(), CipherscanRestError>
+    {
+        let point = |fdldf_zat: Option<u64>| explorer::ValuePoolBalanceHistoryPoint {
+            day_start_unix_seconds: 0,
+            block_height: 10,
+            block_hash: SAMPLE_BLOCK_HASH.to_owned(),
+            block_time_unix_seconds: 1,
+            pools: KNOWN_POOL_VALUES_ZAT
+                .into_iter()
+                .chain(fdldf_zat.map(|fdldf_zat| ("fdldf", fdldf_zat)))
+                .map(|(id, value_zat)| explorer::ValuePoolBalance {
+                    id: id.to_owned(),
+                    monitored: true,
+                    value_zat: Some(value_zat),
+                })
+                .collect(),
+        };
+
+        assert_eq!(privacy_history_chain_supply_zat(&point(None))?, Some(2_000));
+        assert_eq!(
+            privacy_history_chain_supply_zat(&point(Some(500)))?,
+            Some(2_500)
+        );
+        assert_eq!(
+            privacy_history_shielded_pool_zat(&point(Some(500)))?,
+            Some(600)
+        );
         Ok(())
     }
 

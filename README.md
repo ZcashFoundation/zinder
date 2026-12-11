@@ -3,9 +3,9 @@
 > [!IMPORTANT]
 > The `nu8` branch is an experimental NU8 preview. It decodes ZIP 248 version 7
 > with group ID `0x8787A320`, ZIP 273 post-quantum transparent inputs and
-> outputs, and ZIP 233 NSM value pool deltas (bundle type 6) using the published
-> librustzcash pre-releases (`zcash_primitives 0.32.0-pre.0` and
-> `zcash_protocol 0.12.0-pre.0`). Use a dedicated fork store and the
+> outputs, and ZIP 233 NSM value pool deltas (bundle type 6) through
+> `zebra-chain 18.0.0`, the release Zebra 8.0.0-rc.0 uses, and its librustzcash
+> pre-release stack. Use a dedicated fork store and the
 > experimental image tags. The tagged releases have their own decoder pins and
 > network qualification.
 

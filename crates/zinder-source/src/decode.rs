@@ -3,33 +3,26 @@
 //! Every Zinder component that reads facts out of raw block or transaction
 //! bytes calls this module, and no other production code decodes them.
 //!
-//! # Backend selection
+//! # Decoding
 //!
-//! The module decodes each transaction with one of two libraries, chosen from
-//! the transaction header alone:
+//! `zebra-chain` decodes every transaction version, 1 through 7, and its
+//! transaction type wraps the `zcash_primitives` parser. Version 7 follows
+//! ZIP 248 with version group ID `0x8787A320`, post-quantum transparent input
+//! and output lists, and ZIP 233 NSM value pool deltas (bundle type 6).
 //!
-//! - A version 7 transaction goes to the published librustzcash NU8
-//!   pre-release (`zcash_primitives =0.32.0-pre.0`), which decodes ZIP 248
-//!   with version group ID `0x8787A320`, post-quantum transparent input and
-//!   output lists, and ZIP 233 NSM value pool deltas (bundle type 6). Version
-//!   7 under any other version group ID is refused as a newer protocol.
-//! - A version 5 or 6 transaction goes to the NU8 pre-release decoder when it
-//!   names a consensus branch that `zcash_protocol =0.12.0-pre.0` knows and
-//!   the `zebra-chain`-aligned `zcash_protocol` does not, such as NU8.
-//! - Every other transaction goes to `zebra-chain`, whose transaction type
-//!   wraps the `zcash_primitives` parser.
+//! The decoder adds the checks `zebra-chain` leaves to Zebra's verifier. A
+//! transaction is read no further than `MAX_BLOCK_BYTES`, and a refusal is
+//! classified from those bytes alone, so a block or transaction longer than
+//! that is malformed whatever its first bytes name; only a coinbase
+//! transaction may spend the null outpoint, and its input script must encode
+//! a block height; and a version 7 transaction must pass the ZIP 248 rules it
+//! decides by itself, such as the sign of its fee and the balance of its
+//! value pool deltas.
 //!
-//! Both libraries read the same version 5 and 6 bytes to the same facts, so
-//! the rule changes only which library can decode a transaction, never what a
-//! decoded transaction reports.
-//!
-//! Both backends apply the same checks. A transaction is read no further than
-//! `MAX_BLOCK_BYTES`, and a refusal is classified from those bytes alone, so
-//! a block or transaction longer than that is malformed whatever its first
-//! bytes name; only a coinbase transaction may spend the null
-//! outpoint, and its input script must encode a block height; and a version
-//! 7 transaction must pass the ZIP 248 rules it decides by itself, such as
-//! the sign of its fee and the balance of its value pool deltas.
+//! `zebra-chain` reports a refusal as text. When it refuses a version 7
+//! transaction, the decoder rereads the bytes with the ZIP 248 byte layer to
+//! tell an unknown consensus branch, bundle type, bundle variant, or
+//! post-quantum scheme apart from malformed bytes.
 //!
 //! Callers receive Zinder values only: [`DecodedBlock`],
 //! [`DecodedBlockHeader`], and [`DecodedTransaction`] keep the library value
@@ -64,8 +57,11 @@
 
 mod block;
 mod error;
-mod nu8;
 mod transaction;
+mod v7_refusal;
+
+#[cfg(test)]
+mod nu8_tests;
 
 pub use block::{
     DecodedBlock, DecodedBlockHeader, decode_block, decode_block_header,

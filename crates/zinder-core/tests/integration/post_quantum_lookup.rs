@@ -261,10 +261,10 @@ fn refusals_name_the_rule_the_string_breaks() -> Result<()> {
             "{no_post_quantum_receiver}"
         );
     }
-    assert_eq!(
+    assert!(matches!(
         refusal("pq_receiver_32_bytes_bare_commitment")?,
-        PostQuantumLookupError::InvalidReceiverLength { length: 32 }
-    );
+        PostQuantumLookupError::InvalidAddress { .. }
+    ));
     assert_eq!(
         refusal("pq_over_length_cap")?,
         PostQuantumLookupError::TooLong { length: 414 }

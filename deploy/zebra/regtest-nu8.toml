@@ -1,0 +1,74 @@
+# Zebra 8 Regtest configuration through the draft NU8 upgrade.
+#
+# Runs docker.io/zfnd/zebra:8.0.0-rc.0@sha256:b7c3137f2550e45bdfdf2e1135d8acc36b2c3f1cb34c430f74f675b809ce059d
+# on the schedule of deploy/zebra/regtest.toml, then activates NU8:
+#
+#   height 1   Canopy  (Sapling coinbase from a unified miner address)
+#   height 2   NU5     (v5 transactions, Orchard)
+#   height 3   NU6     (lockbox funding stream)
+#   height 4   NU6.1
+#   height 5   NU6.2
+#   height 6   NU6.3   (v6 transactions, Ironwood)
+#   height 140 NU7     (ZIP 2003 rejects v4 transactions)
+#   height 150 NU8     (v7 transactions, ZIP 1018 FDLDF lockbox)
+#
+# Environment variables cannot set these keys: config-rs lowercases them, and
+# `NU6.1` contains the separator. Mount this file and point `CONFIG_FILE_PATH`
+# at it.
+
+[network]
+network = "Regtest"
+
+[network.testnet_parameters]
+# Zebra rejects funding streams whose effective height ranges overlap, so
+# each stream below starts where the previous one ends.
+extend_funding_stream_addresses_as_required = true
+
+[network.testnet_parameters.activation_heights]
+Overwinter = 1
+Sapling = 1
+Blossom = 1
+Heartwood = 1
+Canopy = 1
+NU5 = 2
+NU6 = 3
+"NU6.1" = 4
+"NU6.2" = 5
+"NU6.3" = 6
+NU7 = 140
+NU8 = 150
+
+# NU6 until NU6.1: the ZIP 1015 lockbox and Major Grants streams.
+[[network.testnet_parameters.funding_streams]]
+height_range = { start = 3, end = 4 }
+recipients = [
+  { receiver = "Deferred", numerator = 12 },
+  { receiver = "MajorGrants", numerator = 8, addresses = ["t26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz"] },
+]
+
+# NU6.1 until NU8.
+[[network.testnet_parameters.funding_streams]]
+height_range = { start = 4, end = 150 }
+recipients = [
+  { receiver = "Deferred", numerator = 12 },
+  { receiver = "MajorGrants", numerator = 8, addresses = ["t26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz"] },
+]
+
+# NU8 onward, adding the ZIP 1018 FDLDF lockbox, which Zebra reports as the
+# `fdldf` value pool.
+[[network.testnet_parameters.funding_streams]]
+height_range = { start = 150, end = 100000 }
+recipients = [
+  { receiver = "Deferred", numerator = 12 },
+  { receiver = "MajorGrants", numerator = 8, addresses = ["t26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz"] },
+  { receiver = "FutureDevAndLegalDefenseFund", numerator = 8 },
+]
+
+# The ZIP 271 one-time lockbox disbursement in the NU6.1 activation block, as
+# in deploy/zebra/regtest.toml.
+[[network.testnet_parameters.lockbox_disbursements]]
+address = "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8"
+amount = 0
+
+[state]
+ephemeral = false

@@ -4,7 +4,10 @@ use std::io::Cursor;
 
 use thiserror::Error;
 use zcash_primitives::transaction::TxVersion as LibrustzcashTransactionVersion;
-use zcash_protocol::consensus::BranchId as LibrustzcashBranchId;
+use zcash_protocol::{
+    consensus::BranchId as LibrustzcashBranchId,
+    constants::{V3_TX_VERSION, V4_TX_VERSION, V5_TX_VERSION, V6_TX_VERSION, V7_TX_VERSION},
+};
 use zebra_chain::block::MAX_BLOCK_BYTES;
 use zinder_core::{
     TransactionId,
@@ -13,7 +16,10 @@ use zinder_core::{
     },
 };
 
-use super::nu8;
+use super::{
+    transaction::NEWEST_TRANSACTION_VERSION,
+    v7_refusal::{V7_HEADER, V7_VERSION_GROUP_ID},
+};
 
 /// Why [`decode_block`](super::decode_block),
 /// [`decode_transaction`](super::decode_transaction), or a fact read from a
@@ -189,36 +195,47 @@ impl NewerProtocol {
             Self::TransactionVersion { version, .. } => Some(version),
             Self::BundleType { .. }
             | Self::BundleVariant { .. }
-            | Self::PostQuantumScheme { .. } => Some(nu8::V7_HEADER & 0x7FFF_FFFF),
+            | Self::PostQuantumScheme { .. } => Some(V7_TX_VERSION),
         }
     }
 }
 
 /// Returns whether this build decodes transactions that name consensus
-/// branch `branch_id`: whether either decoding library knows the branch.
+/// branch `branch_id`.
 #[must_use]
 pub fn decodes_consensus_branch(branch_id: u32) -> bool {
-    LibrustzcashBranchId::try_from(branch_id).is_ok() || nu8::knows_consensus_branch(branch_id)
+    LibrustzcashBranchId::try_from(branch_id).is_ok()
 }
 
 /// Returns whether consensus branch `branch_id` admits overwintered
-/// transactions of `version`, by the rules of the NU8 pre-release library.
+/// transactions of `version`.
 ///
-/// Version 7 is admitted only under NU8. A branch that library does not
-/// know admits no version.
+/// Version 7 is admitted only under NU8. A branch this build does not know
+/// admits no version.
 #[must_use]
 pub fn admits_transaction_version(branch_id: u32, version: u32) -> bool {
-    nu8::admits_transaction_version(branch_id, version)
+    let Ok(branch) = LibrustzcashBranchId::try_from(branch_id) else {
+        return false;
+    };
+    let version = match version {
+        V3_TX_VERSION => LibrustzcashTransactionVersion::V3,
+        V4_TX_VERSION => LibrustzcashTransactionVersion::V4,
+        V5_TX_VERSION => LibrustzcashTransactionVersion::V5,
+        V6_TX_VERSION => LibrustzcashTransactionVersion::V6,
+        V7_TX_VERSION => LibrustzcashTransactionVersion::V7,
+        _ => return false,
+    };
+    version.valid_in_branch(branch)
 }
 
 impl DecodeError {
     /// Returns the newer protocol feature this refusal names, or `None` when
     /// the bytes are malformed or use a format no build accepts.
     ///
-    /// It is `Some` only for a consensus branch that neither decoding library
-    /// knows, for an overwintered transaction version above 7, the newest
-    /// either library decodes, for version 7 under a version group ID other
-    /// than `0x8787A320`, the one the NU8 pre-release decodes, for a version 7
+    /// It is `Some` only for a consensus branch this build does not know, for
+    /// an overwintered transaction version above 7, the newest this build
+    /// decodes, for version 7 under a version group ID other than
+    /// `0x8787A320`, the one ZIP 248 assigns, for a version 7
     /// bundle type or variant this build does not decode, and for a version 7
     /// post-quantum output whose format and scheme pair this build does not
     /// define in a transaction that otherwise decodes. ZIP 248 has an open
@@ -314,7 +331,9 @@ impl DecodeError {
             return unsupported_format(transaction_bytes, reason);
         };
         let carries_branch_id = match version {
-            LibrustzcashTransactionVersion::V5 | LibrustzcashTransactionVersion::V6 => true,
+            LibrustzcashTransactionVersion::V5
+            | LibrustzcashTransactionVersion::V6
+            | LibrustzcashTransactionVersion::V7 => true,
             LibrustzcashTransactionVersion::Sprout(_)
             | LibrustzcashTransactionVersion::V3
             | LibrustzcashTransactionVersion::V4 => false,
@@ -332,8 +351,8 @@ impl DecodeError {
 /// it name a transaction format that only another build decodes.
 const fn is_undecoded_format(header: u32, version_group_id: u32) -> bool {
     header >> 31 == 1
-        && (header & 0x7FFF_FFFF > nu8::NEWEST_TRANSACTION_VERSION
-            || (header == nu8::V7_HEADER && version_group_id != nu8::V7_VERSION_GROUP_ID))
+        && (header & 0x7FFF_FFFF > NEWEST_TRANSACTION_VERSION
+            || (header == V7_HEADER && version_group_id != V7_VERSION_GROUP_ID))
 }
 
 /// Names the transaction version and version group ID of a refused header,
@@ -379,8 +398,7 @@ pub(super) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 mod tests {
     use super::{DecodeError, NewerProtocol, admits_transaction_version, decodes_consensus_branch};
 
-    /// The draft NU8 consensus branch, which only the NU8 pre-release library
-    /// knows.
+    /// The draft NU8 consensus branch.
     const NU8_BRANCH_ID: u32 = 0x42E1_3092;
 
     fn header_bytes(fields: &[u32]) -> Vec<u8> {

@@ -42,6 +42,7 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 zcash_primitives.workspace = true
+zcash_transparent.workspace = true
 zebra-chain.workspace = true
 zinder-ingest.workspace = true
 zinder-source.workspace = true

@@ -340,8 +340,7 @@ fn classify_post_quantum_address(query: &str, network: Network) -> Vec<SearchCla
         Err(
             error @ (PostQuantumLookupError::MixedCase
             | PostQuantumLookupError::InvalidPadding
-            | PostQuantumLookupError::InvalidAddress { .. }
-            | PostQuantumLookupError::InvalidReceiverLength { .. }),
+            | PostQuantumLookupError::InvalidAddress { .. }),
         ) => {
             return vec![SearchClassification::Unclassified {
                 hint: format!("input has a post-quantum address prefix but {error}"),
@@ -375,12 +374,9 @@ fn receivers_beside_post_quantum(
         .items_as_parsed()
         .iter()
         .filter_map(|parsed_item| match parsed_item {
-            Uitem::Data(UnifiedReceiver::Unknown {
-                typecode: POST_QUANTUM_RECEIVER_TYPECODE,
-                ..
-            }) => Some(UnifiedAddressReceiverClassification::PostQuantum(
-                transparent.clone(),
-            )),
+            Uitem::Data(UnifiedReceiver::PqP2sh(_)) => Some(
+                UnifiedAddressReceiverClassification::PostQuantum(transparent.clone()),
+            ),
             Uitem::Data(UnifiedReceiver::Orchard(_)) => {
                 Some(UnifiedAddressReceiverClassification::Shielded {
                     kind: ShieldedReceiverKind::Orchard,
@@ -625,6 +621,9 @@ fn classify_unified_receiver(
                 *hash160,
             ))
         }
+        UnifiedReceiver::PqP2sh(_) => UnifiedAddressReceiverClassification::Unknown {
+            typecode: POST_QUANTUM_RECEIVER_TYPECODE,
+        },
         UnifiedReceiver::Unknown { typecode, .. } => {
             UnifiedAddressReceiverClassification::Unknown {
                 typecode: *typecode,

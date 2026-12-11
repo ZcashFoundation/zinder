@@ -251,8 +251,7 @@ impl TransparentAddressError {
             | PostQuantumLookupError::MixedCase
             | PostQuantumLookupError::InvalidPadding
             | PostQuantumLookupError::InvalidAddress { .. }
-            | PostQuantumLookupError::NotPermittedBesidePostQuantum { .. }
-            | PostQuantumLookupError::InvalidReceiverLength { .. } => Self::Malformed {
+            | PostQuantumLookupError::NotPermittedBesidePostQuantum { .. } => Self::Malformed {
                 reason: error.to_string(),
             },
         }

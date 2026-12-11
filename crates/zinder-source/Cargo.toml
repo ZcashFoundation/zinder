@@ -37,9 +37,7 @@ tonic.workspace = true
 tracing.workspace = true
 zebra-chain.workspace = true
 zcash_primitives = { workspace = true, features = ["std"] }
-zcash_primitives_nu8 = { workspace = true, features = ["std"] }
 zcash_protocol = { workspace = true, features = ["std"] }
-zcash_protocol_nu8.workspace = true
 zcash_transparent.workspace = true
 zinder-core.workspace = true
 zinder-proto.workspace = true

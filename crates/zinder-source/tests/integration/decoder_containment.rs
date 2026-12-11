@@ -8,9 +8,6 @@
 //! Production code is each workspace member's `src/` tree and `build.rs`, less
 //! the items compiled only under `cfg(test)`. Tests, examples, and benches may
 //! decode, for example to cross-check the decoder against Zebra.
-//!
-//! The NU8 pre-release dependencies are stricter: no code outside the decode
-//! module, production or test, depends on them or names them.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -25,17 +22,6 @@ const DECODE_MODULE: &[&str] = &[
     "crates/zinder-source/src/decode/",
 ];
 
-/// The private NU8 pre-release backend file, the only production source in the
-/// workspace that may name librustzcash pre-release crates directly.
-const NU8_BACKEND_SOURCE: &str = "crates/zinder-source/src/decode/nu8.rs";
-
-/// Files in `zinder-source` that may name librustzcash pre-release crates
-/// directly: the private `decode::nu8` backend and its unit tests.
-const NU8_BACKEND_FILES: &[&str] = &[
-    NU8_BACKEND_SOURCE,
-    "crates/zinder-source/src/decode/nu8_tests.rs",
-];
-
 /// A package whose library can decode consensus bytes.
 struct ParsingPackage {
     /// Package name, as a manifest's `package` key or dependency key names it.
@@ -47,8 +33,7 @@ struct ParsingPackage {
 /// Packages the containment covers.
 ///
 /// List every package whose library parses transactions, blocks, or their
-/// parts. Renamed dependencies that resolve to one of these packages are
-/// covered automatically under their renamed crate name.
+/// parts.
 const PARSING_PACKAGES: &[ParsingPackage] = &[
     ParsingPackage {
         package: "zebra-chain",
@@ -71,31 +56,6 @@ const PARSING_PACKAGES: &[ParsingPackage] = &[
         library: "sapling_crypto",
     },
 ];
-
-/// Librustzcash stack packages whose pre-release versions are confined to
-/// `zinder_source::decode`.
-///
-/// Any direct dependency on a pre-release version of one of these packages,
-/// under any manifest key or rename, is rejected outside the decode module
-/// (in production code or tests).
-const LIBRUSTZCASH_STACK_PACKAGES: &[&str] = &[
-    "incrementalmerkletree",
-    "orchard",
-    "sapling-crypto",
-    "zcash_address",
-    "zcash_encoding",
-    "zcash_history",
-    "zcash_note_encryption",
-    "zcash_primitives",
-    "zcash_proofs",
-    "zcash_protocol",
-    "zcash_script",
-    "zcash_transparent",
-    "zip32",
-];
-
-/// The workspace member that holds the decode module.
-const DECODE_MODULE_MEMBER: &str = "crates/zinder-source";
 
 /// Decode types and traits, as paths inside their package. Naming one, or
 /// anything under it, is decoding.
@@ -257,8 +217,6 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
             "builder::TransparentSigningSet",
             "bundle::OutPoint",
             "bundle::TxOut",
-            "keys::AccountPrivKey",
-            "keys::NonHardenedChildIndex",
         ],
         reason: "builds and signs test transactions",
     },
@@ -412,278 +370,6 @@ fn only_non_release_members_decode_outside_the_decode_module() -> Result<()> {
 }
 
 #[test]
-fn only_the_decode_module_uses_the_nu8_prerelease_dependencies() -> Result<()> {
-    let workspace = Workspace::read()?;
-    let (mut offenders, decode_member_crate_names) =
-        nu8_prerelease_manifest_offenders(&workspace.members);
-    ensure!(
-        !decode_member_crate_names.is_empty(),
-        "{DECODE_MODULE_MEMBER} lists no librustzcash pre-release dependency; update this test"
-    );
-    let mut files = Vec::new();
-    collect_rust_sources(&workspace.root.join(DECODE_MODULE_MEMBER), &mut files)?;
-    for file in files {
-        let path = relative_path(&workspace.root, &file)?;
-        let source = fs::read_to_string(&file)?;
-        if !NU8_BACKEND_FILES.contains(&path.as_str()) {
-            offenders.extend(decode_member_source_offenders(
-                &path,
-                &source,
-                &decode_member_crate_names,
-            ));
-        }
-        if path == NU8_BACKEND_SOURCE {
-            offenders.extend(nu8_backend_boundary_offenders(
-                &path,
-                &source,
-                &decode_member_crate_names,
-            ));
-        } else if DECODE_MODULE.iter().any(|exempt| path.starts_with(exempt)) {
-            offenders.extend(decode_sibling_public_api_offenders(
-                &path,
-                &source,
-                &decode_member_crate_names,
-            ));
-        }
-    }
-    ensure!(
-        offenders.is_empty(),
-        "only `zinder_source::decode::nu8` may use librustzcash pre-release dependencies, \
-         and no pre-release type may escape through `zinder-source`'s public API:\n  {}",
-        offenders.join("\n  "),
-    );
-    Ok(())
-}
-
-#[test]
-fn decode_module_cannot_export_nu8_prerelease_types_through_public_api() -> Result<()> {
-    let prerelease_crates = vec![
-        "zcash_primitives_nu8".to_owned(),
-        "zcash_protocol_nu8".to_owned(),
-    ];
-
-    // Direct re-export of a pre-release type in `decode.rs` (first review probe).
-    let decode_reexport = "pub use zcash_protocol_nu8::consensus::BranchId as Nu8BranchId;";
-    let decode_path = "crates/zinder-source/src/decode.rs";
-    ensure!(
-        !decode_member_source_offenders(decode_path, decode_reexport, &prerelease_crates)
-            .is_empty()
-            && !decode_sibling_public_api_offenders(
-                decode_path,
-                decode_reexport,
-                &prerelease_crates,
-            )
-            .is_empty(),
-        "expected direct pre-release re-export in decode.rs to fail both checks"
-    );
-
-    // Re-exporting or exposing `nu8`, a `nu8`-imported alias, or a private type
-    // alias chain rooted in `nu8` from a sibling decode module.
-    for (label, source) in [
-        ("pub mod nu8", "pub mod nu8;"),
-        ("pub use nu8", "pub use nu8::Nu8BranchId;"),
-        ("pub(crate) use nu8", "pub(crate) use nu8::Nu8Transaction;"),
-        (
-            "private type alias re-exported as pub type (final review probe)",
-            "type TransactionRepresentation = nu8::Nu8Transaction;\n\
-             pub type PreviewTransaction = TransactionRepresentation;",
-        ),
-        (
-            "multi-hop private alias and use-as chain",
-            "use nu8::Nu8Transaction as StepOne;\n\
-             type StepTwo = StepOne;\n\
-             use self::StepTwo as StepThree;\n\
-             type StepFour = StepThree;\n\
-             pub type Leak = StepFour;",
-        ),
-        (
-            "pub fn returning nu8 alias",
-            "use super::nu8::Nu8BranchId;\n\
-             impl DecodedTransaction { pub fn branch(&self) -> Nu8BranchId { todo!() } }",
-        ),
-        (
-            "pub struct field with private alias to nu8",
-            "type HiddenTx = super::nu8::Nu8Transaction;\n\
-             pub struct Leak { pub tx: HiddenTx }",
-        ),
-        (
-            "pub enum variant with nu8 alias",
-            "use super::nu8::Nu8BranchId;\n\
-             pub enum Leak { Branch(Nu8BranchId) }",
-        ),
-    ] {
-        let found = decode_sibling_public_api_offenders(
-            "crates/zinder-source/src/decode/transaction.rs",
-            source,
-            &prerelease_crates,
-        );
-        ensure!(
-            !found.is_empty(),
-            "expected `{label}` to fail public-API containment, got {found:?}"
-        );
-    }
-
-    // Legitimate private use of `nu8` inside method bodies and private enums
-    // must pass cleanly.
-    let valid_sibling = "use super::nu8::{self, Nu8Transaction};\n\
-                         enum LibraryTransaction { Nu8(Nu8Transaction) }\n\
-                         pub struct DecodedTransaction { inner: LibraryTransaction }\n\
-                         impl DecodedTransaction {\n\
-                             pub fn ok(&self) -> u32 { let _ = nu8::V7_HEADER; 0 }\n\
-                         }";
-    let valid_offenders = decode_sibling_public_api_offenders(
-        "crates/zinder-source/src/decode/transaction.rs",
-        valid_sibling,
-        &prerelease_crates,
-    );
-    ensure!(
-        valid_offenders.is_empty(),
-        "expected private nu8 usage inside decode sibling to pass, got {valid_offenders:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn nu8_backend_cannot_expose_prerelease_types_at_pub_super() -> Result<()> {
-    let prerelease_crates = vec![
-        "zcash_primitives_nu8".to_owned(),
-        "zcash_protocol_nu8".to_owned(),
-    ];
-    let imports = "use zcash_primitives_nu8::transaction::Transaction as Nu8LibraryTransaction;\n\
-                   use zcash_protocol_nu8::consensus::BranchId as Nu8BranchId;\n";
-
-    for (label, snippet) in [
-        (
-            "bare pub re-export",
-            "pub use zcash_protocol_nu8::consensus::BranchId as ExportedBranch;",
-        ),
-        ("pub(crate) fn", "pub(crate) fn branch() -> u32 { 0 }"),
-        (
-            "pub(super) type alias to pre-release transaction",
-            "pub(super) type Nu8Transaction = Nu8LibraryTransaction;",
-        ),
-        (
-            "pub(super) type via private alias chain",
-            "type Hidden = Nu8LibraryTransaction;\n\
-             pub(super) type Nu8Transaction = Hidden;",
-        ),
-        (
-            "pub(super) tuple field exposing pre-release type",
-            "pub(super) struct Nu8Transaction(pub(super) Nu8LibraryTransaction);",
-        ),
-        (
-            "pub(super) struct generic default exposing pre-release type",
-            "pub(super) struct Wrapper<T = Nu8BranchId>(std::marker::PhantomData<T>);",
-        ),
-        (
-            "pub(super) fn returning pre-release type",
-            "pub(super) fn raw() -> Nu8LibraryTransaction { todo!() }",
-        ),
-        (
-            "pub(super) const with pre-release type",
-            "pub(super) const BRANCH: Nu8BranchId = Nu8BranchId::Nu8;",
-        ),
-    ] {
-        let source = format!("{imports}{snippet}");
-        let found = nu8_backend_boundary_offenders(NU8_BACKEND_SOURCE, &source, &prerelease_crates);
-        ensure!(
-            !found.is_empty(),
-            "expected `{label}` in nu8.rs to fail boundary containment, got {found:?}"
-        );
-    }
-
-    // Opaque newtype with private field and u32 const initialized from a
-    // pre-release constant must pass cleanly.
-    let valid_backend = format!(
-        "{imports}\
-         pub(super) const V7_VERSION_GROUP_ID: u32 = zcash_protocol_nu8::constants::V7_VERSION_GROUP_ID;\n\
-         pub(super) struct Nu8Transaction(Nu8LibraryTransaction);\n\
-         pub(super) fn ok_internal(_tx: &Nu8Transaction) -> u32 {{ 0 }}"
-    );
-    let valid_offenders =
-        nu8_backend_boundary_offenders(NU8_BACKEND_SOURCE, &valid_backend, &prerelease_crates);
-    ensure!(
-        valid_offenders.is_empty(),
-        "expected opaque newtype and primitive const in nu8.rs to pass, got {valid_offenders:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn renamed_nu8_prerelease_dependency_outside_decode_module_is_rejected() -> Result<()> {
-    let root: Table = r#"
-        [workspace.dependencies]
-        zcash_primitives_nu8 = { package = "zcash_primitives", version = "=0.32.0-pre.0" }
-        zcash_protocol_nu8 = { package = "zcash_protocol", version = "=0.12.0-pre.0" }
-        inherited_preview_orchard = { package = "orchard", version = "=0.17.0-pre.0" }
-    "#
-    .parse()?;
-    let workspace_dependencies = root
-        .get("workspace")
-        .and_then(|workspace| workspace.get("dependencies"))
-        .and_then(toml::Value::as_table)
-        .ok_or_else(|| eyre!("the fixture has no workspace dependencies"))?;
-    let decode_manifest: Table = r#"
-        [dependencies]
-        zcash_primitives_nu8.workspace = true
-        zcash_protocol_nu8.workspace = true
-        renamed_inside_source = { package = "zcash_transparent", version = "=0.13.0-pre.0" }
-    "#
-    .parse()?;
-    let core_manifest: Table = r#"
-        [dependencies]
-        zcash_protocol = "0.11.0"
-        preview_protocol = { package = "zcash_protocol", version = "=0.12.0-pre.0" }
-        inherited_preview_orchard.workspace = true
-    "#
-    .parse()?;
-    let members = vec![
-        Member {
-            path: DECODE_MODULE_MEMBER.to_owned(),
-            package: "zinder-source".to_owned(),
-            dependencies: dependencies(&decode_manifest, workspace_dependencies),
-        },
-        Member {
-            path: "crates/zinder-core".to_owned(),
-            package: "zinder-core".to_owned(),
-            dependencies: dependencies(&core_manifest, workspace_dependencies),
-        },
-    ];
-
-    let (offenders, decode_crate_names) = nu8_prerelease_manifest_offenders(&members);
-    ensure!(
-        offenders
-            .iter()
-            .any(|offender| offender.contains("crates/zinder-core")
-                && offender.contains("preview_protocol")
-                && offender.contains("zcash_protocol")),
-        "expected renamed zcash_protocol pre-release on zinder-core to fail, got {offenders:?}"
-    );
-    ensure!(
-        offenders
-            .iter()
-            .any(|offender| offender.contains("crates/zinder-core")
-                && offender.contains("inherited_preview_orchard")
-                && offender.contains("orchard")),
-        "expected workspace-inherited orchard pre-release on zinder-core to fail, got {offenders:?}"
-    );
-    ensure!(
-        offenders.len() == 2,
-        "stable zcash_protocol 0.11.0 must not be flagged, got {offenders:?}"
-    );
-    let source_offenders = decode_member_source_offenders(
-        "crates/zinder-source/src/lib.rs",
-        "pub use renamed_inside_source::bundle::TxOut;",
-        &decode_crate_names,
-    );
-    ensure!(
-        source_offenders.len() == 1 && source_offenders[0].contains("renamed_inside_source"),
-        "expected renamed pre-release identifier outside decode/ to fail, got {source_offenders:?}"
-    );
-    Ok(())
-}
-
-#[test]
 fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
     let root: Table = r#"
         [workspace.dependencies]
@@ -709,45 +395,30 @@ fn the_dependency_scan_reads_every_manifest_form() -> Result<()> {
 
         [dev-dependencies]
         orchard = "0.16.0"
-        zcash_primitives_nu8 = { package = "zcash_primitives", version = "=0.32.0-pre.0" }
     "#
     .parse()?;
 
-    let found: BTreeSet<(String, String, Option<String>, bool)> =
-        dependencies(&manifest, workspace_dependencies)
-            .into_iter()
-            .filter_map(|dependency| {
-                let parsing = parsing_package(&dependency.package)?;
-                let crate_name = dependency.crate_name(parsing);
-                Some((
-                    dependency.package,
-                    crate_name,
-                    dependency.version,
-                    dependency.production,
-                ))
-            })
-            .collect();
-    let expected: BTreeSet<(String, String, Option<String>, bool)> = [
-        ("zebra-chain", "zebra_chain", Some("17.0.0"), true),
-        ("zebra-chain", "chain", Some("17.0.0"), true),
-        ("zcash_primitives", "zcash_primitives", Some("0.31.1"), true),
-        ("sapling-crypto", "sapling", Some("0.9.0"), true),
-        ("orchard", "orchard", Some("0.16.0"), false),
-        (
-            "zcash_primitives",
-            "zcash_primitives_nu8",
-            Some("=0.32.0-pre.0"),
-            false,
-        ),
+    let found: BTreeSet<(String, String, bool)> = dependencies(&manifest, workspace_dependencies)
+        .into_iter()
+        .filter_map(|dependency| {
+            let parsing = parsing_package(&dependency.package)?;
+            Some((
+                dependency.package.clone(),
+                dependency.crate_name(parsing),
+                dependency.production,
+            ))
+        })
+        .collect();
+    let expected: BTreeSet<(String, String, bool)> = [
+        ("zebra-chain", "zebra_chain", true),
+        ("zebra-chain", "chain", true),
+        ("zcash_primitives", "zcash_primitives", true),
+        ("sapling-crypto", "sapling", true),
+        ("orchard", "orchard", false),
     ]
     .into_iter()
-    .map(|(package, crate_name, version, production)| {
-        (
-            package.to_owned(),
-            crate_name.to_owned(),
-            version.map(str::to_owned),
-            production,
-        )
+    .map(|(package, crate_name, production)| {
+        (package.to_owned(), crate_name.to_owned(), production)
     })
     .collect();
     ensure!(
@@ -872,365 +543,6 @@ fn stale_entries(named: &BTreeSet<(String, &'static str, String)>) -> Vec<String
     stale
 }
 
-/// Checks every workspace member's resolved direct dependency edges for
-/// pre-release versions of librustzcash packages, under any manifest key.
-///
-/// Returns `(offenders, decode_member_crate_names)`.
-fn nu8_prerelease_manifest_offenders(members: &[Member]) -> (Vec<String>, Vec<String>) {
-    let mut offenders = Vec::new();
-    let mut decode_member_crate_names = Vec::new();
-    for member in members {
-        for dependency in &member.dependencies {
-            if !is_nu8_prerelease_dependency(dependency) {
-                continue;
-            }
-            if member.path == DECODE_MODULE_MEMBER {
-                decode_member_crate_names.push(dependency.key.replace('-', "_"));
-            } else {
-                let version = dependency.version.as_deref().unwrap_or("<unspecified>");
-                offenders.push(format!(
-                    "{} lists `{}` (resolves to `{} {version}`)",
-                    member.path, dependency.key, dependency.package
-                ));
-            }
-        }
-    }
-    (offenders, decode_member_crate_names)
-}
-
-/// Checks a Rust source file inside `zinder-source` (outside `decode/nu8.rs`
-/// and `decode/nu8_tests.rs`) for any identifier naming a librustzcash
-/// pre-release crate.
-fn decode_member_source_offenders(
-    path: &str,
-    source: &str,
-    decode_member_crate_names: &[String],
-) -> Vec<String> {
-    let code = mask(source, Literals::Blank);
-    let identifiers: BTreeSet<&str> = code
-        .split(|character: char| !is_identifier_character(character))
-        .collect();
-    decode_member_crate_names
-        .iter()
-        .filter(|crate_name| identifiers.contains(crate_name.as_str()))
-        .map(|crate_name| format!("{path} names `{crate_name}`"))
-        .collect()
-}
-
-/// Checks that `decode/nu8.rs` production code declares no bare `pub` or
-/// `pub(crate)` item, keeping every backend symbol private or `pub(super)`.
-/// Visibility scope matched by [`visible_declaration_spans`].
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum VisibilityScope {
-    /// Bare `pub` and `pub(crate)`.
-    PublicOrCrate,
-    /// Any `pub(...)` visibility (including `pub(super)` and `pub(in ...)`).
-    AnyPub,
-}
-
-/// Checks that `decode/nu8.rs` declares no bare `pub` or `pub(crate)` item and
-/// that no `pub(super)` boundary declaration exposes a pre-release type.
-///
-/// Keeping every pre-release type behind opaque private-field wrappers inside
-/// `decode/nu8.rs` ensures `rustc` itself blocks re-exporting pre-release types
-/// through any chain of private type aliases in sibling modules.
-fn nu8_backend_boundary_offenders(
-    path: &str,
-    source: &str,
-    decode_member_crate_names: &[String],
-) -> Vec<String> {
-    let code = production_code(source);
-    let mut offenders: Vec<String> =
-        visible_declaration_spans(&code, VisibilityScope::PublicOrCrate)
-            .into_iter()
-            .map(|span| {
-                let preview = span
-                    .split_whitespace()
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("{path} declares `{preview}` outside `pub(super)`")
-            })
-            .collect();
-
-    let seeds: BTreeSet<String> = decode_member_crate_names.iter().cloned().collect();
-    let tainted = tainted_names_from_code(&code, &seeds);
-    for span in visible_declaration_spans(&code, VisibilityScope::AnyPub) {
-        let identifiers: BTreeSet<&str> = span
-            .split(|character: char| !is_identifier_character(character))
-            .collect();
-        for name in &tainted {
-            if identifiers.contains(name.as_str()) {
-                offenders.push(format!(
-                    "{path} exposes pre-release symbol `{name}` across `decode::nu8`'s boundary"
-                ));
-            }
-        }
-    }
-    offenders
-}
-
-/// Checks that a decode-module file outside `decode/nu8.rs` exposes no
-/// pre-release types through `pub` or `pub(crate)` declarations.
-///
-/// Follows private `use` imports and private `type` alias chains to fixed point
-/// starting from `nu8` and every librustzcash pre-release crate, then flags any
-/// `pub` or `pub(crate)` item, field, enum variant, or re-export naming a
-/// tainted symbol.
-fn decode_sibling_public_api_offenders(
-    path: &str,
-    source: &str,
-    decode_member_crate_names: &[String],
-) -> Vec<String> {
-    let code = production_code(source);
-    let mut seeds: BTreeSet<String> = decode_member_crate_names.iter().cloned().collect();
-    seeds.insert("nu8".to_owned());
-    let forbidden = tainted_names_from_code(&code, &seeds);
-
-    let mut offenders = Vec::new();
-    for span in visible_declaration_spans(&code, VisibilityScope::PublicOrCrate) {
-        let identifiers: BTreeSet<&str> = span
-            .split(|character: char| !is_identifier_character(character))
-            .collect();
-        for name in &forbidden {
-            if identifiers.contains(name.as_str()) {
-                offenders.push(format!(
-                    "{path} exposes `{name}` in a `pub`/`pub(crate)` declaration"
-                ));
-            }
-        }
-    }
-    offenders
-}
-
-/// Computes the fixed-point set of names in `code` that transitively refer to
-/// `seeds` through `use` declarations and `type` aliases.
-fn tainted_names_from_code(code: &str, seeds: &BTreeSet<String>) -> BTreeSet<String> {
-    let mut tainted = seeds.clone();
-    let type_aliases = type_alias_targets(code);
-    loop {
-        let before = tainted.len();
-        for statement in code.split_inclusive(';') {
-            let Some(start) = use_keyword(statement) else {
-                continue;
-            };
-            let tree = statement[start + "use".len()..].trim_end_matches(';');
-            for import in expand_use_tree(&[], tree) {
-                if import
-                    .path
-                    .split("::")
-                    .any(|segment| tainted.contains(segment))
-                    && let Some(local_name) = import.local_name
-                {
-                    tainted.insert(local_name);
-                }
-            }
-        }
-        for (alias_name, target) in &type_aliases {
-            if target
-                .split(|character: char| !is_identifier_character(character))
-                .any(|segment| tainted.contains(segment))
-            {
-                tainted.insert((*alias_name).to_owned());
-            }
-        }
-        if tainted.len() == before {
-            break;
-        }
-    }
-    tainted
-}
-
-/// Extracts `(alias_name, target_slice)` pairs from `type Name... = Target;`
-/// declarations in `code`.
-fn type_alias_targets(code: &str) -> Vec<(&str, &str)> {
-    let mut aliases = Vec::new();
-    for statement in code.split_inclusive(';') {
-        let Some(type_pos) = keyword_position(statement, "type") else {
-            continue;
-        };
-        let rest = &statement[type_pos + "type".len()..];
-        let Some((lhs, rhs)) = rest.split_once('=') else {
-            continue;
-        };
-        let Some(alias_name) = lhs
-            .split(|character: char| !is_identifier_character(character))
-            .find(|token| !token.is_empty())
-        else {
-            continue;
-        };
-        aliases.push((alias_name, rhs.trim_end_matches(';')));
-    }
-    aliases
-}
-
-/// Finds the byte offset of standalone keyword `word` in `text`.
-fn keyword_position(text: &str, word: &str) -> Option<usize> {
-    text.match_indices(word).map(|(pos, _)| pos).find(|pos| {
-        let preceded =
-            *pos > 0 && is_identifier_character(text[..*pos].chars().next_back().unwrap_or(' '));
-        let followed = text[*pos + word.len()..]
-            .chars()
-            .next()
-            .is_some_and(is_identifier_character);
-        !preceded && !followed
-    })
-}
-
-/// Extracts each visible declaration span matching `scope` in `code`.
-///
-/// `use` and `type` spans run through `;`, `const` and `static` spans run
-/// through their type before `=`, `struct` spans cover their header before `(`
-/// or `{` (so private fields are excluded while any visible field is scanned
-/// via its own `pub` keyword), `enum` and `trait` spans include their braced
-/// body, and other declarations run through their signature before `{`, `}`,
-/// `;`, `,`, or `)`.
-fn visible_declaration_spans(code: &str, scope: VisibilityScope) -> Vec<&str> {
-    let bytes = code.as_bytes();
-    let mut spans = Vec::new();
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let Some(found) = code[offset..].find("pub") else {
-            break;
-        };
-        let start = offset + found;
-        let after_pub = start + "pub".len();
-        let preceded =
-            start > 0 && is_identifier_character(code[..start].chars().next_back().unwrap_or(' '));
-        let followed = code[after_pub..]
-            .chars()
-            .next()
-            .is_some_and(is_identifier_character);
-        if preceded || followed {
-            offset = after_pub;
-            continue;
-        }
-        let Some(after_visibility) = after_matching_visibility(code, after_pub, scope) else {
-            offset = after_pub;
-            continue;
-        };
-        let end = declaration_span_end(code, after_visibility);
-        spans.push(&code[start..end]);
-        offset = after_visibility;
-    }
-    spans
-}
-
-/// Returns the byte offset after `pub` / `pub(...)` when it matches `scope`.
-fn after_matching_visibility(
-    code: &str,
-    after_pub: usize,
-    scope: VisibilityScope,
-) -> Option<usize> {
-    let rest = &code[after_pub..];
-    let trimmed_offset = rest.len() - rest.trim_start().len();
-    let pos = after_pub + trimmed_offset;
-    if !code[pos..].starts_with('(') {
-        return Some(pos);
-    }
-    let close = code[pos..].find(')')?;
-    let inside = code[pos + 1..pos + close].trim();
-    match scope {
-        VisibilityScope::PublicOrCrate => (inside == "crate").then_some(pos + close + 1),
-        VisibilityScope::AnyPub => Some(pos + close + 1),
-    }
-}
-
-/// Finds the end offset of a declaration starting at `start`.
-fn declaration_span_end(code: &str, start: usize) -> usize {
-    let kind = leading_declaration_keyword(&code[start..]);
-    if matches!(kind, Some("use" | "type")) {
-        return code[start..]
-            .find(';')
-            .map_or(code.len(), |end| start + end + 1);
-    }
-    if matches!(kind, Some("enum" | "trait")) {
-        return braced_body_end(code, start);
-    }
-    let stop_at_equals = matches!(kind, Some("const" | "static"));
-    let stop_at_paren = kind == Some("struct");
-    let mut paren_depth = 0_u32;
-    let mut angle_depth = 0_u32;
-    let mut bracket_depth = 0_u32;
-    for (rel, ch) in code[start..].char_indices() {
-        let top_level = paren_depth == 0 && angle_depth == 0 && bracket_depth == 0;
-        if top_level
-            && ((stop_at_equals && ch == '=')
-                || (stop_at_paren && ch == '(')
-                || matches!(ch, '{' | '}' | ';' | ',' | ')'))
-        {
-            return start + rel + ch.len_utf8();
-        }
-        match ch {
-            '(' => paren_depth += 1,
-            ')' if paren_depth > 0 => paren_depth -= 1,
-            '<' => angle_depth += 1,
-            '>' if angle_depth > 0 => angle_depth -= 1,
-            '[' => bracket_depth += 1,
-            ']' if bracket_depth > 0 => bracket_depth -= 1,
-            _ => {}
-        }
-    }
-    code.len()
-}
-
-/// First declaration keyword after optional `async`/`unsafe`/`default`/`extern`.
-///
-/// Treats `const fn` as `"fn"` and `const NAME: Type = ...` as `"const"`.
-fn leading_declaration_keyword(rest: &str) -> Option<&str> {
-    let mut tokens = rest
-        .split(|character: char| !is_identifier_character(character))
-        .filter(|token| !token.is_empty())
-        .skip_while(|token| matches!(*token, "async" | "unsafe" | "default" | "extern"));
-    let first = tokens.next()?;
-    if first == "const" && tokens.next() == Some("fn") {
-        return Some("fn");
-    }
-    Some(first)
-}
-
-/// Finds the byte offset just past the closing `}` of the first braced block
-/// starting at or after `start`.
-fn braced_body_end(code: &str, start: usize) -> usize {
-    let mut depth = 0_u32;
-    for (rel, ch) in code[start..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    return start + rel + 1;
-                }
-            }
-            ';' if depth == 0 => return start + rel + 1,
-            _ => {}
-        }
-    }
-    code.len()
-}
-
-/// Whether `dependency` resolves to a pre-release version of any package in
-/// [`LIBRUSTZCASH_STACK_PACKAGES`].
-fn is_nu8_prerelease_dependency(dependency: &Dependency) -> bool {
-    LIBRUSTZCASH_STACK_PACKAGES.contains(&dependency.package.as_str())
-        && dependency
-            .version
-            .as_deref()
-            .is_some_and(is_prerelease_version)
-}
-
-/// Whether a Cargo version requirement names a pre-release (for example
-/// `=0.32.0-pre.0` or `0.17.0-alpha.1`).
-fn is_prerelease_version(requirement: &str) -> bool {
-    requirement.split(',').any(|clause| {
-        let trimmed = clause
-            .trim()
-            .trim_start_matches(['=', '^', '~', '>', '<', ' ']);
-        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
-        without_build.contains('-')
-    })
-}
-
 fn parsing_package(package: &str) -> Option<&'static ParsingPackage> {
     PARSING_PACKAGES
         .iter()
@@ -1258,8 +570,6 @@ struct Dependency {
     key: String,
     /// The package it resolves to, after renames and workspace inheritance.
     package: String,
-    /// The version requirement it resolves to, after workspace inheritance.
-    version: Option<String>,
     /// Whether it reaches builds outside tests: a normal or build dependency,
     /// including a target-specific one.
     production: bool,
@@ -1366,7 +676,6 @@ fn dependencies(manifest: &Table, workspace_dependencies: &Table) -> Vec<Depende
                 found.push(Dependency {
                     key: key.clone(),
                     package: dependency_package(key, specification, workspace_dependencies),
-                    version: dependency_version(key, specification, workspace_dependencies),
                     production,
                 });
             }
@@ -1375,48 +684,26 @@ fn dependencies(manifest: &Table, workspace_dependencies: &Table) -> Vec<Depende
     found
 }
 
-/// The resolved manifest declaration for a dependency entry, following
-/// `workspace = true` inheritance when set.
-fn resolved_dependency_declaration<'a>(
-    key: &str,
-    specification: &'a toml::Value,
-    workspace_dependencies: &'a Table,
-) -> Option<&'a toml::Value> {
-    let inherits = specification
-        .get("workspace")
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false);
-    if inherits {
-        workspace_dependencies.get(key)
-    } else {
-        Some(specification)
-    }
-}
-
 /// The package a dependency entry resolves to.
 fn dependency_package(
     key: &str,
     specification: &toml::Value,
     workspace_dependencies: &Table,
 ) -> String {
-    resolved_dependency_declaration(key, specification, workspace_dependencies)
+    let inherits = specification
+        .get("workspace")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let declaration = if inherits {
+        workspace_dependencies.get(key)
+    } else {
+        Some(specification)
+    };
+    declaration
         .and_then(|declaration| declaration.get("package"))
         .and_then(toml::Value::as_str)
         .unwrap_or(key)
         .to_owned()
-}
-
-/// The version requirement a dependency entry resolves to.
-fn dependency_version(
-    key: &str,
-    specification: &toml::Value,
-    workspace_dependencies: &Table,
-) -> Option<String> {
-    let declaration = resolved_dependency_declaration(key, specification, workspace_dependencies)?;
-    declaration
-        .as_str()
-        .or_else(|| declaration.get("version").and_then(toml::Value::as_str))
-        .map(str::to_owned)
 }
 
 /// One name a `use` declaration brings into scope.

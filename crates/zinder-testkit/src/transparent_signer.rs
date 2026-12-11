@@ -34,6 +34,7 @@
 use secp256k1::PublicKey;
 use thiserror::Error;
 use zcash_address::{ToAddress, ZcashAddress};
+use zcash_keys::keys::transparent::{AccountPrivKey, NonHardenedChildIndex};
 use zcash_primitives::transaction::{
     TxVersion,
     builder::{BuildConfig, Builder, BundlePadding},
@@ -48,7 +49,6 @@ use zcash_transparent::address::Script as TransparentScript;
 use zcash_transparent::{
     builder::TransparentSigningSet,
     bundle::{OutPoint, TxOut},
-    keys::{AccountPrivKey, NonHardenedChildIndex},
 };
 
 pub use zcash_protocol::local_consensus::LocalNetwork;
@@ -64,13 +64,15 @@ use crate::orchard_test_key::OrchardAddress;
 /// they are allowed to spend.
 pub const TRANSPARENT_BROADCAST_TEST_SEED: [u8; 32] = [0x42_u8; 32];
 
-/// Exact fee charged for a transaction with one transparent input and
-/// one transparent output under ZIP-317's `FeeRule::standard()`.
+/// Fee charged for a transaction with one transparent input and one
+/// transparent output under ZIP-317's `FeeRule::standard()` before the
+/// ZIP 2009 fee reduction.
 ///
-/// `Builder::mock_build` always enforces ZIP-317; the fee is not a free
-/// parameter. The standard rule charges `5_000` zatoshis per logical
-/// action with a grace floor of 2 actions, so a `1-in / 1-out` transaction
-/// pays exactly `5_000 * 2 = 10_000` zatoshis.
+/// The standard rule charges `5_000` zatoshis per logical action with a
+/// grace floor of 2 actions, so a `1-in / 1-out` transaction pays
+/// `5_000 * 2 = 10_000` zatoshis. From the reduction, which Regtest applies
+/// at NU7 activation, the marginal fee is `1_000` zatoshis, so this value is
+/// an upper bound there.
 pub const ZIP317_FEE_ONE_IN_ONE_OUT_ZATS: u64 = 10_000;
 
 /// Errors raised while constructing or signing a transparent transaction.
@@ -199,7 +201,7 @@ struct SpentTestOutput {
     signing_set: TransparentSigningSet,
     pubkey: PublicKey,
     outpoint: OutPoint,
-    coin: TxOut,
+    coin: TxOut<Zatoshis>,
 }
 
 impl TransparentTestKey {
@@ -294,14 +296,15 @@ impl TransparentTestKey {
     }
 
     /// Builds and signs a transparent transaction that spends one P2PKH
-    /// UTXO and forwards `value - ZIP317_FEE_ONE_IN_ONE_OUT_ZATS` to the
-    /// recipient.
+    /// UTXO and forwards the value less the ZIP-317 minimum fee at
+    /// `args.target_height` to the recipient.
     ///
     /// The version is the one the builder suggests for `args.target_height`:
     /// version 5 from NU5 and version 6 from NU6.3.
     ///
     /// The fee is fixed by ZIP-317 and not a free parameter; see
-    /// [`ZIP317_FEE_ONE_IN_ONE_OUT_ZATS`].
+    /// [`ZIP317_FEE_ONE_IN_ONE_OUT_ZATS`] for its value before the ZIP 2009
+    /// reduction.
     pub fn build_p2pkh_spend(
         &self,
         args: &P2pkhSpendArgs<'_>,
@@ -332,7 +335,10 @@ impl TransparentTestKey {
         args: &P2pkhSpendArgs<'_>,
         v4_expiry_height: Option<BlockHeight>,
     ) -> Result<Vec<u8>, TransparentSignerError> {
-        let fee_zats = ZIP317_FEE_ONE_IN_ONE_OUT_ZATS;
+        let fee_zats = u64::from(zip317::minimum_fee(
+            &self.params,
+            BlockHeight::from_u32(args.target_height),
+        ));
         if args.coinbase_value_zats <= fee_zats {
             return Err(TransparentSignerError::FeeExceedsValue {
                 value_zats: args.coinbase_value_zats,
@@ -584,6 +590,7 @@ mod tests {
             nu6_2: at(5),
             nu6_3: at(6),
             nu7: at(140),
+            nu8: None,
         }
     }
 
@@ -651,7 +658,7 @@ mod tests {
         let transparent = transaction
             .transparent_bundle()
             .ok_or_else(|| TransparentSignerError::Build("no transparent bundle".to_owned()))?;
-        assert_eq!((transparent.vin.len(), transparent.vout.len()), (1, 0));
+        assert_eq!((transparent.vin().len(), transparent.vout().len()), (1, 0));
         Ok(())
     }
 
@@ -820,6 +827,39 @@ mod tests {
             240,
         );
         assert!(matches!(outcome, Err(TransparentSignerError::Build(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn spend_after_nu8_signs_with_the_nu8_branch_and_the_reduced_fee()
+    -> Result<(), TransparentSignerError> {
+        let params = LocalNetwork {
+            nu8: Some(BlockHeight::from_u32(150)),
+            ..nu7_regtest_network()
+        };
+        let key = TransparentTestKey::from_seed_with_local_network(&fixed_seed(), params)?;
+        let recipient = TransparentAddress::PublicKeyHash([0x55_u8; 20]);
+        let bytes = key.build_p2pkh_spend(&P2pkhSpendArgs {
+            coinbase_txid_be: [0xee_u8; 32],
+            coinbase_vout: 0,
+            coinbase_value_zats: 10_000_000,
+            recipient: &recipient,
+            target_height: 151,
+        })?;
+        let transaction = read_transaction(&bytes, BranchId::Nu8)?;
+        assert_eq!(transaction.consensus_branch_id(), BranchId::Nu8);
+        let sent_zats = transaction
+            .transparent_bundle()
+            .and_then(|bundle| bundle.vout().first())
+            .map(|output| u64::from(output.value()));
+        // From NU7 activation, Regtest charges the ZIP 2009 marginal fee of
+        // 1,000 zatoshis for each of the two grace actions.
+        assert_eq!(sent_zats, Some(10_000_000 - 2_000));
+
+        let shielding = shielding_spend(params, ShieldedOutputPool::Ironwood, 151)?;
+        let transaction = read_transaction(&shielding, BranchId::Nu8)?;
+        assert_eq!(transaction.consensus_branch_id(), BranchId::Nu8);
+        assert!(transaction.ironwood_bundle().is_some());
         Ok(())
     }
 

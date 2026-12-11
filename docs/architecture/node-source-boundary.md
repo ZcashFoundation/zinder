@@ -108,32 +108,29 @@ No decoding-library type appears in their signatures. A failure is a
 - a Merkle root mismatch
 - a repeated transaction ID
 
-The decoder chooses a library for each transaction from its header
-([ADR-0006](../adrs/0006-node-source-boundary.md) decision 4):
+Every transaction decodes through `zebra-chain` (`18.0.0`), whose transaction
+wraps the `zcash_primitives` (`0.32.0-pre.0`) transaction
+([ADR-0006](../adrs/0006-node-source-boundary.md) decision 4). For version 7,
+Zinder reads the ZIP 248 format with group ID `0x8787A320`, post-quantum
+transparent input and output lists, and ZIP 233 NSM value pool deltas (bundle
+type 6). The older `0xFFFFFFF7` placeholder triggers an upgrade hold on this
+branch.
 
-| Transaction | Library |
-|---|---|
-| Version 7 | `zcash_primitives` (`0.32.0-pre.0`) |
-| Version 5 or 6 under a branch only `zcash_protocol` (`0.12.0-pre.0`) knows, such as NU8 | `zcash_primitives` (`0.32.0-pre.0`) |
-| Every other transaction | `zebra-chain` |
-
-Both libraries read the same version 5 and 6 bytes to the same facts.
-`decodes_consensus_branch` checks both libraries. For version 7, Zinder reads
-the ZIP 248 format with group ID `0x8787A320`, post-quantum transparent input
-and output lists, and ZIP 233 NSM value pool deltas (bundle type 6) using the
-published `zcash_primitives =0.32.0-pre.0` and `zcash_protocol =0.12.0-pre.0`
-pre-releases. The older `0xFFFFFFF7` placeholder triggers an upgrade hold on
-this branch.
+When `zebra-chain` refuses a version 7 transaction, the decoder rereads the
+bytes with the ZIP 248 byte layer to name the rule they break. A transaction
+that decodes never takes that path.
 
 `DecodeError::newer_protocol` identifies these refusals.
 
-- A version 5 or later transaction names a consensus branch neither library knows.
+- A version 5 or later transaction names a consensus branch the pinned library does not know.
 - An Overwintered transaction uses a version above 7.
 - A version 7 transaction uses a different version group ID.
 - A version 7 transaction uses an unregistered or reserved bundle type, or a bundle variant other than 0.
 - A version 7 post-quantum output uses a format and scheme pair other than format 0, scheme 1 (Bonsai). The decoder identifies the pair only when replacing it with a defined pair lets the transaction decode. A transaction whose bytes still fail to decode is malformed.
 
-The decoder applies the pinned library's version 7 transaction rules. Each
+The decoder applies the pinned library's version 7 transaction rules, which
+its parser leaves to the caller, and refuses a transaction that is not a
+coinbase but spends the null outpoint. Each
 transparent input list holds at most 65,536 inputs. Previous outputs must be
 unique across both lists, and the combined transparent output value must fit
 within `MAX_MONEY`. See [upgrade holds](chain-ingestion.md#blocks-this-release-cannot-decode)
@@ -160,12 +157,11 @@ A version 7 transaction adds facts that earlier versions lack:
 
 The `decoder_containment` integration test in `zinder-source` reads each
 workspace member's production code: its `src/` tree and `build.rs`, less the
-items compiled only for tests. It fails in four cases:
+items compiled only for tests. It fails in three cases:
 
 - Production code outside `zinder_source::decode` names a decode type or
   decode function from a parsing library: `zebra-chain`, `zcash_primitives`,
-  `zcash_transparent`, `orchard`, or `sapling-crypto` (including the renamed
-  NU8 pre-release dependencies).
+  `zcash_transparent`, `orchard`, or `sapling-crypto`.
 - Production code names another item from a parsing library that the test's
   allowlist does not list for that file with its reason, such as deriving a
   transparent address from a script or encoding a commitment tree. An
@@ -173,8 +169,6 @@ items compiled only for tests. It fails in four cases:
 - A crate lists `zinder-testkit` or `zinder-bench` as a normal dependency.
   They build test blocks and benchmark forks, so they are the only crates that
   decode outside the decode module.
-- Code outside the decode module, production or test, lists or names
-  `zcash_primitives_nu8` or `zcash_protocol_nu8`.
 
 ## Transparent address lookups
 

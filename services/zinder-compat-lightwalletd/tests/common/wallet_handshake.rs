@@ -25,6 +25,7 @@ const ACTIVATIONS: LocalNetwork = LocalNetwork {
     nu6_2: Some(BlockHeight::from_u32(5)),
     nu6_3: Some(BlockHeight::from_u32(IRONWOOD_ACTIVATION)),
     nu7: Some(BlockHeight::from_u32(NU7_ACTIVATION)),
+    nu8: None,
 };
 const MAX_TIP_LAG: Duration = Duration::from_hours(6);
 
