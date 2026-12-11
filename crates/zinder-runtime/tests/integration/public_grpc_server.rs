@@ -14,7 +14,7 @@ use http_body::Frame;
 use http_body_util::{BodyExt as _, StreamBody};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use prost::Message as _;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 use tokio_stream::{Stream, StreamExt as _, wrappers::ReceiverStream};
@@ -60,6 +60,9 @@ const CLAIM_SETTLE: Duration = Duration::from_millis(300);
 /// Message length a stalled request declares: over the slot-free allowance,
 /// so it takes a receive slot, and within the decoding limit.
 const STALLED_MESSAGE_BYTES: u32 = 64 * 1024;
+/// What a request without a receive slot charges the slot-free budget when
+/// it arrives: tonic's default decode buffer.
+const SLOT_FREE_BASE_BYTES: usize = 8 * 1024;
 
 struct TestServer {
     address: SocketAddr,
@@ -75,6 +78,21 @@ impl TestServer {
             .connect()
             .await?)
     }
+}
+
+/// Serves the test services with `limits` and the short send stall timeout.
+async fn serve_limits(limits: GrpcReceiveLimits) -> Result<TestServer> {
+    serve_with_limits(
+        limits,
+        SHORT_SEND_STALL_TIMEOUT,
+        ClientAddressSource::Connection,
+        None,
+    )
+    .await
+}
+
+fn two_slots() -> Result<NonZeroUsize> {
+    NonZeroUsize::new(2).ok_or_else(|| eyre!("two is non-zero"))
 }
 
 /// Serves gRPC health (unary `Check`, server-streaming `Watch`) and
@@ -113,6 +131,22 @@ async fn serve_with_tls(
     client_address: ClientAddressSource,
     identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>,
 ) -> Result<TestServer> {
+    let slots = NonZeroUsize::new(slots).ok_or_else(|| eyre!("slots must be non-zero"))?;
+    serve_with_limits(
+        GrpcReceiveLimits::new(slots, receive_timeout),
+        send_stall_timeout,
+        client_address,
+        identity,
+    )
+    .await
+}
+
+async fn serve_with_limits(
+    limits: GrpcReceiveLimits,
+    send_stall_timeout: Duration,
+    client_address: ClientAddressSource,
+    identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>,
+) -> Result<TestServer> {
     let tls = identity
         .map(|identity| {
             let section = zinder_runtime::QueryTlsSection {
@@ -133,21 +167,16 @@ async fn serve_with_tls(
             )?)
         })
         .transpose()?;
-    let slots = NonZeroUsize::new(slots).ok_or_else(|| eyre!("slots must be non-zero"))?;
     let (health, health_server) = tonic_health::server::health_reporter();
     let reflection = public_grpc_reflection(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(
-        public_grpc_server_with(
-            GrpcReceiveLimits::new(slots, receive_timeout),
-            send_stall_timeout,
-            client_address,
-        )
-        .with_tls(tls)
-        .add_service(health_server.max_decoding_message_size(MAX_DECODING_MESSAGE_BYTES))
-        .add_service(reflection)
-        .serve_with_incoming(listener),
+        public_grpc_server_with(limits, send_stall_timeout, client_address)
+            .with_tls(tls)
+            .add_service(health_server.max_decoding_message_size(MAX_DECODING_MESSAGE_BYTES))
+            .add_service(reflection)
+            .serve_with_incoming(listener),
     );
     let endpoint = if let Some(identity) = identity {
         let ca = tonic::transport::Certificate::from_pem(identity.cert.pem());
@@ -364,6 +393,9 @@ async fn requests_past_the_receive_slots_are_refused_until_one_returns() -> Resu
 
 #[tokio::test]
 async fn a_request_that_does_not_arrive_in_time_is_cancelled() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let server = serve(1, SHORT_RECEIVE_TIMEOUT).await?;
 
     // A call that sends nothing takes no slot, so it blocks no other call,
@@ -396,7 +428,7 @@ async fn a_request_that_does_not_arrive_in_time_is_cancelled() -> Result<()> {
     );
 
     check(&server.channel).await?;
-    Ok(())
+    wait_until_receive_memory_is_returned(&metrics).await
 }
 
 #[tokio::test]
@@ -1086,11 +1118,39 @@ async fn connections_holding_equal_shares_are_refused_across_the_process() -> Re
 /// The `pool="request"` sample of `metric` in a Prometheus rendering, or
 /// zero when the series never recorded one.
 fn request_pool_sample(rendered: &str, metric: &str) -> Result<f64> {
-    let series = format!("{metric}{{pool=\"request\"}} ");
+    series_sample(rendered, &format!("{metric}{{pool=\"request\"}}"))
+}
+
+/// The sample of `series` in a Prometheus rendering, or zero when the series
+/// never recorded one.
+fn series_sample(rendered: &str, series: &str) -> Result<f64> {
+    let prefix = format!("{series} ");
     rendered
         .lines()
-        .find_map(|line| line.strip_prefix(&series))
+        .find_map(|line| line.strip_prefix(&prefix))
         .map_or(Ok(0.0), |sample| Ok(sample.trim().parse::<f64>()?))
+}
+
+/// Decode memory that slot-free requests hold now.
+fn slot_free_bytes_held(rendered: &str) -> Result<f64> {
+    series_sample(rendered, "zinder_grpc_request_receive_slot_free_bytes_held")
+}
+
+/// Waits until slot-free requests hold no decode memory and the request pool
+/// holds no slot.
+async fn wait_until_receive_memory_is_returned(metrics: &PrometheusHandle) -> Result<()> {
+    wait_until(
+        "every slot-free charge and request slot is returned",
+        || {
+            let rendered = metrics.render();
+            async move {
+                slot_free_bytes_held(&rendered).is_ok_and(|held| held == 0.0)
+                    && request_pool_sample(&rendered, "zinder_grpc_request_receive_slots_held")
+                        .is_ok_and(|held| held == 0.0)
+            }
+        },
+    )
+    .await
 }
 
 /// A gRPC call on its own HTTP/2 connection whose request headers have been
@@ -1098,7 +1158,7 @@ fn request_pool_sample(rendered: &str, metric: &str) -> Result<f64> {
 struct OpenedCall {
     response: h2::client::ResponseFuture,
     request_body: h2::SendStream<Bytes>,
-    _connection: JoinHandle<Result<(), h2::Error>>,
+    connection: JoinHandle<Result<(), h2::Error>>,
 }
 
 impl OpenedCall {
@@ -1116,8 +1176,13 @@ impl OpenedCall {
         Ok(Self {
             response,
             request_body,
-            _connection: connection,
+            connection,
         })
+    }
+
+    /// Closes the call's connection, as a client that goes away does.
+    fn abandon(self) {
+        self.connection.abort();
     }
 
     /// Sends `body` as more of the request, leaving it open.
@@ -1179,12 +1244,131 @@ async fn small_requests_whose_bodies_follow_their_headers_take_no_receive_slot()
             "{metric}:\n{rendered}"
         );
     }
+    assert_eq!(slot_free_bytes_held(&rendered)?, 0.0, "{rendered}");
     Ok(())
+}
+
+#[tokio::test]
+async fn requests_the_slot_free_budget_cannot_cover_take_receive_slots() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let limits = GrpcReceiveLimits::new(two_slots()?, Duration::from_secs(30))
+        .with_slot_free_budget_bytes(SLOT_FREE_BASE_BYTES);
+    let server = serve_limits(limits).await?;
+
+    // The budget covers the first call, and the other two take the slots.
+    let mut opened = Vec::new();
+    for _ in 0..3 {
+        opened.push(OpenedCall::open(server.address, HEALTH_CHECK_PATH).await?);
+    }
+    tokio::time::sleep(CLAIM_SETTLE).await;
+    let message = grpc_message(&HealthCheckRequest::default().encode_to_vec())?;
+    for call in opened {
+        assert_eq!(call.finish(message.clone()).await?, Code::Ok);
+    }
+
+    let rendered = metrics.render();
+    let admitted = request_pool_sample(
+        &rendered,
+        "zinder_grpc_request_receive_slots_held_at_admission_count",
+    )?;
+    assert_eq!(admitted, 2.0, "{rendered}");
+    for metric in [
+        "zinder_grpc_request_receive_evictions_total",
+        "zinder_grpc_request_receive_refusals_total",
+    ] {
+        assert_eq!(request_pool_sample(&rendered, metric)?, 0.0, "{rendered}");
+    }
+    wait_until_receive_memory_is_returned(&metrics).await
+}
+
+#[tokio::test]
+async fn stalled_small_messages_across_connections_hold_at_most_the_slot_free_budget() -> Result<()>
+{
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let per_call = SLOT_FREE_BASE_BYTES + DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES;
+    let limits = GrpcReceiveLimits::new(NonZeroUsize::MIN, Duration::from_secs(30))
+        .with_slot_free_budget_bytes(2 * per_call);
+    let server = serve_limits(limits).await?;
+
+    // Each call declares the largest slot-free message and sends no more.
+    let declared = u32::try_from(DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES)?;
+    let mut stalled = Vec::new();
+    for _ in 0..3 {
+        let mut call = OpenedCall::open(server.address, HEALTH_CHECK_PATH).await?;
+        call.send(message_prefix(declared))?;
+        stalled.push(call);
+    }
+    tokio::time::sleep(CLAIM_SETTLE).await;
+    let rendered = metrics.render();
+    assert_eq!(
+        slot_free_bytes_held(&rendered)?,
+        f64::from(u32::try_from(2 * per_call)?),
+        "{rendered}"
+    );
+    assert_eq!(
+        request_pool_sample(&rendered, "zinder_grpc_request_receive_slots_held")?,
+        1.0,
+        "{rendered}"
+    );
+
+    for call in stalled {
+        call.abandon();
+    }
+    wait_until_receive_memory_is_returned(&metrics).await
+}
+
+#[tokio::test]
+async fn a_flood_of_calls_that_send_nothing_holds_at_most_the_budget_and_the_slots() -> Result<()> {
+    const FLOOD: usize = 10;
+    const COVERED: usize = 4;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let limits = GrpcReceiveLimits::new(NonZeroUsize::MIN, Duration::from_secs(30))
+        .with_slot_free_budget_bytes(COVERED * SLOT_FREE_BASE_BYTES);
+    let server = serve_limits(limits).await?;
+
+    let mut flood = Vec::new();
+    for _ in 0..FLOOD {
+        flood.push(OpenedCall::open(server.address, HEALTH_CHECK_PATH).await?);
+    }
+    tokio::time::sleep(CLAIM_SETTLE).await;
+
+    // The budget covers four calls. The rest take the one slot in turn, each
+    // from a client holding none, so each evicts the call before it.
+    let rendered = metrics.render();
+    assert_eq!(
+        slot_free_bytes_held(&rendered)?,
+        f64::from(u32::try_from(COVERED * SLOT_FREE_BASE_BYTES)?),
+        "{rendered}"
+    );
+    assert_eq!(
+        request_pool_sample(&rendered, "zinder_grpc_request_receive_slots_held")?,
+        1.0,
+        "{rendered}"
+    );
+    assert_eq!(
+        request_pool_sample(&rendered, "zinder_grpc_request_receive_evictions_total")?,
+        f64::from(u32::try_from(FLOOD - COVERED - 1)?),
+        "{rendered}"
+    );
+
+    for call in flood {
+        call.abandon();
+    }
+    wait_until_receive_memory_is_returned(&metrics).await
 }
 
 #[tokio::test]
 async fn a_message_of_the_slot_free_allowance_takes_no_slot_and_one_byte_more_takes_one()
 -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let server = serve(1, Duration::from_secs(30)).await?;
     let stalled = hold_the_request_slot(&server).await?;
 
@@ -1204,6 +1388,10 @@ async fn a_message_of_the_slot_free_allowance_takes_no_slot_and_one_byte_more_ta
     if stalled.is_finished() {
         bail!("the stalled call lost its slot");
     }
+    // The stalled call returned its arrival charge when it took the slot,
+    // and the served and refused calls returned theirs when they ended.
+    let rendered = metrics.render();
+    assert_eq!(slot_free_bytes_held(&rendered)?, 0.0, "{rendered}");
     Ok(())
 }
 

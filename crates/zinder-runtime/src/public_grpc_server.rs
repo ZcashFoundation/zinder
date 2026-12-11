@@ -33,8 +33,9 @@
 //! and the per-connection stream limit does not bound how many messages the
 //! process reads at once across connections. The receive limit does, so
 //! many large requests sent together cannot exhaust memory. A unary or
-//! server-streaming request whose message fits one default HTTP/2 frame
-//! costs little to decode, so the limit leaves it out.
+//! server-streaming request with a message of at most 16 KiB takes no slot
+//! while a shared byte budget covers its decode memory, so a burst of small
+//! requests never contends for the slots.
 //!
 //! The receive limit keeps one client from locking the others out by
 //! counting each client's slots. A client is the remote address of its
@@ -65,6 +66,7 @@ mod release_gate;
 mod response_compression;
 mod send_stall;
 mod serving;
+mod slot_free_budget;
 mod stream_reset;
 mod tls;
 mod trusted_networks;
@@ -121,6 +123,7 @@ pub use self::wallet_rpc_metrics::{WalletRpcMetrics, WalletRpcMetricsLayer};
 use self::{
     message_boundaries::MessageBoundaries,
     receive_slots::{ClientFairnessKey, ReceiveSlot, ReceiveSlots},
+    slot_free_budget::{BudgetCharge, SlotFreeBudget},
     stream_reset::TransportReset,
 };
 use crate::{Readiness, TrafficReadinessInterceptor, public_grpc_health::public_grpc_health};
@@ -166,13 +169,25 @@ const HTTP2_MAX_SEND_BUF_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_GRPC_RECEIVE_SLOTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(31);
 
 /// Largest uncompressed message a unary or server-streaming request may
-/// declare and still be received without a receive slot.
+/// declare and still be received without a receive slot, equal to the
+/// HTTP/2 default maximum frame size.
 ///
-/// This is the HTTP/2 default maximum frame size, so a message that fits
-/// one frame is never refused or evicted by the request pool. With 200
-/// streams on a connection, such messages decode at most about 3.1 MiB per
-/// connection.
+/// Such a request is never refused or evicted by the request pool while
+/// [`DEFAULT_GRPC_SLOT_FREE_BUDGET_BYTES`] covers its decode memory.
 pub const DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// Decode memory that requests received without a receive slot may hold
+/// across the process.
+///
+/// Each such request charges tonic's 8 KiB decode buffer when it arrives,
+/// plus the message length its prefix declares. A request the budget cannot
+/// cover takes a receive slot instead. Request decoding therefore holds at
+/// most this budget plus 64 MiB for each pool's slots.
+pub const DEFAULT_GRPC_SLOT_FREE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// The decode buffer tonic allocates for every request before reading its
+/// body, which a slot-free request charges to the budget when it arrives.
+const SLOT_FREE_BASE_BYTES: usize = 8 * 1024;
 
 /// Time a request has to arrive in full, and the longest a client stream
 /// may go without sending a whole message.
@@ -207,6 +222,7 @@ pub(crate) const RECEIVE_SLOTS_HELD_AT_ADMISSION_METRIC: &str =
     "zinder_grpc_request_receive_slots_held_at_admission";
 const RECEIVE_SLOT_HOLD_DURATION_METRIC: &str =
     "zinder_grpc_request_receive_slot_hold_duration_seconds";
+const SLOT_FREE_BYTES_HELD_METRIC: &str = "zinder_grpc_request_receive_slot_free_bytes_held";
 const PROXY_CLIENT_ADDRESS_FALLBACKS_METRIC: &str =
     "zinder_grpc_proxy_client_address_fallbacks_total";
 const SEND_STALLS_METRIC: &str = "zinder_grpc_response_send_stalls_total";
@@ -425,8 +441,14 @@ fn describe_limit_metrics() {
         RECEIVE_SLOTS_HELD_AT_ADMISSION_METRIC,
         metrics::Unit::Count,
         "Receive slots a pool held once it admitted a gRPC request, the request's own slot \
-         included. Unary and server-streaming requests whose message fits the slot-free \
-         allowance take no slot and record nothing. Label: pool (request|client_stream)."
+         included. Unary and server-streaming requests that the slot-free budget covers \
+         take no slot and record nothing. Label: pool (request|client_stream)."
+    );
+    metrics::describe_gauge!(
+        SLOT_FREE_BYTES_HELD_METRIC,
+        metrics::Unit::Bytes,
+        "Decode memory that unary and server-streaming requests received without a receive \
+         slot hold now, charged against the slot-free budget."
     );
     metrics::describe_histogram!(
         RECEIVE_SLOT_HOLD_DURATION_METRIC,
@@ -463,19 +485,22 @@ pub struct GrpcReceiveLimits {
     slots_per_pool: NonZeroUsize,
     receive_timeout: Duration,
     slot_free_message_bytes: usize,
+    slot_free_budget_bytes: usize,
 }
 
 impl GrpcReceiveLimits {
     /// Limits with `slots_per_pool` receive slots in each pool and
     /// `receive_timeout` for a request to arrive or a client stream to send
     /// its next message. Requests receive messages of up to
-    /// [`DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES`] without a slot.
+    /// [`DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES`] without a slot, within
+    /// [`DEFAULT_GRPC_SLOT_FREE_BUDGET_BYTES`].
     #[must_use]
     pub const fn new(slots_per_pool: NonZeroUsize, receive_timeout: Duration) -> Self {
         Self {
             slots_per_pool,
             receive_timeout,
             slot_free_message_bytes: DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES,
+            slot_free_budget_bytes: DEFAULT_GRPC_SLOT_FREE_BUDGET_BYTES,
         }
     }
 
@@ -484,6 +509,14 @@ impl GrpcReceiveLimits {
     #[must_use]
     pub const fn with_slot_free_message_bytes(mut self, bytes: usize) -> Self {
         self.slot_free_message_bytes = bytes;
+        self
+    }
+
+    /// Lets requests received without a slot hold at most `bytes` of decode
+    /// memory across the process.
+    #[must_use]
+    pub const fn with_slot_free_budget_bytes(mut self, bytes: usize) -> Self {
+        self.slot_free_budget_bytes = bytes;
         self
     }
 
@@ -505,6 +538,12 @@ impl GrpcReceiveLimits {
     pub const fn slot_free_message_bytes(&self) -> usize {
         self.slot_free_message_bytes
     }
+
+    /// Decode memory requests received without a slot may hold at once.
+    #[must_use]
+    pub const fn slot_free_budget_bytes(&self) -> usize {
+        self.slot_free_budget_bytes
+    }
 }
 
 impl Default for GrpcReceiveLimits {
@@ -521,7 +560,10 @@ impl Default for GrpcReceiveLimits {
 /// - A unary or server-streaming call claims a slot only once the gRPC
 ///   prefix of its message declares more than the slot-free allowance
 ///   ([`GrpcReceiveLimits::slot_free_message_bytes`]), or a compressed
-///   message, whose decoded size the prefix does not give. It frees the slot
+///   message, whose decoded size the prefix does not give. Until then it
+///   charges its decode memory to a process-wide budget
+///   ([`GrpcReceiveLimits::slot_free_budget_bytes`]), and it claims a slot
+///   as soon as the budget cannot cover it. It frees the slot or its charge
 ///   once its request body ends, before the handler runs. A long-lived
 ///   response stream holds no slot. A request that has not finished arriving
 ///   within the receive timeout of its stream opening fails with
@@ -555,6 +597,7 @@ impl GrpcReceiveLimitLayer {
                 client_streams: ReceiveSlots::new(limits.slots_per_pool, ReceivePool::ClientStream),
                 receive_timeout: limits.receive_timeout,
                 slot_free_message_bytes: limits.slot_free_message_bytes,
+                slot_free_budget: SlotFreeBudget::new(limits.slot_free_budget_bytes),
                 client_address,
             },
         }
@@ -596,14 +639,25 @@ where
         let client = client_address(&request, self.pools.client_address);
         let mut request = request;
         let (slot, response_cancellation) = match pool {
-            ReceivePool::Request => (
-                SlotClaim::Deferred(DeferredClaim {
-                    slots: Arc::clone(&self.pools.requests),
-                    client,
-                    slot_free_message_bytes: self.pools.slot_free_message_bytes,
-                }),
-                None,
-            ),
+            ReceivePool::Request => {
+                let claim = if let Some(charge) =
+                    self.pools.slot_free_budget.charge(SLOT_FREE_BASE_BYTES)
+                {
+                    SlotClaim::SlotFree(SlotFreeClaim {
+                        slots: Arc::clone(&self.pools.requests),
+                        client,
+                        slot_free_message_bytes: self.pools.slot_free_message_bytes,
+                        charge,
+                        charged_message_bytes: 0,
+                    })
+                } else {
+                    let Some(slot) = admit(&self.pools.requests, pool, client) else {
+                        return Either::Left(ready(Ok(too_many_requests().into_http())));
+                    };
+                    SlotClaim::Held(slot)
+                };
+                (claim, None)
+            }
             ReceivePool::ClientStream => {
                 let Some(slot) = admit(&self.pools.client_streams, pool, client) else {
                     return Either::Left(ready(Ok(too_many_requests().into_http())));
@@ -798,6 +852,7 @@ struct ReceivePools {
     client_streams: Arc<ReceiveSlots>,
     receive_timeout: Duration,
     slot_free_message_bytes: usize,
+    slot_free_budget: Arc<SlotFreeBudget>,
     client_address: ClientAddressSource,
 }
 
@@ -866,22 +921,26 @@ struct Receiving {
 /// Whether a request holds its receive slot yet.
 enum SlotClaim {
     Held(ReceiveSlot),
-    /// A unary or server-streaming request that has not yet declared a
-    /// message that needs a slot.
-    Deferred(DeferredClaim),
+    /// A unary or server-streaming request whose decode memory the slot-free
+    /// budget covers so far.
+    SlotFree(SlotFreeClaim),
 }
 
-struct DeferredClaim {
+struct SlotFreeClaim {
     slots: Arc<ReceiveSlots>,
     client: Option<ClientFairnessKey>,
     slot_free_message_bytes: usize,
+    /// Returned to the budget when the request ends or takes a slot.
+    charge: BudgetCharge,
+    /// The declared message length already in `charge`.
+    charged_message_bytes: usize,
 }
 
 impl SlotClaim {
     const fn held(&self) -> Option<&ReceiveSlot> {
         match self {
             Self::Held(slot) => Some(slot),
-            Self::Deferred(_) => None,
+            Self::SlotFree(_) => None,
         }
     }
 }
@@ -902,17 +961,26 @@ impl Receiving {
         }
     }
 
-    /// Claims a request-pool slot once the body has declared a message larger
-    /// than the slot-free allowance. Returns `false` when the pool refuses
-    /// the request.
-    fn claim_when_declared(&mut self) -> bool {
-        let SlotClaim::Deferred(deferred) = &self.slot else {
+    /// Charges the slot-free budget for the message the body has declared,
+    /// or claims a request-pool slot instead when the message is compressed,
+    /// over the slot-free allowance, or more than the budget can cover.
+    /// Returns `false` when the pool refuses the request.
+    fn charge_declared_message(&mut self) -> bool {
+        let declared = self.boundaries.largest_declared_length();
+        let compressed = self.boundaries.declared_compressed();
+        let SlotClaim::SlotFree(free) = &mut self.slot else {
             return true;
         };
-        if self.boundaries.largest_declared_length() <= deferred.slot_free_message_bytes {
+        if !compressed
+            && declared <= free.slot_free_message_bytes
+            && free
+                .charge
+                .grow(declared.saturating_sub(free.charged_message_bytes))
+        {
+            free.charged_message_bytes = free.charged_message_bytes.max(declared);
             return true;
         }
-        match admit(&deferred.slots, ReceivePool::Request, deferred.client) {
+        match admit(&free.slots, ReceivePool::Request, free.client) {
             Some(slot) => {
                 self.slot = SlotClaim::Held(slot);
                 true
@@ -929,6 +997,13 @@ impl ReceiveBoundBody {
             cancellation.fail(&status);
         }
         status
+    }
+
+    /// Ends the request because its receive deadline passed.
+    fn time_out(&mut self) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        self.state = ReceiveState::Cancelled;
+        metrics::counter!(RECEIVE_TIMEOUTS_METRIC, "pool" => self.pool.label()).increment(1);
+        Poll::Ready(Some(Err(self.report(timeout_status(self.pool)))))
     }
 }
 
@@ -958,12 +1033,17 @@ impl http_body::Body for ReceiveBoundBody {
                 this.report(Status::cancelled("the response's stream was reset"))
             )));
         }
+        // A frame that is ready only after the deadline arrived too late,
+        // even though the timer below never had to wake the body.
+        if Instant::now() >= receiving.deadline_at {
+            return this.time_out();
+        }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 let completed = frame
                     .data_ref()
                     .map_or(0, |chunk| receiving.boundaries.completed_messages(chunk));
-                if !receiving.claim_when_declared() {
+                if !receiving.charge_declared_message() {
                     this.state = ReceiveState::Cancelled;
                     return Poll::Ready(Some(Err(this.report(too_many_requests()))));
                 }
@@ -998,10 +1078,7 @@ impl http_body::Body for ReceiveBoundBody {
                 if deadline.as_mut().poll(cx).is_pending() {
                     return Poll::Pending;
                 }
-                this.state = ReceiveState::Cancelled;
-                metrics::counter!(RECEIVE_TIMEOUTS_METRIC, "pool" => this.pool.label())
-                    .increment(1);
-                Poll::Ready(Some(Err(this.report(timeout_status(this.pool)))))
+                this.time_out()
             }
         }
     }
@@ -1026,6 +1103,9 @@ fn timeout_status(pool: ReceivePool) -> Status {
         }
     }
 }
+
+#[cfg(test)]
+mod receive_limit_tests;
 
 #[cfg(test)]
 mod tests {

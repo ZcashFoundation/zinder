@@ -16,6 +16,7 @@ pub(super) struct MessageBoundaries {
     prefix_received: usize,
     payload_remaining: usize,
     largest_declared_length: usize,
+    declared_compressed: bool,
 }
 
 impl MessageBoundaries {
@@ -41,12 +42,9 @@ impl MessageBoundaries {
                 let [compression, length @ ..] = self.prefix;
                 self.payload_remaining =
                     usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
-                let decoded_length = if compression == 0 {
-                    self.payload_remaining
-                } else {
-                    usize::MAX
-                };
-                self.largest_declared_length = self.largest_declared_length.max(decoded_length);
+                self.declared_compressed |= compression != 0;
+                self.largest_declared_length =
+                    self.largest_declared_length.max(self.payload_remaining);
                 completed = completed.saturating_add(u32::from(self.payload_remaining == 0));
             }
         }
@@ -56,10 +54,16 @@ impl MessageBoundaries {
     /// The largest message length any complete prefix so far has declared,
     /// or zero before the first prefix completes.
     ///
-    /// A compressed message counts as `usize::MAX`, because its prefix gives
-    /// only the compressed length and it may expand up to the decoding limit.
+    /// For a compressed message this is the compressed length, which does
+    /// not bound the decoded size; see [`Self::declared_compressed`].
     pub(super) const fn largest_declared_length(&self) -> usize {
         self.largest_declared_length
+    }
+
+    /// Whether any complete prefix so far has declared a compressed message,
+    /// which may expand up to the decoding limit.
+    pub(super) const fn declared_compressed(&self) -> bool {
+        self.declared_compressed
     }
 }
 
@@ -138,10 +142,14 @@ mod tests {
     }
 
     #[test]
-    fn a_compressed_message_declares_no_bound_on_its_decoded_length() {
+    fn a_compressed_message_is_flagged_apart_from_its_length() {
         let mut boundaries = MessageBoundaries::default();
+        boundaries.completed_messages(&[0, 0, 0, 0, 9]);
+        assert!(!boundaries.declared_compressed());
+        boundaries.completed_messages(&[0; 9]);
         boundaries.completed_messages(&[1, 0, 0, 0, 3]);
-        assert_eq!(boundaries.largest_declared_length(), usize::MAX);
+        assert!(boundaries.declared_compressed());
+        assert_eq!(boundaries.largest_declared_length(), 9);
     }
 
     #[test]

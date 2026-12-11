@@ -170,7 +170,7 @@ over several readers, follow
 | --- | --- | --- |
 | Every `GetBlockRange` and `GetBlockRangeNullifiers`, short or long | `compat.max_concurrent_block_range_streams`: 100 streams, then 300 waiting up to 10 seconds | A gateway at 128 can open more than 100 ranges, and the rest wait for a slot. Raise the limit when waits or `wait_timeout` refusals rise |
 | Reads Zinder forwards to the node: transaction bodies the store omits and, in light-wallet serving, transparent-address lookups | `compat.forwarded_read_max_concurrent`: 32 node calls, at most 24 for transaction bodies, 8 for UTXO and balance lookups, and 16 for history | A read past its kind's cap waits up to the profile's 8 seconds, then gets `UNAVAILABLE`. Raise the limit within the node's capacity when refusals rise |
-| All of `max_inflight_lwd` | 32 receive slots per process for requests whose message is over 16 KiB and still arriving | Gateway reads are far smaller and take no slot, so any in-flight limit fits. Only broadcasts of transactions over 16 KiB share the 32 slots |
+| All of `max_inflight_lwd` | 32 receive slots per process for requests whose message is over 16 KiB and still arriving; smaller requests share a 32 MiB decode budget instead | Gateway reads are far smaller and take no slot, and the budget covers well over 1,000 of them at once. Only broadcasts of transactions over 16 KiB share the 32 slots |
 
 The `perf::ohttp_gateway_capacity` test in `zinder-compat-lightwalletd`
 backs the table. It fills 32 and then 128 in-flight slots at once, a quarter

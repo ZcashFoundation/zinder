@@ -139,7 +139,8 @@ pub(crate) struct StageTime {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct ReceivePoolUse {
     /// Requests that took a slot of the pool. A unary or server-streaming
-    /// request whose message is 16 KiB or smaller takes none.
+    /// request whose message is 16 KiB or smaller takes none while the
+    /// server's slot-free budget covers it.
     admissions: u64,
     refusals: u64,
     evictions: u64,
