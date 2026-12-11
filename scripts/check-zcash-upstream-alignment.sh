@@ -42,7 +42,7 @@ require_single_runtime_pin Zakura \
 
 # The NU8 Regtest configuration runs the Zebra release candidate that speaks
 # the draft NU8 encoding this build decodes.
-expected_nu8_zebra_image='docker.io/zfnd/zebra:8.0.0-rc.0@sha256:b7c3137f2550e45bdfdf2e1135d8acc36b2c3f1cb34c430f74f675b809ce059d'
+expected_nu8_zebra_image='docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10'
 mapfile -t nu8_zebra_images < <(
   grep -hEo '(docker\.io/)?zfnd/zebra:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?' \
     deploy/zebra/regtest-nu8.toml | sort -u
@@ -72,8 +72,8 @@ resolved_versions() {
   ' <<<"$tree" | sort -u
 }
 
-# The parser must be the zebra-chain release Zebra 8.0.0-rc.0 uses.
-expected_zebra_chain_version='18.0.0'
+# The parser must be the zebra-chain release Zebra 8.0.0-rc.1 uses.
+expected_zebra_chain_version='19.0.0'
 mapfile -t zebra_chain_versions < <(
   resolved_versions zebra-chain "$workspace_tree"
 )
@@ -82,7 +82,7 @@ if [[
   "${zebra_chain_versions[0]:-}" != "$expected_zebra_chain_version"
 ]]; then
   echo >&2 \
-    "zebra-chain must resolve to exactly $expected_zebra_chain_version, the release Zebra 8.0.0-rc.0 uses; found: ${zebra_chain_versions[*]:-none}"
+    "zebra-chain must resolve to exactly $expected_zebra_chain_version, the release Zebra 8.0.0-rc.1 uses; found: ${zebra_chain_versions[*]:-none}"
   exit 1
 fi
 
@@ -126,7 +126,7 @@ done
 
 # `zebra-chain` does not depend on `zcash_keys`, so the testkit signer pins the
 # release that shares the stack above.
-expected_zcash_keys_version='0.18.0-pre.0'
+expected_zcash_keys_version='0.18.0-pre.1'
 mapfile -t zcash_keys_versions < <(resolved_versions zcash_keys "$workspace_tree")
 if [[
   "${#zcash_keys_versions[@]}" -ne 1 ||

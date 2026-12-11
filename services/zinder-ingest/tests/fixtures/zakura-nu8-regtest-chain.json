@@ -5,7 +5,7 @@
   "zakurad_version": "1.9.0+g606c3aff4d27",
   "common_commit": "38ce631413d609bbd5878c7c848d622db301ddf2",
   "node_features": "default node features (NU8 built in); capture helper: zakura-utils/pqnet-smoke",
-  "oracle": "Each transaction's facts come from the node's getblock verbosity 2 answer. explicit_fee_zat is the negated valueZat of the bundle type 5, variant 0 valuePoolDeltas entry of a non-coinbase version 7 transaction. zip233_amount_zat is the negated valueZat of the bundle type 6, variant 0 valuePoolDeltas entry when present. Each address_captures entry holds the node's address RPC answers for every lookup string and script address at one chain tip. utxos entries are [txid, outputIndex, satoshis, height]; script_hex is the script every unspent output of the address carries, and is empty for a post-quantum lookup string, as the node reports it.",
+  "oracle": "Each transaction's facts come from the node's getblock verbosity 2 answer, except that the 23 version 7 transactions with transparent or post-quantum inputs carry ZTxAuthTransH_v7 authdigest values verified by replaying them on Zakura v1.9.3; the raw_block_hex headers were captured from Zakura 1.9.0+g606c3aff4d27 and predate ZTxAuthTransH_v7 (so their hashBlockCommitments reflect the earlier authorizing data root, which Zinder's decoder does not validate per ADR-0006 decision 11). explicit_fee_zat is the negated valueZat of the bundle type 5, variant 0 valuePoolDeltas entry of a non-coinbase version 7 transaction. zip233_amount_zat is the negated valueZat of the bundle type 6, variant 0 valuePoolDeltas entry when present. Each address_captures entry holds the node's address RPC answers for every lookup string and script address at one chain tip. utxos entries are [txid, outputIndex, satoshis, height]; script_hex is the script every unspent output of the address carries, and is empty for a post-quantum lookup string, as the node reports it.",
   "reorgs": {
    "g1_tip_spend_reorged_out": "After invalidateblock of height 133, whose transactions spend a post-quantum coin, spend a zero-value script coin, and remove value via a ZIP 233 NSM delta. Before the invalidation and after reconsiderblock the answers equal final.",
    "g2_deep_two_pq_inputs_reorged_out": "After invalidateblock of height 124, whose transaction has two post-quantum inputs. Before the invalidation and after reconsiderblock the answers equal final."
@@ -6078,7 +6078,7 @@
     },
     {
      "txid": "a1aa1eb8ef6420033ae2e9638deb20e864f3dfb40694a94e719e12619d38bd8d",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 1200,
@@ -6149,7 +6149,7 @@
     },
     {
      "txid": "f41e06c2b7d1432df5c784f6ae0247b0a052b84afe2c9934f81179a3b47a5ce9",
-     "authdigest": "8f0dd06946849cd3bd48cf9617250412f943874817f84dcce3af5bc8ebafd372",
+     "authdigest": "e60b65ab6f8f4df611dd6623e09bec64de7ec41c3af25c547f2cc41975467f38",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 21200,
@@ -6300,7 +6300,7 @@
     },
     {
      "txid": "411f465f806e70c450c1d02a44af09212e73049cbc94e775650070f5f0d6e481",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 1200,
@@ -6371,7 +6371,7 @@
     },
     {
      "txid": "c7d3a2ede7ef63e6ebc31af0154d56f5e82d5ec2014f4cb1b033c6b0c33cbc1f",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 800,
@@ -6629,7 +6629,7 @@
     },
     {
      "txid": "e8d5d49f2e1e7ced073441324c84eb5ab55512f73dc294ab79e5bd5f697cbf33",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 800,
@@ -6659,7 +6659,7 @@
     },
     {
      "txid": "4d6636c630bad7867df0828a13c3755b8eb0144617322da95453e270c61910fa",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 800,
@@ -6689,7 +6689,7 @@
     },
     {
      "txid": "7e7b9ce2ce0ed842e0fab3fe9dd1ebeb344c67e484e2592aef8bf7268b97d1ee",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 800,
@@ -6719,7 +6719,7 @@
     },
     {
      "txid": "53b30b2eeb15d455049d48d0f8649201aaa68857e776da5f191b7eeadfc0cfa4",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 800,
@@ -6749,7 +6749,7 @@
     },
     {
      "txid": "662cc03290feadf1728f1300a3ed9685940b5f6eef0761d1aa7bf930f6462b92",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 800,
@@ -6817,7 +6817,7 @@
     },
     {
      "txid": "7d3d63a29a00ac81c0746be44affd7aa2d6cf4bca96ac4867efa9fe3acde369f",
-     "authdigest": "50088de213960f73c961f0569e5fe116372968ad5cdda3e9fd8551434fd93bbf",
+     "authdigest": "1bf7910dbe1e111dbc93bab8e63d0caa2a011e036fe5b4513d0a5e9ed9a25373",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 10000,
@@ -6882,7 +6882,7 @@
     },
     {
      "txid": "ffbdfa1ea7267b270793e72be02e8e47ff8c4dcf08bf4dae0f092491d9b03f6d",
-     "authdigest": "25a1452592aabf0b092b2bb74c9ba82bb35d2bab44c4e09bbd773df3449afd2f",
+     "authdigest": "c31fd04097025146f12dc4835df9253ebf828e47a8912395ed21d46f68675b84",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 25000,
@@ -6967,7 +6967,7 @@
     },
     {
      "txid": "8f3675ee8ebc7a03a5d4105d55de4be98044b4d69f76bd11387c7d6ac3893cd8",
-     "authdigest": "736a25e42d0a0fb7131c81b1ff6b8c5b703f753e77b014487ac2737d35cfc873",
+     "authdigest": "a502eb2ac5f0e609513ccca7e6711a47ac0c1f6402f9f8f4484283a60a1f2157",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 530000,
@@ -7034,7 +7034,7 @@
     },
     {
      "txid": "6c72784310408d76444a43639ab5b4dc3a92e87ab8e4e07a4d3a28fe8e0920c8",
-     "authdigest": "07d958f77d490d4da113bcc301c86bf0b2a05beafb69b8db3a1740de41719d2f",
+     "authdigest": "f14261fb6a1e85d6a0419d73a26f6988f8b7407f1c487f42f78784bb5ab24f57",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 270000,
@@ -7173,7 +7173,7 @@
     },
     {
      "txid": "87e4d7dd507db8b3f5906398e749ff32a98b5877215b20a534607ea8bb2e9fa8",
-     "authdigest": "7e43ee08456baf61059a5d90d99b3c2abb537a674874e839bd8a60c3593a83ba",
+     "authdigest": "9cd56b0694a032bd9dccbc6132d547e4077f07ac10a69482a6f3224a8ba43de9",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 25000,
@@ -7310,7 +7310,7 @@
     },
     {
      "txid": "2d4107a3db0389f3e3a9bd93c01a5a4f9a22fc37f5a8d66e3ab89eaef3fdd3da",
-     "authdigest": "f3a769eadf697f8a1ab822bf9a7cc7839572b17c2e7b99c3601502250c8cb370",
+     "authdigest": "7d1cd341156a39ea2cd1df52c88c98934417968ab14af9276d6d17831a1bb57d",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 275000,
@@ -7436,7 +7436,7 @@
     },
     {
      "txid": "001dae032bdbb06c861e77647b1814f37b771bb008317f80f94790bf3f214a5a",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 1200,
@@ -7469,7 +7469,7 @@
     },
     {
      "txid": "1a2d5f01a93d849cf6824872fce9e4c4bade1a3a02616d2e67659dc419d37f94",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 1200,
@@ -7502,7 +7502,7 @@
     },
     {
      "txid": "e0cdf035c2116c6cda2ea5ad61aa48bc20c696001b37853313c2a294de8908d2",
-     "authdigest": "006a274d0601cff9a722406f44b1bda6c47e651408b13667ee38a063c63e7c72",
+     "authdigest": "1dd931719c13a4bf5bef65bb412be94dd53359b086d5937b43c1afbc9c4da61a",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 1200,
@@ -7573,7 +7573,7 @@
     },
     {
      "txid": "7181002191c3ac54f4f98ac088cb2609db1fe31d224d916ddfa773c5373a50ed",
-     "authdigest": "d5fe97e75d886a8b47da4996dd782554563d28cba773857db0951111d367fd1e",
+     "authdigest": "1b551f73a41f4790abf758616288f2249d18a46d2bcdf3f3229f6a9255721100",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 42400,
@@ -7598,7 +7598,7 @@
     },
     {
      "txid": "2506ecfdf7466567daa508f1521b1827c831d043c312601ed2edb1377b6de334",
-     "authdigest": "2bfc8550938c02548976163cf472e56801535f7f28fde08d6da5faa421f8e3fb",
+     "authdigest": "78128718efac75ae7c5da9958152b47fef8ef5c35f10489a72aeffe1473391bf",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 419200,
@@ -7661,7 +7661,7 @@
     },
     {
      "txid": "b15bf74558176c3bd3f4f0d13a30f4f99aac82f5b6d3e594f06fb21de83dc675",
-     "authdigest": "2e0db5ffa1a9a05a9be78c6ee632ccde4de304b2ed6305cfce509967008ae1e2",
+     "authdigest": "b35c13d75549178b0bbb4424d83bf74eaff30349ed3c3fe50d660da7f28d0443",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 265000,
@@ -7688,7 +7688,7 @@
     },
     {
      "txid": "bb142fa373c24afe335ae52f18dbbdde672b837407babb00542691d80dc31fbc",
-     "authdigest": "3cb91de56692bb59307c931c393446ed2b49783beb9ea283b99a751d4c0787df",
+     "authdigest": "c2865be5beba0a23c544141e35543e8c61eaf9549dd93b59b9b44f6a7fd891ce",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 15000,
@@ -7725,7 +7725,7 @@
     },
     {
      "txid": "530c256fcf055b1929aaac0284b3cc4eeab99c7d6ea655e3b8f59d309f2e2e6f",
-     "authdigest": "766ee32386ca0bc2328254e0801b3145301fb8cb2d9fc7504661124c1065a53b",
+     "authdigest": "e3f212a79d8d49bebd0acdcc775e1f411b700118b926e9fbee495fa1b913a623",
      "version": 7,
      "is_coinbase": false,
      "explicit_fee_zat": 10000,
