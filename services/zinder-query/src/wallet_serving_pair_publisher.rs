@@ -673,26 +673,51 @@ impl crate::LightWalletNodeQuery {
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut outage = None;
+            let mut verified = false;
             // Verification and observation use the readiness-probe slot, so
             // forwarded calls holding every shared slot cannot fail readiness.
             let probe_node = self.readiness_probe_node();
-            loop {
-                let probe = async {
-                    let node = self.verify_current(&probe_node).await?;
-                    probe_wallet_node_readiness(node).await
-                };
-                let observation = tokio::select! {
-                    () = cancel.cancelled() => break,
-                    observation = probe => observation.map_err(|error| NodeFailure::from(&error)),
-                };
-                let verified = observation.is_ok();
-                publish_wallet_node_observation(&readiness, observation, &mut outage);
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    () = self.refresh_identity_until(verified, tokio::time::sleep(interval)) => {}
+            let probes = async {
+                loop {
+                    let probe = async {
+                        let node = self.verify_current(&probe_node).await?;
+                        probe_wallet_node_readiness(node)
+                            .await
+                            .map_err(crate::light_wallet::CurrentVerificationError::Node)
+                    };
+                    let observation = tokio::select! {
+                        () = cancel.cancelled() => break,
+                        observation = probe => observation,
+                    };
+                    // A served view that changed during every verification says
+                    // nothing about the node, so readiness keeps its last cause.
+                    if let Some(observation) = node_observation(observation) {
+                        verified = observation.is_ok();
+                        publish_wallet_node_observation(&readiness, observation, &mut outage);
+                    }
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = self.refresh_identity_until(verified, tokio::time::sleep(interval)) => {}
+                    }
                 }
+            };
+            tokio::select! {
+                () = probes => {}
+                never = self.keep_schedule_fresh(&probe_node) => match never {},
             }
         })
+    }
+}
+
+fn node_observation(
+    observation: Result<UpstreamHealthSnapshot, crate::light_wallet::CurrentVerificationError>,
+) -> Option<Result<UpstreamHealthSnapshot, NodeFailure>> {
+    match observation {
+        Ok(snapshot) => Some(Ok(snapshot)),
+        Err(crate::light_wallet::CurrentVerificationError::Node(error)) => {
+            Some(Err(NodeFailure::from(&error)))
+        }
+        Err(crate::light_wallet::CurrentVerificationError::ServedViewChanging { .. }) => None,
     }
 }
 

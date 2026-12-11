@@ -1,7 +1,6 @@
 //! Transaction broadcast through the ordered node list, with every endpoint
 //! verified on first contact.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
@@ -1116,7 +1115,7 @@ impl EndpointVerification {
 /// is repeated whenever either the revision or the upgrade active at the
 /// height after the tip changes. That height is the one a broadcast
 /// transaction targets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct VerificationBasis {
     schedule_revision: Option<u64>,
     broadcast_branch: ConsensusBranchId,
@@ -1271,12 +1270,14 @@ impl VerificationRefusal {
                 SourceError::NodeCapabilityMissing { capability }
             }
             Self::ScheduleMismatch => SourceError::SourceProtocolMismatch {
-                reason: "node network-upgrade activations differ from the writer-admitted \
-                         schedule at or below the height the request depends on",
+                reason: SCHEDULE_MISMATCH,
             },
         }
     }
 }
+
+const SCHEDULE_MISMATCH: &str = "node network-upgrade activations differ from the writer-admitted \
+                                 schedule at or below the height the request depends on";
 
 /// What a passed verification established about an endpoint.
 struct PassedVerification {
@@ -1344,7 +1345,7 @@ async fn probe_node_schedule(
     })
 }
 
-async fn verify_served_tip(
+pub(crate) async fn verify_served_tip(
     source: &impl BroadcastNodeProbe,
     target: &VerificationTarget,
 ) -> Result<(), SourceError> {
@@ -1357,53 +1358,98 @@ async fn verify_served_tip(
 
 fn served_tip_mismatch() -> SourceError {
     SourceError::SourceProtocolMismatch {
-        reason: "node best chain holds another block at the served tip height",
+        reason: SERVED_TIP_MISMATCH,
     }
 }
+
+const SERVED_TIP_MISMATCH: &str = "node best chain holds another block at the served tip height";
+
+/// Returns whether `error` is a node verification refusing a served view: the
+/// node's best chain holds another block at its tip, or the node's activation
+/// table disagrees with its schedule.
+///
+/// Such a refusal can come from the view changing during verification, so a
+/// caller that sees the served view change may verify against the new view.
+/// Any other error describes the node itself.
+pub(crate) fn disagrees_with_served_view(error: &SourceError) -> bool {
+    matches!(
+        error,
+        SourceError::SourceProtocolMismatch { reason }
+            if *reason == SERVED_TIP_MISMATCH || *reason == SCHEDULE_MISMATCH
+    )
+}
+
+/// How old a kept schedule check may grow before
+/// [`LightWalletNodeVerification::keep_schedule_fresh`] checks the node again,
+/// so requests find a live check while the next one runs.
+const SCHEDULE_REFRESH_AFTER: Duration = Duration::from_secs(30);
+
+/// The last conclusive schedule check of the node, against one basis.
+struct ScheduleCheck {
+    basis: VerificationBasis,
+    evidence: ScheduleEvidence,
+    /// When the node calls that produced `evidence` started, so the check
+    /// never outlives [`STALE_VERIFICATION_GRACE`] counted from the node's
+    /// earliest possible answer.
+    started_at: Instant,
+}
+
+enum ScheduleEvidence {
+    /// The node lists `sendrawtransaction`. Its table is kept whatever it
+    /// agrees with, so a caller that needs agreement only through the served
+    /// tip reuses it.
+    Listed(NetworkUpgradeActivations),
+    Refused(VerificationRefusal),
+}
+
+impl ScheduleCheck {
+    fn is_live(&self) -> bool {
+        self.started_at.elapsed() < STALE_VERIFICATION_GRACE
+    }
+
+    fn answers(&self, basis: VerificationBasis) -> bool {
+        self.basis == basis && self.is_live()
+    }
+
+    fn answer(&self, target: &VerificationTarget) -> Result<(), SourceError> {
+        match &self.evidence {
+            ScheduleEvidence::Listed(node_activations) if target.agrees_with(node_activations) => {
+                Ok(())
+            }
+            ScheduleEvidence::Listed(_) => Err(VerificationRefusal::ScheduleMismatch.error()),
+            ScheduleEvidence::Refused(refusal) => Err(refusal.error()),
+        }
+    }
+}
+
+/// A schedule check's outcome: the conclusive check it kept, or the node's
+/// error when it was inconclusive.
+type ScheduleRefresh = Result<Arc<ScheduleCheck>, Arc<SourceError>>;
 
 /// Verification of the one node a light-wallet reader forwards reads to.
 ///
 /// The schedule check confirms that the node lists `sendrawtransaction` and
 /// that its activation table agrees with the writer-admitted schedule as far
-/// as the caller's [`ScheduleAgreement`] requires. The node's table is kept
-/// for [`STALE_VERIFICATION_GRACE`] against the same basis once the node
-/// lists the method, and each caller compares it through its own height, so
-/// a table that disagrees only one above the served tip refuses broadcasts
-/// and still serves reads of the served chain. Concurrent callers share one
-/// check. An inconclusive repeat, such as an unreachable, rate-limited, or
-/// lagging node, fails the callers that waited on it but never discards the
-/// earlier pass or forces later callers into a full verification of their
-/// own.
+/// as the caller's [`ScheduleAgreement`] requires. A passing answer is reused against its basis for
+/// [`STALE_VERIFICATION_GRACE`] counted from when its node calls started,
+/// and each caller compares a kept table through its own height, so a table
+/// that disagrees only one above the served tip refuses broadcasts and still
+/// serves reads of the served chain. Concurrent callers share one check and
+/// its outcome, including the node's error when it is inconclusive. An
+/// inconclusive check, such as an unreachable, rate-limited, or lagging node,
+/// never discards the kept answer, and callers read the kept answer without
+/// waiting while a check runs. [`Self::keep_schedule_fresh`] checks again
+/// once the kept answer is [`SCHEDULE_REFRESH_AFTER`] old, so requests rarely
+/// wait on the node for it.
 ///
 /// The served-tip check confirms that the node's best chain holds a block.
 /// Concurrent callers checking the same block share one `getblockhash` call,
 /// and no answer is reused once that call returns.
 #[derive(Default)]
 pub(crate) struct LightWalletNodeVerification {
-    schedule: Mutex<LightWalletNodeVerificationSchedule>,
-    failed_attempts: AtomicU64,
+    schedule: Arc<arc_swap::ArcSwapOption<ScheduleCheck>>,
+    schedule_checks: SharedFlights<VerificationBasis, ScheduleRefresh>,
     tip_checks: TipChecks,
-}
-
-#[derive(Default)]
-enum LightWalletNodeVerificationSchedule {
-    #[default]
-    Unverified,
-    Refused(VerificationBasis, VerificationRefusal),
-    Verified(VerificationBasis, NetworkUpgradeActivations, Instant),
-}
-
-impl LightWalletNodeVerificationSchedule {
-    fn verifies(
-        &self,
-        basis: VerificationBasis,
-        admitted: &NetworkUpgradeActivations,
-        height: BlockHeight,
-    ) -> bool {
-        matches!(self, Self::Verified(verified_basis, activations, checked)
-            if *verified_basis == basis && checked.elapsed() < STALE_VERIFICATION_GRACE
-                && activations.preserves_through(admitted, height))
-    }
 }
 
 impl LightWalletNodeVerification {
@@ -1414,92 +1460,144 @@ impl LightWalletNodeVerification {
         let height = broadcast_height(reader.event_fence());
         let basis =
             VerificationBasis::new(Some(admitted.revision()), admitted.activations(), height);
-        self.schedule
-            .try_lock()
-            .is_ok_and(|schedule| schedule.verifies(basis, admitted.activations(), height))
+        self.schedule.load().as_ref().is_some_and(|check| {
+            check.answers(basis)
+                && matches!(&check.evidence, ScheduleEvidence::Listed(node_activations)
+                    if node_activations.preserves_through(admitted.activations(), height))
+        })
     }
 
     /// Verifies the node's capabilities and activation table against
-    /// `target`, reusing a pass against the same basis for up to
+    /// `target`, reusing a conclusive check against the same basis for up to
     /// [`STALE_VERIFICATION_GRACE`].
-    pub(crate) async fn verify_schedule_and_capabilities(
+    pub(crate) async fn verify_schedule_and_capabilities<Source>(
         &self,
-        source: &impl BroadcastNodeProbe,
+        source: &Source,
         target: &VerificationTarget,
-    ) -> Result<(), SourceError> {
-        // Callers already waiting on a failed attempt share its outcome. A caller
-        // arriving after it can retry even while earlier waiters are draining.
-        let observed_failures = self.failed_attempts.load(Ordering::Acquire);
-        let mut schedule = self.schedule.lock().await;
-        if schedule.verifies(
-            target.basis,
-            &target.admitted_activations,
-            target.agreement_height,
-        ) {
-            drop(schedule);
+    ) -> Result<(), SourceError>
+    where
+        Source: BroadcastNodeProbe + Clone,
+    {
+        if self
+            .kept_schedule(target.basis)
+            .is_some_and(|check| check.answer(target).is_ok())
+        {
             return Ok(());
         }
+        match self.check_schedule(source, target.basis).await {
+            Ok(check) => check.answer(target),
+            Err(error) => Err(crate::forwarded_read::owned_source_error(error)),
+        }
+    }
 
-        if self.failed_attempts.load(Ordering::Relaxed) != observed_failures {
-            let shared = match &*schedule {
-                LightWalletNodeVerificationSchedule::Refused(basis, refusal)
-                    if *basis == target.basis =>
-                {
-                    refusal.error()
-                }
-                LightWalletNodeVerificationSchedule::Verified(basis, node_activations, _)
-                    if *basis == target.basis && !target.agrees_with(node_activations) =>
-                {
-                    VerificationRefusal::ScheduleMismatch.error()
-                }
-                LightWalletNodeVerificationSchedule::Unverified
-                | LightWalletNodeVerificationSchedule::Refused(..)
-                | LightWalletNodeVerificationSchedule::Verified(..) => {
-                    SourceError::NodeUnavailable {
-                        reason: "concurrent verification did not confirm the served schedule"
-                            .to_owned(),
+    fn kept_schedule(&self, basis: VerificationBasis) -> Option<Arc<ScheduleCheck>> {
+        self.schedule
+            .load_full()
+            .filter(|check| check.answers(basis))
+    }
+
+    /// Reads the node's capabilities and activation table against `basis`,
+    /// sharing the calls with concurrent callers checking the same basis, and
+    /// keeps a conclusive answer.
+    async fn check_schedule<Source>(
+        &self,
+        source: &Source,
+        basis: VerificationBasis,
+    ) -> ScheduleRefresh
+    where
+        Source: BroadcastNodeProbe + Clone,
+    {
+        // Readiness probes wait on this check, so it goes through the node's
+        // verification view, never behind forwarded calls that hold its
+        // shared call slots.
+        let view = source.verification_view().unwrap_or_else(|| source.clone());
+        let kept = Arc::clone(&self.schedule);
+        self.schedule_checks
+            .run(basis, move || async move {
+                let started_at = Instant::now();
+                let evidence = match probe_node_schedule(&view).await {
+                    Ok(passed) => ScheduleEvidence::Listed(passed.node_activations),
+                    Err(VerificationFailure::Refused(refusal)) => {
+                        ScheduleEvidence::Refused(refusal)
                     }
+                    Err(VerificationFailure::Inconclusive(error)) => return Err(Arc::new(error)),
+                };
+                let check = Arc::new(ScheduleCheck {
+                    basis,
+                    evidence,
+                    started_at,
+                });
+                kept.store(Some(Arc::clone(&check)));
+                Ok(check)
+            })
+            .await
+    }
+
+    /// Checks the node's schedule again whenever the kept answer for the
+    /// basis `capture` returns is [`SCHEDULE_REFRESH_AFTER`] old, through
+    /// `source`'s verification view. It never returns.
+    ///
+    /// After an inconclusive check it retries after
+    /// [`STALE_VERIFICATION_RETRY`], doubling the delay each time, only while
+    /// the kept answer is live. Once no live answer is kept, the next caller
+    /// checks the node on demand.
+    pub(crate) async fn keep_schedule_fresh<Source>(
+        &self,
+        source: &Source,
+        capture: impl Fn() -> Option<VerificationTarget>,
+    ) -> std::convert::Infallible
+    where
+        Source: BroadcastNodeProbe + Clone,
+    {
+        let mut retry = None;
+        loop {
+            tokio::time::sleep_until(self.next_schedule_refresh(retry)).await;
+            let Some((basis, kept)) = capture().and_then(|target| {
+                self.kept_schedule(target.basis)
+                    .map(|kept| (target.basis, kept))
+            }) else {
+                retry = None;
+                tokio::time::sleep(SCHEDULE_REFRESH_AFTER).await;
+                continue;
+            };
+            if kept.started_at.elapsed() < SCHEDULE_REFRESH_AFTER {
+                retry = None;
+                continue;
+            }
+            retry = match self.check_schedule(source, basis).await {
+                Ok(_) => None,
+                Err(error) => {
+                    let failures = retry.map_or(1, |(failures, _)| failures + 1);
+                    tracing::debug!(
+                        target: "zinder::wallet_serving",
+                        event = "node_schedule_refresh_inconclusive",
+                        failures,
+                        failure_class = error.upstream_classification().label(),
+                        error = %error,
+                        "a background check of the node's upgrade schedule was inconclusive; the kept check still answers until it expires"
+                    );
+                    Some((failures, Instant::now()))
                 }
             };
-            drop(schedule);
-            return Err(shared);
         }
+    }
 
-        // The schedule lock is held across these calls and readiness probes
-        // wait on it, so they go through the node's verification view, never
-        // behind forwarded calls that hold its shared call slots.
-        let view = source.verification_view();
-        let outcome = match probe_node_schedule(view.as_ref().unwrap_or(source)).await {
-            Ok(evidence) => {
-                let agrees = target.agrees_with(&evidence.node_activations);
-                // The table is kept whatever it agrees with, so a caller
-                // that needs agreement only through the served tip reuses it.
-                *schedule = LightWalletNodeVerificationSchedule::Verified(
-                    target.basis,
-                    evidence.node_activations,
-                    Instant::now(),
-                );
-                if agrees {
-                    Ok(())
-                } else {
-                    self.failed_attempts.fetch_add(1, Ordering::Release);
-                    Err(VerificationRefusal::ScheduleMismatch.error())
-                }
-            }
-            Err(failure) => {
-                self.failed_attempts.fetch_add(1, Ordering::Release);
-                match failure {
-                    VerificationFailure::Refused(refusal) => {
-                        *schedule =
-                            LightWalletNodeVerificationSchedule::Refused(target.basis, refusal);
-                        Err(refusal.error())
-                    }
-                    VerificationFailure::Inconclusive(error) => Err(error),
-                }
-            }
+    /// Returns when [`Self::keep_schedule_fresh`] next looks at the kept
+    /// answer, given the inconclusive checks since it last refreshed it.
+    fn next_schedule_refresh(&self, retry: Option<(u32, Instant)>) -> Instant {
+        let now = Instant::now();
+        let Some(kept) = self.schedule.load_full().filter(|check| check.is_live()) else {
+            return now + SCHEDULE_REFRESH_AFTER;
         };
-        drop(schedule);
-        outcome
+        let due = kept.started_at + SCHEDULE_REFRESH_AFTER;
+        let expires = kept.started_at + STALE_VERIFICATION_GRACE;
+        let Some((failures, last)) = retry else {
+            return due;
+        };
+        let backoff = STALE_VERIFICATION_RETRY
+            .saturating_mul(1_u32 << failures.saturating_sub(1).min(8))
+            .min(STALE_VERIFICATION_GRACE);
+        (last + backoff).max(due).min(expires)
     }
 
     /// Verifies the schedule as [`Self::verify_schedule_and_capabilities`]
@@ -1516,19 +1614,6 @@ impl LightWalletNodeVerification {
         self.verify_schedule_and_capabilities(source, target)
             .await?;
         self.verify_served_tip(source, target).await
-    }
-
-    /// Verifies the schedule as [`Self::verify`] does, then checks the served
-    /// tip through `source` alone, without joining a check another caller
-    /// started.
-    pub(crate) async fn verify_with_own_tip_check(
-        &self,
-        source: &impl BroadcastNodeProbe,
-        target: &VerificationTarget,
-    ) -> Result<(), SourceError> {
-        self.verify_schedule_and_capabilities(source, target)
-            .await?;
-        verify_served_tip(source, target).await
     }
 
     /// Verifies that the node's best chain holds the served tip of `target`,
@@ -1619,19 +1704,97 @@ impl TipCheckError {
     }
 }
 
-type TipCheck = futures_util::future::BoxFuture<'static, Result<bool, TipCheckError>>;
+type Flight<Output> = futures_util::future::BoxFuture<'static, Output>;
 
-/// Running checks by key, each with the number that tells it apart from a
-/// later check of the same key, and the next such number.
-type RunningTipChecks = (
-    std::collections::HashMap<TipCheckKey, (u64, futures_util::future::WeakShared<TipCheck>)>,
+/// Running calls by key, each with the number that tells it apart from a
+/// later call of the same key, and the next such number.
+type RunningFlights<Key, Output> = (
+    std::collections::HashMap<Key, (u64, futures_util::future::WeakShared<Flight<Output>>)>,
     u64,
 );
+
+/// Node calls in progress by key. Concurrent callers asking for the same key
+/// share one call and its outcome, and no outcome is kept once the call
+/// returns.
+struct SharedFlights<Key, Output> {
+    running: Arc<parking_lot::Mutex<RunningFlights<Key, Output>>>,
+}
+
+impl<Key, Output> Default for SharedFlights<Key, Output> {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(parking_lot::Mutex::new((
+                std::collections::HashMap::new(),
+                0,
+            ))),
+        }
+    }
+}
+
+impl<Key, Output> SharedFlights<Key, Output>
+where
+    Key: Copy + Eq + std::hash::Hash + Send + 'static,
+    Output: Clone + Send + Sync + 'static,
+{
+    async fn run<Call, Started>(&self, key: Key, start: Call) -> Output
+    where
+        Call: FnOnce() -> Started,
+        Started: Future<Output = Output> + Send + 'static,
+    {
+        use futures_util::FutureExt as _;
+
+        let flight = {
+            let mut running = self.running.lock();
+            let joined = running.0.get(&key).and_then(|(_, weak)| weak.upgrade());
+            let flight = joined.unwrap_or_else(|| {
+                let number = running.1;
+                running.1 += 1;
+                let registry = Arc::clone(&self.running);
+                let started = start();
+                let flight = async move {
+                    let outcome = started.await;
+                    // Leave the running set before answering, so a caller
+                    // arriving after this answer makes its own call.
+                    let mut running = registry.lock();
+                    if running
+                        .0
+                        .get(&key)
+                        .is_some_and(|(current, _)| *current == number)
+                    {
+                        running.0.remove(&key);
+                    }
+                    drop(running);
+                    outcome
+                }
+                .boxed()
+                .shared();
+                running.0.retain(|_, (_, weak)| weak.upgrade().is_some());
+                if let Some(weak) = flight.downgrade() {
+                    running.0.insert(key, (number, weak));
+                }
+                flight
+            });
+            drop(running);
+            flight
+        };
+        flight.await
+    }
+
+    #[cfg(test)]
+    fn running(&self) -> usize {
+        self.running
+            .lock()
+            .0
+            .values()
+            .filter(|(_, weak)| weak.upgrade().is_some())
+            .count()
+    }
+}
 
 /// Served-tip checks in progress, by key.
 #[derive(Default)]
 struct TipChecks {
-    running: Arc<parking_lot::Mutex<RunningTipChecks>>,
+    flights: SharedFlights<TipCheckKey, Result<bool, TipCheckError>>,
 }
 
 impl TipChecks {
@@ -1644,14 +1807,15 @@ impl TipChecks {
         Source: BroadcastNodeProbe + Clone,
     {
         let source = source.clone();
-        self.run(TipCheckKey::Unadmitted(block), move || async move {
-            source
-                .holds_block(block)
-                .await
-                .map_err(|error| TipCheckError::Node(Arc::new(error)))
-        })
-        .await
-        .map_err(TipCheckError::into_source_error)
+        self.flights
+            .run(TipCheckKey::Unadmitted(block), move || async move {
+                source
+                    .holds_block(block)
+                    .await
+                    .map_err(|error| TipCheckError::Node(Arc::new(error)))
+            })
+            .await
+            .map_err(TipCheckError::into_source_error)
     }
 
     async fn holds_block_admitted<Source>(
@@ -1667,73 +1831,21 @@ impl TipChecks {
         let limit = check.limit.clone();
         let kind = check.kind;
         let deadline = check.deadline;
-        self.run(TipCheckKey::Admitted(block, kind), move || async move {
-            limit
-                .node_call(kind, deadline, source.holds_block(block))
-                .await
-                .map_err(TipCheckError::Refused)?
-                .map_err(|error| TipCheckError::Node(Arc::new(error)))
-        })
-        .await
-        .map_err(TipCheckError::into_query_error)
-    }
-
-    async fn run<Check, Started>(
-        &self,
-        key: TipCheckKey,
-        start: Check,
-    ) -> Result<bool, TipCheckError>
-    where
-        Check: FnOnce() -> Started,
-        Started: Future<Output = Result<bool, TipCheckError>> + Send + 'static,
-    {
-        use futures_util::FutureExt as _;
-
-        let check = {
-            let mut running = self.running.lock();
-            let joined = running.0.get(&key).and_then(|(_, weak)| weak.upgrade());
-            let check = joined.unwrap_or_else(|| {
-                let flight = running.1;
-                running.1 += 1;
-                let registry = Arc::clone(&self.running);
-                let started = start();
-                let check = async move {
-                    let held = started.await;
-                    // Leave the running set before answering, so a caller
-                    // arriving after this answer makes its own call.
-                    let mut running = registry.lock();
-                    if running
-                        .0
-                        .get(&key)
-                        .is_some_and(|(current, _)| *current == flight)
-                    {
-                        running.0.remove(&key);
-                    }
-                    drop(running);
-                    held
-                }
-                .boxed()
-                .shared();
-                running.0.retain(|_, (_, weak)| weak.upgrade().is_some());
-                if let Some(weak) = check.downgrade() {
-                    running.0.insert(key, (flight, weak));
-                }
-                check
-            });
-            drop(running);
-            check
-        };
-        check.await
+        self.flights
+            .run(TipCheckKey::Admitted(block, kind), move || async move {
+                limit
+                    .node_call(kind, deadline, source.holds_block(block))
+                    .await
+                    .map_err(TipCheckError::Refused)?
+                    .map_err(|error| TipCheckError::Node(Arc::new(error)))
+            })
+            .await
+            .map_err(TipCheckError::into_query_error)
     }
 
     #[cfg(test)]
     fn running(&self) -> usize {
-        self.running
-            .lock()
-            .0
-            .values()
-            .filter(|(_, weak)| weak.upgrade().is_some())
-            .count()
+        self.flights.running()
     }
 }
 

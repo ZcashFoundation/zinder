@@ -718,6 +718,7 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::NodeUnavailable
         | ErrorReason::NodeRateLimited
         | ErrorReason::ServedTipMismatch
+        | ErrorReason::ServedViewChanged
         | ErrorReason::StorageUnavailable
         | ErrorReason::UnsupportedWalletEncoding
         | ErrorReason::NoVisibleChainEpoch
@@ -1071,6 +1072,28 @@ mod tests {
         let error = IndexerError::from_status(status);
 
         assert_eq!(error.reason(), Some(ErrorReason::ServedTipMismatch));
+        assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
+    }
+
+    #[test]
+    fn served_view_changed_refusal_is_retried_after_its_pushback() {
+        let mut status = tonic::Status::with_error_details(
+            Code::Unavailable,
+            "the served chain view changed while the node was verified; the transaction was not sent",
+            ErrorDetails::with_error_info(
+                ErrorReason::ServedViewChanged.as_str(),
+                ZINDER_ERROR_DOMAIN,
+                [],
+            ),
+        );
+        status.metadata_mut().insert(
+            "grpc-retry-pushback-ms",
+            tonic::metadata::MetadataValue::from(250),
+        );
+
+        let error = IndexerError::from_status(status);
+
+        assert_eq!(error.reason(), Some(ErrorReason::ServedViewChanged));
         assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
     }
 

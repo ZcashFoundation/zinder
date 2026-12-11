@@ -71,7 +71,7 @@ impl ReasonPolicy {
 #[cfg(feature = "grpc")]
 #[must_use]
 pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
-    use RetryDisposition::{NonRetryable, RetryAfterBackoff};
+    use RetryDisposition::{NonRetryable, RetryAfterBackoff, Retryable};
 
     match reason {
         ErrorReason::Unspecified => ReasonPolicy::new(Code::Internal, NonRetryable),
@@ -138,6 +138,8 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         | ErrorReason::TransactionBodyUnavailable => {
             ReasonPolicy::new(Code::Unavailable, RetryAfterBackoff)
         }
+
+        ErrorReason::ServedViewChanged => ReasonPolicy::new(Code::Unavailable, Retryable),
 
         ErrorReason::EntropyUnavailable | ErrorReason::ExplorerInternal => {
             ReasonPolicy::new(Code::Internal, NonRetryable)

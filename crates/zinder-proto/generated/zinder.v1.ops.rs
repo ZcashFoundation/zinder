@@ -683,6 +683,12 @@ pub enum ErrorReason {
     /// transaction bodies that only pruned validators back, a pruned body stays
     /// unavailable.
     TransactionBodyUnavailable = 61,
+    /// UNAVAILABLE family.
+    /// The server's served chain view kept changing while it verified its node
+    /// before a transaction broadcast, so it refused the broadcast before
+    /// submitting the transaction. Resending it after the grpc-retry-pushback-ms
+    /// delay is safe.
+    ServedViewChanged = 62,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -753,6 +759,7 @@ impl ErrorReason {
             Self::ServedTipMismatch => "SERVED_TIP_MISMATCH",
             Self::BlockRangeAdmissionRefused => "BLOCK_RANGE_ADMISSION_REFUSED",
             Self::TransactionBodyUnavailable => "TRANSACTION_BODY_UNAVAILABLE",
+            Self::ServedViewChanged => "SERVED_VIEW_CHANGED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -828,6 +835,7 @@ impl ErrorReason {
             "SERVED_TIP_MISMATCH" => Some(Self::ServedTipMismatch),
             "BLOCK_RANGE_ADMISSION_REFUSED" => Some(Self::BlockRangeAdmissionRefused),
             "TRANSACTION_BODY_UNAVAILABLE" => Some(Self::TransactionBodyUnavailable),
+            "SERVED_VIEW_CHANGED" => Some(Self::ServedViewChanged),
             _ => None,
         }
     }

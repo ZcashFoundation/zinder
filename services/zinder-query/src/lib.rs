@@ -766,6 +766,7 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         Some(QueryError::UnsupportedWalletEncoding { .. }) => "unsupported_wallet_encoding",
         Some(QueryError::BroadcastTransactionTooLarge { .. }) => "broadcast_transaction_too_large",
         Some(QueryError::BroadcastBudgetExhausted { .. }) => "broadcast_budget_exhausted",
+        Some(QueryError::ServedViewChanged) => "served_view_changed",
         Some(QueryError::EndpointCapabilityUnavailable { .. }) => "endpoint_capability_unavailable",
         Some(QueryError::TreeStateReplayLimitReached { .. }) => "tree_state_replay_limit_reached",
         Some(QueryError::CompactBlockStreamLimitReached { .. }) => {
@@ -1334,6 +1335,17 @@ pub enum QueryError {
         maximum: usize,
     },
 
+    /// The served chain view kept changing while the query verified its node
+    /// before a broadcast, so it refused before sending the transaction.
+    ///
+    /// This call submitted nothing, so resending is safe. It travels
+    /// as `SERVED_VIEW_CHANGED` with a fixed retry pushback, never as a node
+    /// failure.
+    #[error(
+        "the served chain view changed while the node was verified; the transaction was not sent, retry shortly"
+    )]
+    ServedViewChanged,
+
     /// The process is already broadcasting its budget of transaction bytes.
     #[error(
         "broadcast budget exhausted: this server already broadcasts {budget_bytes} bytes of transactions at once; retry with backoff"
@@ -1525,6 +1537,7 @@ impl zinder_proto::BoundaryError for QueryError {
             Self::UnsupportedShieldedProtocol { .. } => ErrorReason::UnsupportedShieldedProtocol,
             Self::BroadcastTransactionTooLarge { .. } => ErrorReason::BroadcastTransactionTooLarge,
             Self::BroadcastBudgetExhausted { .. } => ErrorReason::BroadcastBudgetExhausted,
+            Self::ServedViewChanged => ErrorReason::ServedViewChanged,
             Self::EndpointCapabilityUnavailable { .. } => {
                 ErrorReason::EndpointCapabilityUnavailable
             }
@@ -1682,6 +1695,7 @@ mod error_reason_tests {
             QueryError::BroadcastBudgetExhausted {
                 budget_bytes: crate::BROADCAST_BYTE_BUDGET,
             },
+            QueryError::ServedViewChanged,
             QueryError::EndpointCapabilityUnavailable {
                 capability: "probe",
             },
@@ -1899,6 +1913,30 @@ mod error_reason_tests {
             .to_str()?
             .parse::<i32>()?;
         assert!((500..=1500).contains(&delay_ms));
+        Ok(())
+    }
+
+    #[test]
+    fn served_view_change_is_its_own_unavailable_reason_with_a_fixed_pushback() -> eyre::Result<()>
+    {
+        let error = QueryError::ServedViewChanged;
+        assert_eq!(error.error_reason(), ErrorReason::ServedViewChanged);
+        assert_eq!(query_error_class(Some(&error)), "served_view_changed");
+        let status = crate::status_from_query_error(&error);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            tonic_types::StatusExt::get_details_error_info(&status)
+                .map(|error_info| error_info.reason),
+            Some("SERVED_VIEW_CHANGED".to_owned())
+        );
+        let pushback = status.metadata().get_all("grpc-retry-pushback-ms");
+        assert_eq!(
+            pushback
+                .iter()
+                .map(|value| value.to_str().map(str::to_owned))
+                .collect::<Result<Vec<_>, _>>()?,
+            ["250"]
+        );
         Ok(())
     }
 }

@@ -18,6 +18,14 @@ enum TipAnswer {
     RateLimited,
 }
 
+/// How the double answers `rpc.discover` and `getblockchaininfo`.
+#[derive(Clone, Copy, Debug)]
+enum ScheduleAnswer {
+    Lists,
+    LacksBroadcast,
+    Unavailable,
+}
+
 #[derive(Default)]
 struct Calls {
     capability_probes: usize,
@@ -30,9 +38,12 @@ struct Calls {
 struct CountingNode {
     activations: NetworkUpgradeActivations,
     tip: Arc<parking_lot::Mutex<TipAnswer>>,
+    schedule: Arc<parking_lot::Mutex<ScheduleAnswer>>,
     calls: Arc<parking_lot::Mutex<Calls>>,
     /// When set, tip checks wait for a notification before answering.
     tip_gate: Option<Arc<Notify>>,
+    /// When set, capability probes wait for a notification before answering.
+    schedule_gate: Option<Arc<Notify>>,
 }
 
 impl CountingNode {
@@ -40,13 +51,19 @@ impl CountingNode {
         Self {
             activations,
             tip: Arc::new(parking_lot::Mutex::new(TipAnswer::Holds)),
+            schedule: Arc::new(parking_lot::Mutex::new(ScheduleAnswer::Lists)),
             calls: Arc::default(),
             tip_gate: None,
+            schedule_gate: None,
         }
     }
 
     fn answer_tip(&self, answer: TipAnswer) {
         *self.tip.lock() = answer;
+    }
+
+    fn answer_schedule(&self, answer: ScheduleAnswer) {
+        *self.schedule.lock() = answer;
     }
 
     fn counts(&self) -> (usize, usize, usize) {
@@ -63,11 +80,23 @@ impl CountingNode {
 impl BroadcastNodeProbe for CountingNode {
     async fn probe_capabilities(&self) -> Result<NodeCapabilities, SourceError> {
         self.calls.lock().capability_probes += 1;
-        NodeCapabilities::new([
-            NodeCapability::JsonRpc,
-            NodeCapability::TransactionBroadcast,
-        ])
-        .map_err(|_| SourceError::SourceProtocolMismatch {
+        if let Some(gate) = &self.schedule_gate {
+            gate.notified().await;
+        }
+        let answer = *self.schedule.lock();
+        let methods = match answer {
+            ScheduleAnswer::Lists => vec![
+                NodeCapability::JsonRpc,
+                NodeCapability::TransactionBroadcast,
+            ],
+            ScheduleAnswer::LacksBroadcast => vec![NodeCapability::JsonRpc],
+            ScheduleAnswer::Unavailable => {
+                return Err(SourceError::NodeUnavailable {
+                    reason: "Request rejected `503`".to_owned(),
+                });
+            }
+        };
+        NodeCapabilities::new(methods).map_err(|_| SourceError::SourceProtocolMismatch {
             reason: "duplicate capability",
         })
     }
@@ -157,16 +186,14 @@ async fn a_schedule_verification_makes_no_tip_check() -> Result<()> {
             .await?;
     }
     assert!(verification.verifies_reader(&reader));
-    let in_flight = verification.schedule.lock().await;
-    assert!(!verification.verifies_reader(&reader));
-    drop(in_flight);
     assert_eq!(node.counts(), (1, 1, 0));
     Ok(())
 }
 
 /// A table that disagrees only one above the served tip refuses a
-/// new-transaction check, and the refusal keeps the table, so a read of the
-/// served chain reuses it without another schedule read.
+/// new-transaction check and is kept.
+///
+/// Reads reuse that table and a later broadcast rechecks the disagreement.
 #[tokio::test]
 async fn a_refusal_above_the_served_tip_keeps_the_table_for_served_chain_reads() -> Result<()> {
     let schedule = sample_regtest_upgrade_activations();
@@ -304,6 +331,207 @@ async fn a_cancelled_tip_check_leaves_no_running_call_behind() -> Result<()> {
         .verify_served_tip(&node, &target)
         .await
         .map_err(|error| eyre!("a later check failed: {error}"))?;
+    Ok(())
+}
+
+/// Yields until `condition` holds, without letting a paused clock advance.
+async fn yield_until(condition: impl Fn() -> bool) -> Result<()> {
+    for _ in 0..10_000 {
+        if condition() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    Err(eyre!("the condition never held"))
+}
+
+fn served_reader() -> Result<(WalletServingStoreFixture, RocksDbCanonicalReader)> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let mut store =
+        WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+    let reader = RocksDbCanonicalReader::new(store.take_readers()?.0)?;
+    Ok((store, reader))
+}
+
+fn new_transactions(reader: &RocksDbCanonicalReader) -> Option<VerificationTarget> {
+    VerificationTarget::from_canonical(reader, ScheduleAgreement::NewTransactions).ok()
+}
+
+/// Callers waiting on one inconclusive schedule check get the node's own
+/// error, and a caller arriving after it makes its own check.
+#[tokio::test]
+async fn concurrent_callers_share_the_node_error_of_one_schedule_check() -> Result<()> {
+    let (_store, target) = target()?;
+    let gate = Arc::new(Notify::new());
+    let node = CountingNode {
+        schedule_gate: Some(Arc::clone(&gate)),
+        ..CountingNode::new(sample_regtest_upgrade_activations())
+    };
+    node.answer_schedule(ScheduleAnswer::Unavailable);
+    let verification = Arc::new(LightWalletNodeVerification::default());
+    let target = Arc::new(target);
+
+    let mut checks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (verification, node, target) =
+            (Arc::clone(&verification), node.clone(), Arc::clone(&target));
+        checks.spawn(async move {
+            verification
+                .verify_schedule_and_capabilities(&node, &target)
+                .await
+        });
+    }
+    yield_until(|| node.counts().0 == 1 && verification.schedule_checks.running() == 1).await?;
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    gate.notify_waiters();
+    while let Some(check) = checks.join_next().await {
+        let refused = check?;
+        assert!(
+            matches!(&refused, Err(SourceError::NodeUnavailable { reason }) if reason.contains("503")),
+            "a waiter did not get the node's error: {refused:?}"
+        );
+    }
+    assert_eq!(
+        node.counts().0,
+        1,
+        "concurrent callers made separate checks"
+    );
+    assert_eq!(verification.schedule_checks.running(), 0);
+
+    node.answer_schedule(ScheduleAnswer::Lists);
+    gate.notify_one();
+    verification
+        .verify_schedule_and_capabilities(&node, &target)
+        .await?;
+    assert_eq!(node.counts().0, 2);
+    Ok(())
+}
+
+/// Requests and the served node identity keep reading the kept check while
+/// the background check runs, so neither waits on the node nor flickers.
+#[tokio::test(start_paused = true)]
+async fn a_running_schedule_check_never_hides_the_kept_answer() -> Result<()> {
+    let (_store, reader) = served_reader()?;
+    let target = new_transactions(&reader).ok_or_else(|| eyre!("no schedule"))?;
+    let gate = Arc::new(Notify::new());
+    let node = CountingNode {
+        schedule_gate: Some(Arc::clone(&gate)),
+        ..CountingNode::new(sample_regtest_upgrade_activations())
+    };
+    let verification = LightWalletNodeVerification::default();
+    gate.notify_one();
+    verification
+        .verify_schedule_and_capabilities(&node, &target)
+        .await?;
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+
+    let checks = async {
+        yield_until(|| node.counts().0 == 2).await?;
+        assert!(verification.verifies_reader(&reader));
+        verification
+            .verify_schedule_and_capabilities(&node, &target)
+            .await?;
+        assert_eq!(node.counts().0, 2, "a request waited on the running check");
+        gate.notify_one();
+        yield_until(|| verification.schedule_checks.running() == 0).await?;
+        assert!(verification.verifies_reader(&reader));
+        Ok::<_, eyre::Report>(())
+    };
+    tokio::select! {
+        never = verification.keep_schedule_fresh(&node, || new_transactions(&reader)) => match never {},
+        checked = checks => checked?,
+    }
+    assert_eq!(node.counts(), (2, 2, 0));
+    Ok(())
+}
+
+/// A healthy node's kept check is renewed every 30 seconds in the
+/// background.
+#[tokio::test(start_paused = true)]
+async fn a_healthy_schedule_is_checked_again_every_thirty_seconds() -> Result<()> {
+    let (_store, reader) = served_reader()?;
+    let target = new_transactions(&reader).ok_or_else(|| eyre!("no schedule"))?;
+    let node = CountingNode::new(sample_regtest_upgrade_activations());
+    let verification = LightWalletNodeVerification::default();
+    verification
+        .verify_schedule_and_capabilities(&node, &target)
+        .await?;
+
+    tokio::select! {
+        never = verification.keep_schedule_fresh(&node, || new_transactions(&reader)) => match never {},
+        () = tokio::time::sleep(std::time::Duration::from_secs(95)) => {}
+    }
+
+    assert_eq!(node.counts(), (4, 4, 0));
+    assert!(verification.verifies_reader(&reader));
+    Ok(())
+}
+
+/// Failing background checks retry a bounded number of times and never
+/// extend the kept check past one minute.
+#[tokio::test(start_paused = true)]
+async fn a_kept_schedule_expires_after_one_minute_while_background_checks_fail() -> Result<()> {
+    let (_store, reader) = served_reader()?;
+    let target = new_transactions(&reader).ok_or_else(|| eyre!("no schedule"))?;
+    let node = CountingNode::new(sample_regtest_upgrade_activations());
+    let verification = LightWalletNodeVerification::default();
+    verification
+        .verify_schedule_and_capabilities(&node, &target)
+        .await?;
+    node.answer_schedule(ScheduleAnswer::Unavailable);
+
+    let checks = async {
+        tokio::time::sleep(std::time::Duration::from_secs(59)).await;
+        // Retries at 30, 32, 36, and 44 seconds.
+        assert_eq!(node.counts().0, 5);
+        assert!(verification.verifies_reader(&reader));
+        verification
+            .verify_schedule_and_capabilities(&node, &target)
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(!verification.verifies_reader(&reader));
+        let expired = verification
+            .verify_schedule_and_capabilities(&node, &target)
+            .await;
+        assert!(
+            matches!(&expired, Err(SourceError::NodeUnavailable { .. })),
+            "an expired check still answered: {expired:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        Ok::<_, eyre::Report>(())
+    };
+    tokio::select! {
+        never = verification.keep_schedule_fresh(&node, || new_transactions(&reader)) => match never {},
+        checked = checks => checked?,
+    }
+    assert_eq!(
+        node.counts().0,
+        6,
+        "background checks ran without a live kept check"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_request_rechecks_a_missing_node_capability() -> Result<()> {
+    let (_store, target) = target()?;
+    let node = CountingNode::new(sample_regtest_upgrade_activations());
+    let verification = LightWalletNodeVerification::default();
+    node.answer_schedule(ScheduleAnswer::LacksBroadcast);
+    let refused = verification
+        .verify_schedule_and_capabilities(&node, &target)
+        .await;
+    assert!(matches!(
+        refused,
+        Err(SourceError::NodeCapabilityMissing { .. })
+    ));
+    node.answer_schedule(ScheduleAnswer::Lists);
+    verification
+        .verify_schedule_and_capabilities(&node, &target)
+        .await?;
+    assert_eq!(node.counts().0, 2);
     Ok(())
 }
 
