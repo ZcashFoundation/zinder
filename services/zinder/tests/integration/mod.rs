@@ -12,6 +12,8 @@ mod projector_cli;
 mod projector_recovery;
 mod query_cli;
 mod query_grpc_healthcheck;
+#[cfg(unix)]
+mod reader_bootstrap_shutdown;
 mod role_env_var_contract;
 mod role_release_image;
 mod runtime_allocator;

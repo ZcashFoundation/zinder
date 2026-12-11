@@ -171,12 +171,11 @@ pub async fn serve_supervised(
     query_config.ops_listen_addr = None;
     let runtime = SupervisedRuntime::new(RuntimeService::Query);
     let shutdown = runtime.shutdown_request();
-    let cancel_token = cancel.clone();
     let cancel_bridge = tokio::spawn(async move {
-        cancel_token.cancelled().await;
+        cancel.cancelled().await;
         shutdown.request();
     });
-    let outcome = serve_query(query_config, runtime, readiness, cancel, Some(listener)).await;
+    let outcome = serve_query(query_config, runtime, readiness, Some(listener)).await;
     cancel_bridge.abort();
     outcome
 }
@@ -199,8 +198,7 @@ async fn run_query(cli: Cli, merged: MergedConfig) -> Result<(), QueryConfigErro
 
     let runtime = SupervisedRuntime::new(RuntimeService::Query);
     let _signal_handle = runtime.request_shutdown_on_terminating_signal();
-    let cancel = runtime.stopping();
-    serve_query(query_config, runtime, Readiness::default(), cancel, None).await
+    serve_query(query_config, runtime, Readiness::default(), None).await
 }
 
 #[allow(
@@ -211,9 +209,9 @@ async fn serve_query(
     query_config: QueryConfig,
     runtime: SupervisedRuntime,
     readiness: Readiness,
-    startup_cancel: CancellationToken,
     listener: Option<TcpListener>,
 ) -> Result<(), QueryConfigError> {
+    let startup_cancel = runtime.shutdown_requested();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
     let ingest_control = tokio::select! {

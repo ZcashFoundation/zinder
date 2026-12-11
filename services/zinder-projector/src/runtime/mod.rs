@@ -75,6 +75,9 @@ const CANONICAL_CONTROL_EVENT_PAGE_EVENTS: u32 = 1_024;
 const CANONICAL_CONTROL_EVENT_PAGE_EVENTS_USIZE: usize =
     CANONICAL_CONTROL_EVENT_PAGE_EVENTS as usize;
 const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long the projector waits before it opens its canonical secondary
+/// again while the writer has yet to raise the store's reorg window.
+const REORG_WINDOW_RAISE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Command-line interface for the `zinder-projector` runtime.
 #[derive(Debug, Parser)]
@@ -318,7 +321,7 @@ async fn project_wallet(
         ))
     })?;
     *active_phase = Some(StartupPhase::OpenStorage.start());
-    let Some(canonical) = open_canonical_secondary(config, reorg_policy, &cancel)? else {
+    let Some(canonical) = open_raised_canonical(config, reorg_policy, &cancel).await? else {
         return Ok(());
     };
     complete_pending_phase(active_phase);
@@ -1340,6 +1343,75 @@ impl WriterFence {
             Self::Trailing {
                 writer_tip_height, ..
             } => *writer_tip_height,
+        }
+    }
+}
+
+/// Opens the canonical secondary, waiting out a writer that has yet to raise
+/// the store's reorg window.
+///
+/// `zinder serve` starts the projector once the writer's control port
+/// accepts connections, which is before the writer has reopened its store. A
+/// writer restarted with a larger window raises the store's window at the end
+/// of that reopen and answers writer status only afterwards. A refusal that
+/// the raise resolves therefore retries until the writer first answers, and a
+/// refusal after that answer is final, like every other failure. Returns
+/// `None` when `cancel` fires first.
+async fn open_raised_canonical(
+    config: &config::ProjectorConfig,
+    reorg_policy: CanonicalReorgPolicy,
+    cancel: &CancellationToken,
+) -> Result<Option<RocksDbCanonicalSecondary>, ProjectorError> {
+    let mut writer_control = None;
+    let mut writer_answered = false;
+    loop {
+        let refusal = match open_canonical_secondary(config, reorg_policy, cancel) {
+            Err(error)
+                if !writer_answered
+                    && matches!(
+                        &error,
+                        ProjectorError::CanonicalSecondaryOpen { source, .. }
+                            if source.awaits_reorg_window_raise()
+                    ) =>
+            {
+                error
+            }
+            outcome => return outcome,
+        };
+        let control = if let Some(control) = &mut writer_control {
+            control
+        } else {
+            tracing::info!(
+                target: "zinder::projector",
+                event = "projector_waiting_for_reorg_window_raise",
+                error = %refusal,
+                "canonical store has not been raised to the configured reorg window; waiting for the writer to answer"
+            );
+            let Some(control) = CanonicalWriterControlClient::connect_at_startup(
+                &config.ingest_control_addr,
+                config.ingest_control_bearer_token.as_ref(),
+                config.projector_control.bearer_token.as_ref(),
+                cancel,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            writer_control.insert(control)
+        };
+        // A writer that answers has finished revising store control, so the
+        // next open is final.
+        writer_answered = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            status = control.writer_status() => status.is_ok(),
+        };
+        if !writer_answered {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(None),
+                () = tokio::time::sleep(REORG_WINDOW_RAISE_RETRY_INTERVAL) => {}
+            }
         }
     }
 }

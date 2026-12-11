@@ -219,21 +219,29 @@ async fn execute_wallet(
         ));
     };
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
+    // The first serving pair can wait for the writer and the projector without
+    // a deadline, so startup stops on a terminating signal too.
+    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
+    let startup_cancel = runtime.shutdown_requested();
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
-    let ingest_control = match AdmittedIngestControl::connect(
-        &lightwalletd_config.ingest_control_addr,
-        lightwalletd_config.ingest_control_bearer_token.as_ref(),
-        lightwalletd_config.network,
-    )
-    .await
-    {
-        Ok(ingest_control) => {
+    let ingest_control = tokio::select! {
+        outcome = AdmittedIngestControl::connect(
+            &lightwalletd_config.ingest_control_addr,
+            lightwalletd_config.ingest_control_bearer_token.as_ref(),
+            lightwalletd_config.network,
+        ) => match outcome {
+            Ok(ingest_control) => {
+                admit_ingest_control_phase.complete();
+                ingest_control
+            }
+            Err(error) => {
+                admit_ingest_control_phase.fail(&error);
+                return Err(error.into());
+            }
+        },
+        () = startup_cancel.cancelled() => {
             admit_ingest_control_phase.complete();
-            ingest_control
-        }
-        Err(error) => {
-            admit_ingest_control_phase.fail(&error);
-            return Err(error.into());
+            return Ok(());
         }
     };
     let start_api_phase = StartupPhase::StartApi.start();
@@ -249,33 +257,39 @@ async fn execute_wallet(
         }
     };
     let open_storage_phase = StartupPhase::OpenStorage.start();
-    let (serving_pair_publisher, serving_pair_slot) =
-        WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
-            WalletServingPairConfig {
-                canonical_primary_path: lightwalletd_config.storage.path.clone(),
-                canonical_secondary_root: lightwalletd_config.storage.secondary_path.clone(),
-                wallet_primary_path,
-                wallet_secondary_root,
-                network: lightwalletd_config.network,
-                canonical_requirements: lightwalletd_config.canonical_requirements(),
-                canonical_reorg_policy: lightwalletd_config.canonical_reorg_policy,
-                canonical_resource_budget: lightwalletd_config.storage.canonical_rocksdb_budget,
-                wallet_resource_budget: wallet_rocksdb_budget,
-                catchup_interval: lightwalletd_config.storage.secondary_catchup_interval,
-                convergence_timeout: lightwalletd_config.storage.initial_catchup_timeout,
-                convergence_attempts: lightwalletd_config.pair_convergence_attempts,
-                replica_lag_threshold_chain_epochs: lightwalletd_config
-                    .storage
-                    .secondary_replica_lag_threshold_chain_epochs,
-                epoch_pin_retention: zinder_query::EpochPinRetention::default(),
-                serving_pair_staleness_ceiling: lightwalletd_config
-                    .storage
-                    .serving_pair_staleness_ceiling,
-            },
-            serving_readiness.clone(),
-            &ingest_control,
-        )
-        .await?;
+    let bootstrap = WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
+        WalletServingPairConfig {
+            canonical_primary_path: lightwalletd_config.storage.path.clone(),
+            canonical_secondary_root: lightwalletd_config.storage.secondary_path.clone(),
+            wallet_primary_path,
+            wallet_secondary_root,
+            network: lightwalletd_config.network,
+            canonical_requirements: lightwalletd_config.canonical_requirements(),
+            canonical_reorg_policy: lightwalletd_config.canonical_reorg_policy,
+            canonical_resource_budget: lightwalletd_config.storage.canonical_rocksdb_budget,
+            wallet_resource_budget: wallet_rocksdb_budget,
+            catchup_interval: lightwalletd_config.storage.secondary_catchup_interval,
+            convergence_timeout: lightwalletd_config.storage.initial_catchup_timeout,
+            convergence_attempts: lightwalletd_config.pair_convergence_attempts,
+            replica_lag_threshold_chain_epochs: lightwalletd_config
+                .storage
+                .secondary_replica_lag_threshold_chain_epochs,
+            epoch_pin_retention: zinder_query::EpochPinRetention::default(),
+            serving_pair_staleness_ceiling: lightwalletd_config
+                .storage
+                .serving_pair_staleness_ceiling,
+        },
+        serving_readiness.clone(),
+        &ingest_control,
+    );
+    let (serving_pair_publisher, serving_pair_slot) = tokio::select! {
+        outcome = bootstrap => outcome?,
+        () = startup_cancel.cancelled() => {
+            open_storage_phase.complete();
+            start_api_phase.complete();
+            return Ok(());
+        }
+    };
     let visible_height = Some(
         serving_pair_slot
             .capture_ephemeral()
@@ -320,7 +334,6 @@ async fn execute_wallet(
         Arc::from([]),
     )
     .await?;
-    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
     let node_readiness_handle = wallet_query.spawn_node_readiness_probe(
         serving_readiness.clone(),
         lightwalletd_config

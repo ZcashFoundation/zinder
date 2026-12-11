@@ -1580,10 +1580,8 @@ impl WalletServingPairPublisher {
 
     /// Returns whether bootstrap retries after `error` instead of failing.
     async fn bootstrap_waits_out(&mut self, error: &WalletServingPairError) -> bool {
-        if matches!(
-            error,
-            WalletServingPairError::Canonical(CanonicalStoreError::AdmissionRefused { .. })
-        ) {
+        if matches!(error, WalletServingPairError::Canonical(source) if source.awaits_reorg_window_raise())
+        {
             if self.writer_status.has_answered() {
                 return false;
             }
@@ -2381,6 +2379,7 @@ fn candidate_failure_is_transient(error: &WalletServingPairError) -> bool {
             }
     ) || matches!(error, WalletServingPairError::Canonical(source) if source.is_missing_table_file())
         || matches!(error, WalletServingPairError::Wallet(source) if source.is_missing_table_file())
+        || matches!(error, WalletServingPairError::PairPublication(source) if source.invalidates_reader())
 }
 
 /// Returns whether a refresh failure is routine lag that a later refresh is
@@ -4165,6 +4164,16 @@ mod tests {
             },
             WalletServingPairError::PairSlotUnavailable,
             WalletServingPairError::CandidateUnavailable { generation: 0 },
+            WalletServingPairError::PairPublication(crate::QueryError::canonical_read(
+                crate::StorageReadError::AdmissionRefused {
+                    reason: "schema".to_owned(),
+                },
+            )),
+            WalletServingPairError::Canonical(CanonicalStoreError::ReorgWindowMismatch {
+                path: PathBuf::from("/canonical"),
+                persisted_window_blocks: 100,
+                requested_window_blocks: 200,
+            }),
             // An admission refusal fails closed even when it quotes a missing
             // table file's status.
             WalletServingPairError::Canonical(CanonicalStoreError::AdmissionRefused {
@@ -4368,12 +4377,54 @@ mod tests {
             matches!(
                 outcome,
                 Err(WalletServingPairError::Canonical(
-                    CanonicalStoreError::AdmissionRefused { .. }
+                    CanonicalStoreError::ReorgWindowMismatch {
+                        persisted_window_blocks: 100,
+                        requested_window_blocks: 200,
+                        ..
+                    }
                 ))
             ),
             "unexpected bootstrap outcome: {:?}",
             outcome.map(drop)
         );
+        primaries.shutdown().await
+    }
+
+    /// A refusal the writer cannot resolve ends bootstrap at once.
+    ///
+    /// Only a reorg window the writer has yet to raise waits for its first
+    /// answer. A network the store was never built for, or a window smaller
+    /// than the store records, refuses the reader even while writer status is
+    /// still unavailable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bootstrap_refuses_what_the_writer_cannot_resolve_without_waiting_for_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primaries = AdvancingPrimaries::start().await?;
+        primaries.control.set_available(false);
+        let configs = [
+            WalletServingPairConfig {
+                network: Network::ZcashTestnet,
+                ..primaries.pair_config()?
+            },
+            WalletServingPairConfig {
+                canonical_reorg_policy: CanonicalReorgPolicy::new(50)?,
+                ..primaries.pair_config()?
+            },
+        ];
+        for config in configs {
+            let bootstrap = primaries
+                .spawn_single_attempt_bootstrap(zinder_runtime::Readiness::default(), config);
+            let outcome = tokio::time::timeout(Duration::from_secs(5), bootstrap).await??;
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(WalletServingPairError::Canonical(source))
+                        if !source.awaits_reorg_window_raise()
+                ),
+                "unexpected bootstrap outcome: {:?}",
+                outcome.map(drop)
+            );
+        }
         primaries.shutdown().await
     }
 
@@ -8292,8 +8343,9 @@ mod tests {
     /// published pair serving.
     ///
     /// That holds whether the file goes missing during the candidate's open
-    /// or catch-up or during its admission read after the catch-up, and the
-    /// logged failure names the file.
+    /// or catch-up, during its admission read after the catch-up, or while
+    /// its reader reads the chain epoch during publication, and the logged
+    /// failure names the file.
     #[test]
     fn a_candidate_missing_a_table_file_keeps_the_attested_pair_serving()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -8320,6 +8372,18 @@ mod tests {
             .err()
             .ok_or("a stale secondary must reopen a compacted-away table file")?;
         assert!(missing.is_missing_table_file(), "{missing:?}");
+        let missing_at_publication = stale
+            .compact_blocks_in_range(split_block_range())
+            .err()
+            .ok_or("the stale secondary must still miss the compacted-away table file")?;
+        let publication_failure =
+            WalletServingPairError::PairPublication(crate::QueryError::canonical_read(
+                crate::map_canonical_store_error(missing_at_publication),
+            ));
+        assert!(
+            candidate_failure_is_transient(&publication_failure),
+            "a reader that misses a table file while publishing the pair must retry: {publication_failure:?}"
+        );
 
         let failure = match candidate_epoch_read_failure(missing) {
             Err(failure @ WalletServingPairError::Canonical(_)) => failure,

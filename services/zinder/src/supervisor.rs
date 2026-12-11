@@ -114,6 +114,19 @@ enum StartupGate {
     },
 }
 
+impl StartupGate {
+    /// How often the supervisor checks this gate. A wallet store probe opens
+    /// `RocksDB` read-only, so it runs at the store poll interval.
+    const fn poll_interval(&self) -> Duration {
+        match self {
+            Self::WalletPrimaryReady { .. } => STORE_POLL_INTERVAL,
+            Self::None | Self::CanonicalPrimaryAndControl { .. } | Self::TcpEndpoint { .. } => {
+                STARTUP_POLL_INTERVAL
+            }
+        }
+    }
+}
+
 /// Runs the supervisor lifecycle: T=0 ops endpoint, phased child startup, readiness polling, and bounded shutdown.
 pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorError> {
     let runtime_dir = TempDir::new()?;
@@ -566,7 +579,7 @@ async fn wait_for_gate(
         }
         tokio::select! {
             () = cancel.cancelled() => return Ok(()),
-            () = tokio::time::sleep(STARTUP_POLL_INTERVAL) => {}
+            () = tokio::time::sleep(gate.poll_interval()) => {}
         }
     }
     Ok(())
@@ -589,13 +602,17 @@ async fn gate_satisfied(gate: &StartupGate) -> Result<bool, SupervisorError> {
                 RocksDbWalletSecondary::primary_is_ready(&wallet_path, network)
             })
             .await?;
-            match probe.map_err(SupervisorError::WalletStoreProbe) {
-                Ok(ready) => Ok(ready),
-                // The projector's compaction can delete a table file the
-                // probe just listed; the next poll reads the new manifest.
-                Err(error) if can_retry_store_probe(&error) => Ok(false),
-                Err(error) => Err(error),
-            }
+            // The projector can compact away or discard the files a probe
+            // reads, and it refuses a store it cannot use itself, so a store
+            // the probe cannot read is not ready yet.
+            Ok(probe.unwrap_or_else(|error| {
+                tracing::debug!(
+                    target: "zinder::supervisor",
+                    error = %error,
+                    "wallet store readiness probe failed; retrying"
+                );
+                false
+            }))
         }
         StartupGate::TcpEndpoint { addr } => Ok(TcpStream::connect(*addr).await.is_ok()),
     }
@@ -1118,6 +1135,12 @@ mod tests {
     /// Plans `zinder serve --preset wallet` on a Regtest data directory
     /// under `sandbox`.
     fn wallet_serve_plan(sandbox: &Path) -> eyre::Result<SupervisionPlan> {
+        serve_plan(sandbox, crate::cli::Preset::Wallet)
+    }
+
+    /// Plans `zinder serve --preset <preset>` on a Regtest data directory
+    /// under `sandbox`.
+    fn serve_plan(sandbox: &Path, preset: crate::cli::Preset) -> eyre::Result<SupervisionPlan> {
         let config_path = sandbox.join("zinder.toml");
         std::fs::write(
             &config_path,
@@ -1132,7 +1155,7 @@ mod tests {
             ),
         )?;
         let scope = crate::config::ConfigScope::serve(crate::cli::ConfigScopeArgs {
-            preset: Some(crate::cli::Preset::Wallet),
+            preset: Some(preset),
             readers_only: false,
             full_blocks: false,
             data_dir: None,
@@ -1232,6 +1255,59 @@ mod tests {
         std::fs::rename(wallet_path, sandbox.path().join("building-wallet"))?;
         std::fs::rename(&ready_path, wallet_path)?;
         assert!(gate_satisfied(&gate).await?);
+        Ok(())
+    }
+
+    /// A wallet primary the probe cannot read, such as one the projector is
+    /// discarding, holds the readers back instead of stopping `zinder serve`.
+    #[tokio::test]
+    async fn an_unreadable_wallet_primary_is_not_ready_yet() -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let plan = wallet_serve_plan(sandbox.path())?;
+        let wallet_path = planned_wallet_path(&plan)?;
+        std::fs::create_dir_all(wallet_path)?;
+        std::fs::write(wallet_path.join("CURRENT"), "MANIFEST-000001\n")?;
+        assert!(RocksDbWalletSecondary::primary_is_ready(wallet_path, plan.network).is_err());
+
+        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        assert!(!gate_satisfied(&gate).await?);
+        assert_eq!(gate.poll_interval(), STORE_POLL_INTERVAL);
+        Ok(())
+    }
+
+    /// On the `explorer` preset only the Explorer waits for Query's
+    /// listener, so both wallet-serving readers start on the wallet READY
+    /// gate and overlap the writer's reopen.
+    #[test]
+    fn only_the_explorer_waits_for_the_query_listener() -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        let mut waits_for_a_listener = false;
+        let mut checked = 0;
+        for spec in &plan.roles {
+            if matches!(
+                spec.role,
+                ServiceRole::Query | ServiceRole::CompatLightwalletd
+            ) {
+                assert!(
+                    !waits_for_a_listener,
+                    "{} waits for a listener",
+                    spec.role.label()
+                );
+                checked += 1;
+            } else if spec.role == ServiceRole::Explorer {
+                assert!(
+                    waits_for_a_listener,
+                    "the Explorer starts before Query listens"
+                );
+                checked += 1;
+            }
+            waits_for_a_listener |= matches!(
+                startup_gate_after(spec.role, &plan),
+                StartupGate::TcpEndpoint { .. }
+            );
+        }
+        assert_eq!(checked, 3);
         Ok(())
     }
 }
