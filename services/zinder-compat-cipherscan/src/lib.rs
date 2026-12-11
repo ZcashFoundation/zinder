@@ -5246,19 +5246,8 @@ fn privacy_history_shielded_pool_zat(
 fn privacy_history_chain_supply_zat(
     point: &explorer::ValuePoolBalanceHistoryPoint,
 ) -> Result<Option<u64>, CipherscanRestError> {
-    if !privacy_history_pool_values_are_known(point)? {
-        return Ok(None);
-    }
-    total_optional_u64(
-        CIPHERSCAN_VALUE_POOL_IDS
-            .into_iter()
-            .map(|id| history_pool_value(&point.pools, id))
-            .chain(
-                OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS
-                    .into_iter()
-                    .map(|id| Some(history_pool_value(&point.pools, id).unwrap_or_default())),
-            ),
-    )
+    validate_history_value_pools(&point.pools)?;
+    Ok(history_point_chain_supply(&point.pools)?.known_zat())
 }
 
 fn privacy_history_pool_values_are_known(
@@ -12051,26 +12040,52 @@ fn history_period_has_unknown_nonzero_pool(
     Ok(false)
 }
 
+/// History counterpart of [`value_pools_are_complete`]: every required pool
+/// is reported with a value, and so is every other monitored pool.
+fn history_value_pools_are_complete(pools: &[explorer::ValuePoolBalance]) -> bool {
+    pools.iter().all(|pool| {
+        pool.value_zat.is_some()
+            || (!CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str()) && !pool.monitored)
+    }) && CIPHERSCAN_VALUE_POOL_IDS
+        .iter()
+        .all(|id| history_pool_value(pools, id).is_some())
+}
+
 fn has_unknown_nonzero_history_pool(pools: &[explorer::ValuePoolBalance]) -> bool {
     pools.iter().any(|pool| {
-        !CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str())
-            && pool.value_zat.is_some_and(|value_zat| value_zat != 0)
+        !is_known_value_pool(&pool.id) && pool.value_zat.is_some_and(|value_zat| value_zat != 0)
     })
 }
 
-/// Chain supply of one history point: the sum of every reported pool, all of
-/// which must be valued, and any pool of unknown supply semantics must be zero.
+/// Chain supply of one history point, by the rules of [`value_pool_chain_supply`].
+///
+/// A required or monitored pool without a value is missing, a non-zero pool
+/// of unknown supply semantics leaves the supply unknown, and the supply sums
+/// the required pools and any optional known pool, such as the FDLDF lockbox,
+/// that the node reports.
 fn history_point_chain_supply(
     pools: &[explorer::ValuePoolBalance],
 ) -> Result<ValuePoolChainSupply<u64>, CipherscanRestError> {
-    let Some(chain_supply_zat) = total_optional_u64(pools.iter().map(|pool| pool.value_zat))?
-    else {
+    if !history_value_pools_are_complete(pools) {
         return Ok(ValuePoolChainSupply::MissingPoolValue);
-    };
+    }
     if has_unknown_nonzero_history_pool(pools) {
         return Ok(ValuePoolChainSupply::UnknownPoolValue);
     }
-    Ok(ValuePoolChainSupply::Known(chain_supply_zat))
+    Ok(total_optional_u64(
+        CIPHERSCAN_VALUE_POOL_IDS
+            .into_iter()
+            .map(|id| history_pool_value(pools, id))
+            .chain(
+                OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS
+                    .into_iter()
+                    .map(|id| Some(history_pool_value(pools, id).unwrap_or_default())),
+            ),
+    )?
+    .map_or(
+        ValuePoolChainSupply::MissingPoolValue,
+        ValuePoolChainSupply::Known,
+    ))
 }
 
 fn value_pool_history_is_historically_complete(
@@ -13340,12 +13355,14 @@ fn total_value_pools_zat(
 /// behavior, and only a non-zero pool of unknown semantics degrades it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ValuePoolChainSupply<Zat> {
-    /// Sum of the pools whose supply semantics Cipherscan knows.
+    /// Sum of the required pools and any optional known pool, such as the
+    /// FDLDF lockbox, that the node reports.
     Known(Zat),
-    /// A known or monitored pool is absent or has no value.
+    /// A required pool is absent, or a required or monitored pool has no
+    /// value.
     MissingPoolValue,
-    /// Every pool is valued, but a pool whose supply semantics Cipherscan does
-    /// not know holds a non-zero value. It may be value the node excludes from
+    /// Every required and monitored pool is valued, but a pool whose supply
+    /// semantics Cipherscan does not know holds a non-zero value. It may be value the node excludes from
     /// issued supply, such as the NU7 NSM reserve, so it is neither summed nor
     /// silently dropped.
     UnknownPoolValue,
@@ -13374,7 +13391,12 @@ fn value_pool_chain_supply(
     Ok(total_value_pools_zat(
         CIPHERSCAN_VALUE_POOL_IDS
             .iter()
-            .map(|id| value_pool_zat(pools, id)),
+            .map(|id| value_pool_zat(pools, id))
+            .chain(
+                OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS
+                    .iter()
+                    .map(|id| Some(value_pool_zat(pools, id).unwrap_or_default())),
+            ),
     )?
     .map_or(
         ValuePoolChainSupply::MissingPoolValue,
@@ -20839,11 +20861,19 @@ mod tests {
                 block_height,
                 block_hash: SAMPLE_BLOCK_HASH.to_owned(),
                 block_time_unix_seconds: current_day - days_ago * UNIX_SECONDS_PER_DAY + 1,
-                pools: vec![explorer::ValuePoolBalance {
-                    id: "transparent".to_owned(),
-                    monitored: true,
-                    value_zat: Some(chain_supply_zat),
-                }],
+                // Every required pool is reported; only transparent holds value.
+                pools: CIPHERSCAN_VALUE_POOL_IDS
+                    .into_iter()
+                    .map(|id| explorer::ValuePoolBalance {
+                        id: id.to_owned(),
+                        monitored: true,
+                        value_zat: Some(if id == "transparent" {
+                            chain_supply_zat
+                        } else {
+                            0
+                        }),
+                    })
+                    .collect(),
             }
         };
         let history = value_pool_history_test_response(
@@ -21178,6 +21208,75 @@ mod tests {
             }));
         }
         Ok(())
+    }
+
+    /// History pools with the values of [`KNOWN_POOL_VALUES_ZAT`], plus
+    /// `extra_pools`, all monitored unless an extra pool says otherwise.
+    fn known_history_pools(
+        extra_pools: impl IntoIterator<Item = explorer::ValuePoolBalance>,
+    ) -> Vec<explorer::ValuePoolBalance> {
+        KNOWN_POOL_VALUES_ZAT
+            .into_iter()
+            .map(|(id, value_zat)| explorer::ValuePoolBalance {
+                id: id.to_owned(),
+                monitored: true,
+                value_zat: Some(value_zat),
+            })
+            .chain(extra_pools)
+            .collect()
+    }
+
+    #[test]
+    fn history_point_chain_supply_counts_the_fdldf_lockbox_like_the_current_supply() {
+        let fdldf = explorer::ValuePoolBalance {
+            id: String::from("fdldf"),
+            monitored: true,
+            value_zat: Some(500),
+        };
+
+        assert_eq!(
+            history_point_chain_supply(&known_history_pools([])).ok(),
+            Some(ValuePoolChainSupply::Known(2_000))
+        );
+        assert_eq!(
+            history_point_chain_supply(&known_history_pools([fdldf])).ok(),
+            Some(ValuePoolChainSupply::Known(2_500))
+        );
+    }
+
+    #[test]
+    fn history_point_chain_supply_fails_when_a_required_pool_is_omitted() {
+        let without_sapling = known_history_pools([])
+            .into_iter()
+            .filter(|pool| pool.id != "sapling")
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            history_point_chain_supply(&without_sapling).ok(),
+            Some(ValuePoolChainSupply::MissingPoolValue)
+        );
+    }
+
+    #[test]
+    fn history_point_chain_supply_ignores_an_unvalued_unmonitored_unknown_pool() {
+        let unmonitored_unknown = explorer::ValuePoolBalance {
+            id: String::from("future-pool"),
+            monitored: false,
+            value_zat: None,
+        };
+        let monitored_unknown = explorer::ValuePoolBalance {
+            monitored: true,
+            ..unmonitored_unknown.clone()
+        };
+
+        assert_eq!(
+            history_point_chain_supply(&known_history_pools([unmonitored_unknown])).ok(),
+            Some(ValuePoolChainSupply::Known(2_000))
+        );
+        assert_eq!(
+            history_point_chain_supply(&known_history_pools([monitored_unknown])).ok(),
+            Some(ValuePoolChainSupply::MissingPoolValue)
+        );
     }
 
     #[test]
