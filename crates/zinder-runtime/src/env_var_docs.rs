@@ -800,9 +800,9 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query", "zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Maximum startup RocksDB secondary catchup duration before a reader starts \
-                      with the opened secondary and lets /readyz report replica lag. Defaults to \
-                      30000.",
+        description: "Longest one startup convergence round runs. A wallet-serving reader that \
+                      has not published its first serving pair starts another round and waits \
+                      without listening, while a light-wallet reader exits. Defaults to 30000.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS",

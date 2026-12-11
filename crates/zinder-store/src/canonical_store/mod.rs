@@ -775,6 +775,23 @@ pub enum CanonicalStoreError {
         reason: String,
     },
 
+    /// A reader required a reorg window other than the one the store records.
+    ///
+    /// Only the canonical writer changes the recorded window, and it only
+    /// raises it. A reader that started before the writer reopened with a
+    /// larger window sees the old value until that reopen finishes.
+    #[error(
+        "canonical store admission refused for {path:?}: persisted reorg window {persisted_window_blocks} does not equal requested reorg window {requested_window_blocks}; configure the store's window, or restart the canonical writer with the larger window so it raises the store"
+    )]
+    ReorgWindowMismatch {
+        /// Existing path that was inspected without data-family creation.
+        path: PathBuf,
+        /// Reorg window, in blocks, that the store records.
+        persisted_window_blocks: u32,
+        /// Reorg window, in blocks, that the reader required.
+        requested_window_blocks: u32,
+    },
+
     /// The admitted store lacks data or history required by a reader.
     #[error(
         "canonical store at {path:?} lacks required {kind:?} coverage (required from {required_from:?}, available from {available_from:?})"
@@ -1155,6 +1172,25 @@ impl CanonicalStoreError {
         matches!(
             self,
             Self::RocksDbOperation { source, .. } if crate::is_missing_table_file_error(source)
+        )
+    }
+
+    /// Reports whether this failure is a reader that requires a larger
+    /// reorg window than the store records yet.
+    ///
+    /// The canonical writer raises the recorded window while it reopens, so a
+    /// reader that starts alongside it can see the old window until then. A
+    /// reader that requires a smaller window than the store records, or that
+    /// fails for any other reason, gets `false`.
+    #[must_use]
+    pub const fn awaits_reorg_window_raise(&self) -> bool {
+        matches!(
+            self,
+            Self::ReorgWindowMismatch {
+                persisted_window_blocks,
+                requested_window_blocks,
+                ..
+            } if *persisted_window_blocks < *requested_window_blocks
         )
     }
 

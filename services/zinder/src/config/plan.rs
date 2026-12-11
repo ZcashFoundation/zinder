@@ -226,8 +226,10 @@ fn active_roles_for(
                 roles.push(ServiceRole::Materializer);
                 roles.push(ServiceRole::Projector);
             }
-            roles.push(ServiceRole::Query);
+            // The Explorer waits for Query's listener, so the compatibility
+            // reader starts first and does not wait with it.
             roles.push(ServiceRole::CompatLightwalletd);
+            roles.push(ServiceRole::Query);
             roles.push(ServiceRole::Explorer);
             roles.push(ServiceRole::CompatCipherscan);
         }
