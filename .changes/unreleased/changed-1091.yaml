@@ -1,0 +1,7 @@
+kind: changed
+body: On RocksDB storage, the Light Wallet profile answers `GetLatestTreeState` from a tree state it reads once per chain epoch, instead of reading and decoding it from storage on every call.
+time: 2026-12-11T17:13:21Z
+custom:
+    Bump: patch
+    PR: "1091"
+    Upgrade: compatible
