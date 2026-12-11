@@ -21,7 +21,7 @@ use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockHeight, BlockId,
     explorer_reasons::{MEMPOOL_EVENT_COUNTS_NOT_INDEXED, WALLET_QUERY_CAPABILITY_NOT_SUPPORTED},
-    wire::encode_height_key_ascending,
+    wire::{encode_height_key_ascending, encode_rpc_block_hash_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
@@ -38,7 +38,8 @@ use zinder_proto::v1::explorer::{
 };
 use zinder_proto::v1::ops::ErrorReason;
 use zinder_proto::v1::wallet::{
-    self, ChainValuePoolsAtTipRequest, wallet_query_client::WalletQueryClient,
+    self, BlockSelector, BlockSelectorRequest, ChainValuePoolsAtTipRequest, block_selector,
+    wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::{
     OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,
@@ -89,15 +90,17 @@ pub(crate) async fn query_overview_snapshot(
     let anchor = anchor_to_wallet_tip(wallet_client).await?;
     let block_records =
         read_block_summary_records(materialized_view_store, anchor.tip_height, &limits)?;
+    let epoch_tip = epoch_tip_block(&anchor.chain_epoch)?;
     let recent_blocks = recent_blocks_at_epoch(
         &block_records,
         limits.recent_blocks,
-        epoch_tip_block(&anchor.chain_epoch)?,
+        epoch_tip,
         &mut WalletEpochBlocks::new(wallet_client, &anchor.chain_epoch),
     )
     .await?;
     let fee_summary = aggregate_fee_summary(&block_records, limits.fee_summary_blocks);
-    let tip_block_time_unix_seconds = tip_block_time(&recent_blocks);
+    let tip_block_time_unix_seconds =
+        epoch_tip_block_time(wallet_client, &anchor.chain_epoch, epoch_tip).await?;
     let recent_transactions = read_recent_transactions(
         materialized_view_store,
         anchor.tip_height,
@@ -256,13 +259,43 @@ async fn recent_blocks_at_epoch(
     Ok(summaries)
 }
 
-/// Returns the header time of the newest canonical block in the newest-first
-/// `recent_blocks`, so a replaced block's time never stands for the tip's.
-fn tip_block_time(recent_blocks: &[BlockSummary]) -> i64 {
-    recent_blocks
-        .iter()
-        .find(|summary| summary.is_canonical)
-        .map_or(0, |summary| summary.block_time_unix_seconds)
+/// Returns the header time of `epoch_tip`, the anchored chain epoch's tip.
+///
+/// The time comes from the tip's header, read at the epoch, and never from a
+/// view row: views that trail the epoch or hold a replaced block at the tip's
+/// height would otherwise report an older block's time as the tip's.
+async fn epoch_tip_block_time(
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: &wallet::ChainEpoch,
+    epoch_tip: BlockId,
+) -> Result<i64, Status> {
+    let tip_hash = encode_rpc_block_hash_hex(epoch_tip.hash);
+    let header = within_wallet_query_deadline(
+        "BlockHeaderBySelector",
+        wallet_client.block_header_by_selector(Request::new(BlockSelectorRequest {
+            selector: Some(BlockSelector {
+                selector: Some(block_selector::Selector::Hash(tip_hash.clone())),
+            }),
+            at_epoch_id: Some(chain_epoch.chain_epoch_id),
+        })),
+    )
+    .await??
+    .into_inner()
+    .block_header
+    .ok_or_else(|| ExplorerError::internal("BlockHeaderResponse.block_header missing"))?;
+    let header_block = header.block_id.as_ref().ok_or_else(|| {
+        ExplorerError::internal("BlockHeaderResponse.block_header.block_id missing")
+    })?;
+    if header_block.height != epoch_tip.height.value() || header_block.block_hash != tip_hash {
+        return Err(ExplorerError::internal(format!(
+            "BlockHeaderBySelector answered block {} at height {} for the epoch tip {tip_hash} at height {}",
+            header_block.block_hash,
+            header_block.height,
+            epoch_tip.height.value(),
+        ))
+        .into());
+    }
+    Ok(header.block_time)
 }
 
 fn aggregate_fee_summary(records: &[BlockSummaryRecord], limit: u32) -> OverviewFeeSummary {
@@ -554,7 +587,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tip_time_comes_from_the_newest_canonical_block() -> Result<(), Status> {
+    async fn recent_block_replaced_at_the_epoch_tip_is_not_canonical() -> Result<(), Status> {
         // The epoch replaced block 3, the views' newest row, with another block.
         let records = [
             record(block(1, 0), block(0, 0)),
@@ -573,10 +606,6 @@ mod tests {
         assert_eq!(
             annotations(&recent_blocks),
             [(3, false, 0), (2, true, 2), (1, true, 3)]
-        );
-        assert_eq!(
-            tip_block_time(&recent_blocks),
-            recent_blocks[1].block_time_unix_seconds
         );
         Ok(())
     }

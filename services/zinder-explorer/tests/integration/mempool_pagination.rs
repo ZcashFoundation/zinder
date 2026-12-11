@@ -872,9 +872,20 @@ impl WalletQuery for ScriptedWalletQuery {
 
     async fn block_header_by_selector(
         &self,
-        _request: Request<wallet::BlockSelectorRequest>,
+        request: Request<wallet::BlockSelectorRequest>,
     ) -> Result<Response<wallet::BlockHeaderResponse>, Status> {
-        unused_wallet_method()
+        let block_id = self
+            .block_id_by_selector(request)
+            .await?
+            .into_inner()
+            .block_id;
+        Ok(Response::new(wallet::BlockHeaderResponse {
+            chain_view: None,
+            block_header: Some(wallet::BlockHeader {
+                block_id,
+                ..wallet::BlockHeader::default()
+            }),
+        }))
     }
 
     async fn compact_block(
