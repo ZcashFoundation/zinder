@@ -17,8 +17,8 @@ use zinder_query::{
 };
 use zinder_source::{SourceError, TransactionBroadcaster as _};
 use zinder_testkit::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, MockTransactionBroadcaster,
-    WalletServingStoreFixture, sample_regtest_upgrade_activations,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, LogCapture,
+    MockTransactionBroadcaster, WalletServingStoreFixture, sample_regtest_upgrade_activations,
 };
 
 use crate::common::serving_pair_slot;
@@ -334,6 +334,40 @@ async fn broadcast_fails_over_to_the_next_endpoint_when_the_first_is_unreachable
     );
     assert_eq!(primary.call_count(), 1);
     assert_eq!(fallback.call_count(), 1);
+    Ok(())
+}
+
+/// The wallet sees only the gRPC code, so the node's reason for each failed
+/// endpoint must reach the reader's log, even when another endpoint answers.
+#[tokio::test]
+async fn broadcast_logs_why_each_endpoint_failed() -> eyre::Result<()> {
+    let capture = LogCapture::install_for_target("zinder::wallet_serving");
+    let primary = regtest_node(MockTransactionBroadcaster::node_unavailable(
+        "connection closed before message completed",
+    ));
+    let endpoints = Endpoints::verified(vec![primary, accepting_node(0x15)]).await?;
+
+    endpoints
+        .broadcast(RawTransactionBytes::new([0x06]))
+        .await?;
+
+    let failures: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.field("event") == Some("broadcast_endpoint_failed"))
+        .collect();
+    assert_eq!(failures.len(), 1, "one endpoint failed: {failures:?}");
+    assert!(
+        failures
+            .iter()
+            .all(|event| event.field("position") == Some("0")
+                && event.field("stage") == Some("send")
+                && event.field("failure_class") == Some("node_unreachable")
+                && event.field("error").is_some_and(
+                    |error| error.contains("connection closed before message completed")
+                )),
+        "the failure names its endpoint, stage, class, and reason: {failures:?}"
+    );
     Ok(())
 }
 

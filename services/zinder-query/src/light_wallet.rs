@@ -14,6 +14,7 @@ use crate::{
     CanonicalReader, IntoArcServedReader, QueryError, ServedCanonicalReader, ServedTreeStateHex,
     StorageReadError, SubtreeRoots, TreeState,
     broadcast_byte_budget::BroadcastByteBudget,
+    node_broadcast::{BroadcastStage, log_endpoint_failure},
     served_canonical_reader::WeakServedReader,
     tree_state_replay_limit::{
         ReaderGeneration, ReadyState, ReplayKey, Selection, TreeStateReplayLimit,
@@ -267,15 +268,25 @@ impl LightWalletNodeQuery {
         bytes: RawTransactionBytes,
     ) -> Result<TransactionBroadcastOutcome, QueryError> {
         let reservation = BroadcastByteBudget::process().try_reserve_transaction(bytes.len())?;
-        let node = self
-            .verified_current_node()
-            .await
-            .map_err(QueryError::Node)?;
+        let verification_started = tokio::time::Instant::now();
+        let node = self.verified_current_node().await.map_err(|error| {
+            log_endpoint_failure(
+                0,
+                BroadcastStage::Verification,
+                verification_started.elapsed(),
+                &error,
+            );
+            QueryError::Node(error)
+        })?;
         reservation
             .hold_during(async {
+                let send_started = tokio::time::Instant::now();
                 let outcome =
                     zinder_runtime::trace_node_rpc(node.broadcast_transaction(bytes)).await;
                 crate::node_broadcast::record_attempt(0, &outcome);
+                if let Err(error) = &outcome {
+                    log_endpoint_failure(0, BroadcastStage::Send, send_started.elapsed(), error);
+                }
                 outcome.map_err(QueryError::Node)
             })
             .await
