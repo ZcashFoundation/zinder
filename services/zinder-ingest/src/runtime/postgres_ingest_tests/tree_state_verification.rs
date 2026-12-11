@@ -106,6 +106,9 @@ async fn postgres_pass_reports_a_damaged_row_to_readers_until_it_verifies_again(
     let store_damage = CanonicalStoreDamageSignal::default();
     let cancel = CancellationToken::new();
     let observe = async {
+        // Every exit, including a failed read or assertion, stops the pass,
+        // so `join!` cannot wait on a pass that never ends.
+        let _stop_pass = cancel.clone().drop_guard();
         let deadline = tokio::time::Instant::now() + PASS_DEADLINE;
         while store.recorded().await? != Some(completed_cycle()) {
             eyre::ensure!(
@@ -115,7 +118,6 @@ async fn postgres_pass_reports_a_damaged_row_to_readers_until_it_verifies_again(
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        cancel.cancel();
         eyre::Ok(())
     };
     let (observed, ran) = tokio::join!(
