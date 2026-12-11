@@ -399,7 +399,7 @@ impl RemoteChainIndex {
     async fn read_rpc_on_admitted<Req, Resp, Fut>(
         &self,
         admitted: &AdmittedChannel,
-        required_capabilities: &'static [Capability],
+        required_capabilities: &[Capability],
         request: Req,
         invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
     ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
@@ -419,7 +419,7 @@ impl RemoteChainIndex {
     async fn read_rpc_on_optional_admitted<Req, Resp, Fut>(
         &self,
         admitted: Option<&AdmittedChannel>,
-        required_capabilities: &'static [Capability],
+        required_capabilities: &[Capability],
         request: Req,
         invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
     ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
@@ -436,9 +436,60 @@ impl RemoteChainIndex {
         }
     }
 
+    /// Reads with the default retry policy, requiring
+    /// [`Capability::VisibleTipPin`] when `pinned`.
+    async fn read_pinned_rpc<Req, Resp, Fut>(
+        &self,
+        pinned: bool,
+        request: Req,
+        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
+    ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
+    where
+        Req: Clone + Send,
+        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>> + Send,
+    {
+        self.read_pinned_rpc_with_retry_policy(pinned, request, invoke, |status| {
+            Some(IndexerError::from_status(status.clone()).retry_policy())
+        })
+        .await
+    }
+
+    /// Reads on a channel that advertises [`Capability::VisibleTipPin`] when
+    /// `pinned`, including on every retry. A server without it ignores
+    /// `at_visible_tip` and answers unpinned, for example with a mempool
+    /// match, so a pinned read never reaches one.
+    async fn read_pinned_rpc_with_retry_policy<Req, Resp, Fut>(
+        &self,
+        pinned: bool,
+        request: Req,
+        invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
+        retry_policy: impl Fn(&tonic::Status) -> Option<RetryPolicy> + Send + Sync,
+    ) -> Result<(Arc<RemoteChannelSlot>, tonic::Response<Resp>), SlotRpcFailure>
+    where
+        Req: Clone + Send,
+        Fut: Future<Output = Result<tonic::Response<Resp>, tonic::Status>> + Send,
+    {
+        if !pinned {
+            return self
+                .read_rpc_with_retry_policy(request, invoke, retry_policy)
+                .await;
+        }
+        let admitted = self
+            .require_capabilities_channel(VISIBLE_TIP_PIN)
+            .await
+            .map_err(SlotRpcFailure::Error)?;
+        self.read_slot_rpc_with_retry_policy(
+            Some((Arc::clone(admitted.slot()), VISIBLE_TIP_PIN)),
+            request,
+            invoke,
+            retry_policy,
+        )
+        .await
+    }
+
     async fn read_slot_rpc_with_retry_policy<Req, Resp, Fut>(
         &self,
-        target: Option<(Arc<RemoteChannelSlot>, &'static [Capability])>,
+        target: Option<(Arc<RemoteChannelSlot>, &[Capability])>,
         request: Req,
         invoke: impl Fn(WalletQueryClient<Channel>, Req) -> Fut + Send + Sync,
         retry_policy: impl Fn(&tonic::Status) -> Option<RetryPolicy> + Send + Sync,
@@ -507,7 +558,7 @@ impl RemoteChainIndex {
 
     pub(super) async fn require_capabilities_channel(
         &self,
-        required: &'static [Capability],
+        required: &[Capability],
     ) -> Result<AdmittedChannel, IndexerError> {
         let slot = self.channel_slot.load_full();
         if let Some(descriptor) = slot.cached_descriptor()
@@ -633,7 +684,7 @@ impl RemoteChainIndex {
         &self,
         query: CompactRangeQuery,
         admitted: Option<&AdmittedChannel>,
-        required_capabilities: &'static [Capability],
+        required_capabilities: &[Capability],
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
         let blocks = self
             .compact_block_range_call_with_retry_hint(query, None, admitted, required_capabilities)
@@ -651,8 +702,29 @@ impl RemoteChainIndex {
         query: CompactRangeQuery,
         settled_tip: Option<BlockId>,
         admitted: Option<&AdmittedChannel>,
-        required_capabilities: &'static [Capability],
+        required_capabilities: &[Capability],
     ) -> Result<CompactRangeStream<CompactBlockArtifact>, CompactRangeFailure> {
+        let pinned_admission = if query.at_epoch.is_some() {
+            let required = pinned_capabilities(required_capabilities, true);
+            let admitted = match admitted {
+                Some(admitted)
+                    if ensure_advertised_capabilities(admitted.descriptor(), &required).is_ok() =>
+                {
+                    admitted.clone()
+                }
+                Some(_) | None => self
+                    .require_capabilities_channel(&required)
+                    .await
+                    .map_err(compact_range_failure_from_error)?,
+            };
+            Some((admitted, required))
+        } else {
+            None
+        };
+        let (admitted, required_capabilities) = match &pinned_admission {
+            Some((admitted, required)) => (Some(admitted), required.as_slice()),
+            None => (admitted, required_capabilities),
+        };
         let (slot, response) = match self
             .read_rpc_on_optional_admitted(
                 admitted,
@@ -852,7 +924,8 @@ impl RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<(ChainEpoch, Vec<TransparentOutpointSpendStatus>), IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::TransparentOutpointSpendStatusRequest {
                     outpoints: outpoints.iter().map(outpoint_message).collect(),
                     at_epoch_id: None,
@@ -954,7 +1027,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::VisibleTipBlockRequest {
                     at_epoch_id: None,
                     at_visible_tip: at_epoch.map(chain_epoch_pin_message),
@@ -992,7 +1066,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::SettledTipBlockRequest {
                     at_epoch_id: None,
                     at_visible_tip: at_epoch.map(chain_epoch_pin_message),
@@ -1032,7 +1107,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::BlockSelectorRequest {
                     selector: Some(block_selector_to_message(selector)?),
                     at_epoch_id: None,
@@ -1051,7 +1127,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockHeader, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::BlockSelectorRequest {
                     selector: Some(block_selector_to_message(selector)?),
                     at_epoch_id: None,
@@ -1070,7 +1147,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<CompactBlockArtifact, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::CompactBlockRequest {
                     height: height.value(),
                     at_epoch_id: None,
@@ -1142,17 +1220,20 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockNullifiers>, IndexerError> {
-        const REQUIRED: &[Capability] = &[Capability::CompactNullifierRange];
+        let required = pinned_capabilities(
+            &[Capability::CompactNullifierRange],
+            query.at_epoch.is_some(),
+        );
         if query.pools.contains(&CompactPool::Transparent) {
             return Err(IndexerError::invalid_request(
                 "compact nullifier scans accept shielded pools only",
             ));
         }
-        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        let admitted = self.require_capabilities_channel(&required).await?;
         let (slot, response) = self
             .read_rpc_on_admitted(
                 &admitted,
-                REQUIRED,
+                &required,
                 wallet::CompactNullifiersInRangeRequest {
                     start_height: query.start_height.value(),
                     end_height: query.end_height.value(),
@@ -1188,7 +1269,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockBlobArtifact, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::FullBlockRequest {
                     height: height.value(),
                     at_epoch_id: None,
@@ -1221,7 +1303,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
         let (slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::FullBlocksInRangeRequest {
                     start_height: block_range.start.value(),
                     end_height: block_range.end.value(),
@@ -1304,7 +1387,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<TreeStateArtifact, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::TreeStateAtHeightRequest {
                     height: height.value(),
                     at_epoch_id: None,
@@ -1345,7 +1429,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<TreeStateArtifact, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::LatestTreeStateCheckpointRequest {
                     at_epoch_id: None,
                     at_visible_tip: at_epoch.map(chain_epoch_pin_message),
@@ -1376,7 +1461,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
         let (_slot, response) = self
-            .read_rpc(
+            .read_pinned_rpc(
+                at_epoch.is_some(),
                 wallet::SubtreeRootsRequest {
                     shielded_protocol: shielded_protocol_to_message(subtree_root_range.protocol)?
                         as i32,
@@ -1403,7 +1489,8 @@ impl ChainIndex for RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<TxStatus, IndexerError> {
         let response = match self
-            .read_rpc_with_retry_policy(
+            .read_pinned_rpc_with_retry_policy(
+                at_epoch.is_some(),
                 wallet::TransactionRequest {
                     transaction_id: encode_rpc_transaction_id_hex(transaction_id),
                     at_epoch_id: None,
@@ -1439,9 +1526,13 @@ impl ChainIndex for RemoteChainIndex {
             at_visible_tip: query.at_epoch.map(chain_epoch_pin_message),
         };
         let (slot, response) = self
-            .read_rpc(request, async |mut client, request| {
-                client.transparent_address_unspent_outputs(request).await
-            })
+            .read_pinned_rpc(
+                query.at_epoch.is_some(),
+                request,
+                async |mut client, request| {
+                    client.transparent_address_unspent_outputs(request).await
+                },
+            )
             .await
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         Ok(self.unspent_outputs_stream(
@@ -1460,13 +1551,16 @@ impl ChainIndex for RemoteChainIndex {
         addresses: &[TransparentLockHash],
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<TransparentAddressBalance, IndexerError> {
-        const REQUIRED: &[Capability] = &[Capability::TransparentAddressBalances];
+        let required = pinned_capabilities(
+            &[Capability::TransparentAddressBalances],
+            at_epoch.is_some(),
+        );
         validate_address_batch(addresses)?;
-        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        let admitted = self.require_capabilities_channel(&required).await?;
         let (_slot, response) = self
             .read_rpc_on_admitted(
                 &admitted,
-                REQUIRED,
+                &required,
                 wallet::TransparentAddressBalancesRequest {
                     addresses: addresses
                         .iter()
@@ -1503,13 +1597,16 @@ impl ChainIndex for RemoteChainIndex {
         start_height: BlockHeight,
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
-        const REQUIRED: &[Capability] = &[Capability::TransparentAddressesUnspentOutputs];
+        let required = pinned_capabilities(
+            &[Capability::TransparentAddressesUnspentOutputs],
+            at_epoch.is_some(),
+        );
         validate_address_batch(addresses)?;
-        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        let admitted = self.require_capabilities_channel(&required).await?;
         let (slot, response) = self
             .read_rpc_on_admitted(
                 &admitted,
-                REQUIRED,
+                &required,
                 wallet::TransparentAddressesUnspentOutputsRequest {
                     addresses: addresses
                         .iter()
@@ -1921,6 +2018,17 @@ fn ensure_supported_contract_revision(contract_revision: u32) -> Result<(), Inde
         });
     }
     Ok(())
+}
+
+const VISIBLE_TIP_PIN: &[Capability] = &[Capability::VisibleTipPin];
+
+/// Returns `required`, plus [`Capability::VisibleTipPin`] for a pinned read.
+fn pinned_capabilities(required: &[Capability], pinned: bool) -> Vec<Capability> {
+    let mut capabilities = required.to_vec();
+    if pinned {
+        capabilities.push(Capability::VisibleTipPin);
+    }
+    capabilities
 }
 
 fn ensure_advertised_capabilities(

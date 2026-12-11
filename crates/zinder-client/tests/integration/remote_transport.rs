@@ -26,7 +26,7 @@ use tonic::{
     Request, Response, Status,
     body::Body as TonicBody,
     codegen::{BoxFuture, Service, http},
-    server::{NamedService, ServerStreamingService},
+    server::{NamedService, ServerStreamingService, UnaryService},
     transport::{Identity, Server, ServerTlsConfig},
 };
 use tonic_types::ErrorDetails;
@@ -411,6 +411,24 @@ impl Service<http::Request<TonicBody>> for ScriptedCompactRange {
     }
 
     fn call(&mut self, request: http::Request<TonicBody>) -> Self::Future {
+        struct ServerInfoMethod;
+
+        impl UnaryService<wallet::ServerInfoRequest> for ServerInfoMethod {
+            type Response = wallet::ServerInfoResponse;
+            type Future = BoxFuture<Response<Self::Response>, Status>;
+
+            fn call(&mut self, _request: Request<wallet::ServerInfoRequest>) -> Self::Future {
+                Box::pin(async move { Ok(Response::new(super::visible_tip_pin_server_info())) })
+            }
+        }
+
+        if request.uri().path() == "/zinder.v1.wallet.WalletQuery/ServerInfo" {
+            return Box::pin(async move {
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .unary(ServerInfoMethod, request)
+                    .await)
+            });
+        }
         let range_rpc = self.clone();
         Box::pin(async move {
             Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())

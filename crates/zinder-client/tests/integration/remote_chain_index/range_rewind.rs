@@ -178,6 +178,11 @@ impl Service<http::Request<Body>> for ReorgedEndpoint {
         Box::pin(async move {
             let path = request.uri().path().to_owned();
             Ok(match path.as_str() {
+                "/zinder.v1.wallet.WalletQuery/ServerInfo" => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(VisibleTipPinServerInfo, request)
+                        .await
+                }
                 "/zinder.v1.wallet.WalletQuery/VisibleTipBlock" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(ReorgedTip, request)
@@ -190,6 +195,21 @@ impl Service<http::Request<Body>> for ReorgedEndpoint {
                 }
             })
         })
+    }
+}
+
+/// Server info of a reader that serves visible-tip pins.
+#[derive(Clone, Copy)]
+struct VisibleTipPinServerInfo;
+
+impl UnaryService<wallet::ServerInfoRequest> for VisibleTipPinServerInfo {
+    type Response = wallet::ServerInfoResponse;
+    type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
+
+    fn call(&mut self, _: Request<wallet::ServerInfoRequest>) -> Self::Future {
+        ready(Ok(Response::new(
+            super::super::visible_tip_pin_server_info(),
+        )))
     }
 }
 

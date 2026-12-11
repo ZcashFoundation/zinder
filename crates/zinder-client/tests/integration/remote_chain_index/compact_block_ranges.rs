@@ -32,7 +32,7 @@ use zinder_client::{
 use zinder_proto::{
     capabilities::{
         WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-        WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+        WALLET_READ_VISIBLE_TIP_PIN_V1, WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
     },
     v1::wallet,
 };
@@ -232,6 +232,7 @@ impl RangeEndpoint {
                 &[
                     WALLET_READ_COMPACT_BLOCK_RANGE_V2,
                     WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+                    WALLET_READ_VISIBLE_TIP_PIN_V1,
                     WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
                 ],
             )
@@ -241,6 +242,7 @@ impl RangeEndpoint {
                 &[
                     WALLET_READ_COMPACT_BLOCK_RANGE_V2,
                     WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+                    WALLET_READ_VISIBLE_TIP_PIN_V1,
                 ],
             )
         }

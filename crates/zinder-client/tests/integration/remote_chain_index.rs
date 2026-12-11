@@ -2330,7 +2330,10 @@ async fn open_scripted_unspent_stream(
 ) -> eyre::Result<zinder_client::TransparentAddressUnspentOutputsStream> {
     let revision = WalletRevision::WithCapabilities(
         zinder_proto::CONTRACT_REVISION,
-        &[zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2],
+        &[
+            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
+            zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1,
+        ],
     );
     let script = failure.script(epoch, &[0x51]);
     let endpoint = if batch {

@@ -26,9 +26,9 @@ use tonic::{
 };
 use tonic_types::ErrorDetails;
 use zinder_client::{
-    BlockHash, BlockHeight, ChainEpochId, ChainEpochPin, ChainIndex, ErrorReason, IndexerError,
-    Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransactionId,
-    TxStatus,
+    BlockHash, BlockHeight, BlockHeightRange, ChainEpochId, ChainEpochPin, ChainIndex, ErrorReason,
+    IndexerError, Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy,
+    TransactionId, TxStatus,
 };
 use zinder_proto::status_with_reason;
 use zinder_proto::v1::{ops, wallet};
@@ -422,6 +422,67 @@ fn consumer_can_match_preserved_indexer_error_variants_and_retry_policies() {
     }
 }
 
+/// Pinned reads never reach a server without visible-tip pins.
+///
+/// Such a server ignores `at_visible_tip` and could answer unpinned, for
+/// example with a mempool match.
+#[tokio::test]
+async fn pinned_lookup_is_never_sent_to_a_server_without_visible_tip_pins() -> eyre::Result<()> {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let endpoint = spawn_service(ScriptedTransaction {
+        status: Arc::new(Status::not_found("scripted mempool miss")),
+        attempts: Arc::clone(&attempts),
+        serves_visible_tip_pins: false,
+    })
+    .await?;
+    let chain_index = RemoteChainIndex::connect_with_options(
+        RemoteOpenOptions {
+            endpoint,
+            network: Network::ZcashRegtest,
+        },
+        RemoteClientOptions::default().with_read_retries(),
+    )?;
+    let outcome = chain_index
+        .transaction_by_id(TRANSACTION_ID, Some(PIN))
+        .await;
+    let Err(IndexerError::FailedPrecondition { reason }) = outcome else {
+        return Err(eyre!("expected a missing-capability refusal: {outcome:?}"));
+    };
+    assert!(
+        reason.contains("wallet.read.visible_tip_pin_v1"),
+        "{reason}"
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 0);
+
+    let height = BlockHeight::new(1);
+    let refusals = [
+        chain_index.visible_tip_block(Some(PIN)).await.err(),
+        chain_index.settled_tip_block(Some(PIN)).await.err(),
+        chain_index.compact_block_at(height, Some(PIN)).await.err(),
+        chain_index
+            .compact_blocks_in_range(BlockHeightRange::inclusive(height, height), Some(PIN))
+            .await
+            .err(),
+        chain_index.full_block_at(height, Some(PIN)).await.err(),
+        chain_index.tree_state_at(height, Some(PIN)).await.err(),
+        chain_index
+            .latest_tree_state_checkpoint(Some(PIN))
+            .await
+            .err(),
+    ];
+    for refusal in refusals {
+        assert!(
+            matches!(&refusal, Some(IndexerError::FailedPrecondition { reason })
+                if reason.contains("wallet.read.visible_tip_pin_v1")),
+            "{refusal:?}"
+        );
+    }
+
+    let _unpinned = chain_index.transaction_by_id(TRANSACTION_ID, None).await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
 async fn lookup(
     status: Status,
     at_epoch: Option<ChainEpochPin>,
@@ -439,6 +500,7 @@ async fn scripted_lookup(
     let endpoint = spawn_service(ScriptedTransaction {
         status: Arc::new(status),
         attempts: Arc::clone(&attempts),
+        serves_visible_tip_pins: true,
     })
     .await?;
     let chain_index = RemoteChainIndex::connect_with_options(
@@ -481,6 +543,7 @@ where
 struct ScriptedTransaction {
     status: Arc<Status>,
     attempts: Arc<AtomicUsize>,
+    serves_visible_tip_pins: bool,
 }
 
 impl NamedService for ScriptedTransaction {
@@ -513,6 +576,33 @@ where
             }
         }
 
+        struct ServerInfoMethod(bool);
+
+        impl UnaryService<wallet::ServerInfoRequest> for ServerInfoMethod {
+            type Response = wallet::ServerInfoResponse;
+            type Future = BoxFuture<Response<Self::Response>, Status>;
+
+            fn call(&mut self, _request: Request<wallet::ServerInfoRequest>) -> Self::Future {
+                let mut reply = super::visible_tip_pin_server_info();
+                if !self.0
+                    && let Some(common) = reply
+                        .info
+                        .as_mut()
+                        .and_then(|wallet_info| wallet_info.common.as_mut())
+                {
+                    common.capabilities.clear();
+                }
+                Box::pin(async move { Ok(Response::new(reply)) })
+            }
+        }
+
+        if request.uri().path() == "/zinder.v1.wallet.WalletQuery/ServerInfo" {
+            let method = ServerInfoMethod(self.serves_visible_tip_pins);
+            return Box::pin(async move {
+                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                Ok(grpc.unary(method, request).await)
+            });
+        }
         if request.uri().path() != "/zinder.v1.wallet.WalletQuery/Transaction" {
             return Box::pin(async move {
                 Ok(Status::new(Code::Unimplemented, "scripted service").into_http())
