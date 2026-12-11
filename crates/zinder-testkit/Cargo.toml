@@ -14,11 +14,10 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 color-eyre.workspace = true
+eyre.workspace = true
 hex.workspace = true
 http.workspace = true
 hyper-util.workspace = true
-eyre.workspace = true
-hex.workspace = true
 incrementalmerkletree = { workspace = true, features = ["legacy-api"] }
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true

@@ -147,6 +147,8 @@ impl CapturedListener {
             proxy_protocol,
             tls: None,
             range_admission: RangeAdmissionPolicy::default(),
+            public_status: None,
+            reflection: true,
         };
         runtime.spawn(serve_listener(
             &supervision,
@@ -330,6 +332,7 @@ async fn records_no_client_address_beside_request_parameters(
         .server
         .check_wallet_request_spans(&DRIVEN_METHODS)?;
     listener.server.check_node_rpc_span()?;
+    listener.server.check_wallet_rpc_completed_event()?;
     let client_addresses = channel.client_addresses();
     let parameters = request_parameters();
     listener.server.check_client_addresses(&client_addresses)?;

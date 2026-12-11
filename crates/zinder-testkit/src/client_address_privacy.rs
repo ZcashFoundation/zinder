@@ -67,6 +67,10 @@ const WALLET_REQUEST_SPAN: &str = "wallet.request";
 /// sampled `wallet.request` trace.
 const NODE_RPC_SPAN: &str = "node.rpc";
 
+/// The `event` field of the per-call log a public listener writes while
+/// `observability.wallet_rpc_log_sampling_rate` is above 0.
+const WALLET_RPC_COMPLETED_EVENT: &str = "wallet_rpc_completed";
+
 thread_local! {
     static SERVER_THREAD_CAPTURE: RefCell<Option<(DefaultGuard, LocalRecorderGuard<'static>)>> =
         const { RefCell::new(None) };
@@ -261,6 +265,24 @@ impl CapturingServerRuntime {
         Ok(())
     }
 
+    /// Fails unless the listener wrote a `wallet_rpc_completed` event, so the
+    /// checks cover the per-call log that the child process turns on.
+    ///
+    /// # Errors
+    ///
+    /// Reports that no such event was captured.
+    pub fn check_wallet_rpc_completed_event(&self) -> Result<()> {
+        if !self
+            .log
+            .events()
+            .iter()
+            .any(|event| event.field("event") == Some(WALLET_RPC_COMPLETED_EVENT))
+        {
+            bail!("no {WALLET_RPC_COMPLETED_EVENT} event was captured");
+        }
+        Ok(())
+    }
+
     /// Every captured event and span at `minimum` or above, as a description
     /// and each value recorded on its fields. A span field contributes every
     /// value it held, not only the last one.
@@ -335,6 +357,8 @@ pub fn is_trace_export_child() -> bool {
 /// binary, with a collector configured so that the production tracing setup
 /// turns on trace export, and with it the `wallet.request` span.
 ///
+/// The child also logs a `wallet_rpc_completed` event for every call.
+///
 /// Trace export is a process-wide switch, so the child keeps it away from
 /// every other test in the binary. `module_path` is the caller's
 /// `module_path!()` and `test` its function name. The child must call
@@ -357,6 +381,7 @@ pub async fn run_with_trace_export(module_path: &str, test: &str) -> Result<()> 
             UNREACHABLE_OTLP_ENDPOINT,
         )
         .env_remove("ZINDER_OBSERVABILITY__SAMPLING_RATE")
+        .env("ZINDER_OBSERVABILITY__WALLET_RPC_LOG_SAMPLING_RATE", "1")
         .stdin(Stdio::null())
         .output()
         .await?;

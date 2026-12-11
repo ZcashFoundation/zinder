@@ -219,8 +219,9 @@ The `zodl-ohttp` citations are to
   ([librustzcash#1737](https://github.com/zcash/librustzcash/issues/1737)),
   which an `info` log of request heights would undo. No ZIP states a server
   logging rule. Listener tests capture every event, span, and metric of the
-  listener's threads while a client drives the `CompactTxStreamer` methods
-  and the transparent and transaction `WalletQuery` methods, and a
+  listener's threads, including a `wallet_rpc_completed` event for every
+  call, while a client drives the `CompactTxStreamer` methods and the
+  transparent and transaction `WalletQuery` methods, and a
   `SendTransaction` sent alone on a new connection reaches the node. Reopen
   if abuse handling needs per-client request logs; that need belongs at the
   relay.

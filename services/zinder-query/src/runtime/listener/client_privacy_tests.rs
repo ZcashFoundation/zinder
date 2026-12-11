@@ -56,7 +56,7 @@ const SPENT_TRANSACTION: &str = "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e
 const ACCEPTED_TRANSACTION: [u8; 32] = [0xa9; 32];
 const SENT_TRANSACTION: [u8; 48] = [0xc4; 48];
 const ADDRESS_HASH: [u8; 20] = [0x5e; 20];
-const SCRIPT_HASH: [u8; 32] = [0x4f; 32];
+const LOCK_HASH: [u8; 32] = [0x4f; 32];
 
 /// The native listener, served on a captured runtime.
 struct CapturedListener {
@@ -152,9 +152,9 @@ fn by_address() -> wallet::AddressLookup {
     }
 }
 
-fn by_script_hash() -> wallet::AddressLookup {
+fn by_lock_hash() -> wallet::AddressLookup {
     wallet::AddressLookup {
-        selector: Some(Selector::ScriptHash(SCRIPT_HASH.to_vec())),
+        selector: Some(Selector::LockHash(LOCK_HASH.to_vec())),
     }
 }
 
@@ -176,7 +176,7 @@ fn request_parameters() -> Vec<RequestParameter> {
     parameters.extend(
         [
             ADDRESS_HASH.to_vec(),
-            SCRIPT_HASH.to_vec(),
+            LOCK_HASH.to_vec(),
             ACCEPTED_TRANSACTION.to_vec(),
             SENT_TRANSACTION.to_vec(),
         ]
@@ -209,14 +209,14 @@ async fn drive_transparent_and_transaction_methods(
     .await;
     settle(
         wallet.transparent_address_balances(wallet::TransparentAddressBalancesRequest {
-            addresses: vec![by_address(), by_script_hash()],
+            addresses: vec![by_address(), by_lock_hash()],
             at_epoch_id: None,
         }),
     )
     .await;
     if let Some(mut pages) = settle(wallet.transparent_addresses_unspent_outputs(
         wallet::TransparentAddressesUnspentOutputsRequest {
-            addresses: vec![by_script_hash()],
+            addresses: vec![by_lock_hash()],
             start_height: utxo_height,
             at_epoch_id: None,
         },
@@ -285,6 +285,7 @@ async fn records_no_client_address_beside_request_parameters(
         .server
         .check_wallet_request_spans(&DRIVEN_METHODS)?;
     listener.server.check_node_rpc_span()?;
+    listener.server.check_wallet_rpc_completed_event()?;
     let client_addresses = channel.client_addresses();
     let parameters = request_parameters();
     listener.server.check_client_addresses(&client_addresses)?;
