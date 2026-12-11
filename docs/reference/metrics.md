@@ -157,15 +157,18 @@ stages it owns:
 | `projector_applied` | projector | From that commit to applying it to the wallet store. |
 | `reader_published` | lightwalletd compatibility, query | From that commit to the reader publishing a view that serves it. |
 
-The writer stamps each chain epoch with its wall-clock time just before the
-commit, and every stage after `writer_commit` measures from that stamp. Each
-of those stages includes the ones before it, so comparing one quantile across
-stages shows roughly where the time goes. Runtimes on different hosts need synchronized
-clocks; a stage that reads a clock earlier than the stamp records zero. Each
-runtime counts only commits made after it started, and each chain epoch once,
-so replayed history and a reader republishing the same epoch add no samples. The time between the node accepting a block and the writer's next poll
-is outside Zinder and needs an external probe. Buckets run from 5 milliseconds
-to 30 seconds.
+The writer stamps each chain epoch with its wall-clock time when it finishes
+preparing the block, before its last pre-commit checks, and every stage after
+`writer_commit` measures from that stamp. Those stages therefore include the
+checks, which take one node round trip when retained-history checks run. Each
+stage includes the ones before it, so comparing one quantile across stages
+shows roughly where the time goes. Runtimes on different hosts need
+synchronized clocks; a stage that reads a clock earlier than the stamp records
+zero. Each runtime counts only commits made after it started, and each chain
+epoch once, so replayed history and a reader republishing the same epoch add
+no samples. The time between the node accepting a block and the writer's next
+poll is outside Zinder and needs an external probe. Buckets run from 5
+milliseconds to 30 seconds.
 
 ## zinder-ingest
 

@@ -5,12 +5,12 @@
 //! and to the readers that publish it. Each runtime records the stage it owns
 //! in `zinder_chain_tip_visibility_delay_seconds{stage}`.
 //!
-//! The writer stamps each chain epoch with its wall-clock creation time just
-//! before the commit that makes the epoch visible. Every stage after the
-//! commit measures from that stamp, so the stages are cumulative and the
-//! difference between two of them is the time spent between them. They compare wall clocks, so roles on
-//! different hosts need synchronized clocks, and a stage that reads an
-//! earlier time than the stamp records zero.
+//! The writer stamps each chain epoch with its wall-clock creation time when
+//! it finishes preparing the block, before its last pre-commit checks. Every
+//! stage after the commit measures from that stamp, so it includes those
+//! checks, and each stage includes the ones before it. The stages compare
+//! wall clocks, so roles on different hosts need synchronized clocks, and a
+//! stage that reads an earlier time than the stamp records zero.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
