@@ -20,8 +20,14 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose,
 };
+use rustls::{
+    NamedGroup, ServerConfig,
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _},
+};
 use tempfile::TempDir;
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{
     Request, Response, Status,
     transport::{Certificate, Identity, Server, ServerTlsConfig},
@@ -206,7 +212,7 @@ impl Drop for RunningIndexer {
 /// Starts an indexer that requires a client certificate issued by the test CA.
 async fn start_mutual_tls_indexer(pki: &TestPki) -> Result<RunningIndexer> {
     // The workspace builds rustls with two crypto providers, so the server
-    // side needs a process default; the client falls back to ring on its own.
+    // side needs a process default; the client brings its own provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let service = ChainTipService::default();
     let served_calls = Arc::clone(&service.served_calls);
@@ -510,5 +516,119 @@ fn invalid_inline_pem_is_rejected_without_leaking_material() -> Result<()> {
         Some(ZebraTransportError::TlsConfigRejected(reason))
             if reason.contains("contains no PEM private key") && !reason.contains("CERTIFICATE")
     ));
+    Ok(())
+}
+
+/// Indexer whose TLS accepts only the given key-exchange groups. Each
+/// handshake reports the group it negotiated.
+struct KeyExchangeIndexer {
+    endpoint_url: String,
+    negotiated_groups: mpsc::UnboundedReceiver<Option<NamedGroup>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for KeyExchangeIndexer {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn start_indexer_accepting_groups(
+    pki: &TestPki,
+    kx_groups: Vec<&'static dyn SupportedKxGroup>,
+) -> Result<KeyExchangeIndexer> {
+    let provider = CryptoProvider {
+        kx_groups,
+        ..aws_lc_rs::default_provider()
+    };
+    let chain = CertificateDer::pem_slice_iter(pki.server_cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes())?;
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (negotiated_sender, negotiated_groups) = mpsc::unbounded_channel();
+    let (incoming_sender, incoming) = mpsc::channel::<std::io::Result<tokio::io::DuplexStream>>(4);
+
+    // The TLS session ends here and its plaintext reaches the gRPC server
+    // through an in-memory pipe, so the test can read the negotiated group.
+    let accept = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let negotiated_sender = negotiated_sender.clone();
+            let incoming_sender = incoming_sender.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    let _ = negotiated_sender.send(None);
+                    return;
+                };
+                let group = tls
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(SupportedKxGroup::name);
+                let _ = negotiated_sender.send(group);
+                let (mut server_side, client_side) = tokio::io::duplex(64 * 1024);
+                if incoming_sender.send(Ok(client_side)).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut tls, &mut server_side).await;
+                }
+            });
+        }
+    });
+    let server = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(IndexerServer::new(ChainTipService::default()))
+            .serve_with_incoming(ReceiverStream::new(incoming))
+            .await;
+    });
+    Ok(KeyExchangeIndexer {
+        endpoint_url: format!("https://{address}"),
+        negotiated_groups,
+        tasks: vec![accept, server],
+    })
+}
+
+async fn negotiated_group(indexer: &mut KeyExchangeIndexer) -> Result<Option<NamedGroup>> {
+    tokio::time::timeout(SUBSCRIBE_DEADLINE, indexer.negotiated_groups.recv())
+        .await?
+        .ok_or_else(|| eyre!("the indexer reported no handshake"))
+}
+
+#[tokio::test]
+async fn hybrid_only_indexer_negotiates_x25519_mlkem768() -> Result<()> {
+    let pki = TestPki::generate()?;
+    let mut indexer =
+        start_indexer_accepting_groups(&pki, vec![aws_lc_rs::kx_group::X25519MLKEM768]).await?;
+    let target = ZebraIndexerSourceTarget::new(indexer.endpoint_url.clone())
+        .with_tls(NodeIndexerTls::new().with_ca_cert_path(pki.ca_cert()));
+
+    assert_eq!(first_tip(target).await?, TIP_HEIGHT);
+    assert_eq!(
+        negotiated_group(&mut indexer).await?,
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn classical_only_indexer_still_negotiates_x25519() -> Result<()> {
+    let pki = TestPki::generate()?;
+    let mut indexer =
+        start_indexer_accepting_groups(&pki, vec![aws_lc_rs::kx_group::X25519]).await?;
+    let target = ZebraIndexerSourceTarget::new(indexer.endpoint_url.clone())
+        .with_tls(NodeIndexerTls::new().with_ca_cert_path(pki.ca_cert()));
+
+    assert_eq!(first_tip(target).await?, TIP_HEIGHT);
+    assert_eq!(
+        negotiated_group(&mut indexer).await?,
+        Some(NamedGroup::X25519)
+    );
     Ok(())
 }

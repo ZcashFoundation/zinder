@@ -24,15 +24,23 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioIo;
 use jsonrpsee::http_client::{HeaderMap, HttpClient, HttpClientBuilder, RpcServiceBuilder};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
 use secrecy::ExposeSecret as _;
 use thiserror::Error;
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use tonic::transport::{Channel, Endpoint, Uri};
 
 use crate::{
     IndexerTlsMaterial, NodeIndexerTls, SourceError, SourceFailureClass, ZebraIndexerSourceTarget,
@@ -66,6 +74,21 @@ const ZEBRA_INDEXER_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// TCP keep-alive probe interval. Catches dead-peer cases the HTTP/2
 /// layer's PING/PONG cannot detect on every platform.
 const ZEBRA_INDEXER_TCP_KEEPALIVE: Duration = Duration::from_secs(45);
+
+/// Key-exchange groups an indexer TLS client offers, most preferred first.
+///
+/// The hybrid post-quantum group `X25519MLKEM768` leads so a node that
+/// accepts only hybrid groups can complete the handshake; the classical
+/// groups follow so a node without post-quantum support still negotiates
+/// `X25519`.
+static ZEBRA_INDEXER_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::X25519,
+    aws_lc_rs::kx_group::SECP256R1,
+    aws_lc_rs::kx_group::SECP384R1,
+];
+
+const ALPN_H2: &[u8] = b"h2";
 
 /// Failure modes a [`build_zebra_json_rpc_client`] or
 /// [`connect_zebra_indexer_channel`] call can raise.
@@ -179,10 +202,12 @@ pub async fn connect_zebra_indexer_channel(
     target: &ZebraIndexerSourceTarget,
     options: ZebraIndexerChannelOptions,
 ) -> Result<Channel, ZebraTransportError> {
-    zebra_indexer_endpoint(target, options)?
-        .connect()
-        .await
-        .map_err(|error| ZebraTransportError::ConnectFailed(transport_error_chain(&error)))
+    let endpoint = zebra_indexer_endpoint(target, options)?;
+    let connected = match endpoint.tls {
+        Some(tls) => endpoint.channel.connect_with_connector(tls).await,
+        None => endpoint.channel.connect().await,
+    };
+    connected.map_err(|error| ZebraTransportError::ConnectFailed(transport_error_chain(&error)))
 }
 
 /// Builds a lazily connecting HTTP/2 channel to a Zebra Indexer endpoint.
@@ -196,7 +221,11 @@ pub fn connect_zebra_indexer_channel_lazy(
     target: &ZebraIndexerSourceTarget,
     options: ZebraIndexerChannelOptions,
 ) -> Result<Channel, ZebraTransportError> {
-    Ok(zebra_indexer_endpoint(target, options)?.connect_lazy())
+    let endpoint = zebra_indexer_endpoint(target, options)?;
+    Ok(match endpoint.tls {
+        Some(tls) => endpoint.channel.connect_with_connector_lazy(tls),
+        None => endpoint.channel.connect_lazy(),
+    })
 }
 
 /// Checks that an indexer channel to `target` can be built, without
@@ -219,84 +248,225 @@ pub fn validate_zebra_indexer_endpoint(
     .map(drop)
 }
 
+/// The port an `https://` indexer URL without an explicit port refers to.
+const HTTPS_DEFAULT_PORT: u16 = 443;
+
 /// Placeholder timeout for [`validate_zebra_indexer_endpoint`], which builds
 /// an endpoint it never connects.
 const ZEBRA_INDEXER_TLS_VALIDATION_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// An indexer channel endpoint and, for `https://`, the connector that runs
+/// its TLS handshake.
+struct ZebraIndexerEndpoint {
+    channel: Endpoint,
+    tls: Option<ZebraIndexerTlsConnector>,
+}
+
 fn zebra_indexer_endpoint(
     target: &ZebraIndexerSourceTarget,
     options: ZebraIndexerChannelOptions,
-) -> Result<Endpoint, ZebraTransportError> {
-    let endpoint = Endpoint::from_shared(target.endpoint_url.clone())
-        .map_err(|error| ZebraTransportError::InvalidEndpoint(error.to_string()))?
-        .connect_timeout(options.connect_timeout)
-        .timeout(options.request_timeout)
-        .http2_keep_alive_interval(ZEBRA_INDEXER_HTTP2_KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(ZEBRA_INDEXER_HTTP2_KEEPALIVE_TIMEOUT)
-        .tcp_keepalive(Some(ZEBRA_INDEXER_TCP_KEEPALIVE));
-    if endpoint.uri().scheme_str() != Some("https") {
+) -> Result<ZebraIndexerEndpoint, ZebraTransportError> {
+    let parsed = Endpoint::from_shared(target.endpoint_url.clone())
+        .map_err(|error| ZebraTransportError::InvalidEndpoint(error.to_string()))?;
+    let target_uri = parsed.uri().clone();
+    if target_uri.scheme_str() != Some("https") {
         if target.tls.is_some() {
             return Err(ZebraTransportError::TlsConfigRejected(
                 "indexer TLS settings require an https:// indexer URL".to_owned(),
             ));
         }
-        return Ok(endpoint);
+        return Ok(ZebraIndexerEndpoint {
+            channel: with_indexer_channel_policy(parsed, options),
+            tls: None,
+        });
     }
-    let tls_config = zebra_indexer_tls_config(target.tls.as_ref(), options.connect_timeout)?;
-    endpoint
-        .tls_config(tls_config)
-        .map_err(|error| ZebraTransportError::TlsConfigRejected(transport_error_chain(&error)))
+    let tls = ZebraIndexerTlsConnector::new(target.tls.as_ref(), &target_uri, options)?;
+    // tonic accepts an `https` URI only when it runs the TLS handshake
+    // itself, so the channel carries the endpoint's `http` form, and
+    // `origin` keeps `https` and the authority on every request. The
+    // connector dials the `http` form, so it names the port explicitly:
+    // without one it would dial 80 instead of the `https` default 443.
+    let host = target_uri.host().unwrap_or_default();
+    let port = target_uri.port_u16().unwrap_or(HTTPS_DEFAULT_PORT);
+    let plaintext_form = Endpoint::from_shared(format!("http://{host}:{port}"))
+        .map_err(|error| ZebraTransportError::InvalidEndpoint(error.to_string()))?;
+    Ok(ZebraIndexerEndpoint {
+        channel: with_indexer_channel_policy(plaintext_form.origin(target_uri), options),
+        tls: Some(tls),
+    })
 }
 
-fn zebra_indexer_tls_config(
+fn with_indexer_channel_policy(
+    endpoint: Endpoint,
+    options: ZebraIndexerChannelOptions,
+) -> Endpoint {
+    endpoint
+        .connect_timeout(options.connect_timeout)
+        .timeout(options.request_timeout)
+        .http2_keep_alive_interval(ZEBRA_INDEXER_HTTP2_KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(ZEBRA_INDEXER_HTTP2_KEEPALIVE_TIMEOUT)
+        .tcp_keepalive(Some(ZEBRA_INDEXER_TCP_KEEPALIVE))
+}
+
+/// The crypto provider of indexer TLS clients: aws-lc-rs with
+/// [`ZEBRA_INDEXER_KX_GROUPS`].
+fn zebra_indexer_crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: ZEBRA_INDEXER_KX_GROUPS.to_vec(),
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+/// Builds the rustls client configuration for an `https://` indexer.
+///
+/// `None` verifies the node against the system roots and presents no client
+/// certificate. The client offers only HTTP/2.
+fn zebra_indexer_client_config(
     tls: Option<&NodeIndexerTls>,
-    handshake_timeout: Duration,
-) -> Result<ClientTlsConfig, ZebraTransportError> {
-    let mut config = ClientTlsConfig::new().timeout(handshake_timeout);
-    config = match tls.and_then(|tls| tls.ca_cert.as_ref()) {
-        Some(ca_cert) => config.ca_certificate(Certificate::from_pem(load_pem_certificates(
-            ca_cert,
-            "CA certificate",
-        )?)),
-        None => config.with_native_roots(),
+) -> Result<ClientConfig, ZebraTransportError> {
+    let mut roots = RootCertStore::empty();
+    if let Some(ca_cert) = tls.and_then(|tls| tls.ca_cert.as_ref()) {
+        // A configured CA is the only trust root, so a certificate it holds
+        // that does not parse is an error, never a silently smaller store.
+        for certificate in load_pem_certificates(ca_cert, "CA certificate")? {
+            roots.add(certificate).map_err(|error| {
+                tls_material_error(ca_cert, "CA certificate", error.to_string())
+            })?;
+        }
+    } else {
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        if roots.is_empty() {
+            return Err(ZebraTransportError::TlsConfigRejected(
+                "no trusted root certificates were found on this host".to_owned(),
+            ));
+        }
+    }
+    let builder = ClientConfig::builder_with_provider(Arc::new(zebra_indexer_crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ZebraTransportError::TlsConfigRejected(error.to_string()))?
+        .with_root_certificates(roots);
+    let mut config = match tls.and_then(|tls| tls.client_identity.as_ref()) {
+        Some(identity) => {
+            let cert_chain = load_pem_certificates(&identity.cert, "client certificate")?;
+            let key = load_pem_private_key(&identity.key)?;
+            builder
+                .with_client_auth_cert(cert_chain, key)
+                .map_err(|error| ZebraTransportError::TlsConfigRejected(error.to_string()))?
+        }
+        None => builder.with_no_client_auth(),
     };
-    if let Some(identity) = tls.and_then(|tls| tls.client_identity.as_ref()) {
-        let cert_chain = load_pem_certificates(&identity.cert, "client certificate")?;
-        let key = load_pem_private_key(&identity.key)?;
-        config = config.identity(Identity::from_pem(cert_chain, key));
-    }
-    if let Some(server_name) = tls.and_then(|tls| tls.server_name.as_ref()) {
-        config = config.domain_name(server_name.clone());
-    }
+    config.alpn_protocols = vec![ALPN_H2.to_vec()];
     Ok(config)
 }
 
-/// Reads and validates a PEM certificate chain from file or inline material.
+/// Opens the TCP connection to an `https://` indexer and runs the TLS
+/// handshake with [`zebra_indexer_client_config`].
+#[derive(Clone)]
+struct ZebraIndexerTlsConnector {
+    tcp: HttpConnector,
+    tls: TlsConnector,
+    server_name: ServerName<'static>,
+    handshake_timeout: Duration,
+}
+
+impl ZebraIndexerTlsConnector {
+    fn new(
+        tls: Option<&NodeIndexerTls>,
+        target_uri: &Uri,
+        options: ZebraIndexerChannelOptions,
+    ) -> Result<Self, ZebraTransportError> {
+        let config = zebra_indexer_client_config(tls)?;
+        // A URI host keeps the brackets around an IPv6 literal; a server name
+        // takes the bare address.
+        let host = target_uri.host().unwrap_or_default();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|bracketed| bracketed.strip_suffix(']'))
+            .unwrap_or(host);
+        let name = tls
+            .and_then(|tls| tls.server_name.as_deref())
+            .unwrap_or(host);
+        let server_name = ServerName::try_from(name.to_owned()).map_err(|error| {
+            ZebraTransportError::TlsConfigRejected(format!(
+                "indexer TLS server name is invalid: {error}"
+            ))
+        })?;
+        let mut tcp = HttpConnector::new();
+        tcp.enforce_http(false);
+        tcp.set_nodelay(true);
+        tcp.set_keepalive(Some(ZEBRA_INDEXER_TCP_KEEPALIVE));
+        tcp.set_connect_timeout(Some(options.connect_timeout));
+        Ok(Self {
+            tcp,
+            tls: TlsConnector::from(Arc::new(config)),
+            server_name,
+            handshake_timeout: options.connect_timeout,
+        })
+    }
+}
+
+type ZebraIndexerConnectError = Box<dyn std::error::Error + Send + Sync>;
+
+impl tower::Service<Uri> for ZebraIndexerTlsConnector {
+    type Response = TokioIo<TlsStream<TcpStream>>;
+    type Error = ZebraIndexerConnectError;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        tower::Service::<Uri>::poll_ready(&mut self.tcp, context).map_err(Into::into)
+    }
+
+    fn call(&mut self, channel_uri: Uri) -> Self::Future {
+        let connecting = tower::Service::call(&mut self.tcp, channel_uri);
+        let tls = self.tls.clone();
+        let server_name = self.server_name.clone();
+        let handshake_timeout = self.handshake_timeout;
+        Box::pin(async move {
+            let tcp = connecting.await?.into_inner();
+            let stream = tokio::time::timeout(handshake_timeout, tls.connect(server_name, tcp))
+                .await
+                .map_err(|_| IndexerTlsHandshakeTimedOut)??;
+            if stream.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
+                return Err(Http2NotNegotiated.into());
+            }
+            Ok(TokioIo::new(stream))
+        })
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("the indexer TLS handshake timed out")]
+struct IndexerTlsHandshakeTimedOut;
+
+#[derive(Debug, Error)]
+#[error("the indexer did not negotiate HTTP/2 during the TLS handshake")]
+struct Http2NotNegotiated;
+
+/// Reads and parses a PEM certificate chain from file or inline material.
 ///
-/// tonic skips unparsable entries, so material without certificates would
-/// otherwise yield an empty trust store or chain without an error.
+/// Material without certificates is an error rather than an empty trust
+/// store or chain.
 fn load_pem_certificates(
     material: &IndexerTlsMaterial,
     role: &'static str,
-) -> Result<Vec<u8>, ZebraTransportError> {
+) -> Result<Vec<CertificateDer<'static>>, ZebraTransportError> {
     let pem = match material {
         IndexerTlsMaterial::File(path) => read_tls_file(path, role)?,
         IndexerTlsMaterial::Inline(secret) => secret.expose_secret().as_bytes().to_vec(),
     };
     parse_certificates(&pem)
-        .map_err(|reason| tls_material_error(material, role, reason.to_string()))?;
-    Ok(pem)
+        .map_err(|reason| tls_material_error(material, role, reason.to_string()))
 }
 
-fn load_pem_private_key(material: &IndexerTlsMaterial) -> Result<Vec<u8>, ZebraTransportError> {
+fn load_pem_private_key(
+    material: &IndexerTlsMaterial,
+) -> Result<PrivateKeyDer<'static>, ZebraTransportError> {
     const ROLE: &str = "client key";
     let pem = match material {
         IndexerTlsMaterial::File(path) => read_tls_file(path, ROLE)?,
         IndexerTlsMaterial::Inline(secret) => secret.expose_secret().as_bytes().to_vec(),
     };
-    parse_private_key(&pem)
-        .map_err(|reason| tls_material_error(material, ROLE, reason.to_string()))?;
-    Ok(pem)
+    parse_private_key(&pem).map_err(|reason| tls_material_error(material, ROLE, reason.to_string()))
 }
 
 fn tls_material_error(
@@ -597,6 +767,102 @@ fn record_transport_event(peer: &str, event: TransportEvent, reason: &'static st
         "reason" => reason,
     )
     .increment(1);
+}
+
+#[cfg(test)]
+mod indexer_tls_tests {
+    use std::time::Duration;
+
+    use rustls::NamedGroup;
+
+    use super::{
+        ZebraIndexerChannelOptions, ZebraTransportError, validate_zebra_indexer_endpoint,
+        zebra_indexer_client_config, zebra_indexer_endpoint,
+    };
+    use crate::{NodeIndexerTls, ZebraIndexerSourceTarget};
+
+    fn test_tls() -> eyre::Result<NodeIndexerTls> {
+        let ca = rcgen::generate_simple_self_signed(vec!["indexer.test".to_owned()])?;
+        Ok(NodeIndexerTls::new().with_ca_cert_pem(ca.cert.pem()))
+    }
+
+    #[test]
+    fn indexer_client_offers_the_hybrid_post_quantum_group_first() -> eyre::Result<()> {
+        let tls = test_tls()?;
+        let config = zebra_indexer_client_config(Some(&tls))?;
+        let offered = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            offered,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
+        assert_eq!(config.alpn_protocols, [b"h2".to_vec()]);
+        Ok(())
+    }
+
+    #[test]
+    fn https_endpoint_runs_its_own_tls_handshake() -> eyre::Result<()> {
+        let options = ZebraIndexerChannelOptions {
+            connect_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(1),
+        };
+        let https = ZebraIndexerSourceTarget::new("https://127.0.0.1:8230").with_tls(test_tls()?);
+        let endpoint = zebra_indexer_endpoint(&https, options)?;
+        assert!(endpoint.tls.is_some());
+        assert_eq!(endpoint.channel.uri().scheme_str(), Some("http"));
+
+        let plaintext = ZebraIndexerSourceTarget::new("http://127.0.0.1:8230");
+        let endpoint = zebra_indexer_endpoint(&plaintext, options)?;
+        assert!(endpoint.tls.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn https_endpoint_without_a_port_dials_443() -> eyre::Result<()> {
+        let options = ZebraIndexerChannelOptions {
+            connect_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(1),
+        };
+        for (url, host, port) in [
+            ("https://indexer.test", "indexer.test", 443),
+            ("https://[::1]", "[::1]", 443),
+            ("https://indexer.test:8230", "indexer.test", 8230),
+        ] {
+            let target = ZebraIndexerSourceTarget::new(url).with_tls(test_tls()?);
+            let dialed = zebra_indexer_endpoint(&target, options)?
+                .channel
+                .uri()
+                .clone();
+            assert_eq!(dialed.scheme_str(), Some("http"), "{url}");
+            assert_eq!(dialed.host(), Some(host), "{url}");
+            assert_eq!(dialed.port_u16(), Some(port), "{url}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_ca_with_an_unparsable_certificate_is_rejected() {
+        let garbage_der =
+            "-----BEGIN CERTIFICATE-----\nAAECAwQFBgcICQ==\n-----END CERTIFICATE-----\n";
+        let tls = NodeIndexerTls::new().with_ca_cert_pem(garbage_der);
+        let target = ZebraIndexerSourceTarget::new("https://indexer.test").with_tls(tls);
+
+        let validated = validate_zebra_indexer_endpoint(&target);
+        assert!(
+            matches!(validated, Err(ZebraTransportError::TlsConfigRejected(_))),
+            "a CA certificate that does not parse must fail validation: {validated:?}"
+        );
+    }
 }
 
 #[cfg(test)]
