@@ -576,6 +576,11 @@ fn decode_verification_record(
             "recorded next height {next_height} is outside the u32 range"
         ));
     };
+    if site.is_none() && (damage_height.is_some() || pool.is_some()) {
+        return PostgresTreeStateVerificationRecord::Unreadable(
+            "recorded damage height or pool names no damage site".to_owned(),
+        );
+    }
     let damage_height = damage_height.map(u32::try_from).transpose();
     let site = match (site, damage_height) {
         (None, _) => None,
@@ -647,6 +652,20 @@ mod tests {
                 damage: Some(CanonicalStoreDamage::UNKNOWN),
             }
         );
+    }
+
+    #[test]
+    fn damage_metadata_without_a_site_is_unreadable() {
+        for (damage_height, pool) in [
+            (Some(7), None),
+            (None, Some("orchard")),
+            (Some(7), Some("sapling")),
+        ] {
+            assert!(matches!(
+                decode_verification_record(41, None, damage_height, pool),
+                PostgresTreeStateVerificationRecord::Unreadable(_)
+            ));
+        }
     }
 
     #[test]
