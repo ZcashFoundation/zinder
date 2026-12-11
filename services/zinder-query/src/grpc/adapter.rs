@@ -337,12 +337,10 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         };
         let pin = chain_epoch_pin_from_message(&visible_tip)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        match self.query_api.chain_epoch_id_for_pin(pin) {
-            Some(resolved) if at_epoch_id.is_none_or(|requested| requested == resolved) => {
-                Ok(Some(resolved))
-            }
-            Some(_) | None => Err(query_status(QueryError::VisibleTipPinUnavailable { pin })),
-        }
+        self.query_api
+            .chain_epoch_id_for_pin(pin, at_epoch_id)
+            .map(Some)
+            .ok_or_else(|| query_status(QueryError::VisibleTipPinUnavailable { pin }))
     }
 
     fn require_endpoint_capability(&self, capability: &'static str) -> Result<(), Status> {

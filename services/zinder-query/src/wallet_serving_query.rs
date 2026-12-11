@@ -1179,8 +1179,13 @@ where
         )
     }
 
-    fn chain_epoch_id_for_pin(&self, pin: ChainEpochPin) -> Option<ChainEpochId> {
-        self.serving_pair_slot.chain_epoch_id_for_pin(pin)
+    fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Option<ChainEpochId> {
+        self.serving_pair_slot
+            .chain_epoch_id_for_pin(pin, chain_epoch_id)
     }
 
     fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {

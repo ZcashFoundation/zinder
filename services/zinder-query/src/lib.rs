@@ -168,12 +168,20 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// Returns the id of the current or retained epoch that `pin` names on
     /// this reader, or `None` when no such epoch is readable.
     ///
-    /// The id is local to this reader, so a caller passes it straight to a
-    /// pinned read here. The default resolves against
-    /// [`Self::current_chain_epoch`] only.
-    fn chain_epoch_id_for_pin(&self, pin: ChainEpochPin) -> Option<ChainEpochId> {
+    /// With `chain_epoch_id`, only the epoch with that id qualifies, so a
+    /// request that sets both pins reads the epoch its id names even when a
+    /// reorg restored the same visible tip in a newer epoch. The id is local
+    /// to this reader, so a caller passes it straight to a pinned read here.
+    /// The default resolves against [`Self::current_chain_epoch`] only.
+    fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Option<ChainEpochId> {
         self.current_chain_epoch()
-            .filter(|chain_epoch| pin.names(chain_epoch))
+            .filter(|chain_epoch| {
+                pin.names(chain_epoch) && chain_epoch_id.is_none_or(|id| id == chain_epoch.id)
+            })
             .map(|chain_epoch| chain_epoch.id)
     }
 
