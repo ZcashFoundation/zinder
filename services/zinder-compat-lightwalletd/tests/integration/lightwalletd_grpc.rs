@@ -1292,12 +1292,23 @@ fn assert_stream_ended_with(ending: Option<&Status>, code: Code) {
 }
 
 /// Returns the `cause` and `sent_chain_epoch` of every
-/// `compat_block_range_ended_by_reorg` event.
+/// `compat_block_range_ended_by_reorg` event, and checks that the event
+/// carries no height the wallet's request chose.
 fn reorg_endings(log_capture: &LogCapture) -> Vec<(String, String)> {
     log_capture
         .events()
         .iter()
         .filter(|event| event.field("event") == Some("compat_block_range_ended_by_reorg"))
+        .inspect(|event| {
+            assert_eq!(event.level, tracing::Level::INFO);
+            for height_field in ["last_sent_height", "next_chunk_start", "next_chunk_end"] {
+                assert_eq!(
+                    event.field(height_field),
+                    None,
+                    "the info-level reorg event must not carry the request-derived {height_field}"
+                );
+            }
+        })
         .map(|event| {
             (
                 event.field("cause").unwrap_or_default().to_owned(),
@@ -1429,6 +1440,14 @@ async fn get_block_range_ends_aborted_when_a_sent_block_is_replaced() -> eyre::R
     assert_eq!(
         reorg_endings(&log_capture),
         vec![("chain_replaced".to_owned(), ENTRY_EPOCH.to_string())]
+    );
+    assert!(
+        log_capture.any(|event| {
+            event.field("event") == Some("compat_block_range_reorg_heights")
+                && event.level == tracing::Level::DEBUG
+                && event.field("last_sent_height") == Some("1000")
+        }),
+        "the heights of the ended stream are logged at debug"
     );
     Ok(())
 }

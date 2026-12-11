@@ -11,7 +11,6 @@ pub use settled_cache::ServedTreeStateHex;
 pub(crate) use settled_cache::{CachedTreeState, ReaderGeneration};
 
 use std::{
-    borrow::Cow,
     num::NonZeroU32,
     sync::{
         Arc,
@@ -22,16 +21,10 @@ use std::{
 
 use parking_lot::RwLock;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use zinder_core::{BlockHeight, ChainTipMetadata};
+use zinder_core::ChainTipMetadata;
 use zinder_store::{ServedTreeState, TreeStateReplayOutcome};
 
 use crate::{QueryError, StorageReadError};
-
-/// Blocks in one `height_band` label value.
-///
-/// A coarse band keeps the label set small, about 15 values on Mainnet, while
-/// still separating dense eras such as the 2022 spam range from the rest.
-const HEIGHT_BAND_BLOCKS: u32 = 250_000;
 
 /// Minimum PostgreSQL preparation slots, so a one-CPU reader can overlap reads with hashing.
 const MIN_POSTGRES_PREPARATION_SLOTS: NonZeroU32 = NonZeroU32::MIN.saturating_add(1);
@@ -346,7 +339,6 @@ impl Drop for WaitingPlace {
 /// Holds the slot on the replay task so cancelling the request cannot release
 /// capacity while its storage read is still running.
 async fn replay_holding_slot<Read>(
-    height: BlockHeight,
     replay_slot: OwnedSemaphorePermit,
     read: Read,
 ) -> Result<Option<(ServedTreeState, bool)>, StorageReadError>
@@ -357,20 +349,18 @@ where
     let outcome = read.await;
     let duration = started_at.elapsed();
     drop(replay_slot);
-    Ok(outcome?.map(|outcome| record_replay_outcome(height, duration, outcome)))
+    Ok(outcome?.map(|outcome| record_replay_outcome(duration, outcome)))
 }
 
 fn record_replay_outcome(
-    height: BlockHeight,
     duration: Duration,
     outcome: TreeStateReplayOutcome,
 ) -> (ServedTreeState, bool) {
     match outcome {
         TreeStateReplayOutcome::Stored(stored) => (stored, false),
         TreeStateReplayOutcome::Replayed { replay, tree_state } => {
-            record_replay_duration(height, duration);
+            record_replay_duration(duration);
             record_replay_work(
-                &height_band(height),
                 replay.replayed_blocks(),
                 replay.seed().tip_metadata(),
                 tree_state.tip_metadata(),
@@ -380,56 +370,27 @@ fn record_replay_outcome(
     }
 }
 
-fn record_tree_state_read(height: BlockHeight, source: &'static str) {
-    metrics::counter!(TREE_STATE_READS_COUNTER, "source" => source, "height_band" => height_band(height))
-        .increment(1);
+/// Counts one served tree-state read. No label derives from the requested
+/// height, which is the wallet's own request parameter (ADR-0025 decision 7).
+fn record_tree_state_read(source: &'static str) {
+    metrics::counter!(TREE_STATE_READS_COUNTER, "source" => source).increment(1);
 }
 
 fn record_replay_work(
-    band: &str,
     replayed_blocks: u32,
     seed_trees: ChainTipMetadata,
     served_trees: ChainTipMetadata,
 ) {
-    metrics::histogram!(REPLAYED_BLOCKS_HISTOGRAM, "height_band" => band.to_owned())
-        .record(f64::from(replayed_blocks));
+    metrics::histogram!(REPLAYED_BLOCKS_HISTOGRAM).record(f64::from(replayed_blocks));
     for (pool, appended) in appended_commitments(seed_trees, served_trees) {
-        metrics::histogram!(
-            REPLAYED_COMMITMENTS_HISTOGRAM,
-            "pool" => pool,
-            "height_band" => band.to_owned()
-        )
-        .record(f64::from(appended));
+        metrics::histogram!(REPLAYED_COMMITMENTS_HISTOGRAM, "pool" => pool)
+            .record(f64::from(appended));
     }
 }
 
-/// Records how long one completed reconstruction of `height` spent replaying.
-fn record_replay_duration(height: BlockHeight, replay_duration: Duration) {
-    metrics::histogram!(REPLAY_DURATION_HISTOGRAM, "height_band" => height_band(height))
-        .record(replay_duration.as_secs_f64());
-}
-
-/// Pre-formatted labels for height bands `0` through `10_000_000` in
-/// [`HEIGHT_BAND_BLOCKS`]-block steps, avoiding per-request heap allocation on
-/// the `GetTreeState` metric hot path.
-const STATIC_HEIGHT_BANDS: [&str; 41] = [
-    "0", "250000", "500000", "750000", "1000000", "1250000", "1500000", "1750000", "2000000",
-    "2250000", "2500000", "2750000", "3000000", "3250000", "3500000", "3750000", "4000000",
-    "4250000", "4500000", "4750000", "5000000", "5250000", "5500000", "5750000", "6000000",
-    "6250000", "6500000", "6750000", "7000000", "7250000", "7500000", "7750000", "8000000",
-    "8250000", "8500000", "8750000", "9000000", "9250000", "9500000", "9750000", "10000000",
-];
-
-/// The `height_band` label of `height`: the first height of its
-/// [`HEIGHT_BAND_BLOCKS`]-block band.
-fn height_band(height: BlockHeight) -> Cow<'static, str> {
-    let band_index = height.value() / HEIGHT_BAND_BLOCKS;
-    if let Ok(index) = usize::try_from(band_index)
-        && let Some(&label) = STATIC_HEIGHT_BANDS.get(index)
-    {
-        return Cow::Borrowed(label);
-    }
-    Cow::Owned((band_index * HEIGHT_BAND_BLOCKS).to_string())
+/// Records how long one completed reconstruction spent replaying.
+fn record_replay_duration(replay_duration: Duration) {
+    metrics::histogram!(REPLAY_DURATION_HISTOGRAM).record(replay_duration.as_secs_f64());
 }
 
 /// Note commitments appended to each pool to grow `seed_trees` into
@@ -465,8 +426,8 @@ pub(crate) fn describe_metrics() {
     metrics::describe_counter!(
         TREE_STATE_READS_COUNTER,
         metrics::Unit::Count,
-        "Served tree-state reads by source (stored, cached, replayed, or coalesced) and \
-         250,000-block height band. Each caller receiving a state counts once."
+        "Served tree-state reads by source (stored, cached, replayed, or coalesced). \
+         Each caller receiving a state counts once."
     );
     metrics::describe_counter!(
         REPLAY_ADMISSIONS_COUNTER,
@@ -484,12 +445,12 @@ pub(crate) fn describe_metrics() {
     metrics::describe_histogram!(
         REPLAYED_BLOCKS_HISTOGRAM,
         metrics::Unit::Count,
-        "Compact blocks replayed per completed reconstruction, by height band."
+        "Compact blocks replayed per completed reconstruction."
     );
     metrics::describe_histogram!(
         REPLAYED_COMMITMENTS_HISTOGRAM,
         metrics::Unit::Count,
-        "Note commitments appended per completed reconstruction, by pool and height band."
+        "Note commitments appended per completed reconstruction, by pool."
     );
     metrics::describe_histogram!(
         REPLAY_WAIT_HISTOGRAM,
@@ -500,8 +461,7 @@ pub(crate) fn describe_metrics() {
     metrics::describe_histogram!(
         REPLAY_DURATION_HISTOGRAM,
         metrics::Unit::Seconds,
-        "Time one completed tree-state rebuild spent reading and replaying compact blocks, \
-         by height band."
+        "Time one completed tree-state rebuild spent reading and replaying compact blocks."
     );
 }
 
@@ -509,11 +469,11 @@ pub(crate) fn describe_metrics() {
 mod tests {
     use std::{error::Error, num::NonZeroU32, sync::atomic::Ordering, time::Duration};
 
-    use zinder_core::{BlockHeight, ChainTipMetadata};
+    use zinder_core::ChainTipMetadata;
 
     use super::{
         DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-        ReplayRefusal, TreeStateReplayLimit, appended_commitments, height_band,
+        ReplayRefusal, TreeStateReplayLimit, appended_commitments,
     };
     use crate::QueryError;
 
@@ -716,12 +676,5 @@ mod tests {
             ),
             [("sapling", 3), ("orchard", 5), ("ironwood", 0)]
         );
-    }
-
-    #[test]
-    fn height_bands_start_at_each_250_000_block_boundary() {
-        assert_eq!(height_band(BlockHeight::new(0)), "0");
-        assert_eq!(height_band(BlockHeight::new(249_999)), "0");
-        assert_eq!(height_band(BlockHeight::new(1_812_345)), "1750000");
     }
 }

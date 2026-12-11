@@ -54,6 +54,7 @@ pub mod block_fixtures;
 pub mod block_merkle_root;
 pub mod canonical_writer_fixture;
 pub mod chain_fixture;
+pub mod client_address_privacy;
 pub mod commitment_tree_fixtures;
 pub mod grpc_web;
 pub mod http2_frame_tap;
@@ -101,7 +102,7 @@ pub use json_rpc_test_server::{
     BatchResponseShape, JsonRpcRequest, JsonRpcStub, JsonRpcStubBuilder, JsonRpcTestServer,
     RpcReply, method,
 };
-pub use log_capture::{CapturedEvent, LogCapture};
+pub use log_capture::{CapturedEvent, CapturedSpan, LogCapture};
 pub use materialized_view_fixture::{
     MaterializedViewFixtureError, open_test_materialized_view_store_for_canonical,
     seed_transparent_outpoint_spends,

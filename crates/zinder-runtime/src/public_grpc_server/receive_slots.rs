@@ -13,6 +13,7 @@
 //! admitted a request, and how long each request held its slot.
 
 use std::{
+    fmt,
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
     sync::Arc,
@@ -56,7 +57,11 @@ struct HeldSlot {
 /// its full address, so distinct connections from one host stay separate
 /// clients. A bare IP a trusted proxy names, such as GCP GXLB's
 /// `{client_ip_address}`, has no port and so keys the whole address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// Every client address a public listener resolves is held as this type, and
+/// its `Debug` output omits the address, so no log event, span, or `Debug` of
+/// a type that holds one can name the client (ADR-0025 decision 7).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ClientFairnessKey {
     /// A full connection address, from a direct socket or an `ip:port`
     /// proxy header. Preserved per ADR-0007 Decision 10, which keeps clients
@@ -64,6 +69,16 @@ pub(super) enum ClientFairnessKey {
     Connection(SocketAddr),
     /// A bare IP address from a proxy header, which carries no port.
     Address(IpAddr),
+}
+
+impl fmt::Debug for ClientFairnessKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Connection(_) => "Connection",
+            Self::Address(_) => "Address",
+        };
+        formatter.debug_tuple(kind).field(&"<redacted>").finish()
+    }
 }
 
 /// Whose slots count together when the pool picks one to evict.
@@ -333,6 +348,25 @@ mod tests {
 
     fn admitted(admission: Option<Admission>) -> Result<Admission, &'static str> {
         admission.ok_or("the request was refused")
+    }
+
+    #[test]
+    fn debug_output_never_names_a_held_client_address() -> Result<(), &'static str> {
+        let slots = pool(2)?;
+        let _direct = admitted(slots.claim(Some(ClientFairnessKey::Connection(
+            SocketAddr::from((Ipv4Addr::new(198, 51, 100, 13), 4567)),
+        ))))?;
+        let _proxied = admitted(slots.claim(Some(address(7))))?;
+
+        let rendered = format!("{slots:?}");
+        for client in ["198.51.100.13", "4567", "203.0.113.7"] {
+            assert!(!rendered.contains(client), "{client} in {rendered}");
+        }
+        assert!(
+            rendered.contains("Connection(\"<redacted>\")"),
+            "{rendered}"
+        );
+        Ok(())
     }
 
     #[test]

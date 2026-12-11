@@ -2619,10 +2619,10 @@ mod tree_state_replay_limit_tests {
         assert_eq!(gate.seed_lookups.load(Ordering::Relaxed), 1);
         let rendered = metrics.render();
         for expected in [
-            r#"zinder_query_tree_state_reads_total{source="coalesced",height_band="0"} 1"#,
-            r#"zinder_query_tree_state_reads_total{source="cached",height_band="0"} 1"#,
-            r#"zinder_query_tree_state_replayed_blocks_count{height_band="0"} 1"#,
-            r#"zinder_query_tree_state_replay_duration_seconds_count{height_band="0"} 1"#,
+            r#"zinder_query_tree_state_reads_total{source="coalesced"} 1"#,
+            r#"zinder_query_tree_state_reads_total{source="cached"} 1"#,
+            "zinder_query_tree_state_replayed_blocks_count 1",
+            "zinder_query_tree_state_replay_duration_seconds_count 1",
         ] {
             assert!(
                 rendered.lines().any(|line| line == expected),
@@ -2866,8 +2866,9 @@ mod tree_state_replay_limit_tests {
         assert_eq!(tree_state.chain_epoch.id, replacement_epoch);
         let rendered = rendered.render();
         assert!(
-            rendered.lines().any(|line| line
-                == "zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"0\"} 1"),
+            rendered
+                .lines()
+                .any(|line| line == "zinder_query_tree_state_reads_total{source=\"stored\"} 1"),
             "the read must count as stored:\n{rendered}"
         );
         for absent in [
@@ -2917,14 +2918,14 @@ mod tree_state_replay_limit_tests {
 
         let rendered = rendered.render();
         for expected in [
-            "zinder_query_tree_state_reads_total{source=\"stored\",height_band=\"0\"} 1",
-            "zinder_query_tree_state_reads_total{source=\"replayed\",height_band=\"0\"} 1",
-            "zinder_query_tree_state_reads_total{source=\"cached\",height_band=\"0\"} 1",
-            "zinder_query_tree_state_replayed_blocks_count{height_band=\"0\"} 1",
-            "zinder_query_tree_state_replayed_commitments_count{pool=\"sapling\",height_band=\"0\"} 1",
-            "zinder_query_tree_state_replayed_commitments_count{pool=\"orchard\",height_band=\"0\"} 1",
-            "zinder_query_tree_state_replayed_commitments_count{pool=\"ironwood\",height_band=\"0\"} 1",
-            "zinder_query_tree_state_replay_duration_seconds_count{height_band=\"0\"} 1",
+            "zinder_query_tree_state_reads_total{source=\"stored\"} 1",
+            "zinder_query_tree_state_reads_total{source=\"replayed\"} 1",
+            "zinder_query_tree_state_reads_total{source=\"cached\"} 1",
+            "zinder_query_tree_state_replayed_blocks_count 1",
+            "zinder_query_tree_state_replayed_commitments_count{pool=\"sapling\"} 1",
+            "zinder_query_tree_state_replayed_commitments_count{pool=\"orchard\"} 1",
+            "zinder_query_tree_state_replayed_commitments_count{pool=\"ironwood\"} 1",
+            "zinder_query_tree_state_replay_duration_seconds_count 1",
             "zinder_query_tree_state_replay_wait_duration_seconds_count 3",
             "zinder_query_tree_state_replay_admissions_total 2",
             "zinder_query_tree_state_replay_refusals_total{reason=\"wait_expired\"} 1",
@@ -2988,13 +2989,15 @@ mod tree_state_replay_limit_tests {
 
         let report = rendered.render();
         assert!(
-            report.lines().any(|line| line
-                == "zinder_query_tree_state_reads_total{source=\"cached\",height_band=\"0\"} 2"),
+            report
+                .lines()
+                .any(|line| line == "zinder_query_tree_state_reads_total{source=\"cached\"} 2"),
             "expected two cached hits across visible and settled tip advances:\n{report}"
         );
         assert!(
-            report.lines().any(|line| line
-                == "zinder_query_tree_state_reads_total{source=\"replayed\",height_band=\"0\"} 2"),
+            report
+                .lines()
+                .any(|line| line == "zinder_query_tree_state_reads_total{source=\"replayed\"} 2"),
             "expected initial replay plus one post-fork rebuild:\n{report}"
         );
         Ok(())

@@ -15,7 +15,7 @@ Name one of these levels in release notes and operator docs, and claim the highe
 | `protocol-compatible` | The vendored protocol is pinned, the drift check passes, and generated-client integration tests pass. |
 | `reference-parity-compatible` | The live parity suite matches the pinned reference lightwalletd for the claimed methods. |
 | `client-compatible` | A named lightwalletd client completes bootstrap, restore, transparent discovery, shielded-note discovery, send, and pending-transaction observation. |
-| `public-operator-compatible` | The deployed endpoint has TLS, access control, readiness, rate limits, and log redaction in place. |
+| `public-operator-compatible` | The deployed endpoint has TLS, access control, readiness, rate limits, and log redaction in place. Zinder never records a client address, and records request parameters only at `debug` ([Client addresses and request parameters](../architecture/service-operations.md#client-addresses-and-request-parameters)); the operator keeps its edge proxy logs to the same rule. |
 
 A named wallet is supported once it passes end-to-end certification against a release on the claimed network. Method coverage by itself is not a support claim. When you call the adapter a drop-in replacement, name the protocol pin, the claimed methods, and the level.
 

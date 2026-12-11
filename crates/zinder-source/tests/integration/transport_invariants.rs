@@ -71,12 +71,12 @@ const BANNED_TRANSPORT_PATTERNS: &[BannedPattern] = &[
 ];
 
 /// Walks Rust source files under `directory`, excluding `target`,
-/// `.tmp`, and per-crate `tests/` subtrees.
+/// `.tmp`, `zinder-testkit`, and per-crate `tests/` subtrees.
 ///
-/// Test files build mock transports and routinely construct
-/// `Endpoint::from_shared` directly to exercise misconfigured paths
-/// (e.g. wrong port, bad token). Forcing those through the transport
-/// module would obscure the test intent without preventing the
+/// Test files and test-only fixtures build mock transports and routinely
+/// construct `Endpoint::from_shared` directly to exercise misconfigured paths
+/// (e.g. wrong port, bad token, PROXY protocol prefaces). Forcing those through
+/// the transport module would obscure the test intent without preventing the
 /// regression the invariant exists to prevent: production code drifting
 /// off the canonical seam.
 fn production_source_files(directory: &Path) -> Result<Vec<PathBuf>> {
@@ -93,10 +93,9 @@ fn collect_production_source_files(directory: &Path, paths: &mut Vec<PathBuf>) -
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            if path
-                .file_name()
-                .is_some_and(|name| name == "target" || name == ".tmp" || name == "tests")
-            {
+            if path.file_name().is_some_and(|name| {
+                name == "target" || name == ".tmp" || name == "tests" || name == "zinder-testkit"
+            }) {
                 continue;
             }
             collect_production_source_files(&path, paths)?;

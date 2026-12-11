@@ -214,7 +214,7 @@ volume if you plan to reuse the address.
 
 | Observer | What the observer can learn |
 | --- | --- |
-| Indexer operator | Tor hides the wallet's source IP. The operator still sees RPC methods, parameters, connection reuse, request timing, response sizes, and any identifying application metadata. |
+| Indexer operator | Tor hides the wallet's source IP. The operator still sees RPC methods, parameters, connection reuse, request timing, response sizes, and any identifying application metadata. Zinder's own logs, spans, and metrics keep no client address and record request parameters only at `debug` ([Client addresses and request parameters](../architecture/service-operations.md#client-addresses-and-request-parameters)). |
 | Upstream node operator | Sees forwarded transaction IDs and lookup timing, plus transaction bytes and submission timing for broadcasts. |
 | Wallet's local network or ISP | Tor use, packet sizes, and timing are observable. The onion destination and RPC contents are encrypted on the Tor path. |
 | Observer near both ends | Timing and traffic volume can support correlation. Matching distinctive queries or broadcasts can also link sessions without an IP address. |
