@@ -588,3 +588,166 @@ where
         })
     }
 }
+
+/// A status-only answer that carries mined bytes is rejected as malformed.
+///
+/// Such a server ignored the selector or read the body it was told not to
+/// read. The same answer to a full lookup, and a status-only answer without
+/// bytes, are accepted.
+#[tokio::test]
+async fn status_only_lookup_rejects_mined_bytes_from_the_server() -> eyre::Result<()> {
+    let with_bytes = scripted_mined_index(Some(b"retained-body".to_vec())).await?;
+    let status_only = with_bytes.transaction_status(TRANSACTION_ID, None).await;
+    assert!(
+        matches!(
+            status_only,
+            Err(IndexerError::MalformedResponse {
+                field: "mined.raw_transaction_bytes",
+                ..
+            })
+        ),
+        "{status_only:?}"
+    );
+    let full = with_bytes.transaction_by_id(TRANSACTION_ID, None).await;
+    assert!(
+        matches!(&full, Ok(TxStatus::Mined(mined)) if mined.raw_transaction_bytes.is_some()),
+        "{full:?}"
+    );
+
+    let without_bytes = scripted_mined_index(None).await?;
+    let status_only = without_bytes.transaction_status(TRANSACTION_ID, None).await;
+    assert!(
+        matches!(&status_only, Ok(TxStatus::Mined(mined)) if mined.raw_transaction_bytes.is_none()),
+        "{status_only:?}"
+    );
+    Ok(())
+}
+
+/// Connects to a scripted server that advertises status-only lookups and
+/// answers every `Transaction` request with the same mined transaction.
+async fn scripted_mined_index(
+    raw_transaction_bytes: Option<Vec<u8>>,
+) -> eyre::Result<RemoteChainIndex> {
+    let chain_epoch = ChainFixture::new(Network::ZcashRegtest)
+        .extend_blocks(2)
+        .chain_epoch(ChainEpochId::new(7))
+        .ok_or_else(|| eyre!("missing fixture epoch"))?;
+    let response = wallet::TransactionStatusResponse {
+        chain_view: Some(zinder_store::chain_view_message(chain_epoch)),
+        location: Some(wallet::TransactionLocation {
+            location: Some(wallet::transaction_location::Location::Mined(
+                wallet::MinedTransaction {
+                    location: Some(wallet::MinedBlockLocation {
+                        transaction_id: zinder_core::wire::encode_rpc_transaction_id_hex(
+                            TRANSACTION_ID,
+                        ),
+                        block_height: chain_epoch.visible_tip_height.value(),
+                        block_hash: zinder_core::wire::encode_rpc_block_hash_hex(
+                            chain_epoch.visible_tip_hash,
+                        ),
+                        tx_index_in_block: 0,
+                    }),
+                    chain_context: Some(wallet::MinedTransactionChainContext {
+                        consensus_branch_id: 0,
+                        block_time: 0,
+                        confirmations: 1,
+                    }),
+                    raw_transaction_bytes,
+                },
+            )),
+        }),
+    };
+    let endpoint = spawn_service(ScriptedMinedTransaction {
+        response: Arc::new(response),
+    })
+    .await?;
+    Ok(RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint,
+        network: Network::ZcashRegtest,
+    })?)
+}
+
+/// `WalletQuery` service that advertises status-only lookups and answers
+/// `Transaction` with one fixed mined response, whatever the request asks.
+#[derive(Clone)]
+struct ScriptedMinedTransaction {
+    response: Arc<wallet::TransactionStatusResponse>,
+}
+
+impl NamedService for ScriptedMinedTransaction {
+    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+}
+
+impl<B> Service<http::Request<B>> for ScriptedMinedTransaction
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        struct ServerInfoMethod;
+
+        impl UnaryService<wallet::ServerInfoRequest> for ServerInfoMethod {
+            type Response = wallet::ServerInfoResponse;
+            type Future = BoxFuture<Response<Self::Response>, Status>;
+
+            fn call(&mut self, _request: Request<wallet::ServerInfoRequest>) -> Self::Future {
+                Box::pin(async move {
+                    Ok(Response::new(wallet::ServerInfoResponse {
+                        info: Some(wallet::WalletServerInfo {
+                            common: Some(ops::ServerInfo {
+                                network: zinder_core::wire::encode_zinder_native_chain_name(
+                                    Network::ZcashRegtest,
+                                )
+                                .to_owned(),
+                                contract_revision: zinder_proto::CONTRACT_REVISION,
+                                capabilities: vec![
+                                    zinder_proto::capabilities::WALLET_READ_TRANSACTION_STATUS_V1
+                                        .to_owned(),
+                                ],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                    }))
+                })
+            }
+        }
+
+        struct TransactionMethod(Arc<wallet::TransactionStatusResponse>);
+
+        impl UnaryService<wallet::TransactionRequest> for TransactionMethod {
+            type Response = wallet::TransactionStatusResponse;
+            type Future = BoxFuture<Response<Self::Response>, Status>;
+
+            fn call(&mut self, _request: Request<wallet::TransactionRequest>) -> Self::Future {
+                let response = wallet::TransactionStatusResponse::clone(&self.0);
+                Box::pin(async move { Ok(Response::new(response)) })
+            }
+        }
+
+        match request.uri().path() {
+            "/zinder.v1.wallet.WalletQuery/ServerInfo" => Box::pin(async move {
+                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                Ok(grpc.unary(ServerInfoMethod, request).await)
+            }),
+            "/zinder.v1.wallet.WalletQuery/Transaction" => {
+                let response = Arc::clone(&self.response);
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(TransactionMethod(response), request).await)
+                })
+            }
+            _ => Box::pin(async move {
+                Ok(Status::new(Code::Unimplemented, "scripted service").into_http())
+            }),
+        }
+    }
+}

@@ -539,7 +539,13 @@ impl RemoteChainIndex {
             }
             Err(SlotRpcFailure::Error(error)) => return Err(error),
         };
-        tx_status_from_message(self.network, transaction_id, at_epoch_id, response)
+        tx_status_from_message(
+            self.network,
+            transaction_id,
+            at_epoch_id,
+            status_only,
+            response,
+        )
     }
 
     pub(super) async fn require_capabilities_channel(
@@ -3566,10 +3572,16 @@ fn verify_transaction_absence(
     clippy::wildcard_enum_match_arm,
     reason = "TransactionLocation oneof is non-exhaustive in the protobuf-generated enum; new variants are a deliberate wire change."
 )]
+/// Decodes a `WalletQuery.Transaction` answer to the request it answers.
+///
+/// A status-only request promises an answer without `raw_transaction_bytes`,
+/// so a mined answer that carries them is malformed: the server either
+/// ignored the selector or read the body it was asked not to read.
 fn tx_status_from_message(
     expected_network: Network,
     expected_transaction_id: TransactionId,
     expected_epoch_id: Option<ChainEpochId>,
+    status_only: bool,
     response: wallet::TransactionStatusResponse,
 ) -> Result<TxStatus, IndexerError> {
     let chain_epoch_message = response
@@ -3597,6 +3609,12 @@ fn tx_status_from_message(
                 return Err(IndexerError::malformed(
                     "mined.location.transaction_id",
                     "response transaction id does not match requested transaction id",
+                ));
+            }
+            if status_only && mined.raw_transaction_bytes.is_some() {
+                return Err(IndexerError::malformed(
+                    "mined.raw_transaction_bytes",
+                    "a status-only answer must not carry transaction bytes",
                 ));
             }
             let chain_context_message = mined.chain_context.ok_or_else(|| {
@@ -4783,6 +4801,7 @@ mod tests {
             EXPECTED_NETWORK,
             TransactionId::from_bytes([0x33; 32]),
             None,
+            false,
             transaction_in_mempool_message(MISMATCHED_NETWORK),
         );
 
@@ -4801,6 +4820,7 @@ mod tests {
             EXPECTED_NETWORK,
             TransactionId::from_bytes([0x33; 32]),
             None,
+            false,
             transaction_in_mempool_message(EXPECTED_NETWORK),
         );
 
@@ -4817,6 +4837,7 @@ mod tests {
             EXPECTED_NETWORK,
             TransactionId::from_bytes([0x44; 32]),
             None,
+            false,
             transaction_in_mempool_message(EXPECTED_NETWORK),
         );
 
@@ -4835,6 +4856,7 @@ mod tests {
             EXPECTED_NETWORK,
             TransactionId::from_bytes([0x33; 32]),
             None,
+            false,
             mined_transaction_message(MISMATCHED_NETWORK),
         );
 
@@ -4847,6 +4869,7 @@ mod tests {
             EXPECTED_NETWORK,
             TransactionId::from_bytes([0x44; 32]),
             None,
+            false,
             mined_transaction_message(EXPECTED_NETWORK),
         );
 
@@ -4865,6 +4888,7 @@ mod tests {
             EXPECTED_NETWORK,
             TransactionId::from_bytes([0x33; 32]),
             Some(ChainEpochId::new(8)),
+            false,
             transaction_in_mempool_message(EXPECTED_NETWORK),
         );
 

@@ -1171,8 +1171,10 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// [`Capability::TransactionStatus`](crate::Capability::TransactionStatus)
     /// first and otherwise returns [`IndexerError::FailedPrecondition`]
     /// without sending the request, because an endpoint without it would
-    /// ignore the status-only selector and read the body. The default
-    /// implementation returns the same error.
+    /// ignore the status-only selector and read the body. A mined answer
+    /// that still carries transaction bytes fails with
+    /// [`IndexerError::MalformedResponse`]. The default implementation
+    /// returns [`IndexerError::FailedPrecondition`].
     ///
     /// # Examples
     ///
