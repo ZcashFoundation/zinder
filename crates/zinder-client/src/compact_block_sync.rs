@@ -341,7 +341,7 @@ impl CompactBlockSync {
         let blocks = index
             .compact_block_range_call_with_retry_hint(
                 CompactRangeQuery {
-                    at_epoch_id: Some(pin.epoch.id),
+                    at_epoch: Some(pin.epoch.pin()),
                     ..CompactRangeQuery::new(start, end)
                 },
                 Some(settled_tip(pin.epoch)),
@@ -448,7 +448,7 @@ impl CompactBlockSync {
             return Ok(block == settled_tip(epoch));
         }
         let canonical = index
-            .block_id_by_selector(BlockSelector::from_height(block.height), Some(epoch.id))
+            .block_id_by_selector(BlockSelector::from_height(block.height), Some(epoch.pin()))
             .await?;
         Ok(canonical == block)
     }

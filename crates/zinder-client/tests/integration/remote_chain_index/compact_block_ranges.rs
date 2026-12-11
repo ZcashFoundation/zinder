@@ -25,7 +25,7 @@ use tonic::{
     transport::Server,
 };
 use zinder_client::{
-    BOUNDED_RANGE_MAX_BLOCKS, BlockHeight, BlockHeightRange, ChainEpochId, ChainIndex,
+    BOUNDED_RANGE_MAX_BLOCKS, BlockHeight, BlockHeightRange, ChainEpochPin, ChainIndex,
     CompactBlockSyncCheckpoint, CompactRangeQuery, IndexerError, Network, RemoteChainIndex,
     RemoteOpenOptions, RetryPolicy, SyncedCompactBlock,
 };
@@ -119,13 +119,35 @@ impl TestChain {
         )
     }
 
-    fn check_pin(&self, pin: Option<u64>) -> std::result::Result<u64, Status> {
+    /// Returns the epoch whose visible tip `tip` names, preferring the
+    /// current one, or `u64::MAX` for a tip no epoch has.
+    fn pinned_epoch(&self, tip: &wallet::BlockTip) -> u64 {
+        [self.epoch(), EPOCH_ID]
+            .into_iter()
+            .find(|&epoch| {
+                let visible = self.tips(epoch).visible;
+                tip.height == visible && tip.hash == self.hash(visible, epoch)
+            })
+            .unwrap_or(u64::MAX)
+    }
+
+    fn check_pin(
+        &self,
+        at_visible_tip: Option<&wallet::BlockTip>,
+    ) -> std::result::Result<u64, Status> {
         let epoch = self.epoch();
-        if pin.is_some_and(|pin| pin != epoch) {
+        if at_visible_tip.is_some_and(|tip| self.pinned_epoch(tip) != epoch) {
             return Err(expired_pin());
         }
         Ok(epoch)
     }
+}
+
+/// Pin of the endpoint's opening epoch.
+fn opening_pin() -> Result<ChainEpochPin> {
+    let chain = TestChain::default();
+    let tip = chain.block_id(VISIBLE_TIP, EPOCH_ID)?;
+    Ok(ChainEpochPin::new(tip.height, tip.hash))
 }
 
 fn expired_pin() -> Status {
@@ -391,7 +413,7 @@ impl UnaryService<wallet::SettledTipBlockRequest> for SettledTip {
     fn call(&mut self, request: Request<wallet::SettledTipBlockRequest>) -> Self::Future {
         ready(
             self.0
-                .check_pin(request.into_inner().at_epoch_id)
+                .check_pin(request.into_inner().at_visible_tip.as_ref())
                 .map(|epoch| {
                     let tip = self.0.tips(epoch).settled;
                     Response::new(wallet::SettledTipBlockResponse {
@@ -419,15 +441,19 @@ impl UnaryService<wallet::BlockSelectorRequest> for BlockIdentity {
         else {
             return ready(Err(Status::invalid_argument("expected a height selector")));
         };
-        ready(self.0.check_pin(request.at_epoch_id).map(|epoch| {
-            Response::new(wallet::BlockIdResponse {
-                chain_view: Some(chain_view(&self.0, epoch)),
-                block_id: Some(wallet::BlockId {
-                    height,
-                    block_hash: self.0.hash(height, epoch),
+        ready(
+            self.0
+                .check_pin(request.at_visible_tip.as_ref())
+                .map(|epoch| {
+                    Response::new(wallet::BlockIdResponse {
+                        chain_view: Some(chain_view(&self.0, epoch)),
+                        block_id: Some(wallet::BlockId {
+                            height,
+                            block_hash: self.0.hash(height, epoch),
+                        }),
+                    })
                 }),
-            })
-        }))
+        )
     }
 }
 
@@ -443,11 +469,13 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
     fn call(&mut self, request: Request<wallet::CompactBlocksInRangeRequest>) -> Self::Future {
         let request = request.into_inner();
         let (start, end) = (request.start_height, request.end_height);
-        let _ = self.requests.send((start, end, request.at_epoch_id));
+        let pin = request.at_visible_tip.as_ref();
+        let pinned = pin.map(|tip| self.chain.pinned_epoch(tip));
+        let _ = self.requests.send((start, end, pinned));
         if !self.wide && start.abs_diff(end) >= BOUNDED_RANGE_MAX_BLOCKS.get() {
             return ready(Err(Status::invalid_argument("block range too large")));
         }
-        let epoch = match self.chain.check_pin(request.at_epoch_id) {
+        let epoch = match self.chain.check_pin(pin) {
             Ok(epoch) => epoch,
             Err(status) => return ready(Err(status)),
         };
@@ -613,7 +641,7 @@ async fn a_wide_range_is_one_call_on_an_endpoint_that_serves_wide_ranges() -> Re
     let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
 
     let blocks: Vec<_> = index
-        .compact_blocks_in_range(range, Some(ChainEpochId::new(EPOCH_ID)))
+        .compact_blocks_in_range(range, Some(opening_pin()?))
         .await?
         .try_collect()
         .await?;
@@ -1762,7 +1790,7 @@ async fn read_pinned_range(
     let mut blocks = index
         .compact_blocks_in_range(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END)),
-            Some(ChainEpochId::new(EPOCH_ID)),
+            Some(opening_pin()?),
         )
         .await?;
     let mut delivered = Vec::new();

@@ -23,7 +23,7 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
-    BlockHeightRange, BlockSelector, ChainEpoch, ChainEpochId, ChainValuePool,
+    BlockHeightRange, BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePool,
     ChainValuePoolsAtTip, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
     ConsensusBranchId, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH,
     MempoolEntry, MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
@@ -36,7 +36,7 @@ use zinder_core::{
 use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
 use zinder_proto::wire::{
     CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, WalletWireDecodeError, chain_epoch_from_message,
-    compact_block_from_message as compact_block_from_wire_message,
+    chain_epoch_pin_message, compact_block_from_message as compact_block_from_wire_message,
     compact_block_nullifiers_from_message, compact_pool_message, mempool_entry_from_message,
     outpoint_message, standard_fee_from_message,
     transparent_outpoint_spend_status_entry_from_message, transparent_unspent_output_from_message,
@@ -226,7 +226,7 @@ enum SlotRpcFailure {
 struct UnspentOutputStreamFilter {
     addresses: HashSet<TransparentLockHash>,
     start_height: BlockHeight,
-    at_epoch_id: Option<ChainEpochId>,
+    at_epoch: Option<ChainEpochPin>,
 }
 
 /// Remote chain index backed by the native wallet gRPC API.
@@ -660,7 +660,8 @@ impl RemoteChainIndex {
                 wallet::CompactBlocksInRangeRequest {
                     start_height: query.start_height.value(),
                     end_height: query.end_height.value(),
-                    at_epoch_id: query.at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: query.at_epoch.map(chain_epoch_pin_message),
                     pool_types: encode_compact_pools(&query.pools),
                 },
                 async |mut client, request| client.compact_blocks_in_range(request).await,
@@ -689,7 +690,7 @@ impl RemoteChainIndex {
             Box::pin(wire_stream),
             CompactBlockRangeStreamState::new(
                 self.network,
-                query.at_epoch_id,
+                query.at_epoch,
                 BlockHeightRange::inclusive(query.start_height, query.end_height),
             )
             .with_settled_tip(settled_tip),
@@ -718,7 +719,7 @@ impl RemoteChainIndex {
         let recovery = self.clone();
         let addresses = Arc::new(filter.addresses);
         let start_height = filter.start_height;
-        let at_epoch_id = filter.at_epoch_id;
+        let at_epoch = filter.at_epoch;
         let decoded = futures_util::stream::unfold(Some((response, None, slot)), move |state| {
             let recovery = recovery.clone();
             let addresses = Arc::clone(&addresses);
@@ -737,7 +738,7 @@ impl RemoteChainIndex {
                     };
                     match transparent_unspent_output_stream_item(
                         recovery.network,
-                        at_epoch_id,
+                        at_epoch,
                         &mut chain_epoch,
                         message,
                     ) {
@@ -814,12 +815,12 @@ impl RemoteChainIndex {
     /// typed `TRANSACTION_NOT_FOUND` absence signal.
     fn tx_status_from_lookup_failure(
         status: &tonic::Status,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<TxStatus, IndexerError> {
         let details = status.get_error_details();
         match TransactionAbsence::from_error_details(status.code(), &details) {
             Ok(Some(absence)) => {
-                verify_transaction_absence(absence, at_epoch_id).map(|()| TxStatus::NotFound)
+                verify_transaction_absence(absence, at_epoch).map(|()| TxStatus::NotFound)
             }
             Ok(None) if is_unverified_transaction_absence(status.code(), &details) => {
                 Err(IndexerError::TransactionAbsenceUnverified {
@@ -848,13 +849,14 @@ impl RemoteChainIndex {
     async fn transparent_outpoint_spend_status_batch(
         &self,
         outpoints: &[TransparentOutPoint],
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<(ChainEpoch, Vec<TransparentOutpointSpendStatus>), IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::TransparentOutpointSpendStatusRequest {
                     outpoints: outpoints.iter().map(outpoint_message).collect(),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.transparent_outpoint_spend_status(request).await,
             )
@@ -862,7 +864,7 @@ impl RemoteChainIndex {
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         let response = response.into_inner();
         let chain_epoch =
-            chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
+            chain_epoch_from_chain_view_with_pin(self.network, at_epoch, response.chain_view)?;
         if response.entries.len() != outpoints.len() {
             return Err(IndexerError::malformed(
                 "entries",
@@ -921,7 +923,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn current_epoch(&self) -> Result<ChainEpoch, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
-                wallet::VisibleTipBlockRequest { at_epoch_id: None },
+                wallet::VisibleTipBlockRequest::default(),
                 async |mut client, request| client.visible_tip_block(request).await,
             )
             .await
@@ -949,12 +951,13 @@ impl ChainIndex for RemoteChainIndex {
 
     async fn visible_tip_block(
         &self,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::VisibleTipBlockRequest {
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.visible_tip_block(request).await,
             )
@@ -962,7 +965,7 @@ impl ChainIndex for RemoteChainIndex {
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         let response = response.into_inner();
         let chain_epoch =
-            chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
+            chain_epoch_from_chain_view_with_pin(self.network, at_epoch, response.chain_view)?;
         let visible_tip_block = response
             .visible_tip_block
             .ok_or_else(|| IndexerError::malformed("visible_tip_block", "field is missing"))?;
@@ -986,12 +989,13 @@ impl ChainIndex for RemoteChainIndex {
 
     async fn settled_tip_block(
         &self,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::SettledTipBlockRequest {
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.settled_tip_block(request).await,
             )
@@ -999,7 +1003,7 @@ impl ChainIndex for RemoteChainIndex {
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         let response = response.into_inner();
         let chain_epoch =
-            chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
+            chain_epoch_from_chain_view_with_pin(self.network, at_epoch, response.chain_view)?;
         let settled_tip_block = response
             .settled_tip_block
             .ok_or_else(|| IndexerError::malformed("settled_tip_block", "field is missing"))?;
@@ -1025,54 +1029,52 @@ impl ChainIndex for RemoteChainIndex {
     async fn block_id_by_selector(
         &self,
         selector: BlockSelector,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::BlockSelectorRequest {
                     selector: Some(block_selector_to_message(selector)?),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.block_id_by_selector(request).await,
             )
             .await
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
-        block_id_from_selector_response(self.network, at_epoch_id, selector, response.into_inner())
+        block_id_from_selector_response(self.network, at_epoch, selector, response.into_inner())
     }
 
     async fn block_header_by_selector(
         &self,
         selector: BlockSelector,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockHeader, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::BlockSelectorRequest {
                     selector: Some(block_selector_to_message(selector)?),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.block_header_by_selector(request).await,
             )
             .await
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
-        block_header_from_selector_response(
-            self.network,
-            at_epoch_id,
-            selector,
-            response.into_inner(),
-        )
+        block_header_from_selector_response(self.network, at_epoch, selector, response.into_inner())
     }
 
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<CompactBlockArtifact, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::CompactBlockRequest {
                     height: height.value(),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.compact_block(request).await,
             )
@@ -1080,7 +1082,7 @@ impl ChainIndex for RemoteChainIndex {
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         let response = response.into_inner();
         let chain_epoch =
-            chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
+            chain_epoch_from_chain_view_with_pin(self.network, at_epoch, response.chain_view)?;
         let artifact = compact_block_from_message(
             response
                 .compact_block
@@ -1098,7 +1100,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn compact_blocks_in_range(
         &self,
         block_range: BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
         if block_range.start > block_range.end {
             return Err(IndexerError::invalid_request(
@@ -1106,7 +1108,7 @@ impl ChainIndex for RemoteChainIndex {
             ));
         }
         self.scan_compact_blocks(CompactRangeQuery {
-            at_epoch_id,
+            at_epoch,
             ..CompactRangeQuery::new(block_range.start, block_range.end)
         })
         .await
@@ -1154,7 +1156,8 @@ impl ChainIndex for RemoteChainIndex {
                 wallet::CompactNullifiersInRangeRequest {
                     start_height: query.start_height.value(),
                     end_height: query.end_height.value(),
-                    at_epoch_id: query.at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: query.at_epoch.map(chain_epoch_pin_message),
                     pool_types: encode_compact_pools(&query.pools),
                 },
                 async |mut client, request| client.compact_nullifiers_in_range(request).await,
@@ -1169,7 +1172,7 @@ impl ChainIndex for RemoteChainIndex {
             Box::pin(wire_stream),
             CompactBlockRangeStreamState::new(
                 self.network,
-                query.at_epoch_id,
+                query.at_epoch,
                 BlockHeightRange::inclusive(query.start_height, query.end_height),
             ),
             CompactBlockRangeStreamState::accept_nullifiers,
@@ -1182,13 +1185,14 @@ impl ChainIndex for RemoteChainIndex {
     async fn full_block_at(
         &self,
         height: BlockHeight,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockBlobArtifact, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::FullBlockRequest {
                     height: height.value(),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.full_block(request).await,
             )
@@ -1196,7 +1200,7 @@ impl ChainIndex for RemoteChainIndex {
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         let response = response.into_inner();
         let chain_epoch =
-            chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
+            chain_epoch_from_chain_view_with_pin(self.network, at_epoch, response.chain_view)?;
         let artifact = full_block_from_message(
             response
                 .full_block
@@ -1214,14 +1218,15 @@ impl ChainIndex for RemoteChainIndex {
     async fn full_blocks_in_range(
         &self,
         block_range: BlockHeightRange,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
         let (slot, response) = self
             .read_rpc(
                 wallet::FullBlocksInRangeRequest {
                     start_height: block_range.start.value(),
                     end_height: block_range.end.value(),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.full_blocks_in_range(request).await,
             )
@@ -1237,11 +1242,8 @@ impl ChainIndex for RemoteChainIndex {
         let stream = response.into_inner().map(move |chunk_result| {
             let chunk =
                 chunk_result.map_err(|status| recovery.map_status_for_slot(&slot, status))?;
-            let chain_epoch = chain_epoch_from_chain_view_with_pin(
-                expected_network,
-                at_epoch_id,
-                chunk.chain_view,
-            )?;
+            let chain_epoch =
+                chain_epoch_from_chain_view_with_pin(expected_network, at_epoch, chunk.chain_view)?;
             match streamed_epoch {
                 None => streamed_epoch = Some(chain_epoch),
                 Some(epoch) if epoch == chain_epoch => {}
@@ -1299,13 +1301,14 @@ impl ChainIndex for RemoteChainIndex {
     async fn tree_state_at(
         &self,
         height: BlockHeight,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<TreeStateArtifact, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::TreeStateAtHeightRequest {
                     height: height.value(),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.tree_state_at_height(request).await,
             )
@@ -1314,7 +1317,7 @@ impl ChainIndex for RemoteChainIndex {
         let response = response.into_inner();
         let chain_epoch = chain_epoch_from_chain_view_with_pin(
             self.network,
-            at_epoch_id,
+            at_epoch,
             response.chain_view.clone(),
         )?;
         let artifact = tree_state_from_response(response)?;
@@ -1339,12 +1342,13 @@ impl ChainIndex for RemoteChainIndex {
 
     async fn latest_tree_state_checkpoint(
         &self,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<TreeStateArtifact, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
                 wallet::LatestTreeStateCheckpointRequest {
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.latest_tree_state_checkpoint(request).await,
             )
@@ -1353,7 +1357,7 @@ impl ChainIndex for RemoteChainIndex {
         let response = response.into_inner();
         let chain_epoch = chain_epoch_from_chain_view_with_pin(
             self.network,
-            at_epoch_id,
+            at_epoch,
             response.chain_view.clone(),
         )?;
         let artifact = tree_state_from_response(response)?;
@@ -1369,7 +1373,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn subtree_roots_in_range(
         &self,
         subtree_root_range: SubtreeRootRange,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
         let (_slot, response) = self
             .read_rpc(
@@ -1378,7 +1382,8 @@ impl ChainIndex for RemoteChainIndex {
                         as i32,
                     start_index: subtree_root_range.start_index.value(),
                     max_entries: subtree_root_range.max_entries.get(),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.subtree_roots(request).await,
             )
@@ -1386,7 +1391,7 @@ impl ChainIndex for RemoteChainIndex {
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         subtree_roots_from_response(
             self.network,
-            at_epoch_id,
+            at_epoch,
             subtree_root_range,
             response.into_inner(),
         )
@@ -1395,17 +1400,18 @@ impl ChainIndex for RemoteChainIndex {
     async fn transaction_by_id(
         &self,
         transaction_id: TransactionId,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<TxStatus, IndexerError> {
         let response = match self
             .read_rpc_with_retry_policy(
                 wallet::TransactionRequest {
                     transaction_id: encode_rpc_transaction_id_hex(transaction_id),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.transaction(request).await,
                 |status| {
-                    Self::tx_status_from_lookup_failure(status, at_epoch_id)
+                    Self::tx_status_from_lookup_failure(status, at_epoch)
                         .err()
                         .map(|error| error.retry_policy())
                 },
@@ -1415,11 +1421,11 @@ impl ChainIndex for RemoteChainIndex {
             Ok((_slot, response)) => response.into_inner(),
             Err(SlotRpcFailure::Status { slot, status }) => {
                 self.recover_channel_for_slot(&slot, &status);
-                return Self::tx_status_from_lookup_failure(&status, at_epoch_id);
+                return Self::tx_status_from_lookup_failure(&status, at_epoch);
             }
             Err(SlotRpcFailure::Error(error)) => return Err(error),
         };
-        tx_status_from_message(self.network, transaction_id, at_epoch_id, response)
+        tx_status_from_message(self.network, transaction_id, at_epoch, response)
     }
 
     async fn transparent_address_unspent_outputs(
@@ -1429,7 +1435,8 @@ impl ChainIndex for RemoteChainIndex {
         let request = wallet::TransparentAddressUnspentOutputsRequest {
             address: Some(address_lookup_message(query.lock_hash)),
             start_height: query.start_height.value(),
-            at_epoch_id: query.at_epoch_id.map(ChainEpochId::value),
+            at_epoch_id: None,
+            at_visible_tip: query.at_epoch.map(chain_epoch_pin_message),
         };
         let (slot, response) = self
             .read_rpc(request, async |mut client, request| {
@@ -1443,7 +1450,7 @@ impl ChainIndex for RemoteChainIndex {
             UnspentOutputStreamFilter {
                 addresses: HashSet::from([query.lock_hash]),
                 start_height: query.start_height,
-                at_epoch_id: query.at_epoch_id,
+                at_epoch: query.at_epoch,
             },
         ))
     }
@@ -1451,7 +1458,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn transparent_address_balances(
         &self,
         addresses: &[TransparentLockHash],
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<TransparentAddressBalance, IndexerError> {
         const REQUIRED: &[Capability] = &[Capability::TransparentAddressBalances];
         validate_address_batch(addresses)?;
@@ -1466,7 +1473,8 @@ impl ChainIndex for RemoteChainIndex {
                         .copied()
                         .map(address_lookup_message)
                         .collect(),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| client.transparent_address_balances(request).await,
             )
@@ -1474,7 +1482,7 @@ impl ChainIndex for RemoteChainIndex {
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         let response = response.into_inner();
         let chain_epoch =
-            chain_epoch_from_chain_view_with_pin(self.network, at_epoch_id, response.chain_view)?;
+            chain_epoch_from_chain_view_with_pin(self.network, at_epoch, response.chain_view)?;
         let distinct_addresses: HashSet<_> = addresses.iter().collect();
         if usize::try_from(response.address_count) != Ok(distinct_addresses.len()) {
             return Err(IndexerError::malformed(
@@ -1493,7 +1501,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         addresses: &[TransparentLockHash],
         start_height: BlockHeight,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
         const REQUIRED: &[Capability] = &[Capability::TransparentAddressesUnspentOutputs];
         validate_address_batch(addresses)?;
@@ -1509,7 +1517,8 @@ impl ChainIndex for RemoteChainIndex {
                         .map(address_lookup_message)
                         .collect(),
                     start_height: start_height.value(),
-                    at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
                 },
                 async |mut client, request| {
                     client.transparent_addresses_unspent_outputs(request).await
@@ -1523,7 +1532,7 @@ impl ChainIndex for RemoteChainIndex {
             UnspentOutputStreamFilter {
                 addresses: addresses.iter().copied().collect(),
                 start_height,
-                at_epoch_id,
+                at_epoch,
             },
         ))
     }
@@ -1533,7 +1542,7 @@ impl ChainIndex for RemoteChainIndex {
         query: TransparentAddressTxIdsQuery,
     ) -> Result<TransparentAddressTxIdsStream, IndexerError> {
         let lock_hash = query.lock_hash;
-        let expected_epoch_id = query.at_epoch_id;
+        let expected_pin = query.at_epoch;
         let request = wallet::TransparentAddressTxIdsInRangeRequest {
             address: Some(wallet::AddressLookup {
                 selector: Some(wallet::address_lookup::Selector::LockHash(
@@ -1560,7 +1569,7 @@ impl ChainIndex for RemoteChainIndex {
         let stream_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let history_stream_state = TransparentHistoryStreamState {
             expected_network,
-            expected_epoch_id,
+            expected_pin,
             lock_hash,
             pinned_chain_epoch: None,
             header_seen: std::sync::Arc::clone(&header_seen),
@@ -1579,7 +1588,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn transparent_outpoint_spend_status(
         &self,
         outpoints: &[TransparentOutPoint],
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Result<TransparentOutpointSpendStatuses, IndexerError> {
         let mut batches = outpoints.chunks(MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST);
         let first_batch = batches.next().ok_or_else(|| {
@@ -1588,13 +1597,13 @@ impl ChainIndex for RemoteChainIndex {
             )
         })?;
         let (chain_epoch, mut statuses) = self
-            .transparent_outpoint_spend_status_batch(first_batch, at_epoch_id)
+            .transparent_outpoint_spend_status_batch(first_batch, at_epoch)
             .await?;
         // Every later batch is pinned to the first response's epoch, so a
         // batch either answers at that epoch or fails as an unavailable pin.
         for batch in batches {
             let (_, batch_statuses) = self
-                .transparent_outpoint_spend_status_batch(batch, Some(chain_epoch.id))
+                .transparent_outpoint_spend_status_batch(batch, Some(chain_epoch.pin()))
                 .await?;
             statuses.extend(batch_statuses);
         }
@@ -1830,13 +1839,13 @@ fn incomplete_full_block_stream_error(
 
 fn subtree_roots_from_response(
     expected_network: Network,
-    expected_epoch_id: Option<ChainEpochId>,
+    expected_pin: Option<ChainEpochPin>,
     subtree_root_range: SubtreeRootRange,
     response: wallet::SubtreeRootsResponse,
 ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
     let _chain_epoch = chain_epoch_from_chain_view_with_pin(
         expected_network,
-        expected_epoch_id,
+        expected_pin,
         response.chain_view.clone(),
     )?;
     let protocol = shielded_protocol_from_message(response.shielded_protocol)?;
@@ -2361,13 +2370,13 @@ fn chain_epoch_from_chain_view_with_network(
 
 fn chain_epoch_from_chain_view_with_pin(
     expected_network: Network,
-    expected_epoch: Option<ChainEpochId>,
+    expected_epoch: Option<ChainEpochPin>,
     chain_view: Option<wallet::ChainView>,
 ) -> Result<ChainEpoch, IndexerError> {
     let chain_epoch = chain_epoch_from_chain_view_with_network(expected_network, chain_view)?;
-    if expected_epoch.is_some_and(|expected| expected != chain_epoch.id) {
+    if expected_epoch.is_some_and(|expected| !expected.names(&chain_epoch)) {
         return Err(IndexerError::malformed(
-            "chain_view.chain_epoch.chain_epoch_id",
+            "chain_view.chain_epoch.visible_tip",
             "response chain epoch differs from request pin",
         ));
     }
@@ -2435,7 +2444,7 @@ fn subtree_root_from_message(
 /// second header, is a protocol violation.
 struct TransparentHistoryStreamState {
     expected_network: Network,
-    expected_epoch_id: Option<ChainEpochId>,
+    expected_pin: Option<ChainEpochPin>,
     lock_hash: TransparentLockHash,
     pinned_chain_epoch: Option<ChainEpoch>,
     header_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2494,8 +2503,11 @@ fn transparent_address_tx_ids_stream_item(
                 &mut state.pinned_chain_epoch,
                 Some(chain_view),
             )?;
-            if state.expected_epoch_id.is_some_and(|expected| {
-                state.pinned_chain_epoch.as_ref().map(|epoch| epoch.id) != Some(expected)
+            if state.expected_pin.is_some_and(|expected| {
+                !state
+                    .pinned_chain_epoch
+                    .as_ref()
+                    .is_some_and(|epoch| expected.names(epoch))
             }) {
                 return Err(IndexerError::ChainEpochPinUnavailable);
             }
@@ -2538,7 +2550,7 @@ fn transparent_address_tx_ids_stream_item(
 /// second header, is a protocol violation.
 fn transparent_unspent_output_stream_item(
     expected_network: Network,
-    expected_epoch_id: Option<ChainEpochId>,
+    expected_pin: Option<ChainEpochPin>,
     pinned_chain_epoch: &mut Option<ChainEpoch>,
     message: wallet::TransparentUnspentOutputsChunk,
 ) -> Result<Option<TransparentUnspentOutputChunk>, IndexerError> {
@@ -2548,11 +2560,13 @@ fn transparent_unspent_output_stream_item(
         wallet::transparent_unspent_outputs_chunk::Body::Header(chain_view) => {
             let mut validated_epoch = *pinned_chain_epoch;
             stream_header_chain_epoch(expected_network, &mut validated_epoch, Some(chain_view))?;
-            if let Some(expected) = expected_epoch_id
-                && validated_epoch.as_ref().map(|epoch| epoch.id) != Some(expected)
+            if let Some(expected) = expected_pin
+                && !validated_epoch
+                    .as_ref()
+                    .is_some_and(|epoch| expected.names(epoch))
             {
                 return Err(IndexerError::malformed(
-                    "transparent_unspent_outputs.header.chain_epoch_id",
+                    "transparent_unspent_outputs.header.visible_tip",
                     "response epoch does not match requested epoch pin",
                 ));
             }
@@ -2582,7 +2596,7 @@ pub(super) fn compact_range_needs_wide(start: BlockHeight, end: BlockHeight) -> 
 /// requested height and must not exceed the header epoch's visible tip.
 struct CompactBlockRangeStreamState {
     expected_network: Network,
-    expected_epoch_id: Option<ChainEpochId>,
+    expected_pin: Option<ChainEpochPin>,
     /// Settled tip a header must report when opening from a known pin.
     expected_settled_tip: Option<BlockId>,
     block_range: BlockHeightRange,
@@ -2593,12 +2607,12 @@ struct CompactBlockRangeStreamState {
 impl CompactBlockRangeStreamState {
     const fn new(
         expected_network: Network,
-        expected_epoch_id: Option<ChainEpochId>,
+        expected_pin: Option<ChainEpochPin>,
         block_range: BlockHeightRange,
     ) -> Self {
         Self {
             expected_network,
-            expected_epoch_id,
+            expected_pin,
             expected_settled_tip: None,
             block_range,
             chain_epoch: None,
@@ -2664,7 +2678,7 @@ impl CompactBlockRangeStreamState {
         }
         let chain_epoch = chain_epoch_from_chain_view_with_pin(
             self.expected_network,
-            self.expected_epoch_id,
+            self.expected_pin,
             Some(chain_view),
         )?;
         let reported = BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash);
@@ -3495,7 +3509,7 @@ fn block_selector_to_message(
 /// indexed height cannot prove one.
 fn verify_transaction_absence(
     absence: TransactionAbsence,
-    at_epoch_id: Option<ChainEpochId>,
+    at_epoch: Option<ChainEpochPin>,
 ) -> Result<(), IndexerError> {
     let first_indexed_height = BlockHeight::new(1);
     if absence.first_covered_height > first_indexed_height {
@@ -3515,13 +3529,11 @@ fn verify_transaction_absence(
             "an absence must cover at least one indexed height",
         ));
     }
-    match at_epoch_id {
-        Some(pinned_epoch_id) if absence.chain_epoch_id != pinned_epoch_id => {
-            Err(IndexerError::malformed(
-                "error_info.metadata.chain_epoch_id",
-                "absence epoch does not match requested epoch pin",
-            ))
-        }
+    match at_epoch {
+        Some(pin) if absence.pin() != pin => Err(IndexerError::malformed(
+            "error_info.metadata.visible_tip_hash",
+            "absence epoch does not match requested epoch pin",
+        )),
         None if !absence.covers_mempool => Err(IndexerError::malformed(
             "error_info.metadata.covers_mempool",
             "an unpinned absence must cover the live mempool",
@@ -3537,7 +3549,7 @@ fn verify_transaction_absence(
 fn tx_status_from_message(
     expected_network: Network,
     expected_transaction_id: TransactionId,
-    expected_epoch_id: Option<ChainEpochId>,
+    expected_pin: Option<ChainEpochPin>,
     response: wallet::TransactionStatusResponse,
 ) -> Result<TxStatus, IndexerError> {
     let chain_epoch_message = response
@@ -3545,9 +3557,9 @@ fn tx_status_from_message(
         .and_then(|chain_view| chain_view.chain_epoch)
         .ok_or_else(|| IndexerError::malformed("chain_view.chain_epoch", "field is missing"))?;
     let chain_epoch = chain_epoch_from_message_with_network(expected_network, chain_epoch_message)?;
-    if expected_epoch_id.is_some_and(|expected| expected != chain_epoch.id) {
+    if expected_pin.is_some_and(|expected| !expected.names(&chain_epoch)) {
         return Err(IndexerError::malformed(
-            "chain_view.chain_epoch.chain_epoch_id",
+            "chain_view.chain_epoch.visible_tip",
             "response epoch does not match requested epoch pin",
         ));
     }
@@ -3610,15 +3622,12 @@ fn block_id_from_message(block_id: Option<wallet::BlockId>) -> Result<BlockId, I
 
 fn block_id_from_selector_response(
     expected_network: Network,
-    expected_epoch_id: Option<ChainEpochId>,
+    expected_pin: Option<ChainEpochPin>,
     requested_selector: BlockSelector,
     response: wallet::BlockIdResponse,
 ) -> Result<BlockId, IndexerError> {
-    let chain_epoch = chain_epoch_from_chain_view_with_pin(
-        expected_network,
-        expected_epoch_id,
-        response.chain_view,
-    )?;
+    let chain_epoch =
+        chain_epoch_from_chain_view_with_pin(expected_network, expected_pin, response.chain_view)?;
     let block_id = block_id_from_message(response.block_id)?;
     ensure_block_id_matches_selector_and_visible_tip(
         "block_id",
@@ -3631,15 +3640,12 @@ fn block_id_from_selector_response(
 
 fn block_header_from_selector_response(
     expected_network: Network,
-    expected_epoch_id: Option<ChainEpochId>,
+    expected_pin: Option<ChainEpochPin>,
     requested_selector: BlockSelector,
     response: wallet::BlockHeaderResponse,
 ) -> Result<BlockHeader, IndexerError> {
-    let chain_epoch = chain_epoch_from_chain_view_with_pin(
-        expected_network,
-        expected_epoch_id,
-        response.chain_view,
-    )?;
+    let chain_epoch =
+        chain_epoch_from_chain_view_with_pin(expected_network, expected_pin, response.chain_view)?;
     let header_message = response
         .block_header
         .ok_or_else(|| IndexerError::malformed("block_header", "field is missing"))?;
@@ -3911,6 +3917,8 @@ fn mempool_eviction_reason_from_message(
 
 #[cfg(test)]
 mod tests {
+    use zinder_core::ChainEpochId;
+
     use super::*;
     use crate::{ErrorReason, IndexerError};
     use tonic::{Code, Status};
@@ -3978,6 +3986,16 @@ mod tests {
         }
     }
 
+    /// Pin of the synthetic epoch.
+    fn synthetic_pin() -> ChainEpochPin {
+        ChainEpochPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x11; 32]))
+    }
+
+    /// Pin of another chain at the synthetic epoch's height.
+    fn foreign_pin() -> ChainEpochPin {
+        ChainEpochPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x99; 32]))
+    }
+
     fn synthetic_chain_view(network: Network) -> wallet::ChainView {
         wallet::ChainView {
             chain_epoch: Some(synthetic_chain_epoch(network)),
@@ -4025,7 +4043,7 @@ mod tests {
 
     fn synthetic_selector_response_results(
         expected_network: Network,
-        expected_epoch_id: Option<ChainEpochId>,
+        expected_pin: Option<ChainEpochPin>,
         requested_selector: BlockSelector,
         chain_view: wallet::ChainView,
         block_id: wallet::BlockId,
@@ -4036,13 +4054,13 @@ mod tests {
         (
             block_id_from_selector_response(
                 expected_network,
-                expected_epoch_id,
+                expected_pin,
                 requested_selector,
                 synthetic_block_id_response(chain_view.clone(), block_id.clone()),
             ),
             block_header_from_selector_response(
                 expected_network,
-                expected_epoch_id,
+                expected_pin,
                 requested_selector,
                 synthetic_block_header_response(chain_view, block_id),
             ),
@@ -4253,7 +4271,7 @@ mod tests {
     fn block_selector_responses_reject_the_wrong_pinned_epoch() {
         let (block_id_result, block_header_result) = synthetic_selector_response_results(
             EXPECTED_NETWORK,
-            Some(ChainEpochId::new(8)),
+            Some(foreign_pin()),
             BlockSelector::Height(BlockHeight::new(41)),
             synthetic_chain_view(EXPECTED_NETWORK),
             synthetic_block_id(41, 0x33),
@@ -4261,14 +4279,14 @@ mod tests {
         assert!(matches!(
             block_id_result,
             Err(IndexerError::MalformedResponse {
-                field: "chain_view.chain_epoch.chain_epoch_id",
+                field: "chain_view.chain_epoch.visible_tip",
                 ..
             })
         ));
         assert!(matches!(
             block_header_result,
             Err(IndexerError::MalformedResponse {
-                field: "chain_view.chain_epoch.chain_epoch_id",
+                field: "chain_view.chain_epoch.visible_tip",
                 ..
             })
         ));
@@ -4426,7 +4444,7 @@ mod tests {
         ] {
             let (block_id_result, block_header_result) = synthetic_selector_response_results(
                 EXPECTED_NETWORK,
-                Some(ChainEpochId::new(7)),
+                Some(synthetic_pin()),
                 selector,
                 synthetic_chain_view(EXPECTED_NETWORK),
                 wire_block_id,
@@ -4832,7 +4850,7 @@ mod tests {
         let outcome = tx_status_from_message(
             EXPECTED_NETWORK,
             TransactionId::from_bytes([0x33; 32]),
-            Some(ChainEpochId::new(8)),
+            Some(foreign_pin()),
             transaction_in_mempool_message(EXPECTED_NETWORK),
         );
 
@@ -4847,7 +4865,7 @@ mod tests {
         let mut pinned_epoch = None;
         let outcome = transparent_unspent_output_stream_item(
             EXPECTED_NETWORK,
-            Some(ChainEpochId::new(8)),
+            Some(foreign_pin()),
             &mut pinned_epoch,
             wallet::TransparentUnspentOutputsChunk {
                 body: Some(wallet::transparent_unspent_outputs_chunk::Body::Header(
@@ -4868,7 +4886,7 @@ mod tests {
         let header_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut state = TransparentHistoryStreamState {
             expected_network: EXPECTED_NETWORK,
-            expected_epoch_id: Some(ChainEpochId::new(8)),
+            expected_pin: Some(foreign_pin()),
             lock_hash: TransparentLockHash::from_bytes([0x51; 32]),
             pinned_chain_epoch: None,
             header_seen: Arc::clone(&header_seen),
@@ -4898,7 +4916,7 @@ mod tests {
     async fn transparent_history_stream_terminates_after_epoch_mismatch() {
         let state = TransparentHistoryStreamState {
             expected_network: EXPECTED_NETWORK,
-            expected_epoch_id: Some(ChainEpochId::new(8)),
+            expected_pin: Some(foreign_pin()),
             lock_hash: TransparentLockHash::from_bytes([0x51; 32]),
             pinned_chain_epoch: None,
             header_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4943,7 +4961,7 @@ mod tests {
         let header_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut state = TransparentHistoryStreamState {
             expected_network: EXPECTED_NETWORK,
-            expected_epoch_id: Some(ChainEpochId::new(7)),
+            expected_pin: Some(synthetic_pin()),
             lock_hash: TransparentLockHash::from_bytes([0x51; 32]),
             pinned_chain_epoch: None,
             header_seen: Arc::clone(&header_seen),
@@ -4970,7 +4988,7 @@ mod tests {
         let mut pinned_epoch = None;
         let outcome = transparent_unspent_output_stream_item(
             EXPECTED_NETWORK,
-            Some(ChainEpochId::new(7)),
+            Some(synthetic_pin()),
             &mut pinned_epoch,
             wallet::TransparentUnspentOutputsChunk {
                 body: Some(wallet::transparent_unspent_outputs_chunk::Body::Header(
@@ -5012,12 +5030,12 @@ mod tests {
     /// error.
     async fn decode_compact_block_range(
         chunks: Vec<Result<wallet::CompactBlocksInRangeChunk, IndexerError>>,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Vec<Result<BlockHeight, IndexerError>> {
         decode_compact_block_range_over(
             BlockHeightRange::inclusive(BlockHeight::new(40), BlockHeight::new(41)),
             chunks,
-            at_epoch_id,
+            at_epoch,
         )
         .await
     }
@@ -5025,13 +5043,13 @@ mod tests {
     async fn decode_compact_block_range_over(
         block_range: BlockHeightRange,
         chunks: Vec<Result<wallet::CompactBlocksInRangeChunk, IndexerError>>,
-        at_epoch_id: Option<ChainEpochId>,
+        at_epoch: Option<ChainEpochPin>,
     ) -> Vec<Result<BlockHeight, IndexerError>> {
         let compact_blocks = compact_range_stream(
             Box::pin(futures_util::stream::iter(
                 chunks.into_iter().map(|chunk| chunk.map_err(Into::into)),
             )),
-            CompactBlockRangeStreamState::new(EXPECTED_NETWORK, at_epoch_id, block_range),
+            CompactBlockRangeStreamState::new(EXPECTED_NETWORK, at_epoch, block_range),
             CompactBlockRangeStreamState::accept,
         );
         futures_util::StreamExt::collect::<Vec<_>>(compact_blocks)
@@ -5060,7 +5078,7 @@ mod tests {
                 Ok(compact_block_range_item(40)),
                 Ok(compact_block_range_item(41)),
             ],
-            Some(ChainEpochId::new(7)),
+            Some(synthetic_pin()),
         )
         .await;
 
@@ -5154,14 +5172,14 @@ mod tests {
                 Ok(compact_block_range_header()),
                 Ok(compact_block_range_item(40)),
             ],
-            Some(ChainEpochId::new(8)),
+            Some(foreign_pin()),
         )
         .await;
 
         assert_eq!(decoded.len(), 1);
         assert!(is_malformed(
             &decoded[0],
-            "chain_view.chain_epoch.chain_epoch_id"
+            "chain_view.chain_epoch.visible_tip"
         ));
     }
 
@@ -5290,7 +5308,7 @@ mod tests {
         assert!(
             subtree_roots_from_response(
                 EXPECTED_NETWORK,
-                Some(ChainEpochId::new(7)),
+                Some(synthetic_pin()),
                 range,
                 response(wallet::ShieldedProtocol::Orchard as i32, 4, &[4]),
             )
@@ -5299,7 +5317,7 @@ mod tests {
         assert!(
             subtree_roots_from_response(
                 EXPECTED_NETWORK,
-                Some(ChainEpochId::new(7)),
+                Some(synthetic_pin()),
                 range,
                 response(wallet::ShieldedProtocol::Sapling as i32, 3, &[3]),
             )
@@ -5308,7 +5326,7 @@ mod tests {
         assert!(
             subtree_roots_from_response(
                 EXPECTED_NETWORK,
-                Some(ChainEpochId::new(7)),
+                Some(synthetic_pin()),
                 range,
                 response(wallet::ShieldedProtocol::Sapling as i32, 4, &[4, 6]),
             )
@@ -5317,7 +5335,7 @@ mod tests {
         assert!(matches!(
             subtree_roots_from_response(
                 EXPECTED_NETWORK,
-                Some(ChainEpochId::new(7)),
+                Some(synthetic_pin()),
                 range,
                 response(wallet::ShieldedProtocol::Sapling as i32, 4, &[4, 5]),
             ),

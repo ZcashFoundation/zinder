@@ -154,12 +154,20 @@ pub struct VisibleTipBlockResponse {
 }
 /// Visible-tip block identity request.
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct VisibleTipBlockRequest {
     /// Optional chain-epoch id that must be used to answer the request. When
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "1")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "2")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Settled-tip block metadata response bound to one chain epoch. Returns the
 /// block at the chain epoch's settlement watermark.
@@ -175,12 +183,20 @@ pub struct SettledTipBlockResponse {
 }
 /// Settled-tip block metadata request.
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SettledTipBlockRequest {
     /// Optional chain-epoch id that must be used to answer the request. When
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "1")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "2")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Typed selector for a block in the canonical best chain.
 ///
@@ -221,6 +237,14 @@ pub struct BlockSelectorRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "3")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Block-identity resolver response bound to one chain epoch.
 #[allow(clippy::all)]
@@ -444,6 +468,14 @@ pub struct CompactBlocksInRangeRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "3")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "5")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
     /// Pools to include. Empty includes every pool. Ascending requests without
     /// this field work on endpoints that advertise only the v2 capability.
     #[prost(enumeration = "CompactPool", repeated, tag = "4")]
@@ -451,7 +483,7 @@ pub struct CompactBlocksInRangeRequest {
 }
 /// Single compact block request.
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CompactBlockRequest {
     /// Requested block height.
     #[prost(uint32, tag = "1")]
@@ -460,6 +492,14 @@ pub struct CompactBlockRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "3")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Single compact block response bound to one chain epoch.
 #[allow(clippy::all)]
@@ -499,7 +539,7 @@ pub struct FullBlock {
 }
 /// Single full block request.
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FullBlockRequest {
     /// Requested block height.
     #[prost(uint32, tag = "1")]
@@ -508,6 +548,14 @@ pub struct FullBlockRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "3")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Single full block response bound to one chain epoch.
 #[allow(clippy::all)]
@@ -522,7 +570,7 @@ pub struct FullBlockResponse {
 }
 /// Inclusive full block range request.
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FullBlocksInRangeRequest {
     /// First requested block height.
     #[prost(uint32, tag = "1")]
@@ -534,6 +582,14 @@ pub struct FullBlocksInRangeRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "3")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "4")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Streamed full block range chunk bound to one chain epoch.
 #[allow(clippy::all)]
@@ -558,6 +614,14 @@ pub struct TransactionRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "3")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Block coordinates of a mined transaction.
 #[allow(clippy::all)]
@@ -718,6 +782,14 @@ pub struct CompactNullifiersInRangeRequest {
     /// Optional chain epoch pin.
     #[prost(uint64, optional, tag = "3")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "5")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
     /// Shielded pools to include. Empty includes every shielded pool.
     #[prost(enumeration = "CompactPool", repeated, tag = "4")]
     pub pool_types: ::prost::alloc::vec::Vec<i32>,
@@ -803,7 +875,7 @@ pub struct StandardFeeResponse {
 }
 /// Tree-state request for one exact block height.
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TreeStateAtHeightRequest {
     /// Exact block height to return the tree state for. The response height
     /// always equals this value: the server serves a stored checkpoint when one
@@ -816,15 +888,31 @@ pub struct TreeStateAtHeightRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "3")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Latest checkpoint tree-state request.
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LatestTreeStateCheckpointRequest {
     /// Optional chain-epoch id that must be used to answer the request. When
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "1")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "2")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Checkpoint tree-state response bound to one chain epoch.
 #[allow(clippy::all)]
@@ -884,7 +972,7 @@ pub struct NetworkUpgradeActivationsResponse {
 /// Inclusive-start bounded subtree-root request. One request may return at
 /// most 1024 subtree roots.
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SubtreeRootsRequest {
     /// Shielded protocol to read.
     #[prost(enumeration = "ShieldedProtocol", tag = "1")]
@@ -901,6 +989,14 @@ pub struct SubtreeRootsRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "4")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "5")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// A complete shielded subtree root.
 #[allow(clippy::all)]
@@ -1562,6 +1658,14 @@ pub struct TransparentAddressUnspentOutputsRequest {
     /// Absent resolves against the live visible tip.
     #[prost(uint64, optional, tag = "3")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "4")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Request the confirmed total balance across a set of transparent addresses.
 #[allow(clippy::all)]
@@ -1573,6 +1677,14 @@ pub struct TransparentAddressBalancesRequest {
     /// Optional chain epoch pin.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "3")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Confirmed balance across the requested addresses at one chain epoch.
 #[allow(clippy::all)]
@@ -1601,6 +1713,14 @@ pub struct TransparentAddressesUnspentOutputsRequest {
     /// Optional chain epoch pin.
     #[prost(uint64, optional, tag = "3")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "4")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// What spending a post-quantum output of a version 7 transaction must
 /// satisfy. A post-quantum output has no scriptPubKey.
@@ -1702,6 +1822,14 @@ pub struct TransparentOutpointSpendStatusRequest {
     /// Absent resolves against the live visible tip.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional pin by the visible tip of a chain epoch: copy
+    /// `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+    /// that serves or still retains an epoch with this exact height and hash
+    /// answers from it; otherwise the request fails with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+    /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+    #[prost(message, optional, tag = "3")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
 }
 /// Spend status of every requested outpoint, read at one chain epoch.
 #[allow(clippy::all)]
@@ -2534,13 +2662,13 @@ pub mod wallet_query_client {
         /// Return the typed status of one transaction by transaction id. Mempool
         /// and mined states are typed in the response location oneof. A proven
         /// absence is gRPC NOT_FOUND with ErrorInfo reason TRANSACTION_NOT_FOUND,
-        /// whose metadata names the epoch it covers. With `at_epoch_id` the answer
-        /// covers that epoch's canonical chain only; without it, the visible
+        /// whose metadata names the epoch it covers. With an epoch pin the answer
+        /// covers that epoch's canonical chain only; without one, the visible
         /// epoch's canonical chain and the writer's live mempool at that same
         /// epoch. Every other NOT_FOUND reason is a failure, not an absence. A
         /// store whose history starts after a checkpoint returns
-        /// CANONICAL_HISTORY_UNAVAILABLE instead of an absence; without
-        /// `at_epoch_id`, it still reports a transaction pending in the writer's
+        /// CANONICAL_HISTORY_UNAVAILABLE instead of an absence; without an epoch
+        /// pin, it still reports a transaction pending in the writer's
         /// live mempool as `in_mempool`.
         pub async fn transaction(
             &mut self,
@@ -3156,13 +3284,13 @@ pub mod wallet_query_server {
         /// Return the typed status of one transaction by transaction id. Mempool
         /// and mined states are typed in the response location oneof. A proven
         /// absence is gRPC NOT_FOUND with ErrorInfo reason TRANSACTION_NOT_FOUND,
-        /// whose metadata names the epoch it covers. With `at_epoch_id` the answer
-        /// covers that epoch's canonical chain only; without it, the visible
+        /// whose metadata names the epoch it covers. With an epoch pin the answer
+        /// covers that epoch's canonical chain only; without one, the visible
         /// epoch's canonical chain and the writer's live mempool at that same
         /// epoch. Every other NOT_FOUND reason is a failure, not an absence. A
         /// store whose history starts after a checkpoint returns
-        /// CANONICAL_HISTORY_UNAVAILABLE instead of an absence; without
-        /// `at_epoch_id`, it still reports a transaction pending in the writer's
+        /// CANONICAL_HISTORY_UNAVAILABLE instead of an absence; without an epoch
+        /// pin, it still reports a transaction pending in the writer's
         /// live mempool as `in_mempool`.
         async fn transaction(
             &self,

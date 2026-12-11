@@ -40,7 +40,7 @@ use zinder_proto::{
         ops::ErrorReason,
         wallet::{self, compact_blocks_in_range_chunk::Body as RangeChunk},
     },
-    wire::{chain_epoch_message, compact_block_message},
+    wire::{chain_epoch_message, chain_epoch_pin_message, compact_block_message},
 };
 use zinder_testkit::ChainFixture;
 
@@ -347,7 +347,9 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
     );
 
     let range = BlockHeightRange::inclusive(first_block.height(), epoch.visible_tip_height);
-    let mut stream = index.compact_blocks_in_range(range, Some(epoch_id)).await?;
+    let mut stream = index
+        .compact_blocks_in_range(range, Some(epoch.pin()))
+        .await?;
     let (first_request, first_attempt) = attempts.try_recv()?;
     let (second_request, second_attempt) = attempts.try_recv()?;
     assert!(second_attempt.duration_since(first_attempt) >= Duration::from_millis(350));
@@ -356,7 +358,8 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
         wallet::CompactBlocksInRangeRequest {
             start_height: range.start.value(),
             end_height: range.end.value(),
-            at_epoch_id: Some(epoch_id.value()),
+            at_epoch_id: None,
+            at_visible_tip: Some(chain_epoch_pin_message(epoch.pin())),
             pool_types: Vec::new(),
         }
     );

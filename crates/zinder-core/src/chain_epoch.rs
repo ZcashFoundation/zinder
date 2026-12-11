@@ -249,6 +249,46 @@ pub struct ChainEpoch {
     pub created_at: UnixTimestampMillis,
 }
 
+impl ChainEpoch {
+    /// Returns the pin that names this epoch on any reader of its network.
+    #[must_use]
+    pub const fn pin(&self) -> ChainEpochPin {
+        ChainEpochPin::new(self.visible_tip_height, self.visible_tip_hash)
+    }
+}
+
+/// Names a chain epoch by its visible tip, so any reader can check it.
+///
+/// A [`ChainEpochId`] counts epochs within one canonical store, so the same
+/// number names a different chain on another store or after a rebuild. A
+/// block hash commits to every block below it, so the visible tip names the
+/// same chain on every reader. A reader answers a pin from its current or a
+/// retained epoch with this exact tip, or refuses it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ChainEpochPin {
+    /// Visible tip height of the pinned epoch.
+    pub visible_tip_height: BlockHeight,
+    /// Visible tip hash of the pinned epoch.
+    pub visible_tip_hash: BlockHash,
+}
+
+impl ChainEpochPin {
+    /// Creates a pin from an epoch's visible tip height and hash.
+    #[must_use]
+    pub const fn new(visible_tip_height: BlockHeight, visible_tip_hash: BlockHash) -> Self {
+        Self {
+            visible_tip_height,
+            visible_tip_hash,
+        }
+    }
+
+    /// Reports whether `chain_epoch` has this pin's visible tip.
+    #[must_use]
+    pub fn names(self, chain_epoch: &ChainEpoch) -> bool {
+        self == chain_epoch.pin()
+    }
+}
+
 /// Inclusive block-height range.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BlockHeightRange {

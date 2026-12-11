@@ -23,9 +23,9 @@ use zinder_proto::{
         wallet::{self, wallet_query_server},
     },
     wire::{
-        CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, compact_block_message_for_pools,
-        compact_block_nullifiers_message, compact_pool_from_message, outpoint_from_message,
-        standard_fee_message,
+        CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, chain_epoch_pin_from_message,
+        compact_block_message_for_pools, compact_block_nullifiers_message,
+        compact_pool_from_message, outpoint_from_message, standard_fee_message,
     },
 };
 use zinder_runtime::{
@@ -321,6 +321,30 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         self.server_stream(Box::pin(stream::once(header).chain(outputs)))
     }
 
+    /// Resolves a request's epoch pin to the local epoch id it names.
+    ///
+    /// `at_visible_tip` names an epoch on any reader and resolves to this
+    /// reader's id for it. With `at_epoch_id` as well, both must name the
+    /// same epoch.
+    fn epoch_pin(
+        &self,
+        at_epoch_id: Option<u64>,
+        at_visible_tip: Option<wallet::BlockTip>,
+    ) -> Result<Option<ChainEpochId>, Status> {
+        let at_epoch_id = at_epoch_id.map(ChainEpochId::new);
+        let Some(visible_tip) = at_visible_tip else {
+            return Ok(at_epoch_id);
+        };
+        let pin = chain_epoch_pin_from_message(&visible_tip)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        match self.query_api.chain_epoch_id_for_pin(pin) {
+            Some(resolved) if at_epoch_id.is_none_or(|requested| requested == resolved) => {
+                Ok(Some(resolved))
+            }
+            Some(_) | None => Err(query_status(QueryError::VisibleTipPinUnavailable { pin })),
+        }
+    }
+
     fn require_endpoint_capability(&self, capability: &'static str) -> Result<(), Status> {
         if self
             .query_api
@@ -393,7 +417,7 @@ where
             range,
             order,
             pools,
-            chain_epoch_id_from_request(request.at_epoch_id),
+            self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
         );
         let response = slot.clone().hold_during(open).await.map_err(query_status)?;
         let header = stream::once(Ok(wallet::CompactNullifiersInRangeChunk {
@@ -430,7 +454,7 @@ where
             .query_api
             .transparent_address_balance(
                 addresses,
-                chain_epoch_id_from_request(request.at_epoch_id),
+                self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
             )
             .await
             .map_err(query_status)?;
@@ -455,7 +479,7 @@ where
             .transparent_addresses_unspent_outputs(
                 addresses,
                 BlockHeight::new(request.start_height),
-                chain_epoch_id_from_request(request.at_epoch_id),
+                self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
             )
             .await
             .map_err(query_status)?;
@@ -474,7 +498,8 @@ where
         request: Request<wallet::VisibleTipBlockRequest>,
     ) -> Result<Response<wallet::VisibleTipBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1)?;
-        let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        let request = request.into_inner();
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         if at_epoch_id.is_none() {
             self.admit_chain_tip_answer("VisibleTipBlock")?;
         }
@@ -491,7 +516,8 @@ where
         request: Request<wallet::SettledTipBlockRequest>,
     ) -> Result<Response<wallet::SettledTipBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_SETTLED_TIP_BLOCK_V1)?;
-        let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        let request = request.into_inner();
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
             self.query_api
                 .settled_tip_block(at_epoch_id)
@@ -506,7 +532,7 @@ where
     ) -> Result<Response<wallet::CompactBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_AT_V2)?;
         let request = request.into_inner();
-        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
             self.query_api
                 .compact_block_at(BlockHeight::new(request.height), at_epoch_id)
@@ -521,7 +547,7 @@ where
     ) -> Result<Response<wallet::FullBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_FULL_BLOCK_AT_V1)?;
         let request = request.into_inner();
-        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
             self.query_api
                 .full_block_at(BlockHeight::new(request.height), at_epoch_id)
@@ -537,7 +563,7 @@ where
         self.require_endpoint_capability(capabilities::WALLET_READ_BLOCK_ID_BY_SELECTOR_V1)?;
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
-        let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
             self.query_api
                 .block_id_by_selector(selector, at_epoch)
@@ -553,7 +579,7 @@ where
         self.require_endpoint_capability(capabilities::WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1)?;
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
-        let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
             self.query_api
                 .block_header_by_selector(selector, at_epoch)
@@ -569,7 +595,7 @@ where
         self.require_endpoint_capability(capabilities::WALLET_READ_TRANSACTION_BY_ID_V3)?;
         let request = request.into_inner();
         let transaction_id = transaction_id_from_request(&request.transaction_id)?;
-        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         let canonical_lookup = self
             .query_api
             .transaction(transaction_id, at_epoch_id, None)
@@ -632,7 +658,7 @@ where
             self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3)?;
         }
         let pools = decode_compact_pools(request.pool_types)?;
-        let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         let wide = self
             .query_api
             .native_endpoint_capabilities()
@@ -699,7 +725,7 @@ where
             BlockHeight::new(request.start_height),
             BlockHeight::new(request.end_height),
         );
-        let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
 
         let full_block_stream = self
             .query_api
@@ -725,7 +751,7 @@ where
     ) -> Result<Response<wallet::TreeStateResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2)?;
         let request = request.into_inner();
-        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
             self.query_api
                 .tree_state_at(BlockHeight::new(request.height), at_epoch_id)
@@ -741,7 +767,8 @@ where
         self.require_endpoint_capability(
             capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
         )?;
-        let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        let request = request.into_inner();
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         if at_epoch_id.is_none() {
             self.admit_chain_tip_answer("LatestTreeStateCheckpoint")?;
         }
@@ -770,7 +797,7 @@ where
             SubtreeRootIndex::new(request.start_index),
             max_entries,
         );
-        let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
 
         unary_response(
             self.query_api
@@ -908,7 +935,7 @@ where
             capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
         )?;
         let request = request.into_inner();
-        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         let lock_hash = address_lookup_to_lock_hash(request.address, self.server_info_network()?)
             .map_err(query_status)?;
         let response = self
@@ -975,7 +1002,7 @@ where
             .map(|outpoint| outpoint_from_message("outpoints.transaction_id", outpoint))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
             self.query_api
                 .transparent_outpoint_spend_status(outpoints.clone(), at_epoch_id)
@@ -1130,10 +1157,6 @@ impl<QueryApi> WalletQueryGrpcAdapter<QueryApi> {
 fn transaction_id_from_request(transaction_id_rpc_hex: &str) -> Result<TransactionId, Status> {
     decode_rpc_transaction_id_hex(transaction_id_rpc_hex)
         .map_err(|error| Status::invalid_argument(error.to_string()))
-}
-
-fn chain_epoch_id_from_request(at_epoch_id: Option<u64>) -> Option<ChainEpochId> {
-    at_epoch_id.map(ChainEpochId::new)
 }
 
 fn block_selector_from_request(

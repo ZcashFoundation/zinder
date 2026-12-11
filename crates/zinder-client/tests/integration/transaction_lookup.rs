@@ -26,8 +26,9 @@ use tonic::{
 };
 use tonic_types::ErrorDetails;
 use zinder_client::{
-    BlockHeight, ChainEpochId, ChainIndex, ErrorReason, IndexerError, Network, RemoteChainIndex,
-    RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransactionId, TxStatus,
+    BlockHash, BlockHeight, ChainEpochId, ChainEpochPin, ChainIndex, ErrorReason, IndexerError,
+    Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransactionId,
+    TxStatus,
 };
 use zinder_proto::status_with_reason;
 use zinder_proto::v1::{ops, wallet};
@@ -44,18 +45,20 @@ use zinder_testkit::{
 };
 
 const TRANSACTION_ID: TransactionId = TransactionId::from_bytes([0x5a; 32]);
+const TIP_HASH: BlockHash = BlockHash::from_bytes([0x77; 32]);
+const PIN: ChainEpochPin = ChainEpochPin::new(BlockHeight::new(120), TIP_HASH);
 
 #[tokio::test]
 async fn typed_absence_is_the_only_not_found_status() -> eyre::Result<()> {
-    let pinned_epoch = ChainEpochId::new(7);
     let pinned_absence = TransactionAbsence {
-        chain_epoch_id: pinned_epoch,
+        chain_epoch_id: ChainEpochId::new(7),
         first_covered_height: BlockHeight::new(1),
         visible_tip_height: BlockHeight::new(120),
+        visible_tip_hash: TIP_HASH,
         covers_mempool: false,
     };
 
-    let pinned = lookup(pinned_absence.into_status("absent"), Some(pinned_epoch)).await?;
+    let pinned = lookup(pinned_absence.into_status("absent"), Some(PIN)).await?;
     assert!(matches!(pinned, Ok(TxStatus::NotFound)), "{pinned:?}");
 
     let unpinned_absence = TransactionAbsence {
@@ -73,16 +76,19 @@ async fn absence_that_does_not_answer_the_request_is_rejected() -> eyre::Result<
         chain_epoch_id: ChainEpochId::new(7),
         first_covered_height: BlockHeight::new(1),
         visible_tip_height: BlockHeight::new(120),
+        visible_tip_hash: TIP_HASH,
         covers_mempool: false,
     };
 
-    // An absence at a different epoch than the pin does not cover the pin.
-    let other_epoch = lookup(absence.into_status("absent"), Some(ChainEpochId::new(8))).await?;
+    // An absence on another chain at the pinned height does not cover the
+    // pin, even when the reader numbers its epoch the same.
+    let other_chain = ChainEpochPin::new(BlockHeight::new(120), BlockHash::from_bytes([0x78; 32]));
+    let other_epoch = lookup(absence.into_status("absent"), Some(other_chain)).await?;
     assert!(
         matches!(
             other_epoch,
             Err(IndexerError::MalformedResponse {
-                field: "error_info.metadata.chain_epoch_id",
+                field: "error_info.metadata.visible_tip_hash",
                 ..
             })
         ),
@@ -108,7 +114,7 @@ async fn absence_that_does_not_answer_the_request_is_rejected() -> eyre::Result<
         first_covered_height: BlockHeight::new(101),
         ..absence
     };
-    let partial_outcome = lookup(partial.into_status("absent"), Some(ChainEpochId::new(7))).await?;
+    let partial_outcome = lookup(partial.into_status("absent"), Some(PIN)).await?;
     assert!(
         matches!(
             partial_outcome,
@@ -123,11 +129,7 @@ async fn absence_that_does_not_answer_the_request_is_rejected() -> eyre::Result<
         first_covered_height: BlockHeight::new(0),
         ..absence
     };
-    let from_genesis_outcome = lookup(
-        from_genesis.into_status("absent"),
-        Some(ChainEpochId::new(7)),
-    )
-    .await?;
+    let from_genesis_outcome = lookup(from_genesis.into_status("absent"), Some(PIN)).await?;
     assert!(
         matches!(
             from_genesis_outcome,
@@ -144,8 +146,7 @@ async fn absence_that_does_not_answer_the_request_is_rejected() -> eyre::Result<
         visible_tip_height: BlockHeight::new(0),
         ..absence
     };
-    let reversed_outcome =
-        lookup(reversed.into_status("absent"), Some(ChainEpochId::new(7))).await?;
+    let reversed_outcome = lookup(reversed.into_status("absent"), Some(PIN)).await?;
     assert!(
         matches!(
             reversed_outcome,
@@ -205,7 +206,7 @@ async fn storage_and_chain_failures_are_never_an_absence() -> eyre::Result<()> {
     let history_floor = status_from_query_error(&QueryError::CanonicalHistoryUnavailable {
         first_available_height: BlockHeight::new(1_001),
     });
-    let outcome = lookup(history_floor, Some(ChainEpochId::new(1))).await?;
+    let outcome = lookup(history_floor, Some(PIN)).await?;
     let Err(history_error) = outcome else {
         return Err(eyre!("history floor became an answer: {outcome:?}"));
     };
@@ -248,8 +249,8 @@ async fn untyped_not_found_is_unverified_never_a_proven_absence() -> eyre::Resul
     let foreign_not_found = Status::not_found("not found");
 
     for status in [missing_artifact, foreign_not_found] {
-        for at_epoch_id in [None, Some(ChainEpochId::new(1))] {
-            let outcome = lookup(status.clone(), at_epoch_id).await?;
+        for at_epoch in [None, Some(PIN)] {
+            let outcome = lookup(status.clone(), at_epoch).await?;
             let Err(error) = outcome else {
                 return Err(eyre!("ambiguous NOT_FOUND became an answer: {outcome:?}"));
             };
@@ -316,7 +317,7 @@ async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() 
 
 #[tokio::test]
 async fn retry_enabled_transaction_lookup_keeps_absence_terminal() -> eyre::Result<()> {
-    let pin = ChainEpochId::new(7);
+    let pin = PIN;
     let missing_artifact = status_with_reason(
         ops::ErrorReason::ArtifactUnavailable,
         "transaction bytes are unavailable",
@@ -355,9 +356,10 @@ async fn retry_enabled_transaction_lookup_keeps_absence_terminal() -> eyre::Resu
     assert_eq!(attempts, 1);
 
     let absence = TransactionAbsence {
-        chain_epoch_id: pin,
+        chain_epoch_id: ChainEpochId::new(7),
         first_covered_height: BlockHeight::new(1),
         visible_tip_height: BlockHeight::new(120),
+        visible_tip_hash: TIP_HASH,
         covers_mempool: false,
     };
     let (outcome, attempts) = scripted_lookup(
@@ -422,15 +424,15 @@ fn consumer_can_match_preserved_indexer_error_variants_and_retry_policies() {
 
 async fn lookup(
     status: Status,
-    at_epoch_id: Option<ChainEpochId>,
+    at_epoch: Option<ChainEpochPin>,
 ) -> eyre::Result<Result<TxStatus, IndexerError>> {
-    let (outcome, _) = scripted_lookup(status, at_epoch_id, RemoteClientOptions::default()).await?;
+    let (outcome, _) = scripted_lookup(status, at_epoch, RemoteClientOptions::default()).await?;
     Ok(outcome)
 }
 
 async fn scripted_lookup(
     status: Status,
-    at_epoch_id: Option<ChainEpochId>,
+    at_epoch: Option<ChainEpochPin>,
     options: RemoteClientOptions,
 ) -> eyre::Result<(Result<TxStatus, IndexerError>, usize)> {
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -447,7 +449,7 @@ async fn scripted_lookup(
         options,
     )?;
     let outcome = chain_index
-        .transaction_by_id(TRANSACTION_ID, at_epoch_id)
+        .transaction_by_id(TRANSACTION_ID, at_epoch)
         .await;
     Ok((outcome, attempts.load(Ordering::Relaxed)))
 }

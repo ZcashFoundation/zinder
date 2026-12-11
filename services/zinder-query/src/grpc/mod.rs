@@ -9,6 +9,7 @@ mod shutdown_stream;
 
 use tonic::Status;
 use tonic_types::{ErrorDetails, FieldViolation, PreconditionViolation};
+use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_proto::wire::{canonical_history_unavailable_status, encode_compact_range_settled_tip};
 use zinder_proto::{BoundaryError, status_with_reason, status_with_reason_and_metadata};
 use zinder_runtime::RetryPushback;
@@ -92,7 +93,8 @@ fn typed_detail_for(error: &QueryError) -> ErrorDetails {
         | QueryError::BroadcastTransactionTooLarge { .. } => bad_request_details(error),
         QueryError::EndpointCapabilityUnavailable { .. }
         | QueryError::ChainEventCursorExpired { .. }
-        | QueryError::ChainEpochPinUnavailable { .. } => precondition_failure_details(error),
+        | QueryError::ChainEpochPinUnavailable { .. }
+        | QueryError::VisibleTipPinUnavailable { .. } => precondition_failure_details(error),
         QueryError::ArtifactUnavailable { family, key } => ErrorDetails::with_resource_info(
             family.wire_label(),
             key.to_string(),
@@ -197,6 +199,17 @@ fn precondition_failure_details(error: &QueryError) -> ErrorDetails {
                 "CHAIN_EPOCH_PIN_UNAVAILABLE",
                 format!("chain_epoch:{}", chain_epoch_id.value()),
                 "requested chain epoch is not retained",
+            )
+        }
+        QueryError::VisibleTipPinUnavailable { pin } => {
+            ErrorDetails::with_precondition_failure_violation(
+                "CHAIN_EPOCH_PIN_UNAVAILABLE",
+                format!(
+                    "visible_tip:{}:{}",
+                    pin.visible_tip_height.value(),
+                    encode_rpc_block_hash_hex(pin.visible_tip_hash)
+                ),
+                "no retained chain epoch has the requested visible tip",
             )
         }
         QueryError::CompactRangeEpochUnavailable { chain_epoch_id, .. } => {

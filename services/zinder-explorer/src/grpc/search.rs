@@ -165,6 +165,7 @@ async fn probe_block_height(
                 selector: Some(block_selector::Selector::Height(height)),
             }),
             at_epoch_id: None,
+            at_visible_tip: None,
         }))
         .await;
     match response {
@@ -233,6 +234,7 @@ async fn resolve_block_by_hash(
                 selector: Some(block_selector::Selector::Hash(rpc_hex.to_owned())),
             }),
             at_epoch_id: None,
+            at_visible_tip: None,
         }))
         .await
     {
@@ -250,6 +252,7 @@ async fn resolve_transaction_by_hash(
         .transaction(Request::new(wallet::TransactionRequest {
             transaction_id: rpc_hex.clone(),
             at_epoch_id: None,
+            at_visible_tip: None,
         }))
         .await;
     match response {

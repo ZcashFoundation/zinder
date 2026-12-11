@@ -1527,6 +1527,7 @@ wallet.read.compact_block_at_v2
 wallet.read.compact_block_range_v2
 wallet.read.compact_block_range_v3
 wallet.read.wide_compact_block_range_v1
+wallet.read.visible_tip_pin_v1
 wallet.read.compact_nullifier_range_v1
 wallet.read.standard_fee_v1
 wallet.address.transparent_balances_v2
