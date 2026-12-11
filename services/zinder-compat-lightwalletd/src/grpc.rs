@@ -32,8 +32,7 @@ use zinder_core::{
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
     wire::{
         decode_internal_transaction_id, decode_rpc_block_hash_bytes, encode_bip70_chain_name,
-        encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
-        has_post_quantum_lookup_prefix,
+        encode_rpc_block_hash_bytes, encode_rpc_transaction_id_hex, has_post_quantum_lookup_prefix,
     },
 };
 use zinder_proto::{
@@ -44,7 +43,7 @@ use zinder_query::{
     ArtifactKey, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError,
     StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus,
     TransactionsInOrder, TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, TreeState, WalletQueryApi, WalletServingQuery,
+    TransparentAddressUnspentOutputsRequest, WalletQueryApi, WalletServingQuery,
     parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 use zinder_runtime::{Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback};
@@ -2715,37 +2714,6 @@ fn pre_sapling_tree_state() -> Status {
     Status::invalid_argument("GetTreeState: z_gettreestate did not return treestate")
 }
 
-fn require_sapling_tree_state(tree_state: &TreeState) -> Result<(), Status> {
-    if tree_state.frontiers.sapling_final_state.is_none() {
-        return Err(pre_sapling_tree_state());
-    }
-    Ok(())
-}
-
-fn lightwalletd_tree_state(tree_state: &TreeState) -> lightwalletd::TreeState {
-    lightwalletd::TreeState {
-        network: encode_bip70_chain_name(tree_state.chain_epoch.network).to_owned(),
-        height: u64::from(tree_state.height.value()),
-        hash: encode_rpc_block_hash_hex(tree_state.block_hash),
-        time: tree_state.block_time_seconds,
-        sapling_tree: tree_state
-            .frontiers
-            .sapling_final_state
-            .as_deref()
-            .map_or_default(hex::encode),
-        orchard_tree: tree_state
-            .frontiers
-            .orchard_final_state
-            .as_deref()
-            .map_or_default(hex::encode),
-        ironwood_tree: tree_state
-            .frontiers
-            .ironwood_final_state
-            .as_deref()
-            .map_or_default(hex::encode),
-    }
-}
-
 fn lightwalletd_tree_state_from_hex(
     tree_state: zinder_query::ServedTreeStateHex,
 ) -> Result<lightwalletd::TreeState, Status> {
@@ -3356,7 +3324,9 @@ mod tests {
     use zinder_core::BlockHash;
     use zinder_core::{
         ArtifactSchemaVersion, ChainTipMetadata, TransparentAddressBalance, UnixTimestampMillis,
+        wire::encode_rpc_block_hash_hex,
     };
+    use zinder_query::TreeState;
     use zinder_source::parse_transparent_receiver;
 
     #[test]
@@ -3666,14 +3636,15 @@ mod tests {
     }
 
     #[test]
-    fn tree_state_maps_every_pool_final_state_and_the_typed_identity() {
-        let tree_state = lightwalletd_tree_state(&tree_state_with_frontiers(
-            zinder_query::TreeStateFrontiers {
-                sapling_final_state: Some(vec![0xaa]),
-                orchard_final_state: Some(vec![0xbb]),
-                ironwood_final_state: Some(vec![0xcc]),
-            },
-        ));
+    fn tree_state_maps_every_pool_final_state_and_the_typed_identity() -> Result<(), Status> {
+        let tree_state =
+            lightwalletd_tree_state_from_hex(zinder_query::ServedTreeStateHex::from_tree_state(
+                &tree_state_with_frontiers(zinder_query::TreeStateFrontiers {
+                    sapling_final_state: Some(vec![0xaa]),
+                    orchard_final_state: Some(vec![0xbb]),
+                    ironwood_final_state: Some(vec![0xcc]),
+                }),
+            ))?;
 
         assert_eq!(
             tree_state.network,
@@ -3688,21 +3659,24 @@ mod tests {
         assert_eq!(tree_state.sapling_tree, "aa");
         assert_eq!(tree_state.orchard_tree, "bb");
         assert_eq!(tree_state.ironwood_tree, "cc");
+        Ok(())
     }
 
     #[test]
-    fn tree_state_reports_an_inactive_pool_as_an_empty_tree() {
-        let tree_state = lightwalletd_tree_state(&tree_state_with_frontiers(
-            zinder_query::TreeStateFrontiers {
-                sapling_final_state: Some(vec![0x00, 0x00, 0x00]),
-                orchard_final_state: None,
-                ironwood_final_state: None,
-            },
-        ));
+    fn tree_state_reports_an_inactive_pool_as_an_empty_tree() -> Result<(), Status> {
+        let tree_state =
+            lightwalletd_tree_state_from_hex(zinder_query::ServedTreeStateHex::from_tree_state(
+                &tree_state_with_frontiers(zinder_query::TreeStateFrontiers {
+                    sapling_final_state: Some(vec![0x00, 0x00, 0x00]),
+                    orchard_final_state: None,
+                    ironwood_final_state: None,
+                }),
+            ))?;
 
         assert_eq!(tree_state.sapling_tree, "000000");
         assert_eq!(tree_state.orchard_tree, "");
         assert_eq!(tree_state.ironwood_tree, "");
+        Ok(())
     }
 
     #[test]

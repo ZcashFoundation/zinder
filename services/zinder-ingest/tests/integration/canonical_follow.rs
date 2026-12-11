@@ -693,6 +693,17 @@ async fn canonical_follower_cancellation_after_reorg_preparation_preserves_origi
 )]
 async fn canonical_follower_replaces_shallow_fork_reopens_and_continues_appending()
 -> Result<(), Box<dyn std::error::Error>> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let writer_commits = || {
+        metrics.render().lines().find_map(|line| {
+            line.strip_prefix(
+                "zinder_chain_tip_visibility_delay_seconds_count{stage=\"writer_commit\"} ",
+            )
+            .map(str::to_owned)
+        })
+    };
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let original = parseable_multi_block_chain()?;
     let original_checkpoints = checkpoints_for_parseable_chain(&original, &activations)?;
@@ -786,6 +797,11 @@ async fn canonical_follower_replaces_shallow_fork_reopens_and_continues_appendin
             SourceCall::Tip,
         ]
     );
+    assert_eq!(
+        writer_commits(),
+        Some("1".to_owned()),
+        "the replacement commit records its writer_commit stage"
+    );
     let replacement_fence = store.event_fence();
     drop(store);
 
@@ -836,6 +852,11 @@ async fn canonical_follower_replaces_shallow_fork_reopens_and_continues_appendin
             SourceCall::Block(BlockHeight::new(5)),
             SourceCall::Checkpoint(BlockHeight::new(5)),
         ]
+    );
+    assert_eq!(
+        writer_commits(),
+        Some("2".to_owned()),
+        "the append commit records its writer_commit stage"
     );
     Ok(())
 }

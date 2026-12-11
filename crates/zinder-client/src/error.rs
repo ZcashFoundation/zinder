@@ -556,6 +556,45 @@ impl IndexerError {
         }
     }
 
+    /// Lowers the settlement cutoff this compact-range error reports to
+    /// `ceiling` when `ceiling` is lower.
+    ///
+    /// Readers with different `reorg_window_blocks` report different settled
+    /// tips for one visible tip, so a range read across them keeps the lowest
+    /// settled tip any of them reported. A reported cutoff at `ceiling`'s
+    /// height that names another block is malformed, because both are
+    /// ancestors of the range's pinned visible tip.
+    #[must_use]
+    pub(crate) fn with_lowest_compact_range_settled_tip(self, ceiling: BlockId) -> Self {
+        let Some(reported) = self.compact_range_settled_tip() else {
+            return self;
+        };
+        if reported.height == ceiling.height && reported != ceiling {
+            return Self::MalformedResponse {
+                field: "error_info.metadata.settled_tip",
+                reason: format!(
+                    "the reported settled tip at height {} is not the range's settled tip",
+                    reported.height.value()
+                ),
+            };
+        }
+        if reported.height < ceiling.height {
+            return self;
+        }
+        if let Self::CompactRangeInterrupted { cause, .. } = self {
+            return Self::CompactRangeInterrupted {
+                settled_tip: ceiling,
+                cause,
+            };
+        }
+        if matches!(self, Self::CompactRangeEpochUnavailable { .. }) {
+            return Self::CompactRangeEpochUnavailable {
+                settled_tip: ceiling,
+            };
+        }
+        self
+    }
+
     /// Returns the settlement cutoff below which the blocks a compact-block
     /// or nullifier range sent can be kept, when that holds.
     ///

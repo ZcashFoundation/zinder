@@ -63,6 +63,15 @@ const WALLET_BUILD_STAGE_DURATION_SECONDS_BUCKETS: &[f64] = &[
     0.01, 0.1, 1.0, 10.0, 30.0, 60.0, 180.0, 600.0, 1_800.0, 3_600.0, 7_200.0, 14_400.0,
 ];
 
+/// Histogram bucket boundaries (in seconds) for the chain-tip visibility delay.
+///
+/// They resolve the writer's 1-second node poll, the 250-millisecond
+/// event-stream and projector polls, and the 1-second reader refresh.
+const CHAIN_TIP_VISIBILITY_DELAY_SECONDS_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.175, 0.25, 0.375, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 5.0,
+    10.0, 30.0,
+];
+
 const GENERATION_WAIT_METRIC: &str =
     "zinder_wallet_serving_pair_publisher_generation_wait_duration_seconds";
 
@@ -239,6 +248,12 @@ fn prometheus_builder() -> Result<PrometheusBuilder, BuildError> {
             &[
                 0.0, 1.0, 4.0, 16.0, 64.0, 100.0, 256.0, 1_000.0, 4_096.0, 10_000.0, 100_000.0,
             ],
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(
+                crate::chain_tip_visibility::CHAIN_TIP_VISIBILITY_DELAY_METRIC.to_owned(),
+            ),
+            CHAIN_TIP_VISIBILITY_DELAY_SECONDS_BUCKETS,
         )?
         .set_buckets_for_metric(
             Matcher::Full("zinder_store_settled_segment_pread_duration_seconds".to_owned()),

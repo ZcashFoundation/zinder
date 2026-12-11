@@ -8,7 +8,7 @@ use zinder_core::{
 };
 use zinder_postgres::{PostgresSnapshotInvalidation, PostgresStoreError};
 use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
-use zinder_store::BlockHashLookup;
+use zinder_store::{BlockHashLookup, ServedTreeState};
 
 use crate::{
     CanonicalReader, IntoArcServedReader, QueryError, ServedCanonicalReader, ServedTreeStateHex,
@@ -17,7 +17,7 @@ use crate::{
     node_broadcast::{BroadcastStage, log_endpoint_failure},
     served_canonical_reader::WeakServedReader,
     tree_state_replay_limit::{
-        ReaderGeneration, ReadyState, ReplayKey, Selection, TreeStateReplayLimit,
+        CachedTreeState, ReaderGeneration, ReadyState, ReplayKey, Selection, TreeStateReplayLimit,
         read_missing_height,
     },
     wallet_serving_query::{
@@ -516,23 +516,28 @@ impl LightWalletNodeQuery {
         }
     }
 
-    /// Reads a stored or reconstructed frontier formatted for lightwalletd
-    /// `GetTreeState`, reusing pre-encoded hex strings on `RocksDB` settled cache hits.
+    /// Reads a stored or reconstructed frontier, or the latest checkpoint when
+    /// unset, formatted for lightwalletd `GetTreeState`, reusing pre-encoded
+    /// hex strings on `RocksDB` cache hits.
     pub async fn tree_state_hex(
         &self,
         reader: impl IntoArcServedReader,
         height: Option<BlockHeight>,
     ) -> Result<ServedTreeStateHex, QueryError> {
         let reader = reader.into_arc_served_reader();
-        if let Some(height) = height {
-            let epoch = reader.chain_epoch();
-            if let Some(ready) =
-                self.cached_on_current_reader(height, epoch.visible_tip_height, &reader)
-            {
-                return Ok(ready.serve_hex(epoch.network));
-            }
+        let epoch = reader.chain_epoch();
+        let Some(height) = height else {
+            return latest_checkpoint(reader.as_ref())
+                .await
+                .map(|checkpoint| checkpoint.into_hex(epoch))
+                .map_err(tree_state_read_error);
+        };
+        if let Some(ready) =
+            self.cached_on_current_reader(height, epoch.visible_tip_height, &reader)
+        {
+            return Ok(ready.serve_hex(epoch.network));
         }
-        let state = self.tree_state(reader, height).await?;
+        let state = self.tree_state(reader, Some(height)).await?;
         Ok(ServedTreeStateHex::from_tree_state(&state))
     }
 
@@ -545,7 +550,9 @@ impl LightWalletNodeQuery {
         let reader = reader.into_arc_served_reader();
         match height {
             Some(height) => self.tree_state_at(reader, height).await,
-            None => latest_checkpoint(reader.as_ref()).await,
+            None => latest_checkpoint(reader.as_ref())
+                .await
+                .map(|checkpoint| checkpoint.into_tree_state(reader.chain_epoch())),
         }
         .map_err(tree_state_read_error)
     }
@@ -677,11 +684,46 @@ fn tree_state_read_error(error: QueryError) -> QueryError {
     }
 }
 
-async fn latest_checkpoint(reader: &ServedCanonicalReader) -> Result<TreeState, QueryError> {
-    let epoch = reader.chain_epoch();
-    let checkpoint =
-        canonical_latest_tree_state_checkpoint(reader, epoch.visible_tip_height).await?;
-    Ok(tree_state_response(epoch, checkpoint))
+/// The newest tree-state checkpoint at or below a captured reader's tip.
+enum LatestCheckpoint {
+    /// Shared by every request on one `RocksDB` reader generation.
+    Cached(Arc<CachedTreeState>),
+    /// Read for one request, because each `PostgreSQL` read checks its
+    /// pinned tip, which a reorg can replace before the slot publishes a
+    /// new reader.
+    Owned(ServedTreeState),
+}
+
+impl LatestCheckpoint {
+    fn into_tree_state(self, epoch: ChainEpoch) -> TreeState {
+        match self {
+            Self::Cached(cached) => tree_state_response(epoch, cached.state().clone()),
+            Self::Owned(state) => tree_state_response(epoch, state),
+        }
+    }
+
+    fn into_hex(self, epoch: ChainEpoch) -> ServedTreeStateHex {
+        match self {
+            Self::Cached(cached) => cached.to_hex(epoch.network),
+            Self::Owned(state) => {
+                ServedTreeStateHex::from_tree_state(&tree_state_response(epoch, state))
+            }
+        }
+    }
+}
+
+async fn latest_checkpoint(reader: &ServedCanonicalReader) -> Result<LatestCheckpoint, QueryError> {
+    match reader {
+        ServedCanonicalReader::RocksDb(rocksdb) => rocksdb
+            .latest_tree_state_checkpoint()
+            .await
+            .map(LatestCheckpoint::Cached),
+        ServedCanonicalReader::Postgres(_) => {
+            canonical_latest_tree_state_checkpoint(reader, reader.chain_epoch().visible_tip_height)
+                .await
+                .map(LatestCheckpoint::Owned)
+        }
+    }
 }
 
 async fn retains_block(

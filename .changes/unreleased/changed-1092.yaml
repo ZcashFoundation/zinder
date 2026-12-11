@@ -1,0 +1,7 @@
+kind: changed
+body: The deployment guide now gives the measured Mainnet disk peak and finished size for the `light-wallet` and `wallet` presets, and asks for 120 GB of free space for `wallet` and 45 GB for `light-wallet` before the first build, replacing the earlier 240 GB recommendation. The `projector.build.max_temporary_file_bytes_per_sorter` ceiling does not bound total disk use, so size the volume from the measured peak.
+time: 2026-12-11T17:14:28Z
+custom:
+    Bump: patch
+    PR: "1092"
+    Upgrade: compatible

@@ -21,6 +21,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | Term | Plain meaning | Where it lives |
 | --- | --- | --- |
 | `ChainEpoch` | One immutable snapshot of the visible best chain. Its id starts at 1 and grows by one with each durable canonical commit, so epoch ids and chain-event sequences share one identity space. | `zinder-core` |
+| `ChainEpochPin` | Names a chain epoch by its visible tip height and hash, so every reader of the network resolves it to the same chain. Native requests send it as `at_visible_tip`. The numeric epoch id names an epoch only within one canonical store. | `zinder-core` |
 | `visible_tip` | The best block in a chain epoch. | `ChainEpoch` |
 | `settled_tip` | The highest block buried at least `reorg_window_blocks` deep. | `ChainEpoch` |
 | `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `schema_version` in `WalletServerInfo`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |

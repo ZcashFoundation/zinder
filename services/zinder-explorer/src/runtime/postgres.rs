@@ -382,21 +382,26 @@ async fn refresh_slot_once(
     outcome
 }
 
-/// Publishes lease readiness and the recorded hold together. An unconfirmed
-/// tip also refuses calls when the writer's lease would otherwise admit them.
+/// Publishes lease readiness and the recorded hold together.
+///
+/// Recorded canonical store damage refuses calls whatever the lease says, and
+/// an unconfirmed tip refuses them when the writer's lease would otherwise
+/// admit them.
 fn publish_catch_up(
     composed_readiness: &ComposedReadiness,
     fence: &PostgresWriterFenceStatus,
     lease_cause: ReadinessCause,
 ) {
-    let cause = if lease_cause.permits_traffic()
-        && fence
-            .upgrade_not_decodable
-            .is_some_and(|park| park.tip_unconfirmed)
-    {
-        ReadinessCause::CanonicalTipUnconfirmed
-    } else {
-        lease_cause
+    let cause = match fence.canonical_store_damaged {
+        Some(damage) => ReadinessCause::canonical_store_damaged(damage.height(), damage.pool),
+        None if lease_cause.permits_traffic()
+            && fence
+                .upgrade_not_decodable
+                .is_some_and(|park| park.tip_unconfirmed) =>
+        {
+            ReadinessCause::CanonicalTipUnconfirmed
+        }
+        None => lease_cause,
     };
     composed_readiness.publish_input_and_writer_upgrade_park(
         ReadinessInput::CanonicalCatchup,
@@ -544,6 +549,7 @@ mod tests {
             lease_expires_in_ms: 10_000,
             metadata_updated_age_ms: 0,
             activation_schedule: None,
+            canonical_store_damaged: None,
             upgrade_not_decodable: park,
         }
     }
@@ -594,6 +600,31 @@ mod tests {
                 recorded.map(PostgresWriterUpgradePark::readiness_detail)
             );
         }
+    }
+
+    /// Damage recorded in the store refuses every call, whatever the
+    /// writer's lease says, until the writer clears the record.
+    #[test]
+    fn recorded_canonical_store_damage_refuses_explorer_calls_until_cleared() {
+        let readiness = Readiness::default();
+        let composed =
+            ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
+        composed.publish_admission(ReadinessState::ready(None));
+        let damage = zinder_store::CanonicalStoreDamage::UNKNOWN;
+        let mut fence = fence_holding_at(None);
+        fence.canonical_store_damaged = Some(damage);
+
+        publish_catch_up(&composed, &fence, ReadinessCause::Ready);
+        let damaged = readiness.report();
+        assert!(!damaged.is_ready);
+        assert_eq!(
+            damaged.cause,
+            ReadinessCause::canonical_store_damaged(None, None)
+        );
+
+        fence.canonical_store_damaged = None;
+        publish_catch_up(&composed, &fence, ReadinessCause::Ready);
+        assert_eq!(readiness.report().cause, ReadinessCause::Ready);
     }
 }
 

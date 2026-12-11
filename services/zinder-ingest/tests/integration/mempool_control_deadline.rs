@@ -82,7 +82,8 @@ async fn stalled_owner_returns_storage_unavailable_through_native_wallet_query()
         query.mempool_snapshot(Request::new(wallet::MempoolSnapshotRequest::default())),
         query.transaction(Request::new(wallet::TransactionRequest {
             transaction_id: "ff".repeat(32),
-            at_epoch_id: None
+            at_epoch_id: None,
+            at_visible_tip: None,
         })),
         query.mempool_events(Request::new(wallet::MempoolEventsRequest {
             start: Some(event_stream_start_message(

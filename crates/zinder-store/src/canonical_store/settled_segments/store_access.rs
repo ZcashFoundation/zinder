@@ -2300,6 +2300,80 @@ mod tests {
         })
     }
 
+    /// A settled `GetBlock` read records reader opens, read phases, and frame checks.
+    ///
+    /// A portable segment checks the payload digest on every read and the
+    /// wire fields only on a row's first read.
+    #[test]
+    fn a_settled_block_read_records_opens_phases_and_frame_checks() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
+        let entries = read_all_settled_segment_entries(&db)?;
+        let first = entries.first().ok_or("expected a settled segment")?;
+        let recorder = PrometheusBuilder::new()
+            .set_buckets_for_metric(Matcher::Suffix("_duration_seconds".to_owned()), &[1.0])?
+            .build_recorder();
+        let metrics = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let cache = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+            let ctx = SegmentStoreContext {
+                db: &db,
+                segment_cache: Some(&cache),
+                sealed_segments: None,
+            };
+            for _ in 0..2 {
+                super::super::super::encoded_compact_range::encoded_compact_block_at_for_context(
+                    ctx,
+                    first.start_height,
+                    crate::settled_supplement_segment::CompactBlockSpliceSelection::FULL_BLOCK,
+                )?;
+            }
+            let rendered = metrics.render();
+            let count = |metric: &str, labels: &[&str]| {
+                rendered
+                    .lines()
+                    .filter(|line| line.starts_with(&format!("{metric}_count{{")))
+                    .find(|line| labels.iter().all(|label| line.contains(label)))
+                    .and_then(|line| line.rsplit_once(' '))
+                    .and_then(|(_, count)| count.parse::<u64>().ok())
+            };
+            for kind in ["kind=\"shielded\"", "kind=\"supplement\""] {
+                assert_eq!(
+                    count(
+                        "zinder_store_settled_segment_reader_open_duration_seconds",
+                        &[kind, "integrity=\"portable\""],
+                    ),
+                    Some(1),
+                    "one open of {kind}"
+                );
+            }
+            for phase in ["shielded_reader", "supplement_reader", "shielded_slab"] {
+                assert_eq!(
+                    count(
+                        "zinder_store_settled_unary_read_phase_duration_seconds",
+                        &[&format!("phase=\"{phase}\"")],
+                    ),
+                    Some(2),
+                    "two reads through {phase}"
+                );
+            }
+            let frame_checks = |check: &str| {
+                count(
+                    "zinder_store_settled_segment_frame_check_duration_seconds",
+                    &[&format!("check=\"{check}\""), "integrity=\"portable\""],
+                )
+            };
+            assert_eq!(frame_checks("payload_digest"), Some(2));
+            assert_eq!(frame_checks("wire"), Some(1));
+            Ok(())
+        })
+    }
+
     #[test]
     fn settled_segment_residency_gauges_preserve_other_caches_on_drop() -> TestResult {
         let dir = TempDir::new()?;

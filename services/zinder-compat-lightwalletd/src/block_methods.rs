@@ -734,10 +734,7 @@ async fn first_chunk_view<Reads: CompactBlockReads>(
     let tip_view = reads.capture_ephemeral_view().await?;
     reject_future_block_height(end, Reads::view_chain_epoch(&tip_view).visible_tip_height)?;
     drop(tip_view);
-    let permit = match limit.try_encoded_range_read_permit() {
-        Some(permit) => permit,
-        None => limit.encoded_range_read_permit().await?,
-    };
+    let permit = limit.encoded_range_read_permit().await?;
     Ok((checked_first_view(reads, end).await?, Some(permit)))
 }
 
@@ -1718,6 +1715,65 @@ mod tests {
             .map_err(|error| Status::internal(error.to_string()))??;
         assert!(permit.is_some());
         assert_eq!(reads.captures(), 1);
+        drop(held);
+        Ok(())
+    }
+
+    /// A first chunk records its wait for an encoded range reader permit as
+    /// the `reader_wait` stage, whether it queued behind the 16 readers or
+    /// found a permit free.
+    #[tokio::test]
+    async fn a_first_chunk_records_its_encoded_range_reader_wait()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const HOLD: Duration = Duration::from_millis(50);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let reader_wait = |suffix: &str| {
+            let series = format!(
+                "zinder_compat_block_range_stage_duration_seconds_{suffix}{{stage=\"reader_wait\"}} "
+            );
+            rendered_metrics.render().lines().find_map(|line| {
+                line.strip_prefix(series.as_str())?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+        };
+        let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
+        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream);
+        let mut held: Vec<_> =
+            std::iter::from_fn(|| limit.try_encoded_range_read_permit()).collect();
+        let reads =
+            ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
+        let waiting = tokio::spawn({
+            let (reads, limit) = (reads.clone(), limit.clone());
+            async move { super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit)).await }
+        });
+        // On this current-thread runtime, the tip probe's capture shows the
+        // task has started timing its wait, so the hold below lies inside it.
+        while reads.ephemeral_captures() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(HOLD).await;
+        assert_eq!(
+            reader_wait("count"),
+            None,
+            "the queued chunk has not taken a permit"
+        );
+        drop(held.pop());
+        let (_view, permit) = waiting.await??;
+        drop(permit);
+        assert_eq!(reader_wait("count"), Some(1.0));
+        assert!(
+            reader_wait("sum").is_some_and(|waited| waited >= HOLD.as_secs_f64()),
+            "the queued chunk must record at least the time the permits were held"
+        );
+
+        let (_view, permit) =
+            super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit)).await?;
+        assert!(permit.is_some());
+        assert_eq!(reader_wait("count"), Some(2.0));
         drop(held);
         Ok(())
     }

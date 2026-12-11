@@ -54,6 +54,7 @@ mod bind_guard;
 mod browser_transport;
 mod canonical_fence_attestation;
 mod canonical_writer_status;
+mod chain_tip_visibility;
 mod composed_readiness;
 mod config;
 mod env_var_docs;
@@ -97,6 +98,7 @@ pub use canonical_fence_attestation::{
     refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
 pub use canonical_writer_status::CanonicalWriterStatusClient;
+pub use chain_tip_visibility::{ChainTipVisibilityObserver, ChainTipVisibilityStage};
 pub use composed_readiness::{
     ComposedReadiness, ReadinessInput, WALLET_UPGRADE_HOLD_POLL_INTERVAL,
     follow_wallet_upgrade_hold,
@@ -146,7 +148,8 @@ pub use ops_healthcheck::{
 pub use process::ProcessMemory;
 pub use public_grpc_server::{
     ClientAddressSource, DEFAULT_GRPC_RECEIVE_SLOTS, DEFAULT_GRPC_RECEIVE_TIMEOUT,
-    DEFAULT_GRPC_SEND_STALL_TIMEOUT, GrpcCallTermination, GrpcCallTerminationFuture,
+    DEFAULT_GRPC_SEND_STALL_TIMEOUT, DEFAULT_GRPC_SLOT_FREE_BUDGET_BYTES,
+    DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES, GrpcCallTermination, GrpcCallTerminationFuture,
     GrpcCallTerminationLayer, GrpcDeadline, GrpcProxyProtocol, GrpcRangeAdmission,
     GrpcReceiveLimit, GrpcReceiveLimitLayer, GrpcReceiveLimits, GrpcRequestDeadline, GrpcSendStall,
     GrpcSendStallLayer, HTTP2_MAX_LOCAL_ERROR_RESETS, MAX_CONCURRENT_STREAMS_PER_CONNECTION,

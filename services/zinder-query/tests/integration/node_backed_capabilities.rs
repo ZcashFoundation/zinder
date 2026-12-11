@@ -313,6 +313,7 @@ async fn verified_broadcast_is_advertised_and_invokable_beside_stored_tree_state
         Request::new(wallet::TreeStateAtHeightRequest {
             height: block_id.height.value(),
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await?

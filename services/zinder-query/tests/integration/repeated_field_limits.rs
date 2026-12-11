@@ -70,6 +70,7 @@ async fn an_outpoint_request_of_empty_outpoints_is_refused_before_decoding() -> 
         .transparent_outpoint_spend_status(wallet::TransparentOutpointSpendStatusRequest {
             outpoints: vec![wallet::OutPoint::default(); EMPTY_ELEMENTS_PER_FRAME],
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await
         .err();
@@ -92,6 +93,7 @@ async fn an_outpoint_request_just_over_the_handler_cap_gets_the_typed_refusal() 
                 MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST + 1
             ],
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await
         .err()
@@ -185,6 +187,7 @@ async fn address_batch_requests_are_refused_before_decoding_above_the_wire_bound
         .transparent_address_balances(wallet::TransparentAddressBalancesRequest {
             addresses: addresses.clone(),
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await
         .err();
@@ -198,6 +201,7 @@ async fn address_batch_requests_are_refused_before_decoding_above_the_wire_bound
             addresses,
             start_height: 1,
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await
         .err();

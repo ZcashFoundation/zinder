@@ -9,8 +9,14 @@ use zinder_testkit::{
     ChainFixture, LogCapture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
 };
 
-use super::{LightWalletNodeQuery, TreeStateReplayLimit};
-use crate::{CanonicalReader as _, IntoArcServedReader as _, QueryError, RocksDbCanonicalReader};
+use super::{
+    LightWalletNodeQuery, TreeStateReplayLimit, canonical_latest_tree_state_checkpoint,
+    tree_state_response,
+};
+use crate::{
+    CanonicalReader as _, IntoArcServedReader as _, QueryError, RocksDbCanonicalReader,
+    ServedTreeStateHex,
+};
 
 fn reader(
     chain: &ChainFixture,
@@ -120,6 +126,68 @@ async fn a_cached_reader_recaptures_once_and_rejects_a_replacement_fork() -> Res
 }
 
 #[tokio::test]
+async fn latest_tree_state_reads_storage_once_per_reader_generation() -> Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+    let tip = BlockHeight::new(4);
+    let (_old_store, original) = reader(&chain)?;
+    let (_new_store, replacement) = reader(&chain.fork_at(tip)?.extend_blocks(1))?;
+    let slot = Arc::new(ArcSwap::from(Arc::clone(&original)));
+    let query = query(&slot)?;
+
+    let first = query.tree_state(Arc::clone(&original), None).await?;
+    let first_hex = query.tree_state_hex(Arc::clone(&original), None).await?;
+    assert_eq!(query.tree_state(Arc::clone(&original), None).await?, first);
+    assert_eq!(
+        query.tree_state_hex(Arc::clone(&original), None).await?,
+        first_hex
+    );
+    assert_eq!(first.height, tip);
+    assert_eq!(
+        original.storage_reads_for_test(),
+        1,
+        "one reader generation reads its latest checkpoint once"
+    );
+
+    slot.store(Arc::clone(&replacement));
+    let forked_hex = query.tree_state_hex(Arc::clone(&replacement), None).await?;
+    let forked = query.tree_state(Arc::clone(&replacement), None).await?;
+    assert_eq!(replacement.storage_reads_for_test(), 1);
+    assert_eq!(forked_hex, ServedTreeStateHex::from_tree_state(&forked));
+    assert_eq!(forked.height, tip);
+    assert_ne!(forked.block_hash, first.block_hash);
+
+    assert_eq!(
+        query.tree_state_hex(Arc::clone(&original), None).await?,
+        first_hex,
+        "a request holding the replaced generation answers for its captured epoch"
+    );
+    assert_eq!(original.storage_reads_for_test(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_latest_tree_state_matches_the_uncached_computation() -> Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+    let (_store, reader) = reader(&chain)?;
+    let epoch = reader.chain_epoch();
+    let uncached = tree_state_response(
+        epoch,
+        canonical_latest_tree_state_checkpoint(reader.as_ref(), epoch.visible_tip_height).await?,
+    );
+    let slot = Arc::new(ArcSwap::from(Arc::clone(&reader)));
+    let query = query(&slot)?;
+
+    for _ in 0..2 {
+        assert_eq!(
+            query.tree_state_hex(Arc::clone(&reader), None).await?,
+            ServedTreeStateHex::from_tree_state(&uncached)
+        );
+        assert_eq!(query.tree_state(Arc::clone(&reader), None).await?, uncached);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> Result<()> {
     use zinder_core::UnixTimestampMillis;
@@ -170,6 +238,19 @@ async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> 
             .replays
             .cached_for_generation_addr(settled_height, tip_height, captured.generation_addr(),)
             .is_some()
+    );
+
+    let uncached = tree_state_response(
+        epoch,
+        canonical_latest_tree_state_checkpoint(captured.as_ref(), tip_height).await?,
+    );
+    assert_eq!(
+        query.tree_state_hex(Arc::clone(&captured), None).await?,
+        ServedTreeStateHex::from_tree_state(&uncached)
+    );
+    assert_eq!(
+        query.tree_state(Arc::clone(&captured), None).await?,
+        uncached
     );
 
     let fork = chain.fork_at(tip_height)?.extend_blocks(1);

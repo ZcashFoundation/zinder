@@ -11,14 +11,14 @@ use zinder_postgres::PostgresFeeCommitFence;
 
 use super::*;
 
-struct CommitProxy {
+pub(super) struct CommitProxy {
     address: std::net::SocketAddr,
     intercept: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     relay: JoinHandle<io::Result<()>>,
 }
 
 impl CommitProxy {
-    async fn start(upstream: &url::Url) -> Result<Self> {
+    pub(super) async fn start(upstream: &url::Url) -> Result<Self> {
         let host = upstream
             .host_str()
             .ok_or_else(|| eyre!("missing postgres host"))?;
@@ -56,13 +56,13 @@ impl CommitProxy {
         })
     }
 
-    fn withhold_next_commit_response(&self) -> oneshot::Receiver<()> {
+    pub(super) fn withhold_next_commit_response(&self) -> oneshot::Receiver<()> {
         let (seen_commit, received) = oneshot::channel();
         *self.intercept.lock() = Some(seen_commit);
         received
     }
 
-    fn writer_url(&self, mut upstream: url::Url) -> Result<SecretString> {
+    pub(super) fn writer_url(&self, mut upstream: url::Url) -> Result<SecretString> {
         upstream
             .set_ip_host(self.address.ip())
             .map_err(|()| eyre!("could not set proxy host"))?;

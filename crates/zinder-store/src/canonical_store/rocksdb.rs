@@ -1565,14 +1565,11 @@ pub(super) fn validate_open_store_control(
     let persisted_reorg_policy = persisted.effective_reorg_policy();
     match expectation.reorg_policy {
         ReorgPolicyAdmission::Exact(requested) if requested != persisted_reorg_policy => {
-            return Err(CanonicalStoreError::admission(
-                path,
-                format!(
-                    "persisted reorg window {} does not equal requested reorg window {}; configure the store's window, or restart the canonical writer with the larger window so it raises the store",
-                    persisted_reorg_policy.reorg_window_blocks(),
-                    requested.reorg_window_blocks()
-                ),
-            ));
+            return Err(CanonicalStoreError::ReorgWindowMismatch {
+                path: path.to_path_buf(),
+                persisted_window_blocks: persisted_reorg_policy.reorg_window_blocks(),
+                requested_window_blocks: requested.reorg_window_blocks(),
+            });
         }
         ReorgPolicyAdmission::RaiseTo(requested) if requested < persisted_reorg_policy => {
             return Err(reorg_policy_lowering_refused(

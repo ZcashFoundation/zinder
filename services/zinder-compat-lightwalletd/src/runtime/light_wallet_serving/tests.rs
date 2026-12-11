@@ -740,7 +740,8 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
 /// retained and active generations report distinct sizes, propagates a
 /// fixture-scoped recorder into the blocking sampler so parallel `cargo test`
 /// runs never cross-contaminate, and verifies no per-file estimates are
-/// emitted.
+/// emitted. Publishing the replacement records the commit's delay as the
+/// `reader_published` chain-tip visibility stage.
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
@@ -809,7 +810,7 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
             lifecycle_build_block(&second, &activations)?,
             Vec::new(),
             expected_fence.visible_tip(),
-            UnixTimestampMillis::new(2_000),
+            UnixTimestampMillis::now(),
         ),
         &activations,
     )?;
@@ -827,6 +828,15 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
     publisher.refresh().await;
     let active = slot.capture();
     assert!(!Arc::ptr_eq(&initial, &active));
+    assert_eq!(
+        rendered_metrics.render().lines().find_map(|line| line
+            .strip_prefix(
+                "zinder_chain_tip_visibility_delay_seconds_count{stage=\"reader_published\"} "
+            )
+            .map(str::to_owned)),
+        Some("1".to_owned()),
+        "publishing the replacement must record its commit's visibility delay"
+    );
 
     let active_live_tail_sst_bytes = active
         .as_rocksdb()

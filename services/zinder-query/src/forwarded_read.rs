@@ -23,7 +23,8 @@ mod tests;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use thiserror::Error;
-use tokio::time::Instant;
+use tokio::{task::JoinHandle, time::Instant};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use zinder_source::{SourceError, SourceFailureClass, ZebraJsonRpcSource};
 
 use crate::{MinedTransactionDigest, QueryError};
@@ -79,12 +80,22 @@ pub const DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT: NonZeroU32 =
 pub const MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT: NonZeroU32 =
     NonZeroU32::MIN.saturating_add(2_047);
 
+/// Wallets that start at once whose forwarded requests the default response
+/// pools queue without a refusal.
+///
+/// A starting wallet opens two requests of a kind together, so each pool's
+/// default waiting places hold twice this burst.
+const WALLET_STARTUP_BURST: u32 = 512;
+
 /// Default requests that may wait for an unspent-output response slot.
 ///
 /// It holds a burst of 512 wallets that each open two UTXO streams.
-pub const DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_WAITERS: u32 = 1_024;
+pub const DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_WAITERS: u32 = 2 * WALLET_STARTUP_BURST;
 
 /// Default address-history streams open at once.
+///
+/// History pages run at most 16 node calls at the default budget, so more
+/// open streams would only move the queue to the node-call budget.
 pub const DEFAULT_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT: NonZeroU32 =
     NonZeroU32::MIN.saturating_add(31);
 
@@ -93,7 +104,10 @@ pub const MAX_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT: NonZeroU32 =
     NonZeroU32::MIN.saturating_add(1_023);
 
 /// Default requests that may wait for an address-history stream slot.
-pub const DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS: u32 = 128;
+///
+/// It holds a burst of 512 wallets that each open two address-history
+/// streams.
+pub const DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS: u32 = 2 * WALLET_STARTUP_BURST;
 
 /// Most requests an operator may let wait for one response pool.
 ///
@@ -121,6 +135,10 @@ const HISTORY_STREAM_LIMIT: ResponseLimit = ResponseLimit {
     active: DEFAULT_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT,
     waiters: DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS,
 };
+
+/// How often a [`ForwardedReadLimit`] logs the refusals since its last
+/// warning.
+pub const FORWARDED_READ_REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How many responses of one kind are held at once, and how many requests
 /// may wait for one.
@@ -422,6 +440,56 @@ impl ForwardedResponseKind {
     }
 }
 
+/// The configuration section that bounds a [`ForwardedReadLimit`], whose
+/// keys its refusal warnings name.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum ForwardedReadConfigSection {
+    /// `[query]`, for native wallet serving.
+    Query,
+    /// `[compat]`, for lightwalletd-compatible serving.
+    Compat,
+}
+
+impl ForwardedReadConfigSection {
+    /// The key that bounds node-call refusals for `reason`.
+    const fn node_call_key(self, reason: RefusalReason) -> &'static str {
+        match (self, reason) {
+            (Self::Query, RefusalReason::WaitersFull) => "query.forwarded_read_waiters_per_slot",
+            (Self::Compat, RefusalReason::WaitersFull) => "compat.forwarded_read_waiters_per_slot",
+            (Self::Query, RefusalReason::WaitTimeout | RefusalReason::NodeRateLimited) => {
+                "query.forwarded_read_wait_ms"
+            }
+            (Self::Compat, RefusalReason::WaitTimeout | RefusalReason::NodeRateLimited) => {
+                "compat.forwarded_read_wait_ms"
+            }
+        }
+    }
+
+    /// The key that bounds response refusals of `kind` for `reason`.
+    ///
+    /// Only `[compat]` configures response pools, so their waiting places are
+    /// always named there.
+    const fn response_key(
+        self,
+        kind: ForwardedResponseKind,
+        reason: RefusalReason,
+    ) -> &'static str {
+        match (kind, reason) {
+            (ForwardedResponseKind::UtxoResponse, RefusalReason::WaitersFull) => {
+                "compat.forwarded_utxo_response_max_waiters"
+            }
+            (ForwardedResponseKind::HistoryStream, RefusalReason::WaitersFull) => {
+                "compat.forwarded_history_stream_max_waiters"
+            }
+            (
+                ForwardedResponseKind::UtxoResponse | ForwardedResponseKind::HistoryStream,
+                RefusalReason::WaitTimeout | RefusalReason::NodeRateLimited,
+            ) => self.node_call_key(RefusalReason::WaitTimeout),
+        }
+    }
+}
+
 /// Why a forwarded read was refused, as the refusal counter labels it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RefusalReason {
@@ -704,6 +772,88 @@ impl ForwardedReadLimit {
             .share(kind.class())
             .and_then(|share| NonZeroU32::new(share.cap))
             .unwrap_or(NonZeroU32::MIN)
+    }
+
+    /// Spawns the task that logs this limit's refusals, and returns it with
+    /// the guard that stops it.
+    ///
+    /// Every [`FORWARDED_READ_REFUSAL_WARNING_INTERVAL`] it logs one
+    /// `forwarded_read_refused` warning for each kind and reason refused since
+    /// the last warning, naming the key of `section` that bounds it. It stops
+    /// once `stop` is cancelled or the guard drops, whichever comes first, and
+    /// then logs the refusals left.
+    ///
+    /// Pass the token cancelled once the server has drained, so refusals
+    /// during the drain are logged too. Hold the guard in the future that owns
+    /// the server, so the task cannot outlive that future when it returns
+    /// early or is dropped before `stop` is cancelled.
+    #[must_use = "supervise the warning task and hold its guard while the server runs"]
+    pub fn spawn_refusal_warnings(
+        &self,
+        section: ForwardedReadConfigSection,
+        stop: &CancellationToken,
+    ) -> (JoinHandle<()>, DropGuard) {
+        let stop = stop.child_token();
+        let guard = stop.clone().drop_guard();
+        let limit = self.clone();
+        let task = tokio::spawn(async move {
+            let mut ticks = tokio::time::interval_at(
+                Instant::now() + FORWARDED_READ_REFUSAL_WARNING_INTERVAL,
+                FORWARDED_READ_REFUSAL_WARNING_INTERVAL,
+            );
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = ticks.tick() => limit.warn_refusals(section),
+                }
+            }
+            limit.warn_refusals(section);
+        });
+        (task, guard)
+    }
+
+    /// Logs one warning for each kind and reason refused since the last call.
+    fn warn_refusals(&self, section: ForwardedReadConfigSection) {
+        let node_calls = ForwardedReadKind::ALL.map(|kind| {
+            let refusals = self.inner.node_calls.take_refusals(kind.class());
+            (
+                kind.label(),
+                refusals.map(|(reason, count)| (reason, count, section.node_call_key(reason))),
+            )
+        });
+        let responses = [
+            (
+                ForwardedResponseKind::UtxoResponse,
+                &self.inner.utxo_responses,
+            ),
+            (
+                ForwardedResponseKind::HistoryStream,
+                &self.inner.history_streams,
+            ),
+        ]
+        .map(|(kind, pool)| {
+            let refusals = pool.take_refusals(0);
+            (
+                kind.label(),
+                refusals.map(|(reason, count)| (reason, count, section.response_key(kind, reason))),
+            )
+        });
+        for (kind, refusals) in node_calls.into_iter().chain(responses) {
+            for (reason, count, config_key) in refusals {
+                if count > 0 {
+                    tracing::warn!(
+                        target: "zinder::wallet_serving",
+                        event = "forwarded_read_refused",
+                        kind,
+                        reason = reason.label(),
+                        count,
+                        config_key,
+                        "forwarded reads were refused for want of a slot; config_key names the setting that bounds them"
+                    );
+                }
+            }
+        }
     }
 
     /// Returns when a read starting now stops waiting for a slot.

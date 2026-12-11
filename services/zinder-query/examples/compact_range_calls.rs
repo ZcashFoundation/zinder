@@ -210,6 +210,7 @@ async fn read_range(
             start_height: start,
             end_height: end,
             at_epoch_id,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         })
         .await?

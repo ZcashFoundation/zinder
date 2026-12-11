@@ -275,6 +275,15 @@ lookups on `tree_state_checkpoint` still use a reverse RocksDB `iterator_cf` and
 can therefore also trigger secondary invalidation, which reader-pair replacement
 handles cleanly as recorded in [ADR-0015](../adrs/0015-wallet-runtime-composition.md).
 
+Three [settled-segment reader metrics](../reference/metrics.md#settled-segment-readers)
+show where a settled read spends its time. The reader-open histogram, with the
+cache hit and miss counters, gives the cost of a reader cache miss. The
+single-block phase histogram splits a settled `GetBlock` into getting its
+readers, reading its shielded slab, and splicing its supplement. The
+frame-check histogram splits per-block verification into payload hashing and
+wire validation, labelled by whether `fs-verity`, in-process page digests, or
+PostgreSQL resident pages authenticate the segment.
+
 A transaction byte lookup by ID reads the `72`-byte `transaction_location` row
 once through the active handle (seeing one immutable chain view). When
 `storage.raw_blob_policy = "all"`, it reads the exact transaction slice from the
