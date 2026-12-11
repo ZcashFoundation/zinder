@@ -449,7 +449,7 @@ async fn pinned_lookup_is_never_sent_to_a_server_without_visible_tip_pins() -> e
         return Err(eyre!("expected a missing-capability refusal: {outcome:?}"));
     };
     assert!(
-        reason.contains("wallet.read.visible_tip_pin_v1"),
+        reason.contains(zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1),
         "{reason}"
     );
     assert_eq!(attempts.load(Ordering::Relaxed), 0);
@@ -473,7 +473,7 @@ async fn pinned_lookup_is_never_sent_to_a_server_without_visible_tip_pins() -> e
     for refusal in refusals {
         assert!(
             matches!(&refusal, Some(IndexerError::FailedPrecondition { reason })
-                if reason.contains("wallet.read.visible_tip_pin_v1")),
+                if reason.contains(zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1)),
             "{refusal:?}"
         );
     }
