@@ -1,7 +1,0 @@
-kind: added
-body: 'Operators can see where a new block''s delay goes before wallets read it, and where a settled block read spends its time. `zinder_chain_tip_visibility_delay_seconds{stage}` times the writer commit, the chain-event send and receive, the wallet projector, and the reader publish. Settled segment readers record open time, the phases of a single-block read, and per-frame payload-digest and wire-validation time, labelled by integrity mode. The block-range stage histogram gains a `reader_wait` stage for the encoded-range read permit. See the [metrics reference](docs/reference/metrics.md).'
-time: 2026-12-11T18:10:18.713423856Z
-custom:
-    Bump: minor
-    PR: "1093"
-    Upgrade: compatible
