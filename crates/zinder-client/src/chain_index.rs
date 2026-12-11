@@ -955,7 +955,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// let chain_epoch = client.current_epoch().await?;
     /// let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(100));
     /// let mut blocks = client
-    ///     .compact_blocks_in_range(range, Some(chain_epoch.id))
+    ///     .compact_blocks_in_range(range, Some(chain_epoch.pin()))
     ///     .await?;
     /// while let Some(block) = blocks.next().await {
     ///     let block = block?;

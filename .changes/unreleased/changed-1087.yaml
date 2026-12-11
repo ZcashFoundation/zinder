@@ -2,7 +2,7 @@ kind: changed
 body: |-
   Native `WalletQuery` reads accept `at_visible_tip`, a pin by the visible tip height and hash copied from an earlier response's `chain_view.chain_epoch.visible_tip`, and servers advertise `wallet.read.visible_tip_pin_v1`. A tip pin is served only by the current or a retained epoch with that exact tip and is refused with `CHAIN_EPOCH_PIN_UNAVAILABLE` otherwise, so a pin taken from one reader can no longer answer from a different chain on a rebuilt store or another replica. `at_epoch_id` keeps working, and `TRANSACTION_NOT_FOUND` metadata adds `visible_tip_hash`.
 
-  `zinder-client` now pins by visible tip: `ChainIndex` reads take `at_epoch: Option<ChainEpochPin>` instead of `at_epoch_id: Option<ChainEpochId>`, and `TransactionAbsence` carries `visible_tip_hash`. Pass `Some(chain_epoch.pin())` where code passed `Some(chain_epoch.id)`. Generated `zinder-proto` wallet request types are no longer `Copy`.
+  `zinder-client` now pins by visible tip: `ChainIndex` reads take `at_epoch: Option<ChainEpochPin>` instead of `at_epoch_id: Option<ChainEpochId>`, and `TransactionAbsence` carries `visible_tip_hash`. Pass `Some(chain_epoch.pin())` where code passed `Some(chain_epoch.id)`. Generated `zinder-proto` wallet request types are no longer `Copy`. Upgrade servers before clients: this client refuses pinned reads and `TRANSACTION_NOT_FOUND` answers from an older server as malformed responses.
 time: 2026-12-11T12:00:00Z
 custom:
     Bump: minor
