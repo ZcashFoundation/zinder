@@ -184,4 +184,11 @@ enum ErrorReason {
   // transaction bodies that only pruned validators back, a pruned body stays
   // unavailable.
   TRANSACTION_BODY_UNAVAILABLE = 61;
+
+  // UNAVAILABLE family.
+  // The server's served chain view kept changing while it verified its node
+  // before a transaction broadcast, so it refused the broadcast before
+  // submitting the transaction. Resending it after the grpc-retry-pushback-ms
+  // delay is safe.
+  SERVED_VIEW_CHANGED = 62;
 }

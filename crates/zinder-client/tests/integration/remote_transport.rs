@@ -219,6 +219,31 @@ async fn read_retries_wait_for_positive_pushback_but_broadcast_has_one_attempt()
 }
 
 #[tokio::test]
+async fn served_view_change_reports_an_unsent_broadcast_without_resending_it() -> eyre::Result<()> {
+    let broadcasts = Arc::new(AtomicUsize::new(0));
+    let (index, server) = scripted_retry_endpoint(
+        RemoteClientOptions::default().with_read_retries(),
+        zinder_query::status_from_query_error(&zinder_query::QueryError::ServedViewChanged),
+        Arc::clone(&broadcasts),
+        usize::MAX,
+    )
+    .await?;
+    let reply = index
+        .broadcast_transaction(RawTransactionBytes::new([1]))
+        .await;
+    assert!(matches!(
+        reply,
+        Err(error) if error.reason() == Some(zinder_client::ErrorReason::ServedViewChanged)
+            && error.retry_policy() == RetryPolicy::RetryWithBackoff
+    ));
+    // The client never resends a broadcast itself; the reason tells the
+    // caller that nothing was sent, so resending is the caller's choice.
+    assert_eq!(broadcasts.load(Ordering::Relaxed), 1);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn read_retries_are_opt_in_and_stop_at_the_limit_or_pushback_refusal() -> eyre::Result<()> {
     // A `-1` pushback marks a refusal that fails until the deployment
     // changes, so it also reports that an operator must act.

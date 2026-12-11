@@ -137,7 +137,9 @@ Mined transaction bodies read from the node pass two checks. The node must repor
 
 ### Served-tip checks
 
-Every forwarded read first confirms that the node's network-upgrade schedule matches the served one through the served tip. `SendTransaction` and a live `GetStandardFee` concern the next block, so they need the schedules to match one block higher. The node's schedule is read once for concurrent requests and kept for up to a minute, and each request compares it through its own height.
+Every forwarded read first confirms that the node's network-upgrade schedule matches the served one through the served tip. `SendTransaction` and a live `GetStandardFee` concern the next block, so they need the schedules to match one block higher. The node's schedule is read once for concurrent requests and kept for at most a minute, and each request compares it through its own height. A background check reads it again after 30 seconds, and requests keep using the kept schedule while that check runs. Requests that wait on a schedule read the node could not answer fail with the node's own error.
+
+`SendTransaction` checks the node against the chain view served when the call arrives. When Zinder serves a new block or replaces its tip during that check, the call checks the node again against the new view, up to three checks in all. The transaction is sent at most once, and only after a check whose view held still. A call whose view changed during all three checks fails without sending the transaction, so the wallet can resend it after the 250 ms retry delay.
 
 While ingest holds below an upgrade that only the node's schedule names, that upgrade sits one block above the served tip. Mined `GetTransaction` reads and address history therefore keep their node. `SendTransaction` and a live `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE` until Zinder decodes the upgrade.
 
@@ -438,7 +440,7 @@ When the PostgreSQL writer publishes a new tip, it wakes an idle JSON-RPC mempoo
 
 Wallet serving uses the native `BroadcastTransaction` path, including endpoint verification on first contact, failover across `[node_fallbacks.N]`, and the 16 MiB in-flight byte budget. A wallet listener without `[node]` returns `FAILED_PRECONDITION` with `ENDPOINT_CAPABILITY_UNAVAILABLE`. See [Wallet data plane](../architecture/wallet-data-plane.md).
 
-Light-wallet serving uses the same byte budget and sends through its one configured node after verification against the current reader. If the served fence or schedule changes during verification, the send fails with `UNAVAILABLE`. When a node outage or timeout prevents a reply, `SendTransaction` returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback). Zinder has no queue for later submission.
+Light-wallet serving uses the same byte budget and sends through its one configured node after verification against the current reader. If the served chain view keeps changing during verification, the send fails before Zinder sends anything, with `UNAVAILABLE`, reason `SERVED_VIEW_CHANGED`, and `grpc-retry-pushback-ms: 250`. Resending after that delay is safe. When a node outage or timeout prevents a reply, `SendTransaction` returns `UNAVAILABLE` with `NODE_UNAVAILABLE` and [retry pushback](error-vocabulary.md#retry-pushback). A timeout can follow a send that reached the node, so the node may already hold the transaction. Zinder has no queue for later submission.
 
 The transaction bytes in `RawTransaction.data` go to the node unchanged. Zinder ignores `RawTransaction.height`, including when a wallet sets it to an expiry height above the tip. The node validates the expiry encoded in the transaction bytes.
 
