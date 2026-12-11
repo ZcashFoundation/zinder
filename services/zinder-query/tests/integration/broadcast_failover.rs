@@ -1,11 +1,10 @@
 //! Transaction broadcast through the ordered node list: failover within a
 //! request, the preferred endpoint, and per-endpoint verification.
 
-use std::{io::Write, sync::Arc, time::Duration};
+use std::time::Duration;
 
 use eyre::eyre;
 use metrics_exporter_prometheus::PrometheusBuilder;
-use parking_lot::Mutex;
 use zebra_chain::{serialization::ZcashDeserializeInto as _, transaction::Transaction};
 use zinder_core::{
     BlockHeight, BroadcastAccepted, BroadcastDuplicate, BroadcastQueued, BroadcastRejected,
@@ -18,8 +17,8 @@ use zinder_query::{
 };
 use zinder_source::{SourceError, TransactionBroadcaster as _};
 use zinder_testkit::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, MockTransactionBroadcaster,
-    WalletServingStoreFixture, sample_regtest_upgrade_activations,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, LogCapture,
+    MockTransactionBroadcaster, WalletServingStoreFixture, sample_regtest_upgrade_activations,
 };
 
 use crate::common::serving_pair_slot;
@@ -338,39 +337,11 @@ async fn broadcast_fails_over_to_the_next_endpoint_when_the_first_is_unreachable
     Ok(())
 }
 
-/// Log output captured from a test subscriber.
-#[derive(Clone, Default)]
-struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-
-impl CapturedLog {
-    fn contents(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock()).into_owned()
-    }
-}
-
-impl Write for CapturedLog {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The wallet sees only the gRPC code, so the node's reason for each failed
 /// endpoint must reach the reader's log, even when another endpoint answers.
 #[tokio::test]
 async fn broadcast_logs_why_each_endpoint_failed() -> eyre::Result<()> {
-    let log = CapturedLog::default();
-    let writer = log.clone();
-    let _subscriber = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish(),
-    );
+    let capture = LogCapture::install_for_target("zinder::wallet_serving");
     let primary = regtest_node(MockTransactionBroadcaster::node_unavailable(
         "connection closed before message completed",
     ));
@@ -380,17 +351,20 @@ async fn broadcast_logs_why_each_endpoint_failed() -> eyre::Result<()> {
         .broadcast(RawTransactionBytes::new([0x06]))
         .await?;
 
-    let logged = log.contents();
-    let failures: Vec<&str> = logged
-        .lines()
-        .filter(|line| line.contains("broadcast_endpoint_failed"))
+    let failures: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.field("event") == Some("broadcast_endpoint_failed"))
         .collect();
-    assert_eq!(failures.len(), 1, "one endpoint failed: {logged}");
+    assert_eq!(failures.len(), 1, "one endpoint failed: {failures:?}");
     assert!(
-        failures.iter().all(|line| line.contains("position=0")
-            && line.contains("node_unreachable")
-            && line.contains("connection closed before message completed")),
-        "the failure names its endpoint, class, and reason: {logged}"
+        failures.iter().all(|event| event.field("position") == Some("0")
+            && event.field("stage") == Some("send")
+            && event.field("failure_class") == Some("node_unreachable")
+            && event
+                .field("error")
+                .is_some_and(|error| error.contains("connection closed before message completed"))),
+        "the failure names its endpoint, stage, class, and reason: {failures:?}"
     );
     Ok(())
 }

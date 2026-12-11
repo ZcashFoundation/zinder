@@ -365,7 +365,7 @@ where
             .await;
             record_attempt(position, &outcome);
             if let Err(error) = &outcome {
-                log_endpoint_failure(position, started_at.elapsed(), error);
+                log_endpoint_failure(position, BroadcastStage::Send, started_at.elapsed(), error);
             }
             match outcome {
                 Ok(TransactionBroadcastOutcome::Rejected(rejected))
@@ -564,13 +564,37 @@ impl BroadcastAttempt {
     }
 }
 
-/// The wallet sees only the gRPC code of a failed broadcast, so this event is
-/// the only record of the node's reason.
-fn log_endpoint_failure(position: usize, elapsed: Duration, error: &SourceError) {
+/// The node call during which a broadcast failed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BroadcastStage {
+    /// The check, before sending, that the node serves the reader's chain and schedule.
+    Verification,
+    /// `sendrawtransaction`.
+    Send,
+}
+
+impl BroadcastStage {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Verification => "verification",
+            Self::Send => "send",
+        }
+    }
+}
+
+/// The completion event records only the error class of a failed broadcast,
+/// so this event is the reader's only record of the node's reason.
+pub(crate) fn log_endpoint_failure(
+    position: usize,
+    stage: BroadcastStage,
+    elapsed: Duration,
+    error: &SourceError,
+) {
     tracing::warn!(
         target: "zinder::wallet_serving",
         event = "broadcast_endpoint_failed",
         position,
+        stage = stage.label(),
         failure_class = error.upstream_classification().label(),
         elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         error = %error,
