@@ -1750,6 +1750,11 @@ mod tests {
             let (reads, limit) = (reads.clone(), limit.clone());
             async move { super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit)).await }
         });
+        // On this current-thread runtime, the tip probe's capture shows the
+        // task has started timing its wait, so the hold below lies inside it.
+        while reads.ephemeral_captures() == 0 {
+            tokio::task::yield_now().await;
+        }
         tokio::time::sleep(HOLD).await;
         assert_eq!(
             reader_wait("count"),

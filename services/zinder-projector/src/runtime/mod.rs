@@ -17,8 +17,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, UnixTimestampMillis,
-    wire::encode_zinder_native_chain_name,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, ChainEpoch,
+    UnixTimestampMillis, wire::encode_zinder_native_chain_name,
 };
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
 use zinder_runtime::{
@@ -564,7 +564,6 @@ async fn run_continuous_wallet_following(
             Err(error) => return Err(rebuild_required_for_expired_cursor(error)),
         };
         let transition = plan_next_wallet_transition(canonical.get()?, &retained_events)?;
-        let resulting_epoch_id = transition.resulting_fence().chain_epoch_id();
         let reconciled_source = match apply_wallet_transition_with_recovery(
             &mut wallet,
             &mut canonical,
@@ -577,11 +576,8 @@ async fn run_continuous_wallet_following(
         .await?
         {
             WalletTransitionOutcome::Applied(source) => {
-                if let Ok(epoch) = canonical
-                    .get()
-                    .and_then(|secondary| Ok(secondary.chain_epoch_at(resulting_epoch_id)?))
-                {
-                    visibility.observe_commit(epoch.created_at);
+                if let Some(epoch) = applied_wallet_epoch(&canonical, &source) {
+                    visibility.observe_commit(epoch.id, epoch.created_at);
                 }
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
@@ -1078,6 +1074,18 @@ fn secondary_slot_empty() -> ProjectorError {
 }
 
 struct CanonicalSecondarySlot(Option<RocksDbCanonicalSecondary>);
+
+/// The chain epoch a wallet transition applied, if it is still retained.
+///
+/// It reads the source position the wallet reached rather than the epoch the
+/// transition first planned, because recovery can replan onto a later epoch.
+fn applied_wallet_epoch(
+    canonical: &CanonicalSecondarySlot,
+    applied: &WalletCanonicalSourceIdentity,
+) -> Option<ChainEpoch> {
+    let epoch_id = applied.source_position().chain_epoch_id;
+    canonical.get().ok()?.chain_epoch_at(epoch_id).ok()
+}
 
 impl CanonicalSecondarySlot {
     fn get(&self) -> Result<&RocksDbCanonicalSecondary, ProjectorError> {

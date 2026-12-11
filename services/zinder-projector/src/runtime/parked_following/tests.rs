@@ -53,7 +53,8 @@ use zinder_wallet_rocksdb::{
 
 use super::super::{
     CanonicalSecondarySlot, NextWalletTransition, ProjectorControlTasks,
-    RetainedEventPageValidation, WalletTransitionOutcome, apply_next_wallet_transition,
+    RetainedEventPageValidation, WalletTransitionOutcome, applied_wallet_epoch,
+    apply_next_wallet_transition,
     canonical_writer_control::{CanonicalWriterControlClient, CanonicalWriterControlError},
     config::{
         DEFAULT_PARKED_RETENTION_LEASE_DURATION, ProjectorBuildConfig, ProjectorConfig,
@@ -294,6 +295,14 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
             expected.chain_event_sequence()
         );
         assert_eq!(applied.source_sequence_digest(), expected.sequence_digest());
+        let applied_epoch =
+            applied_wallet_epoch(&canonical, &applied).ok_or("the applied epoch is retained")?;
+        assert_eq!(applied_epoch.id, expected.chain_epoch_id());
+        assert_ne!(
+            applied_epoch.id,
+            initial.resulting_fence().chain_epoch_id(),
+            "the visibility delay uses the replanned commit, not the first plan"
+        );
     }
     Ok(())
 }

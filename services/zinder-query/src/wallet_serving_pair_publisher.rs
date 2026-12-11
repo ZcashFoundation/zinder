@@ -1704,7 +1704,8 @@ impl WalletServingPairPublisher {
         }
         let served_epoch = pair.chain_epoch();
         self.readiness.publish_served_epoch(&served_epoch);
-        self.visibility.observe_commit(served_epoch.created_at);
+        self.visibility
+            .observe_commit(served_epoch.id, served_epoch.created_at);
         self.readiness
             .publish_pair_state(refusal.unwrap_or_else(|| ReadinessState::ready(visible_height)));
         metrics::counter!("zinder_wallet_serving_pair_publisher_publications_total").increment(1);

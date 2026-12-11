@@ -364,12 +364,12 @@ fn spawn_visible_chain_event_stream(
                 Ok(page) => {
                     for event in page.events {
                         after_cursor = Some(event.cursor.as_bytes().to_vec());
-                        let committed_at = event.resulting_epoch.created_at;
+                        let resulting_epoch = event.resulting_epoch;
                         let message = canonical_event_message(event);
                         if event_sender.send(message).await.is_err() {
                             return;
                         }
-                        visibility.observe_commit(committed_at);
+                        visibility.observe_commit(resulting_epoch.id, resulting_epoch.created_at);
                     }
                 }
                 Err(status) => {

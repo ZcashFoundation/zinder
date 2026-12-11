@@ -545,8 +545,9 @@ impl LightWalletPublisher {
         self.retired = Some(std::mem::replace(&mut self.active, Arc::clone(&reader)));
         self.active_generation = candidate_generation;
         self.readiness.publish_served_epoch(&reader);
+        let served_epoch = reader.chain_epoch();
         self.visibility
-            .observe_commit(reader.chain_epoch().created_at);
+            .observe_commit(served_epoch.id, served_epoch.created_at);
         // The writer can park between the first fetch and the one that
         // attested the candidate; the attesting status decides, as at bootstrap.
         let visible_height = reader.event_fence().visible_tip().height.value();

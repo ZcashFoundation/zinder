@@ -162,8 +162,8 @@ commit, and every stage after `writer_commit` measures from that stamp. Each
 of those stages includes the ones before it, so comparing one quantile across
 stages shows roughly where the time goes. Runtimes on different hosts need synchronized
 clocks; a stage that reads a clock earlier than the stamp records zero. Each
-runtime counts only commits made after it started, so replayed history adds no
-samples. The time between the node accepting a block and the writer's next poll
+runtime counts only commits made after it started, and each chain epoch once,
+so replayed history and a reader republishing the same epoch add no samples. The time between the node accepting a block and the writer's next poll
 is outside Zinder and needs an external probe. Buckets run from 5 milliseconds
 to 30 seconds.
 

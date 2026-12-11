@@ -473,13 +473,15 @@ async fn run_ingest_control_tip_change_session(
     while let Some(message_outcome) = tokio_stream::StreamExt::next(&mut response_stream).await {
         match message_outcome {
             Ok(envelope) => {
-                if let Some(committed_at) = envelope
+                if let Some(chain_epoch) = envelope
                     .chain_view
                     .as_ref()
                     .and_then(|chain_view| chain_view.chain_epoch.as_ref())
-                    .map(|chain_epoch| UnixTimestampMillis::new(chain_epoch.created_at_millis))
                 {
-                    visibility.observe_commit(committed_at);
+                    visibility.observe_commit(
+                        ChainEpochId::new(chain_epoch.chain_epoch_id),
+                        UnixTimestampMillis::new(chain_epoch.created_at_millis),
+                    );
                 }
                 tip_sender.send_if_modified(|latest_event_sequence| {
                     if envelope.event_sequence > *latest_event_sequence {
@@ -715,6 +717,7 @@ mod tests {
                 event_sequence: 1,
                 chain_view: Some(wallet::ChainView {
                     chain_epoch: Some(wallet::ChainEpoch {
+                        chain_epoch_id: 1,
                         created_at_millis: UnixTimestampMillis::now()
                             .value()
                             .saturating_add(60_000),

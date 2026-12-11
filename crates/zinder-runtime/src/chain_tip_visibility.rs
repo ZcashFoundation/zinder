@@ -12,9 +12,12 @@
 //! different hosts need synchronized clocks, and a stage that reads an
 //! earlier time than the stamp records zero.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
-use zinder_core::UnixTimestampMillis;
+use zinder_core::{ChainEpochId, UnixTimestampMillis};
 
 /// Histogram of the delay one stage added to making a new tip visible.
 pub(crate) const CHAIN_TIP_VISIBILITY_DELAY_METRIC: &str =
@@ -65,26 +68,37 @@ impl ChainTipVisibilityStage {
         ChainTipVisibilityObserver {
             stage: self,
             since: UnixTimestampMillis::now(),
+            next_epoch: AtomicU64::new(0),
         }
     }
 }
 
-/// Records the delay from a writer commit to one stage, for commits made
-/// after the observer started.
+/// Records the delay from a writer commit to one stage, once per chain epoch,
+/// for commits made after the observer started.
 ///
 /// A stage that starts, or reconnects, behind the writer first catches up on
 /// commits made before it started. Those delays measure the stage's start,
-/// not how quickly it follows the writer, so the observer skips them.
-#[derive(Clone, Copy, Debug)]
+/// not how quickly it follows the writer, so the observer skips them. A stage
+/// that observes an epoch again, such as a reader republishing the same
+/// epoch, records nothing, because the tip was already visible.
+#[derive(Debug)]
 pub struct ChainTipVisibilityObserver {
     stage: ChainTipVisibilityStage,
     since: UnixTimestampMillis,
+    /// One more than the highest epoch ID observed, or zero before the first.
+    next_epoch: AtomicU64,
 }
 
 impl ChainTipVisibilityObserver {
-    /// Records the delay from `committed_at`, the creation time of the chain
-    /// epoch the stage now observes, to now.
-    pub fn observe_commit(&self, committed_at: UnixTimestampMillis) {
+    /// Records the delay from `committed_at`, the creation time of chain
+    /// epoch `epoch_id` that the stage now observes, to now.
+    ///
+    /// Records nothing for an epoch at or below one already observed.
+    pub fn observe_commit(&self, epoch_id: ChainEpochId, committed_at: UnixTimestampMillis) {
+        let next_epoch = epoch_id.value().saturating_add(1);
+        if self.next_epoch.fetch_max(next_epoch, Ordering::Relaxed) >= next_epoch {
+            return;
+        }
         if committed_at.value() < self.since.value() {
             return;
         }
@@ -107,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn observer_records_commits_after_it_started_and_skips_earlier_ones()
+    fn observer_records_each_new_epoch_committed_after_it_started()
     -> Result<(), Box<dyn std::error::Error>> {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
             .set_buckets(&[0.1, 1.0])?
@@ -117,13 +131,28 @@ mod tests {
 
         let observer = ChainTipVisibilityStage::ReaderPublished.observe_from_now();
         let before_start = UnixTimestampMillis::new(observer.since.value().saturating_sub(1));
-        observer.observe_commit(before_start);
+        observer.observe_commit(ChainEpochId::new(1), before_start);
         assert_eq!(rendered_count(&handle.render(), "reader_published"), None);
 
-        observer.observe_commit(UnixTimestampMillis::now());
+        let committed_at = UnixTimestampMillis::now();
+        observer.observe_commit(ChainEpochId::new(2), committed_at);
         assert_eq!(
             rendered_count(&handle.render(), "reader_published"),
             Some(1.0)
+        );
+
+        observer.observe_commit(ChainEpochId::new(2), committed_at);
+        observer.observe_commit(ChainEpochId::new(1), committed_at);
+        assert_eq!(
+            rendered_count(&handle.render(), "reader_published"),
+            Some(1.0),
+            "an epoch at or below one already observed records nothing"
+        );
+
+        observer.observe_commit(ChainEpochId::new(3), UnixTimestampMillis::now());
+        assert_eq!(
+            rendered_count(&handle.render(), "reader_published"),
+            Some(2.0)
         );
         Ok(())
     }
