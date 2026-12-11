@@ -32,8 +32,8 @@ const CHECKSUM_DOMAIN: &[u8] = b"zinder-client/compact-block-sync-checkpoint";
 /// records the network, the sync's first height, the settlement anchor, the
 /// block before the range, and a bounded locator of applied block hashes at
 /// exponentially spaced heights. After a reorg, even one found after a process
-/// restart, the SDK uses the locator to rewind to the highest applied block
-/// that is still canonical instead of the settlement anchor.
+/// restart, the SDK uses the locator to rewind to the highest recorded
+/// locator block still on the chain instead of the settlement anchor.
 ///
 /// Every token starts with a version byte. This SDK writes version 1 and
 /// rejects any other version, a truncated or corrupt token, and a token whose

@@ -57,11 +57,11 @@ impl RemoteChainIndex {
     /// On [`IndexerError::CompactBlockSyncRewindRequired`], roll back blocks
     /// and derived state above the returned checkpoint and save it in the
     /// same transaction. Resume with that checkpoint and the original start.
-    /// The returned checkpoint is the highest applied block the saved
-    /// checkpoint's locator records that the refreshed chain still contains,
-    /// or the settled anchor or the block before the range when no recorded
-    /// block above them survives. If the checkpoint is absent, find a trusted
-    /// starting state before opening another range.
+    /// The returned checkpoint is the highest recorded locator block still on
+    /// the refreshed chain, which can sit below the fork point, or the settled
+    /// anchor or the block before the range when no recorded block above them
+    /// survives. If the checkpoint is absent, find a trusted starting state
+    /// before opening another range.
     ///
     /// [`IndexerError::CompactBlockSyncTargetNotVisible`] and
     /// [`IndexerError::CompactBlockSyncSettlementPending`] leave progress saved.
@@ -432,8 +432,8 @@ impl CompactBlockSync {
             .copied()
             .take_while(|ancestor| ancestor.height > protected.height)
             .collect();
-        if let Some(fork_point) = Self::highest_canonical(index, &above_anchor, epoch).await? {
-            return Ok(Some(fork_point));
+        if let Some(recorded) = Self::highest_canonical(index, &above_anchor, epoch).await? {
+            return Ok(Some(recorded));
         }
         if protected.height >= first {
             return Ok(Some(protected));

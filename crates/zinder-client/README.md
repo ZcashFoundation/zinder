@@ -84,8 +84,8 @@ The SDK refreshes expired pins and retryable interruptions. It verifies the last
 applied hash against the new epoch before continuing. If the block was displaced,
 roll back to the checkpoint in `CompactBlockSyncRewindRequired`. The checkpoint
 records up to 32 applied block hashes at exponentially spaced heights, so the
-SDK rewinds to the highest recorded block that is still canonical, even after
-a restart, rather than to the settlement anchor. Without a surviving recorded
+SDK rewinds to the highest recorded locator block still on the chain, even
+after a restart, rather than to the settlement anchor. Without a surviving recorded
 block, it verifies the applied settlement anchor or the block immediately
 before the range. If the error carries no checkpoint, establish a trusted
 starting state before opening another range. The method's example rolls back

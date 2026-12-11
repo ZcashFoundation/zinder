@@ -1891,28 +1891,29 @@ async fn compact_block_sync_discards_a_wrong_fork_block_below_settlement() -> Re
 }
 
 /// Tips whose settlement trails the visible tip by more than the deepest
-/// fork-point fixture, so every displaced block is above the settled anchor.
+/// locator-rewind fixture, so every displaced block is above the settled anchor.
 const DEEP_REORG_TIPS: TestTips = TestTips {
     visible: VISIBLE_TIP,
     settled: 2_900,
 };
 
 #[tokio::test]
-async fn compact_block_sync_rewinds_to_the_fork_point_after_a_restart() -> Result<()> {
+async fn compact_block_sync_rewinds_to_a_surviving_locator_block_after_a_restart() -> Result<()> {
     // Depth 2 displaces 2_999 and 3_000. The locator records their parent.
-    assert_fork_point_rewind(2_801, 2, 2_998).await?;
-    // Depth 50 displaces 2_951 through 3_000. The highest canonical applied
-    // block the locator records is 2_944, far above the 2_900 anchor.
-    assert_fork_point_rewind(2_801, 50, 2_944).await?;
+    assert_locator_rewind(2_801, 2, 2_998).await?;
+    // Depth 50 displaces 2_951 through 3_000. The fork point is 2_950, but the
+    // highest recorded locator block still on the chain is 2_944, far above
+    // the 2_900 anchor.
+    assert_locator_rewind(2_801, 50, 2_944).await?;
     // The same reorg in a sync that started at 2_945 records no surviving
     // applied block, so it rewinds to the block before the range, not to the
     // anchor below the sync's start.
-    assert_fork_point_rewind(2_945, 50, 2_944).await
+    assert_locator_rewind(2_945, 50, 2_944).await
 }
 
 /// Syncs `first..=VISIBLE_TIP`, persists the last token, displaces the top
 /// `depth` blocks, and resumes from the decoded token on a new index.
-async fn assert_fork_point_rewind(first: u32, depth: u32, expected_rewind: u32) -> Result<()> {
+async fn assert_locator_rewind(first: u32, depth: u32, expected_rewind: u32) -> Result<()> {
     let chain = TestChain {
         fork_start: Some(VISIBLE_TIP - depth + 1),
         opening: DEEP_REORG_TIPS,
