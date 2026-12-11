@@ -1,5 +1,5 @@
 use std::{
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -20,8 +20,8 @@ use zinder_proto::compat::lightwalletd::{
 };
 use zinder_query::{ForwardedReadConfig, ForwardedReadLimit, ForwardedResponseKind};
 use zinder_runtime::{
-    ClientAddressSource, DEFAULT_GRPC_RECEIVE_TIMEOUT, DEFAULT_GRPC_SEND_STALL_TIMEOUT,
-    GrpcReceiveLimits, public_grpc_server_with,
+    ClientAddressSource, DEFAULT_GRPC_SEND_STALL_TIMEOUT, GrpcReceiveLimits,
+    public_grpc_server_with,
 };
 use zinder_testkit::{ChainFixture, RpcReply, method};
 
@@ -259,12 +259,10 @@ async fn vizor_burst_of_512_utxo_streams_completes_without_unavailable_and_caps_
     let (fixture, counter) = burst_fixture()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
-    // Widen per-IP gRPC receive slots from 32 to 512 so 256 barrier-synchronized
-    // loopback tasks test ForwardedReadLimit admission rather than per-IP throttling.
-    let receive_slots =
-        NonZeroUsize::new(CONCURRENT_UTXO_CALLS).ok_or_else(|| eyre!("zero burst size"))?;
+    // The default receive limits: UTXO requests fit the slot-free allowance,
+    // so the burst reaches ForwardedReadLimit admission without receive slots.
     let server = public_grpc_server_with(
-        GrpcReceiveLimits::new(receive_slots, DEFAULT_GRPC_RECEIVE_TIMEOUT),
+        GrpcReceiveLimits::default(),
         DEFAULT_GRPC_SEND_STALL_TIMEOUT,
         ClientAddressSource::Connection,
     )

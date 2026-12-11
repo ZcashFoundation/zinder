@@ -32,7 +32,9 @@
 //! tonic reads a whole request message into memory before the handler runs,
 //! and the per-connection stream limit does not bound how many messages the
 //! process reads at once across connections. The receive limit does, so
-//! many large requests sent together cannot exhaust memory.
+//! many large requests sent together cannot exhaust memory. A unary or
+//! server-streaming request whose message fits one default HTTP/2 frame
+//! costs little to decode, so the limit leaves it out.
 //!
 //! The receive limit keeps one client from locking the others out by
 //! counting each client's slots. A client is the remote address of its
@@ -162,6 +164,15 @@ const HTTP2_MAX_SEND_BUF_SIZE: usize = 1024 * 1024;
 /// With the 2 MiB [`crate::MAX_DECODING_MESSAGE_BYTES`], each pool holds
 /// at most 64 MiB of request messages being decoded.
 pub const DEFAULT_GRPC_RECEIVE_SLOTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(31);
+
+/// Largest uncompressed message a unary or server-streaming request may
+/// declare and still be received without a receive slot.
+///
+/// This is the HTTP/2 default maximum frame size, so a message that fits
+/// one frame is never refused or evicted by the request pool. With 200
+/// streams on a connection, such messages decode at most about 3.1 MiB per
+/// connection.
+pub const DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES: usize = 16 * 1024;
 
 /// Time a request has to arrive in full, and the longest a client stream
 /// may go without sending a whole message.
@@ -414,7 +425,8 @@ fn describe_limit_metrics() {
         RECEIVE_SLOTS_HELD_AT_ADMISSION_METRIC,
         metrics::Unit::Count,
         "Receive slots a pool held once it admitted a gRPC request, the request's own slot \
-         included. Label: pool (request|client_stream)."
+         included. Unary and server-streaming requests whose message fits the slot-free \
+         allowance take no slot and record nothing. Label: pool (request|client_stream)."
     );
     metrics::describe_histogram!(
         RECEIVE_SLOT_HOLD_DURATION_METRIC,
@@ -450,18 +462,29 @@ fn describe_limit_metrics() {
 pub struct GrpcReceiveLimits {
     slots_per_pool: NonZeroUsize,
     receive_timeout: Duration,
+    slot_free_message_bytes: usize,
 }
 
 impl GrpcReceiveLimits {
     /// Limits with `slots_per_pool` receive slots in each pool and
     /// `receive_timeout` for a request to arrive or a client stream to send
-    /// its next message.
+    /// its next message. Requests receive messages of up to
+    /// [`DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES`] without a slot.
     #[must_use]
     pub const fn new(slots_per_pool: NonZeroUsize, receive_timeout: Duration) -> Self {
         Self {
             slots_per_pool,
             receive_timeout,
+            slot_free_message_bytes: DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES,
         }
+    }
+
+    /// Receives unary and server-streaming messages of up to `bytes`, as the
+    /// gRPC prefix declares them, without a receive slot.
+    #[must_use]
+    pub const fn with_slot_free_message_bytes(mut self, bytes: usize) -> Self {
+        self.slot_free_message_bytes = bytes;
+        self
     }
 
     /// Receive slots in each of the two pools.
@@ -476,6 +499,12 @@ impl GrpcReceiveLimits {
     pub const fn receive_timeout(&self) -> Duration {
         self.receive_timeout
     }
+
+    /// Largest unary or server-streaming message received without a slot.
+    #[must_use]
+    pub const fn slot_free_message_bytes(&self) -> usize {
+        self.slot_free_message_bytes
+    }
 }
 
 impl Default for GrpcReceiveLimits {
@@ -486,25 +515,28 @@ impl Default for GrpcReceiveLimits {
 
 /// Tower layer that bounds how many gRPC requests a server receives at once.
 ///
-/// A request claims a slot when its stream opens, before any of its body
-/// arrives. There are two pools of the same size, so client streams cannot
-/// starve single-message calls:
+/// There are two pools of the same size, so client streams cannot starve
+/// single-message calls:
 ///
-/// - A unary or server-streaming call frees its slot once its request body
-///   ends, before the handler runs. A long-lived response stream holds no
-///   slot. A request that has not finished arriving within the receive
-///   timeout of its stream opening fails with `DEADLINE_EXCEEDED`.
+/// - A unary or server-streaming call claims a slot only once the gRPC
+///   prefix of its message declares more than the slot-free allowance
+///   ([`GrpcReceiveLimits::slot_free_message_bytes`]), or a compressed
+///   message, whose decoded size the prefix does not give. It frees the slot
+///   once its request body ends, before the handler runs. A long-lived
+///   response stream holds no slot. A request that has not finished arriving
+///   within the receive timeout of its stream opening fails with
+///   `DEADLINE_EXCEEDED`, whether or not it holds a slot.
 /// - A client-streaming or bidirectional call, including gRPC reflection,
-///   keeps its slot until the client half-closes or the call ends. A client
-///   stream that sends no whole message for the receive timeout fails with
-///   `DEADLINE_EXCEEDED`.
+///   claims a slot when its stream opens and keeps it until the client
+///   half-closes or the call ends. A client stream that sends no whole
+///   message for the receive timeout fails with `DEADLINE_EXCEEDED`.
 ///
-/// When a pool is full, a new request takes the oldest slot of the client
+/// When a pool is full, a new claim takes the oldest slot of the client
 /// holding the most slots, provided that client holds more than the
 /// requester; the evicted request fails with `UNAVAILABLE`. Otherwise the
-/// new request is refused with `UNAVAILABLE` and its body is never read. One
-/// client therefore cannot lock the others out. A client is the address that
-/// [`ClientAddressSource`] names.
+/// new request is refused with `UNAVAILABLE`, and the rest of its body is
+/// never read. One client therefore cannot lock the others out. A client is
+/// the address that [`ClientAddressSource`] names.
 ///
 /// Every clone shares the same slots, so one layer bounds the whole server.
 #[derive(Clone, Debug)]
@@ -522,6 +554,7 @@ impl GrpcReceiveLimitLayer {
                 requests: ReceiveSlots::new(limits.slots_per_pool, ReceivePool::Request),
                 client_streams: ReceiveSlots::new(limits.slots_per_pool, ReceivePool::ClientStream),
                 receive_timeout: limits.receive_timeout,
+                slot_free_message_bytes: limits.slot_free_message_bytes,
                 client_address,
             },
         }
@@ -561,24 +594,31 @@ where
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         let pool = ReceivePool::for_path(request.uri().path());
         let client = client_address(&request, self.pools.client_address);
-        let Some(admission) = self.pools.slots(pool).claim(client) else {
-            metrics::counter!(RECEIVE_REFUSALS_METRIC, "pool" => pool.label()).increment(1);
-            return Either::Left(ready(Ok(too_many_requests().into_http())));
-        };
-        if admission.evicted_another {
-            metrics::counter!(RECEIVE_EVICTIONS_METRIC, "pool" => pool.label()).increment(1);
-        }
-        let receive_timeout = self.pools.receive_timeout;
         let mut request = request;
-        // A client stream's handler may never poll its request body again,
-        // or may end successfully when it fails, so its response learns of
-        // eviction and of receive failures through the send stall layer.
-        let response_cancellation = (pool == ReceivePool::ClientStream).then(|| {
-            ResponseCancellation::new(admission.slot.eviction_token(), too_many_requests())
-        });
-        if let Some(cancellation) = &response_cancellation {
-            request.extensions_mut().insert(cancellation.clone());
-        }
+        let (slot, response_cancellation) = match pool {
+            ReceivePool::Request => (
+                SlotClaim::Deferred(DeferredClaim {
+                    slots: Arc::clone(&self.pools.requests),
+                    client,
+                    slot_free_message_bytes: self.pools.slot_free_message_bytes,
+                }),
+                None,
+            ),
+            ReceivePool::ClientStream => {
+                let Some(slot) = admit(&self.pools.client_streams, pool, client) else {
+                    return Either::Left(ready(Ok(too_many_requests().into_http())));
+                };
+                // A client stream's handler may never poll its request body
+                // again, or may end successfully when it fails, so its
+                // response learns of eviction and of receive failures through
+                // the send stall layer.
+                let cancellation =
+                    ResponseCancellation::new(slot.eviction_token(), too_many_requests());
+                request.extensions_mut().insert(cancellation.clone());
+                (SlotClaim::Held(slot), Some(cancellation))
+            }
+        };
+        let receive_timeout = self.pools.receive_timeout;
         // `call` runs inside the task that carries the request.
         let transport_reset = (pool == ReceivePool::ClientStream)
             .then(TransportReset::current)
@@ -587,7 +627,7 @@ where
             Body::new(ReceiveBoundBody {
                 inner: body,
                 state: ReceiveState::Receiving(Receiving::new(
-                    admission.slot,
+                    slot,
                     receive_timeout,
                     transport_reset,
                 )),
@@ -598,6 +638,23 @@ where
         });
         Either::Right(self.inner.call(request))
     }
+}
+
+/// Claims a slot of `slots` for a request from `client`, counting the
+/// refusal or the eviction the claim causes. Returns `None` when refused.
+fn admit(
+    slots: &Arc<ReceiveSlots>,
+    pool: ReceivePool,
+    client: Option<ClientFairnessKey>,
+) -> Option<ReceiveSlot> {
+    let Some(admission) = slots.claim(client) else {
+        metrics::counter!(RECEIVE_REFUSALS_METRIC, "pool" => pool.label()).increment(1);
+        return None;
+    };
+    if admission.evicted_another {
+        metrics::counter!(RECEIVE_EVICTIONS_METRIC, "pool" => pool.label()).increment(1);
+    }
+    Some(admission.slot)
 }
 
 /// The client a request counts against, as `source` names it.
@@ -740,16 +797,8 @@ struct ReceivePools {
     requests: Arc<ReceiveSlots>,
     client_streams: Arc<ReceiveSlots>,
     receive_timeout: Duration,
+    slot_free_message_bytes: usize,
     client_address: ClientAddressSource,
-}
-
-impl ReceivePools {
-    fn slots(&self, pool: ReceivePool) -> &Arc<ReceiveSlots> {
-        match pool {
-            ReceivePool::Request => &self.requests,
-            ReceivePool::ClientStream => &self.client_streams,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -777,7 +826,8 @@ impl ReceivePool {
     }
 }
 
-/// A request body that holds its receive slot until it ends.
+/// A request body that holds its receive slot, once it has one, until it
+/// ends.
 struct ReceiveBoundBody {
     inner: Body,
     state: ReceiveState,
@@ -795,14 +845,15 @@ enum ReceiveState {
 }
 
 struct Receiving {
-    slot: ReceiveSlot,
+    slot: SlotClaim,
     deadline_at: Instant,
     /// Lazily allocated only if `inner.poll_frame` returns `Poll::Pending`,
     /// avoiding a timer allocation and wheel registration for unary requests
     /// whose body is already buffered.
     deadline: Option<Pin<Box<Sleep>>>,
-    /// Lazily allocated only if `inner.poll_frame` returns `Poll::Pending`;
-    /// ready polls check [`ReceiveSlot::is_evicted`] directly.
+    /// Lazily allocated only if `inner.poll_frame` returns `Poll::Pending`
+    /// while the request holds a slot; ready polls check
+    /// [`ReceiveSlot::is_evicted`] directly.
     evicted: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
     /// Completes once the HTTP/2 stream or HTTP/1.1 connection that carries a
     /// client stream is reset. A handler that keeps polling the request, such
@@ -812,9 +863,32 @@ struct Receiving {
     boundaries: MessageBoundaries,
 }
 
+/// Whether a request holds its receive slot yet.
+enum SlotClaim {
+    Held(ReceiveSlot),
+    /// A unary or server-streaming request that has not yet declared a
+    /// message that needs a slot.
+    Deferred(DeferredClaim),
+}
+
+struct DeferredClaim {
+    slots: Arc<ReceiveSlots>,
+    client: Option<ClientFairnessKey>,
+    slot_free_message_bytes: usize,
+}
+
+impl SlotClaim {
+    const fn held(&self) -> Option<&ReceiveSlot> {
+        match self {
+            Self::Held(slot) => Some(slot),
+            Self::Deferred(_) => None,
+        }
+    }
+}
+
 impl Receiving {
     fn new(
-        slot: ReceiveSlot,
+        slot: SlotClaim,
         receive_timeout: Duration,
         transport_reset: Option<TransportReset>,
     ) -> Self {
@@ -825,6 +899,25 @@ impl Receiving {
             evicted: None,
             transport_reset: transport_reset.map(|reset| reset.wait_for_reset()),
             boundaries: MessageBoundaries::default(),
+        }
+    }
+
+    /// Claims a request-pool slot once the body has declared a message larger
+    /// than the slot-free allowance. Returns `false` when the pool refuses
+    /// the request.
+    fn claim_when_declared(&mut self) -> bool {
+        let SlotClaim::Deferred(deferred) = &self.slot else {
+            return true;
+        };
+        if self.boundaries.largest_declared_length() <= deferred.slot_free_message_bytes {
+            return true;
+        }
+        match admit(&deferred.slots, ReceivePool::Request, deferred.client) {
+            Some(slot) => {
+                self.slot = SlotClaim::Held(slot);
+                true
+            }
+            None => false,
         }
     }
 }
@@ -853,7 +946,7 @@ impl http_body::Body for ReceiveBoundBody {
             ReceiveState::Received => return Pin::new(&mut this.inner).poll_frame(cx),
             ReceiveState::Cancelled => return Poll::Ready(None),
         };
-        if receiving.slot.is_evicted() {
+        if receiving.slot.held().is_some_and(ReceiveSlot::is_evicted) {
             this.state = ReceiveState::Cancelled;
             return Poll::Ready(Some(Err(this.report(too_many_requests()))));
         }
@@ -867,13 +960,16 @@ impl http_body::Body for ReceiveBoundBody {
         }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
+                let completed = frame
+                    .data_ref()
+                    .map_or(0, |chunk| receiving.boundaries.completed_messages(chunk));
+                if !receiving.claim_when_declared() {
+                    this.state = ReceiveState::Cancelled;
+                    return Poll::Ready(Some(Err(this.report(too_many_requests()))));
+                }
                 if this.inner.is_end_stream() {
                     this.state = ReceiveState::Received;
-                } else if this.pool == ReceivePool::ClientStream
-                    && frame
-                        .data_ref()
-                        .is_some_and(|chunk| receiving.boundaries.completed_messages(chunk) > 0)
-                {
+                } else if this.pool == ReceivePool::ClientStream && completed > 0 {
                     let next_deadline = Instant::now() + this.receive_timeout;
                     receiving.deadline_at = next_deadline;
                     if let Some(deadline) = &mut receiving.deadline {
@@ -887,12 +983,14 @@ impl http_body::Body for ReceiveBoundBody {
                 Poll::Ready(ended_or_failed)
             }
             Poll::Pending => {
-                let evicted = receiving
-                    .evicted
-                    .get_or_insert_with(|| Box::pin(receiving.slot.evicted()));
-                if evicted.as_mut().poll(cx).is_ready() {
-                    this.state = ReceiveState::Cancelled;
-                    return Poll::Ready(Some(Err(this.report(too_many_requests()))));
+                if let Some(slot) = receiving.slot.held() {
+                    let evicted = receiving
+                        .evicted
+                        .get_or_insert_with(|| Box::pin(slot.evicted()));
+                    if evicted.as_mut().poll(cx).is_ready() {
+                        this.state = ReceiveState::Cancelled;
+                        return Poll::Ready(Some(Err(this.report(too_many_requests()))));
+                    }
                 }
                 let deadline = receiving.deadline.get_or_insert_with(|| {
                     Box::pin(tokio::time::sleep_until(receiving.deadline_at))
