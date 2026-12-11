@@ -63,9 +63,9 @@ Each runtime therefore watches its tasks next to its gRPC server. When one exits
 
 | Runtime | Watched tasks |
 | --- | --- |
-| `zinder-query` | Serving-pair publisher, node-readiness probe, ingest-control readiness probe, and operational endpoint |
-| `zinder-compat-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
-| `zinder-compat-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
+| `zinder-query` | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, and operational endpoint |
+| `zinder-compat-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
+| `zinder-compat-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
 | `zinder-explorer` | Materialized-view catch-up when a view store is open, upstream-observation probe when a node is configured, and operational endpoint when enabled |
 
 The light-wallet probe can report a failed dependency while the publisher continues serving local data. See [During a node outage](../reference/readiness.md#during-a-node-outage).
@@ -98,7 +98,7 @@ and any additional authentication.
 
 Zinder refuses plaintext binds to `0.0.0.0`, `::`, or a public address unless you set `security.allow_public_bind = true`. Loopback, private addresses, and public gRPC listeners configured with built-in TLS are exempt. A public plaintext bind logs a warning and relies on protection from your proxy and network.
 
-Zinder's request receive pools, listed in [Configuration](../reference/configuration.md#listener-and-request-limits), each allow 32 requests across the process. The HTTP/2 concurrent-stream cap applies per connection. Configure proxy connection and request rate limits using [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits), with shared Tor, NAT, and onion source addresses in mind.
+Zinder's request receive pools, listed in [Configuration](../reference/configuration.md#listener-and-request-limits), each allow 32 requests across the process. Unary and server-streaming requests whose message is 16 KiB or smaller take no slot while a 32 MiB process-wide decode budget covers them. The HTTP/2 concurrent-stream cap applies per connection. Configure proxy connection and request rate limits using [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits), with shared Tor, NAT, and onion source addresses in mind.
 
 Bearer tokens are read from files. Configuration output, such as `--print-config`, shows redaction markers in place of secrets, and errors name only the field or the path. A TOML syntax error names the line and column, never the line's text. Log events that carry a node URL replace its user information, query, and fragment with `[REDACTED]`.
 

@@ -1,7 +1,14 @@
 //! Slots shared by several kinds of forwarded read, each with a reserved
 //! floor, a cap, and its own first-in, first-out queue of waiting requests.
 
-use std::{collections::VecDeque, sync::Arc, time::Instant as StdInstant};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant as StdInstant,
+};
 
 use parking_lot::Mutex;
 use tokio::{sync::oneshot, time::Instant};
@@ -30,6 +37,27 @@ pub(super) struct ClassShare {
 /// slot to the kinds in turn.
 pub(super) struct SlotPool {
     state: Mutex<PoolState>,
+    /// Refusals of each kind not yet reported in a warning, kept outside
+    /// `state` so counting and reporting never take the admission lock.
+    pending_refusals: Box<[PendingRefusals]>,
+}
+
+/// Refusals of one kind since they were last taken for a warning.
+#[derive(Default)]
+struct PendingRefusals {
+    waiters_full: AtomicU64,
+    wait_timeout: AtomicU64,
+}
+
+impl PendingRefusals {
+    /// The counter of `reason`, or `None` for a refusal the pool never makes.
+    const fn of(&self, reason: RefusalReason) -> Option<&AtomicU64> {
+        match reason {
+            RefusalReason::WaitersFull => Some(&self.waiters_full),
+            RefusalReason::WaitTimeout => Some(&self.wait_timeout),
+            RefusalReason::NodeRateLimited => None,
+        }
+    }
 }
 
 struct PoolState {
@@ -169,6 +197,7 @@ impl SlotPool {
             }
         }
         Arc::new(Self {
+            pending_refusals: classes.iter().map(|_| PendingRefusals::default()).collect(),
             state: Mutex::new(PoolState {
                 classes,
                 elastic_free: elastic,
@@ -205,7 +234,7 @@ impl SlotPool {
                 return Ok(slot);
             }
             Entry::Refused(reason) => {
-                record_refusal(label, reason, started_at);
+                self.record_refusal(class, label, reason, started_at);
                 return Err(reason);
             }
             Entry::Queued(id, receiver) => QueuedRequest {
@@ -251,6 +280,38 @@ impl SlotPool {
         class_state.record_gauges();
         drop(state);
         Entry::Queued(id, receiver)
+    }
+
+    fn record_refusal(
+        &self,
+        class: usize,
+        label: &'static str,
+        reason: RefusalReason,
+        started_at: StdInstant,
+    ) {
+        record_wait(label, "refused", started_at);
+        metrics::counter!(REFUSALS_COUNTER, "kind" => label, "reason" => reason.label())
+            .increment(1);
+        if let Some(pending) = self
+            .pending_refusals
+            .get(class)
+            .and_then(|pending| pending.of(reason))
+        {
+            pending.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the refusals of `class` for each reason since they were last
+    /// taken, and starts counting again from zero.
+    pub(super) fn take_refusals(&self, class: usize) -> [(RefusalReason, u64); 2] {
+        [RefusalReason::WaitersFull, RefusalReason::WaitTimeout].map(|reason| {
+            let taken = self
+                .pending_refusals
+                .get(class)
+                .and_then(|pending| pending.of(reason))
+                .map_or(0, |pending| pending.swap(0, Ordering::Relaxed));
+            (reason, taken)
+        })
     }
 
     fn leave(&self, class: usize, id: u64) {
@@ -305,7 +366,12 @@ impl QueuedRequest {
             record_wait(self.label, "admitted", self.started_at);
             return Ok(slot);
         }
-        record_refusal(self.label, RefusalReason::WaitTimeout, self.started_at);
+        self.pool.record_refusal(
+            self.class,
+            self.label,
+            RefusalReason::WaitTimeout,
+            self.started_at,
+        );
         Err(RefusalReason::WaitTimeout)
     }
 }
@@ -357,9 +423,4 @@ impl Drop for PoolSlot {
 fn record_wait(label: &'static str, outcome: &'static str, started_at: StdInstant) {
     metrics::histogram!(WAIT_HISTOGRAM, "kind" => label, "outcome" => outcome)
         .record(started_at.elapsed());
-}
-
-fn record_refusal(label: &'static str, reason: RefusalReason, started_at: StdInstant) {
-    record_wait(label, "refused", started_at);
-    metrics::counter!(REFUSALS_COUNTER, "kind" => label, "reason" => reason.label()).increment(1);
 }

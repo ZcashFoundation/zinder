@@ -17,7 +17,8 @@
 //! derives every pool's root, which takes milliseconds in a debug build.
 //!
 //! A height outside retained history is not found, while a retained height
-//! whose seed checkpoint is missing is store damage.
+//! whose seed checkpoint is missing is store damage. A read pinned to an
+//! epoch keeps answering that epoch's block and tree state after a reorg.
 
 use std::sync::Arc;
 
@@ -33,9 +34,9 @@ use zinder_core::{
 use zinder_proto::capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2;
 use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
 use zinder_query::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
+    AdmittedIngestControl, EpochPinRetention, OrderedBroadcaster, RocksDbCanonicalReader,
+    RocksDbWalletReader, WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 use zinder_source::{NodeCapabilities, NodeCapability};
 use zinder_testkit::{
@@ -159,6 +160,75 @@ async fn tree_state_after_a_live_replacement_serves_the_replacement_chain() -> e
         served.assert_tree_state(checkpoint).await?;
     }
     assert_eq!(served.node_calls(), 0);
+    served.shutdown().await
+}
+
+/// Reads pinned to one epoch keep answering its snapshot through a reorg.
+///
+/// The client pins the epoch of its first response and reads the header,
+/// compact block, and tree state at a height that a reorg then replaces.
+/// Unpinned reads move to the replacement chain, and a released or unknown
+/// pin fails with `CHAIN_EPOCH_PIN_UNAVAILABLE` instead of answering from
+/// another chain.
+#[tokio::test]
+async fn a_pinned_epoch_keeps_one_snapshot_through_a_reorg_until_its_pin_is_released()
+-> eyre::Result<()> {
+    let activations = three_pool_activations()?;
+    let probed_height = BlockHeight::new(6);
+    let base = ChainFixture::new(Network::ZcashRegtest).extend_blocks(8);
+    let original = with_note_commitments(&base, &activations)?;
+    let replacement =
+        with_note_commitments(&base.fork_at(probed_height)?.extend_blocks(3), &activations)?;
+    let original_trees = commitment_tree_checkpoints(&original, &activations, &[probed_height])?;
+    let replacement_trees =
+        commitment_tree_checkpoints(&replacement, &activations, &[probed_height])?;
+    let (original_tree, replacement_tree) =
+        original_trees
+            .first()
+            .zip(replacement_trees.first())
+            .ok_or_else(|| eyre!("both chains must have a tree state at the probed height"))?;
+    assert_ne!(original_tree.block_id.hash, replacement_tree.block_id.hash);
+    assert_ne!(original_tree.frontiers, replacement_tree.frontiers);
+
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&original).with_settled_tip(BlockHeight::new(4)),
+        &activations,
+    )?;
+    let mut original_store = writer.serving_store_fixture()?;
+    let original_pair = crate::common::serving_pair_slot(&mut original_store)?.capture();
+    writer.replace_live_blocks(&replacement, probed_height)?;
+    let mut replacement_store = writer.serving_store_fixture()?;
+    let replacement_pair = crate::common::serving_pair_slot(&mut replacement_store)?.capture();
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(original_pair, EpochPinRetention::default());
+    let served = NodelessQuery::over_slot(slot, original_store).await?;
+
+    let first = served.tree_state(probed_height, None).await?;
+    let pinned_epoch_id = epoch_id_of(first.chain_view.as_ref())?;
+    let before_reorg = served
+        .pinned_snapshot(probed_height, pinned_epoch_id)
+        .await?;
+    before_reorg.assert_consistent_with(original_tree, pinned_epoch_id)?;
+
+    updater.publish(replacement_pair)?;
+    let unpinned = served.tree_state(probed_height, None).await?;
+    assert_ne!(epoch_id_of(unpinned.chain_view.as_ref())?, pinned_epoch_id);
+    assert_tree_state_response(&unpinned, replacement_tree)?;
+    let after_reorg = served
+        .pinned_snapshot(probed_height, pinned_epoch_id)
+        .await?;
+    assert_eq!(after_reorg, before_reorg, "a retained pin must not move");
+
+    assert_eq!(updater.evict_retained().len(), 1);
+    for unavailable_epoch_id in [pinned_epoch_id, u64::MAX] {
+        let status = served
+            .tree_state(probed_height, Some(unavailable_epoch_id))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("an unretained pin must be refused"))?;
+        assert_pin_unavailable(&status, unavailable_epoch_id)?;
+    }
+    drop(replacement_store);
     served.shutdown().await
 }
 
@@ -372,49 +442,66 @@ impl NodelessQuery {
 
     async fn assert_tree_state(&self, expected: &CommitmentTreeCheckpoint) -> eyre::Result<()> {
         let height = expected.block_id.height;
-        let response = WalletQueryService::tree_state_at_height(
-            &self.adapter,
-            Request::new(wallet::TreeStateAtHeightRequest {
-                height: height.value(),
-                at_epoch_id: None,
-            }),
-        )
-        .await
-        .map_err(|status| eyre!("height {} was refused: {status:?}", height.value()))?
-        .into_inner();
-        let payload: Value = serde_json::from_slice(&response.payload_bytes)?;
-        assert_eq!(response.height, height.value());
-        assert_eq!(
-            response.block_hash,
-            encode_rpc_block_hash_hex(expected.block_id.hash),
-            "block hash at height {}",
-            height.value()
-        );
-        assert_eq!(
-            response.block_time_seconds,
-            Some(expected.block_time_seconds),
-            "block time at height {}",
-            height.value()
-        );
-        assert_eq!(
-            payload,
-            expected_payload(expected),
-            "tree state at height {}",
-            height.value()
-        );
-        Ok(())
+        let response = self
+            .tree_state(height, None)
+            .await
+            .map_err(|status| eyre!("height {} was refused: {status:?}", height.value()))?;
+        assert_tree_state_response(&response, expected)
     }
 
-    async fn tree_state_status(&self, height: BlockHeight) -> eyre::Result<Option<tonic::Status>> {
+    async fn tree_state(
+        &self,
+        height: BlockHeight,
+        at_epoch_id: Option<u64>,
+    ) -> Result<wallet::TreeStateResponse, tonic::Status> {
         Ok(WalletQueryService::tree_state_at_height(
             &self.adapter,
             Request::new(wallet::TreeStateAtHeightRequest {
                 height: height.value(),
-                at_epoch_id: None,
+                at_epoch_id,
             }),
         )
-        .await
-        .err())
+        .await?
+        .into_inner())
+    }
+
+    /// Reads the header, compact block, and tree state at `height`, each
+    /// pinned to `chain_epoch_id`.
+    async fn pinned_snapshot(
+        &self,
+        height: BlockHeight,
+        chain_epoch_id: u64,
+    ) -> eyre::Result<PinnedSnapshot> {
+        let header = WalletQueryService::block_header_by_selector(
+            &self.adapter,
+            Request::new(wallet::BlockSelectorRequest {
+                selector: Some(wallet::BlockSelector {
+                    selector: Some(wallet::block_selector::Selector::Height(height.value())),
+                }),
+                at_epoch_id: Some(chain_epoch_id),
+            }),
+        )
+        .await?
+        .into_inner();
+        let compact_block = WalletQueryService::compact_block(
+            &self.adapter,
+            Request::new(wallet::CompactBlockRequest {
+                height: height.value(),
+                at_epoch_id: Some(chain_epoch_id),
+            }),
+        )
+        .await?
+        .into_inner();
+        let tree_state = self.tree_state(height, Some(chain_epoch_id)).await?;
+        Ok(PinnedSnapshot {
+            header,
+            compact_block,
+            tree_state,
+        })
+    }
+
+    async fn tree_state_status(&self, height: BlockHeight) -> eyre::Result<Option<tonic::Status>> {
+        Ok(self.tree_state(height, None).await.err())
     }
 
     fn node_calls(&self) -> usize {
@@ -425,6 +512,95 @@ impl NodelessQuery {
         self.ingest_control_fixture.shutdown().await?;
         Ok(())
     }
+}
+
+/// Native reads at one height, each pinned to the same chain epoch.
+#[derive(Debug, PartialEq)]
+struct PinnedSnapshot {
+    header: wallet::BlockHeaderResponse,
+    compact_block: wallet::CompactBlockResponse,
+    tree_state: wallet::TreeStateResponse,
+}
+
+impl PinnedSnapshot {
+    /// Checks that every read answers from `chain_epoch_id` and names the
+    /// block whose tree state is `expected`.
+    fn assert_consistent_with(
+        &self,
+        expected: &CommitmentTreeCheckpoint,
+        chain_epoch_id: u64,
+    ) -> eyre::Result<()> {
+        for chain_view in [
+            self.header.chain_view.as_ref(),
+            self.compact_block.chain_view.as_ref(),
+            self.tree_state.chain_view.as_ref(),
+        ] {
+            assert_eq!(epoch_id_of(chain_view)?, chain_epoch_id);
+        }
+        let expected_hash = encode_rpc_block_hash_hex(expected.block_id.hash);
+        let header_block = self
+            .header
+            .block_header
+            .as_ref()
+            .and_then(|header| header.block_id.as_ref())
+            .ok_or_else(|| eyre!("the header response omitted its block identity"))?;
+        let compact_block = self
+            .compact_block
+            .compact_block
+            .as_ref()
+            .ok_or_else(|| eyre!("the compact-block response omitted its block"))?;
+        assert_eq!(header_block.height, expected.block_id.height.value());
+        assert_eq!(header_block.block_hash, expected_hash);
+        assert_eq!(compact_block.height, expected.block_id.height.value());
+        assert_eq!(compact_block.block_hash, expected_hash);
+        assert_tree_state_response(&self.tree_state, expected)
+    }
+}
+
+fn assert_tree_state_response(
+    response: &wallet::TreeStateResponse,
+    expected: &CommitmentTreeCheckpoint,
+) -> eyre::Result<()> {
+    let height = expected.block_id.height.value();
+    let payload: Value = serde_json::from_slice(&response.payload_bytes)?;
+    assert_eq!(response.height, height);
+    assert_eq!(
+        response.block_hash,
+        encode_rpc_block_hash_hex(expected.block_id.hash),
+        "block hash at height {height}"
+    );
+    assert_eq!(
+        response.block_time_seconds,
+        Some(expected.block_time_seconds),
+        "block time at height {height}"
+    );
+    assert_eq!(
+        payload,
+        expected_payload(expected),
+        "tree state at height {height}"
+    );
+    Ok(())
+}
+
+fn epoch_id_of(chain_view: Option<&wallet::ChainView>) -> eyre::Result<u64> {
+    chain_view
+        .and_then(|chain_view| chain_view.chain_epoch.as_ref())
+        .map(|chain_epoch| chain_epoch.chain_epoch_id)
+        .ok_or_else(|| eyre!("the response omitted its chain epoch"))
+}
+
+/// Checks the status a pinned read gets when no retained epoch answers its
+/// pin.
+fn assert_pin_unavailable(status: &tonic::Status, chain_epoch_id: u64) -> eyre::Result<()> {
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(reason(status), "CHAIN_EPOCH_PIN_UNAVAILABLE");
+    let violation = status
+        .get_details_precondition_failure()
+        .and_then(|failure| failure.violations.into_iter().next())
+        .ok_or_else(|| eyre!("the status carries no precondition violation"))?;
+    assert_eq!(violation.r#type, "CHAIN_EPOCH_PIN_UNAVAILABLE");
+    assert_eq!(violation.subject, format!("chain_epoch:{chain_epoch_id}"));
+    Ok(())
 }
 
 fn expected_payload(checkpoint: &CommitmentTreeCheckpoint) -> Value {

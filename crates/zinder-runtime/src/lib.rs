@@ -146,7 +146,8 @@ pub use ops_healthcheck::{
 pub use process::ProcessMemory;
 pub use public_grpc_server::{
     ClientAddressSource, DEFAULT_GRPC_RECEIVE_SLOTS, DEFAULT_GRPC_RECEIVE_TIMEOUT,
-    DEFAULT_GRPC_SEND_STALL_TIMEOUT, GrpcCallTermination, GrpcCallTerminationFuture,
+    DEFAULT_GRPC_SEND_STALL_TIMEOUT, DEFAULT_GRPC_SLOT_FREE_BUDGET_BYTES,
+    DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES, GrpcCallTermination, GrpcCallTerminationFuture,
     GrpcCallTerminationLayer, GrpcDeadline, GrpcProxyProtocol, GrpcRangeAdmission,
     GrpcReceiveLimit, GrpcReceiveLimitLayer, GrpcReceiveLimits, GrpcRequestDeadline, GrpcSendStall,
     GrpcSendStallLayer, HTTP2_MAX_LOCAL_ERROR_RESETS, MAX_CONCURRENT_STREAMS_PER_CONNECTION,
