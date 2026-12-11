@@ -31,7 +31,14 @@ test is `#[ignore]`d for the same reason.
 
 The T4 parity tier checks the request and error shapes that consumers depend
 on: lightwalletd clients, Zallet, lightwalletd operators, and explorers. Real
-wallets are checked as [External wallets](#external-wallets) describes. Live
+wallets are checked as [External wallets](#external-wallets) describes.
+The Zallet `ChainView` suite (`tests/parity/zallet_chain_view/`) serves a
+Regtest chain across Ironwood activation and a reorg from the wallet
+composition with full blocks. It checks every read Zallet's backend makes on a
+pinned view, that each pinned read fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`
+once its epoch is retired, and that a fork-point locate costs one round trip
+per locator entry it tests. Run it with `--no-capture` to see the locate
+timings at the injected 0, 50, and 150 ms round trips. Live
 parity against a reference lightwalletd is a T3 test, described in
 [Parity against a reference lightwalletd](#parity-against-a-reference-lightwalletd).
 
