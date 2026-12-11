@@ -115,7 +115,7 @@ The table shows the disk Zinder v0.37.0 used to build its RocksDB stores from an
 | `light-wallet` | 34.32 GB | 34.27 GB | 32.49 GB |
 | `wallet` | 88.29 GB | 91.93 GB | 52.98 GB |
 
-The finished `wallet` stores are the 32.49 GB canonical store and the 20.49 GB wallet store. If you put the wallet store on its own volume, give that volume about 59 GB for the first build: the wallet store and its temporary files used about 59 GB at the peak.
+The finished `wallet` stores are the 32.49 GB canonical store and the 20.49 GB wallet store. The wallet store and its temporary files used an estimated 59 GB at the peak: the highest measured peak minus the finished canonical store. If you put the wallet store on its own volume, reserve at least **78 GB** free on it, which adds the same margin as the reservations below.
 
 Plan the volume as follows:
 
