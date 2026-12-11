@@ -1,7 +1,0 @@
-kind: fixed
-body: 'The Cipherscan adapter now answers a client that closes the realtime WebSocket with the client''s close code and reason before it ends the connection, so browsers and Node clients see a normal close instead of code 1006.'
-time: 2026-12-02T01:38:32Z
-custom:
-    Bump: patch
-    PR: "954"
-    Upgrade: compatible
