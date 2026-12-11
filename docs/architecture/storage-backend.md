@@ -224,6 +224,21 @@ linkage across pinned segments (boundary block checks and, when both
 which reads and decodes every `ZSTSUP01` chunk to cross-check raw-block
 digests).
 
+The canonical primary records each admission that succeeds in
+`segments-verification-record.json` in the store root: per stride, the
+SHA-256 of its pinned index entry and the device, inode, length, and
+modification time of each of its files. When the primary reopens, a stride
+whose pinned entry and files all still match skips the full-payload scans and
+the `ZSTSUP01`/`ZSBLKB01` range cross-check; every other check above still
+runs for it. Any rewrite, replacement, or truncation of a file, or a changed
+pin, streams the stride again and a mismatch still refuses the store. Each
+reopen also streams the 1/32 of recorded strides verified the most admissions
+ago, so every unchanged file is streamed again within 32 reopens. A missing,
+unreadable, or foreign record streams everything. Reads never rely on the
+record: without kernel `fs-verity` every settled read verifies the payload it
+returns against the authenticated index. Cold checkpoint admission and cold
+certification ignore the record and always stream.
+
 ### Canonical read path
 
 Construction and every transition verify each block's compact block and

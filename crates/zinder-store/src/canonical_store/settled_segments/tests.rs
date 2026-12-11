@@ -3855,3 +3855,166 @@ fn bulk_sealer_propagates_earliest_stride_error_deterministically() -> TestResul
     );
     Ok(())
 }
+
+#[cfg(unix)]
+const RECORD_TEST_DATABASE: &[u8] = b"record-test-database";
+
+#[cfg(unix)]
+fn all_modules() -> SettledSegmentModules {
+    SettledSegmentModules {
+        supplement: true,
+        raw_bodies: true,
+    }
+}
+
+#[cfg(unix)]
+fn admit_primary_segments(
+    root: &Path,
+    entries: &[SettledSegmentIndexEntry],
+) -> Result<super::verification_record::PrimarySegmentAdmission, SettledSegmentsError> {
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root, entries)?;
+    super::verification_record::verify_primary_segments_into_cache(
+        root,
+        RECORD_TEST_DATABASE,
+        entries,
+        &cache,
+    )
+}
+
+#[cfg(unix)]
+/// Flips one payload byte of the second block in `entry`'s shielded file in
+/// place, away from the boundary blocks admission always reads, and returns
+/// the file's modification time before the write.
+fn flip_interior_shielded_payload_byte(
+    root: &Path,
+    entry: &SettledSegmentIndexEntry,
+) -> Result<std::time::SystemTime, Box<dyn std::error::Error>> {
+    use std::{
+        io::{Seek as _, SeekFrom, Write as _},
+        os::unix::fs::FileExt as _,
+    };
+
+    let path = SettledSegmentFilePaths::for_entry(root, entry)?.shielded;
+    let reader = SettledShieldedSegmentReader::open_file(
+        fs::File::open(&path)?,
+        &entry.shielded_identity,
+        SettledShieldedSegmentOpenOptions::default(),
+    )?;
+    let (rel_offset, _frame_len) = reader.index().row_frame_span(1)?;
+    // Past the 5-byte gRPC frame prefix, inside the block's payload.
+    let offset = reader.index().slab_offset() + u64::from(rel_offset) + 6;
+    drop(reader);
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    let modified = file.metadata()?.modified()?;
+    let mut byte = [0_u8; 1];
+    file.read_exact_at(&mut byte, offset)?;
+    byte[0] ^= 0x01;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&byte)?;
+    file.sync_all()?;
+    Ok(modified)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reopen_skips_the_payload_stream_of_strides_unchanged_since_a_recorded_verification()
+-> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    assert_eq!(entries.len(), 3);
+
+    let first = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!((first.strides, first.streamed, first.rolling), (3, 3, 0));
+    assert!(
+        root.path()
+            .join(super::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME)
+            .is_file()
+    );
+
+    // Only the rolling share, one stride of three, streams again.
+    let second = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!((second.strides, second.streamed, second.rolling), (3, 1, 1));
+
+    // A record written for another database vouches for nothing.
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let other = super::verification_record::verify_primary_segments_into_cache(
+        root.path(),
+        b"another-database",
+        &entries,
+        &cache,
+    )?;
+    assert_eq!(other.streamed, 3);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_segment_rewritten_after_a_recorded_verification_is_streamed_and_refused_on_reopen()
+-> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    admit_primary_segments(root.path(), &entries)?;
+
+    // Leave the coarse filesystem clock time to move past the last write.
+    thread::sleep(Duration::from_millis(50));
+    let victim = &entries[2];
+    flip_interior_shielded_payload_byte(root.path(), victim)?;
+
+    let refused = admit_primary_segments(root.path(), &entries);
+    assert!(
+        matches!(refused, Err(SettledSegmentsError::Shielded(_))),
+        "rewritten segment was admitted: {refused:?}"
+    );
+    // The refusal leaves the record unchanged, so every reopen refuses.
+    assert!(admit_primary_segments(root.path(), &entries).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn damage_that_keeps_the_file_stamp_fails_its_reads_and_the_rolling_reverification() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    // Admission 1 streams everything and admission 2 rolls stride 0.
+    admit_primary_segments(root.path(), &entries)?;
+    admit_primary_segments(root.path(), &entries)?;
+
+    // Damage that leaves the length, inode, and modification time alone, as
+    // media corruption would.
+    let victim = &entries[2];
+    let modified = flip_interior_shielded_payload_byte(root.path(), victim)?;
+    let path = SettledSegmentFilePaths::for_entry(root.path(), victim)?.shielded;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+
+    // Admission 3 rolls stride 1 and skips the damaged stride's payloads, so
+    // it admits the store, but a read of the damaged block fails.
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let third = super::verification_record::verify_primary_segments_into_cache(
+        root.path(),
+        RECORD_TEST_DATABASE,
+        &entries,
+        &cache,
+    )?;
+    assert_eq!((third.streamed, third.rolling), (1, 1));
+    let damaged_height = BlockHeight::new(victim.start_height.value() + 1);
+    let read = cache.get_or_open_shielded(victim)?.read_default_range(
+        BlockHeightRange::inclusive(damaged_height, damaged_height),
+        HeightOrder::Ascending,
+    );
+    assert!(
+        matches!(read, Err(SettledShieldedSegmentError::PayloadIntegrity(_))),
+        "damaged block was served: {read:?}"
+    );
+
+    // Admission 4 rolls the damaged stride and refuses the store.
+    let refused = admit_primary_segments(root.path(), &entries);
+    assert!(
+        matches!(refused, Err(SettledSegmentsError::Shielded(_))),
+        "damaged segment was admitted: {refused:?}"
+    );
+    Ok(())
+}

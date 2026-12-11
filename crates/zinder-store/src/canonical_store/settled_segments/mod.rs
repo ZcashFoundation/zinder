@@ -10,6 +10,7 @@ pub(crate) mod snapshot;
 pub(crate) mod store_access;
 #[cfg(test)]
 mod tests;
+pub(crate) mod verification_record;
 
 pub use sealer::DEFAULT_SETTLED_SEGMENT_BLOCKS;
 

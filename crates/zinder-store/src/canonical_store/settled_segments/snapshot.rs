@@ -39,6 +39,7 @@ use super::{
         read_segments_manifest, segment_file_path, validate_contiguous_index_entries,
         write_segments_manifest_atomic_in_dir,
     },
+    verification_record::{SegmentScanPlan, StrideFileStamps, StrideVerification},
 };
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -120,7 +121,14 @@ pub(crate) fn verify_pinned_segments(
     entries: &[SettledSegmentIndexEntry],
     require_fs_verity: bool,
 ) -> Result<(), SettledSegmentsError> {
-    verify_pinned_segments_internal(store_root, entries, require_fs_verity, None)
+    verify_pinned_segments_internal(
+        store_root,
+        entries,
+        require_fs_verity,
+        None,
+        &SegmentScanPlan::scan_all(),
+    )
+    .map(drop)
 }
 
 /// Opens, authenticates, and populates `cache` with every verified reader opened
@@ -131,7 +139,31 @@ pub(crate) fn verify_pinned_segments_into_cache(
     require_fs_verity: bool,
     cache: &SettledSegmentReaderCache,
 ) -> Result<(), SettledSegmentsError> {
-    verify_pinned_segments_internal(store_root, entries, require_fs_verity, Some(cache))
+    verify_pinned_segments_internal(
+        store_root,
+        entries,
+        require_fs_verity,
+        Some(cache),
+        &SegmentScanPlan::scan_all(),
+    )
+    .map(drop)
+}
+
+/// Like [`verify_pinned_segments_into_cache`], but streams the payloads of
+/// only the strides `plan` selects, and reports how it verified each entry,
+/// in entry order.
+///
+/// Every other check runs for every stride: header, index, and pin
+/// authentication, block hashes, boundary blocks, and stride and module
+/// linkage.
+pub(crate) fn verify_pinned_segments_into_cache_with_plan(
+    store_root: &Path,
+    entries: &[SettledSegmentIndexEntry],
+    require_fs_verity: bool,
+    cache: &SettledSegmentReaderCache,
+    plan: &SegmentScanPlan,
+) -> Result<Vec<StrideVerification>, SettledSegmentsError> {
+    verify_pinned_segments_internal(store_root, entries, require_fs_verity, Some(cache), plan)
 }
 
 fn verify_pinned_segments_internal(
@@ -139,11 +171,12 @@ fn verify_pinned_segments_internal(
     entries: &[SettledSegmentIndexEntry],
     require_fs_verity: bool,
     cache: Option<&SettledSegmentReaderCache>,
-) -> Result<(), SettledSegmentsError> {
+    plan: &SegmentScanPlan,
+) -> Result<Vec<StrideVerification>, SettledSegmentsError> {
     validate_contiguous_index_entries(entries)?;
     let root_dir = VerifiedDir::open_existing(store_root, &[])?;
     if entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let segments_dir = root_dir.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
     let dirs = open_verification_dirs(&segments_dir, entries)?;
@@ -151,27 +184,46 @@ fn verify_pinned_segments_internal(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(entries.len())
         .min(MAX_VERIFY_WORKERS);
+    let checks = EntryChecks {
+        require_fs_verity,
+        cache,
+        plan,
+    };
     if worker_count <= 1 {
         let mut expected_prev_hash: Option<BlockHash> = None;
+        let mut outcomes = Vec::with_capacity(entries.len());
         for entry in entries {
-            verify_single_entry_files(&dirs, entry, expected_prev_hash, require_fs_verity, cache)?;
+            outcomes.push(verify_single_entry_files(
+                &dirs,
+                entry,
+                expected_prev_hash,
+                checks,
+            )?);
             expected_prev_hash = Some(entry.end_block.hash);
         }
-        return Ok(());
+        return Ok(outcomes);
     }
-    verify_entries_parallel(&dirs, entries, require_fs_verity, worker_count, cache)
+    verify_entries_parallel(&dirs, entries, worker_count, checks)
+}
+
+/// Checks every entry of one admission shares.
+#[derive(Clone, Copy)]
+struct EntryChecks<'a> {
+    require_fs_verity: bool,
+    cache: Option<&'a SettledSegmentReaderCache>,
+    plan: &'a SegmentScanPlan,
 }
 
 fn verify_entries_parallel(
     dirs: &VerificationDirs,
     entries: &[SettledSegmentIndexEntry],
-    require_fs_verity: bool,
     worker_count: usize,
-    cache: Option<&SettledSegmentReaderCache>,
-) -> Result<(), SettledSegmentsError> {
+    checks: EntryChecks<'_>,
+) -> Result<Vec<StrideVerification>, SettledSegmentsError> {
     let next_idx = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let earliest_error: Mutex<Option<(usize, SettledSegmentsError)>> = Mutex::new(None);
+    let outcomes: Mutex<Vec<Option<StrideVerification>>> = Mutex::new(vec![None; entries.len()]);
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -183,16 +235,13 @@ fn verify_entries_parallel(
                     };
                     let expected_prev_hash =
                         idx.checked_sub(1).map(|prev| entries[prev].end_block.hash);
-                    if let Err(err) = verify_single_entry_files(
-                        dirs,
-                        entry,
-                        expected_prev_hash,
-                        require_fs_verity,
-                        cache,
-                    ) {
-                        failed.store(true, Ordering::Release);
-                        record_earliest_error(&earliest_error, idx, err);
-                        break;
+                    match verify_single_entry_files(dirs, entry, expected_prev_hash, checks) {
+                        Ok(outcome) => outcomes.lock()[idx] = Some(outcome),
+                        Err(err) => {
+                            failed.store(true, Ordering::Release);
+                            record_earliest_error(&earliest_error, idx, err);
+                            break;
+                        }
                     }
                 }
             });
@@ -202,7 +251,15 @@ fn verify_entries_parallel(
     if let Some((_, err)) = earliest_error.into_inner() {
         return Err(err);
     }
-    Ok(())
+    outcomes
+        .into_inner()
+        .into_iter()
+        .map(|outcome| {
+            outcome.ok_or_else(|| {
+                SettledSegmentsError::Integrity("a settled segment was not verified".to_owned())
+            })
+        })
+        .collect()
 }
 
 fn record_earliest_error(
@@ -635,19 +692,29 @@ struct ShieldedEntryContext<'a> {
     last_shielded: Option<&'a AuthenticatedShieldedBoundary>,
     require_fs_verity: bool,
     constrained: bool,
+    /// Whether this admission streams the stride's payloads and cross-checks
+    /// every supplement chunk against the raw blocks.
+    scan_payloads: bool,
 }
 
 fn verify_single_entry_files(
     dirs: &VerificationDirs,
     entry: &SettledSegmentIndexEntry,
     expected_prev_hash: Option<BlockHash>,
-    require_fs_verity: bool,
-    cache: Option<&SettledSegmentReaderCache>,
-) -> Result<(), SettledSegmentsError> {
-    let start = entry.start_height;
-    let end = entry.end_block.height;
-    let shielded_name = format_segment_filename(SettledSegmentKind::Shielded, start, end)?;
-    let shielded_file = dirs.shielded.open_regular_file_nofollow(&shielded_name)?;
+    checks: EntryChecks<'_>,
+) -> Result<StrideVerification, SettledSegmentsError> {
+    let EntryChecks {
+        require_fs_verity,
+        cache,
+        plan,
+    } = checks;
+    let EntryFiles {
+        shielded: shielded_file,
+        supplement: sup_file,
+        raw_block: raw_file,
+        stamps,
+    } = open_entry_files(dirs, entry)?;
+    let scan_payloads = plan.scans_payloads(entry, &stamps);
     let constrained = cache.is_some_and(SettledSegmentReaderCache::constrained);
     let shielded_reader = SettledShieldedSegmentReader::open_file_with_scan_policy(
         shielded_file,
@@ -658,7 +725,7 @@ fn verify_single_entry_files(
         },
         constrained,
     )?;
-    if !shielded_reader.kernel_verified() {
+    if scan_payloads && !shielded_reader.kernel_verified() {
         shielded_reader.verify_full_payload()?;
     }
     let first_prev_hash = shielded_reader.first_previous_block_hash()?;
@@ -679,27 +746,26 @@ fn verify_single_entry_files(
         last_shielded: last_shielded.as_ref(),
         require_fs_verity,
         constrained,
+        scan_payloads,
     };
-    let sup_reader = if let (Some(sup_dir), Some(sup_id)) =
-        (dirs.supplement.as_ref(), entry.supplement_identity.as_ref())
-    {
-        Some(verify_supplement_linkage(&ctx, sup_dir, sup_id)?)
-    } else {
-        None
-    };
+    let sup_reader =
+        if let (Some(sup_file), Some(sup_id)) = (sup_file, entry.supplement_identity.as_ref()) {
+            Some(verify_supplement_linkage(&ctx, sup_file, sup_id)?)
+        } else {
+            None
+        };
 
-    let raw_reader = if let (Some(raw_dir), Some(raw_id)) =
-        (dirs.raw_block.as_ref(), entry.raw_block_identity.as_ref())
-    {
-        Some(verify_raw_block_linkage(
-            &ctx,
-            raw_dir,
-            raw_id,
-            sup_reader.as_ref(),
-        )?)
-    } else {
-        None
-    };
+    let raw_reader =
+        if let (Some(raw_file), Some(raw_id)) = (raw_file, entry.raw_block_identity.as_ref()) {
+            Some(verify_raw_block_linkage(
+                &ctx,
+                raw_file,
+                raw_id,
+                sup_reader.as_ref(),
+            )?)
+        } else {
+            None
+        };
 
     if let Some(target_cache) = cache {
         target_cache.insert_verified_readers(
@@ -709,7 +775,62 @@ fn verify_single_entry_files(
             raw_reader.map(Arc::new),
         )?;
     }
-    Ok(())
+    Ok(StrideVerification {
+        stamps,
+        payloads_scanned: scan_payloads,
+    })
+}
+
+/// The opened files of one stride and their stamps.
+struct EntryFiles {
+    shielded: File,
+    supplement: Option<File>,
+    raw_block: Option<File>,
+    stamps: StrideFileStamps,
+}
+
+/// Opens every file of `entry`, stamped from the opened descriptors so the
+/// stamps describe exactly the files admission reads.
+fn open_entry_files(
+    dirs: &VerificationDirs,
+    entry: &SettledSegmentIndexEntry,
+) -> Result<EntryFiles, SettledSegmentsError> {
+    let start = entry.start_height;
+    let end = entry.end_block.height;
+    let open = |dir: Option<&VerifiedDir>, present: bool, kind: SettledSegmentKind| match dir {
+        Some(dir) if present => dir
+            .open_regular_file_nofollow(&format_segment_filename(kind, start, end)?)
+            .map(Some),
+        _ => Ok(None),
+    };
+    let shielded = dirs
+        .shielded
+        .open_regular_file_nofollow(&format_segment_filename(
+            SettledSegmentKind::Shielded,
+            start,
+            end,
+        )?)?;
+    let supplement = open(
+        dirs.supplement.as_ref(),
+        entry.supplement_identity.is_some(),
+        SettledSegmentKind::Supplement,
+    )?;
+    let raw_block = open(
+        dirs.raw_block.as_ref(),
+        entry.raw_block_identity.is_some(),
+        SettledSegmentKind::RawBlock,
+    )?;
+    let stamps = StrideFileStamps::of(
+        std::iter::once(&shielded)
+            .chain(supplement.as_ref())
+            .chain(raw_block.as_ref()),
+    );
+    Ok(EntryFiles {
+        shielded,
+        supplement,
+        raw_block,
+        stamps,
+    })
 }
 
 fn check_stride_first_linkage(
@@ -814,15 +935,9 @@ fn read_authenticated_shielded_block(
 
 fn verify_supplement_linkage(
     ctx: &ShieldedEntryContext<'_>,
-    sup_dir: &VerifiedDir,
+    sup_file: File,
     sup_id: &crate::settled_supplement_segment::SupplementSegmentIdentity,
 ) -> Result<SettledSupplementSegmentReader, SettledSegmentsError> {
-    let filename = format_segment_filename(
-        SettledSegmentKind::Supplement,
-        ctx.entry.start_height,
-        ctx.entry.end_block.height,
-    )?;
-    let sup_file = sup_dir.open_regular_file_nofollow(&filename)?;
     let constrained = ctx.constrained;
     let reader = SettledSupplementSegmentReader::open_file_with_scan_policy(
         sup_file,
@@ -833,7 +948,7 @@ fn verify_supplement_linkage(
         },
         constrained,
     )?;
-    if !reader.kernel_verified() {
+    if ctx.scan_payloads && !reader.kernel_verified() {
         reader.verify_full_payload()?;
     }
     if reader.first_previous_block_hash()? != ctx.first_prev_hash {
@@ -867,16 +982,10 @@ fn verify_supplement_linkage(
 
 fn verify_raw_block_linkage(
     ctx: &ShieldedEntryContext<'_>,
-    raw_dir: &VerifiedDir,
+    raw_file: File,
     raw_id: &crate::settled_raw_block_segment::RawBlockSegmentIdentity,
     sup_reader: Option<&SettledSupplementSegmentReader>,
 ) -> Result<SettledRawBlockSegmentReader, SettledSegmentsError> {
-    let filename = format_segment_filename(
-        SettledSegmentKind::RawBlock,
-        ctx.entry.start_height,
-        ctx.entry.end_block.height,
-    )?;
-    let raw_file = raw_dir.open_regular_file_nofollow(&filename)?;
     let constrained = ctx.constrained;
     let raw_reader = SettledRawBlockSegmentReader::open_file_with_scan_policy(
         raw_file,
@@ -887,7 +996,7 @@ fn verify_raw_block_linkage(
         },
         constrained,
     )?;
-    if !raw_reader.kernel_verified() {
+    if ctx.scan_payloads && !raw_reader.kernel_verified() {
         raw_reader.verify_full_payload()?;
     }
     if raw_reader.first_previous_block_hash()? != ctx.first_prev_hash {
@@ -915,7 +1024,9 @@ fn verify_raw_block_linkage(
     }
 
     verify_raw_boundary_digests(&raw_reader, raw_id, &raw_rows)?;
-    if let Some(sup) = sup_reader {
+    if let Some(sup) = sup_reader
+        && ctx.scan_payloads
+    {
         verify_raw_against_supplement_range(
             sup,
             &raw_reader,
