@@ -61,9 +61,9 @@ Each runtime therefore watches its tasks next to its gRPC server. When one exits
 
 | Runtime | Watched tasks |
 | --- | --- |
-| `zinder-query` | Serving-pair publisher, node-readiness probe, ingest-control readiness probe, and operational endpoint |
-| `zinder-compat-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
-| `zinder-compat-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
+| `zinder-query` | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, and operational endpoint |
+| `zinder-compat-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
+| `zinder-compat-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
 | `zinder-explorer` | Materialized-view catch-up when a view store is open, upstream-observation probe when a node is configured, and operational endpoint when enabled |
 
 The light-wallet probe can report a failed dependency while the publisher continues serving local data. See [During a node outage](../reference/readiness.md#during-a-node-outage).

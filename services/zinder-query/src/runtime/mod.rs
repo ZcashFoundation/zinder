@@ -341,8 +341,6 @@ async fn serve_query(
         cancel.clone(),
     );
     let publisher_handle = pair_publisher.spawn(cancel, runtime.serving_drained());
-    let forwarded_read_warnings = forwarded_reads
-        .spawn_refusal_warnings(ForwardedReadConfigSection::Query, runtime.serving_drained());
     let server = serve_listener(
         &runtime,
         grpc_adapter.into_server(),
@@ -350,6 +348,11 @@ async fn serve_query(
         &QueryListener::new(&query_config),
         &readiness,
     )?;
+    let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Query,
+            &runtime.serving_drained(),
+        );
 
     tracing::info!(
         target: "zinder::query",

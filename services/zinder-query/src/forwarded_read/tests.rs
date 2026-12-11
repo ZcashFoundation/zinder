@@ -1319,7 +1319,8 @@ async fn a_refusal_burst_logs_one_warning_with_its_count_after_one_window() -> R
         0,
     ));
     let stop = tokio_util::sync::CancellationToken::new();
-    let warnings = limit.spawn_refusal_warnings(ForwardedReadConfigSection::Compat, stop.clone());
+    let (warnings, _stop_warnings) =
+        limit.spawn_refusal_warnings(ForwardedReadConfigSection::Compat, &stop);
     let _held = limit
         .admit_response(ForwardedResponseKind::HistoryStream, limit.deadline())
         .await?;
@@ -1333,10 +1334,6 @@ async fn a_refusal_burst_logs_one_warning_with_its_count_after_one_window() -> R
         assert!(refusal.is_err(), "request {request} was admitted");
     }
     assert!(
-        refusal_warnings(&capture).is_empty(),
-        "the burst logged a warning before its window ended"
-    );
-    assert!(
         rendered.render().contains(&format!(
             "zinder_forwarded_read_refusals_total{{kind=\"history_stream\",reason=\"waiters_full\"}} {BURST}"
         )),
@@ -1344,9 +1341,16 @@ async fn a_refusal_burst_logs_one_warning_with_its_count_after_one_window() -> R
         rendered.render()
     );
 
-    // Wake just after the window ends, so the warning task runs first.
-    let past_a_window = FORWARDED_READ_REFUSAL_WARNING_INTERVAL + Duration::from_millis(1);
-    tokio::time::sleep(past_a_window).await;
+    // The burst never yields, so the warning task first runs here, with every
+    // refusal already counted. It stays silent until the window ends.
+    let edge = Duration::from_millis(1);
+    tokio::time::sleep(FORWARDED_READ_REFUSAL_WARNING_INTERVAL.saturating_sub(edge)).await;
+    assert!(
+        refusal_warnings(&capture).is_empty(),
+        "the burst logged a warning before its window ended"
+    );
+
+    tokio::time::sleep(2 * edge).await;
     let expected = [warning(
         "history_stream",
         "waiters_full",
@@ -1355,7 +1359,7 @@ async fn a_refusal_burst_logs_one_warning_with_its_count_after_one_window() -> R
     )];
     assert_eq!(refusal_warnings(&capture), expected);
 
-    tokio::time::sleep(past_a_window).await;
+    tokio::time::sleep(FORWARDED_READ_REFUSAL_WARNING_INTERVAL).await;
     assert_eq!(refusal_warnings(&capture), expected);
     stop.cancel();
     warnings.await?;
@@ -1373,7 +1377,8 @@ async fn shutdown_logs_pending_refusals_by_kind_and_reason_only() -> Result<()> 
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
     let limit = ForwardedReadLimit::new(config(3, 1_000, 1)?);
     let stop = tokio_util::sync::CancellationToken::new();
-    let warnings = limit.spawn_refusal_warnings(ForwardedReadConfigSection::Query, stop.clone());
+    let (warnings, _stop_warnings) =
+        limit.spawn_refusal_warnings(ForwardedReadConfigSection::Query, &stop);
 
     let deadline = limit.deadline();
     let _transaction = limit
@@ -1450,6 +1455,51 @@ async fn shutdown_logs_pending_refusals_by_kind_and_reason_only() -> Result<()> 
                 "query.forwarded_read_waiters_per_slot"
             ),
         ]
+    );
+    Ok(())
+}
+
+/// A warning task whose owner is dropped before shutdown stops at once and
+/// logs the refusals left, so it cannot outlive a server that failed to start
+/// or whose future was aborted.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_guard_stops_the_warning_task_and_logs_what_is_left() -> Result<()> {
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
+    let limit = ForwardedReadLimit::new(ForwardedReadConfig::default().with_response_limit(
+        ForwardedResponseKind::HistoryStream,
+        NonZeroU32::MIN,
+        0,
+    ));
+    let never_drained = tokio_util::sync::CancellationToken::new();
+    let (warnings, stop_warnings) =
+        limit.spawn_refusal_warnings(ForwardedReadConfigSection::Compat, &never_drained);
+    let _held = limit
+        .admit_response(ForwardedResponseKind::HistoryStream, limit.deadline())
+        .await?;
+    let refusal = limit
+        .admit_response(ForwardedResponseKind::HistoryStream, limit.deadline())
+        .await;
+    assert!(refusal.is_err(), "a second stream was admitted");
+
+    let owner = tokio::spawn(async move {
+        let _stop_warnings = stop_warnings;
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    owner.abort();
+    assert!(owner.await.is_err_and(|ended| ended.is_cancelled()));
+
+    // Well inside the first window, so only the dropped guard can end it.
+    tokio::time::timeout(Duration::from_secs(1), warnings).await??;
+    assert!(!never_drained.is_cancelled());
+    assert_eq!(
+        refusal_warnings(&capture),
+        [warning(
+            "history_stream",
+            "waiters_full",
+            1,
+            "compat.forwarded_history_stream_max_waiters",
+        )]
     );
     Ok(())
 }

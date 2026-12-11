@@ -120,7 +120,7 @@ Light-wallet serving has two response pools, sized separately from the node-call
 
 A request waits for a response slot in arrival order for up to `compat.forwarded_read_wait_ms`. With 0 waiting places, a request that finds every slot taken fails at once with `UNAVAILABLE`.
 
-Both pools default to 1,024 waiting places, so a burst of 512 wallets that start together and each open two requests of a kind queues without a refusal. Wallets open address history this way at startup. Address history keeps 32 streams open at once by default, because its node calls bind first: history pages run at most 16 node calls at the default budget, so more open streams only move the queue from the stream pool to the node-call budget, whose 1,024 history waiting places also hold the burst.
+Both pools default to 1,024 waiting places. When 512 wallets start together and each open two requests of a kind against an idle pool, every request finds a waiting place instead of being refused at once with `waiters_full`. Wallets open address history this way at startup. A waiting request can still fail with `UNAVAILABLE` (`wait_timeout`) when the open requests hold their slots past `compat.forwarded_read_wait_ms`. How fast such a burst drains depends on the node and the node-call budget. Address history keeps 32 streams open at once by default, because its node calls bind first: history pages run at most 16 node calls at the default budget, so more open streams only move the queue from the stream pool to the node-call budget.
 
 The unspent-output pool bounds memory in two parts:
 

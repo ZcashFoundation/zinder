@@ -24,7 +24,7 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use thiserror::Error;
 use tokio::{task::JoinHandle, time::Instant};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use zinder_source::{SourceError, SourceFailureClass, ZebraJsonRpcSource};
 
 use crate::{MinedTransactionDigest, QueryError};
@@ -774,22 +774,29 @@ impl ForwardedReadLimit {
             .unwrap_or(NonZeroU32::MIN)
     }
 
-    /// Spawns the task that logs this limit's refusals until `stop` is
-    /// cancelled.
+    /// Spawns the task that logs this limit's refusals, and returns it with
+    /// the guard that stops it.
     ///
-    /// Every [`FORWARDED_READ_REFUSAL_WARNING_INTERVAL`], and once more when
-    /// `stop` is cancelled, it logs one `forwarded_read_refused` warning for
-    /// each kind and reason refused since the last warning, naming the key of
-    /// `section` that bounds it. Pass the token cancelled once the server has
-    /// drained, so refusals during the drain are logged too.
-    #[must_use = "supervise the warning task so its end is noticed"]
+    /// Every [`FORWARDED_READ_REFUSAL_WARNING_INTERVAL`] it logs one
+    /// `forwarded_read_refused` warning for each kind and reason refused since
+    /// the last warning, naming the key of `section` that bounds it. It stops
+    /// once `stop` is cancelled or the guard drops, whichever comes first, and
+    /// then logs the refusals left.
+    ///
+    /// Pass the token cancelled once the server has drained, so refusals
+    /// during the drain are logged too. Hold the guard in the future that owns
+    /// the server, so the task cannot outlive that future when it returns
+    /// early or is dropped before `stop` is cancelled.
+    #[must_use = "supervise the warning task and hold its guard while the server runs"]
     pub fn spawn_refusal_warnings(
         &self,
         section: ForwardedReadConfigSection,
-        stop: CancellationToken,
-    ) -> JoinHandle<()> {
+        stop: &CancellationToken,
+    ) -> (JoinHandle<()>, DropGuard) {
+        let stop = stop.child_token();
+        let guard = stop.clone().drop_guard();
         let limit = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut ticks = tokio::time::interval_at(
                 Instant::now() + FORWARDED_READ_REFUSAL_WARNING_INTERVAL,
                 FORWARDED_READ_REFUSAL_WARNING_INTERVAL,
@@ -802,7 +809,8 @@ impl ForwardedReadLimit {
                 }
             }
             limit.warn_refusals(section);
-        })
+        });
+        (task, guard)
     }
 
     /// Logs one warning for each kind and reason refused since the last call.

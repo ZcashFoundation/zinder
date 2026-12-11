@@ -3,7 +3,7 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use zinder_core::{ChainEpoch, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
@@ -89,7 +89,7 @@ pub(super) async fn run_postgres_canonical(
     let poll_interval = node_poll_interval(&config);
     let node_tip_witness = NodeTipWitness::for_poll_interval(poll_interval);
 
-    let (server, tasks) = build_server_and_tasks(
+    let (server, tasks, _stop_forwarded_read_warnings) = build_server_and_tasks(
         &config,
         (&runtime, &readiness, &serving_readiness, incoming),
         (
@@ -151,7 +151,7 @@ fn build_server_and_tasks(
         Option<zinder_runtime::OpsEndpointHandle>,
         CancellationToken,
     ),
-) -> Result<(GrpcServer, SupervisedTasks), LightwalletdConfigError> {
+) -> Result<(GrpcServer, SupervisedTasks, DropGuard), LightwalletdConfigError> {
     let forwarded_reads = ForwardedReadLimit::new(config.forwarded_reads);
     let (mempool, mempool_poller) =
         PostgresMempoolSurface::spawn(pg_reader.mempool_reader(), cancel.clone());
@@ -192,10 +192,12 @@ fn build_server_and_tasks(
     );
     let witness_task =
         spawn_direct_node_tip_witness(source, node_tip_witness, poll_interval, cancel);
-    let forwarded_read_warnings = forwarded_reads.spawn_refusal_warnings(
-        ForwardedReadConfigSection::Compat,
-        runtime.serving_drained(),
-    );
+    let server = listener::serve(runtime, adapter.into_server(), incoming, config, readiness)?;
+    let (forwarded_read_warnings, stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Compat,
+            &runtime.serving_drained(),
+        );
     let tasks = SupervisedTasks::new()
         .with_fallible("postgres-canonical publisher", publisher_handle)
         .with("postgres mempool poller", mempool_poller)
@@ -203,10 +205,7 @@ fn build_server_and_tasks(
         .with("forwarded-read refusal warnings", forwarded_read_warnings)
         .with("node-tip witness", witness_task)
         .with_operations_endpoint(ops_handle);
-    Ok((
-        listener::serve(runtime, adapter.into_server(), incoming, config, readiness)?,
-        tasks,
-    ))
+    Ok((server, tasks, stop_forwarded_read_warnings))
 }
 
 fn admit_light_wallet_source(

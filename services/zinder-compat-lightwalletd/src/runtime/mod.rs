@@ -344,10 +344,6 @@ async fn execute_wallet(
     );
     let serving_pair_publisher_handle =
         serving_pair_publisher.spawn(cancel.clone(), runtime.serving_drained());
-    let forwarded_read_warnings = forwarded_reads.spawn_refusal_warnings(
-        ForwardedReadConfigSection::Compat,
-        runtime.serving_drained(),
-    );
     metrics::gauge!("zinder_compat_serving_info", "serving" => "wallet").set(1.0);
     let (grpc_adapter, tip_publisher_handle) =
         with_ingest_mempool(grpc_adapter, &ingest_control, &cancel);
@@ -381,6 +377,11 @@ async fn execute_wallet(
         &lightwalletd_config,
         &readiness,
     )?;
+    let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Compat,
+            &runtime.serving_drained(),
+        );
 
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
@@ -534,13 +535,15 @@ async fn execute_light_wallet(
         &lightwalletd_config,
         &readiness,
     )?;
+    let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Compat,
+            &runtime.serving_drained(),
+        );
     let tasks = LightWalletServingTasks {
         canonical_publisher: publisher.spawn(cancel.clone(), runtime.serving_drained()),
         node_readiness_probe: node_probe,
-        forwarded_read_warnings: forwarded_reads.spawn_refusal_warnings(
-            ForwardedReadConfigSection::Compat,
-            runtime.serving_drained(),
-        ),
+        forwarded_read_warnings,
         ingest_control_readiness_probe: ingest_probe,
         tip_change_publisher: tip_publisher,
         node_tip_witness: node_tip_witness_handle,

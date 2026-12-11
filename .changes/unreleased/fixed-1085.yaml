@@ -1,5 +1,5 @@
 kind: fixed
-body: Light-wallet serving now holds 1,024 address-history requests waiting for a stream slot by default, up from 128, so 512 wallets that start together and each open two `GetTaddressTxids` or `GetTaddressTransactions` calls are served instead of refused with `UNAVAILABLE`. `compat.forwarded_history_stream_max_waiters` still overrides the default.
+body: 'Light-wallet serving now has 1,024 waiting places for address-history requests by default, up from 128. When 512 wallets start together on an idle server and each open two `GetTaddressTxids` or `GetTaddressTransactions` calls, every call finds a place to wait instead of being refused at once with `UNAVAILABLE`. A waiting call is still refused if no stream slot frees within `compat.forwarded_read_wait_ms`. `compat.forwarded_history_stream_max_waiters` still overrides the default.'
 time: 2026-12-11T16:44:19.02715851Z
 custom:
     Bump: patch
