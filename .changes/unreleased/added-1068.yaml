@@ -1,0 +1,7 @@
+kind: added
+body: Wallet readers log `broadcast_endpoint_failed` when a node endpoint does not answer a transaction broadcast, with the endpoint position, failure class, elapsed time, and the node's reason. Wallets still receive only the gRPC code.
+time: 2026-12-11T13:10:20.871672777Z
+custom:
+    Bump: patch
+    PR: "1068"
+    Upgrade: compatible
