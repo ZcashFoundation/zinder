@@ -13,7 +13,7 @@ Each stored chain lookup answers from exactly one epoch. A unary response carrie
 To make several reads agree, pin them to one epoch:
 
 1. Make the first read without `at_epoch_id`. The server answers from the current epoch.
-2. Copy `chain_view.chain_epoch.id` from that response.
+2. Copy `chain_view.chain_epoch.chain_epoch_id` from that response.
 3. Send it as `at_epoch_id` on every later read in the same workflow.
 
 A pinned read answers from that epoch or fails. It never answers from a newer chain instead.
@@ -25,6 +25,89 @@ The settled tip is the height at or below which ingest never replaces a block. T
 A replaced epoch that a response exposed stays readable for the [configured epoch-pin retention window](../reference/configuration.md#environment-variables) after replacement. An epoch that no response exposed has nothing to pin, so the server releases it as soon as a newer one replaces it. `GetLatestBlock` and `GetLightdInfo` on the compatibility listener expose no epoch, so polling them never extends retention. A workflow that finishes within that window completes across new blocks. After it, a pinned read fails with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE`. The client takes a new snapshot and restarts the whole workflow, not only the failed read. `zinder-client` reports this as `IndexerError::ChainEpochPinUnavailable` with `RetryPolicy::RefreshChainEpoch`.
 
 A retained epoch still answers after a reorg replaces its blocks, because a pin promises that epoch's view, not the current best chain.
+
+An epoch id is numbered by one canonical store. Replicas that read the same store share its ids. A server backed by another store can return the same number for a different chain, so keep a pinned workflow on servers of one store. A server that has not yet published the epoch, or no longer retains it, refuses the pin with `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+
+### Reads at one height during a reorg
+
+Reads pinned to one epoch describe one chain. `BlockHeaderBySelector`, `CompactBlock`, and `TreeStateAtHeight` at the same height and epoch return the same block hash, and the tree state is the one after that block. The example below follows one client through a reorg that replaces height 6. The responses come from the test `a_pinned_epoch_keeps_one_snapshot_through_a_reorg_until_its_pin_is_released`, which uses a synthetic Regtest chain, so the hashes repeat a pattern. Protobuf messages are shown as JSON, `payload_bytes` is shown decoded, and `finalState` values are shortened.
+
+The client first reads the tree state at height 6 without a pin:
+
+```json
+{
+  "chain_view": {
+    "chain_epoch": {
+      "chain_epoch_id": 1,
+      "network_name": "zcash-regtest",
+      "artifact_schema_version": 1,
+      "created_at_millis": 1774668408000,
+      "visible_tip": { "height": 8, "hash": "c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1" },
+      "settled_tip": { "height": 4, "hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" },
+      "sapling_commitment_tree_size": 9,
+      "orchard_commitment_tree_size": 6,
+      "ironwood_commitment_tree_size": 3
+    }
+  },
+  "height": 6,
+  "block_hash": "56da4cb556da4cb556da4cb556da4cb556da4cb556da4cb556da4cb556da4cb5",
+  "payload_bytes": {
+    "sapling": { "commitments": { "finalState": "011715609d0001…" } },
+    "orchard": { "commitments": { "finalState": "0178dde6e40102…" } },
+    "ironwood": { "commitments": { "finalState": "01daa66d2b0003…" } }
+  },
+  "block_time_seconds": 1774668406
+}
+```
+
+It then sends `at_epoch_id: 1` to `BlockHeaderBySelector` and `CompactBlock` for height 6. Both responses carry the same `chain_view`. The header's `block_id` and the compact block name height 6 with hash `56da4cb5…`, the same hash as the tree state.
+
+Ingest now replaces heights 6 through 8 and publishes epoch 2. An unpinned read at height 6 answers from the new chain. This excerpt shows only the epoch, tips, and block identity:
+
+```json
+{
+  "chain_view": {
+    "chain_epoch": {
+      "chain_epoch_id": 2,
+      "visible_tip": { "height": 8, "hash": "c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1" },
+      "settled_tip": { "height": 4, "hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" }
+    }
+  },
+  "height": 6,
+  "block_hash": "57da4cb557da4cb557da4cb557da4cb557da4cb557da4cb557da4cb557da4cb5"
+}
+```
+
+The same three reads with `at_epoch_id: 1` still return exactly the responses they returned before the reorg, while epoch 1 is retained. After the retention window, the pinned read fails:
+
+```json
+{
+  "code": "FAILED_PRECONDITION",
+  "message": "chain-epoch pin is unavailable: ChainEpochId(1)",
+  "details": [
+    {
+      "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+      "reason": "CHAIN_EPOCH_PIN_UNAVAILABLE",
+      "domain": "zinder.dev",
+      "metadata": {}
+    },
+    {
+      "@type": "type.googleapis.com/google.rpc.PreconditionFailure",
+      "violations": [
+        {
+          "type": "CHAIN_EPOCH_PIN_UNAVAILABLE",
+          "subject": "chain_epoch:1",
+          "description": "requested chain epoch is not retained"
+        }
+      ]
+    }
+  ]
+}
+```
+
+An id the server never served fails the same way. A `CompactBlocksInRange` stream that ends with this reason also carries the settled tip in its metadata, as [Error vocabulary](../reference/error-vocabulary.md) describes.
+
+The server is trusted for this consistency. A client can still check what the responses show: compare `height` and `block_hash` across the reads, link each block to its parent through `previous_block_hash`, and keep reads that must agree under one `chain_epoch_id`. `BlockHeaderBySelector` does not yet return consensus header bytes, and no method returns inclusion proofs, so a light client cannot check a tree state against consensus headers through this API. [Issue #705](https://github.com/ZcashFoundation/zinder/issues/705) tracks both. Lightwalletd-protocol clients have no epoch to pin; [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate) describes how they bind a tree state to a block.
 
 `TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs`, `CompactNullifiersInRange`, and `FullBlocksInRange` hold their epoch across many storage reads. If one of these streams is still running 30 seconds after its epoch leaves retention, the server ends it with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the items it already sent. Those items are not a complete answer. Discard them and read again at a newer epoch, or for a nullifier range [resume it](#resume-a-range-on-one-branch). `CompactBlocksInRange` holds no epoch between its reads, so retention never ends it; [Compact blocks](#compact-blocks) describes how it stays on its header epoch. Every other read is one bounded storage read and finishes on its own.
 
