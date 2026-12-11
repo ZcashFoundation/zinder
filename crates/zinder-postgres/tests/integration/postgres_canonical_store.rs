@@ -1611,6 +1611,76 @@ async fn a_reader_keeps_damage_an_older_verification_record_does_not_name() -> R
     env.cleanup().await
 }
 
+/// A verifier whose writer lost its lease can no longer write the
+/// verification record, so it cannot clear damage its successor's readers
+/// refuse traffic over.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_verifier_that_lost_its_lease_cannot_change_the_verification_record() -> Result<()> {
+    let env = PostgresTestEnv::setup("tsv_fence").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let lease_ttl = Duration::from_secs(1);
+    // Reopening under the same owner with a short lease takes a new term.
+    drop(build_fee_test_writer(&env).await?);
+    let writer = PostgresCanonicalWriter::open_ready(
+        env.writer_config("fee-test", 2, lease_ttl),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    let stale_verifier = writer.tree_state_verifier();
+    let damage = zinder_store::CanonicalStoreDamage {
+        site: zinder_store::CanonicalStoreDamageSite::Row(BlockHeight::new(1)),
+        pool: Some(ShieldedProtocol::Sapling),
+    };
+    stale_verifier
+        .record(BlockHeight::new(1), Some(damage))
+        .await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let record_sql = format!(
+        "SELECT revision, next_height, damage_site, damage_height, damage_pool, lease_term
+         FROM {}.tree_state_verification WHERE id = 1",
+        env.schema_name
+    );
+    let stored = |row: tokio_postgres::Row| {
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, Option<String>>(2),
+            row.get::<_, Option<i64>>(3),
+            row.get::<_, Option<String>>(4),
+            row.get::<_, i64>(5),
+        )
+    };
+    let recorded = stored(client.query_one(&record_sql, &[]).await?);
+
+    tokio::time::sleep(lease_ttl + Duration::from_millis(300)).await;
+    let successor = PostgresCanonicalWriter::open_ready(
+        env.writer_config("successor", 2, Duration::from_secs(60)),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    assert!(successor.lease_term() > writer.lease_term());
+
+    assert!(matches!(
+        stale_verifier.record(BlockHeight::new(0), None).await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    assert_eq!(stored(client.query_one(&record_sql, &[]).await?), recorded);
+    let (_, _, fence_status) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    assert_eq!(fence_status.canonical_store_damaged, Some(damage));
+    driver.abort();
+    env.cleanup().await
+}
+
 /// The writer park table is part of the schema: a reader of a store without
 /// it fails instead of reporting no hold, and a writer refuses to open it.
 #[tokio::test]
