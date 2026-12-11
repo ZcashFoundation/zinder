@@ -26,6 +26,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "mempool_event",
     "canonical_standard_fee",
     "canonical_writer_park",
+    "tree_state_verification",
 ];
 
 /// Validates that a PostgreSQL schema identifier is a clean unquoted identifier (`^[a-z_][a-z0-9_]{0,62}$`).
@@ -141,12 +142,13 @@ pub fn render_schema_ddl(schema: &str) -> String {
 
 fn render_tables_ddl(schema: &str) -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
         render_standard_fee_ddl(schema),
         render_writer_park_ddl(schema),
+        render_tree_state_verification_ddl(schema),
     )
 }
 
@@ -167,6 +169,27 @@ fn render_writer_park_ddl(schema: &str) -> String {
             tip_unconfirmed BOOLEAN NOT NULL,
             lease_term INT8 NOT NULL,
             observed_at TIMESTAMPTZ NOT NULL
+        );"
+    )
+}
+
+/// Where the tree-state verification pass continues its cycle, and the
+/// damage it found, which every reader refuses traffic over.
+///
+/// A damage site names a height unless it is `unknown`. The row outlives the
+/// lease term that wrote it, and only a pass that finds the damaged row
+/// intact again clears its damage.
+fn render_tree_state_verification_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.tree_state_verification (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            next_height INT8 NOT NULL CHECK (next_height BETWEEN 0 AND 4294967295),
+            damage_site TEXT NULL CHECK (damage_site IN ('row', 'at_or_above', 'unknown')),
+            damage_height INT8 NULL CHECK (damage_height BETWEEN 0 AND 4294967295),
+            damage_pool TEXT NULL,
+            lease_term INT8 NOT NULL,
+            recorded_at TIMESTAMPTZ NOT NULL,
+            CHECK ((damage_height IS NULL) = (damage_site IS NULL OR damage_site = 'unknown'))
         );"
     )
 }

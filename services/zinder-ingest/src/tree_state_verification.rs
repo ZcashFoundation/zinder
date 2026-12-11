@@ -5,25 +5,30 @@
 //! writer does: it re-derives each frontier's root, compares it with the
 //! stored root, requires a frontier for exactly the pools active at the row's
 //! height, and requires the block time of the canonical block at that height.
-//! A [`RocksDbTreeStateVerifier`] reads the rows from disk on a blocking
-//! thread, and the pass holds itself to a configured average number of rows
-//! per second. It runs only while historical work may run.
+//! On `RocksDB` a [`RocksDbTreeStateVerifier`] reads the rows from disk on a
+//! blocking thread. On PostgreSQL a [`PostgresTreeStateVerifier`] reads them
+//! in bounded pages on a connection of its own. The pass holds itself to a
+//! configured average number of rows per second, and runs only while
+//! historical work may run.
 //!
 //! The pass works in cycles. Each cycle verifies every row from the history
 //! predecessor through the settled tip, including rows that densification or
 //! live following added since the previous cycle, so a damaged row is found
 //! within one cycle of the time it became settled or damaged. The pass records
-//! the height its current cycle continues from in
+//! the height its current cycle continues from, so a restart resumes the cycle
+//! there. On `RocksDB` the record is
 //! [`TREE_STATE_VERIFICATION_WATERMARK_FILE`] in the canonical store
-//! directory, bound to the store's construction manifest, so a restart
-//! resumes the cycle there.
+//! directory, bound to the store's construction manifest. On PostgreSQL it is
+//! the store's `tree_state_verification` row, written under the writer fence.
 //!
 //! A row that fails is store damage. The pass first reports it through
 //! [`CanonicalStoreDamageSignal`], which every `CanonicalControl.WriterStatus`
-//! answer carries to the store's readers, and parks ingest readiness with
-//! `canonical_store_damaged` unless another terminal cause already parks it.
-//! Only then does it record the damage in its progress file, retrying until
-//! the record is durable, and it ends. The report never waits on the record.
+//! answer carries to a `RocksDB` store's readers, and parks ingest readiness
+//! with `canonical_store_damaged` unless another terminal cause already parks
+//! it. Only then does it record the damage, retrying until the record is
+//! durable, and it ends. The report never waits on the record. PostgreSQL
+//! readers have no writer-status channel: they read the record with the
+//! writer fence and refuse traffic once it names damage.
 //!
 //! A restart reports the recorded damage from the first writer status it
 //! answers and checks it again as soon as the store is published, without
@@ -43,7 +48,7 @@ use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations, ShieldedProtocol};
-use zinder_proto::{v1::ops::CanonicalStoreDamagedDetail, wire::canonical_store_damaged_detail};
+use zinder_postgres::{PostgresTreeStateVerificationRecord, PostgresTreeStateVerifier};
 use zinder_runtime::{ReadinessCause, ReadinessState};
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention, RocksDbResourceBudget,
@@ -51,6 +56,7 @@ use zinder_store::{
     TreeStateCheckpointMismatchKind, TreeStateCheckpointRowVerification,
     TreeStateCheckpointVerification,
 };
+pub use zinder_store::{CanonicalStoreDamage, CanonicalStoreDamageSite};
 
 use crate::{
     background_pass::{BackgroundSecondary, write_progress_record},
@@ -107,79 +113,9 @@ impl Default for TreeStateVerificationConfig {
     }
 }
 
-/// Damage the verification pass found in the canonical store.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CanonicalStoreDamage {
-    /// Where the damage is.
-    pub site: CanonicalStoreDamageSite,
-    /// Pool whose frontier failed, or `None` when the row failed outside any
-    /// one pool.
-    pub pool: Option<ShieldedProtocol>,
-}
-
-/// Where the verification pass found damage.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CanonicalStoreDamageSite {
-    /// The checkpoint row stored at this height failed verification. The
-    /// damage clears only once a row stored at this height passes.
-    Row(BlockHeight),
-    /// An entry the pass could not read as a row, such as a key that is not
-    /// a height or a block that fails its checksum, lies at or above this
-    /// height.
-    AtOrAbove(BlockHeight),
-    /// The pass cannot read the record of its last verification, so it
-    /// cannot tell where damage it found before it restarted is. The damage
-    /// clears only once a full cycle passes.
-    Unknown,
-}
-
-impl CanonicalStoreDamage {
-    /// Returns the height the damage is reported at, or `None` when it is
-    /// unknown.
-    #[must_use]
-    pub const fn height(self) -> Option<BlockHeight> {
-        match self.site {
-            CanonicalStoreDamageSite::Row(height) | CanonicalStoreDamageSite::AtOrAbove(height) => {
-                Some(height)
-            }
-            CanonicalStoreDamageSite::Unknown => None,
-        }
-    }
-
-    /// Returns the detail `CanonicalControl.WriterStatus` reports for this
-    /// damage.
-    #[must_use]
-    pub fn detail(self) -> CanonicalStoreDamagedDetail {
-        canonical_store_damaged_detail(self.height(), self.pool)
-    }
-
-    /// Returns the readiness cause that reports this damage.
-    #[must_use]
-    pub const fn readiness_cause(self) -> ReadinessCause {
-        ReadinessCause::canonical_store_damaged(self.height(), self.pool)
-    }
-
-    /// Damage behind a record the pass cannot read.
-    const UNKNOWN: Self = Self {
-        site: CanonicalStoreDamageSite::Unknown,
-        pool: None,
-    };
-}
-
-impl From<&TreeStateCheckpointMismatch> for CanonicalStoreDamage {
-    fn from(mismatch: &TreeStateCheckpointMismatch) -> Self {
-        Self {
-            site: match mismatch.kind {
-                TreeStateCheckpointMismatchKind::Row => {
-                    CanonicalStoreDamageSite::Row(mismatch.height)
-                }
-                TreeStateCheckpointMismatchKind::UnreadableEntry => {
-                    CanonicalStoreDamageSite::AtOrAbove(mismatch.height)
-                }
-            },
-            pool: mismatch.pool,
-        }
-    }
+/// Returns the readiness cause that reports `damage`.
+const fn damage_readiness_cause(damage: CanonicalStoreDamage) -> ReadinessCause {
+    ReadinessCause::canonical_store_damaged(damage.height(), damage.pool)
 }
 
 /// Store damage ingest reports to the canonical store's readers.
@@ -210,7 +146,13 @@ impl CanonicalStoreDamageSignal {
         ) {
             WatermarkRead::Absent => None,
             WatermarkRead::Unreadable(reason) => {
-                log_unreadable_record(canonical_primary_path, &reason);
+                log_unreadable_record(
+                    &canonical_primary_path
+                        .join(TREE_STATE_VERIFICATION_WATERMARK_FILE)
+                        .display()
+                        .to_string(),
+                    &reason,
+                );
                 Some(CanonicalStoreDamage::UNKNOWN)
             }
             WatermarkRead::Recorded(record) => record.damage,
@@ -268,6 +210,19 @@ pub struct TreeStateVerificationContext {
     pub config: TreeStateVerificationConfig,
 }
 
+/// What a pass over either storage engine needs besides its store.
+pub(crate) struct PassSettings {
+    /// Node-observed activations that decide which pools each row carries.
+    pub(crate) network_upgrade_activations: Arc<NetworkUpgradeActivations>,
+    /// Gate that admits historical work while the writer follows the tip,
+    /// whose readiness the pass parks on store damage.
+    pub(crate) gate: HistoricalWorkGate,
+    /// Signal through which the pass reports store damage.
+    pub(crate) store_damage: CanonicalStoreDamageSignal,
+    /// Resolved pass settings.
+    pub(crate) config: TreeStateVerificationConfig,
+}
+
 /// Spawns the verification pass, which returns once `cancel` fires, once it
 /// finds store damage and has recorded it, or at once when the pass is
 /// disabled.
@@ -298,7 +253,7 @@ async fn run_tree_state_verification(
         reorg_policy: context.reorg_policy,
         resource_budget: context.resource_budget,
     }
-    .open_when_published(
+    .open_when_published::<RocksDbTreeStateVerifier>(
         || rechecks_recorded_damage || context.gate.record_open_metric(),
         &cancel,
         "tree_state_verification_secondary_unavailable",
@@ -307,40 +262,69 @@ async fn run_tree_state_verification(
     else {
         return;
     };
-    let mut pass = VerificationPass::resume(verifier, &context);
-    tracing::info!(
-        target: "zinder::ingest",
-        event = "tree_state_verification_started",
-        from_height = pass.progress.next_from.value(),
-        max_rows_per_second = context.config.max_rows_per_second.get(),
-        "tree-state verification started"
+    let watermark_file = WatermarkFile::new(
+        &context.canonical_primary_path,
+        verifier.ready_evidence().construction_manifest_sha256,
     );
-    if let Some(damage) = pass.recorded_damage
-        && !pass
-            .recheck_recorded_damage(&context, damage, &cancel)
-            .await
-    {
+    let recorded = watermark_file.recorded();
+    let store = RocksDbCheckpointStore {
+        verifier: Arc::new(Mutex::new(verifier)),
+        watermark_file,
+    };
+    let settings = PassSettings {
+        network_upgrade_activations: context.network_upgrade_activations,
+        gate: context.gate,
+        store_damage: context.store_damage,
+        config: context.config,
+    };
+    VerificationPass::resume(store, recorded, settings)
+        .run(&cancel)
+        .await;
+}
+
+/// Runs the verification pass over a PostgreSQL canonical store until
+/// `cancel` fires or it finds store damage and has recorded it.
+///
+/// The writer starts it once it holds the store. The pass checks damage
+/// recorded in the store again at once, and otherwise waits for historical
+/// work.
+pub(crate) async fn run_postgres_tree_state_verification(
+    verifier: PostgresTreeStateVerifier,
+    settings: PassSettings,
+    cancel: CancellationToken,
+) {
+    if !settings.config.enabled {
+        log_disabled(None);
         return;
     }
-    loop {
-        if wait_for_work_or_cancelled(|| context.gate.record_open_metric(), &cancel).await {
-            return;
+    let recorded = loop {
+        match verifier.recorded().await {
+            Ok(recorded) => break RecordedProgress::from(recorded),
+            Err(error) => {
+                log_retry(&error.to_string());
+                if sleep_or_cancel(RETRY_INTERVAL, &cancel).await {
+                    return;
+                }
+            }
         }
-        let pause = match pass.step(&cancel).await {
-            StepOutcome::Progressed => continue,
-            StepOutcome::Cancelled => return,
-            StepOutcome::CycleCompleted => CYCLE_INTERVAL,
-            StepOutcome::Damaged(mismatch) => {
-                pass.record_damage(&context, &mismatch, &cancel).await;
-                return;
-            }
-            StepOutcome::Interrupted(reason) => {
-                log_retry(&reason);
-                RETRY_INTERVAL
-            }
-        };
-        if sleep_or_cancel(pause, &cancel).await {
-            return;
+    };
+    VerificationPass::resume(verifier, recorded, settings)
+        .run(&cancel)
+        .await;
+}
+
+impl From<PostgresTreeStateVerificationRecord> for RecordedProgress {
+    fn from(recorded: PostgresTreeStateVerificationRecord) -> Self {
+        match recorded {
+            PostgresTreeStateVerificationRecord::Absent => Self::Absent,
+            PostgresTreeStateVerificationRecord::Unreadable(reason) => Self::Unreadable(reason),
+            PostgresTreeStateVerificationRecord::Recorded {
+                next_height,
+                damage,
+            } => Self::ThisStore {
+                next_height,
+                damage,
+            },
         }
     }
 }
@@ -373,15 +357,145 @@ fn log_retry(reason: &str) {
     );
 }
 
-fn log_unreadable_record(canonical_primary_path: &Path, reason: &str) {
-    let path = canonical_primary_path.join(TREE_STATE_VERIFICATION_WATERMARK_FILE);
+fn log_unreadable_record(record: &str, reason: &str) {
     tracing::error!(
         target: "zinder::ingest",
         event = "tree_state_verification_record_unreadable",
-        path = %path.display(),
+        path = %record,
         reason = %reason,
         "tree-state verification cannot read its record, so ingest reports canonical store damage at an unknown height until a full verification cycle passes"
     );
+}
+
+/// Where a pass reads checkpoint rows and records its progress.
+trait CheckpointStore: Send + Sync + 'static {
+    /// Names the progress record in logs.
+    fn record_location(&self) -> String;
+
+    /// Verifies up to [`STEP_ROWS`] settled rows from `from`.
+    fn verify_from(
+        &self,
+        from: BlockHeight,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> impl Future<Output = Result<TreeStateCheckpointVerification, StepFailure>> + Send;
+
+    /// Verifies the row stored at exactly `height`.
+    fn verify_at(
+        &self,
+        height: BlockHeight,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> impl Future<Output = Result<TreeStateCheckpointRowVerification, String>> + Send;
+
+    /// Records that the cycle continues from `next_from`, with `damage`.
+    fn write_record(
+        &self,
+        next_from: BlockHeight,
+        damage: Option<CanonicalStoreDamage>,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// A `RocksDB` canonical secondary and the watermark file beside its primary.
+struct RocksDbCheckpointStore {
+    verifier: Arc<Mutex<RocksDbTreeStateVerifier>>,
+    watermark_file: WatermarkFile,
+}
+
+impl CheckpointStore for RocksDbCheckpointStore {
+    fn record_location(&self) -> String {
+        self.watermark_file.path.display().to_string()
+    }
+
+    async fn verify_from(
+        &self,
+        from: BlockHeight,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> Result<TreeStateCheckpointVerification, StepFailure> {
+        let verifier = Arc::clone(&self.verifier);
+        let activations = Arc::clone(activations);
+        tokio::task::spawn_blocking(move || {
+            let mut verifier = verifier.lock();
+            verifier
+                .try_catch_up()
+                .map_err(StepFailure::before_any_row)?;
+            let checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
+            verifier.record_resource_gauges();
+            drop(verifier);
+            checked.map_err(|error| StepFailure {
+                verified_rows: error.verified_rows,
+                next_from: Some(error.next_from),
+                reason: error.to_string(),
+            })
+        })
+        .await
+        .map_err(StepFailure::before_any_row)?
+    }
+
+    async fn verify_at(
+        &self,
+        height: BlockHeight,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> Result<TreeStateCheckpointRowVerification, String> {
+        let verifier = Arc::clone(&self.verifier);
+        let activations = Arc::clone(activations);
+        tokio::task::spawn_blocking(move || {
+            let mut verifier = verifier.lock();
+            verifier.try_catch_up()?;
+            let checked = verifier.verify_tree_state_checkpoint_at(height, &activations);
+            verifier.record_resource_gauges();
+            checked
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|checked| checked.map_err(|error: CanonicalStoreError| error.to_string()))
+    }
+
+    async fn write_record(
+        &self,
+        next_from: BlockHeight,
+        damage: Option<CanonicalStoreDamage>,
+    ) -> Result<(), String> {
+        let watermark_file = self.watermark_file.clone();
+        tokio::task::spawn_blocking(move || watermark_file.write(next_from, damage))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|written| written.map_err(|error| error.to_string()))
+    }
+}
+
+impl CheckpointStore for PostgresTreeStateVerifier {
+    fn record_location(&self) -> String {
+        "tree_state_verification table".to_owned()
+    }
+
+    async fn verify_from(
+        &self,
+        from: BlockHeight,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> Result<TreeStateCheckpointVerification, StepFailure> {
+        self.verify_tree_state_checkpoints(from, STEP_ROWS, Arc::clone(activations))
+            .await
+            .map_err(StepFailure::before_any_row)
+    }
+
+    async fn verify_at(
+        &self,
+        height: BlockHeight,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> Result<TreeStateCheckpointRowVerification, String> {
+        self.verify_tree_state_checkpoint_at(height, Arc::clone(activations))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn write_record(
+        &self,
+        next_from: BlockHeight,
+        damage: Option<CanonicalStoreDamage>,
+    ) -> Result<(), String> {
+        self.record(next_from, damage)
+            .await
+            .map_err(|error| error.to_string())
+    }
 }
 
 enum StepOutcome {
@@ -454,36 +568,30 @@ impl StepFailure {
 }
 
 /// Resumable state of the pass.
-struct VerificationPass {
-    verifier: Arc<Mutex<RocksDbTreeStateVerifier>>,
-    activations: Arc<NetworkUpgradeActivations>,
-    max_rows_per_second: NonZeroU32,
-    watermark_file: WatermarkFile,
+struct VerificationPass<Store> {
+    store: Store,
+    settings: PassSettings,
     progress: CycleProgress,
     /// Damage the pass reports and records, which a restart checks again.
     recorded_damage: Option<CanonicalStoreDamage>,
-    /// Height the watermark file records.
+    /// Height the progress record holds.
     recorded: Option<BlockHeight>,
     last_watermark_write: Instant,
     cycle_started_at: Instant,
 }
 
-impl VerificationPass {
-    /// Starts at the recorded height when the file names this store, and
-    /// keeps reporting the damage it records. A file the pass cannot read
+impl<Store: CheckpointStore> VerificationPass<Store> {
+    /// Starts at the recorded height when the record names this store, and
+    /// keeps reporting the damage it records. A record the pass cannot read
     /// is damage at an unknown height, checked by a cycle from the start.
     /// Damage reported from a record that names another store is cleared.
-    fn resume(verifier: RocksDbTreeStateVerifier, context: &TreeStateVerificationContext) -> Self {
-        let watermark_file = WatermarkFile::new(
-            &context.canonical_primary_path,
-            verifier.ready_evidence().construction_manifest_sha256,
-        );
-        let (next_from, recorded, recorded_damage) = match watermark_file.recorded() {
+    fn resume(store: Store, recorded: RecordedProgress, settings: PassSettings) -> Self {
+        let (next_from, recorded, recorded_damage) = match recorded {
             RecordedProgress::Absent => (BlockHeight::new(0), None, None),
             RecordedProgress::Unreadable(reason) => {
                 // `recorded_in` has logged the record it could not read.
-                if context.store_damage.current() != Some(CanonicalStoreDamage::UNKNOWN) {
-                    log_unreadable_record(&context.canonical_primary_path, &reason);
+                if settings.store_damage.current() != Some(CanonicalStoreDamage::UNKNOWN) {
+                    log_unreadable_record(&store.record_location(), &reason);
                 }
                 (
                     BlockHeight::new(0),
@@ -495,7 +603,7 @@ impl VerificationPass {
                 tracing::warn!(
                     target: "zinder::ingest",
                     event = "tree_state_verification_watermark_discarded",
-                    path = %watermark_file.path.display(),
+                    path = %store.record_location(),
                     "tree-state verification ignores progress recorded for another store and starts a new cycle"
                 );
                 (BlockHeight::new(0), None, None)
@@ -506,28 +614,65 @@ impl VerificationPass {
             } => (next_height, Some(next_height), damage),
         };
         match recorded_damage {
-            Some(damage) => context.store_damage.report(damage),
-            None if context.store_damage.current().is_some() => {
+            Some(damage) => settings.store_damage.report(damage),
+            None if settings.store_damage.current().is_some() => {
                 tracing::warn!(
                     target: "zinder::ingest",
                     event = "tree_state_verification_recorded_damage_discarded",
                     "the recorded canonical store damage names another store, so ingest no longer reports it"
                 );
-                context.store_damage.clear();
+                settings.store_damage.clear();
             }
             None => {}
         }
         record_watermark_metric(next_from);
         Self {
-            verifier: Arc::new(Mutex::new(verifier)),
-            activations: Arc::clone(&context.network_upgrade_activations),
-            max_rows_per_second: context.config.max_rows_per_second,
-            watermark_file,
+            store,
+            settings,
             progress: CycleProgress::starting_at(next_from),
             recorded_damage,
             recorded,
             last_watermark_write: Instant::now(),
             cycle_started_at: Instant::now(),
+        }
+    }
+
+    /// Checks recorded damage again, then verifies cycle after cycle while
+    /// historical work may run, until `cancel` fires or a row fails.
+    async fn run(mut self, cancel: &CancellationToken) {
+        tracing::info!(
+            target: "zinder::ingest",
+            event = "tree_state_verification_started",
+            from_height = self.progress.next_from.value(),
+            max_rows_per_second = self.settings.config.max_rows_per_second.get(),
+            "tree-state verification started"
+        );
+        if let Some(damage) = self.recorded_damage
+            && !self.recheck_recorded_damage(damage, cancel).await
+        {
+            return;
+        }
+        loop {
+            if wait_for_work_or_cancelled(|| self.settings.gate.record_open_metric(), cancel).await
+            {
+                return;
+            }
+            let pause = match self.step(cancel).await {
+                StepOutcome::Progressed => continue,
+                StepOutcome::Cancelled => return,
+                StepOutcome::CycleCompleted => CYCLE_INTERVAL,
+                StepOutcome::Damaged(mismatch) => {
+                    self.record_damage(&mismatch, cancel).await;
+                    return;
+                }
+                StepOutcome::Interrupted(reason) => {
+                    log_retry(&reason);
+                    RETRY_INTERVAL
+                }
+            };
+            if sleep_or_cancel(pause, cancel).await {
+                return;
+            }
         }
     }
 
@@ -540,7 +685,6 @@ impl VerificationPass {
     /// passes, and damage at an unknown height once a full cycle passes.
     async fn recheck_recorded_damage(
         &mut self,
-        context: &TreeStateVerificationContext,
         damage: CanonicalStoreDamage,
         cancel: &CancellationToken,
     ) -> bool {
@@ -558,7 +702,7 @@ impl VerificationPass {
             };
             match outcome {
                 StepOutcome::Damaged(mismatch) => {
-                    self.record_damage(context, &mismatch, cancel).await;
+                    self.record_damage(&mismatch, cancel).await;
                     return false;
                 }
                 StepOutcome::Cancelled => return false,
@@ -569,7 +713,7 @@ impl VerificationPass {
                         height = damage.height().map(BlockHeight::value),
                         "the canonical store damage ingest reported passes verification again; ingest attests the canonical store again"
                     );
-                    context.store_damage.clear();
+                    self.settings.store_damage.clear();
                     self.recorded_damage = None;
                     self.record_watermark(true).await;
                     return true;
@@ -587,19 +731,11 @@ impl VerificationPass {
     /// Verifies the row stored at exactly `height`. A missing row is
     /// damage there, because the store never drops a settled row.
     async fn recheck_row(&self, height: BlockHeight) -> StepOutcome {
-        let verifier = Arc::clone(&self.verifier);
-        let activations = Arc::clone(&self.activations);
-        let checked = tokio::task::spawn_blocking(move || {
-            let mut verifier = verifier.lock();
-            verifier.try_catch_up()?;
-            let checked = verifier.verify_tree_state_checkpoint_at(height, &activations);
-            verifier.record_resource_gauges();
-            checked
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|checked| checked.map_err(|error: CanonicalStoreError| error.to_string()));
-        match checked {
+        match self
+            .store
+            .verify_at(height, &self.settings.network_upgrade_activations)
+            .await
+        {
             Ok(TreeStateCheckpointRowVerification::Intact) => StepOutcome::Progressed,
             Ok(TreeStateCheckpointRowVerification::Absent) => {
                 StepOutcome::Damaged(TreeStateCheckpointMismatch {
@@ -620,7 +756,14 @@ impl VerificationPass {
     /// Verifies up to [`STEP_ROWS`] rows and paces the pass by the rows read,
     /// including rows a step that fails verified before it failed.
     async fn step(&mut self, cancel: &CancellationToken) -> StepOutcome {
-        let verification = match self.verify_from_next().await {
+        let verification = match self
+            .store
+            .verify_from(
+                self.progress.next_from,
+                &self.settings.network_upgrade_activations,
+            )
+            .await
+        {
             Ok(verification) => verification,
             Err(failure) => {
                 self.progress
@@ -649,34 +792,10 @@ impl VerificationPass {
         StepOutcome::Progressed
     }
 
-    /// Catches the verifier up and verifies the next rows on a blocking
-    /// thread.
-    async fn verify_from_next(&self) -> Result<TreeStateCheckpointVerification, StepFailure> {
-        let verifier = Arc::clone(&self.verifier);
-        let activations = Arc::clone(&self.activations);
-        let from = self.progress.next_from;
-        tokio::task::spawn_blocking(move || {
-            let mut verifier = verifier.lock();
-            verifier
-                .try_catch_up()
-                .map_err(StepFailure::before_any_row)?;
-            let checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
-            verifier.record_resource_gauges();
-            drop(verifier);
-            checked.map_err(|error| StepFailure {
-                verified_rows: error.verified_rows,
-                next_from: Some(error.next_from),
-                reason: error.to_string(),
-            })
-        })
-        .await
-        .map_err(StepFailure::before_any_row)?
-    }
-
     /// Holds the pass so the rows it verifies stay under the configured rate
     /// on average, returning whether it was cancelled.
     async fn pace(&self, rows: u32, cancel: &CancellationToken) -> bool {
-        let pause = pacing_pause(rows, self.max_rows_per_second);
+        let pause = pacing_pause(rows, self.settings.config.max_rows_per_second);
         cancel.is_cancelled() || (!pause.is_zero() && sleep_or_cancel(pause, cancel).await)
     }
 
@@ -705,17 +824,16 @@ impl VerificationPass {
     /// checks the damage again.
     ///
     /// The report comes first and never depends on the record: recording
-    /// waits on two syncs, readers must not attest the store meanwhile, and
-    /// a write that fails is retried, with backoff, until it is durable or
-    /// `cancel` fires.
+    /// waits on a durable write, readers must not attest the store
+    /// meanwhile, and a write that fails is retried, with backoff, until it
+    /// is durable or `cancel` fires.
     async fn record_damage(
         &mut self,
-        context: &TreeStateVerificationContext,
         mismatch: &TreeStateCheckpointMismatch,
         cancel: &CancellationToken,
     ) {
         let damage = CanonicalStoreDamage::from(mismatch);
-        report_damage(context, damage, &mismatch.reason);
+        report_damage(&self.settings, damage, &mismatch.reason);
         self.recorded_damage = Some(damage);
         self.progress.next_from = mismatch.height;
         let mut failed_attempts: u32 = 0;
@@ -761,12 +879,9 @@ impl VerificationPass {
     async fn write_watermark(&mut self) -> Result<(), String> {
         let next_from = self.progress.next_from;
         record_watermark_metric(next_from);
-        let watermark_file = self.watermark_file.clone();
-        let damage = self.recorded_damage;
-        tokio::task::spawn_blocking(move || watermark_file.write(next_from, damage))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|written| written.map_err(|error| error.to_string()))?;
+        self.store
+            .write_record(next_from, self.recorded_damage)
+            .await?;
         self.recorded = Some(next_from);
         self.last_watermark_write = Instant::now();
         Ok(())
@@ -776,18 +891,14 @@ impl VerificationPass {
 /// Reports `damage` through the store-damage signal and parks ingest
 /// readiness with it, unless another terminal cause, such as a writer parked
 /// on a reorg deeper than its window, already parks it.
-fn report_damage(
-    context: &TreeStateVerificationContext,
-    damage: CanonicalStoreDamage,
-    reason: &str,
-) {
-    context.store_damage.report(damage);
-    let readiness = context.gate.readiness();
+fn report_damage(settings: &PassSettings, damage: CanonicalStoreDamage, reason: &str) {
+    settings.store_damage.report(damage);
+    let readiness = settings.gate.readiness();
     let admission = readiness.admission_state();
     let parked = readiness.park_admission_unless_parked(ReadinessState {
         current_height: admission.current_height,
         target_height: admission.target_height,
-        ..ReadinessState::not_ready(damage.readiness_cause())
+        ..ReadinessState::not_ready(damage_readiness_cause(damage))
     });
     metrics::counter!("zinder_ingest_tree_state_verification_mismatches_total").increment(1);
     tracing::error!(

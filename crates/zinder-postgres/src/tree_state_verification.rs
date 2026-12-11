@@ -1,0 +1,572 @@
+//! Verifying stored tree-state checkpoints of a PostgreSQL canonical store.
+//!
+//! A stored tree-state read serves a `tree_state_checkpoint` row after
+//! checking only its framing. [`PostgresTreeStateVerifier`] reads settled rows
+//! again in bounded pages, each with the canonical header at its height, and
+//! checks every row with [`verify_stored_tree_state_checkpoint`], the check
+//! `RocksDB` stores share. A row must also name the canonical block hash at
+//! its height. A read that PostgreSQL refuses because a data page or index
+//! fails its checksum is damage at or above the page's first height.
+//!
+//! The pass that drives the verifier records where its cycle continues, and
+//! any damage it found, in the `tree_state_verification` table. Every reader
+//! reads that record with its writer status and refuses traffic while it
+//! names damage, so the record is how PostgreSQL readers learn of damage.
+
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
+
+use tokio_postgres::{Row, Transaction, types::Type};
+use zinder_core::{BlockHash, BlockHeight, NetworkUpgradeActivations, ShieldedProtocol};
+use zinder_store::{
+    ArtifactFamily, CanonicalCheckpointBlock, CanonicalStoreDamage, CanonicalStoreDamageSite,
+    StoredTreeStateCheckpoint, TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
+    TreeStateCheckpointRowVerification, TreeStateCheckpointVerification,
+    verify_stored_tree_state_checkpoint,
+};
+
+use crate::{
+    PostgresStoreError,
+    connection::PostgresClientPool,
+    encoding::{decode_stored_checkpoint_frontiers, i64_to_u32, slice_to_array32, u64_to_i64},
+    writer::verify_and_renew_fence_txn,
+};
+
+/// SQLSTATE codes PostgreSQL returns when a data page or an index fails its
+/// checksum or structure checks.
+const CORRUPTION_SQLSTATES: [&str; 2] = ["XX001", "XX002"];
+
+const DAMAGE_SITE_ROW: &str = "row";
+const DAMAGE_SITE_AT_OR_ABOVE: &str = "at_or_above";
+const DAMAGE_SITE_UNKNOWN: &str = "unknown";
+
+/// What the `tree_state_verification` table records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PostgresTreeStateVerificationRecord {
+    /// No pass has recorded progress for this store.
+    Absent,
+    /// A record the pass cannot use, for this reason.
+    Unreadable(String),
+    /// Where the recorded cycle continues, and any damage it found.
+    Recorded {
+        /// Height the cycle continues from.
+        next_height: BlockHeight,
+        /// Damage the pass found, which readers refuse traffic over.
+        damage: Option<CanonicalStoreDamage>,
+    },
+}
+
+/// Reads stored tree-state checkpoints of a READY PostgreSQL canonical store
+/// back for verification, and records the pass's progress.
+///
+/// It uses its own single connection, so verification never waits on or
+/// delays the writer's commits. Every record write checks the writer fence
+/// of the writer that created it.
+pub struct PostgresTreeStateVerifier {
+    pool: PostgresClientPool,
+    owner_id: String,
+    lease_term: u64,
+    lease_ttl: Duration,
+}
+
+/// One row a verification page read, with the canonical block at its height.
+struct CheckpointRow {
+    height: BlockHeight,
+    block_hash: Vec<u8>,
+    block_time: i64,
+    frontiers_bytes: Vec<u8>,
+    canonical_hash: Option<Vec<u8>>,
+    canonical_block_time: Option<i64>,
+}
+
+impl PostgresTreeStateVerifier {
+    pub(crate) fn new(
+        pool: PostgresClientPool,
+        owner_id: String,
+        lease_term: u64,
+        lease_ttl: Duration,
+    ) -> Self {
+        Self {
+            pool,
+            owner_id,
+            lease_term,
+            lease_ttl,
+        }
+    }
+
+    /// Verifies up to `max_rows` settled checkpoint rows, in height order,
+    /// from `from` through the settled tip, as
+    /// `RocksDbTreeStateVerifier::verify_tree_state_checkpoints` does.
+    ///
+    /// The rows and their headers come from one statement, so they share one
+    /// snapshot. Hashing runs on a blocking thread. An error means the rows
+    /// could not be read, and none were verified.
+    pub async fn verify_tree_state_checkpoints(
+        &self,
+        from: BlockHeight,
+        max_rows: NonZeroU32,
+        network_upgrade_activations: Arc<NetworkUpgradeActivations>,
+    ) -> Result<TreeStateCheckpointVerification, PostgresStoreError> {
+        let schema = self.pool.schema_name();
+        // One row more than the page shows whether rows remain after it.
+        let limit = i64::from(max_rows.get()) + 1;
+        let sql = format!(
+            "{} AND c.height >= $1 AND c.height <= m.settled_tip_height ORDER BY c.height LIMIT $2",
+            checkpoint_rows_sql(schema)
+        );
+        let rows = match self
+            .pool
+            .query_typed(
+                "reading tree-state checkpoints for verification",
+                &sql,
+                &[(&i64::from(from.value()), Type::INT8), (&limit, Type::INT8)],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) if is_corruption(&error) => {
+                return Ok(TreeStateCheckpointVerification {
+                    verified_rows: 0,
+                    mismatch: Some(TreeStateCheckpointMismatch {
+                        height: from,
+                        kind: TreeStateCheckpointMismatchKind::UnreadableEntry,
+                        pool: None,
+                        reason: format!(
+                            "a stored tree_state_checkpoint page at or above this height is corrupt: {error}"
+                        ),
+                    }),
+                    next_from: from,
+                    reached_settled_tip: false,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let reached_settled_tip = rows.len() <= max_rows_len(max_rows);
+        let rows = rows
+            .iter()
+            .take(max_rows_len(max_rows))
+            .map(CheckpointRow::decode)
+            .collect::<Result<Vec<_>, _>>()?;
+        verify_rows_blocking(rows, from, reached_settled_tip, network_upgrade_activations).await
+    }
+
+    /// Verifies the checkpoint stored at exactly `height`, as
+    /// [`Self::verify_tree_state_checkpoints`] verifies a row.
+    pub async fn verify_tree_state_checkpoint_at(
+        &self,
+        height: BlockHeight,
+        network_upgrade_activations: Arc<NetworkUpgradeActivations>,
+    ) -> Result<TreeStateCheckpointRowVerification, PostgresStoreError> {
+        let sql = format!(
+            "{} AND c.height = $1",
+            checkpoint_rows_sql(self.pool.schema_name())
+        );
+        let row = match self
+            .pool
+            .query_typed_opt(
+                "reading one tree-state checkpoint for verification",
+                &sql,
+                &[(&i64::from(height.value()), Type::INT8)],
+            )
+            .await
+        {
+            Ok(Some(row)) => CheckpointRow::decode(&row)?,
+            Ok(None) => return Ok(TreeStateCheckpointRowVerification::Absent),
+            Err(error) if is_corruption(&error) => {
+                return Ok(TreeStateCheckpointRowVerification::Mismatch(
+                    TreeStateCheckpointMismatch {
+                        height,
+                        kind: TreeStateCheckpointMismatchKind::Row,
+                        pool: None,
+                        reason: format!(
+                            "the stored tree_state_checkpoint page holding this height is corrupt: {error}"
+                        ),
+                    },
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let verification =
+            verify_rows_blocking(vec![row], height, true, network_upgrade_activations).await?;
+        Ok(verification.mismatch.map_or(
+            TreeStateCheckpointRowVerification::Intact,
+            TreeStateCheckpointRowVerification::Mismatch,
+        ))
+    }
+
+    /// Reads what the pass last recorded.
+    pub async fn recorded(
+        &self,
+    ) -> Result<PostgresTreeStateVerificationRecord, PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        self.pool
+            .with_read_transaction("reading the tree-state verification record", move |txn| {
+                Box::pin(async move {
+                    let record = read_verification_record(&txn, &schema).await?;
+                    Ok((txn, record))
+                })
+            })
+            .await
+    }
+
+    /// Records that the cycle continues from `next_height`, with the damage
+    /// the pass found, if any.
+    ///
+    /// The write runs in one transaction with the writer-fence check, so it
+    /// fails once another writer holds the store.
+    pub async fn record(
+        &self,
+        next_height: BlockHeight,
+        damage: Option<CanonicalStoreDamage>,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let owner_id = self.owner_id.clone();
+        let term = self.lease_term;
+        let ttl = self.lease_ttl;
+        let term_i64 = u64_to_i64(term, "lease_term")?;
+        let (site, damage_height) = damage.map_or((None, None), |damage| match damage.site {
+            CanonicalStoreDamageSite::Row(height) => {
+                (Some(DAMAGE_SITE_ROW), Some(i64::from(height.value())))
+            }
+            CanonicalStoreDamageSite::AtOrAbove(height) => (
+                Some(DAMAGE_SITE_AT_OR_ABOVE),
+                Some(i64::from(height.value())),
+            ),
+            CanonicalStoreDamageSite::Unknown => (Some(DAMAGE_SITE_UNKNOWN), None),
+        });
+        let pool_name = damage
+            .and_then(|damage| damage.pool)
+            .map(ShieldedProtocol::rpc_pool_name);
+        self.pool
+            .with_write_transaction("recording tree-state verification progress", move |txn| {
+                Box::pin(async move {
+                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
+                    txn.execute_typed(
+                        &format!(
+                            "INSERT INTO {schema}.tree_state_verification
+                                 (id, next_height, damage_site, damage_height, damage_pool,
+                                  lease_term, recorded_at)
+                             VALUES (1, $1, $2, $3, $4, $5, clock_timestamp())
+                             ON CONFLICT (id) DO UPDATE SET
+                                next_height = EXCLUDED.next_height,
+                                damage_site = EXCLUDED.damage_site,
+                                damage_height = EXCLUDED.damage_height,
+                                damage_pool = EXCLUDED.damage_pool,
+                                lease_term = EXCLUDED.lease_term,
+                                recorded_at = EXCLUDED.recorded_at"
+                        ),
+                        &[
+                            (&i64::from(next_height.value()), Type::INT8),
+                            (&site, Type::TEXT),
+                            (&damage_height, Type::INT8),
+                            (&pool_name, Type::TEXT),
+                            (&term_i64, Type::INT8),
+                        ],
+                    )
+                    .await
+                    .map_err(|err| {
+                        PostgresStoreError::sql("recording tree-state verification progress", &err)
+                    })?;
+                    Ok((txn, ()))
+                })
+            })
+            .await
+    }
+}
+
+/// Selects checkpoint rows with the store's history predecessor and the
+/// canonical header at each row's height; callers append the height filter.
+fn checkpoint_rows_sql(schema: &str) -> String {
+    format!(
+        "SELECT c.height, c.block_hash, c.block_time, c.frontiers_bytes, \
+                CASE WHEN c.height = m.history_predecessor_height \
+                     THEN m.history_predecessor_hash ELSE h.block_hash END, \
+                CASE WHEN c.height = m.history_predecessor_height \
+                     THEN m.history_predecessor_timestamp ELSE h.block_time END \
+         FROM {schema}.store_metadata m \
+         JOIN {schema}.tree_state_checkpoint c ON TRUE \
+         LEFT JOIN {schema}.block_header h ON h.height = c.height \
+         WHERE m.id = 1 AND m.ready"
+    )
+}
+
+const fn max_rows_len(max_rows: NonZeroU32) -> usize {
+    // Supported targets have at least 32-bit pointers.
+    max_rows.get() as usize
+}
+
+impl CheckpointRow {
+    fn decode(row: &Row) -> Result<Self, PostgresStoreError> {
+        Ok(Self {
+            height: BlockHeight::new(i64_to_u32(
+                row.get(0),
+                ArtifactFamily::TreeState,
+                "tree_state_checkpoint.height",
+            )?),
+            block_hash: row.get(1),
+            block_time: row.get(2),
+            frontiers_bytes: row.get(3),
+            canonical_hash: row.get(4),
+            canonical_block_time: row.get(5),
+        })
+    }
+
+    /// Checks the row with the shared check, after its framing, its block
+    /// time's range, and its block hash.
+    fn verify(
+        self,
+        network_upgrade_activations: &NetworkUpgradeActivations,
+    ) -> Option<TreeStateCheckpointMismatch> {
+        let height = self.height;
+        let mismatch = |reason: String| TreeStateCheckpointMismatch {
+            height,
+            kind: TreeStateCheckpointMismatchKind::Row,
+            pool: None,
+            reason,
+        };
+        let frontiers = match decode_stored_checkpoint_frontiers(&self.frontiers_bytes) {
+            Ok(frontiers) => frontiers,
+            Err(error) => return Some(mismatch(error.to_string())),
+        };
+        let Ok(block_time_seconds) = u32::try_from(self.block_time) else {
+            return Some(mismatch(format!(
+                "the checkpoint block time {} is outside the u32 range",
+                self.block_time
+            )));
+        };
+        let canonical_block = self.canonical_block();
+        verify_stored_tree_state_checkpoint(
+            StoredTreeStateCheckpoint {
+                height,
+                block_time_seconds,
+                frontiers,
+            },
+            network_upgrade_activations,
+            || Ok::<_, std::convert::Infallible>(canonical_block),
+        )
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// The canonical block the row must match: the history predecessor,
+    /// which has no retained header, or the canonical header at its height,
+    /// whose hash must be the one the row names.
+    fn canonical_block(&self) -> CanonicalCheckpointBlock {
+        let (Some(canonical_hash), Some(canonical_block_time)) =
+            (self.canonical_hash.as_deref(), self.canonical_block_time)
+        else {
+            return CanonicalCheckpointBlock::Unusable(
+                "no canonical block header is stored at the checkpoint's height".to_owned(),
+            );
+        };
+        let canonical_hash = slice_to_array32(
+            canonical_hash,
+            ArtifactFamily::BlockHeader,
+            "block_header.block_hash",
+        )
+        .map(BlockHash::from_bytes);
+        let row_hash = slice_to_array32(
+            &self.block_hash,
+            ArtifactFamily::TreeState,
+            "tree_state_checkpoint.block_hash",
+        )
+        .map(BlockHash::from_bytes);
+        match (row_hash, canonical_hash) {
+            (Ok(row_hash), Ok(canonical_hash)) if row_hash == canonical_hash => {
+                CanonicalCheckpointBlock::BlockTime(canonical_block_time)
+            }
+            (Ok(_), Ok(_)) => CanonicalCheckpointBlock::Unusable(
+                "the checkpoint names another block than the canonical block at its height"
+                    .to_owned(),
+            ),
+            (Err(error), _) | (_, Err(error)) => {
+                CanonicalCheckpointBlock::Unusable(error.to_string())
+            }
+        }
+    }
+}
+
+/// Verifies `rows`, read from `from`, on a blocking thread, stopping at the
+/// first that fails.
+async fn verify_rows_blocking(
+    rows: Vec<CheckpointRow>,
+    from: BlockHeight,
+    reached_settled_tip: bool,
+    network_upgrade_activations: Arc<NetworkUpgradeActivations>,
+) -> Result<TreeStateCheckpointVerification, PostgresStoreError> {
+    tokio::task::spawn_blocking(move || {
+        let mut verification = TreeStateCheckpointVerification {
+            verified_rows: 0,
+            mismatch: None,
+            next_from: from,
+            reached_settled_tip: false,
+        };
+        for row in rows {
+            let height = row.height;
+            if let Some(mismatch) = row.verify(&network_upgrade_activations) {
+                verification.next_from = height;
+                verification.mismatch = Some(mismatch);
+                return verification;
+            }
+            verification.verified_rows += 1;
+            verification.next_from = height.next().unwrap_or(height);
+        }
+        verification.reached_settled_tip = reached_settled_tip;
+        verification
+    })
+    .await
+    .map_err(|error| PostgresStoreError::Config {
+        reason: format!("tree-state verification task failed: {error}"),
+    })
+}
+
+fn is_corruption(error: &PostgresStoreError) -> bool {
+    matches!(
+        error,
+        PostgresStoreError::Sql { code: Some(code), .. }
+            if CORRUPTION_SQLSTATES.contains(&code.as_str())
+    )
+}
+
+/// Reads the verification record inside `txn`.
+pub(crate) async fn read_verification_record(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<PostgresTreeStateVerificationRecord, PostgresStoreError> {
+    let sql = format!(
+        "SELECT next_height, damage_site, damage_height, damage_pool
+         FROM {schema}.tree_state_verification WHERE id = 1"
+    );
+    let Some(row) = txn
+        .query_typed_opt(&sql, &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading tree_state_verification", &err))?
+    else {
+        return Ok(PostgresTreeStateVerificationRecord::Absent);
+    };
+    Ok(decode_verification_record(
+        row.get(0),
+        row.get(1),
+        row.get(2),
+        row.get(3),
+    ))
+}
+
+/// Returns the damage the verification record names, damage at an unknown
+/// height when the record cannot be used, or `None`.
+pub(crate) async fn read_recorded_damage(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<Option<CanonicalStoreDamage>, PostgresStoreError> {
+    Ok(match read_verification_record(txn, schema).await? {
+        PostgresTreeStateVerificationRecord::Absent => None,
+        PostgresTreeStateVerificationRecord::Unreadable(_) => Some(CanonicalStoreDamage::UNKNOWN),
+        PostgresTreeStateVerificationRecord::Recorded { damage, .. } => damage,
+    })
+}
+
+fn decode_verification_record(
+    next_height: i64,
+    site: Option<&str>,
+    damage_height: Option<i64>,
+    pool: Option<&str>,
+) -> PostgresTreeStateVerificationRecord {
+    let Ok(next_height) = u32::try_from(next_height) else {
+        return PostgresTreeStateVerificationRecord::Unreadable(format!(
+            "recorded next height {next_height} is outside the u32 range"
+        ));
+    };
+    let damage_height = damage_height.map(u32::try_from).transpose();
+    let site = match (site, damage_height) {
+        (None, _) => None,
+        (Some(DAMAGE_SITE_ROW), Ok(Some(height))) => {
+            Some(CanonicalStoreDamageSite::Row(BlockHeight::new(height)))
+        }
+        (Some(DAMAGE_SITE_AT_OR_ABOVE), Ok(Some(height))) => Some(
+            CanonicalStoreDamageSite::AtOrAbove(BlockHeight::new(height)),
+        ),
+        (Some(DAMAGE_SITE_UNKNOWN), _) => Some(CanonicalStoreDamageSite::Unknown),
+        (Some(other), _) => {
+            return PostgresTreeStateVerificationRecord::Unreadable(format!(
+                "recorded damage site '{other}' names no height this release reads"
+            ));
+        }
+    };
+    let pool = match pool.map(|name| (name, ShieldedProtocol::from_rpc_pool_name(name))) {
+        None => None,
+        Some((_, Some(pool))) => Some(pool),
+        Some((name, None)) => {
+            return PostgresTreeStateVerificationRecord::Unreadable(format!(
+                "recorded damage pool '{name}' names no pool this release reads"
+            ));
+        }
+    };
+    PostgresTreeStateVerificationRecord::Recorded {
+        next_height: BlockHeight::new(next_height),
+        damage: site.map(|site| CanonicalStoreDamage { site, pool }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_keeps_each_damage_site_and_its_pool() {
+        assert_eq!(
+            decode_verification_record(41, None, None, None),
+            PostgresTreeStateVerificationRecord::Recorded {
+                next_height: BlockHeight::new(41),
+                damage: None,
+            }
+        );
+        assert_eq!(
+            decode_verification_record(200, Some(DAMAGE_SITE_ROW), Some(200), Some("sapling")),
+            PostgresTreeStateVerificationRecord::Recorded {
+                next_height: BlockHeight::new(200),
+                damage: Some(CanonicalStoreDamage {
+                    site: CanonicalStoreDamageSite::Row(BlockHeight::new(200)),
+                    pool: Some(ShieldedProtocol::Sapling),
+                }),
+            }
+        );
+        assert_eq!(
+            decode_verification_record(41, Some(DAMAGE_SITE_AT_OR_ABOVE), Some(41), None),
+            PostgresTreeStateVerificationRecord::Recorded {
+                next_height: BlockHeight::new(41),
+                damage: Some(CanonicalStoreDamage {
+                    site: CanonicalStoreDamageSite::AtOrAbove(BlockHeight::new(41)),
+                    pool: None,
+                }),
+            }
+        );
+        assert_eq!(
+            decode_verification_record(0, Some(DAMAGE_SITE_UNKNOWN), None, None),
+            PostgresTreeStateVerificationRecord::Recorded {
+                next_height: BlockHeight::new(0),
+                damage: Some(CanonicalStoreDamage::UNKNOWN),
+            }
+        );
+    }
+
+    /// Only a missing row reads as a store never found damaged.
+    #[test]
+    fn a_record_that_cannot_be_used_is_unreadable() {
+        for (next_height, site, damage_height) in [
+            (-1, None, None),
+            (0, Some(DAMAGE_SITE_ROW), None),
+            (0, Some(DAMAGE_SITE_AT_OR_ABOVE), Some(-1)),
+            (0, Some("elsewhere"), Some(1)),
+        ] {
+            assert!(
+                matches!(
+                    decode_verification_record(next_height, site, damage_height, None),
+                    PostgresTreeStateVerificationRecord::Unreadable(_)
+                ),
+                "{next_height} {site:?} {damage_height:?}"
+            );
+        }
+        assert!(matches!(
+            decode_verification_record(0, Some(DAMAGE_SITE_ROW), Some(1), Some("elsewhere")),
+            PostgresTreeStateVerificationRecord::Unreadable(_)
+        ));
+    }
+}

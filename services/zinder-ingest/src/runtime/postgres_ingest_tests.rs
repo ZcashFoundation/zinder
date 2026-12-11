@@ -13,6 +13,7 @@ use zinder_runtime::ComposedReadiness;
 use zinder_source::ZebraJsonRpcSource;
 
 mod nu8_chain;
+mod tree_state_verification;
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
@@ -1878,6 +1879,10 @@ impl PostgresIngestFixture {
             readiness,
             cancel,
             endpoint_monitor: None,
+            verification: (
+                crate::HistoricalWorkGate::new(readiness.clone()),
+                crate::CanonicalStoreDamageSignal::default(),
+            ),
         }))
         .await;
         outcome?;
@@ -1924,6 +1929,12 @@ fn postgres_ingest_fixture(
         ("ZINDER_STORAGE__POSTGRES__SCHEMA", schema),
         ("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable".to_owned()),
         ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "fs".to_owned()),
+        // Fixture checkpoints carry no frontiers, so only the tests that
+        // build verifiable rows run the verification pass.
+        (
+            "ZINDER_INGEST__TREE_STATE_VERIFICATION__ENABLED",
+            "false".to_owned(),
+        ),
         (
             "ZINDER_STORAGE__SEGMENT_STORE__PATH",
             temporary.path().display().to_string(),
@@ -2028,6 +2039,25 @@ async fn publish_postgres_ingest_test_chain(
     chain: &[zinder_core::BlockId],
     settled_tip: zinder_core::BlockId,
 ) -> eyre::Result<()> {
+    publish_postgres_ingest_test_chain_with(
+        config,
+        reorg,
+        activations,
+        (chain, settled_tip),
+        |_| zinder_core::CommitmentTreeFrontiers::default(),
+    )
+    .await
+}
+
+/// Publishes a READY store as [`publish_postgres_ingest_test_chain`] does,
+/// whose checkpoint at each height carries `frontiers_at` that height.
+async fn publish_postgres_ingest_test_chain_with(
+    config: zinder_postgres::PostgresWriterConfig,
+    reorg: zinder_store::CanonicalReorgPolicy,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    (chain, settled_tip): (&[zinder_core::BlockId], zinder_core::BlockId),
+    frontiers_at: impl Fn(zinder_core::BlockHeight) -> zinder_core::CommitmentTreeFrontiers,
+) -> eyre::Result<()> {
     use zinder_core::UnixTimestampMillis;
     use zinder_store::{CanonicalStoreBuildPlan, RawBlobRetention};
 
@@ -2037,7 +2067,13 @@ async fn publish_postgres_ingest_test_chain(
     let mut parent = activations.network().genesis_hash();
     let mut blocks = Vec::with_capacity(chain.len());
     for block_id in chain {
-        blocks.push(test_build_block(*block_id, parent)?);
+        let mut block = test_build_block(*block_id, parent)?;
+        block.tree_state_checkpoint = Some(zinder_core::CommitmentTreeCheckpoint::new(
+            *block_id,
+            1,
+            frontiers_at(block_id.height),
+        ));
+        blocks.push(block);
         parent = block_id.hash;
     }
     let plan =

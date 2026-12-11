@@ -116,6 +116,9 @@ pub struct PostgresWriterFenceStatus {
     /// The first block the canonical writer's build cannot decode, as the
     /// writer last recorded it, whatever lease term recorded it.
     pub upgrade_not_decodable: Option<PostgresWriterUpgradePark>,
+    /// Damage the tree-state verification pass recorded in the store, which
+    /// readers refuse traffic over until a pass finds the damaged row intact.
+    pub canonical_store_damaged: Option<zinder_store::CanonicalStoreDamage>,
 }
 
 /// The first block a PostgreSQL canonical writer's build cannot decode.
@@ -2444,7 +2447,7 @@ async fn load_admitted_state(
                     CatalogRead::Skip | CatalogRead::Open => None,
                 };
                 let meta_sql = admission_metadata_sql(&schema_owned);
-                let (row_opt, fence, upgrade_park) = tokio::try_join!(
+                let (row_opt, fence, upgrade_park, store_damage) = tokio::try_join!(
                     async {
                         txn.query_typed_opt(&meta_sql, &[(&admission_lsn, Type::TEXT)])
                             .await
@@ -2457,6 +2460,7 @@ async fn load_admitted_state(
                     },
                     read_writer_fence_row(&txn, &schema_owned),
                     read_writer_upgrade_park_row(&txn, &schema_owned),
+                    crate::tree_state_verification::read_recorded_damage(&txn, &schema_owned),
                 )?;
                 let row = row_opt.ok_or_else(|| PostgresStoreError::StoreNotReady {
                     schema: schema_owned.clone(),
@@ -2484,8 +2488,12 @@ async fn load_admitted_state(
                 let decoded =
                     decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
                 let sealed_tip = row.get("sealed_tip");
-                let mut state =
-                    build_admitted_store_state(decoded, fence, upgrade_park, sealed_tip);
+                let mut state = build_admitted_store_state(
+                    decoded,
+                    fence,
+                    (upgrade_park, store_damage),
+                    sealed_tip,
+                );
                 load_ready_catalog(&txn, &schema_owned, &row, catalog_read, &mut state).await?;
                 Ok((txn, Some(state)))
             })
@@ -2890,7 +2898,10 @@ async fn read_writer_fence_row(
 fn build_admitted_store_state(
     meta: DecodedAdmittedMetadata,
     fence_tuple: (Option<String>, Option<u64>, bool, i64),
-    upgrade_not_decodable: Option<PostgresWriterUpgradePark>,
+    (upgrade_not_decodable, canonical_store_damaged): (
+        Option<PostgresWriterUpgradePark>,
+        Option<zinder_store::CanonicalStoreDamage>,
+    ),
     sealed_tip: i64,
 ) -> AdmittedStoreState {
     let (owner_id, lease_term, lease_active, lease_expires_in_ms) = fence_tuple;
@@ -2922,6 +2933,7 @@ fn build_admitted_store_state(
             metadata_updated_age_ms: meta.metadata_updated_age_ms,
             activation_schedule: meta.activation_schedule,
             upgrade_not_decodable,
+            canonical_store_damaged,
         },
     }
 }

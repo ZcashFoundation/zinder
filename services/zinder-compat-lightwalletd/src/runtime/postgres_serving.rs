@@ -492,6 +492,16 @@ fn pg_admission(
     within_ceiling: bool,
 ) -> ReadinessState {
     let visible_height = Some(fence.epoch.visible_tip_height.value());
+    if let Some(damage) = fence.canonical_store_damaged {
+        // Damage refuses traffic first and has no staleness allowance.
+        return ReadinessState {
+            current_height: visible_height,
+            ..ReadinessState::not_ready(ReadinessCause::canonical_store_damaged(
+                damage.height(),
+                damage.pool,
+            ))
+        };
+    }
     if fence
         .upgrade_not_decodable
         .is_some_and(|park| park.tip_unconfirmed)
@@ -1495,6 +1505,7 @@ mod tests {
             lease_expires_in_ms: -299_999,
             metadata_updated_age_ms: 301_000,
             activation_schedule: None,
+            canonical_store_damaged: None,
             upgrade_not_decodable: None,
         };
         let ceiling = Duration::from_secs(300);
@@ -1570,6 +1581,7 @@ mod tests {
             lease_expires_in_ms: 10_000,
             metadata_updated_age_ms: 0,
             activation_schedule: None,
+            canonical_store_damaged: None,
             upgrade_not_decodable: Some(zinder_postgres::PostgresWriterUpgradePark {
                 height: zinder_core::BlockHeight::new(101),
                 consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
@@ -1610,6 +1622,62 @@ mod tests {
         assert_eq!(readiness.runtime().report().cause, ReadinessCause::Ready);
     }
 
+    /// Damage the writer recorded in the store refuses traffic, even while
+    /// the writer's lease is within its staleness allowance, and leaves when
+    /// the writer clears the record.
+    #[tokio::test]
+    async fn recorded_canonical_store_damage_refuses_traffic_until_the_writer_clears_it() {
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        readiness
+            .dependencies()
+            .canonical_admission()
+            .publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        let epoch = epoch(20, 100);
+        let damage = zinder_store::CanonicalStoreDamage {
+            site: zinder_store::CanonicalStoreDamageSite::Row(zinder_core::BlockHeight::new(42)),
+            pool: Some(zinder_core::ShieldedProtocol::Sapling),
+        };
+        let mut fence = PostgresWriterFenceStatus {
+            epoch,
+            fence: CanonicalEventFence::new(
+                epoch.id,
+                20,
+                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                    100,
+                    [0; 32],
+                ),
+            ),
+            owner_id: Some("writer".to_owned()),
+            lease_term: Some(1),
+            lease_active: false,
+            lease_expires_in_ms: -1_000,
+            metadata_updated_age_ms: 0,
+            activation_schedule: None,
+            canonical_store_damaged: Some(damage),
+            upgrade_not_decodable: None,
+        };
+        let ceiling = Duration::from_secs(300);
+
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        let damaged = readiness.runtime().report();
+        assert!(!damaged.is_ready);
+        assert_eq!(damaged.current_height, Some(100));
+        assert_eq!(
+            damaged.cause,
+            ReadinessCause::canonical_store_damaged(damage.height(), damage.pool)
+        );
+
+        fence.canonical_store_damaged = None;
+        fence.lease_active = true;
+        fence.lease_expires_in_ms = 10_000;
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        let cleared = readiness.runtime().report();
+        assert!(cleared.is_ready);
+        assert_eq!(cleared.cause, ReadinessCause::Ready);
+    }
+
     /// A hold recorded with an unconfirmed tip refuses traffic before the
     /// mempool heartbeat probe answers, so a stalled probe cannot keep the
     /// previous admitting state in front of requests.
@@ -1635,6 +1703,7 @@ mod tests {
             lease_expires_in_ms: 10_000,
             metadata_updated_age_ms: 0,
             activation_schedule: None,
+            canonical_store_damaged: None,
             upgrade_not_decodable: None,
         };
         let ceiling = Duration::from_secs(300);
