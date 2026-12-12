@@ -75,6 +75,11 @@ bash "$validator" \
   --release-images-catalog "$release_images_catalog"
 ci_pr_workflow="$repository_root/.github/workflows/ci-pr.yml"
 bash "$validator" --ci-pr-workflow "$ci_pr_workflow"
+sed 's/--profile=ci-postgres --run-ignored=all$/& -p zinder-postgres/' "$ci_pr_workflow" > "$temporary_directory/no-postgres-cli.yml"
+expect_rejected_because \
+  "the PostgreSQL driver suite without CLI tests" \
+  "the PostgreSQL driver gate must run the CLI role and migration tests" \
+  --ci-pr-workflow "$temporary_directory/no-postgres-cli.yml"
 sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \
   "$ci_pr_workflow" > "$temporary_directory/filtered-ci-pr.yml"
 expect_rejected_because \

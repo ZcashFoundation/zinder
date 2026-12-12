@@ -207,7 +207,7 @@ fn load_explorer_config_from_loader(
             "explorer.wallet_query_endpoint",
             overrides.wallet_query_endpoint,
         )?
-        .load()?;
+        .load_runtime()?;
     resolve_explorer_config_from_raw(raw)
 }
 

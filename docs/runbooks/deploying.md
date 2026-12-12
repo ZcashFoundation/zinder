@@ -71,11 +71,14 @@ across the cluster, so use them only within one trust boundary.
    GRANT zinder_reader TO serve_login;
    ```
 
-3. Start the writer and readers without the owner URL. Both commands refuse
-   roles with schema or database creation privileges, temporary object
-   privileges, or role administration privileges. Check inherited grants if
-   startup fails. Keep a database backup and matching segment objects for
-   rollback. [Migration commands](../reference/configuration.md#storage-migrations)
+3. Start the writer and readers without the owner URL. `zinder index`,
+   `zinder serve`, and `zinder run <role>` refuse PostgreSQL connections with
+   object creation, temporary object, or role administration privileges.
+   Keep runtime logins separate from owners of the schema and its relations.
+   Check membership in owner roles even with `INHERIT FALSE`.
+   Revoking `CREATE` alone leaves ownership rights intact.
+   Keep a database backup and matching segment objects for rollback.
+   [Migration commands](../reference/configuration.md#storage-migrations)
    describe the checks.
 
 With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace, scale, and upgrade them one at a time. A `postgres` deployment has these parts:

@@ -492,12 +492,12 @@ async fn wait_for_postgres_probe(
         };
         let admitted = match probe {
             Ok(ready) => Ok(ready || !require_ready),
-            Err(
-                error @ (zinder_postgres::PostgresStoreError::Config { .. }
-                | zinder_postgres::PostgresStoreError::Tls { .. }
-                | zinder_postgres::PostgresStoreError::Header(_)
-                | zinder_postgres::PostgresStoreError::AdmissionRefused { .. }),
-            ) => Err(SupervisorError::PostgresStoreProbe(error)),
+            Err(error)
+                if error.is_fatal_for_reader()
+                    || matches!(error, zinder_postgres::PostgresStoreError::Header(_)) =>
+            {
+                Err(SupervisorError::PostgresStoreProbe(error))
+            }
             Err(error) => {
                 tracing::debug!(
                     target: "zinder::supervisor",

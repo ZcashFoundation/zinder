@@ -475,7 +475,7 @@ fn load_raw_projector_config_from_loader(
             "ops.listen_addr",
             overrides.ops_listen_addr.map(|address| address.to_string()),
         )?
-        .load()
+        .load_runtime()
 }
 
 /// Renders the complete accepted config shape without exposing auth material.

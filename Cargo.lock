@@ -7184,6 +7184,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "url",
  "zcash_address",
  "zcash_keys",
  "zcash_primitives",

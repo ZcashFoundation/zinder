@@ -295,7 +295,8 @@ pub async fn migration_status(
     })
 }
 
-/// Refuses runtime credentials that can create objects, including inherited privileges.
+/// Refuses runtime credentials with object creation or ownership rights.
+/// Membership includes roles reached through `SET ROLE` without inherited privileges.
 pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), PostgresStoreError> {
     let pool = PostgresClientPool::new_async(config).await?;
     let row = pool
@@ -304,16 +305,20 @@ pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), Postgr
             "SELECT rolcreatedb OR rolcreaterole OR rolsuper
              OR has_database_privilege(current_database(), 'CREATE,TEMP')
              OR EXISTS (SELECT FROM pg_namespace WHERE has_schema_privilege(oid, 'CREATE'))
+             OR EXISTS (SELECT FROM pg_namespace WHERE oid = to_regnamespace($1)
+                        AND pg_has_role(current_user, nspowner, 'MEMBER'))
+             OR EXISTS (SELECT FROM pg_class WHERE relnamespace = to_regnamespace($1)
+                        AND pg_has_role(current_user, relowner, 'MEMBER'))
          FROM pg_roles WHERE rolname = current_user",
-            &[],
+            &[(&pool.schema_name(), Type::TEXT)],
         )
         .await?;
     if row.is_none_or(|row| row.get::<_, bool>(0)) {
         return Err(PostgresStoreError::admission(
-            "runtime role can create objects: remove CREATE, TEMP, and role administration privileges, and use the schema owner only for zinder migrate",
+            "runtime role can create objects or assume ownership rights. Remove CREATE, TEMP, role administration, and membership in schema or relation owner roles",
         ));
     }
-    require_schema(&pool).await.map(|_| ())
+    Ok(())
 }
 
 /// Returns whether the migrated schema has a canonical header.
