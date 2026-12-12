@@ -446,8 +446,7 @@ fn report_store_probe(
     ops: Option<&SharedOpsState>,
     probe: Result<bool, SupervisorError>,
 ) -> Result<bool, SupervisorError> {
-    let Some(ops) = ops else { return probe };
-    match probe {
+    match &probe {
         Err(
             SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal))
             | SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal))
@@ -455,15 +454,21 @@ fn report_store_probe(
                 refusal,
             )),
         ) => {
-            ops.set_store_refusal(Some(refusal));
-            Ok(false)
+            if let Some(ops) = ops {
+                ops.set_store_refusal(Some(*refusal));
+            }
+            if refusal.is_retryable() {
+                return Ok(false);
+            }
         }
-        Ok(ready) => {
-            ops.set_store_refusal(None);
-            Ok(ready)
+        Ok(_) => {
+            if let Some(ops) = ops {
+                ops.set_store_refusal(None);
+            }
         }
-        Err(error) => Err(error),
+        Err(_) => {}
     }
+    probe
 }
 
 async fn wait_for_postgres_store_ready(
@@ -912,6 +917,34 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+
+    #[test]
+    fn startup_probe_policy_is_independent_of_the_backend_and_ops_listener() {
+        use zinder_store::StoreAdmissionError;
+        for refusal in [
+            StoreAdmissionError::MigrationInProgress,
+            StoreAdmissionError::RebuildRequired,
+            StoreAdmissionError::StoreNewerThanBinary,
+            StoreAdmissionError::MigrationRequired,
+        ] {
+            for error in [
+                SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal)),
+                SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal)),
+                SupervisorError::PostgresStoreProbe(zinder_postgres::PostgresStoreError::Header(
+                    refusal,
+                )),
+            ] {
+                let probe = report_store_probe(None, Err(error));
+                if refusal.is_retryable() {
+                    assert!(matches!(probe, Ok(false)));
+                } else {
+                    assert!(
+                        probe.is_err_and(|error| error.to_string().contains(&refusal.to_string()))
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn readers_retry_transient_canonical_probe_errors_within_budget() {

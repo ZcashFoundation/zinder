@@ -1,6 +1,9 @@
 //! Operational HTTP endpoints shared by services.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+};
 
 use axum::{
     Json, Router,
@@ -42,9 +45,9 @@ pub struct OpsServer {
     ///
     /// Surfaced verbatim through the `/healthz` JSON for discoverability so
     /// dashboards and `curl` probes can branch without a gRPC round trip.
-    /// The snapshot is fixed at startup: late-binding capabilities
-    /// (those gated on a runtime upstream probe) appear here only when the
-    /// binary computed them before calling `spawn_ops_endpoint*`. Each
+    /// A runtime that opens operations before storage can supply an empty
+    /// list and publish the snapshot once through
+    /// [`OpsEndpointHandle::publish_startup_capabilities`]. Each
     /// capability string must come from
     /// `zinder_proto::capabilities`.
     pub advertised_capabilities: Arc<[&'static str]>,
@@ -76,6 +79,10 @@ pub enum OpsServerError {
     #[error(transparent)]
     Metrics(#[from] MetricsInstallError),
 
+    /// The server exited before the runtime could finish admission.
+    #[error("operations endpoint stopped during startup")]
+    StoppedDuringStartup,
+
     /// The spawned operational endpoint task could not be joined.
     #[error("operational endpoint task failed: {source}")]
     TaskJoin {
@@ -92,11 +99,33 @@ pub enum OpsServerError {
 /// Dropping the handle requests cancellation so later startup failures cannot
 /// orphan the endpoint, but only `wait` or `shutdown` can report task errors.
 pub struct OpsEndpointHandle {
+    capabilities: Arc<OnceLock<Vec<String>>>,
     cancel: CancellationToken,
     join: Option<JoinHandle<Result<(), OpsServerError>>>,
 }
 
 impl OpsEndpointHandle {
+    /// Publishes the immutable health-check capabilities after storage admission.
+    /// A snapshot supplied when binding the endpoint takes precedence.
+    pub fn publish_startup_capabilities(&self, capabilities: &[&'static str]) {
+        self.capabilities
+            .get_or_init(|| capabilities.iter().map(|name| (*name).to_owned()).collect());
+    }
+
+    /// Watches the optional endpoint while a reader waits for store admission.
+    ///
+    /// Select this alongside startup and shutdown. Without an endpoint this
+    /// stays pending. Any server exit during admission fails startup.
+    pub async fn startup_failure(endpoint: Option<&mut Self>) -> OpsServerError {
+        let Some(endpoint) = endpoint else {
+            return std::future::pending().await;
+        };
+        match endpoint.wait().await {
+            Ok(()) => OpsServerError::StoppedDuringStartup,
+            Err(error) => error,
+        }
+    }
+
     /// Waits for the operational server task to exit.
     ///
     /// This method is cancellation-safe. A caller may select on it alongside
@@ -126,13 +155,14 @@ impl OpsEndpointHandle {
     /// A handle for `join`, a task that stands in for the operational server
     /// and stops once `cancel` is cancelled.
     #[cfg(test)]
-    pub(crate) const fn for_task(
+    pub(crate) fn for_task(
         cancel: CancellationToken,
         join: JoinHandle<Result<(), OpsServerError>>,
     ) -> Self {
         Self {
             cancel,
             join: Some(join),
+            capabilities: Arc::default(),
         }
     }
 }
@@ -196,12 +226,16 @@ pub async fn spawn_ops_endpoint(
     let listener = bind_ops_listener(listen_addr).await?;
     let metrics = install_metrics_recorder(&server)?;
     let cancel = CancellationToken::new();
-    let cancel_for_task = cancel.clone();
-    let join = tokio::spawn(async move {
-        serve_ops_endpoint_on_listener(listener, server, readiness, cancel_for_task, metrics).await
-    });
+    let capabilities = Arc::default();
+    let app = build_router(&server, readiness, metrics, Arc::clone(&capabilities));
+    let join = tokio::spawn(serve_ops_endpoint_on_listener(
+        listener,
+        app,
+        cancel.clone(),
+    ));
 
     Ok(OpsEndpointHandle {
+        capabilities,
         cancel,
         join: Some(join),
     })
@@ -219,7 +253,8 @@ pub async fn serve_ops_endpoint(
 ) -> Result<(), OpsServerError> {
     let listener = bind_ops_listener(listen_addr).await?;
     let metrics = install_metrics_recorder(&server)?;
-    serve_ops_endpoint_on_listener(listener, server, readiness, cancel, metrics).await
+    let app = build_router(&server, readiness, metrics, Arc::default());
+    serve_ops_endpoint_on_listener(listener, app, cancel).await
 }
 
 async fn bind_ops_listener(listen_addr: SocketAddr) -> Result<TcpListener, OpsServerError> {
@@ -233,16 +268,13 @@ async fn bind_ops_listener(listen_addr: SocketAddr) -> Result<TcpListener, OpsSe
 
 async fn serve_ops_endpoint_on_listener(
     listener: TcpListener,
-    server: OpsServer,
-    readiness: Readiness,
+    app: Router,
     cancel: CancellationToken,
-    metrics: MetricsHandle,
 ) -> Result<(), OpsServerError> {
     let listen_addr = listener.local_addr().map_or_else(
         |error| format!("unknown ({error})"),
         |listen_addr| listen_addr.to_string(),
     );
-    let app = build_router(&server, readiness, metrics);
 
     tracing::info!(
         target: "zinder::runtime",
@@ -267,7 +299,12 @@ async fn serve_ops_endpoint_on_listener(
     serve_result.map_err(|source| OpsServerError::Transport { source })
 }
 
-fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle) -> Router {
+fn build_router(
+    server: &OpsServer,
+    readiness: Readiness,
+    metrics: MetricsHandle,
+    capabilities: Arc<OnceLock<Vec<String>>>,
+) -> Router {
     let metrics_state = MetricsState {
         service_name: server.service_name,
         service_version: server.service_version,
@@ -283,18 +320,24 @@ fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle
         version: server.service_version,
         git_commit: BUILD_GIT_COMMIT,
         network: server.network_name,
-        capabilities: server
-            .advertised_capabilities
-            .iter()
-            .map(|capability| (*capability).to_owned())
-            .collect(),
+        capabilities: Vec::new(),
     };
+    if !server.advertised_capabilities.is_empty() {
+        let _ = capabilities.set(
+            server
+                .advertised_capabilities
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        );
+    }
 
     Router::new()
         .route(
             "/healthz",
             get(move || {
-                let body = healthz_body.clone();
+                let mut body = healthz_body.clone();
+                body.capabilities = capabilities.get().cloned().unwrap_or_default();
                 async move { (StatusCode::OK, Json(body)) }
             }),
         )
@@ -644,6 +687,7 @@ fn u64_to_f64(sample: u64) -> f64 {
 mod tests {
     use super::{OpsEndpointHandle, OpsServerError, readyz_handler};
     use crate::{ActiveNodeEndpoint, Readiness, ReadinessState};
+    use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
     #[test]
@@ -664,6 +708,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admission_fails_if_the_ops_task_exits_successfully() {
+        let mut handle =
+            OpsEndpointHandle::for_task(CancellationToken::new(), tokio::spawn(async { Ok(()) }));
+        assert!(matches!(
+            OpsEndpointHandle::startup_failure(Some(&mut handle)).await,
+            OpsServerError::StoppedDuringStartup
+        ));
+    }
+
+    #[tokio::test]
     async fn wait_surfaces_unexpected_server_exit() -> Result<(), Box<dyn std::error::Error>> {
         let join = tokio::spawn(async {
             Err(OpsServerError::Transport {
@@ -673,6 +727,7 @@ mod tests {
         let mut handle = OpsEndpointHandle {
             cancel: CancellationToken::new(),
             join: Some(join),
+            capabilities: Arc::default(),
         };
 
         let error = handle
@@ -692,6 +747,7 @@ mod tests {
         let mut handle = OpsEndpointHandle {
             cancel: CancellationToken::new(),
             join: Some(join),
+            capabilities: Arc::default(),
         };
 
         let error = handle
@@ -722,6 +778,7 @@ mod tests {
         let handle = OpsEndpointHandle {
             cancel,
             join: Some(join),
+            capabilities: Arc::default(),
         };
 
         drop(handle);

@@ -92,6 +92,21 @@ async fn migration_journal_blocks_explorer_until_it_clears() -> eyre::Result<()>
         assert!(readiness.report().is_ready);
         assert!(slot.load().is_some());
     }
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.store_metadata SET schema_version = 2, compat_floor = 2"
+        ))
+        .await?;
+    let refusal = refresh_slot_once(&slot, &state, &composed)
+        .await
+        .err()
+        .ok_or_else(|| eyre::eyre!("incompatible store admitted"))?;
+    assert!(refusal.is_fatal_for_reader());
+    assert_eq!(
+        readiness.report().cause,
+        ReadinessCause::StoreNewerThanBinary
+    );
+    assert!(slot.load().is_none());
     drop_test_schema(&client, &schema).await?;
     driver.abort();
     Ok(())

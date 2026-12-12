@@ -257,6 +257,15 @@ async fn execute_wallet(
         }
     };
     let open_storage_phase = StartupPhase::OpenStorage.start();
+    let mut ops_handle = spawn_ops_endpoint_for(
+        RuntimeService::CompatLightwalletd,
+        lightwalletd_config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(lightwalletd_config.network),
+        serving_readiness.runtime_readiness(),
+        Arc::from([]),
+    )
+    .await?;
     let bootstrap = WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
         WalletServingPairConfig {
             canonical_primary_path: lightwalletd_config.storage.path.clone(),
@@ -283,6 +292,7 @@ async fn execute_wallet(
         &ingest_control,
     );
     let (serving_pair_publisher, serving_pair_slot) = tokio::select! {
+        error = zinder_runtime::OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
         outcome = bootstrap => outcome?,
         () = startup_cancel.cancelled() => {
             open_storage_phase.complete();
@@ -325,15 +335,6 @@ async fn execute_wallet(
         .with_donation_address(lightwalletd_config.donation_address.as_deref())
         .with_ping(configured_ping(&lightwalletd_config, &cancel))
         .with_response_compression(lightwalletd_config.response_compression);
-    let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
-        lightwalletd_config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(lightwalletd_config.network),
-        serving_readiness.runtime_readiness(),
-        Arc::from([]),
-    )
-    .await?;
     let node_readiness_handle = wallet_query.spawn_node_readiness_probe(
         serving_readiness.clone(),
         lightwalletd_config
@@ -475,7 +476,18 @@ async fn execute_light_wallet(
         light_wallet_serving::LightWalletServingReadiness::new(readiness.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
-    let (publisher, slot) = light_wallet_serving::LightWalletPublisher::bootstrap(
+    let mut ops_handle = spawn_ops_endpoint_for(
+        RuntimeService::CompatLightwalletd,
+        lightwalletd_config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(lightwalletd_config.network),
+        serving_readiness.runtime(),
+        Arc::from([]),
+    )
+    .await?;
+    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
+    let startup_cancel = runtime.shutdown_requested();
+    let bootstrap = light_wallet_serving::LightWalletPublisher::bootstrap(
         light_wallet_serving::LightWalletServingConfig {
             canonical_primary_path: lightwalletd_config.storage.path.clone(),
             canonical_secondary_root: lightwalletd_config.storage.secondary_path.clone(),
@@ -494,25 +506,18 @@ async fn execute_light_wallet(
         serving_readiness.clone(),
         &lightwalletd_config.ingest_control_addr,
         lightwalletd_config.ingest_control_bearer_token.as_ref(),
-    )
-    .await
-    .map_err(LightwalletdConfigError::LightWalletServing)?;
+    );
+    let (publisher, slot) = tokio::select! {
+        error = zinder_runtime::OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
+        outcome = bootstrap => outcome?,
+        () = startup_cancel.cancelled() => return Ok(()),
+    };
     let visible_height = Some(slot.capture().event_fence().visible_tip().height.value());
     open_storage_phase.complete();
     let (incoming, listen_addr) = listener::bind(lightwalletd_config.listen_addr)?;
     let cancel = runtime.stopping();
     let (node_tip_witness, node_tip_witness_handle) =
         spawn_configured_node_tip_witness(&lightwalletd_config, &cancel);
-    let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
-        lightwalletd_config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(lightwalletd_config.network),
-        serving_readiness.runtime(),
-        Arc::from([]),
-    )
-    .await?;
-    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
     let forwarded_reads = ForwardedReadLimit::new(lightwalletd_config.forwarded_reads);
     let adapter = LightwalletdGrpcAdapter::for_light_wallet(
         slot,

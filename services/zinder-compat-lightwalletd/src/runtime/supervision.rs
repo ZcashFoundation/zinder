@@ -2,14 +2,14 @@
 //! its gRPC server.
 
 use tokio::task::JoinHandle;
-use zinder_query::WalletServingPairTeardownError;
+use zinder_query::WalletServingPairPublisherError;
 use zinder_runtime::{OpsEndpointHandle, SupervisedTasks};
 
 use super::light_wallet_serving::LightWalletServingError;
 
 /// The background tasks of wallet serving.
 pub(crate) struct WalletServingTasks {
-    pub(crate) serving_pair_publisher: JoinHandle<Result<(), WalletServingPairTeardownError>>,
+    pub(crate) serving_pair_publisher: JoinHandle<Result<(), WalletServingPairPublisherError>>,
     pub(crate) node_readiness_probe: JoinHandle<()>,
     pub(crate) forwarded_read_warnings: JoinHandle<()>,
     pub(crate) ingest_control_readiness_probe: JoinHandle<()>,
