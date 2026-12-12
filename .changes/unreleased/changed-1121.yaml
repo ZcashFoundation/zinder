@@ -1,5 +1,5 @@
 kind: changed
-body: Before starting the PostgreSQL writer, run `zinder migrate apply` with the schema owner URL and give the writer and readers separate logins. Remove object creation privileges and direct or indirect membership in owner roles or predefined PostgreSQL roles (`pg_*`). Build the 1.0 store in a fresh schema and keep the previous database and segment objects available for rollback during the rebuild.
+body: Before starting the PostgreSQL writer, run `zinder migrate apply` with the schema owner URL and give the writer and readers separate logins. Remove object creation privileges, `REPLICATION`, and `BYPASSRLS` from runtime logins. Remove direct and indirect memberships in roles with either attribute, owner roles, and predefined PostgreSQL roles (`pg_*`). Build the 1.0 store in a fresh schema and keep the previous database and segment objects available for rollback during the rebuild.
 time: 2026-12-12T06:14:55.618452107Z
 custom:
     Bump: major
