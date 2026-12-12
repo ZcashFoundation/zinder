@@ -69,13 +69,15 @@ impl SharedSettledSegmentReaders {
         if let Some(shared) = current.as_ref() {
             let measured = candidate.inner.lock().page_cache.clone();
             let mut inner = shared.cache.inner.lock();
-            if inner.page_cache.measured_through() > measured.measured_through() {
+            let same_store = shared.store_key == *store_key
+                && shared.cache.root_dir.still_opens(&candidate.root_dir);
+            if same_store && inner.page_cache.measured_through() > measured.measured_through() {
                 // A slower generation keeps its own cache and cannot roll back
-                // the shared slot or its gauges.
+                // the shared slot or its gauges. Another store always takes
+                // the slot, so a retired store's readers are not kept alive.
                 return;
             }
-            if shared.store_key == *store_key
-                && shared.cache.root_dir.still_opens(&candidate.root_dir)
+            if same_store
                 && measured.extends(&inner.page_cache)
                 && inner
                     .slots

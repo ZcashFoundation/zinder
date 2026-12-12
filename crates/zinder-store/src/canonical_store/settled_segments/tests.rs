@@ -1479,6 +1479,43 @@ fn a_shorter_unread_corpus_keeps_the_longer_cache_in_the_shared_slot() -> TestRe
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn a_shorter_corpus_of_another_store_takes_the_shared_slot() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 2, 4, SettledSegmentModules::default())?;
+    let shared = SharedSettledSegmentReaders::default();
+    shared.admit(dir.path(), &[1; 32], &entries)?;
+    let rebuilt = shared.admit(dir.path(), &[2; 32], &entries[..1])?;
+    assert!(Arc::ptr_eq(
+        &rebuilt,
+        &shared.admit(dir.path(), &[2; 32], &entries[..1])?
+    ));
+    Ok(())
+}
+
+#[test]
+fn corpus_growth_rechecks_strides_another_generation_counted() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 2, 4, SettledSegmentModules::default())?;
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(dir.path(), &entries)?;
+    cache.prepare_corpus_growth(&entries[1..])?;
+
+    let mut changed = entries[1].clone();
+    changed.shielded_identity.sha256[0] ^= 0x01;
+    assert!(matches!(
+        cache.prepare_corpus_growth(std::slice::from_ref(&changed)),
+        Err(SettledSegmentsError::ChainLinkage(_))
+    ));
+
+    fs::remove_file(SettledSegmentFilePaths::for_entry(dir.path(), &entries[1])?.shielded)?;
+    assert!(matches!(
+        cache.prepare_corpus_growth(&entries[1..]),
+        Err(SettledSegmentsError::InvalidLayout(_))
+    ));
+    Ok(())
+}
+
 #[test]
 fn shared_readers_resample_the_budget_in_both_directions() -> TestResult {
     let dir = TempDir::new()?;

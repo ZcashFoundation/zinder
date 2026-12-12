@@ -45,7 +45,17 @@ impl SettledSegmentPageCache {
         let unmeasured = entries.partition_point(|entry| {
             through.is_some_and(|height| entry.end_block.height <= height)
         });
-        let entries = &entries[unmeasured..];
+        // A stride another generation already counted still needs this
+        // generation's inventory check, and must carry the pin it was counted
+        // with; only its bytes are not counted twice.
+        let (counted, entries) = entries.split_at(unmeasured);
+        corpus_bytes(root, counted)?;
+        if let Some(conflict) = counted.iter().find(|entry| !self.contains(entry)) {
+            return Err(SettledSegmentsError::ChainLinkage(format!(
+                "settled segment at start_height {} does not match the counted corpus",
+                conflict.start_height.value()
+            )));
+        }
         if entries.is_empty() {
             return Ok(self);
         }
