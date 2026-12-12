@@ -204,6 +204,26 @@ presplit deterministically):
 singleflight deduplication. Opening `ZSHRNG02` never touches `ZSTSUP01` or
 `ZSBLKB01`, and opening `ZSTSUP01` never touches `ZSBLKB01`.
 
+Every `ZSHRNG02` read checks each frame's length against the row index, and a
+row's first read also validates the `CompactBlock` wire fields (height, block
+hash, previous block hash, time, and pool presence) against the index. Without
+kernel `fs-verity`, and for PostgreSQL resident pages, every read checks the
+payload's SHA-256 digest. With kernel `fs-verity`, only a row's first read
+checks it, and only when no admission vouched for the file. An admission
+vouches for a file when both of these hold:
+
+- The admission streamed every payload of the file through its digest, or
+  found the file in the record of an earlier admission that did.
+- The file still has the pinned index entry and the inode, length, and
+  modification time it had then.
+
+The primary trusts the strides its own admission verified. A secondary has no
+admission of its own, so it trusts only the strides the primary's verification
+record lists, and it rereads the record when it opens and whenever its settled
+corpus grows. No admission has vouched for a stride sealed after the primary's
+last admission, so every reader checks its payload digests on first read until
+an admission records it.
+
 Supplement readers reuse a Zstd decompressor on each reader thread. They share
 an LRU that retains up to 4 MiB of decompressed chunk payloads across the
 process. Each reader verifies the compressed chunk from its own source before
@@ -215,11 +235,11 @@ During cold store admission (`verify_pinned_segments_into_cache`), storage
 admission checks `kernel_verified()` on each pinned `ZSHRNG02`, `ZSTSUP01`, and
 `ZSBLKB01` segment reader. `O(index)` describes opening and index
 authentication for an individual segment reader rather than total cold store
-admission: when kernel `fs-verity` verification confirms a file digest,
-per-file `verify_full_payload` scans are skipped, whereas without kernel
-`fs-verity` admission falls back to full-payload verification across all three
-segment formats. Cold admission also verifies cross-stride and cross-module
-linkage across pinned segments (boundary block checks and, when both
+admission. Admission streams every `ZSHRNG02` payload through its digest. When
+kernel `fs-verity` verification confirms a file digest, it skips the
+`ZSTSUP01` and `ZSBLKB01` full-payload scans. Without kernel `fs-verity` it
+runs full-payload verification for all three segment formats. Cold admission
+also verifies cross-stride and cross-module linkage across pinned segments (boundary block checks and, when both
 `ZSTSUP01` and `ZSBLKB01` are present, `verify_raw_against_supplement_range`,
 which reads and decodes every `ZSTSUP01` chunk to cross-check raw-block
 digests).
@@ -235,11 +255,13 @@ so block-level restores and ownership changes can reuse the record.
 Each reopen also scans the oldest 1/32 of the recorded strides, rounded up.
 Damage that preserves the inode, length, and modification time can escape
 detection until that stride's next scan, within 32 successful reopens.
-Served reads verify payloads independently against the authenticated index
-or through kernel `fs-verity`. Cold checkpoint admission and certification
-ignore the record and always stream the payloads.
+Served reads still refuse such damage: without kernel `fs-verity` they check
+every payload digest, and with it the kernel refuses any page that differs
+from the pinned file. Cold checkpoint admission and certification ignore the
+record and always stream the payloads.
 
-A missing, unreadable, foreign, or inconsistent record forces a full scan.
+A missing, unreadable, foreign, older-format, or inconsistent record forces
+a full scan, and secondaries then check every payload digest on first read.
 If replacement fails, the primary removes the stale record so the next
 admission scans every stride. Admission fails if removal fails or the
 primary cannot sync the directory after invalidation.
