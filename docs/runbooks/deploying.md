@@ -87,7 +87,8 @@ across the cluster, so use them only within one trust boundary.
 
 If startup exits with `POSTGRES_AUTHENTICATION_FAILED`, check the login,
 password, and server authentication rules. For `POSTGRES_DATABASE_NOT_FOUND`,
-check the database name in the connection URL. Correct the settings before
+check the database name in the connection URL. For `POSTGRES_CONNECT_DENIED`,
+verify the login has `CONNECT` on that database. Correct the settings before
 restarting. Zinder retries transient connection errors automatically.
 
 With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace, scale, and upgrade them one at a time. A `postgres` deployment has these parts:
