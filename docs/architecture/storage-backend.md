@@ -784,6 +784,11 @@ lock on each retired directory and refuses an active rebuild. The command can
 remove earlier generations before encountering a busy directory. Close the
 reader and rerun it. Keep a separate backup for rollback.
 
+Pruning a wallet or view store preserves its original directory so a
+configured symlink still leads to the same active pointer. A temporary
+`.zinder-pruning` directory keeps that target in place while RocksDB removes
+the old files. If cleanup stops, rerun `zinder migrate prune` to finish it.
+
 For a matching identity, the binary's schema `B` must fall within the
 inclusive range `compat_floor <= B <= schema_version`. For example, a
 schema 1 binary can open a schema 2 store while the floor remains 1.

@@ -404,15 +404,21 @@ impl DerivedStoreRebuild {
                 continue;
             }
             let directory = lock_retired(&retired)?;
+            // DestroyDB removes empty directories. Keep generation zero resolvable
+            // through a configured symlink even if the process dies during cleanup.
+            let marker = retired.join(".zinder-pruning");
+            if id == 0 {
+                fs::create_dir_all(&marker)?;
+                directory.sync_all()?;
+            }
             // Destroy only RocksDB's files, never unrelated operator files.
             rust_rocksdb::DB::destroy(&rust_rocksdb::Options::default(), &retired)
                 .map_err(io::Error::other)?;
+            if id == 0 {
+                fs::remove_dir(marker)?;
+            }
             if retired.try_exists()? {
                 directory.sync_all()?;
-            } else if id == 0 {
-                // Keep a configured symlink resolvable after DestroyDB removes its target.
-                fs::create_dir(&retired)?;
-                File::open(&retired)?.sync_all()?;
             }
         }
         selected.finish_prune(root)?;
@@ -481,6 +487,35 @@ mod tests {
         assert!(!discarded.try_exists()?);
         assert!(!staging.try_exists()?);
         assert_eq!(fs::read(root.join("CURRENT"))?, b"old");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_derived_prune_reuses_the_original_symlink_target() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("views");
+        let alias = temp.path().join("configured");
+        fs::create_dir(&root)?;
+        std::os::unix::fs::symlink(&root, &alias)?;
+        fs::write(root.join("CURRENT"), "old")?;
+        let rebuild = DerivedStoreRebuild::begin(&alias, &alias)?;
+        let selected = rebuild.staging_path().to_owned();
+        fs::create_dir(&selected)?;
+        fs::write(selected.join("CURRENT"), "ready")?;
+        rebuild.publish()?;
+
+        // Simulate interruption after DestroyDB removed the last database file.
+        fs::create_dir(root.join(".zinder-pruning"))?;
+        fs::remove_file(root.join("CURRENT"))?;
+        assert_eq!(DerivedStoreRebuild::active_path(&alias)?, selected);
+        assert_eq!(
+            DerivedStoreRebuild::prune(&alias, |active| Ok(active == selected))?,
+            1
+        );
+        assert!(fs::read_dir(&root)?.next().is_none());
+        assert_eq!(DerivedStoreRebuild::active_path(&alias)?, selected);
+        assert_eq!(DerivedStoreRebuild::prune(&alias, |_| Ok(true))?, 0);
         Ok(())
     }
 
