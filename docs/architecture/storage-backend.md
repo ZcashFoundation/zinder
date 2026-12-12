@@ -685,11 +685,12 @@ staging name under an exclusive lock and persists it across restarts. A
 projector discards an unpublished BUILDING wallet before repeating the
 build. During an external wallet rebuild, `zinder serve --readers-only`
 reports `REBUILD_REQUIRED` and waits for the projector to publish READY.
-The materializer resumes view replay at its durable cursor. If a crash
-left the unpublished sibling without a header, it recreates that sibling
-under the rebuild lock. Readers resolve only the selected directory.
-A pending migration or a compatibility floor above the running version
-blocks the open without starting a rebuild.
+The materializer resumes view replay at its durable cursor. If the unpublished
+wallet or view container itself returns `REBUILD_REQUIRED` after an upgrade or
+interrupted initialization, the writer discards only that sibling under the
+rebuild lock and starts a fresh build. Readers resolve only the selected
+directory. A pending migration or a compatibility floor above the running
+version blocks the open and preserves both directories.
 The previous directory remains available after publication. Wallet construction
 pauses at a build checkpoint when the wallet volume falls below
 `projector.min_free_bytes` (10 GiB by default). It resumes when the volume
