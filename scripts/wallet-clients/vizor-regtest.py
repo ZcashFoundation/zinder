@@ -63,7 +63,7 @@ def run(args):
     require_service_ops(
         fetch_ops,
         "zinder-compat-lightwalletd",
-        "compat-lightwalletd",
+        "lightwalletd",
         service["network"],
         revision,
         require_alive=False,

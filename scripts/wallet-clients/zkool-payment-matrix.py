@@ -379,7 +379,7 @@ def verify_fixture(ready, args, base=None):
             ready["isolation"]["default_ipv4_route"] is False,
             "Regtest fixture is not isolated")
     for key, service, role in (
-        ("compat_ops", "zinder-compat-lightwalletd", "compat-lightwalletd"),
+        ("compat_ops", "zinder-compat-lightwalletd", "lightwalletd"),
         ("query_ops", "zinder-query", "query"),
     ):
         require_service_ops(

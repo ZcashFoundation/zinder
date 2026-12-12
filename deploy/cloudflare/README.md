@@ -1,6 +1,6 @@
 # Cloudflare Containers Stateless Lightwalletd
 
-Deploys `zinder run compat-lightwalletd` (`light-wallet` preset) inside a
+Deploys `zinder run lightwalletd` (`light-wallet` preset) inside a
 Cloudflare Durable Object Container backed by shared PostgreSQL (`PgBouncer`
 transaction pool, `ssl_mode = verify-full`), external S3/R2 settled `.zseg`
 segments, and an upstream HTTPS NGINX reverse proxy to Zebra JSON-RPC.
@@ -41,7 +41,7 @@ with `ZINDER_COMPAT__GRPC_WEB=true`, `ZINDER_COMPAT__CORS_ORIGINS=*`, and
 Non-secret configuration lives under `vars` in [wrangler.jsonc](wrangler.jsonc).
 `CONTAINER_LOCATION_HINT` (`enam` by default) and `CONTAINER_INSTANCE_NAME`
 control Durable Object placement and rotation at the Worker layer without being
-injected into `zinder run compat-lightwalletd`. `env.mainnet` (`enam`),
+injected into `zinder run lightwalletd`. `env.mainnet` (`enam`),
 `env.mainnet_eu` (`weur`), and `env.mainnet_apac` (`apac-se`) deploy regional
 Mainnet Workers against regional PostgreSQL read replicas.
 All credentials and private endpoints are injected at runtime via `wrangler secret put`:

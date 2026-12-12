@@ -14,7 +14,7 @@ Cipherscan UI
         -> market-price provider    CoinGecko by default
 ```
 
-The adapter is optional. Enable it via `zinder serve --preset explorer` (or `zinder run compat-cipherscan`) from the unified `zinder` binary and `ghcr.io/zcashfoundation/zinder` OCI image. It pairs with [Explorer](explorer-plane.md) and `zinder-query`, opens no storage of its own, and keeps only bounded in-memory caches, so it restarts without a backfill. The [service README](../../services/zinder-compat-cipherscan/README.md) documents flags and environment variables.
+The adapter is optional. Enable it via `zinder serve --preset explorer` (or `zinder run cipherscan`) from the unified `zinder` binary and `ghcr.io/zcashfoundation/zinder` OCI image. It pairs with [Explorer](explorer-plane.md) and `zinder-query`, opens no storage of its own, and keeps only bounded in-memory caches, so it restarts without a backfill. The [service README](../../services/zinder-compat-cipherscan/README.md) documents flags and environment variables.
 
 ## Boundaries
 

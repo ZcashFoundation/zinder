@@ -87,7 +87,7 @@ def verify(ready: dict, network: str, revision: str) -> dict:
         require(peer_count > 0, "live Testnet node has no peers")
 
     for key, service, role in (
-        ("compat_ops", "zinder-compat-lightwalletd", "compat-lightwalletd"),
+        ("compat_ops", "zinder-compat-lightwalletd", "lightwalletd"),
         ("query_ops", "zinder-query", "query"),
     ):
         require_service_ops(

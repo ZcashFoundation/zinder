@@ -45,7 +45,7 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
     );
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
 
-    for (role, section) in [("query", "QUERY"), ("compat-lightwalletd", "COMPAT")] {
+    for (role, section) in [("query", "QUERY"), ("lightwalletd", "COMPAT")] {
         let log_path = files.path().join(format!("{role}.stderr"));
         let reservation = TcpListener::bind("127.0.0.1:0")?;
         let listen_addr = reservation.local_addr()?;

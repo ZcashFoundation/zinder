@@ -207,7 +207,7 @@ class FixtureTests(unittest.TestCase):
         revision = self.release['zinder_commit']
         health = {'service': 'zinder', 'status': 'alive', 'network': 'zcash-regtest',
                   'git_commit': revision}
-        ready_bad = {'status': 'ready', 'roles': [{'role': 'compat-lightwalletd', 'ready': False, 'state': 'not_ready'}]}
+        ready_bad = {'status': 'ready', 'roles': [{'role': 'lightwalletd', 'ready': False, 'state': 'not_ready'}]}
 
         def opener_for(payloads):
             opener = Mock()
@@ -219,7 +219,7 @@ class FixtureTests(unittest.TestCase):
              self.assertRaisesRegex(ValueError, 'live service identity'):
             run(args)
 
-        ready_ok = {'status': 'ready', 'roles': [{'role': 'compat-lightwalletd', 'ready': True, 'state': 'ready'}]}
+        ready_ok = {'status': 'ready', 'roles': [{'role': 'lightwalletd', 'ready': True, 'state': 'ready'}]}
         opener_ok = opener_for([health, ready_ok])
         with patch.dict(run.__globals__, build_opener=Mock(return_value=opener_ok)), \
              self.assertRaises(StopIteration):

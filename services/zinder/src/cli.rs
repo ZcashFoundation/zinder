@@ -7,10 +7,7 @@ use zinder_core::{
     Network,
     wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
 };
-use zinder_ingest::runtime::{
-    IngestConfigOverrides,
-    edge_snapshot::{BootstrapArgs, ExportArgs, SnapshotCommand},
-};
+use zinder_ingest::runtime::{IngestConfigOverrides, edge_snapshot::SnapshotCommand};
 use zinder_projector::{
     recovery_archive::RecoveryCopyWorkers,
     runtime::{
@@ -40,7 +37,7 @@ pub enum Command {
     Index(IndexArgs),
     /// Run a single split-process service role directly.
     Run(RunArgs),
-    /// Export or bootstrap signed canonical edge snapshots.
+    /// Export or import signed canonical edge snapshots.
     Snapshot(SnapshotArgs),
     /// Create, verify, or restore coherent private wallet backups.
     Backup(BackupArgs),
@@ -116,20 +113,20 @@ impl Preset {
 /// Individual runtime role executable via `zinder run <role>`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, ValueEnum)]
 pub enum ServiceRole {
-    /// Canonical store writer and indexer (`zinder-ingest`).
+    /// Canonical store writer and indexer.
     Ingest,
-    /// Wallet projection writer (`zinder-projector`).
+    /// Wallet projection writer.
     Projector,
-    /// Materialized-view writer for the Explorer (`zinder-materializer`).
+    /// Materialized-view writer for the Explorer.
     Materializer,
-    /// Native `WalletQuery` `gRPC` reader (`zinder-query`).
+    /// Native `WalletQuery` `gRPC` reader.
     Query,
-    /// Lightwalletd-compatible `gRPC` reader (`zinder-compat-lightwalletd`).
-    CompatLightwalletd,
-    /// Explorer materialized-view `gRPC` reader (`zinder-explorer`).
+    /// Lightwalletd-compatible `gRPC` reader.
+    Lightwalletd,
+    /// Explorer materialized-view `gRPC` reader.
     Explorer,
-    /// Cipherscan-compatible REST adapter (`zinder-compat-cipherscan`).
-    CompatCipherscan,
+    /// Cipherscan-compatible REST adapter.
+    Cipherscan,
 }
 
 impl ServiceRole {
@@ -141,9 +138,9 @@ impl ServiceRole {
             Self::Projector => "zinder-projector",
             Self::Materializer => "zinder-materializer",
             Self::Query => "zinder-query",
-            Self::CompatLightwalletd => "zinder-compat-lightwalletd",
+            Self::Lightwalletd => "zinder-compat-lightwalletd",
             Self::Explorer => "zinder-explorer",
-            Self::CompatCipherscan => "zinder-compat-cipherscan",
+            Self::Cipherscan => "zinder-compat-cipherscan",
         }
     }
 
@@ -155,9 +152,9 @@ impl ServiceRole {
             Self::Projector => "projector",
             Self::Materializer => "materializer",
             Self::Query => "query",
-            Self::CompatLightwalletd => "compat-lightwalletd",
+            Self::Lightwalletd => "lightwalletd",
             Self::Explorer => "explorer",
-            Self::CompatCipherscan => "compat-cipherscan",
+            Self::Cipherscan => "cipherscan",
         }
     }
 }
@@ -256,19 +253,13 @@ pub struct SnapshotArgs {
     pub checkpoint_height: Option<u32>,
     /// Snapshot action to run.
     #[command(subcommand)]
-    pub action: SnapshotAction,
+    pub action: SnapshotCommand,
 }
 
 impl SnapshotArgs {
     /// Converts these snapshot CLI flags into [`IngestConfigOverrides`].
     #[must_use]
     pub fn into_parts(self) -> (SnapshotCommand, Option<PathBuf>, IngestConfigOverrides) {
-        let command = match self.action {
-            SnapshotAction::ExportEdgeSnapshot(args) => SnapshotCommand::ExportEdgeSnapshot(args),
-            SnapshotAction::BootstrapFromSnapshot(args) => {
-                SnapshotCommand::BootstrapFromSnapshot(args)
-            }
-        };
         let overrides = IngestConfigOverrides {
             network: self.network,
             node_source: self.node_source,
@@ -283,17 +274,8 @@ impl SnapshotArgs {
             checkpoint_height: self.checkpoint_height,
             ..Default::default()
         };
-        (command, self.config_path, overrides)
+        (self.action, self.config_path, overrides)
     }
-}
-
-/// Edge-snapshot management operations under `zinder snapshot`.
-#[derive(Debug, Subcommand)]
-pub enum SnapshotAction {
-    /// Export a signed canonical edge-snapshot bundle.
-    ExportEdgeSnapshot(ExportArgs),
-    /// Bootstrap and verify a canonical store from a signed edge snapshot.
-    BootstrapFromSnapshot(BootstrapArgs),
 }
 
 /// CLI options for `zinder backup`.

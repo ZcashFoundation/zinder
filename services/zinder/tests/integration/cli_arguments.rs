@@ -178,7 +178,7 @@ fn backup_rejects_an_unknown_network_name() -> eyre::Result<()> {
 fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<()> {
     let export = [
         "snapshot",
-        "export-edge-snapshot",
+        "export",
         "--output-dir",
         ARCHIVE,
         "--signing-key",
@@ -186,7 +186,7 @@ fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<
     ];
     let import = [
         "snapshot",
-        "bootstrap-from-snapshot",
+        "import",
         "--source",
         ARCHIVE,
         "--public-key",
@@ -213,10 +213,10 @@ fn cli_rejects_alternate_preset_role_and_subcommand_names() -> eyre::Result<()> 
         &["serve", "--preset", "lightwalletd"][..],
         &["run", "wallet-index"],
         &["run", "wallet-grpc"],
-        &["run", "lightwalletd"],
-        &["run", "cipherscan"],
-        &["snapshot", "export"],
-        &["snapshot", "import"],
+        &["run", "compat-lightwalletd"],
+        &["run", "compat-cipherscan"],
+        &["snapshot", "export-edge-snapshot"],
+        &["snapshot", "bootstrap-from-snapshot"],
         &["backup", "backup"],
     ] {
         let Err(error) = parse_unified_cli(args)? else {
@@ -227,6 +227,23 @@ fn cli_rejects_alternate_preset_role_and_subcommand_names() -> eyre::Result<()> 
             _ => ErrorKind::InvalidSubcommand,
         };
         assert_eq!(error.kind(), expected, "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ingest_does_not_expose_a_second_snapshot_command() -> eyre::Result<()> {
+    for action in [
+        "export-edge-snapshot",
+        "bootstrap-from-snapshot",
+        "export",
+        "import",
+    ] {
+        let Err(error) = zinder_ingest::runtime::Cli::try_parse_from(["zinder run ingest", action])
+        else {
+            eyre::bail!("accepted `zinder run ingest {action}`");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand, "{error}");
     }
     Ok(())
 }
