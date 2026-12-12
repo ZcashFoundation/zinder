@@ -21,6 +21,7 @@ use super::{
     CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CanonicalStoreBuildState,
     CanonicalStoreError, CanonicalStoreReadyEvidence, ConstructionTreeStateCheckpointPolicy,
     activation_schedule::CanonicalActivationSchedule,
+    admission_timing::{AdmissionPhase, AdmissionPhaseTimer},
     block_replay::CanonicalReplayScan,
     construction_manifest::{
         ConstructionManifestDetails, copy_construction_manifest,
@@ -649,12 +650,13 @@ impl RocksDbCanonicalStore {
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Self, CanonicalStoreError> {
-        let store = Self::open_ready_with_mode(
+        let (store, admission) = Self::open_ready_with_mode(
             path,
             expectation,
             resource_budget,
             PrimarySegmentOpenMode::HealPrimary,
         )?;
+        admission.record(StoreRole::CanonicalPrimary, store.sealed_segments.len());
         store
             .segment_cache
             .record_corpus_admission(StoreRole::CanonicalPrimary);
@@ -666,7 +668,8 @@ impl RocksDbCanonicalStore {
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
         mode: PrimarySegmentOpenMode,
-    ) -> Result<Self, CanonicalStoreError> {
+    ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
+        let mut admission = AdmissionPhaseTimer::start();
         validate_resource_budget(resource_budget)?;
         let store_path = canonical_store_path(path)?;
         let (admitted_database_identity, admitted_control, admitted_manifest_details) =
@@ -685,6 +688,7 @@ impl RocksDbCanonicalStore {
             operation: "open ready",
             source,
         })?;
+        admission.mark(AdmissionPhase::Open);
         let opened_control = verify_opened_primary_control(
             &bounded_open.db,
             &store_path,
@@ -701,6 +705,7 @@ impl RocksDbCanonicalStore {
         let reorg_policy = opened_control.effective_reorg_policy();
         let build_plan = opened_control.build_plan;
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
+        admission.mark(AdmissionPhase::Control);
         let (sealed_segments, segment_cache) = match mode {
             PrimarySegmentOpenMode::HealPrimary => cleanup_primary_segments_and_build_cache(
                 &store_path,
@@ -715,6 +720,7 @@ impl RocksDbCanonicalStore {
                 stored_set,
             )?,
         };
+        admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
@@ -723,7 +729,8 @@ impl RocksDbCanonicalStore {
         let replay_tail =
             validate_ready_publication(ctx, &build_plan, reorg_policy, &opened_ready_evidence)?;
         let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
-        Ok(Self {
+        admission.mark(AdmissionPhase::ReadyPublication);
+        let store = Self {
             bounded_open,
             build_plan,
             cursor_auth_key: opened_control.cursor_auth_key,
@@ -740,7 +747,8 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
-        })
+        };
+        Ok((store, admission))
     }
 
     /// Creates and cold-admits one physical checkpoint from this canonical owner.
@@ -834,7 +842,7 @@ impl RocksDbCanonicalStore {
             &admission.build_plan,
             admission.reorg_policy,
         );
-        let cold_checkpoint = Self::open_ready_with_mode(
+        let (cold_checkpoint, _) = Self::open_ready_with_mode(
             target,
             &expectation,
             admission_resource_budget,
@@ -930,7 +938,7 @@ impl RocksDbCanonicalStore {
             &checkpoint.build_plan,
             checkpoint.reorg_policy,
         );
-        let store = Self::open_ready_with_mode(
+        let (store, _) = Self::open_ready_with_mode(
             target,
             &expectation,
             RocksDbResourceBudget::read_only_probe_defaults(),

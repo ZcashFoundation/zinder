@@ -1451,6 +1451,71 @@ fn owner_checkpoint_reopens_at_the_visible_epoch() -> Result<(), Box<dyn std::er
 }
 
 #[test]
+fn canonical_admissions_record_each_phase_under_their_store_role()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    drop(published_store(
+        &path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?);
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let _store = open_store(&path, &activations, REORG_WINDOW)?;
+    let _secondary = open_secondary(
+        &path,
+        temporary.path().join("secondary"),
+        &activations,
+        RawBlobRetention::All,
+    )??;
+
+    let exposition = recorder.handle().render();
+    let phases = ["open", "control", "settled_segments", "ready_publication"];
+    for role in ["canonical_primary", "canonical_secondary"] {
+        let admissions = capture
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.field("event") == Some("canonical_store_admission_timed")
+                    && event.field("store_role") == Some(role)
+            })
+            .collect::<Vec<_>>();
+        let [admission] = admissions.as_slice() else {
+            return Err(format!("{role} must log one timed admission").into());
+        };
+        let millis = |field: &str| -> Result<u64, Box<dyn std::error::Error>> {
+            Ok(admission
+                .field(field)
+                .ok_or_else(|| format!("{role} admission lacks {field}"))?
+                .parse()?)
+        };
+        let phase_sum = phases
+            .iter()
+            .map(|phase| millis(&format!("{phase}_ms")))
+            .sum::<Result<u64, _>>()?;
+        let total = millis("total_ms")?;
+        // Each phase rounds down, so the sum trails the total by under 1 ms a phase.
+        assert!(phase_sum <= total && total - phase_sum < 4, "{role}");
+        assert_eq!(admission.field("settled_segment_count"), Some("0"));
+        for phase in phases {
+            let sample = format!(
+                "zinder_store_canonical_admission_phase_duration_seconds_count{{store_role=\"{role}\",phase=\"{phase}\"}} 1"
+            );
+            assert!(
+                exposition.lines().any(|line| line == sample),
+                "{sample}\n{exposition}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn secondary_refuses_a_required_height_below_the_checkpointed_floor()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
