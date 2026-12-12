@@ -1,0 +1,7 @@
+kind: changed
+body: 'Reopening a RocksDB canonical store without kernel fs-verity no longer streams every settled segment through SHA-256 when its files have not changed. After each admission that succeeds, the primary records the verified segment files in `segments-verification-record.json` in the canonical store root, and a later reopen skips the payload scan of segments whose files and pins still match. A store restored from a block-level volume snapshot keeps the record, because it matches files by inode, length, and modification time, not by device. Each reopen still streams 1/32 of the recorded segments in rotation, so every file is read in full again within 32 reopens. Header, index, pin, and linkage checks still run for every segment, and served reads still verify their payloads. Deleting the file makes the next reopen stream every segment; earlier releases ignore it.'
+time: 2026-12-12T00:52:34Z
+custom:
+    Bump: patch
+    PR: "1099"
+    Upgrade: compatible

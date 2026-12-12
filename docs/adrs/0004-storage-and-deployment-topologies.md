@@ -25,6 +25,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 2. **Stores carry their identity, and readers state what they require.** Each store records its identity, schema, network, and immutable parameters. Writers and readers both check schema compatibility under decision 9. A canonical store's parameters include its stored set: the workload, raw-blob retention, and build plan that fix which data it holds and the height its history starts at. A wallet store also binds the canonical source and position it projects. Zinder never adopts an unknown non-empty directory, and a reader never upgrades a primary store. An opener fails without mutation when its admission rule does not hold:
    - A writer requires the exact identity, including the stored set. This applies to the canonical writer, publication reopen, owner checkpoints, and recovery checkpoint admission.
    - A canonical reader requires the configured network, effective reorg window ([ADR-0010](0010-reorg-window-and-displaced-blocks.md)), admitted upgrade schedule, and READY state, and requires the store's physical inventory, control record, and construction manifest to agree exactly. For the stored data it states a minimum instead: the data it reads, the earliest height its history must reach, and, where its composition requires one, a complete subtree-root prefix from index zero in every pool. Light-wallet admission requires complete prefixes. A full-wallet serving pair may admit a store that holds only retained roots, and it refuses an unavailable earlier root on the request that asks for it. A store that holds more than the minimum is admitted.
+   - The RocksDB primary reuses recorded verification of unchanged settled segments to reduce reopen time. Damage that preserves file stamps can go undetected until the next rolling scan, within 32 successful admissions. Served reads verify payloads independently. Admission fails if the primary can neither replace nor durably invalidate the record, since reusing stale verification ages would defeat that bound.
    - Cold admission authenticates the construction manifest file. Catch-up requires the admitted stored set and checks the manifest version and digest in READY evidence against the admitted binding. A changed binding refuses the catch-up.
 
    Holding more data never changes which composition a reader runs. The admitted store's persisted data is one input to capabilities ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md)), and the installed handlers, dependencies, and readiness rules decide the rest ([ADR-0015](0015-wallet-runtime-composition.md), [ADR-0016](0016-wallet-serving-readiness.md)).
@@ -118,6 +119,8 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 - **A dedicated regional gRPC replication listener.** Static HTTPS can distribute the same immutable objects to each region without adding a replication protocol or writer dependency.
 
 ## Revision history
+
+- 2026-12-12. Decision 2 bounds deferred payload verification on RocksDB primary reopen.
 
 - 2026-12-12. Decisions 2, 6, and 9 define schema admission, migration authority, and forward upgrades from the 1.0 beta.
 
