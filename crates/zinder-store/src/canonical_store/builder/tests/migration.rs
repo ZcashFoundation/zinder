@@ -445,6 +445,18 @@ fn migration_keeps_secondary_metadata_outside_prunable_subtrees() -> TestResult 
     generation::ActiveSet::default().publish(&root, id)?;
     let metadata = dir.path().join("reader");
     let mut reader = open_migration_reader(&root, &metadata)?;
+    let segments = root.join(crate::SEGMENTS_DIR_NAME);
+    std::fs::create_dir(&segments)?;
+    assert_protected(&root, &segments.join("reader"))?;
+    assert_protected(&root, &root.join("nested/reader"))?;
+    assert!(!root.join("nested").exists());
+    #[cfg(unix)]
+    {
+        let alias = dir.path().join("segments-alias");
+        std::os::unix::fs::symlink(&segments, &alias)?;
+        assert_protected(&root, &alias.join("reader"))?;
+        assert!(!segments.join("reader").exists());
+    }
     assert_protected(&root, &sibling.join("reader"))?;
     test_migration(&root, RocksDbMigration::Apply)?;
     assert!(matches!(
@@ -465,6 +477,7 @@ fn migration_keeps_secondary_metadata_outside_prunable_subtrees() -> TestResult 
     }
     test_migration(&root, RocksDbMigration::Prune)?;
     assert!(!sibling.exists());
+    assert!(!segments.exists());
     assert!(metadata.is_dir());
     reader.try_catch_up()?;
     Ok(())

@@ -717,9 +717,10 @@ after attaching. If the selection changed, both drop the old handle and
 retry against the new generation, including its compatibility floor.
 
 Give each secondary its own metadata directory. The reader creates missing
-parents after it finds the primary. It refuses the logical primary itself
-and any path at or below an active or retained sibling, including aliases,
-because pruning deletes the whole sibling directory. Secondary catch-up
+parents after it finds the primary. Keep metadata outside the original,
+active, and retained generation directories, including their subdirectories
+and aliases. Pruning removes entire siblings and the original segments
+directory, even while a reader follows the new generation. Secondary catch-up
 checks the selection before and after the read. A switch returns
 `STORE_GENERATION_CHANGED`
 and invalidates the admitted view. On retry the secondary opens the

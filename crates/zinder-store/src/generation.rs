@@ -138,24 +138,20 @@ impl ActiveSet {
             existing = parent(existing);
         }
         let candidate = directory_identity(first_missing.unwrap_or(existing))?;
-        if candidate == directory_identity(root)? {
-            return Ok(true);
-        }
+        let original = directory_identity(root)?;
         let siblings = std::iter::once(self.current)
             .chain(self.retained.iter().copied())
             .filter(|&id| id != 0)
             .map(|id| directory_identity(&path(root, id)?))
             .collect::<io::Result<Vec<_>>>()?;
-        if siblings.is_empty() {
-            return Ok(false);
-        }
-        if siblings.contains(&candidate) {
+        let protected = |identity| original == identity || siblings.contains(&identity);
+        if protected(candidate) {
             return Ok(true);
         }
-        // Prune removes the entire sibling tree. Follow aliases into it and
-        // compare directory identities so bind-mounted roots are protected too.
+        // Prune removes siblings and the original segments tree recursively.
+        // Compare resolved ancestors by identity to include aliases and bind mounts.
         for ancestor in existing.canonicalize()?.ancestors() {
-            if siblings.contains(&directory_identity(ancestor)?) {
+            if protected(directory_identity(ancestor)?) {
                 return Ok(true);
             }
         }
