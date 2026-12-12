@@ -2198,6 +2198,33 @@ fn ops_readiness_report_round_trips_the_active_node_endpoint() -> eyre::Result<(
 }
 
 #[test]
+fn ops_readiness_round_trips_a_rebuilding_view_before_and_during_replay() -> eyre::Result<()> {
+    assert_eq!(
+        ops::ReadinessCause::try_from(28)?,
+        ops::ReadinessCause::MaterializedViewRebuilding
+    );
+    for (applied_height, target_height) in [(None, None), (Some(12), Some(30))] {
+        let report = ops::ReadinessReport {
+            cause: ops::ReadinessCause::MaterializedViewRebuilding as i32,
+            detail: Some(ops::ReadinessCauseDetail {
+                payload: Some(
+                    ops::readiness_cause_detail::Payload::MaterializedViewRebuilding(
+                        ops::MaterializedViewRebuildingDetail {
+                            consumer: "block_summary".to_owned(),
+                            applied_height,
+                            target_height,
+                        },
+                    ),
+                ),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(round_trip(&report)?, report);
+    }
+    Ok(())
+}
+
+#[test]
 fn ops_readiness_report_round_trips_a_wallet_transition_limit_park() -> eyre::Result<()> {
     let report = ops::ReadinessReport {
         cause: ops::ReadinessCause::WalletTransitionLimitExceeded as i32,

@@ -104,7 +104,7 @@ pub struct ReadinessDependency {
 pub struct ReadinessCauseDetail {
     #[prost(
         oneof = "readiness_cause_detail::Payload",
-        tags = "1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14"
+        tags = "1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub payload: ::core::option::Option<readiness_cause_detail::Payload>,
 }
@@ -137,7 +137,23 @@ pub mod readiness_cause_detail {
         NodeRetainedHistoryInsufficient(super::NodeRetainedHistoryInsufficientDetail),
         #[prost(message, tag = "14")]
         UpgradeNotDecodable(super::UpgradeNotDecodableDetail),
+        #[prost(message, tag = "15")]
+        MaterializedViewRebuilding(super::MaterializedViewRebuildingDetail),
     }
+}
+/// Detail for READINESS_CAUSE_MATERIALIZED_VIEW_REBUILDING.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MaterializedViewRebuildingDetail {
+    /// Stable identity of the required Explorer view.
+    #[prost(string, tag = "1")]
+    pub consumer: ::prost::alloc::string::String,
+    /// Last block applied by the rebuild, once a replay page has committed.
+    #[prost(uint32, optional, tag = "2")]
+    pub applied_height: ::core::option::Option<u32>,
+    /// Tip the recorded replay is working toward, when known.
+    #[prost(uint32, optional, tag = "3")]
+    pub target_height: ::core::option::Option<u32>,
 }
 /// Detail for READINESS_CAUSE_SYNCING.
 #[allow(clippy::all)]
@@ -429,6 +445,8 @@ pub enum ReadinessCause {
     RebuildRequired = 25,
     StoreNewerThanBinary = 26,
     MigrationInProgress = 27,
+    /// Only Explorer calls that need this view must wait for replay.
+    MaterializedViewRebuilding = 28,
 }
 impl ReadinessCause {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -468,6 +486,9 @@ impl ReadinessCause {
             Self::RebuildRequired => "READINESS_CAUSE_REBUILD_REQUIRED",
             Self::StoreNewerThanBinary => "READINESS_CAUSE_STORE_NEWER_THAN_BINARY",
             Self::MigrationInProgress => "READINESS_CAUSE_MIGRATION_IN_PROGRESS",
+            Self::MaterializedViewRebuilding => {
+                "READINESS_CAUSE_MATERIALIZED_VIEW_REBUILDING"
+            }
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -512,6 +533,9 @@ impl ReadinessCause {
             "READINESS_CAUSE_REBUILD_REQUIRED" => Some(Self::RebuildRequired),
             "READINESS_CAUSE_STORE_NEWER_THAN_BINARY" => Some(Self::StoreNewerThanBinary),
             "READINESS_CAUSE_MIGRATION_IN_PROGRESS" => Some(Self::MigrationInProgress),
+            "READINESS_CAUSE_MATERIALIZED_VIEW_REBUILDING" => {
+                Some(Self::MaterializedViewRebuilding)
+            }
             _ => None,
         }
     }

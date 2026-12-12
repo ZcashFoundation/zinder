@@ -165,6 +165,12 @@ pub enum ReadinessCause {
     StoreNewerThanBinary,
     /// The migration journal is present.
     MigrationInProgress,
+    /// A required Explorer view is replaying. Only calls that use this view wait.
+    MaterializedViewRebuilding {
+        /// Consumer and progress observed by the reader.
+        #[serde(flatten, with = "ViewRebuildFields")]
+        detail: ops_proto::MaterializedViewRebuildingDetail,
+    },
     /// Reorg replacement crossed the configured reorg window depth.
     ReorgWindowExceeded {
         /// Number of replaced visible heights.
@@ -456,6 +462,7 @@ impl ReadinessCause {
             | Self::Ready
             | Self::NodeUnavailable(_)
             | Self::NodeCapabilityMissing { .. }
+            | Self::MaterializedViewRebuilding { .. }
             | Self::StorageUnavailable
             | Self::SchemaMismatch
             | Self::ReorgWindowExceeded { .. }
@@ -518,6 +525,7 @@ impl ReadinessCause {
         "rebuild_required",
         "store_newer_than_binary",
         "migration_in_progress",
+        "materialized_view_rebuilding",
         "reorg_window_exceeded",
         "wallet_transition_limit_exceeded",
         "replica_lagging",
@@ -548,6 +556,7 @@ impl ReadinessCause {
             Self::RebuildRequired => "rebuild_required",
             Self::StoreNewerThanBinary => "store_newer_than_binary",
             Self::MigrationInProgress => "migration_in_progress",
+            Self::MaterializedViewRebuilding { .. } => "materialized_view_rebuilding",
             Self::ReorgWindowExceeded { .. } => "reorg_window_exceeded",
             Self::WalletTransitionLimitExceeded { .. } => "wallet_transition_limit_exceeded",
             Self::ReplicaLagging { .. } => "replica_lagging",
@@ -579,6 +588,7 @@ impl ReadinessCause {
             | Self::Syncing { .. }
             | Self::Ready
             | Self::NodeCapabilityMissing { .. }
+            | Self::MaterializedViewRebuilding { .. }
             | Self::StorageUnavailable
             | Self::SchemaMismatch
             | Self::MigrationRequired
@@ -702,6 +712,16 @@ pub struct ReadinessReport {
         serialize_with = "serialize_upgrade_hold"
     )]
     pub upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
+}
+
+#[derive(Serialize)]
+#[serde(remote = "ops_proto::MaterializedViewRebuildingDetail")]
+struct ViewRebuildFields {
+    consumer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_height: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -1204,7 +1224,8 @@ impl Interceptor for TrafficReadinessInterceptor {
 /// `covered_depth_blocks` metadata, because
 /// retrying cannot succeed until an operator reconciles the store.
 /// Store admission refusals carry their own reasons. Other causes map to
-/// `SERVICE_NOT_READY`. A writer held by
+/// `SERVICE_NOT_READY`. A rebuilding view reports its consumer and, after
+/// the first replay page, the applied and target heights. A writer held by
 /// `upgrade_not_decodable` adds `undecodable_height` and
 /// `consensus_branch_id` metadata, and `transaction_version` when the writer
 /// refused a transaction format or bundle rather than a consensus branch.
@@ -1264,9 +1285,22 @@ pub fn not_ready_status(cause: &ReadinessCause) -> Status {
     } else {
         crate::RetryPushback::Backoff
     };
+    let message = if let ReadinessCause::MaterializedViewRebuilding { detail } = cause {
+        metadata.insert("consumer".to_owned(), detail.consumer.clone());
+        let view = &detail.consumer;
+        if let (Some(applied), Some(target)) = (detail.applied_height, detail.target_height) {
+            metadata.insert("applied_height".to_owned(), applied.to_string());
+            metadata.insert("target_height".to_owned(), target.to_string());
+            format!("materialized view `{view}` is being rebuilt at height {applied} of {target}")
+        } else {
+            format!("materialized view `{view}` is being rebuilt")
+        }
+    } else {
+        format!("service is not ready to accept new traffic: {readiness_cause}")
+    };
     pushback.apply(status_with_reason_and_metadata(
         ErrorReason::ServiceNotReady,
-        format!("service is not ready to accept new traffic: {readiness_cause}"),
+        message,
         ErrorDetails::new(),
         metadata,
     ))
@@ -1648,6 +1682,7 @@ impl From<&ReadinessCause> for ops_proto::ReadinessCause {
             ReadinessCause::RebuildRequired => Self::RebuildRequired,
             ReadinessCause::StoreNewerThanBinary => Self::StoreNewerThanBinary,
             ReadinessCause::MigrationInProgress => Self::MigrationInProgress,
+            ReadinessCause::MaterializedViewRebuilding { .. } => Self::MaterializedViewRebuilding,
             ReadinessCause::ReorgWindowExceeded { .. } => Self::ReorgWindowExceeded,
             ReadinessCause::WalletTransitionLimitExceeded { .. } => {
                 Self::WalletTransitionLimitExceeded
@@ -1861,6 +1896,11 @@ impl From<&ReadinessCause> for Option<ops_proto::ReadinessCauseDetail> {
             ),
             ReadinessCause::UpgradeNotDecodable { detail } => {
                 ops_proto::readiness_cause_detail::Payload::UpgradeNotDecodable(*detail)
+            }
+            ReadinessCause::MaterializedViewRebuilding { detail } => {
+                ops_proto::readiness_cause_detail::Payload::MaterializedViewRebuilding(
+                    detail.clone(),
+                )
             }
             ReadinessCause::Starting
             | ReadinessCause::Ready
@@ -2615,6 +2655,12 @@ mod tests {
             ReadinessCause::RebuildRequired,
             ReadinessCause::StoreNewerThanBinary,
             ReadinessCause::MigrationInProgress,
+            ReadinessCause::MaterializedViewRebuilding {
+                detail: ops_proto::MaterializedViewRebuildingDetail {
+                    consumer: "block_summary".to_owned(),
+                    ..Default::default()
+                },
+            },
             ReadinessCause::ReorgWindowExceeded {
                 depth: 0,
                 configured: 0,
@@ -2687,6 +2733,9 @@ mod tests {
             ReadinessCause::RebuildRequired => ops_proto::ReadinessCause::RebuildRequired,
             ReadinessCause::StoreNewerThanBinary => ops_proto::ReadinessCause::StoreNewerThanBinary,
             ReadinessCause::MigrationInProgress => ops_proto::ReadinessCause::MigrationInProgress,
+            ReadinessCause::MaterializedViewRebuilding { .. } => {
+                ops_proto::ReadinessCause::MaterializedViewRebuilding
+            }
             ReadinessCause::ReorgWindowExceeded { .. } => {
                 ops_proto::ReadinessCause::ReorgWindowExceeded
             }
@@ -2751,6 +2800,12 @@ mod tests {
             ReadinessCause::RebuildRequired,
             ReadinessCause::StoreNewerThanBinary,
             ReadinessCause::MigrationInProgress,
+            ReadinessCause::MaterializedViewRebuilding {
+                detail: ops_proto::MaterializedViewRebuildingDetail {
+                    consumer: "block_summary".to_owned(),
+                    ..Default::default()
+                },
+            },
             ReadinessCause::ReorgWindowExceeded {
                 depth: 0,
                 configured: 0,
@@ -2794,6 +2849,30 @@ mod tests {
                 },
             }),
         ]
+    }
+
+    #[test]
+    fn view_rebuild_detail_identifies_the_consumer_and_replay_heights()
+    -> Result<(), serde_json::Error> {
+        let detail = ops_proto::MaterializedViewRebuildingDetail {
+            consumer: "block_summary".to_owned(),
+            applied_height: Some(12),
+            target_height: Some(30),
+        };
+        let cause = ReadinessCause::MaterializedViewRebuilding {
+            detail: detail.clone(),
+        };
+        assert_eq!(
+            serde_json::to_value(&cause)?,
+            serde_json::json!({"materialized_view_rebuilding": {
+                "consumer": "block_summary", "applied_height": 12, "target_height": 30
+            }})
+        );
+        assert_eq!(
+            Option::<ops_proto::ReadinessCauseDetail>::from(&cause).and_then(|value| value.payload),
+            Some(ops_proto::readiness_cause_detail::Payload::MaterializedViewRebuilding(detail)),
+        );
+        Ok(())
     }
 
     /// Store damage keeps its row and pool from the writer's detail through

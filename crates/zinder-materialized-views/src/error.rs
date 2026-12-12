@@ -181,6 +181,10 @@ pub enum MaterializedViewStoreError {
     ConsumerRebuilding {
         /// Stable identity of the view being repaired.
         consumer: &'static str,
+        /// Last applied block, once the first repair page commits.
+        applied_height: Option<u32>,
+        /// Tip of the recorded repair transition.
+        target_height: Option<u32>,
     },
     /// A declared consumer's persisted schema contract cannot be read safely
     /// by the running binary. Every opener rejects any incompatible version or

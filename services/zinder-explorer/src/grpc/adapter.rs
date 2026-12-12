@@ -554,7 +554,7 @@ impl ExplorerQueryGrpcAdapter {
                         .and_then(|name| name.rsplit('.').next())
                         .unwrap_or_default(),
                 };
-                views.is_none_or(|store| required_views_ready(store, method))
+                views.is_none_or(|store| require_ready_views(store, method).is_ok())
             })
             .filter(|spec| {
                 !matches!(
@@ -577,7 +577,10 @@ impl ExplorerQueryGrpcAdapter {
 }
 
 /// `ServerInfo` and request admission must require the same set of readable views.
-fn required_views_ready(store: &MaterializedViewStore, method: &str) -> bool {
+fn require_ready_views(
+    store: &MaterializedViewStore,
+    method: &str,
+) -> Result<(), zinder_materialized_views::MaterializedViewStoreError> {
     use zinder_materialized_views as views;
     let required: &[views::MaterializedViewConsumerName] = match method {
         "BlockSummariesInRange"
@@ -625,7 +628,9 @@ fn required_views_ready(store: &MaterializedViewStore, method: &str) -> bool {
         }
         _ => &[],
     };
-    required.iter().all(|&name| store.has_consumer(name))
+    required
+        .iter()
+        .try_for_each(|&name| store.check_consumer_ready(name))
 }
 
 /// What `ServerInfo` may vouch for, from the admissions the handlers run.
@@ -2030,11 +2035,8 @@ impl ExplorerQueryGrpcAdapter {
             ))
             .into());
         }
-        if store.repair_pending() && !required_views_ready(&store, method) {
-            return Err(ExplorerError::upstream_unreachable(format!(
-                "{method} is unavailable while a required materialized view is being rebuilt"
-            ))
-            .into());
+        if store.repair_pending() {
+            require_ready_views(&store, method).map_err(ExplorerError::from)?;
         }
         Ok(Some(store))
     }
@@ -2553,9 +2555,7 @@ mod tests {
             .await
             .err()
             .ok_or("pending block view served")?;
-        assert_eq!(error.code(), Code::Unavailable);
-        assert!(error.message().contains("being rebuilt"));
-        Ok(())
+        crate::grpc::error::assert_view_rebuilding(&error, "block_summary", None)
     }
 
     #[tokio::test]

@@ -65,6 +65,38 @@ pub(super) fn journal_header(journal: &[u8]) -> Option<StoreHeader> {
     decode_journal(journal).map(|(original, _)| guarded_header(original))
 }
 
+/// Names and progress come from the same catch-up so an Explorer call
+/// never has to open a second snapshot to explain a refusal.
+#[derive(Default)]
+pub(super) struct PendingViews {
+    pub(super) names: Vec<MaterializedViewConsumerName>,
+    heights: Option<(u32, u32)>,
+}
+
+impl PendingViews {
+    pub(super) fn record_progress(&mut self, progress: &super::MaterializedViewTransitionProgress) {
+        self.heights = Some((
+            progress.surviving_tip.height.value(),
+            progress.target.tip.height.value(),
+        ));
+    }
+
+    pub(super) fn check_ready(
+        &self,
+        name: MaterializedViewConsumerName,
+    ) -> Result<(), MaterializedViewStoreError> {
+        if self.names.contains(&name) {
+            let (applied_height, target_height) = self.heights.unzip();
+            return Err(MaterializedViewStoreError::ConsumerRebuilding {
+                consumer: name.as_str(),
+                applied_height,
+                target_height,
+            });
+        }
+        Ok(())
+    }
+}
+
 impl MaterializedViewStore {
     /// Resets missing, incompatible, or out-of-sync bundled views under the primary lock.
     /// Unknown identities and incompatible container headers remain refusals.
@@ -91,7 +123,7 @@ impl MaterializedViewStore {
             .consumers
             .iter()
             .filter(|schema| {
-                self.pending.read().contains(&schema.name)
+                self.pending.read().names.contains(&schema.name)
                     || !recorded
                         .get(schema.name.as_str())
                         .is_some_and(|entry| Self::consumer_manifest_is_exact(schema, entry))
@@ -280,6 +312,7 @@ impl MaterializedViewStore {
         }
         batch.delete_cf(&metadata, REPAIR_TRANSITION);
         self.write_batch(&batch)?;
+        self.pending.write().heights = None;
         Ok(true)
     }
 
@@ -375,14 +408,14 @@ impl MaterializedViewStore {
         &self,
     ) -> Result<Option<StoreHeader>, MaterializedViewStoreError> {
         let Some(journal) = self.repair_journal()? else {
-            self.pending.write().clear();
+            *self.pending.write() = PendingViews::default();
             return Ok(None);
         };
         let (original, bytes) =
             decode_journal(&journal).ok_or(StoreAdmissionError::MigrationInProgress)?;
         let names = std::str::from_utf8(bytes)
             .map_err(|_| materialized_view_state_decode_error("invalid view repair set"))?;
-        let pending = names
+        let names = names
             .lines()
             .map(|name| {
                 self.consumers
@@ -394,6 +427,16 @@ impl MaterializedViewStore {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut pending = PendingViews {
+            names,
+            heights: None,
+        };
+        if let Some(record) = self.get(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            REPAIR_TRANSITION,
+        )? {
+            pending.record_progress(&super::decode_transition_progress(&record)?);
+        }
         *self.pending.write() = pending;
         Ok(Some(original))
     }
@@ -402,9 +445,11 @@ impl MaterializedViewStore {
     /// Their progress is independent until the final page joins shared replay.
     #[must_use]
     pub fn rebuilding_views(&self) -> Option<Self> {
-        (!self.is_secondary && !self.repair && !self.pending.read().is_empty()).then(|| Self {
-            repair: true,
-            ..self.clone()
+        (!self.is_secondary && !self.repair && !self.pending.read().names.is_empty()).then(|| {
+            Self {
+                repair: true,
+                ..self.clone()
+            }
         })
     }
 
@@ -417,7 +462,7 @@ impl MaterializedViewStore {
     /// Reports whether a subset of block views is still catching up.
     #[must_use]
     pub fn repair_pending(&self) -> bool {
-        !self.pending.read().is_empty()
+        !self.pending.read().names.is_empty()
     }
 
     pub(super) fn transition_key(&self) -> &'static [u8] {

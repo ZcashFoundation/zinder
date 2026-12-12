@@ -506,12 +506,10 @@ mod tests {
     #[test]
     fn block_reads_report_a_rebuilding_secondary_as_unavailable()
     -> Result<(), Box<dyn std::error::Error>> {
-        use tonic_types::StatusExt as _;
         use zinder_materialized_views::{
             MaterializedViewStoreError, MaterializedViewStoreOptions,
             REORG_INCIDENTS_COLUMN_FAMILY, REORG_INCIDENTS_SCHEMA,
         };
-        use zinder_proto::v1::ops::ErrorReason;
         use zinder_store::RocksDbResourceBudget;
 
         let dir = tempfile::tempdir()?;
@@ -555,15 +553,7 @@ mod tests {
             read_materialized_block_view(&reader, 0).err(),
         ] {
             let status = error.ok_or("pending block summary was readable")?;
-            assert_eq!(status.code(), tonic::Code::Unavailable);
-            assert_eq!(
-                status
-                    .get_error_details()
-                    .error_info()
-                    .map(|info| info.reason.as_str()),
-                Some(ErrorReason::UpstreamUnreachable.as_str_name())
-            );
-            assert!(status.message().contains("being rebuilt"));
+            crate::grpc::error::assert_view_rebuilding(&status, "block_summary", None)?;
         }
         Ok(())
     }
