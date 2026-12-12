@@ -41,8 +41,9 @@ custom:
     enumOptions:
       - compatible
       - additive-schema
-      - projection-layout
-      - canonical-layout
+      - store-migration
+      - projection-rebuild
+      - canonical-rebuild
   - key: PR
     label: Pull request number
     type: int
