@@ -11035,7 +11035,7 @@ struct MiningBlockSample {
     block_time_unix_seconds: i64,
     target_spacing_seconds: u32,
     difficulty: f64,
-    transaction_fees_zec: f64,
+    transaction_fees_zec: Option<f64>,
     transaction_count: f64,
 }
 
@@ -11044,7 +11044,7 @@ struct MiningMetricValues {
     solrate: f64,
     difficulty: f64,
     block_time_seconds: f64,
-    transaction_fees_zec: f64,
+    transaction_fees_zec: Option<f64>,
     transaction_count: f64,
 }
 
@@ -11057,8 +11057,28 @@ struct MiningMetricPoint {
 #[derive(Debug)]
 struct MiningBlockSampleSet {
     samples: Vec<MiningBlockSample>,
-    paid_fee_block_count: u32,
-    conventional_fee_block_count: u32,
+    fees: MiningFeeCoverage,
+}
+
+#[derive(Debug, Default)]
+struct MiningFeeCoverage {
+    paid: u32,
+    conventional: u32,
+    unavailable: u32,
+}
+
+impl MiningFeeCoverage {
+    fn record(&mut self, summary: &explorer::BlockSummary) -> Option<u64> {
+        let fee = block_fee(summary);
+        if fee.paid_fee_zat.is_some() {
+            self.paid += 1;
+        } else if fee.fee_zat.is_some() {
+            self.conventional += 1;
+        } else {
+            self.unavailable += 1;
+        }
+        fee.fee_zat
+    }
 }
 
 fn mining_metrics_json(
@@ -11071,6 +11091,7 @@ fn mining_metrics_json(
     let latest = match points.last() {
         Some(point) => point.values,
         None => MiningMetricValues {
+            transaction_fees_zec: Some(0.0),
             block_time_seconds: f64::from(target_block_spacing_seconds(
                 &zebra_network_for(network)?,
                 response.end_height,
@@ -11084,9 +11105,14 @@ fn mining_metrics_json(
             "Some requested block-production rows were unavailable or did not match the pinned canonical epoch.",
         );
     }
-    if sample_set.conventional_fee_block_count > 0 {
+    if sample_set.fees.conventional > 0 {
         unavailable.push(
             "Some txFees points use ZIP-317 conventional fee floors because actual paid block fees are unavailable.",
+        );
+    }
+    if sample_set.fees.unavailable > 0 {
+        unavailable.push(
+            "txFees is unavailable for windows containing a block with no complete fee total.",
         );
     }
     let is_degraded = !unavailable.is_empty();
@@ -11106,31 +11132,13 @@ fn mining_metrics_json(
             "requestedBlocks": requested_block_count,
             "coveredBlocks": response.covered_block_count,
             "missingBlocks": response.missing_block_count,
-            "paidFeeBlocks": sample_set.paid_fee_block_count,
-            "conventionalFeeBlocks": sample_set.conventional_fee_block_count,
+            "paidFeeBlocks": sample_set.fees.paid,
+            "conventionalFeeBlocks": sample_set.fees.conventional,
+            "unavailableFeeBlocks": sample_set.fees.unavailable,
         },
         "degraded": is_degraded,
         "unavailable": unavailable,
     }))
-}
-
-fn mining_block_fee(
-    summary: &explorer::BlockSummary,
-    paid_count: &mut u32,
-    conventional_count: &mut u32,
-) -> Result<u64, CipherscanRestError> {
-    let fee = block_fee(summary);
-    let amount = fee
-        .fee_zat
-        .ok_or(CipherscanRestError::MissingUpstreamField(
-            "block_production_point.summary.fees_collected_zat",
-        ))?;
-    if fee.paid_fee_zat.is_some() {
-        *paid_count = paid_count.saturating_add(1);
-    } else {
-        *conventional_count = conventional_count.saturating_add(1);
-    }
-    Ok(amount)
 }
 
 fn mining_block_samples(
@@ -11139,8 +11147,7 @@ fn mining_block_samples(
 ) -> Result<MiningBlockSampleSet, CipherscanRestError> {
     let zebra_network = zebra_network_for(network)?;
     let mut samples = Vec::with_capacity(response.points.len());
-    let mut paid_fee_block_count = 0_u32;
-    let mut conventional_fee_block_count = 0_u32;
+    let mut fees = MiningFeeCoverage::default();
     for point in &response.points {
         let summary = point
             .summary
@@ -11148,11 +11155,6 @@ fn mining_block_samples(
             .ok_or(CipherscanRestError::MissingUpstreamField(
                 "block_production_point.summary",
             ))?;
-        let transaction_fees_zat = mining_block_fee(
-            summary,
-            &mut paid_fee_block_count,
-            &mut conventional_fee_block_count,
-        )?;
         samples.push(MiningBlockSample {
             block_height: summary.block_height,
             block_time_unix_seconds: summary.block_time_unix_seconds,
@@ -11161,16 +11163,12 @@ fn mining_block_samples(
                 summary.block_height,
             )?,
             difficulty: cipherscan_difficulty(network, point.bits)?,
-            transaction_fees_zec: zec_from_unsigned_zatoshis(transaction_fees_zat),
+            transaction_fees_zec: fees.record(summary).map(zec_from_unsigned_zatoshis),
             transaction_count: f64::from(summary.transaction_count),
         });
     }
 
-    Ok(MiningBlockSampleSet {
-        samples,
-        paid_fee_block_count,
-        conventional_fee_block_count,
-    })
+    Ok(MiningBlockSampleSet { samples, fees })
 }
 
 fn rolling_mining_metric_points(
@@ -11214,21 +11212,25 @@ fn rolling_mining_metric_points(
 
 fn average_mining_metric_values(values: &[MiningMetricValues]) -> MiningMetricValues {
     let sample_count = f64::from(u32::try_from(values.len()).unwrap_or(u32::MAX));
-    let totals = values
-        .iter()
-        .fold(MiningMetricValues::default(), |mut totals, metric| {
-            totals.solrate += metric.solrate;
-            totals.difficulty += metric.difficulty;
-            totals.block_time_seconds += metric.block_time_seconds;
-            totals.transaction_fees_zec += metric.transaction_fees_zec;
-            totals.transaction_count += metric.transaction_count;
-            totals
-        });
+    let mut totals = MiningMetricValues {
+        transaction_fees_zec: Some(0.0),
+        ..Default::default()
+    };
+    for metric in values {
+        totals.solrate += metric.solrate;
+        totals.difficulty += metric.difficulty;
+        totals.block_time_seconds += metric.block_time_seconds;
+        totals.transaction_fees_zec = totals
+            .transaction_fees_zec
+            .zip(metric.transaction_fees_zec)
+            .map(|(sum, fee)| sum + fee);
+        totals.transaction_count += metric.transaction_count;
+    }
     MiningMetricValues {
         solrate: totals.solrate / sample_count,
         difficulty: totals.difficulty / sample_count,
         block_time_seconds: totals.block_time_seconds / sample_count,
-        transaction_fees_zec: totals.transaction_fees_zec / sample_count,
+        transaction_fees_zec: totals.transaction_fees_zec.map(|sum| sum / sample_count),
         transaction_count: totals.transaction_count / sample_count,
     }
 }
@@ -11459,10 +11461,10 @@ fn zodl_leaderboard_json(period: &str) -> Value {
     })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MiningRewardDay {
     blocks: u32,
-    total_fees_zat: u64,
+    total_fees_zat: Option<u64>,
     total_coinbase_zat: u64,
 }
 
@@ -11572,26 +11574,29 @@ fn mining_rewards_json(
     window: &MiningProductionWindow,
 ) -> Result<Value, CipherscanRestError> {
     let mut rewards_by_date = BTreeMap::<String, MiningRewardDay>::new();
-    let mut paid_fee_block_count = 0_u32;
-    let mut conventional_fee_block_count = 0_u32;
+    let mut fees = MiningFeeCoverage::default();
 
     for entry in &window.entries {
         let summary = &entry.summary;
         let Some(block_date) = mining_reward_block_date(summary.block_time_unix_seconds) else {
             continue;
         };
-        let bucket = rewards_by_date.entry(block_date).or_default();
+        let bucket = rewards_by_date
+            .entry(block_date)
+            .or_insert(MiningRewardDay {
+                blocks: 0,
+                total_fees_zat: Some(0),
+                total_coinbase_zat: 0,
+            });
         bucket.blocks = bucket.blocks.saturating_add(1);
-        let fee_zat = mining_block_fee(
-            summary,
-            &mut paid_fee_block_count,
-            &mut conventional_fee_block_count,
-        )?;
-        bucket.total_fees_zat = bucket.total_fees_zat.checked_add(fee_zat).ok_or(
-            CipherscanRestError::InvalidUpstreamField(
-                "block_production_point.summary.fees_collected_zat",
-            ),
-        )?;
+        bucket.total_fees_zat = match (bucket.total_fees_zat, fees.record(summary)) {
+            (Some(sum), Some(fee)) => Some(sum.checked_add(fee).ok_or(
+                CipherscanRestError::InvalidUpstreamField(
+                    "block_production_point.summary.fees_collected_zat",
+                ),
+            )?),
+            _ => None,
+        };
         bucket.total_coinbase_zat = bucket
             .total_coinbase_zat
             .saturating_add(summary.coinbase_reward_zat);
@@ -11603,26 +11608,31 @@ fn mining_rewards_json(
             json!({
                 "date": date,
                 "blocks": day.blocks,
-                "totalFeesZat": day.total_fees_zat.to_string(),
+                "totalFeesZat": day.total_fees_zat.map(|sum| sum.to_string()),
                 "totalCoinbaseZat": day.total_coinbase_zat.to_string(),
             })
         })
         .collect();
 
-    let fee_basis = match (paid_fee_block_count, conventional_fee_block_count) {
+    let fee_basis = match (fees.paid, fees.conventional) {
+        (0, 0) if fees.unavailable > 0 => "unavailable",
         (_, 0) => "paid",
         (0, _) => "zip317_conventional",
         _ => "mixed_paid_and_zip317_conventional",
     };
-    let degraded = !window.coverage_complete || conventional_fee_block_count > 0;
     let mut unavailable = Vec::new();
     if !window.coverage_complete {
         unavailable
             .push("The requested period extends beyond the adapter's bounded block-summary scan.");
     }
-    if conventional_fee_block_count > 0 {
+    if fees.conventional > 0 {
         unavailable.push(
             "Actual paid fees are unavailable for some blocks; their ZIP-317 conventional fee floors are reported instead.",
+        );
+    }
+    if fees.unavailable > 0 {
+        unavailable.push(
+            "totalFeesZat is unavailable for days containing a block with no complete fee total.",
         );
     }
 
@@ -11639,11 +11649,12 @@ fn mining_rewards_json(
             "coveredThrough": window.covered_through_unix_seconds.map(unix_timestamp_json),
             "scannedBlocks": window.scanned_block_count,
             "includedBlocks": window.entries.len(),
-            "paidFeeBlocks": paid_fee_block_count,
-            "conventionalFeeBlocks": conventional_fee_block_count,
+            "paidFeeBlocks": fees.paid,
+            "conventionalFeeBlocks": fees.conventional,
+            "unavailableFeeBlocks": fees.unavailable,
             "complete": window.coverage_complete,
         },
-        "degraded": degraded,
+        "degraded": !unavailable.is_empty(),
         "unavailable": unavailable,
     }))
 }
@@ -18659,10 +18670,9 @@ mod tests {
             ..explorer::BlockSummary::default()
         };
         assert_eq!(block_row(&summary, None)["total_fees"], Value::Null);
-        let mut paid = 0;
-        let mut conventional = 0;
-        assert!(mining_block_fee(&summary, &mut paid, &mut conventional).is_err());
-        assert_eq!((paid, conventional), (0, 0));
+        let mut fees = MiningFeeCoverage::default();
+        assert_eq!(fees.record(&summary), None);
+        assert_eq!((fees.paid, fees.conventional, fees.unavailable), (0, 0, 1));
         let conventional = explorer::BlockSummary {
             fees_collected_zat: 0,
             known_fee_subset: None,
@@ -18893,6 +18903,55 @@ mod tests {
                 .as_array()
                 .is_some_and(|fields| !fields.is_empty())
         );
+    }
+
+    #[test]
+    fn missing_block_fees_only_withhold_the_affected_mining_windows()
+    -> Result<(), CipherscanRestError> {
+        let points = [Some(0), None, Some(10_000), Some(10_000)]
+            .into_iter()
+            .zip(4_465_026..)
+            .map(
+                |(paid_fees_collected_zat, block_height)| explorer::BlockProductionPoint {
+                    summary: Some(explorer::BlockSummary {
+                        block_height,
+                        block_time_unix_seconds: i64::from(block_height) * 25,
+                        transaction_count: 3,
+                        paid_fees_collected_zat,
+                        fees_collected_zat: 50_000,
+                        known_fee_subset: paid_fees_collected_zat.is_none().then_some(
+                            explorer::KnownFeeSubset {
+                                unknown_transaction_count: 1,
+                            },
+                        ),
+                        ..Default::default()
+                    }),
+                    bits: 0x1f34_bb90,
+                    coinbase: None,
+                },
+            )
+            .collect();
+        let response = explorer::BlockProductionSeriesResponse {
+            start_height: 4_465_026,
+            end_height: 4_465_029,
+            covered_block_count: 4,
+            points,
+            ..Default::default()
+        };
+        let metrics = mining_metrics_json(Network::ZcashTestnet, 2, &response)?;
+        assert_eq!(metrics["success"], true);
+        assert_eq!(metrics["degraded"], true);
+        assert!(metrics["unavailable"][0].is_string());
+        assert_eq!(metrics["coverage"]["unavailableFeeBlocks"], 1);
+        assert_eq!(metrics["coverage"]["paidFeeBlocks"], 3);
+        assert_eq!(metrics["coverage"]["conventionalFeeBlocks"], 0);
+        assert_eq!(metrics["points"][0]["txFees"], json!(0.0));
+        for index in [1, 2] {
+            assert_eq!(metrics["points"][index]["txFees"], Value::Null);
+            assert_eq!(metrics["points"][index]["txCount"], json!(3.0));
+        }
+        assert_eq!(metrics["latest"]["txFees"], json!(0.000_1));
+        Ok(())
     }
 
     #[test]
@@ -19890,7 +19949,7 @@ mod tests {
                 block_time_unix_seconds: 1_000,
                 target_spacing_seconds: 75,
                 difficulty: 10.0,
-                transaction_fees_zec: 1.0,
+                transaction_fees_zec: Some(1.0),
                 transaction_count: 2.0,
             },
             MiningBlockSample {
@@ -19898,7 +19957,7 @@ mod tests {
                 block_time_unix_seconds: 1_100,
                 target_spacing_seconds: 75,
                 difficulty: 20.0,
-                transaction_fees_zec: 3.0,
+                transaction_fees_zec: Some(3.0),
                 transaction_count: 4.0,
             },
             MiningBlockSample {
@@ -19906,7 +19965,7 @@ mod tests {
                 block_time_unix_seconds: 1_700,
                 target_spacing_seconds: 75,
                 difficulty: 30.0,
-                transaction_fees_zec: 5.0,
+                transaction_fees_zec: Some(5.0),
                 transaction_count: 6.0,
             },
         ];
@@ -19925,7 +19984,10 @@ mod tests {
         assert_f64_close(points[2].values.difficulty, 25.0);
         assert_f64_close(points[2].values.block_time_seconds, 87.5);
         assert_f64_close(points[2].values.solrate, 0.3);
-        assert_f64_close(points[2].values.transaction_fees_zec, 4.0);
+        assert_f64_close(
+            points[2].values.transaction_fees_zec.unwrap_or_default(),
+            4.0,
+        );
         assert_f64_close(points[2].values.transaction_count, 5.0);
     }
 
@@ -20083,7 +20145,7 @@ mod tests {
     fn mining_rewards_json_preserves_legacy_series_and_declares_semantics()
     -> Result<(), Box<dyn std::error::Error>> {
         let generated_at = OffsetDateTime::from_unix_timestamp(1_735_862_400)?;
-        let window = MiningProductionWindow {
+        let mut window = MiningProductionWindow {
             entries: vec![
                 CipherscanBlockListEntry {
                     summary: explorer::BlockSummary {
@@ -20164,6 +20226,20 @@ mod tests {
                 .is_some_and(|fields| !fields.is_empty())
         );
 
+        window.entries[0].summary.paid_fees_collected_zat = None;
+        window.entries[0].summary.known_fee_subset = Some(explorer::KnownFeeSubset {
+            unknown_transaction_count: 1,
+        });
+        window.entries[1].summary.paid_fees_collected_zat = Some(20);
+        let degraded = mining_rewards_json("7d", &window)?;
+        assert_eq!(degraded["degraded"], true);
+        assert!(degraded["unavailable"][0].is_string());
+        assert_eq!(degraded["coverage"]["unavailableFeeBlocks"], 1);
+        assert_eq!(degraded["coverage"]["paidFeeBlocks"], 2);
+        assert_eq!(degraded["series"][0]["blocks"], 2);
+        assert_eq!(degraded["series"][0]["totalFeesZat"], Value::Null);
+        assert_eq!(degraded["series"][0]["totalCoinbaseZat"], "300");
+        assert_eq!(degraded["series"][1]["totalFeesZat"], "29");
         Ok(())
     }
 

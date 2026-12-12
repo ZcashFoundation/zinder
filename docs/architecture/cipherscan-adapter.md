@@ -116,7 +116,13 @@ for `total_fees` or `fees`. Only complete totals qualify. When any paid fee is
 unknown, the adapter can show a complete conventional total. When neither total
 is available, the field is `null` and `feeSource` is `unavailable`. The network
 fee response also returns `null` for a conventional total that covers only
-a known subset. Mining aggregates require a complete fee total for each block.
+a known subset.
+
+If a block has neither total, mining metrics return `null` for `txFees` in
+each rolling window that includes the block. Mining rewards return `null`
+for `totalFeesZat` on that UTC day. Both responses retain the other metrics,
+set `degraded` to `true`, explain the gap in `unavailable`, and count the
+affected blocks in `coverage.unavailableFeeBlocks`.
 
 ## Post-quantum transparent coins
 
