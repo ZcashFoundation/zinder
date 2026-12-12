@@ -1127,10 +1127,7 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
     Ok(())
 }
 
-/// Revision 19 adds `tx_index_in_block` with explicit presence.
-///
-/// A coinbase position 0 survives the round trip as `Some(0)`, and an output
-/// from a server that predates the field decodes as `None`, not as a coinbase.
+/// Coinbase position zero and an unreported position have distinct encodings.
 #[test]
 fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result<()> {
     let output = |tx_index_in_block| wallet::TransparentUnspentOutput {
@@ -1159,7 +1156,6 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         absent.len() + 2,
         "an explicit position 0 is encoded as field 8, not dropped as a default"
     );
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 19);
     Ok(())
 }
 
