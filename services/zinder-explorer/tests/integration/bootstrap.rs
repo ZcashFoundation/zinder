@@ -483,6 +483,58 @@ async fn explorer_query_serves_overview_snapshot_with_seeded_materialized_view_s
     Ok(())
 }
 
+#[tokio::test]
+async fn missing_block_summary_only_degrades_the_affected_overview_window() -> Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (_store_fixture, wallet_addr, wallet_handle) = spawn_wallet_query_server(&chain).await?;
+    let seeded = seeded_block_summary_materialized_view_store(&chain)?;
+    let primary = reopen_seeded_primary(&seeded)?;
+    primary.put_consumer(
+        BLOCK_SUMMARY_COLUMN_FAMILY,
+        &BlockSummaryConsumer::key_for_height(BlockHeight::new(0)),
+        &BlockSummaryRecord {
+            fee_transaction_count: 1,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    seeded.secondary_store.try_catch_up()?;
+    let (mut client, explorer_handle) =
+        spawn_explorer_query_server(seeded.secondary_store, wallet_addr).await?;
+
+    for window in [2, 1] {
+        let snapshot = client
+            .overview_snapshot(OverviewSnapshotRequest {
+                fee_summary_block_count: window,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(snapshot.recent_blocks.len(), 1);
+        assert_eq!(snapshot.recent_blocks[0].block_height, 1);
+        assert!(snapshot.mempool.is_some());
+        assert_eq!(snapshot.fee_summary.is_none(), window == 2);
+        let freshness = snapshot
+            .freshness
+            .ok_or_else(|| eyre!("missing freshness"))?;
+        assert_eq!(
+            freshness.unavailable.iter().any(|field| {
+                field.field_path == zinder_proto::wire::OVERVIEW_FEE_SUMMARY_FIELD_PATH
+                    && field.reason() == UnavailableReason::UnavailableNotIndexed
+                    && field.human_reason
+                        == zinder_core::explorer_reasons::OVERVIEW_FEES_NOT_INDEXED
+            }),
+            window == 2
+        );
+    }
+
+    explorer_handle.abort();
+    let _ = explorer_handle.await;
+    wallet_handle.abort();
+    let _ = wallet_handle.await;
+    Ok(())
+}
+
 /// The upstream-observation probe surfaces the cached `UpstreamHealthSnapshot`
 /// on every `ExplorerFreshness` once the probe has fired.
 ///

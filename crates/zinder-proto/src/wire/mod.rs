@@ -41,8 +41,9 @@ pub use compact_range_settled_tip::{
     encode_compact_range_settled_tip,
 };
 pub use explorer_field_path::{
-    OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,
-    OVERVIEW_VALUE_POOLS_FIELD_PATH, TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH,
+    OVERVIEW_FEE_SUMMARY_FIELD_PATH, OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH,
+    OVERVIEW_MEMPOOL_FIELD_PATH, OVERVIEW_VALUE_POOLS_FIELD_PATH,
+    TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH,
 };
 pub use lightwalletd::{LightwalletdAddressUtxoError, lightwalletd_address_utxo_message};
 pub use mempool_entry_size::mempool_entry_encoded_len;

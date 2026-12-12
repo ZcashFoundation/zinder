@@ -271,6 +271,7 @@ The Explorer serves `/healthz`, `/readyz`, and `/metrics` on its ops listener, `
 | `PaidFeeDistribution` | Never advertised; fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. |
 | `MempoolEventCounts` | No runtime indexes mempool event counts. A direct call for a window with no indexed counts fails with `NOT_FOUND` and `ARTIFACT_UNAVAILABLE`. |
 | `OverviewSnapshot.mempool_events` | Absent for a window with no indexed counts. `freshness.unavailable` lists `mempool_events` with `UNAVAILABLE_NOT_INDEXED`. |
+| `OverviewSnapshot.fee_summary` | Absent if a record in the fee window lacks its block summary. `freshness.unavailable` lists `fee_summary` with `UNAVAILABLE_NOT_INDEXED`. Recent blocks skip the incomplete record. |
 | `ValuePoolBalanceHistory` | No runtime writes balance history. A direct call returns no points and reports incomplete coverage. |
 | `ValuePoolSummary` | `zinder-query` does not serve `ChainValuePoolsAtTip`. A direct call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. |
 | `OverviewSnapshot.value_pools` | Always empty with `zinder-query`. `freshness.unavailable` lists `value_pools` with `UNAVAILABLE_UPSTREAM_NOT_SUPPORTED`. |

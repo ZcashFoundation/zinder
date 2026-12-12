@@ -17,5 +17,8 @@ pub const OVERVIEW_MEMPOOL_FIELD_PATH: &str = "mempool";
 /// `OverviewSnapshotResponse.mempool_events`.
 pub const OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH: &str = "mempool_events";
 
+/// `UnavailableField.field_path` naming `OverviewSnapshotResponse.fee_summary`.
+pub const OVERVIEW_FEE_SUMMARY_FIELD_PATH: &str = "fee_summary";
+
 /// `UnavailableField.field_path` naming `OverviewSnapshotResponse.value_pools`.
 pub const OVERVIEW_VALUE_POOLS_FIELD_PATH: &str = "value_pools";
