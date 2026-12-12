@@ -5086,6 +5086,72 @@ mod tests {
     }
 
     #[test]
+    fn independent_secondary_metadata_survives_staging_discard_and_publication() -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().join("views");
+        let options = MaterializedViewStoreOptions {
+            consumers: &[TEST_CONSUMER_SCHEMA],
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        let writer = MaterializedViewStore::open(&root, options)?;
+        writer.put_consumer(TEST_CONSUMER_CF, b"key", b"before")?;
+        let reservation = zinder_store::DerivedStoreRebuild::begin(&root, &root)?;
+        let staging = reservation.staging_path().to_owned();
+        let metadata = temp.path().join("reader");
+        let open = |path: &Path| MaterializedViewStore::open_secondary(&root, path, options);
+        let reject = |directory: &Path| -> Result<()> {
+            for path in [directory, &directory.join("reader")] {
+                assert!(matches!(
+                    open(path),
+                    Err(MaterializedViewStoreError::Generation(_))
+                ));
+            }
+            assert!(!directory.join("reader").try_exists()?);
+            Ok(())
+        };
+        reject(&staging)?;
+        assert!(!staging.try_exists()?);
+        let reader = open(&metadata)?;
+        let marker = metadata.join("keep");
+        std::fs::write(&marker, "independent")?;
+        drop(MaterializedViewStore::open(&staging, options)?);
+        reject(&staging)?;
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("staging-alias");
+            std::os::unix::fs::symlink(&staging, &alias)?;
+            reject(&alias)?;
+        }
+        reservation.discard_staging()?;
+        assert!(!staging.try_exists()?);
+        reader.try_catch_up()?;
+        drop(reader);
+        let reopened = open(&metadata)?;
+        assert_eq!(
+            reopened.get_consumer(TEST_CONSUMER_CF, b"key")?.as_deref(),
+            Some(b"before".as_slice())
+        );
+        let replacement = MaterializedViewStore::open(&staging, options)?;
+        replacement.put_consumer(TEST_CONSUMER_CF, b"key", b"after")?;
+        reservation.publish()?;
+        assert!(matches!(
+            reopened.try_catch_up(),
+            Err(MaterializedViewStoreError::GenerationChanged)
+        ));
+        drop(reopened);
+        reject(&root)?;
+        reject(&staging)?;
+        let current = open(&metadata)?;
+        assert_eq!(
+            current.get_consumer(TEST_CONSUMER_CF, b"key")?.as_deref(),
+            Some(b"after".as_slice())
+        );
+        assert_eq!(std::fs::read(marker)?, b"independent");
+        Ok(())
+    }
+
+    #[test]
     fn secondary_open_rejects_missing_primary_and_missing_metadata_family() -> Result<()> {
         let missing_primary = tempdir()?;
         let missing_secondary = tempdir()?;

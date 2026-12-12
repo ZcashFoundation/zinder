@@ -718,13 +718,18 @@ retry against the new generation, including its compatibility floor.
 
 Give each secondary its own metadata directory. Omit `..` components from
 the path. The reader checks the nearest existing ancestor before creating
-missing parents. Keep metadata outside the original, active, and retained
-generation directories, including their subdirectories and aliases.
-Pruning removes entire siblings and the original segments
-directory, even while a reader follows the new generation. Secondary catch-up
-checks the selection before and after the read. A switch returns
-`STORE_GENERATION_CHANGED`
-and invalidates the admitted view. On retry the secondary opens the
+missing parents. Keep metadata outside the original, active, retained, and
+staging directories, including their subdirectories and aliases. For a store
+named `wallet`, reserve `wallet.generation-<16 hex digits>` and its work
+directories even before a rebuild starts. The store also reserves the
+`.active`, `.rebuild-lock`, `.build-lock`, `.initializing`, and
+`.projection-load-staging` suffixes on its name. For example, use a separate
+`wallet-secondary` directory. A rebuild can discard staging data, and pruning
+removes retired siblings and the original segments directory.
+
+Secondary catch-up checks the selection before and after the read. A switch
+returns `STORE_GENERATION_CHANGED` and invalidates the admitted view.
+On retry the secondary opens the
 selected store, checks the header and store identity, and requires
 continuity with the last authenticated fence. The materializer defers
 backfills until canonical admission and replay succeed again. It checks the

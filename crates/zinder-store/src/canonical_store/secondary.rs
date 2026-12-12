@@ -222,7 +222,7 @@ impl RocksDbCanonicalSecondary {
                 {
                     return Err(CanonicalStoreError::admission(
                         &primary_path,
-                        "secondary metadata path must omit '..' and stay outside the original, active, and retained generation directories",
+                        crate::generation::SECONDARY_PATH_REFUSAL,
                     ));
                 }
                 let settings = SecondaryOpenSettings {

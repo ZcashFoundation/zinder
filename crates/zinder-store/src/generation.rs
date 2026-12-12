@@ -9,6 +9,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+const GENERATION_PREFIX: &str = ".generation-";
+pub(crate) const SECONDARY_PATH_REFUSAL: &str = "secondary metadata path must omit '..' and stay outside the store, its generations, and reserved sibling paths";
+
 #[derive(Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActiveSet {
@@ -130,7 +133,35 @@ pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
     if id == 0 {
         return Ok(root.to_owned());
     }
-    sibling(root, &format!(".generation-{id:016x}"))
+    sibling(root, &format!("{GENERATION_PREFIX}{id:016x}"))
+}
+
+// A secondary can start before a writer reserves a generation or creates its
+// work directories. Protect those names only in the store's own parent.
+fn reserved_sibling(root: &Path, candidate: &Path) -> io::Result<bool> {
+    let (Some(store), Some(name)) = (root.file_name(), candidate.file_name()) else {
+        return Ok(false);
+    };
+    let Some(suffix) = name
+        .as_encoded_bytes()
+        .strip_prefix(store.as_encoded_bytes())
+    else {
+        return Ok(false);
+    };
+    let reserved = matches!(
+        suffix,
+        b".active"
+            | b".rebuild-lock"
+            | b".build-lock"
+            | b".initializing"
+            | b".projection-load-staging"
+    ) || suffix
+        .strip_prefix(GENERATION_PREFIX.as_bytes())
+        .and_then(|name| name.split_at_checked(16))
+        .is_some_and(|(id, rest)| {
+            id.iter().all(u8::is_ascii_hexdigit) && (rest.is_empty() || rest.starts_with(b"."))
+        });
+    Ok(reserved && directory_identity(parent(candidate))? == directory_identity(parent(root))?)
 }
 
 // A secondary can create its leaf directory. A retained name can also be
@@ -184,6 +215,23 @@ pub(crate) fn new_id(root: &Path) -> io::Result<u64> {
 }
 
 impl ActiveSet {
+    fn owned_directories(&self, root: &Path) -> impl Iterator<Item = io::Result<PathBuf>> {
+        let Self {
+            current,
+            retained,
+            migration,
+            rebuild,
+        } = self;
+        let siblings = std::iter::once(*current)
+            .chain(retained.iter().copied())
+            .chain(migration.map(|job| job.target))
+            .chain(*rebuild)
+            .filter(|&id| id != 0);
+        std::iter::once(Ok(root.to_owned()))
+            .chain(siblings.map(move |id| path(root, id)))
+            .chain(rebuild.map(|id| sibling(&path(root, id)?, ".discarding")))
+    }
+
     pub(crate) fn rejects_secondary_path(&self, root: &Path, candidate: &Path) -> io::Result<bool> {
         // Creating a missing parent can change where a subsequent ".." resolves.
         if candidate
@@ -204,22 +252,21 @@ impl ActiveSet {
             first_missing = Some(existing);
             existing = parent(existing);
         }
-        let candidate = directory_identity(first_missing.unwrap_or(existing))?;
-        let original = directory_identity(root)?;
-        let siblings = std::iter::once(self.current)
-            .chain(self.retained.iter().copied())
-            .chain(self.rebuild)
-            .filter(|&id| id != 0)
-            .map(|id| directory_identity(&path(root, id)?))
+        let owned = self
+            .owned_directories(root)
+            .map(|dir| directory_identity(&dir?))
             .collect::<io::Result<Vec<_>>>()?;
-        let protected = |identity| original == identity || siblings.contains(&identity);
-        if protected(candidate) {
-            return Ok(true);
-        }
-        // Prune removes siblings and the original segments tree recursively.
-        // Compare resolved ancestors by identity to include aliases and bind mounts.
-        for ancestor in existing.canonicalize()?.ancestors() {
-            if protected(directory_identity(ancestor)?) {
+        // A symlink can lead into a generation or out of a directory that
+        // discard will remove. Check both paths, including bind mount aliases.
+        let resolved = existing.canonicalize()?;
+        let aliases = (resolved != existing).then(|| resolved.ancestors());
+        for directory in first_missing
+            .into_iter()
+            .chain(existing.ancestors())
+            .chain(aliases.into_iter().flatten())
+        {
+            if owned.contains(&directory_identity(directory)?) || reserved_sibling(root, directory)?
+            {
                 return Ok(true);
             }
         }
@@ -357,9 +404,7 @@ impl SecondaryGeneration {
         let root = &derived_root(root)?;
         let (set, primary) = ActiveSet::select_derived(root)?;
         if set.rejects_secondary_path(root, secondary)? {
-            return Err(io::Error::other(
-                "invalid derived secondary metadata directory",
-            ));
+            return Err(io::Error::other(SECONDARY_PATH_REFUSAL));
         }
         let lock = pin(&primary)?;
         let mut generation = Self::pinned(root, set.current, primary, lock);
@@ -771,6 +816,86 @@ mod tests {
         std::os::unix::fs::symlink("missing", root.with_extension("active"))?;
         assert!(DerivedStoreRebuild::active_path(&root).is_err());
         assert!(!root.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_generation_names_protect_metadata_before_creation_and_during_discard()
+    -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("wallet");
+        fs::create_dir(&root)?;
+        fs::write(root.join("CURRENT"), "old")?;
+        let reader = temp.path().join("reader");
+        let reserved = |directory: &Path| -> io::Result<()> {
+            assert!(
+                SecondaryGeneration::open_derived(&root, directory).is_err(),
+                "{}",
+                directory.display()
+            );
+            assert!(
+                SecondaryGeneration::open_derived(&root, &directory.join("nested/reader")).is_err()
+            );
+            assert!(!directory.join("nested").try_exists()?);
+            Ok(())
+        };
+        let future = path(&root, 77)?;
+        reserved(&future)?;
+        assert!(!future.try_exists()?);
+        for suffix in [
+            ".active",
+            ".rebuild-lock",
+            ".build-lock",
+            ".initializing",
+            ".projection-load-staging",
+        ] {
+            let name = sibling(&root, suffix)?;
+            reserved(&name)?;
+            assert!(!name.try_exists()?);
+        }
+        #[cfg(unix)]
+        {
+            fs::create_dir(&reader)?;
+            let link = sibling(&root, ".initializing")?;
+            std::os::unix::fs::symlink(&reader, &link)?;
+            reserved(&link)?;
+        }
+        let rebuild = DerivedStoreRebuild::begin(&root, &root)?;
+        let staging = rebuild.staging_path().to_owned();
+        let discarded = sibling(&staging, ".discarding")?;
+        for directory in [
+            &staging,
+            &discarded,
+            &sibling(&staging, ".initializing")?,
+            &sibling(&staging, ".projection-load-staging")?,
+        ] {
+            reserved(directory)?;
+            assert!(!directory.try_exists()?);
+        }
+        fs::create_dir(&staging)?;
+        fs::write(staging.join("CURRENT"), "stale")?;
+        reserved(&staging)?;
+        fs::rename(&staging, &discarded)?;
+        reserved(&discarded)?;
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("discard-alias");
+            std::os::unix::fs::symlink(&discarded, &alias)?;
+            reserved(&alias)?;
+        }
+        drop(rebuild);
+        let resumed = DerivedStoreRebuild::begin(&root, &root)?;
+        assert!(!discarded.try_exists()?);
+        assert_eq!(resumed.staging_path(), staging);
+        reserved(&staging)?;
+        SecondaryGeneration::open_derived(&root, &reader)?;
+        SecondaryGeneration::open_derived(&root, &temp.path().join("wallet.generation-reader"))?;
+        let elsewhere = temp.path().join("other");
+        fs::create_dir(&elsewhere)?;
+        SecondaryGeneration::open_derived(
+            &root,
+            &elsewhere.join("wallet.generation-000000000000004d"),
+        )?;
         Ok(())
     }
 
