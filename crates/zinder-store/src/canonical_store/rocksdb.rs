@@ -679,48 +679,54 @@ impl RocksDbCanonicalStore {
         mode: PrimarySegmentOpenMode,
     ) -> Result<Self, CanonicalStoreError> {
         validate_resource_budget(resource_budget)?;
-        let store_path = canonical_store_path(&Self::active_path(path)?)?;
-        let (admitted_database_identity, admitted_control, admitted_manifest_details) =
-            admit_existing_store(&store_path, expectation, resource_budget)?;
-        let (CanonicalStoreBuildState::Ready(_), Some(manifest_details)) =
-            (admitted_control.build_state, admitted_manifest_details)
-        else {
-            return Err(CanonicalStoreError::StoreNotReady { path: store_path });
-        };
-        let bounded_open = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path: &store_path },
-            resource_budget,
-            canonical_column_family_descriptors,
-        )
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "open ready",
-            source,
-        })?;
-        let opened_control = verify_opened_primary_control(
-            &bounded_open.db,
-            &store_path,
-            expectation,
-            &admitted_database_identity,
-            &admitted_control,
-        )?;
+        let (bounded_open, opened_control, manifest_details, _pin) =
+            Self::open_selected(path, |_, store_path, pin| {
+                let (identity, control, details) =
+                    admit_existing_store(&store_path, expectation, resource_budget)?;
+                let (CanonicalStoreBuildState::Ready(_), Some(manifest)) =
+                    (control.build_state, details)
+                else {
+                    return Err(CanonicalStoreError::StoreNotReady { path: store_path });
+                };
+                #[cfg(test)]
+                super::migration::during_open(path)?;
+                let opened =
+                    open_existing_primary(&store_path, resource_budget).map_err(|source| {
+                        CanonicalStoreError::RocksDbOperation {
+                            operation: "open ready",
+                            source,
+                        }
+                    })?;
+                let admitted = verify_opened_primary_control(
+                    &opened.db,
+                    &store_path,
+                    expectation,
+                    &identity,
+                    &control,
+                )?;
+                Ok((opened, admitted, manifest, pin))
+            })?;
+        let store_path = bounded_open.db.path();
         let CanonicalStoreBuildState::Ready(opened_ready_evidence) = opened_control.build_state
         else {
-            return Err(CanonicalStoreError::StoreNotReady { path: store_path });
+            return Err(CanonicalStoreError::StoreNotReady {
+                path: store_path.to_owned(),
+            });
         };
         let activation_schedule =
-            read_admitted_schedule(&bounded_open.db, &store_path, &opened_control)?;
+            read_admitted_schedule(&bounded_open.db, store_path, &opened_control)?;
         let reorg_policy = opened_control.effective_reorg_policy();
         let build_plan = opened_control.build_plan;
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         let (sealed_segments, segment_cache) = match mode {
             PrimarySegmentOpenMode::HealPrimary => cleanup_primary_segments_and_build_cache(
-                &store_path,
+                store_path,
                 &bounded_open.db,
                 build_plan.network(),
                 stored_set,
             )?,
             PrimarySegmentOpenMode::VerifyImmutableCold => verify_cold_segments_and_manifest(
-                &store_path,
+                store_path,
                 &bounded_open.db,
                 build_plan.network(),
                 stored_set,
@@ -1454,6 +1460,17 @@ pub(super) fn initialize_store_identity(
             operation: "identity initialization",
             source,
         })
+}
+
+pub(super) fn open_existing_primary(
+    path: &Path,
+    budget: RocksDbResourceBudget,
+) -> Result<BoundedRocksDbOpen, rust_rocksdb::Error> {
+    open_bounded_rocksdb(
+        RocksDbOpenRole::ExistingPrimary { path },
+        budget,
+        canonical_column_family_descriptors,
+    )
 }
 
 pub(super) fn admit_existing_store(
