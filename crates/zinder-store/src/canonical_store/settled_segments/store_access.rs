@@ -2419,6 +2419,60 @@ mod tests {
         Ok(())
     }
 
+    /// Concurrent cold `GetBlock` reads of one stride open each reader once
+    /// and start at most one thread between them to open the supplement.
+    #[test]
+    fn concurrent_cold_reads_of_one_stride_start_at_most_one_open_thread() -> TestResult {
+        use super::super::layout::SettledSegmentKind;
+
+        const READS: usize = 16;
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
+        let entries = read_all_settled_segment_entries(&db)?;
+        let first = entries.first().ok_or("expected a settled segment")?;
+        let cache = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+        // Slow opens keep the first one in flight while the other reads arrive.
+        cache.set_on_disk_open_hook(Some(Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        })));
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: None,
+        };
+        let barrier = std::sync::Barrier::new(READS);
+        let reads = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..READS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        super::super::super::encoded_compact_range::encoded_compact_block_at_for_context(
+                            ctx,
+                            first.start_height,
+                            crate::settled_supplement_segment::CompactBlockSpliceSelection::FULL_BLOCK,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect::<Vec<_>>()
+        });
+        for read in reads {
+            read.map_err(|_| "a read thread panicked")??;
+        }
+        assert!(cache.open_helper_threads() <= 1);
+        assert_eq!(cache.open_count(SettledSegmentKind::Shielded), 1);
+        assert_eq!(cache.open_count(SettledSegmentKind::Supplement), 1);
+        Ok(())
+    }
+
     #[test]
     fn settled_segment_residency_gauges_preserve_other_caches_on_drop() -> TestResult {
         let dir = TempDir::new()?;
@@ -2902,6 +2956,10 @@ mod tests {
     ///   cargo test --release -p zinder-store --lib -- --ignored --nocapture \
     ///   first_touch_unary_read_latency
     /// ```
+    ///
+    /// Eviction uses `fadvise(DONTNEED)`, which may leave an fs-verity Merkle
+    /// tree cached, so kernel-verified rounds can understate the cold cost.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "local latency measurement; set ZINDER_TEST_FIRST_TOUCH_DIR"]
     fn first_touch_unary_read_latency() -> TestResult {
@@ -2947,7 +3005,10 @@ mod tests {
         samples.sort_unstable();
         let percentile = |quantile: usize| samples[(samples.len() - 1) * quantile / 100];
         let total: std::time::Duration = samples.iter().sum();
-        #[allow(clippy::print_stderr, reason = "the measurement is the test's output")]
+        #[allow(
+            clippy::print_stderr,
+            reason = "an ignored local benchmark reports its percentiles on stderr"
+        )]
         {
             eprintln!(
                 "first-touch GetBlock over {} reads: p50 {:?}, p90 {:?}, mean {:?}",
@@ -2960,12 +3021,14 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn first_touch_env(name: &str, default: u32) -> Result<u32, Box<dyn std::error::Error>> {
         std::env::var(name).map_or(Ok(default), |raw| Ok(raw.parse()?))
     }
 
     /// Seals `segments` full-size segment pairs whose blocks carry Sapling
     /// outputs and Orchard actions as well as transparent outputs.
+    #[cfg(target_os = "linux")]
     fn seed_first_touch_segments(
         db: &DB,
         segments: u32,

@@ -268,15 +268,18 @@ unsealed heights `> sealed_tip`):
   with an empty cache. Before row sizes are known, encoded range reads
   request up to 16 rows in their first batch.
 - Settled `CompactBlockArtifact` reads combine `ZSHRNG02` and `ZSTSUP01`.
-  When a single-block read finds neither reader cached, it opens the
-  supplement reader on a scoped thread while the calling thread opens the
-  shielded reader. Both opens still pass through the cache's singleflight
-  and identity checks. Each reader then asks the kernel to read ahead the
-  index slice, slab, row index, and chunk the block needs, so those dependent
-  reads are in flight before the read reaches them. A cold read still waits
-  for one full reader open: the header read, then the read and SHA-256
-  authentication of the whole row index, about 320 KiB per file for a
-  4,096-block segment.
+  When a single-block read finds its shielded reader uncached and claims
+  the cache's open of its supplement reader, it opens the supplement reader
+  on a scoped thread while the calling thread opens the shielded reader.
+  Concurrent reads of the same stride wait on that claimed open, so they
+  start at most one thread between them, and every open still passes
+  through the cache's singleflight and identity checks. After a cold open,
+  a reader asks the kernel to read ahead the index slice, slab, row index,
+  and chunk the block needs, so those dependent reads are in flight before
+  the read reaches them; a block that needs no supplement chunk reads ahead
+  nothing from the supplement. A cold read still waits for one full reader
+  open: the header read, then the read and SHA-256 authentication of the
+  whole row index, about 320 KiB per file for a 4,096-block segment.
 - Settled canonical replay reconstructs `CanonicalBlockFacts` from
   `block_header` and `ZSTSUP01`. Range replay scans consecutive headers
   in batches of up to 256 blocks and checks each header's height, hash,
@@ -308,9 +311,9 @@ Three [settled-segment reader metrics](../reference/metrics.md#settled-segment-r
 show where a settled read spends its time. The reader-open histogram, with the
 cache hit and miss counters, gives the cost of a reader cache miss. The
 single-block phase histogram splits a settled `GetBlock` into getting its
-readers, reading its shielded slab, and splicing its supplement. On a cold
-read the two reader phases overlap, so the phases can add up to more than the
-read took. The
+readers, reading its shielded slab, and splicing its supplement. When a read
+opens both readers, the two reader phases can overlap, so the phases can add
+up to more than the read took. The
 frame-check histogram splits per-block verification into payload hashing and
 wire validation, labelled by whether `fs-verity`, in-process page digests, or
 PostgreSQL resident pages authenticate the segment.

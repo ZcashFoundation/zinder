@@ -426,6 +426,7 @@ struct CacheTestHooks {
     shielded_opens: std::sync::atomic::AtomicUsize,
     supplement_opens: std::sync::atomic::AtomicUsize,
     raw_block_opens: std::sync::atomic::AtomicUsize,
+    open_helper_threads: std::sync::atomic::AtomicUsize,
     on_disk_open: Mutex<Option<OpenHook>>,
 }
 
@@ -467,6 +468,45 @@ enum MissAcquisition {
     Hit(LoadedModuleReader),
     Wait(Arc<InflightLoad>),
     Lead(Arc<InflightLoad>),
+}
+
+/// The claimed open of one stride's supplement reader.
+///
+/// Dropping a claim without opening fails the callers waiting on it.
+pub(crate) struct SupplementOpenClaim<'a> {
+    leader: InflightLeaderGuard<'a>,
+    entry: &'a SettledSegmentIndexEntry,
+    expected_pin: CacheIdentityPin,
+}
+
+impl SupplementOpenClaim<'_> {
+    /// Opens the claimed reader, caches it, and hands it to every caller
+    /// waiting on the claim.
+    pub(crate) fn open(self) -> Result<Arc<SettledSupplementSegmentReader>, SettledSegmentsError> {
+        let Self {
+            mut leader,
+            entry,
+            expected_pin,
+        } = self;
+        let cache = leader.cache;
+        let inflight = Arc::clone(&leader.inflight);
+        // The open below publishes the outcome to the waiters itself.
+        leader.active = false;
+        drop(leader);
+        match cache.execute_leader_open(
+            entry,
+            SettledSegmentKind::Supplement,
+            &expected_pin,
+            &inflight,
+        )? {
+            LoadedModuleReader::Supplement(reader) => Ok(reader),
+            LoadedModuleReader::Shielded(_) | LoadedModuleReader::RawBlock(_) => {
+                Err(SettledSegmentsError::ChainLinkage(
+                    "unexpected reader kind returned for supplement module".to_owned(),
+                ))
+            }
+        }
+    }
 }
 
 struct InflightLeaderGuard<'a> {
@@ -655,6 +695,60 @@ impl SettledSegmentReaderCache {
             .slots
             .get(&start_height)
             .is_some_and(|slot| slot.module(kind).is_some())
+    }
+
+    /// Claims the open of `entry`'s supplement reader when it is neither
+    /// cached nor being opened by another caller.
+    ///
+    /// Concurrent callers therefore get at most one claim between them; the
+    /// others wait on the claimed open through [`Self::get_or_open_supplement`].
+    pub(crate) fn claim_supplement_open<'a>(
+        &'a self,
+        entry: &'a SettledSegmentIndexEntry,
+    ) -> Result<Option<SupplementOpenClaim<'a>>, SettledSegmentsError> {
+        entry.validate()?;
+        if !entry.modules.supplement {
+            return Ok(None);
+        }
+        let kind = SettledSegmentKind::Supplement;
+        let expected_pin = CacheIdentityPin::from_entry(entry);
+        match self.lookup_or_claim_miss(entry.start_height, kind, &expected_pin)? {
+            MissAcquisition::Lead(inflight) => {
+                self.metrics.for_kind(kind).misses.increment(1);
+                Ok(Some(SupplementOpenClaim {
+                    leader: InflightLeaderGuard {
+                        cache: self,
+                        key: InflightKey {
+                            start_height: entry.start_height,
+                            kind,
+                        },
+                        inflight,
+                        active: true,
+                    },
+                    entry,
+                    expected_pin,
+                }))
+            }
+            MissAcquisition::Hit(_) | MissAcquisition::Wait(_) => Ok(None),
+        }
+    }
+
+    /// Counts a thread a read started to open a reader alongside another.
+    #[cfg(test)]
+    pub(crate) fn record_open_helper_thread(&self) {
+        self.test_hooks
+            .open_helper_threads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Returns how many threads reads started to open a reader alongside
+    /// another.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn open_helper_threads(&self) -> usize {
+        self.test_hooks
+            .open_helper_threads
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns the cumulative number of disk opens completed or started for `kind`.

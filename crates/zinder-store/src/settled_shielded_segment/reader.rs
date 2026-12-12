@@ -705,15 +705,19 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         self.index.native_bytes_at(height)
     }
 
-    /// Starts fetching the index slice and slab that a default read of
+    /// Starts fetching the index slice and slab that a `projection` read of
     /// `height` needs, without waiting for either.
     ///
     /// A height the read would refuse is ignored here; the read reports it.
-    pub(crate) fn prefetch_block(&self, height: BlockHeight) {
-        let Ok(plan) = self.index.plan_block_range(
-            BlockHeightRange::inclusive(height, height),
-            ShieldedProjectionSelection::DEFAULT_SHIELDED,
-        ) else {
+    pub(crate) fn prefetch_block(
+        &self,
+        height: BlockHeight,
+        projection: ShieldedProjectionSelection,
+    ) {
+        let Ok(plan) = self
+            .index
+            .plan_block_range(BlockHeightRange::inclusive(height, height), projection)
+        else {
             return;
         };
         if let Some(index_range) = plan.needed_index_byte_range() {
@@ -974,15 +978,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             return Err(SettledShieldedSegmentError::Cancelled);
         }
         let needed_range = plan.needed_index_byte_range();
-        if needed_range.is_some() {
-            let first_step = match order {
-                HeightOrder::Ascending => plan.steps().first(),
-                HeightOrder::Descending => plan.steps().last(),
-            };
-            if let Some(slab_range) = first_step.and_then(ShieldedReadStep::slab_byte_range) {
-                self.source.prefetch(slab_range);
-            }
-        }
         let fetched_index = match needed_range {
             Some(byte_range) => Some(read_range_or_latch(&self.source, byte_range, || {
                 self.index.mark_plan_invalid(plan);
