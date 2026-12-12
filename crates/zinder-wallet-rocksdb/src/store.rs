@@ -4657,7 +4657,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn interrupted_build_store_creation_or_cleanup_leaves_the_wallet_path_absent()
+    fn build_store_creation_and_cleanup_keep_the_wallet_path_absent_across_process_abort()
     -> Result<(), Box<dyn std::error::Error>> {
         for crash_point in [
             "wallet_projection.build_store.after_initialization_directory",
