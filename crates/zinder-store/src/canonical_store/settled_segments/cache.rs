@@ -217,6 +217,10 @@ enum CachedOpenFailure {
 impl CachedOpenFailure {
     fn from_error(err: &SettledSegmentsError) -> Self {
         match err {
+            SettledSegmentsError::StaleVerificationRecord { .. } => Self::Io {
+                kind: io::ErrorKind::Other,
+                message: err.to_string(),
+            },
             SettledSegmentsError::Io(source) => Self::Io {
                 kind: source.kind(),
                 message: source.to_string(),

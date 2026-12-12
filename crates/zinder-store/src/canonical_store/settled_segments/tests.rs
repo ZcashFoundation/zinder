@@ -4019,6 +4019,11 @@ fn damage_that_keeps_the_file_stamp_fails_its_reads_and_the_rolling_reverificati
         "damaged block was served: {read:?}"
     );
 
+    assert!(matches!(
+        verify_pinned_segments(root.path(), &entries, false),
+        Err(SettledSegmentsError::Shielded(_))
+    ));
+
     // Admission 4 rolls the damaged stride and refuses the store.
     let refused = admit_primary_segments(root.path(), &entries);
     assert!(
@@ -4119,7 +4124,7 @@ fn admit_primary_segments_with_record_io(
 /// all strides but the same rolling share.
 #[cfg(unix)]
 #[test]
-fn a_record_that_cannot_be_removed_vouches_for_nothing() -> TestResult {
+fn admission_fails_when_the_record_cannot_be_replaced_or_removed() -> TestResult {
     use super::verification_record::RecordIo;
 
     let root = TempDir::new()?;
@@ -4131,16 +4136,15 @@ fn a_record_that_cannot_be_removed_vouches_for_nothing() -> TestResult {
     };
 
     for _ in 0..3 {
-        let admission = admit_primary_segments_with_record_io(root.path(), &entries, stuck)?;
-        assert_eq!((admission.streamed, admission.rolling), (3, 0));
+        assert!(matches!(
+            admit_primary_segments_with_record_io(root.path(), &entries, stuck),
+            Err(SettledSegmentsError::StaleVerificationRecord { .. })
+        ));
         assert!(record_path(root.path()).is_file());
     }
     Ok(())
 }
 
-/// An admission that relies on the record removes it first, so a failed
-/// write of the next record leaves none, and the next admission streams
-/// every stride.
 #[cfg(unix)]
 #[test]
 fn a_failed_record_write_leaves_no_record() -> TestResult {
@@ -4163,59 +4167,72 @@ fn a_failed_record_write_leaves_no_record() -> TestResult {
     Ok(())
 }
 
-/// Admission numbers of the record in `root` that last streamed each stride,
-/// by stride start height.
-#[cfg(unix)]
-fn recorded_verification_admissions(
-    root: &Path,
-) -> Result<std::collections::BTreeMap<u64, u64>, Box<dyn std::error::Error>> {
-    let record: serde_json::Value = serde_json::from_slice(&fs::read(record_path(root))?)?;
-    record["strides"]
-        .as_array()
-        .ok_or("record has no strides")?
-        .iter()
-        .map(|stride| {
-            Ok((
-                stride["start_height"]
-                    .as_u64()
-                    .ok_or("stride has no start")?,
-                stride["verified_in_admission"]
-                    .as_u64()
-                    .ok_or("stride has no admission")?,
-            ))
-        })
-        .collect()
-}
-
-/// Every unchanged stride streams again within
-/// `ROLLING_REVERIFICATION_DIVISOR` reopens, with as many strides as the
-/// divisor and with one more, which doubles the rolling share.
 #[cfg(unix)]
 #[test]
-fn every_unchanged_stride_streams_again_within_the_rolling_bound() -> TestResult {
-    use super::verification_record::ROLLING_REVERIFICATION_DIVISOR;
-
-    let bound = u32::try_from(ROLLING_REVERIFICATION_DIVISOR)?;
-    for stride_count in [bound, bound + 1] {
-        let root = TempDir::new()?;
-        let entries = seal_multi_test_strides(root.path(), stride_count, 4, all_modules())?;
-        admit_primary_segments(root.path(), &entries)?;
-        let share = entries.len().div_ceil(ROLLING_REVERIFICATION_DIVISOR);
-
-        for _ in 0..bound {
-            let reopened = admit_primary_segments(root.path(), &entries)?;
+fn rolling_plans_reverify_every_unchanged_stride_within_32_admissions() -> TestResult {
+    use super::verification_record::{
+        SegmentScanPlan, SegmentVerificationRecord, StrideFileStamps, StrideVerification,
+    };
+    let root = TempDir::new()?;
+    let template = seal_test_stride(
+        root.path(),
+        1..=4,
+        4,
+        SettledSegmentModules {
+            supplement: false,
+            raw_bodies: false,
+        },
+        None,
+    )?;
+    let file =
+        fs::File::open(SettledSegmentFilePaths::for_entry(root.path(), &template)?.shielded)?;
+    let stamps = StrideFileStamps::of([&file]);
+    let entries: Vec<_> = (0..33)
+        .map(|index| {
+            let mut entry = template.clone();
+            entry.start_height = BlockHeight::new(index * 4 + 1);
+            entry.end_block.height = BlockHeight::new(index * 4 + 4);
+            entry.shielded_identity.start_height = entry.start_height;
+            entry.shielded_identity.end_block = entry.end_block;
+            entry.end_sequence_checkpoint.through = entry.end_block;
+            entry
+        })
+        .collect();
+    for (count, share) in [(32, 1), (33, 2)] {
+        let entries = &entries[..count];
+        let mut record = None;
+        let mut last_scan = vec![0; count];
+        for admission in 0..=64 {
+            let plan = SegmentScanPlan::from_record(record, entries);
+            if admission > 0 {
+                assert_eq!(plan.rolling_len(), share);
+            }
+            let mut outcomes = Vec::new();
+            for (index, entry) in entries.iter().enumerate() {
+                let payloads_scanned = plan.scans_payloads(entry, &stamps);
+                if payloads_scanned {
+                    last_scan[index] = admission;
+                }
+                assert!(
+                    admission - last_scan[index] < 32,
+                    "stride {index} overdue at admission {admission}"
+                );
+                outcomes.push(StrideVerification {
+                    stamps: stamps.clone(),
+                    payloads_scanned,
+                });
+            }
             assert_eq!(
-                (reopened.streamed, reopened.rolling),
-                (share, share),
-                "{stride_count} strides"
+                outcomes.iter().filter(|scan| scan.payloads_scanned).count(),
+                if admission == 0 { count } else { share }
             );
+            record = Some(SegmentVerificationRecord::after_admission(
+                RECORD_TEST_DATABASE,
+                entries,
+                &outcomes,
+                &plan,
+            ));
         }
-        let last_streamed = recorded_verification_admissions(root.path())?;
-        assert_eq!(last_streamed.len(), entries.len());
-        assert!(
-            last_streamed.values().all(|admission| *admission > 1),
-            "{stride_count} strides: a stride was not streamed again within {bound} reopens: {last_streamed:?}"
-        );
     }
     Ok(())
 }

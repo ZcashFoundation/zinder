@@ -14,10 +14,10 @@
 //! the digest of its pinned index entry and the inode, length, and
 //! modification time of each of its files. A later admission skips the
 //! payload stream for a stride only when its pinned entry and every one of
-//! its files still match that record. Any rewrite, replacement, truncation,
-//! or change of pins therefore streams the stride again, and a mismatch still
-//! refuses the store. Each admission also streams the strides verified the
-//! most admissions ago, a [`ROLLING_REVERIFICATION_DIVISOR`]th of the
+//! its files still match that record. A changed pin or stamp forces a scan.
+//! Damage that preserves the stamp can wait until the rolling scan.
+//! Each admission also streams the strides verified the most admissions ago,
+//! a [`ROLLING_REVERIFICATION_DIVISOR`]th of the
 //! recorded corpus, so that every unchanged file is streamed again within
 //! that many admissions.
 //!
@@ -31,12 +31,11 @@
 //!
 //! The record is only an optimization: a record that is missing, unreadable,
 //! of another version, written for another database, or whose admission
-//! counters are inconsistent streams everything, as before. Admission removes
-//! the record, durably, before it lets the record skip any stride, and
-//! streams everything when it cannot. Only the admission that succeeds writes
-//! the next record, so a record that a failed replacement would leave behind
-//! cannot make later admissions repeat the same rolling share. Reads never
-//! rely on it. Without kernel `fs-verity` every served
+//! counters are inconsistent streams everything, as before. When an
+//! admission cannot replace the record, it removes the old one, so the next
+//! admission streams everything instead of repeating the same rolling share.
+//! If removal or directory synchronization fails, admission fails.
+//! Reads never rely on it. Without kernel `fs-verity` every served
 //! segment read verifies the payload it returns against the authenticated
 //! index, and with it the kernel verifies every page it reads.
 
@@ -70,9 +69,8 @@ pub(crate) struct PrimarySegmentAdmission {
 /// `store_root`, streaming the payloads of only the strides its verification
 /// record does not vouch for, then records the admission.
 ///
-/// Admission fails exactly as [`super::snapshot::verify_pinned_segments_into_cache`]
-/// does on any stride it streams or checks. Failing to write the record is
-/// logged and does not fail admission; the next admission streams more.
+/// If the primary cannot replace the record, it must durably remove it
+/// before admitting the store so the rolling scan cannot repeat forever.
 pub(crate) fn verify_primary_segments_into_cache(
     store_root: &Path,
     database_identity: &[u8],
@@ -112,7 +110,7 @@ pub(super) fn verify_primary_segments_with_record_io(
 ) -> Result<PrimarySegmentAdmission, SettledSegmentsError> {
     let root_dir = VerifiedDir::open_existing(store_root, &[])?;
     let plan = SegmentScanPlan::from_record(
-        take_record(&root_dir, database_identity, record_io.remove),
+        SegmentVerificationRecord::read(&root_dir, database_identity),
         entries,
     );
     let outcomes =
@@ -120,6 +118,12 @@ pub(super) fn verify_primary_segments_with_record_io(
     let record =
         SegmentVerificationRecord::after_admission(database_identity, entries, &outcomes, &plan);
     if let Err(error) = (record_io.write)(&record, &root_dir) {
+        (record_io.remove)(&root_dir).map_err(|remove| {
+            SettledSegmentsError::StaleVerificationRecord {
+                write: error.to_string(),
+                remove: remove.to_string(),
+            }
+        })?;
         tracing::warn!(
             target: "zinder::store",
             event = "segment_verification_record_not_written",
@@ -145,34 +149,6 @@ pub(super) fn verify_primary_segments_with_record_io(
         "verified settled segments; strides unchanged since a recorded full verification skipped their payload stream"
     );
     Ok(admission)
-}
-
-/// Reads the record and removes it from the store root before admission
-/// relies on it.
-///
-/// Only the admission that succeeds writes the next record. A record left
-/// on disk while admission skips strides would, if that admission could not
-/// replace it, make the next admission pick the same rolling share again.
-/// So a record that cannot be removed vouches for nothing, and admission
-/// streams every segment.
-fn take_record(
-    root_dir: &VerifiedDir,
-    database_identity: &[u8],
-    remove: fn(&VerifiedDir) -> Result<(), SettledSegmentsError>,
-) -> Option<SegmentVerificationRecord> {
-    let record = SegmentVerificationRecord::read(root_dir, database_identity)?;
-    match remove(root_dir) {
-        Ok(()) => Some(record),
-        Err(error) => {
-            tracing::warn!(
-                target: "zinder::store",
-                event = "segment_verification_record_not_removed",
-                %error,
-                "could not remove the settled segment verification record before relying on it, so admission streams every segment"
-            );
-            None
-        }
-    }
 }
 
 /// File name of the record in the canonical store root.

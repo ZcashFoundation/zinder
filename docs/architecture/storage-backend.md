@@ -224,27 +224,25 @@ linkage across pinned segments (boundary block checks and, when both
 which reads and decodes every `ZSTSUP01` chunk to cross-check raw-block
 digests).
 
-The canonical primary records each admission that succeeds in
-`segments-verification-record.json` in the store root: per stride, the
-SHA-256 of its pinned index entry and the inode, length, and modification
-time of each of its files. When the primary reopens, a stride whose pinned
-entry and files all still match skips the full-payload scans and the
-`ZSTSUP01`/`ZSBLKB01` range cross-check; every other check above still runs
-for it. Any rewrite, replacement, or truncation of a file, or a changed pin,
-streams the stride again and a mismatch still refuses the store. Each reopen
-also streams the 1/32 of recorded strides verified the most admissions ago, so
-every unchanged file is streamed again within 32 reopens. The stamp leaves out
-the device ID and the inode change time, so a store restored from a
-block-level volume snapshot, or a recursive ownership change on mount, keeps
-the record; a file-by-file copy gets new inodes and streams again. A missing,
-unreadable, or foreign record, or one whose admission counters are
-inconsistent, streams everything. Admission removes the record before it
-relies on it and streams everything when it cannot, and only an admission
-that succeeds writes the next one, so a record that cannot be replaced never
-makes later reopens repeat the same rolling share. Reads never rely on the record: without kernel `fs-verity`
-every settled read verifies the payload it returns against the authenticated
-index. Cold checkpoint admission and cold certification ignore the record and
-always stream.
+The RocksDB canonical primary records the SHA-256 of each pinned index entry
+and each file's inode, length, and modification time in
+`segments-verification-record.json` in the store root. On reopen, a changed
+pin or file stamp forces a full scan of that stride. Matching strides can
+skip the payload scan and the `ZSTSUP01`/`ZSBLKB01` range cross-check.
+All other checks still run. The stamp omits device ID and inode change time
+so block-level restores and ownership changes can reuse the record.
+
+Each reopen also scans the oldest 1/32 of the recorded strides, rounded up.
+Damage that preserves the inode, length, and modification time can escape
+detection until that stride's next scan, within 32 successful reopens.
+Served reads verify payloads independently against the authenticated index
+or through kernel `fs-verity`. Cold checkpoint admission and certification
+ignore the record and always stream the payloads.
+
+A missing, unreadable, foreign, or inconsistent record forces a full scan.
+If replacement fails, the primary removes the stale record so the next
+admission scans every stride. Admission fails if removal fails or the
+primary cannot sync the directory after invalidation.
 
 ### Canonical read path
 
