@@ -352,7 +352,17 @@ pub(crate) fn prepare_view_store(
         Err(MaterializedViewStoreError::Header(StoreAdmissionError::RebuildRequired)) => {
             let rebuild = DerivedStoreRebuild::begin(&root, &path)
                 .map_err(MaterializedViewStoreError::Generation)?;
-            let store = open_view_generation(rebuild.staging_path(), budget, policy)?;
+            let staging = rebuild.staging_path();
+            let store = match open_view_generation(staging, budget, policy) {
+                // Initial creation can stop between RocksDB's CURRENT and the
+                // header batch. Only this unpublished generation is disposable.
+                Err(MaterializedViewStoreError::Header(StoreAdmissionError::RebuildRequired)) => {
+                    std::fs::remove_dir_all(staging)
+                        .map_err(MaterializedViewStoreError::Generation)?;
+                    open_view_generation(staging, budget, policy)?
+                }
+                outcome => outcome?,
+            };
             tracing::warn!(
                 target: "zinder::materializer",
                 event = "materialized_view_event_coverage_gap",
@@ -1675,8 +1685,7 @@ impl MaterializedViewTailer {
         // canonical tip's height, or stopped ones, are not live.
         let live = indexed_height.is_some()
             && lag_blocks == 0
-            && matches!(self.replay_caught_up(canonical), Ok(true))
-            && matches!(self.materialized_view_store.replay_stop(), Ok(None));
+            && matches!(self.replay_caught_up(canonical), Ok(true));
         let health = if budget_state.is_paused() {
             MaterializedViewHealth::Paused
         } else if live {
@@ -1751,7 +1760,9 @@ impl MaterializedViewTailer {
         &self,
         canonical: &RocksDbCanonicalSecondary,
     ) -> Result<bool, MaterializerError> {
-        if self.materialized_view_store.repair_pending() {
+        if self.materialized_view_store.repair_pending()
+            || self.materialized_view_store.replay_stop()?.is_some()
+        {
             return Ok(false);
         }
         let epoch = canonical.chain_epoch()?;

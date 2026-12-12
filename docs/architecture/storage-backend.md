@@ -640,8 +640,9 @@ The previous generation remains until `zinder migrate prune`. Every
 secondary holds a shared lock on its generation directory. Pruning needs
 an exclusive lock on each retired directory. It removes generated sibling
 directories recursively, even if an earlier attempt already removed
-`CURRENT`. In the original directory it removes only canonical store files
-so independent views survive. It syncs the parent directory before dropping
+`CURRENT`. It keeps the original directory for ingest progress records,
+removing only canonical store files so independent views survive. It
+syncs the parent directory before dropping
 retired IDs from the pointer. Stop any remaining readers and retry after
 an interruption or a busy directory.
 Only a contiguous chain of registered adjacent steps permits a migration.
@@ -651,9 +652,13 @@ The wallet and the materialized-view container each have a separate
 `<path>.active` pointer. On `REBUILD_REQUIRED`, the writer reserves the
 staging name under an exclusive lock and persists it across restarts. A
 projector discards an unpublished BUILDING wallet before repeating the
-build. A materializer resumes view replay at its durable cursor. Readers
-resolve only the selected directory. A pending migration or a compatibility
-floor above the running version blocks the open without starting a rebuild.
+build. During an external wallet rebuild, `zinder serve --readers-only`
+reports `REBUILD_REQUIRED` and waits for the projector to publish READY.
+The materializer resumes view replay at its durable cursor. If a crash
+left the unpublished sibling without a header, it recreates that sibling
+under the rebuild lock. Readers resolve only the selected directory.
+A pending migration or a compatibility floor above the running version
+blocks the open without starting a rebuild.
 The previous directory remains available after publication. Wallet construction
 pauses at a build checkpoint when the wallet volume falls below
 `projector.min_free_bytes` (10 GiB by default). It resumes when the volume

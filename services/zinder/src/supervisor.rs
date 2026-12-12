@@ -457,7 +457,10 @@ fn report_store_probe(
             if let Some(ops) = ops {
                 ops.set_store_refusal(Some(*refusal));
             }
-            if refusal.is_retryable() {
+            // A separate projector can publish a replacement while readers wait.
+            let wallet_rebuild = matches!(&probe, Err(SupervisorError::WalletStoreProbe(_)))
+                && *refusal == zinder_store::StoreAdmissionError::RebuildRequired;
+            if refusal.is_retryable() || wallet_rebuild {
                 return Ok(false);
             }
         }
@@ -925,7 +928,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_probe_policy_is_independent_of_the_backend_and_ops_listener() {
+    fn startup_probes_wait_only_for_migrations_and_wallet_rebuilds() {
         use zinder_store::StoreAdmissionError;
         for refusal in [
             StoreAdmissionError::MigrationInProgress,
@@ -940,8 +943,10 @@ mod tests {
                     refusal,
                 )),
             ] {
+                let rebuilding_wallet = matches!(error, SupervisorError::WalletStoreProbe(_))
+                    && refusal == StoreAdmissionError::RebuildRequired;
                 let probe = report_store_probe(None, Err(error));
-                if refusal.is_retryable() {
+                if refusal.is_retryable() || rebuilding_wallet {
                     assert!(matches!(probe, Ok(false)));
                 } else {
                     assert!(
@@ -1379,6 +1384,63 @@ mod tests {
         std::fs::rename(wallet_path, sandbox.path().join("building-wallet"))?;
         std::fs::rename(&ready_path, wallet_path)?;
         assert!(gate_satisfied(&gate).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readers_only_waits_for_the_external_projector_to_publish_a_wallet() -> eyre::Result<()>
+    {
+        let sandbox = TempDir::new()?;
+        let mut plan = wallet_serve_plan(sandbox.path())?;
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(2);
+        let canonical = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain),
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+        )?;
+        plan.canonical_path = canonical.canonical_primary_path().to_owned();
+        plan.readers_only = true;
+        let addr = free_loopback_addr()?;
+        plan.ops_listen_addr = Some(addr);
+        let path = planned_wallet_path(&plan)?;
+        let legacy = zinder_store::open_bounded_rocksdb(
+            zinder_store::RocksDbOpenRole::Primary { path },
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?;
+        legacy.db.put(b"control", b"legacy")?;
+        drop(legacy);
+        let rebuild = zinder_store::DerivedStoreRebuild::begin(path, path)?;
+        publish_ready_wallet(rebuild.staging_path())?;
+        let shared = shared_ops(&[]);
+        let ops = spawn_supervisor_ops(addr, shared.clone()).await?;
+        let cancel = CancellationToken::new();
+        let startup = wait_for_store_admission(&plan, &shared, &cancel);
+        tokio::pin!(startup);
+        let refused = async {
+            loop {
+                let (status, body) = crate::ops::http_get_localhost(addr, "/readyz")
+                    .await
+                    .map_err(|error| eyre::eyre!(error))?;
+                if serde_json::from_str::<serde_json::Value>(&body)?["reason"] == "REBUILD_REQUIRED"
+                {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    return eyre::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut startup => eyre::bail!("readers exited before cutover: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(10), refused) => result??,
+        }
+        rebuild.publish()?;
+        tokio::time::timeout(Duration::from_secs(10), startup).await??;
+        let (_, body) = crate::ops::http_get_localhost(addr, "/readyz")
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        assert!(serde_json::from_str::<serde_json::Value>(&body)?["reason"].is_null());
+        ops.shutdown().await?;
         Ok(())
     }
 

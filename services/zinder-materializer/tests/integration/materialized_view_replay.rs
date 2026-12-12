@@ -665,6 +665,35 @@ async fn views_on_another_block_at_the_canonical_tip_height_never_report_live()
 }
 
 #[tokio::test]
+async fn stopped_replay_keeps_the_gate_closed_even_at_the_matching_tip()
+-> Result<(), Box<dyn Error>> {
+    let harness = CanonicalHarness::baseline().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    view.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
+    let cancel = CancellationToken::new();
+    let task = spawn_materialized_view_tailer_task(
+        harness.tailer(&view),
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+    let refreshed = wait_until(|| materialized_view_status(&view).is_ok()).await;
+    cancel.cancel();
+    task.await?;
+    refreshed?;
+    let status = materialized_view_status(&view)?;
+    assert_eq!(status.indexed_height, BASELINE_TIP_HEIGHT);
+    assert_eq!(status.lag_blocks, 0);
+    assert_ne!(status.health, MaterializedViewHealth::Live as i32);
+    assert!(!gate.is_open());
+    Ok(())
+}
+
+#[tokio::test]
 async fn views_stopped_on_a_displaced_branch_never_report_live() -> Result<(), Box<dyn Error>> {
     let mut harness = CanonicalHarness::baseline().await?;
     harness.follow_to_tip().await?;
