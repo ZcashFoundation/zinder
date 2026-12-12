@@ -139,8 +139,12 @@ its writer. Use the store's encoder for rows that a short chain cannot produce.
 
 The `ci-postgres` profile applies the embedded migrations in an empty schema,
 checks the ledger, and compares `pg_dump --schema-only` with the golden SQL.
-It restores the dumped schema, two blocks of seeded rows, and both segment
-blobs in isolation, reapplies migrations, and reads both compact blocks.
+The fixture settles two blocks, appends and replaces a live tip, and
+publishes a mempool snapshot. Every table must contain a row, so extend
+the fixture through the writer when adding a table. The test restores the
+schema, rows, and both segment blobs in isolation, reapplies migrations,
+and reads the settled and live blocks, displaced summary and detail,
+commitment roots, and mempool transaction and event.
 The comparison excludes dump comments, random restriction tokens, owners,
 and grants. The lock covers the original SQL, including grants.
 

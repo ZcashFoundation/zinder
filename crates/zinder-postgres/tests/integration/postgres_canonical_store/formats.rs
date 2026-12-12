@@ -1,8 +1,10 @@
 use std::process::Command;
 
 use eyre::ensure;
-use tokio_postgres::config::Host;
+use tokio_postgres::{Client, config::Host};
+use zinder_core::{ChainEpoch, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange};
 use zinder_postgres::{CANONICAL_SCHEMA_FORMAT_VERSION, apply_migrations, migration_status};
+use zinder_store::{CanonicalBuildSubtreeRoot, MempoolEvent};
 use zinder_testkit::formats;
 
 use super::*;
@@ -72,6 +74,196 @@ fn pg_dump(env: &PostgresTestEnv, mode: &[&str]) -> Result<String> {
     Ok(sql)
 }
 
+async fn seed_chain(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
+    let activations = sample_regtest_upgrade_activations();
+    let settled_tip = BlockId::new(BlockHeight::new(2), synthetic_hash(2, 1));
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        settled_tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(1)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("golden", 4, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    let blocks = build_synthetic_chain(activations.network(), 2, 1, true)?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (mut writer, _) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+
+    let height = BlockHeight::new(3);
+    let mut displaced = with_mixed_coinbase(build_synthetic_block(3, 1, settled_tip.hash, true)?)?;
+    let checkpoint = displaced
+        .tree_state_checkpoint
+        .as_mut()
+        .ok_or_else(|| eyre!("missing fixture checkpoint"))?;
+    checkpoint.frontiers = empty_frontiers_after_height(3, &activations)?;
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: displaced,
+                subtree_roots: Vec::new(),
+                settled_tip,
+                created_at: UnixTimestampMillis::new(1_700_000_011_000),
+            },
+            &activations,
+        )
+        .await?;
+
+    // This short chain cannot complete a Sapling subtree. Encode a synthetic root with the replacement.
+    let root = CanonicalBuildSubtreeRoot {
+        protocol: ShieldedProtocol::Sapling,
+        subtree_index: SubtreeRootIndex::new(0),
+        root_hash: SubtreeRootHash::from_bytes([0x17; 32]),
+        completing_block_height: height,
+    };
+    let replacement = build_synthetic_block(3, 9, settled_tip.hash, true)?;
+    writer
+        .commit_live_replacement(
+            height,
+            vec![(replacement, vec![root])],
+            &activations,
+            UnixTimestampMillis::new(1_700_000_012_000),
+        )
+        .await?;
+    Ok(writer)
+}
+
+async fn seed_writer_state(writer: &PostgresCanonicalWriter) -> Result<()> {
+    let epoch = writer.visible_epoch();
+    let entry = make_mempool_entry(1, 100, epoch)?;
+    writer
+        .open_mempool_writer()
+        .await?
+        .replace_snapshot(
+            &[entry],
+            &[],
+            UnixTimestampMillis::new(1_700_000_013_000),
+            writer.event_fence().visible_tip(),
+        )
+        .await?;
+    let fee = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
+    assert!(
+        writer
+            .standard_fee_publisher(Arc::default())
+            .publish(epoch, fee, Instant::now())
+            .await?
+    );
+    writer
+        .tree_state_verifier()
+        .record(BlockHeight::new(3), None)
+        .await?;
+    writer
+        .record_upgrade_park(PostgresWriterUpgradePark {
+            height: BlockHeight::new(4),
+            consensus_branch_id: ConsensusBranchId::new(0xFFFF_FFF0),
+            transaction_version: Some(7),
+            tip_unconfirmed: false,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn assert_populated_tables(client: &Client, schema: &str) -> Result<()> {
+    let tables = client
+        .query(
+            "SELECT format('%I.%I', schemaname, tablename) FROM pg_catalog.pg_tables
+             WHERE schemaname = $1 ORDER BY tablename",
+            &[&schema],
+        )
+        .await?;
+    ensure!(!tables.is_empty(), "postgres: no tables in {schema}");
+    for row in tables {
+        let table: &str = row.get(0);
+        let count: i64 = client
+            .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+            .await?
+            .get(0);
+        ensure!(
+            count > 0,
+            "postgres: empty table {table}, add a fixture row through its writer"
+        );
+    }
+    Ok(())
+}
+
+async fn verify_restored_rows(env: &PostgresTestEnv, epoch: ChainEpoch) -> Result<()> {
+    let (reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(Network::ZcashRegtest, true)).await?;
+    assert_eq!(snapshot.chain_epoch(), epoch);
+    for (height, salt) in [(1, 1), (2, 1), (3, 9)] {
+        let block = snapshot
+            .compact_block_at(BlockHeight::new(height))
+            .await?
+            .ok_or_else(|| eyre!("postgres: missing compact block at {height}"))?;
+        assert_eq!(block.block_hash(), synthetic_hash(height, salt));
+    }
+    let mut live = build_synthetic_block(3, 9, synthetic_hash(2, 1), true)?;
+    assert_eq!(
+        snapshot.block_blob_at(BlockHeight::new(3)).await?,
+        live.block_blob
+    );
+    live.transaction_blobs[0].location.serialized_bytes_sha256 = Some(
+        live.facts.transactions[0]
+            .serialized_bytes_digest
+            .as_bytes(),
+    );
+    assert_eq!(
+        snapshot.transaction_blob_by_id(make_tx_id(3, 9)).await?,
+        live.transaction_blobs[0]
+    );
+    let roots = snapshot
+        .subtree_roots(SubtreeRootRange::new(
+            ShieldedProtocol::Sapling,
+            SubtreeRootIndex::new(0),
+            NonZeroU32::MIN,
+        ))
+        .await?;
+    assert_eq!(roots[0].root_hash, SubtreeRootHash::from_bytes([0x17; 32]));
+    assert_eq!(roots[0].completing_block_hash, synthetic_hash(3, 9));
+
+    let displaced = synthetic_hash(3, 1);
+    let page = snapshot
+        .displaced_block_summary_page(None, NonZeroU32::MIN)
+        .await?;
+    assert_eq!(page.blocks[0].block_hash, displaced);
+    assert_eq!(page.blocks[0].transaction_ids, [make_tx_id(3, 1)]);
+    let detail = snapshot
+        .displaced_block_by_hash(displaced)
+        .await?
+        .ok_or_else(|| eyre!("postgres: missing displaced detail"))?;
+    assert_eq!(detail.coinbase_outputs, page.blocks[0].coinbase_outputs);
+    assert_eq!(detail.coinbase_outputs.len(), 4);
+    assert!(detail.raw_block_bytes.is_some());
+    let root = detail
+        .final_note_commitment_roots
+        .and_then(|roots| roots.sapling)
+        .ok_or_else(|| eyre!("postgres: missing displaced Sapling root"))?;
+    let matches = snapshot
+        .search_displaced_final_note_commitment_roots_page(root, None, NonZeroU32::MIN)
+        .await?;
+    assert_eq!(matches.matches[0].block_id.hash, displaced);
+
+    let mempool = reader.mempool_reader();
+    let entry = make_mempool_entry(1, 100, epoch)?;
+    assert_eq!(
+        mempool.transaction_lookup(entry.transaction_id()).await?,
+        PostgresMempoolTransactionLookup::Pending(Box::new(entry.clone()))
+    );
+    let events = mempool.events_after(None, NonZeroU32::MIN).await?;
+    assert_eq!(events[0].event, MempoolEvent::Added { entry });
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL and pg_dump"]
 async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
@@ -95,17 +287,25 @@ async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
         (1..=i32::from(version)).collect::<Vec<_>>(),
         "postgres: register all adjacent migrations through the current version"
     );
+    let writer = seed_chain(&fresh).await?;
+    seed_writer_state(&writer).await?;
+    let epoch = writer.visible_epoch();
+    // Releasing the lease withdraws tip certification from the mempool snapshot.
+    drop(writer);
+    assert_populated_tables(&client, schema).await?;
     let ddl = pg_dump(&fresh, &["--schema-only"])?;
     let golden = formats::vector("postgres", version, "postgres.sql", ddl.as_bytes())?;
 
-    let writer = rebuild_catalog_fixture(&fresh, 2, 1, 4, CURSOR_AUTH_KEY).await?;
-    let epoch = writer.visible_epoch();
-    writer.release_lease().await?;
     client.batch_execute(&format!("
         UPDATE {schema}.store_metadata SET canonical_identity = 'canonical:00000000-0000-0000-0000-000000000001',
             visible_tip_published_at = 'epoch', updated_at = 'epoch';
         UPDATE {schema}.canonical_writer_fence SET instance_id = '00000000-0000-0000-0000-000000000002',
             lease_expires_at = 'epoch', fenced_at = 'epoch';
+        UPDATE {schema}.mempool_writer_state SET certification_lost_at = 'epoch',
+            heartbeat_expires_at = 'epoch', updated_at = 'epoch';
+        UPDATE {schema}.canonical_writer_park SET observed_at = 'epoch';
+        UPDATE {schema}.tree_state_verification SET recorded_at = 'epoch';
+        UPDATE {schema}.canonical_standard_fee SET observed_at = 'epoch';
         UPDATE {schema}.schema_migrations SET applied_at = 'epoch';
     ")).await?;
     let rows = pg_dump(&fresh, &["--data-only", "--column-inserts"])?;
@@ -134,17 +334,13 @@ async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
         migration_status(restored.write_pool_config()).await?,
         Some(version)
     );
-    let (_, snapshot, _) =
-        PostgresCanonicalReader::open(restored.reader_config(Network::ZcashRegtest, false)).await?;
-    assert_eq!(snapshot.chain_epoch(), epoch);
-    for height in [BlockHeight::new(1), BlockHeight::new(2)] {
-        let block = snapshot
-            .compact_block_at(height)
-            .await?
-            .ok_or_else(|| eyre!("postgres: missing compact block"))?;
-        assert_eq!(block.block_hash(), synthetic_hash(height.value(), 1));
-    }
-    drop(snapshot);
+    assert_populated_tables(&client, &restored.schema_name).await?;
+    // The public mempool reader requires a live heartbeat even for a certified tip.
+    client.batch_execute(&format!(
+        "UPDATE {}.mempool_writer_state SET heartbeat_expires_at = clock_timestamp() + interval '1 minute'",
+        restored.schema_name
+    )).await?;
+    verify_restored_rows(&restored, epoch).await?;
     driver.abort();
     restored.cleanup().await?;
     fresh.cleanup().await
