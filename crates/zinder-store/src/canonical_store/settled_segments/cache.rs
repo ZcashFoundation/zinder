@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, fmt, io, num::NonZeroU64, path::Path, sync::Arc};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use zinder_core::{BlockHeight, BlockId};
 
 use crate::{
@@ -33,6 +33,7 @@ use super::{
         format_segment_filename,
     },
     page_cache::SettledSegmentPageCache,
+    verification_record::{FileStamp, PayloadVouchers},
 };
 
 /// Default shared bounded-LRU segment reader capacity (`1,024` segments).
@@ -426,6 +427,7 @@ struct CacheTestHooks {
     shielded_opens: std::sync::atomic::AtomicUsize,
     supplement_opens: std::sync::atomic::AtomicUsize,
     raw_block_opens: std::sync::atomic::AtomicUsize,
+    open_helper_threads: std::sync::atomic::AtomicUsize,
     on_disk_open: Mutex<Option<OpenHook>>,
 }
 
@@ -436,6 +438,7 @@ pub(crate) struct SettledSegmentReaderCache {
     max_open_segments: usize,
     require_fs_verity: bool,
     inner: Mutex<LruReaderState>,
+    payload_vouchers: RwLock<PayloadVouchers>,
     metrics: CacheMetrics,
     unary_read_phases: UnaryReadPhaseMetrics,
     #[cfg(test)]
@@ -467,6 +470,45 @@ enum MissAcquisition {
     Hit(LoadedModuleReader),
     Wait(Arc<InflightLoad>),
     Lead(Arc<InflightLoad>),
+}
+
+/// The claimed open of one stride's supplement reader.
+///
+/// Dropping a claim without opening fails the callers waiting on it.
+pub(crate) struct SupplementOpenClaim<'a> {
+    leader: InflightLeaderGuard<'a>,
+    entry: &'a SettledSegmentIndexEntry,
+    expected_pin: CacheIdentityPin,
+}
+
+impl SupplementOpenClaim<'_> {
+    /// Opens the claimed reader, caches it, and hands it to every caller
+    /// waiting on the claim.
+    pub(crate) fn open(self) -> Result<Arc<SettledSupplementSegmentReader>, SettledSegmentsError> {
+        let Self {
+            mut leader,
+            entry,
+            expected_pin,
+        } = self;
+        let cache = leader.cache;
+        let inflight = Arc::clone(&leader.inflight);
+        // The open below publishes the outcome to the waiters itself.
+        leader.active = false;
+        drop(leader);
+        match cache.execute_leader_open(
+            entry,
+            SettledSegmentKind::Supplement,
+            &expected_pin,
+            &inflight,
+        )? {
+            LoadedModuleReader::Supplement(reader) => Ok(reader),
+            LoadedModuleReader::Shielded(_) | LoadedModuleReader::RawBlock(_) => {
+                Err(SettledSegmentsError::ChainLinkage(
+                    "unexpected reader kind returned for supplement module".to_owned(),
+                ))
+            }
+        }
+    }
 }
 
 struct InflightLeaderGuard<'a> {
@@ -522,6 +564,7 @@ impl SettledSegmentReaderCache {
             max_open_segments,
             require_fs_verity,
             inner: Mutex::new(LruReaderState::new(max_open_segments)),
+            payload_vouchers: RwLock::new(PayloadVouchers::default()),
             metrics: CacheMetrics(SEGMENT_KINDS.map(CacheKindMetrics::new)),
             unary_read_phases: UnaryReadPhaseMetrics::new(),
             #[cfg(test)]
@@ -615,6 +658,22 @@ impl SettledSegmentReaderCache {
         self.inner.lock().page_cache.constrained()
     }
 
+    /// Vouches for the shielded payloads of `entry`, whose file admission
+    /// opened with `stamp` and whose payloads it checked or found recorded.
+    pub(in crate::canonical_store) fn vouch_for_payloads(
+        &self,
+        entry: &SettledSegmentIndexEntry,
+        stamp: FileStamp,
+    ) {
+        self.payload_vouchers.write().insert(entry, stamp);
+    }
+
+    /// Replaces every voucher with `vouchers`, read from the primary's
+    /// verification record.
+    pub(in crate::canonical_store) fn replace_payload_vouchers(&self, vouchers: PayloadVouchers) {
+        *self.payload_vouchers.write() = vouchers;
+    }
+
     /// Returns the configured maximum number of open segments held in the cache.
     #[cfg(test)]
     #[must_use]
@@ -644,7 +703,6 @@ impl SettledSegmentReaderCache {
     }
 
     /// Returns `true` when `kind` for `start_height` is currently cached open.
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn contains_module(
         &self,
@@ -656,6 +714,60 @@ impl SettledSegmentReaderCache {
             .slots
             .get(&start_height)
             .is_some_and(|slot| slot.module(kind).is_some())
+    }
+
+    /// Claims the open of `entry`'s supplement reader when it is neither
+    /// cached nor being opened by another caller.
+    ///
+    /// Concurrent callers therefore get at most one claim between them; the
+    /// others wait on the claimed open through [`Self::get_or_open_supplement`].
+    pub(crate) fn claim_supplement_open<'a>(
+        &'a self,
+        entry: &'a SettledSegmentIndexEntry,
+    ) -> Result<Option<SupplementOpenClaim<'a>>, SettledSegmentsError> {
+        entry.validate()?;
+        if !entry.modules.supplement {
+            return Ok(None);
+        }
+        let kind = SettledSegmentKind::Supplement;
+        let expected_pin = CacheIdentityPin::from_entry(entry);
+        match self.lookup_or_claim_miss(entry.start_height, kind, &expected_pin)? {
+            MissAcquisition::Lead(inflight) => {
+                self.metrics.for_kind(kind).misses.increment(1);
+                Ok(Some(SupplementOpenClaim {
+                    leader: InflightLeaderGuard {
+                        cache: self,
+                        key: InflightKey {
+                            start_height: entry.start_height,
+                            kind,
+                        },
+                        inflight,
+                        active: true,
+                    },
+                    entry,
+                    expected_pin,
+                }))
+            }
+            MissAcquisition::Hit(_) | MissAcquisition::Wait(_) => Ok(None),
+        }
+    }
+
+    /// Counts a thread a read started to open a reader alongside another.
+    #[cfg(test)]
+    pub(crate) fn record_open_helper_thread(&self) {
+        self.test_hooks
+            .open_helper_threads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Returns how many threads reads started to open a reader alongside
+    /// another.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn open_helper_threads(&self) -> usize {
+        self.test_hooks
+            .open_helper_threads
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns the cumulative number of disk opens completed or started for `kind`.
@@ -1062,6 +1174,7 @@ fn open_single_module(
 
     match kind {
         SettledSegmentKind::Shielded => {
+            let stamp = FileStamp::of(&file);
             let mut reader = SettledShieldedSegmentReader::open_file_with_scan_policy(
                 file,
                 &entry.shielded_identity,
@@ -1072,6 +1185,9 @@ fn open_single_module(
                 constrained,
             )?;
             reader.time_frame_checks();
+            if cache.payload_vouchers.read().vouches(entry, stamp) {
+                reader.admit_payloads();
+            }
             Ok(LoadedModuleReader::Shielded(Arc::new(reader)))
         }
         SettledSegmentKind::Supplement => {
