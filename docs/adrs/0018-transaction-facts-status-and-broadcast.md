@@ -89,13 +89,11 @@ matched substrings of node messages broke whenever the wording changed.
    unknown transaction, so a forwarded body the validator does not return
    fails with `UNAVAILABLE` and the `TRANSACTION_BODY_UNAVAILABLE` reason,
    on `WalletQuery.Transaction` and on `CompactTxStreamer.GetTransaction`
-   alike. A native lookup that asks for the body fails whole rather than
-   answering a mined status without bytes, because a client built against
-   an older contract accepts an absent `raw_transaction_bytes` and would not
-   fail closed. A caller that needs only the status sets `status_only` on
-   `TransactionRequest`, behind `wallet.read.transaction_status_v1`: the
-   server answers a located transaction with its mined location and chain
-   context and no bytes, never reads the body, and never returns
+   alike. A native lookup that asks for the body fails the entire request
+   when the body is unavailable. A caller that needs only the status sets
+   `status_only` on `TransactionRequest` after checking for
+   `wallet.read.transaction_status_v1`. The server returns the mined location
+   and chain context without reading the body. It never returns
    `TRANSACTION_BODY_UNAVAILABLE` for it. The selector is on the request,
    so a request without it is answered exactly as before. Neither surface
    can produce `TRANSACTION_NOT_FOUND` for a located transaction. The indexed location and digest remain
