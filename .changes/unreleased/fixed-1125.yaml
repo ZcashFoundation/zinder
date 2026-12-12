@@ -1,0 +1,7 @@
+kind: fixed
+body: Set `ZINDER_STORAGE__POSTGRES__WRITER_ID` to a stable name so ingest can reclaim its PostgreSQL lease immediately after a crash. Ingest retries lost database connections in the same process. Build a fresh PostgreSQL store alongside the pre-1.0 store before switching traffic to avoid downtime. Keep the previous store for rollback.
+time: 2026-12-12T06:30:47.529231054Z
+custom:
+    Bump: patch
+    PR: "1125"
+    Upgrade: canonical-rebuild
