@@ -84,8 +84,77 @@ fn pg_dump(env: &PostgresTestEnv, mode: &[&str]) -> Result<String> {
     Ok(sql)
 }
 
+fn fixture_activations() -> Result<NetworkUpgradeActivations> {
+    let schedule = sample_regtest_upgrade_activations();
+    let mut upgrades = schedule.activations().to_vec();
+    // Activate Ironwood and its prerequisites by the last settled block.
+    for upgrade in &mut upgrades {
+        if matches!(upgrade.name.as_str(), "NU6.1" | "NU6.2" | "NU6.3") {
+            upgrade.activation_height = BlockHeight::new(2);
+        }
+    }
+    Ok(NetworkUpgradeActivations::new(
+        schedule.network(),
+        upgrades,
+    )?)
+}
+
+fn shielded_block(
+    height: u32,
+    salt: u8,
+    trees: &mut CommitmentTreeAccumulator,
+) -> Result<CanonicalBuildBlock> {
+    let parent = synthetic_hash(height - 1, 1);
+    let mut block = build_synthetic_block(height, salt, parent, true)?;
+    let id = make_tx_id(height, salt);
+    let data = formats::shielded_data(id);
+    let block_id = BlockId::new(BlockHeight::new(height), synthetic_hash(height, salt));
+    trees.append_block_commitments(
+        block_id.height,
+        &[data.sapling_outputs[0].commitment],
+        &[data.orchard_actions[0].commitment],
+        &[data.ironwood_actions[0].commitment],
+    )?;
+    let time = block.compact_block.time();
+    block.tip_metadata = trees.tip_metadata();
+    block.tree_state_checkpoint = Some(CommitmentTreeCheckpoint::new(
+        block_id,
+        time,
+        trees.cross_checked_frontiers()?,
+    ));
+    block.compact_block = CompactBlockArtifact::new(
+        block_id,
+        parent,
+        time,
+        vec![CompactTransaction {
+            index: 0,
+            transaction_id: id,
+            data,
+        }],
+        CompactChainMetadata {
+            sapling_commitment_tree_size: block.tip_metadata.sapling_commitment_tree_size,
+            orchard_commitment_tree_size: block.tip_metadata.orchard_commitment_tree_size,
+            ironwood_commitment_tree_size: block.tip_metadata.ironwood_commitment_tree_size,
+        },
+    )?;
+    Ok(block)
+}
+
+fn fixture_blocks(activations: &NetworkUpgradeActivations) -> Result<[CanonicalBuildBlock; 4]> {
+    let first = build_synthetic_block(1, 1, activations.network().genesis_hash(), true)?;
+    let mut trees = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(1),
+        &empty_frontiers_after_height(1, activations)?,
+        activations,
+    )?;
+    let settled = shielded_block(2, 1, &mut trees)?;
+    let displaced = with_mixed_coinbase(shielded_block(3, 1, &mut trees.clone())?)?;
+    let replacement = shielded_block(3, 9, &mut trees)?;
+    Ok([first, settled, displaced, replacement])
+}
+
 async fn seed_chain(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
-    let activations = sample_regtest_upgrade_activations();
+    let activations = fixture_activations()?;
     let settled_tip = BlockId::new(BlockHeight::new(2), synthetic_hash(2, 1));
     let plan = CanonicalStoreBuildPlan::complete(
         &activations,
@@ -100,8 +169,10 @@ async fn seed_chain(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
         CURSOR_AUTH_KEY,
     )
     .await?;
-    let blocks = build_synthetic_chain(activations.network(), 2, 1, true)?;
-    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let [first, settled, displaced, replacement] = fixture_blocks(&activations)?;
+    builder
+        .bulk_load_blocks(vec![first, settled], Vec::new())
+        .await?;
     let (mut writer, _) = builder
         .finish_baseline(
             settled_tip,
@@ -111,12 +182,6 @@ async fn seed_chain(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
         .await?;
 
     let height = BlockHeight::new(3);
-    let mut displaced = with_mixed_coinbase(build_synthetic_block(3, 1, settled_tip.hash, true)?)?;
-    let checkpoint = displaced
-        .tree_state_checkpoint
-        .as_mut()
-        .ok_or_else(|| eyre!("missing fixture checkpoint"))?;
-    checkpoint.frontiers = empty_frontiers_after_height(3, &activations)?;
     writer
         .commit_live_append(
             LiveAppendCommit {
@@ -136,7 +201,6 @@ async fn seed_chain(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
         root_hash: SubtreeRootHash::from_bytes([0x17; 32]),
         completing_block_height: height,
     };
-    let replacement = build_synthetic_block(3, 9, settled_tip.hash, true)?;
     writer
         .commit_live_replacement(
             height,
@@ -258,29 +322,25 @@ async fn verify_restored_rows(env: &PostgresTestEnv, epoch: ChainEpoch) -> Resul
         PostgresCanonicalReader::open(env.reader_config(Network::ZcashRegtest, true)).await?;
     assert_eq!(snapshot.chain_epoch(), epoch);
     assert_eq!(epoch.settled_tip_height, BlockHeight::new(2));
-    let mut parent = Network::ZcashRegtest.genesis_hash();
-    for (height, salt) in [(1, 1), (2, 1), (3, 9)] {
-        let mut expected = build_synthetic_block(height, salt, parent, true)?;
+    let [first, settled, _, replacement] = fixture_blocks(&fixture_activations()?)?;
+    for mut expected in [first, settled, replacement] {
+        let height = expected.compact_block.height();
         let block = snapshot
-            .compact_block_at(BlockHeight::new(height))
+            .compact_block_at(height)
             .await?
-            .ok_or_else(|| eyre!("postgres: missing compact block at {height}"))?;
-        assert_eq!(block.block_hash(), expected.facts.block_header.block_hash);
-        assert_eq!(
-            snapshot.block_blob_at(BlockHeight::new(height)).await?,
-            expected.block_blob
-        );
+            .ok_or_else(|| eyre!("postgres: missing compact block at {height:?}"))?;
+        assert_eq!(block, expected.compact_block);
+        assert_eq!(snapshot.block_blob_at(height).await?, expected.block_blob);
         let digest = expected.facts.transactions[0].serialized_bytes_digest;
         expected.transaction_blobs[0]
             .location
             .serialized_bytes_sha256 = Some(digest.as_bytes());
         assert_eq!(
             snapshot
-                .transaction_blob_by_id(make_tx_id(height, salt))
+                .transaction_blob_by_id(expected.facts.transactions[0].public_facts.transaction_id)
                 .await?,
             expected.transaction_blobs[0]
         );
-        parent = block.block_hash();
     }
     let roots = snapshot
         .subtree_roots(SubtreeRootRange::new(

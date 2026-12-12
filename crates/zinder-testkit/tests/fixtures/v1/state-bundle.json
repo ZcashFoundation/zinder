@@ -18,7 +18,7 @@
     "sequence_digest": {
       "version": 1,
       "block_count": 3,
-      "sha256": "45c0483412f90cf86e1f56593e0b47df30c366888a4e51dbe2b11beb48cacd18"
+      "sha256": "49ec535e4acc1fad907c437532a92678d20aa6302768cbf529fa08458eec68aa"
     },
     "network_upgrade_schedule": {
       "revision": 1,
@@ -30,9 +30,9 @@
     "directory": "canonical.rocksdb",
     "store_identity": "canonical",
     "replay_contract_version": 1,
-    "database_identity_sha256": "6d169e50e27b7f9004af315f05f6163e076b5043d7b8b8c5a2485309ef6b13e7",
+    "database_identity_sha256": "674e2f09bf117f754e7a6ffa8394be075e2ec9a3741943c451e30dfdda77a4f8",
     "construction_manifest_version": 1,
-    "construction_manifest_sha256": "ada31a6324d910a24c5a706c21e66ebbfdf316fbb7f2f3fdd153d2f211de8f8c",
+    "construction_manifest_sha256": "7f52dcf05d203c568abc99a80236d514876b884ba3bec3e7db70c47024c621e9",
     "cold_admitted": true,
     "build_plan": {
       "activation_fingerprint_version": 1,
@@ -50,9 +50,9 @@
         },
         "block_time_seconds": 1774672495,
         "sapling_frontier": {
-          "final_root": "3e49b5f954aa9d3545bc6c37744661eea48d7c34e3000d82b7f0010c30f4c2fb",
-          "final_state_bytes": 3,
-          "final_state_sha256": "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c"
+          "final_root": "59cf673dfb672e6db0de7bfe08aa2b464429ee782c9b21061937f796c289f787",
+          "final_state_bytes": 578,
+          "final_state_sha256": "5c99dacb1384e430ec69efd2cf384bde2a69f9bbb2bac288d7b98fa7504f72ab"
         },
         "orchard_frontier": {
           "final_root": "ae2935f1dfd8a24aed7c70df7de3a668eb7a49b1319880dde2bbd9031ae5d82f",
@@ -75,20 +75,20 @@
       "hash": "779b9000779b9000779b9000779b9000779b9000779b9000779b9000779b9000"
     },
     "visible_block_count": 3,
-    "visible_logical_replay_bytes": 1243,
+    "visible_logical_replay_bytes": 1334,
     "settled_retained_block_count": 1,
     "settled_sequence_digest": {
       "version": 1,
       "block_count": 1,
-      "sha256": "b76b54ed9436ff209b936a90878dbe739406ecf77e968b48713214447877cd63"
+      "sha256": "b664f9cf759318f40cce8ff108e5759c2445c067d57e7c590f874953c2c89250"
     },
-    "settled_logical_replay_bytes": 259
+    "settled_logical_replay_bytes": 350
   },
   "wallet_checkpoint": {
     "directory": "wallet.rocksdb",
     "store_identity": "wallet",
     "cold_admitted": true,
-    "database_identity_sha256": "e0263de44cb61675fbdb90cf0c99af0318a333023898ae5fdfb548b14a15a915",
+    "database_identity_sha256": "61202af5a441656e070fd8921bab3bb91b9ceb0c5f09ae9b6aca313f504d9f08",
     "chain_epoch_id": 3,
     "chain_event_sequence": 3,
     "event_cursor": "010000000000000003",
@@ -103,10 +103,10 @@
     "source_sequence_digest": {
       "version": 1,
       "block_count": 3,
-      "sha256": "45c0483412f90cf86e1f56593e0b47df30c366888a4e51dbe2b11beb48cacd18"
+      "sha256": "49ec535e4acc1fad907c437532a92678d20aa6302768cbf529fa08458eec68aa"
     },
-    "projection_digest": "524bc79713b0773289ff72186237ca7ba361f74eecc9a09369db072d1033d272",
-    "projection_accumulator_sha256": "9b04a008b7bb97382abfb09608051694719a7b2ec8719969a0bf5e7ff113cf9d",
+    "projection_digest": "0cf6bb43bbc3c3ff179b817fb0d0eef061369631ac44d0e8954e7816805d8b85",
+    "projection_accumulator_sha256": "2be2cba978ee58cc2011396d94391cea5220dd78e8b55b92121edba63cb12141",
     "row_counts": {
       "transparent_unspent_output": 3,
       "transparent_unspent_output_by_address": 3,

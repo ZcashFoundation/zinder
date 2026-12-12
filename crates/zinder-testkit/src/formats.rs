@@ -11,8 +11,9 @@ use rust_rocksdb::{DB, IteratorMode, Options};
 use sha2::{Digest, Sha256};
 use zinder_core::{
     BlockHeight, CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact,
-    MempoolEvictionReason, Network, SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash,
-    SubtreeRootIndex, TransactionId, TransparentOutPoint, TransparentSpendFact,
+    CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
+    CompactTransactionData, MempoolEvictionReason, Network, SUBTREE_LEAF_COUNT, ShieldedProtocol,
+    SubtreeRootHash, SubtreeRootIndex, TransactionId, TransparentOutPoint, TransparentSpendFact,
     TransparentUnspentOutput, UnixTimestampMillis,
 };
 use zinder_store::{
@@ -67,20 +68,18 @@ pub fn regtest_writer() -> Result<CanonicalWriterFixture> {
         history = history.with_address_output_index(output);
     }
     let history = with_subtrees(history.with_transaction_rows(displaced))?;
-    let mut baseline = CanonicalBaseline::new(&history)
+    let baseline = CanonicalBaseline::new(&history)
         .through(BlockHeight::new(SETTLED + 1))
         .with_history_floor(BlockHeight::new(SETTLED - 1))
         .with_settled_tip(BlockHeight::new(SETTLED))
         .with_reorg_policy(CanonicalReorgPolicy::new(2)?)
-        .with_every_block_tree_state_checkpoints();
-    for index in 0..2 {
-        baseline = baseline.with_subtree_root(CanonicalBuildSubtreeRoot {
+        .with_every_block_tree_state_checkpoints()
+        .with_subtree_root(CanonicalBuildSubtreeRoot {
             protocol: ShieldedProtocol::Sapling,
-            subtree_index: SubtreeRootIndex::new(index),
-            root_hash: SubtreeRootHash::from_bytes([0x17 + u8::try_from(index)?; 32]),
+            subtree_index: SubtreeRootIndex::new(1),
+            root_hash: SubtreeRootHash::from_bytes([0x18; 32]),
             completing_block_height: BlockHeight::new(SETTLED),
         });
-    }
     let mut writer =
         CanonicalWriterFixture::publish(&baseline, &sample_regtest_upgrade_activations())?;
     writer.append_live_block(&history)?;
@@ -140,16 +139,77 @@ fn spending_branch(
     )
 }
 
+/// Nonempty compact fields with distinct bytes for each pool and transaction.
+#[must_use]
+pub fn shielded_data(id: TransactionId) -> CompactTransactionData {
+    let bytes = id.as_bytes();
+    let field = |tag| crate::note_commitment_chain::note_commitment(tag, bytes, bytes[31]);
+    let ciphertext = |tag| {
+        let mut data = [tag; 52];
+        data[..32].copy_from_slice(&bytes);
+        data
+    };
+    let action = |pool: u8| CompactShieldedAction {
+        nullifier: field(pool + 0x10),
+        commitment: field(pool),
+        ephemeral_key: field(pool + 0x20),
+        ciphertext: ciphertext(pool + 0x30),
+    };
+    CompactTransactionData {
+        sapling_spends: vec![CompactSaplingSpend {
+            nullifier: field(0x11),
+        }],
+        sapling_outputs: vec![CompactSaplingOutput {
+            commitment: field(1),
+            ephemeral_key: field(0x21),
+            ciphertext: ciphertext(0x31),
+        }],
+        orchard_actions: vec![action(2)],
+        ironwood_actions: vec![action(3)],
+        ..CompactTransactionData::default()
+    }
+}
+
 fn with_subtrees(mut chain: ChainFixture) -> Result<ChainFixture> {
-    // A synthetic frontier avoids constructing 2^17 leaves. Index 1 exposes key byte order.
-    let size = 2 * SUBTREE_LEAF_COUNT;
+    let settled = BlockHeight::new(SETTLED);
+    let hash = chain
+        .block_at(settled)
+        .ok_or_else(|| eyre!("missing settled block"))?
+        .hash;
+    let id = TransactionId::from_bytes([6; 32]);
+    chain = chain.with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+        id, settled, hash, 0, [6; 16],
+    ));
+    // The first retained Sapling output completes subtree 1 without building 2^17 leaves.
+    let floor = BlockHeight::new(SETTLED - 1);
+    let size = 2 * SUBTREE_LEAF_COUNT - 1;
+    let mut notes = 0;
     for block in chain
         .compact_block_artifacts()
         .into_iter()
-        .filter(|block| block.height().value() >= SETTLED)
+        .filter(|block| block.height() >= floor)
     {
         let mut parts = block.into_parts();
-        parts.chain_metadata.sapling_commitment_tree_size = size;
+        if parts.block_id.height == settled {
+            parts.transactions.push(CompactTransaction {
+                index: 0,
+                transaction_id: id,
+                data: shielded_data(id),
+            });
+            notes += 1;
+        } else if parts.block_id.height == TIP
+            && let Some(spend) = parts.transactions.first_mut()
+        {
+            spend.data = CompactTransactionData {
+                transparent_inputs: std::mem::take(&mut spend.data.transparent_inputs),
+                transparent_outputs: std::mem::take(&mut spend.data.transparent_outputs),
+                ..shielded_data(spend.transaction_id)
+            };
+            notes += 1;
+        }
+        parts.chain_metadata.sapling_commitment_tree_size = size + notes;
+        parts.chain_metadata.orchard_commitment_tree_size = notes;
+        parts.chain_metadata.ironwood_commitment_tree_size = notes;
         chain = chain.with_compact_block_artifact(CompactBlockArtifact::new(
             parts.block_id,
             parts.previous_block_hash,
@@ -159,7 +219,7 @@ fn with_subtrees(mut chain: ChainFixture) -> Result<ChainFixture> {
         )?);
     }
     Ok(chain.with_commitment_tree_frontiers_at(
-        BlockHeight::new(SETTLED),
+        floor,
         CommitmentTreeFrontiers::from_validated_parts(
             Some(frontier_of_size(ShieldedProtocol::Sapling, size)?),
             Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Orchard)),

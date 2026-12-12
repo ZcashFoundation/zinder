@@ -270,7 +270,7 @@ fn shielded_actions(pool_tag: u8, hash_bytes: [u8; 32], count: u8) -> Vec<Compac
 /// mixed into that word's low bytes, so all four bytes are kept. Every value
 /// below 2^48 is a canonical field element in both the Sapling and the Pallas
 /// base fields.
-const fn note_commitment(pool_tag: u8, hash_bytes: [u8; 32], index: u8) -> [u8; 32] {
+pub(crate) const fn note_commitment(pool_tag: u8, hash_bytes: [u8; 32], index: u8) -> [u8; 32] {
     let mut commitment = [0; 32];
     commitment[0] = hash_bytes[0];
     commitment[1] = hash_bytes[1];
