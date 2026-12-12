@@ -634,6 +634,8 @@ writes the header and its initial control record or manifest in one batch.
 PostgreSQL uses `store_identity`, `schema_version`, and `compat_floor`.
 Its `canonical_identity` identifies a particular generation of the store.
 A non-empty PostgreSQL schema without `schema_migrations` predates the baseline.
+An otherwise empty schema containing only a collation, operator, or text search
+configuration also needs a fresh build.
 Only [`zinder migrate apply`](../reference/configuration.md#storage-migrations)
 creates the tables. Migration 1 installs them and records the SHA-256 of the
 embedded SQL in a single transaction. Its backfill cursor is null. The writer
