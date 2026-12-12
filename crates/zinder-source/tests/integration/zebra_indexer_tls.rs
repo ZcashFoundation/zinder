@@ -123,7 +123,7 @@ impl TestPki {
         let other_ca = certificate_authority("unrelated test CA")?;
         let (server_cert_pem, server_key_pem) = leaf_certificate(
             &node_ca,
-            &["127.0.0.1", INDEXER_DNS_NAME],
+            &["127.0.0.1", "::1", INDEXER_DNS_NAME],
             ExtendedKeyUsagePurpose::ServerAuth,
         )?;
         let (client_cert_pem, client_key_pem) = leaf_certificate(
@@ -211,12 +211,16 @@ impl Drop for RunningIndexer {
 
 /// Starts an indexer that requires a client certificate issued by the test CA.
 async fn start_mutual_tls_indexer(pki: &TestPki) -> Result<RunningIndexer> {
+    start_mutual_tls_indexer_on(pki, "127.0.0.1:0").await
+}
+
+async fn start_mutual_tls_indexer_on(pki: &TestPki, bind: &str) -> Result<RunningIndexer> {
     // The workspace builds rustls with two crypto providers, so the server
     // side needs a process default; the client brings its own provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let service = ChainTipService::default();
     let served_calls = Arc::clone(&service.served_calls);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     let address = listener.local_addr()?;
     let tls = ServerTlsConfig::new()
         .identity(Identity::from_pem(
@@ -262,6 +266,43 @@ async fn assert_refused(indexer: &RunningIndexer, target: ZebraIndexerSourceTarg
 fn write_file(path: &Path, contents: &str) -> Result<PathBuf> {
     fs::write(path, contents)?;
     Ok(path.to_path_buf())
+}
+
+#[tokio::test]
+async fn eager_and_lazy_channels_dial_the_explicit_https_port() -> Result<()> {
+    use zinder_proto::external::zebra_indexer_rpc::indexer_client::IndexerClient;
+    use zinder_source::{
+        ZebraIndexerChannelOptions, connect_zebra_indexer_channel,
+        connect_zebra_indexer_channel_lazy,
+    };
+    let pki = TestPki::generate()?;
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let indexer = start_mutual_tls_indexer_on(&pki, bind).await?;
+        let target = ZebraIndexerSourceTarget::new(indexer.endpoint_url.clone())
+            .with_tls(pki.trusted_identity());
+        let options = ZebraIndexerChannelOptions {
+            connect_timeout: SUBSCRIBE_DEADLINE,
+            request_timeout: SUBSCRIBE_DEADLINE,
+        };
+        for channel in [
+            connect_zebra_indexer_channel(&target, options).await?,
+            connect_zebra_indexer_channel_lazy(&target, options)?,
+        ] {
+            let mut stream = IndexerClient::new(channel)
+                .chain_tip_change(Empty {})
+                .await?
+                .into_inner();
+            assert_eq!(
+                stream
+                    .message()
+                    .await?
+                    .ok_or_else(|| eyre!("missing tip"))?
+                    .height,
+                TIP_HEIGHT
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -248,9 +248,6 @@ pub fn validate_zebra_indexer_endpoint(
     .map(drop)
 }
 
-/// The port an `https://` indexer URL without an explicit port refers to.
-const HTTPS_DEFAULT_PORT: u16 = 443;
-
 /// Placeholder timeout for [`validate_zebra_indexer_endpoint`], which builds
 /// an endpoint it never connects.
 const ZEBRA_INDEXER_TLS_VALIDATION_TIMEOUT: Duration = Duration::from_secs(1);
@@ -283,12 +280,11 @@ fn zebra_indexer_endpoint(
     let tls = ZebraIndexerTlsConnector::new(target.tls.as_ref(), &target_uri, options)?;
     // tonic accepts an `https` URI only when it runs the TLS handshake
     // itself, so the channel carries the endpoint's `http` form, and
-    // `origin` keeps `https` and the authority on every request. The
-    // connector dials the `http` form, so it names the port explicitly:
-    // without one it would dial 80 instead of the `https` default 443.
-    let host = target_uri.host().unwrap_or_default();
-    let port = target_uri.port_u16().unwrap_or(HTTPS_DEFAULT_PORT);
-    let plaintext_form = Endpoint::from_shared(format!("http://{host}:{port}"))
+    // `origin` keeps `https` and the authority on every request.
+    let authority = target_uri
+        .authority()
+        .map_or("", |authority| authority.as_str());
+    let plaintext_form = Endpoint::from_shared(format!("http://{authority}"))
         .map_err(|error| ZebraTransportError::InvalidEndpoint(error.to_string()))?;
     Ok(ZebraIndexerEndpoint {
         channel: with_indexer_channel_policy(plaintext_form.origin(target_uri), options),
@@ -363,6 +359,7 @@ fn zebra_indexer_client_config(
 /// handshake with [`zebra_indexer_client_config`].
 #[derive(Clone)]
 struct ZebraIndexerTlsConnector {
+    target: Uri,
     tcp: HttpConnector,
     tls: TlsConnector,
     server_name: ServerName<'static>,
@@ -397,6 +394,7 @@ impl ZebraIndexerTlsConnector {
         tcp.set_keepalive(Some(ZEBRA_INDEXER_TCP_KEEPALIVE));
         tcp.set_connect_timeout(Some(options.connect_timeout));
         Ok(Self {
+            target: target_uri.clone(),
             tcp,
             tls: TlsConnector::from(Arc::new(config)),
             server_name,
@@ -416,8 +414,9 @@ impl tower::Service<Uri> for ZebraIndexerTlsConnector {
         tower::Service::<Uri>::poll_ready(&mut self.tcp, context).map_err(Into::into)
     }
 
-    fn call(&mut self, channel_uri: Uri) -> Self::Future {
-        let connecting = tower::Service::call(&mut self.tcp, channel_uri);
+    fn call(&mut self, _channel_uri: Uri) -> Self::Future {
+        // The channel's HTTP URI would default to port 80 for a portless HTTPS target.
+        let connecting = tower::Service::call(&mut self.tcp, self.target.clone());
         let tls = self.tls.clone();
         let server_name = self.server_name.clone();
         let handshake_timeout = self.handshake_timeout;
@@ -810,6 +809,60 @@ mod indexer_tls_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn indexer_channels_preserve_the_https_dial_target() -> eyre::Result<()> {
+        let options = ZebraIndexerChannelOptions {
+            connect_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(1),
+        };
+        for (url, port) in [
+            ("https://indexer.test", 443),
+            ("https://indexer.test:8230", 8230),
+            ("https://[::1]", 443),
+            ("https://[::1]:8231", 8231),
+        ] {
+            let target = ZebraIndexerSourceTarget::new(url).with_tls(test_tls()?);
+            let endpoint = zebra_indexer_endpoint(&target, options)?;
+            let connector = endpoint
+                .tls
+                .ok_or_else(|| eyre::eyre!("missing TLS connector"))?;
+            assert_eq!(connector.target, url.parse::<tonic::codegen::http::Uri>()?);
+            assert_eq!(connector.target.scheme_str(), Some("https"));
+            assert_eq!(connector.target.port_u16().unwrap_or(443), port);
+            drop(super::connect_zebra_indexer_channel_lazy(&target, options)?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_configured_ca_must_be_valid_before_connecting() -> eyre::Result<()> {
+        const INVALID: &str = "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n";
+        let valid = rcgen::generate_simple_self_signed(vec!["indexer.test".to_owned()])?;
+        let options = ZebraIndexerChannelOptions {
+            connect_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(1),
+        };
+        for pem in [
+            INVALID.to_owned(),
+            format!("{}\n{INVALID}", valid.cert.pem()),
+        ] {
+            let target = ZebraIndexerSourceTarget::new("https://indexer.test")
+                .with_tls(NodeIndexerTls::new().with_ca_cert_pem(pem));
+            for outcome in [
+                super::validate_zebra_indexer_endpoint(&target),
+                super::connect_zebra_indexer_channel_lazy(&target, options).map(drop),
+                super::connect_zebra_indexer_channel(&target, options)
+                    .await
+                    .map(drop),
+            ] {
+                assert!(matches!(outcome,
+                    Err(super::ZebraTransportError::TlsConfigRejected(reason))
+                        if reason.contains("CA certificate") && !reason.contains("AQIDBA")));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn https_endpoint_runs_its_own_tls_handshake() -> eyre::Result<()> {
         let options = ZebraIndexerChannelOptions {
@@ -824,29 +877,6 @@ mod indexer_tls_tests {
         let plaintext = ZebraIndexerSourceTarget::new("http://127.0.0.1:8230");
         let endpoint = zebra_indexer_endpoint(&plaintext, options)?;
         assert!(endpoint.tls.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn https_endpoint_without_a_port_dials_443() -> eyre::Result<()> {
-        let options = ZebraIndexerChannelOptions {
-            connect_timeout: Duration::from_secs(1),
-            request_timeout: Duration::from_secs(1),
-        };
-        for (url, host, port) in [
-            ("https://indexer.test", "indexer.test", 443),
-            ("https://[::1]", "[::1]", 443),
-            ("https://indexer.test:8230", "indexer.test", 8230),
-        ] {
-            let target = ZebraIndexerSourceTarget::new(url).with_tls(test_tls()?);
-            let dialed = zebra_indexer_endpoint(&target, options)?
-                .channel
-                .uri()
-                .clone();
-            assert_eq!(dialed.scheme_str(), Some("http"), "{url}");
-            assert_eq!(dialed.host(), Some(host), "{url}");
-            assert_eq!(dialed.port_u16(), Some(port), "{url}");
-        }
         Ok(())
     }
 
