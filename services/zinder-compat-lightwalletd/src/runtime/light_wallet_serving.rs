@@ -23,8 +23,9 @@ use zinder_runtime::{
     CanonicalFenceConvergencePolicy, CanonicalFenceProbe, CanonicalFenceRelation,
     CanonicalWriterStatusClient, ChainEventWake, ChainTipVisibilityObserver,
     ChainTipVisibilityStage, Readiness, ReadinessCause, ReadinessState, WriterAttestation,
-    classify_canonical_writer_fence, converge_on_canonical_writer_fence, expected_writer_fence,
-    refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
+    classify_canonical_writer_fence, connect_zinder_grpc_at_startup,
+    converge_on_canonical_writer_fence, expected_writer_fence, refresh_within_stale_deadline,
+    writer_attests_network_upgrade_schedule,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalReorgPolicy, CanonicalStoreError,
@@ -309,14 +310,17 @@ impl LightWalletPublisher {
         bearer_token: Option<&BearerToken>,
         shutdown: &CancellationToken,
     ) -> Result<Option<(Self, CanonicalReaderSlot)>, LightWalletServingError> {
-        // Nothing is open yet, so dropping the dial on shutdown is safe.
-        let connected = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return Ok(None),
-            connected = CanonicalWriterStatusClient::connect(writer_status_endpoint, bearer_token) => connected,
+        // A writer that is slow to come up delays the first generation
+        // instead of ending it, and nothing is open yet, so dropping the dial
+        // on shutdown is safe.
+        let Some(channel) =
+            connect_zinder_grpc_at_startup(writer_status_endpoint, bearer_token, shutdown)
+                .await
+                .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?
+        else {
+            return Ok(None);
         };
-        let mut writer_status = connected
-            .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?
+        let mut writer_status = CanonicalWriterStatusClient::from_channel(channel)
             .with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
         let resources = SharedSecondaryResources::new(config.resource_budget);
         let mut writer_attestation =

@@ -595,6 +595,61 @@ async fn shutdown_ends_a_bootstrap_dialing_writer_status() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// A writer-status dial that times out at startup dials again instead of
+/// ending bootstrap.
+///
+/// The peer accepts each connection and never answers, so the first dial
+/// runs out its connect timeout. Bootstrap must dial a second time and keep
+/// waiting rather than return the timeout as a startup error.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_dials_writer_status_again_after_a_dial_timeout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (dials, mut dialed) = tokio::sync::mpsc::unbounded_channel();
+    let silent_peer = tokio::spawn(async move {
+        let mut held = Vec::new();
+        // Hold every accepted connection open without ever answering.
+        while let Ok((connection, _)) = listener.accept().await {
+            held.push(connection);
+            if dials.send(held.len()).is_err() {
+                break;
+            }
+        }
+    });
+    let readiness = LightWalletServingReadiness::new(Readiness::default());
+    let cancel = CancellationToken::new();
+    let bootstrap = tokio::spawn({
+        let readiness = readiness.clone();
+        let cancel = cancel.clone();
+        async move {
+            LightWalletPublisher::bootstrap(config, readiness, &endpoint, None, &cancel)
+                .await
+                .map(|bootstrapped| bootstrapped.is_some())
+        }
+    });
+
+    let deadline = Duration::from_secs(20);
+    let mut dial_count = 0;
+    while dial_count < 2 {
+        dial_count = tokio::time::timeout(deadline, dialed.recv())
+            .await?
+            .ok_or("silent peer stopped accepting")?;
+    }
+    assert!(
+        !bootstrap.is_finished(),
+        "bootstrap ended after a writer-status dial timeout"
+    );
+    cancel.cancel();
+    let published = tokio::time::timeout(Duration::from_secs(1), bootstrap).await???;
+    assert!(!published, "bootstrap published after shutdown");
+    silent_peer.abort();
+    Ok(())
+}
+
 /// Bootstrap waits for a secondary the writer is ahead of.
 ///
 /// The writer here attests a fence its store does not show the reader yet.
@@ -633,6 +688,10 @@ async fn bootstrap_waits_for_a_secondary_behind_the_writer()
         .get(1)
         .cloned()
         .ok_or("lifecycle fixture has no append block")?;
+    // Until the writer status names the appended fence, the store and the
+    // writer disagree on what the next sequence holds, so the writer is
+    // unreachable across the append instead.
+    control.set_available(false);
     let expected_fence = primary.event_fence();
     let (primary, _) = primary.commit_live_append(
         CanonicalLiveAppend::new(
@@ -645,6 +704,7 @@ async fn bootstrap_waits_for_a_secondary_behind_the_writer()
         &activations,
     )?;
     control.set_writer_status(lifecycle_writer_status(&primary));
+    control.set_available(true);
     let (_publisher, slot) = tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
     assert!(readiness.runtime().report().is_ready);
     assert_eq!(
@@ -1672,7 +1732,7 @@ async fn a_commit_received_before_publisher_start_triggers_catch_up()
         lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_hours(1), Duration::from_mins(5))?,
         LightWalletServingReadiness::new(Readiness::default()),
         &endpoint,
@@ -1728,7 +1788,7 @@ async fn an_announced_commit_is_published_before_the_next_catch_up_interval()
         lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_hours(1), Duration::from_mins(5))?,
         LightWalletServingReadiness::new(Readiness::default()),
         &endpoint,
