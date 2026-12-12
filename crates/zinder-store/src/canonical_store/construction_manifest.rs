@@ -261,6 +261,48 @@ fn read_construction_manifest(
     Ok((manifest, bytes))
 }
 
+#[cfg(test)]
+pub(super) fn replace_fixture_family_evidence(
+    path: &Path,
+    family: CanonicalConstructionFamilyEvidence,
+) -> eyre::Result<CanonicalConstructionManifestBinding> {
+    let (mut manifest, _) = read_construction_manifest(path)?;
+    let entry = manifest
+        .family_evidence
+        .iter_mut()
+        .find(|entry| entry.family == family.family)
+        .ok_or_else(|| eyre::eyre!("missing fixture family {}", family.family))?;
+    *entry = PersistedFamilyEvidence::from_evidence(family);
+    manifest.validate()?;
+    fs::remove_file(manifest_path(path))?;
+    Ok(persist_manifest(path, &manifest)?)
+}
+
+#[cfg(test)]
+pub(super) fn golden_ready_evidence(
+    rebuilt: &Path,
+    fixture: &Path,
+    mut ready: CanonicalStoreReadyEvidence,
+) -> eyre::Result<CanonicalStoreReadyEvidence> {
+    let (mut manifest, bytes) = read_construction_manifest(rebuilt)?;
+    let (golden, golden_bytes) = read_construction_manifest(fixture)?;
+    assert_eq!(manifest_digest(&bytes), ready.construction_manifest_sha256);
+    assert_eq!(serde_json::to_vec(&manifest)?, bytes);
+
+    // RocksDB includes the hostname in each SST. Pin only the physical lengths,
+    // preserving the writer's family order, key bounds, row counts, and digests.
+    for (sst, pinned) in manifest.staged_ssts.iter_mut().zip(golden.staged_ssts) {
+        sst.file_bytes = pinned.file_bytes;
+    }
+    let normalized = serde_json::to_vec(&manifest)?;
+    eyre::ensure!(
+        normalized == golden_bytes,
+        "canonical: construction manifest differs beyond physical SST lengths"
+    );
+    ready.construction_manifest_sha256 = manifest_digest(&normalized);
+    Ok(ready)
+}
+
 fn validate_manifest_control_identity(
     store_path: &Path,
     manifest: &PersistedConstructionManifest,

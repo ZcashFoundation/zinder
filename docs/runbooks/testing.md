@@ -13,7 +13,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, and `zinder-ingest` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder`, `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, `zinder-explorer`, and `zinder-ingest` | `ci-postgres` | A disposable PostgreSQL database and `pg_dump` | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -100,10 +100,123 @@ Buf and serves them as published releases through a fake `gh`.
 answers pull request lookups through a fake `gh`. None of them needs the
 network. The `proto breaking` job runs all three before comparing contracts.
 
+### Stored format gate
+
+Run the format checks before changing a store or an artifact. Set
+`ZINDER_TEST_POSTGRES_DATABASE_URL` to a [disposable database](#postgresql-gate)
+and install PostgreSQL 18's `pg_dump` on your path. For a local PostgreSQL
+container, you can set `ZINDER_TEST_POSTGRES_CONTAINER` to its name or ID to
+run the container's `pg_dump` over its local socket, as CI does.
+For a wallet or view version bump, install Changie v1.26.0. The base
+comparison uses the changelog validator to read `custom.Upgrade` and
+looks for the affected projection in the same fragment's body.
+
+```bash
+python3 scripts/check-formats.py --base origin/main
+cargo nextest run --profile=ci -E 'test(golden_format_) | test(formats_lock_)'
+cargo nextest run --profile=ci-postgres --run-ignored=all -E 'test(golden_format_)'
+```
+
+Use the target branch in place of `origin/main` for a stacked change.
+[`formats.lock`](../../formats.lock) pins each format version, the SHA-256
+of each [Regtest fixture](../../crates/zinder-testkit/tests/fixtures/v1)
+and migration file, and a digest over the sorted paths and hashes. CI also
+compares the lock with the pull request base. Updating the hashes alone
+cannot approve a format change.
+
+The `ci` profile applies production migrations to the v1 canonical checkpoint
+and compares the result with a fresh build that uses the fixture's cursor key.
+It checks the sequence digest, row counts, and ordered key and value digests
+for every family. The migrated store must retain the original construction
+manifest. When the schema changes, the fresh build can have different
+construction evidence because it wrote the new encoding directly.
+
+Both RocksDB and PostgreSQL restore complete compact blocks from settled
+history and the live tail. The fixtures include Sapling spends and outputs,
+Orchard actions, and Ironwood actions. The three-block PostgreSQL fixture
+activates Ironwood at height 2 so both storage paths carry all three pools.
+
+The wallet fixture spends a script output and a post-quantum output in the
+same transaction and retains change of both kinds. The wallet reader checks
+the post-quantum input marker and the change output's format, scheme, and
+commitment in the restored checkpoint.
+
+A separate test restores two copies of the v1 checkpoint. It runs the
+test-only v1-to-v2 no-op step on one copy and changes only the schema
+version in the other copy's header. The test verifies that the migration
+switches generations and that both copies have identical digests and counts.
+
+RocksDB embeds the hostname in staged SST files. When the layout is
+unchanged, the canonical and edge snapshot tests verify the original
+construction manifest digest, then use the fixture's physical SST lengths
+for the byte comparison.
+
+The state bundle and recovery archive tests open checkpoints at the current
+canonical and wallet schema versions. The manifest vectors use the original
+payload to keep physical database identities and file hashes stable across
+store upgrades. A separate test checks that an older wallet requires a rebuild.
+
+The signed edge snapshot retains heights 4,059 through 4,096 to reach a
+settled snapshot boundary. The test verifies its signature and inventory,
+checks store admission, and migrates a staged copy before comparing the
+signed anchors and replay digest. It uses the test-only step until the first
+production migration ships. Bootstrap runs on a separate current-schema snapshot.
+
+Every column family in the canonical, wallet, and view fixtures must
+contain a row. An empty family cannot detect changes to its key or value
+encoding. When you add a family, extend the Regtest fixture to exercise
+its writer. Use the store's encoder for rows that a short chain cannot produce.
+
+The `views` entry covers the checkpoint, shared metadata, cursors, and the
+manifest encoding for a fixed declaration. Each `view:<name>` entry pins
+that consumer's manifest row and column families at its own schema version.
+The test compares unchanged views with the frozen checkpoint and opens
+changed views through the materializer's [selective repair path](../architecture/materialized-view-plane.md#schema-versions).
+
+The `ci-postgres` profile applies the embedded migrations in an empty schema,
+checks the ledger, and compares `pg_dump --schema-only` with the golden SQL.
+The fixture settles two blocks, appends and replaces a live tip, and
+publishes a mempool snapshot. Every table must contain a row, so extend
+the fixture through the writer when adding a table.
+
+The test restores each saved PostgreSQL version in isolation, including
+its original migration ledger and every blob its segment catalog references.
+It checks the source version, runs production migrations, and compares each
+table's row count and SHA-256 digest with a fresh build. The digest ignores
+row order and the time each migration ran. The readers then verify compact
+blocks, raw blocks, and transactions from settled history and the live tail.
+They also check displaced blocks, commitment roots, and mempool data.
+
+Both local and container dumps set the session time zone to UTC. The test
+uses a non-UTC default to catch changes to timestamp output.
+The comparison excludes dump comments, random restriction tokens, owners,
+and grants. The lock covers the original SQL, including grants.
+
+For an intended change, follow [ADR-0004, decision 9](../adrs/0004-storage-and-deployment-topologies.md#decision).
+
+1. Advance the affected version in code and in `formats.lock` by one.
+   Register the adjacent canonical step, or declare `projection-rebuild`
+   for a wallet or view change in the [release fragment](../../.changes/README.md#upgrade-classes).
+   For a change to `block_summary` alone, advance `BLOCK_SUMMARY_SCHEMA`
+   and `view:block_summary`, leave `views` unchanged, and name
+   `Explorer block_summary` in the fragment body.
+   For an artifact that must be recreated, set `"upgrade": "rebuild"` on
+   its lock entry.
+2. Keep the previous fixture and its reader test. Add the new writer and
+   equivalence case under `golden_format_` and capture its inputs under
+   `crates/zinder-testkit/tests/fixtures/v<N>/`. The compressed `.zst`
+   checkpoints are one-time inputs because RocksDB assigns database IDs
+   and Zinder generates cursor keys. PostgreSQL SQL dumps and segment blobs
+   are also captured only when missing. Never replace a released checkpoint.
+3. Run `python3 scripts/check-formats.py --write` with the disposable database
+   configured. The script reuses the physical inputs and regenerates the
+   vectors, manifests, signature, and pins. Review the diff, then run
+   the checks above. A second generation must produce identical bytes.
+
 ### PostgreSQL gate
 
-The direct PostgreSQL gate covers the benchmark, canonical store,
-lightwalletd compatibility, and ingest lifecycle. Use a disposable database.
+The direct PostgreSQL gate covers the CLI, benchmark, canonical store,
+lightwalletd compatibility, Explorer, and ingest lifecycle. Use a disposable database.
 Each test removes what an earlier run left behind, so repeated runs can share
 one database. Connect as a superuser so the tier can create and drop temporary
 roles for the privilege checks.
@@ -112,8 +225,7 @@ shows how to start and remove that database.
 
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
-  cargo nextest run --profile=ci-postgres --run-ignored=all \
-    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest)'
+  cargo nextest run --profile=ci-postgres --run-ignored=all
 ```
 
 Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
@@ -122,7 +234,7 @@ readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_
 to that pooler's admin console (database `pgbouncer`, a user in
 `admin_users`). A pooled run needs the admin console to confirm that every
 reader connects through the pooler and to record its settings. CI runs the
-four-package selection against PostgreSQL 18 directly. It also runs the
+full profile against PostgreSQL 18 directly. It also runs the
 `zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
 PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
 invocation runs the `zinder-query` regression for tree-state cache reads

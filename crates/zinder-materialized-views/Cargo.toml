@@ -23,6 +23,7 @@ zinder-proto.workspace = true
 zinder-store.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 eyre.workspace = true
 proptest.workspace = true
 tempfile.workspace = true

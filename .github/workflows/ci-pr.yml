@@ -382,6 +382,7 @@ jobs:
 
       - name: Test (PostgreSQL 18 driver)
         env:
+          ZINDER_TEST_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
         run: archived-nextest run --profile=ci-postgres --run-ignored=all
 
@@ -394,6 +395,7 @@ jobs:
       # to its own database on the same PostgreSQL 18 server.
       - name: Test (PostgreSQL 18 through PgBouncer)
         env:
+          ZINDER_TEST_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
           PGPASSWORD: zinder_bench_ci_only
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench_pooled
           ZINDER_TEST_POSTGRES_READER_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:6432/zinder_bench_pooled
@@ -405,6 +407,7 @@ jobs:
 
       - name: Test (PostgreSQL 17 driver)
         env:
+          ZINDER_TEST_POSTGRES_CONTAINER: ${{ job.services.postgres17.id }}
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5433/zinder_bench
         run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres)'
 
@@ -438,6 +441,10 @@ jobs:
         uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
           version: v1.26.0
+
+      - name: Check stored formats against the pull request base
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/check-formats.py --base HEAD^1
 
       - name: Test changelog policy
         run: scripts/test-changelog.sh
@@ -484,6 +491,9 @@ jobs:
 
       - name: Test release SBOM and image evidence policy
         run: scripts/test-release-sbom.sh
+
+      - name: Test stored format changes
+        run: python3 scripts/test-check-formats.py
 
       - name: Test deployment admission
         run: scripts/test-deployment-admission.sh

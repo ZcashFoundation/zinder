@@ -1,0 +1,18 @@
+{
+  "chain_event_cursor": [
+    16,
+    "8a1dd05c0cce995341e7649e80c314d6e14116fd376ef748260c921db9695dad"
+  ],
+  "consumer_metadata": [
+    6,
+    "8c1693edba7fe5c39e24a46e55bec693a5101b5133cc5eea52e5a3294c585866"
+  ],
+  "default": [
+    1,
+    "c8b1c00006e493dceaebbd229e329ef717ab3a9cc9d52731fb04595071aacb29"
+  ],
+  "mempool_event_cursor": [
+    1,
+    "168ad3b6fd75299235e01a793baabeebfd02d577e26dd680cb30058a5ad7cee5"
+  ]
+}

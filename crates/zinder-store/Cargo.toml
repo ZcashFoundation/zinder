@@ -42,6 +42,7 @@ composefs-ioctls.workspace = true
 rustix = { workspace = true, features = ["param"] }
 
 [dev-dependencies]
+eyre.workspace = true
 incrementalmerkletree.workspace = true
 metrics-exporter-prometheus.workspace = true
 sapling.workspace = true

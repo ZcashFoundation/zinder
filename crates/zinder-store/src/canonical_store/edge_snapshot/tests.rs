@@ -94,9 +94,14 @@ fn seed_mempool(source: &RocksDbCanonicalStore) -> TestResult {
 }
 
 fn admitted_source() -> TestResult<(CanonicalWriterFixture, RocksDbCanonicalStore)> {
-    let activations =
-        crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
-    let chain = ChainFixture::new(Network::ZcashTestnet).extend_blocks(4096);
+    admitted_source_for(Network::ZcashTestnet)
+}
+
+fn admitted_source_for(
+    network: Network,
+) -> TestResult<(CanonicalWriterFixture, RocksDbCanonicalStore)> {
+    let activations = crate::canonical_store::test_network_upgrade_activations(network)?;
+    let chain = ChainFixture::new(network).extend_blocks(4096);
     let baseline = CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(4059));
     let mut fixture = CanonicalWriterFixture::publish(&baseline, &activations)
         .map_err(|error| error.to_string())?;
@@ -724,5 +729,130 @@ fn export_refuses_source_overlapping_staging_path() -> TestResult {
     assert!(!output_bundle.exists());
     drop(source);
     let _ = fixture.take_canonical_primary();
+    Ok(())
+}
+
+fn snapshot_config(source: &RocksDbCanonicalStore) -> eyre::Result<EdgeSnapshotStoreConfig<'_>> {
+    Ok(EdgeSnapshotStoreConfig {
+        activations: source
+            .network_upgrade_activations()
+            .ok_or_else(|| refused("missing schedule"))?,
+        raw_blob_retention: source.raw_blob_retention(),
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: source.ready_evidence().first_retained_block.height,
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    })
+}
+
+fn snapshot_signer() -> eyre::Result<Ed25519KeyPair> {
+    Ed25519KeyPair::from_seed_unchecked(&[42; 32]).map_err(|_| eyre::eyre!("invalid test seed"))
+}
+
+#[test]
+fn golden_format_edge_snapshot_admits_and_migrates_signed_payload() -> eyre::Result<()> {
+    use crate::{
+        CANONICAL_STORE_SCHEMA_VERSION, StoreAdmissionError,
+        canonical_store::{
+            construction_manifest::golden_ready_evidence, migration::migrate_snapshot_fixture,
+        },
+    };
+    use zinder_testkit::formats;
+
+    let temp = tempfile::tempdir()?;
+    let (_fixture, mut source) =
+        admitted_source_for(Network::ZcashRegtest).map_err(|error| eyre::eyre!("{error}"))?;
+    let bundle = temp.path().join("bundle");
+    create_private_dir(&bundle)?;
+    let fresh = temp.path().join("fresh");
+    if CANONICAL_STORE_SCHEMA_VERSION == 1 {
+        source.create_owner_checkpoint_physical(&fresh)?;
+        formats::v1_checkpoint("edge-snapshot", &fresh, &bundle.join(CANONICAL))?;
+    } else {
+        formats::restore_v1_checkpoint("edge-snapshot", &bundle.join(CANONICAL))?;
+    }
+    let key = snapshot_signer()?;
+    let anchors = EdgeSnapshotAttestation::read(&source)?.manifest_anchors(&source)?;
+    seal_snapshot(&bundle, anchors, &key)?;
+    let version = FORMAT
+        .strip_prefix("zinder-edge-snapshot.v")
+        .ok_or_else(|| eyre::eyre!("invalid edge-snapshot format"))?
+        .parse()?;
+    for file in [MANIFEST_FILE, SIGNATURE_FILE] {
+        let path = bundle.join(file);
+        let golden = formats::vector("edge-snapshot", version, file, &fs::read(&path)?)?;
+        fs::write(path, golden)?;
+    }
+    let stage = temp.path().join("stage");
+    create_private_dir(&stage)?;
+    let config = snapshot_config(&source)?;
+    let manifest = stage_files(
+        &EdgeSnapshotBootstrap {
+            source: &bundle,
+            trusted_keys: &[key.public_key().as_ref().try_into()?],
+            spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+        },
+        &stage,
+        &config,
+    )?;
+    let root = stage.join(CANONICAL);
+    // LOCK is local to the restored primary and never part of a signed inventory.
+    File::create_new(root.join("LOCK"))?;
+    if CANONICAL_STORE_SCHEMA_VERSION == 1 {
+        assert_eq!(
+            config.open(&root)?.ready_evidence(),
+            golden_ready_evidence(&fresh, &root, source.ready_evidence())?
+        );
+    } else {
+        assert!(matches!(
+            config.open(&root),
+            Err(EdgeSnapshotError::Store(CanonicalStoreError::Header(
+                StoreAdmissionError::MigrationRequired
+            )))
+        ));
+    }
+    migrate_snapshot_fixture(&root, source.network())?;
+    assert_ne!(RocksDbCanonicalStore::active_path(&root)?, root);
+    let restored = config.open(&root)?;
+    assert_eq!(
+        EdgeSnapshotAttestation::read(&restored)?.manifest_anchors(&restored)?,
+        manifest.anchors
+    );
+    assert_eq!(
+        restored.ready_evidence().visible_sequence_digest,
+        source.ready_evidence().visible_sequence_digest
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn golden_format_edge_snapshot_bootstraps_current_schema() -> eyre::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_fixture, mut source) =
+        admitted_source_for(Network::ZcashRegtest).map_err(|error| eyre::eyre!("{error}"))?;
+    let bundle = temp.path().join("bundle");
+    create_private_dir(&bundle)?;
+    source.create_owner_checkpoint_physical(bundle.join(CANONICAL))?;
+    let key = snapshot_signer()?;
+    let anchors = EdgeSnapshotAttestation::read(&source)?.manifest_anchors(&source)?;
+    seal_snapshot(&bundle, anchors, &key)?;
+    let target = temp.path().join("restored");
+    prepare_bootstrapped_store(
+        EdgeSnapshotDestination::reserve(&target, false)?,
+        EdgeSnapshotBootstrap {
+            source: &bundle,
+            trusted_keys: &[key.public_key().as_ref().try_into()?],
+            spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+        },
+        snapshot_config(&source)?,
+        |evidence| async move {
+            assert_eq!(evidence.checkpoint.block_id.height, BlockHeight::new(4096));
+            Ok::<_, EdgeSnapshotError>(())
+        },
+    )
+    .await?;
+    assert_eq!(
+        snapshot_config(&source)?.open(&target)?.ready_evidence(),
+        source.ready_evidence()
+    );
     Ok(())
 }

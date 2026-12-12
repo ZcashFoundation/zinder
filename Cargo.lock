@@ -6757,6 +6757,7 @@ dependencies = [
  "proptest",
  "prost",
  "rust-rocksdb",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -7120,6 +7121,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "composefs-ioctls",
+ "eyre",
  "fs-verity",
  "getrandom 0.4.3",
  "hmac",
@@ -7169,10 +7171,12 @@ dependencies = [
  "prost",
  "prost-types",
  "rand 0.10.4",
+ "rust-rocksdb",
  "sapling-crypto",
  "secp256k1",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7200,6 +7204,7 @@ dependencies = [
  "zinder-store",
  "zinder-wallet-rocksdb",
  "zip32",
+ "zstd",
 ]
 
 [[package]]

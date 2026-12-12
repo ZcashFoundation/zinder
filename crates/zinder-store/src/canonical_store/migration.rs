@@ -232,7 +232,7 @@ impl Runner<'_> {
         path: &Path,
         version: u16,
         source: Option<(&DB, &DecodedStoreControl)>,
-    ) -> Result<(), Error> {
+    ) -> Result<[u8; 32], Error> {
         let opened = open_canonical_admission_probe(
             path,
             RocksDbResourceBudget::read_only_probe_defaults(),
@@ -284,7 +284,7 @@ impl Runner<'_> {
                 ));
             }
         }
-        Ok(())
+        Ok(evidence.ready_evidence.visible_sequence_digest)
     }
 
     fn run(&self, action: RocksDbMigration) -> Result<MigrationStatus, Error> {
@@ -575,11 +575,26 @@ fn prune(path: &Path, id: u64) -> Result<(), Error> {
 }
 
 #[cfg(test)]
+pub(super) fn migrate_snapshot_fixture(root: &Path, network: Network) -> Result<(), Error> {
+    let migrate = |action| {
+        if CANONICAL_HEADER.schema_version == 1 {
+            test_runner(root, network, false).run(action)
+        } else {
+            RocksDbCanonicalStore::migrate(root, network, action)
+        }
+    };
+    let installed = migrate(RocksDbMigration::Apply)?;
+    assert_eq!(installed.schema_version, Some(installed.target_version));
+    migrate(RocksDbMigration::Verify)?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn test_migration(
     root: &Path,
     action: RocksDbMigration,
 ) -> Result<MigrationStatus, Error> {
-    test_step(root, action, false)
+    test_runner(root, Network::ZcashTestnet, false).run(action)
 }
 
 #[cfg(all(test, unix))]
@@ -587,15 +602,11 @@ pub(super) fn test_migration_raising_floor(
     root: &Path,
     action: RocksDbMigration,
 ) -> Result<MigrationStatus, Error> {
-    test_step(root, action, true)
+    test_runner(root, Network::ZcashTestnet, true).run(action)
 }
 
 #[cfg(test)]
-fn test_step(
-    root: &Path,
-    action: RocksDbMigration,
-    raise_floor: bool,
-) -> Result<MigrationStatus, Error> {
+fn test_runner(root: &Path, network: Network, raise_floor: bool) -> Runner<'_> {
     struct NoOp<const RAISE_FLOOR: bool>;
 
     impl<const RAISE_FLOOR: bool> Step for NoOp<RAISE_FLOOR> {
@@ -632,7 +643,7 @@ fn test_step(
 
     let runner = Runner {
         root,
-        network: Network::ZcashTestnet,
+        network,
         steps: if raise_floor {
             &[&NoOp::<true>]
         } else {
@@ -642,7 +653,265 @@ fn test_step(
     };
     assert!(contiguous(runner.steps, 1, 2));
     assert!(!contiguous(runner.steps, 1, 3));
-    runner.run(action)
+    runner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical_store::{
+        construction_manifest::{
+            CanonicalConstructionFamilyEvidence, golden_ready_evidence,
+            read_construction_manifest_binding, replace_fixture_family_evidence,
+        },
+        control::encode_ready_store_control_with_revisions,
+        rocksdb::SUBTREE_ROOT_COLUMN_FAMILY,
+        subtree_load::{decode_subtree_root, encode_subtree_root_value},
+    };
+    use zinder_testkit::formats;
+
+    #[test]
+    fn golden_format_canonical_migrated_equals_rebuilt() -> eyre::Result<()> {
+        let version = CANONICAL_HEADER.schema_version;
+        assert!(
+            has_path(1, version),
+            "canonical: register every adjacent migration from v1"
+        );
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("canonical");
+        let network = Network::ZcashRegtest;
+        let mut fixture = formats::regtest_writer()?;
+        let fresh = temp.path().join("rebuilt");
+        let mut writer = fixture.take_canonical_primary()?;
+        writer.create_owner_checkpoint_physical(&fresh)?;
+        if version == 1 {
+            formats::v1_checkpoint("canonical", &fresh, &root)?;
+        } else {
+            formats::restore_v1_checkpoint("canonical", &root)?;
+        }
+        let production = Runner {
+            root: &root,
+            network,
+            steps: STEPS,
+            target: version,
+        };
+        migrate_and_compare(&production, &fresh)?;
+        let restored = RocksDbCanonicalStore::open_ready(
+            &root,
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+            crate::RawBlobRetention::All,
+            crate::CanonicalReorgPolicy::new(2)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let fence = writer.event_fence();
+        for height in [
+            writer.sequence_checkpoint().through().height,
+            fence.visible_tip().height,
+        ] {
+            let expected = writer
+                .compact_block_at(height)?
+                .ok_or_else(|| eyre::eyre!("canonical: missing compact block at {height:?}"))?;
+            assert!(
+                expected.transactions().iter().any(|tx| {
+                    !tx.data.sapling_spends.is_empty()
+                        && !tx.data.sapling_outputs.is_empty()
+                        && !tx.data.orchard_actions.is_empty()
+                        && !tx.data.ironwood_actions.is_empty()
+                }),
+                "canonical: missing shielded compact fields at {height:?}"
+            );
+            assert_eq!(restored.compact_block_at(height)?, Some(expected));
+        }
+        formats::vector(
+            "canonical",
+            version,
+            "canonical.json",
+            &serde_json::to_vec_pretty(&formats::family_digests(&fresh)?)?,
+        )?;
+        Ok(())
+    }
+
+    fn migrate_and_compare(runner: &Runner<'_>, fresh: &Path) -> eyre::Result<()> {
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let original = open_canonical_admission_probe(runner.root, budget)?;
+        let from = header(&original.db)?.schema_version;
+        let key = control(runner.root, &original.db, runner.network)?.cursor_auth_key;
+        let historical = read_construction_manifest_binding(runner.root)?;
+        drop(original);
+        let installed = runner.run(RocksDbMigration::Apply)?;
+        assert_eq!(installed.schema_version, Some(runner.target));
+        let current = RocksDbCanonicalStore::active_path(runner.root)?;
+        // Cold admission authenticates both READY bindings before any normalization.
+        assert_eq!(
+            runner.verify(&current, runner.target, None)?,
+            runner.verify(fresh, runner.target, None)?,
+            "canonical: migrated sequence differs from rebuild"
+        );
+        assert_eq!(
+            read_construction_manifest_binding(&current)?,
+            historical,
+            "canonical: migration replaced the source construction manifest"
+        );
+        let rebuilt = open_existing_primary(fresh, budget)?;
+        let stored = control(fresh, &rebuilt.db, runner.network)?;
+        let CanonicalStoreBuildState::Ready(mut ready) = stored.build_state else {
+            return Err(eyre::eyre!("canonical: rebuilt store is not READY"));
+        };
+        if from == runner.target {
+            ready = golden_ready_evidence(fresh, &current, ready)?;
+        } else {
+            // A re-encoded family has new construction evidence. Migration retains the old proof.
+            ready.construction_manifest_version = historical.version;
+            ready.construction_manifest_sha256 = historical.sha256;
+        }
+        fs::remove_file(fresh.join(CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME))?;
+        copy_construction_manifest(&current, fresh)?;
+        let encoded = encode_ready_store_control_with_revisions(
+            &stored.build_plan,
+            key,
+            &ready,
+            stored.revisions(),
+        )?;
+        rebuilt.db.put(STORE_CONTROL_KEY, encoded)?;
+        drop(rebuilt);
+        assert_eq!(
+            formats::family_digests(&current)?,
+            formats::family_digests(fresh)?,
+            "canonical: migrated rows differ from rebuilt rows"
+        );
+        Ok(())
+    }
+
+    struct ReencodeSubtrees;
+
+    impl Step for ReencodeSubtrees {
+        fn from(&self) -> u16 {
+            1
+        }
+        fn to(&self) -> u16 {
+            2
+        }
+        fn inputs(&self) -> &[&str] {
+            &[SUBTREE_ROOT_COLUMN_FAMILY]
+        }
+        fn raises_floor(&self) -> bool {
+            false
+        }
+
+        fn batch(
+            &self,
+            db: &DB,
+            _: &[u8],
+            writes: &mut WriteBatch,
+        ) -> Result<Option<Vec<u8>>, Error> {
+            let family = db
+                .cf_handle(SUBTREE_ROOT_COLUMN_FAMILY)
+                .ok_or(StoreAdmissionError::RebuildRequired)?;
+            for row in db.iterator_cf(&family, rust_rocksdb::IteratorMode::Start) {
+                let (key, mut encoded) = row.map_err(rocks)?;
+                encoded.reverse();
+                let subtree = decode_subtree_root(&key, &encoded)?;
+                writes.put_cf(&family, key, encode_subtree_root_value(&subtree));
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn golden_format_reencoded_subtrees_keep_the_source_construction_proof() -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("source");
+        let expected = temp.path().join("expected");
+        formats::restore_v1_checkpoint("canonical", &root)?;
+        formats::restore_v1_checkpoint("canonical", &expected)?;
+        write_expected_header(&expected, &ReencodeSubtrees)?;
+        let runner = Runner {
+            root: &root,
+            network: Network::ZcashRegtest,
+            steps: &[&ReencodeSubtrees],
+            target: 2,
+        };
+
+        // Model a predecessor whose subtree values used the opposite byte order.
+        let source = open_existing_primary(&root, RocksDbResourceBudget::for_local_tests())?;
+        let stored = control(&root, &source.db, runner.network)?;
+        let CanonicalStoreBuildState::Ready(mut ready) = stored.build_state else {
+            return Err(eyre::eyre!("canonical: source is not READY"));
+        };
+        let family = source
+            .db
+            .cf_handle(SUBTREE_ROOT_COLUMN_FAMILY)
+            .ok_or_else(|| eyre::eyre!("missing subtree roots"))?;
+        let mut writes = WriteBatch::default();
+        let mut evidence =
+            CanonicalConstructionFamilyEvidence::accumulator(SUBTREE_ROOT_COLUMN_FAMILY);
+        for row in source
+            .db
+            .iterator_cf(&family, rust_rocksdb::IteratorMode::Start)
+        {
+            let (key, mut encoded) = row?;
+            encoded.reverse();
+            evidence.observe(&key, &encoded)?;
+            writes.put_cf(&family, key, encoded);
+        }
+        let binding = replace_fixture_family_evidence(&root, evidence.finish())?;
+        assert_ne!(binding, read_construction_manifest_binding(&expected)?);
+        ready.construction_manifest_sha256 = binding.sha256;
+        writes.put(
+            STORE_CONTROL_KEY,
+            encode_ready_store_control_with_revisions(
+                &stored.build_plan,
+                stored.cursor_auth_key,
+                &ready,
+                stored.revisions(),
+            )?,
+        );
+        source.db.write(&writes)?;
+        drop(family);
+        drop(source);
+        migrate_and_compare(&runner, &expected)
+    }
+
+    #[test]
+    fn golden_format_canonical_noop_migrates_v1() -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("source");
+        let expected = temp.path().join("expected");
+        formats::restore_v1_checkpoint("canonical", &root)?;
+        formats::restore_v1_checkpoint("canonical", &expected)?;
+        let runner = test_runner(&root, Network::ZcashRegtest, false);
+        let step = runner.steps[0];
+        let before = runner.run(RocksDbMigration::Status)?;
+        assert_eq!(before.schema_version, Some(step.from()));
+        write_expected_header(&expected, step)?;
+
+        let status = runner.run(RocksDbMigration::Apply)?;
+        assert_eq!(status.schema_version, Some(step.to()));
+        let migrated = RocksDbCanonicalStore::active_path(&root)?;
+        assert_ne!(migrated, root);
+        assert_eq!(
+            runner.verify(&migrated, step.to(), None)?,
+            runner.verify(&expected, step.to(), None)?,
+            "canonical: no-op migration changed the sequence"
+        );
+        assert_eq!(
+            formats::family_digests(&migrated)?,
+            formats::family_digests(&expected)?,
+            "canonical: no-op migration changed rows beyond the header"
+        );
+        Ok(())
+    }
+
+    fn write_expected_header(path: &Path, step: &dyn Step) -> eyre::Result<()> {
+        let expected = open_existing_primary(path, RocksDbResourceBudget::for_local_tests())?;
+        let mut stored = header(&expected.db)?;
+        assert_eq!(stored.schema_version, step.from());
+        stored.schema_version = step.to();
+        let mut writes = WriteBatch::default();
+        stored.initialize(&mut writes);
+        expected.db.write(&writes)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ pub mod canonical_writer_fixture;
 pub mod chain_fixture;
 pub mod client_address_privacy;
 pub mod commitment_tree_fixtures;
+pub mod formats;
 pub mod grpc_web;
 pub mod http2_frame_tap;
 pub mod ingest_control_fixture;

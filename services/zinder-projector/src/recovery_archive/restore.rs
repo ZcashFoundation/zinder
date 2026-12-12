@@ -169,23 +169,24 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use zinder_core::{
-        BlockHeight, MempoolEvictionReason, TransactionId, TransparentOutPoint,
-        TransparentUnspentOutput, UnixTimestampMillis,
+        BlockHeight, MempoolEvictionReason, TransactionId, TransparentInputKind,
+        UnixTimestampMillis,
     };
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::{
-        CanonicalEventHistoryRequest, ChainEventEnvelope, ChainEventHistoryRequest,
-        ChainEventStreamFamily, MempoolEvent, MempoolEventEnvelope, MempoolEventHistoryRequest,
-        ProjectionBuildLease, ProjectionBuildLeaseId, RocksDbCanonicalSecondary,
-        RocksDbResourceBudget,
+        CANONICAL_STORE_SCHEMA_VERSION, CanonicalEventHistoryRequest, ChainEventEnvelope,
+        ChainEventHistoryRequest, ChainEventStreamFamily, MempoolEvent, MempoolEventEnvelope,
+        MempoolEventHistoryRequest, ProjectionBuildLease, ProjectionBuildLeaseId,
+        RocksDbCanonicalSecondary, RocksDbResourceBudget,
     };
     use zinder_testkit::{
-        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, TransparentTestKey,
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, formats,
         sample_regtest_upgrade_activations,
     };
+    use zinder_wallet_projection::WALLET_PROJECTION_SCHEMA_VERSION;
     use zinder_wallet_rocksdb::{
-        RocksDbWalletBuildOptions, RocksDbWalletError, RocksDbWalletStore,
-        build_wallet_from_canonical,
+        RocksDbWalletBuildOptions, RocksDbWalletError, RocksDbWalletFollowingStore,
+        RocksDbWalletSecondary, RocksDbWalletStore, build_wallet_from_canonical,
     };
 
     use super::*;
@@ -228,24 +229,160 @@ mod tests {
     }
 
     fn capture_fixture(root: &Path) -> eyre::Result<(PathBuf, [u8; 32])> {
-        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
-        let credit_block = chain
-            .block_at(BlockHeight::new(2))
-            .ok_or_else(|| eyre::eyre!("missing credit block"))?;
-        let script = TransparentTestKey::from_seed(&[42; 32])?.address_script_bytes();
-        let credit = TransparentUnspentOutput::new(
-            script,
-            TransparentOutPoint::new(TransactionId::from_bytes([1; 32]), 0),
-            10,
-            credit_block.height,
-            credit_block.hash,
-        );
-        let chain = chain.with_address_output_index(credit);
-        let mut writer = CanonicalWriterFixture::publish(
-            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(1)),
-            &sample_regtest_upgrade_activations(),
-        )?;
+        let mut writer = formats::regtest_writer()?;
         capture_checkpoints(root, &mut writer.take_canonical_primary()?)
+    }
+
+    fn verify_post_quantum_rows(root: &Path, checkpoint: &Path) -> eyre::Result<()> {
+        let reader = RocksDbWalletSecondary::open_ready(
+            checkpoint,
+            root.join("wallet-secondary"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let spent = reader
+            .find_spent_output(formats::POST_QUANTUM_CREDIT)?
+            .ok_or_else(|| eyre::eyre!("wallet: missing post-quantum spend"))?;
+        assert_eq!(spent.input_kind, TransparentInputKind::PostQuantum);
+        assert_eq!(spent.input_index, 0);
+        assert_eq!(
+            spent.spent_at.transaction_id,
+            formats::POST_QUANTUM_CHANGE.transaction_id
+        );
+        let change = reader
+            .find_unspent_output(formats::POST_QUANTUM_CHANGE)?
+            .ok_or_else(|| eyre::eyre!("wallet: missing post-quantum change"))?;
+        assert_eq!(change.lock, formats::POST_QUANTUM_LOCK);
+        Ok(())
+    }
+
+    #[test]
+    fn golden_format_wallet_state_bundle_and_recovery_archive() -> eyre::Result<()> {
+        use crate::recovery_archive::RECOVERY_ARCHIVE_FORMAT_VERSION;
+
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let mut writer = formats::regtest_writer()?;
+        let mut owner = writer.take_canonical_primary()?;
+        let (fresh, _) = capture_checkpoints(root, &mut owner)?;
+        let staging = root.join("golden");
+        fs::create_dir(&staging)?;
+        let paths = prepare_state_bundle_capture(&staging, "backup")?;
+        let rebuilt = fresh.join("backup");
+        formats::checkpoint(
+            "canonical",
+            CANONICAL_STORE_SCHEMA_VERSION,
+            &rebuilt.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
+            paths.canonical_checkpoint(),
+        )?;
+        let fresh_wallet = rebuilt.join(WALLET_CHECKPOINT_DIRECTORY_NAME);
+        formats::checkpoint(
+            "wallet",
+            WALLET_PROJECTION_SCHEMA_VERSION,
+            &fresh_wallet,
+            paths.wallet_checkpoint(),
+        )?;
+        let rows = formats::family_digests(&fresh_wallet)?;
+        assert_eq!(
+            formats::family_digests(paths.wallet_checkpoint())?,
+            rows,
+            "wallet: current checkpoint differs from rebuilt projection"
+        );
+        verify_post_quantum_rows(root, paths.wallet_checkpoint())?;
+        formats::vector(
+            "wallet",
+            WALLET_PROJECTION_SCHEMA_VERSION,
+            "wallet.json",
+            &serde_json::to_vec_pretty(&rows)?,
+        )?;
+
+        let budget = RecoveryValidationBudget::default();
+        let canonical = RocksDbCanonicalStore::cold_admit_recovery_checkpoint(
+            paths.canonical_checkpoint(),
+            network,
+            owner.raw_blob_retention(),
+            owner.reorg_policy(),
+        )?;
+        let wallet = RocksDbWalletFollowingStore::cold_admit_recovery_checkpoint(
+            paths.wallet_checkpoint(),
+            network,
+            budget.wallet_admission(root),
+        )?;
+        let manifest = StateBundleManifest::from_checkpoints("backup", &canonical, &wallet)?;
+        crate::state_bundle::publish_manifest_last(&paths, &manifest)?;
+        let archive = root.join("backup");
+        let digest = export_private_backup(
+            &staging,
+            &archive,
+            network,
+            &Sha256::digest(fs::read(paths.manifest())?).into(),
+            budget.into(),
+        )?;
+        verify_private_backup(&archive, network, &digest, budget)?;
+
+        // Store upgrades change database IDs and payload hashes independently of the codecs.
+        let vectors =
+            if CANONICAL_STORE_SCHEMA_VERSION == 1 && WALLET_PROJECTION_SCHEMA_VERSION == 1 {
+                archive
+            } else {
+                encode_manifest_vectors_from_frozen_payload(root)?
+            };
+        formats::vector(
+            "state-bundle",
+            manifest.format_version(),
+            STATE_BUNDLE_MANIFEST_FILE_NAME,
+            &fs::read(vectors.join(STATE_BUNDLE_MANIFEST_FILE_NAME))?,
+        )?;
+        formats::vector(
+            "recovery-archive",
+            RECOVERY_ARCHIVE_FORMAT_VERSION,
+            RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+            &fs::read(vectors.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME))?,
+        )?;
+        Ok(())
+    }
+
+    fn encode_manifest_vectors_from_frozen_payload(root: &Path) -> eyre::Result<PathBuf> {
+        let paths = prepare_state_bundle_capture(root, "reference")?;
+        formats::restore_v1_checkpoint("canonical", paths.canonical_checkpoint())?;
+        formats::restore_v1_checkpoint("wallet", paths.wallet_checkpoint())?;
+        let bundle =
+            serde_json::from_slice(&formats::read_fixture(1, STATE_BUNDLE_MANIFEST_FILE_NAME)?)?;
+        crate::state_bundle::publish_manifest_last(&paths, &bundle)?;
+        let (bundle, digest) =
+            StateBundleManifest::read_with_sha256(paths.root(), Network::ZcashRegtest)?;
+        let outer = RecoveryArchiveManifest::from_state_bundle(
+            &bundle,
+            hex::encode(digest),
+            collect_payload_files(paths.root(), PayloadLayout::OwnerCapture)?,
+        )?;
+        crate::recovery_archive::publish_manifest_last(paths.root(), &outer)?;
+        Ok(paths.root().to_path_buf())
+    }
+
+    #[test]
+    fn golden_format_frozen_wallet_requires_rebuild_after_schema_change() -> eyre::Result<()> {
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let wallet = root.join("wallet");
+        formats::restore_v1_checkpoint("wallet", &wallet)?;
+        let admission = RocksDbWalletFollowingStore::cold_admit_recovery_checkpoint(
+            &wallet,
+            Network::ZcashRegtest,
+            RecoveryValidationBudget::default().wallet_admission(root),
+        );
+        if WALLET_PROJECTION_SCHEMA_VERSION == 1 {
+            admission?;
+        } else {
+            assert!(matches!(
+                admission,
+                Err(RocksDbWalletError::Header(
+                    zinder_store::StoreAdmissionError::RebuildRequired
+                ))
+            ));
+        }
+        Ok(())
     }
 
     #[test]
@@ -796,7 +933,7 @@ mod tests {
                 .is_err()
         );
         assert!(!archive.exists());
-        fs::remove_dir_all(canonical.join("segments"))?;
+        fs::remove_dir(&staging_dir)?;
 
         let wallet_sub = staged_backup
             .join(WALLET_CHECKPOINT_DIRECTORY_NAME)
