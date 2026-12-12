@@ -952,13 +952,13 @@ native_wallet_grpc() {
     "$method"
 }
 
-canonical_control_grpc() {
+writer_status_grpc() {
   grpcurl -plaintext \
     -import-path "${ROOT_DIR}/crates/zinder-proto/proto" \
     -proto zinder/v1/ingest/ingest.proto \
     -d '{}' \
     "$INGEST_CONTROL_ADDR" \
-    zinder.v1.ingest.CanonicalControl/WriterStatus
+    zinder.v1.ingest.IngestControl/WriterStatus
 }
 
 require_json_rpc_result() {
@@ -1073,7 +1073,7 @@ run_controlled_projector_lag() {
     die "ZINDER_OBSERVABILITY_CERTIFICATION_LAG_BLOCKS must exceed the compat replica-lag threshold"
   fi
 
-  canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-before-projector-lag.json"
+  writer_status_grpc >"${EVIDENCE_DIR}/grpc/writer-status-before-projector-lag.json"
   capture_readiness_sample before-projector-lag
   kill -STOP -- "-${projector_pid}" >/dev/null 2>&1 || kill -STOP "$projector_pid" || \
     die "could not suspend zinder-projector (${projector_pid})"
@@ -1099,7 +1099,7 @@ run_controlled_projector_lag() {
     tail -n 80 "$unavailable_output" >&2 || true
     die "CompactTxStreamer lag rejection did not return gRPC Unavailable"
   }
-  canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-during-projector-lag.json"
+  writer_status_grpc >"${EVIDENCE_DIR}/grpc/writer-status-during-projector-lag.json"
   jq -e \
     --slurpfile before "${EVIDENCE_DIR}/grpc/writer-status-before-projector-lag.json" \
     --argjson height "$TARGET_TIP_HEIGHT" \
@@ -1115,7 +1115,7 @@ run_controlled_projector_lag() {
   resume_suspended_projector
   wait_compat_tip "$TARGET_TIP_HEIGHT" 300
   wait_complete_readiness projector-lag-recovered 300
-  canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-after-projector-lag.json"
+  writer_status_grpc >"${EVIDENCE_DIR}/grpc/writer-status-after-projector-lag.json"
   jq -e \
     --slurpfile during "${EVIDENCE_DIR}/grpc/writer-status-during-projector-lag.json" \
     '(.fence.chainEpochId | tonumber) >= ($during[0].fence.chainEpochId | tonumber) and
@@ -1129,7 +1129,7 @@ run_restart_certification() {
   local service
   for service in zinder-compat-lightwalletd zinder-query zinder-projector zinder-ingest; do
     restart_service "$service"
-    canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-after-restart-${service}.json"
+    writer_status_grpc >"${EVIDENCE_DIR}/grpc/writer-status-after-restart-${service}.json"
     native_wallet_grpc '{}' zinder.v1.wallet.WalletQuery/ServerInfo \
       >"${EVIDENCE_DIR}/grpc/native-server-info-after-restart-${service}.json"
     lightwalletd_grpc '{}' cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo \
@@ -1146,7 +1146,7 @@ run_one_block_reorg_certification() {
     --arg hash "$invalidated_hash" \
     '{height: $height, hash: $hash}' \
     >"${EVIDENCE_DIR}/node/reorg-invalidated-block.json"
-  canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-before-reorg.json"
+  writer_status_grpc >"${EVIDENCE_DIR}/grpc/writer-status-before-reorg.json"
   lightwalletd_grpc "{\"height\":${pre_reorg_tip}}" cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock \
     >"${EVIDENCE_DIR}/grpc/compact-block-before-reorg.json"
   jq -e --argjson height "$pre_reorg_tip" \
@@ -1178,7 +1178,7 @@ run_one_block_reorg_certification() {
 
   wait_compat_tip "$TARGET_TIP_HEIGHT" 300
   wait_complete_readiness one-block-reorg-recovered 300
-  canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-after-reorg.json"
+  writer_status_grpc >"${EVIDENCE_DIR}/grpc/writer-status-after-reorg.json"
   lightwalletd_grpc "{\"height\":${pre_reorg_tip}}" cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock \
     >"${EVIDENCE_DIR}/grpc/compact-block-after-reorg.json"
   jq -e \
@@ -1423,7 +1423,7 @@ archive_runtime_evidence() {
     metrics_url="http://$(local_url_addr "$(service_ops_addr "$service")")/metrics"
     curl -fsS "$metrics_url" >"${EVIDENCE_DIR}/metrics/${service}.prom"
   done
-  canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-final.json"
+  writer_status_grpc >"${EVIDENCE_DIR}/grpc/writer-status-final.json"
   native_wallet_grpc '{}' zinder.v1.wallet.WalletQuery/ServerInfo \
     >"${EVIDENCE_DIR}/grpc/native-server-info-final.json"
   lightwalletd_grpc '{}' cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo \

@@ -23,10 +23,11 @@ use zinder_core::{
 use zinder_proto::capabilities::{
     INGEST_CONTROL_MEMPOOL_EVENTS_V1, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1,
     INGEST_CONTROL_MEMPOOL_TRANSACTION_V1, INGEST_CONTROL_SERVER_INFO_V1,
-    INGEST_CONTROL_WRITER_STATUS_V1, WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_CHAIN_V1,
-    WALLET_EVENTS_MEMPOOL_V1, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_TRANSACTION_BY_ID_V1,
-    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_SNAPSHOT_MEMPOOL_V1,
+    INGEST_CONTROL_WRITER_STATUS_V1, WALLET_BROADCAST_TRANSACTION_V1, WALLET_CHAIN_EVENTS_V1,
+    WALLET_MEMPOOL_EVENTS_V1, WALLET_MEMPOOL_SNAPSHOT_V1, WALLET_READ_FULL_BLOCK_AT_V1,
+    WALLET_READ_TRANSACTION_BY_ID_V1, WALLET_READ_TRANSACTION_BYTES_V1,
 };
+use zinder_proto::v1::chain;
 use zinder_proto::v1::{
     ingest::{
         self, MempoolTransactionRequest, WriterPhase, WriterStatusRequest, WriterStatusResponse,
@@ -90,7 +91,7 @@ async fn native_mempool_snapshot_forwards_typed_stale_status_unchanged() -> eyre
         &adapter,
         Request::new(wallet::MempoolSnapshotRequest {
             max_entries: 1,
-            from_cursor: Vec::new(),
+            page_cursor: Vec::new(),
         }),
     )
     .await
@@ -131,7 +132,7 @@ async fn native_mempool_snapshot_forwards_a_writer_hydration_refusal_unchanged()
         &adapter,
         Request::new(wallet::MempoolSnapshotRequest {
             max_entries: 1,
-            from_cursor: Vec::new(),
+            page_cursor: Vec::new(),
         }),
     )
     .await
@@ -171,7 +172,7 @@ async fn mempool_calls_fail_with_upstream_unreachable_once_ingest_control_stops(
         assert_eq!(error_info.domain, zinder_proto::ZINDER_ERROR_DOMAIN);
         assert_eq!(
             error_info.reason,
-            ops::ErrorReason::UpstreamUnreachable.as_str_name(),
+            ops::ErrorReason::FederatedEndpointUnreachable.as_str_name(),
             "{operation}: {status:?}"
         );
         Ok(())
@@ -181,7 +182,7 @@ async fn mempool_calls_fail_with_upstream_unreachable_once_ingest_control_stops(
         &adapter,
         Request::new(wallet::MempoolSnapshotRequest {
             max_entries: 1,
-            from_cursor: Vec::new(),
+            page_cursor: Vec::new(),
         }),
     )
     .await
@@ -421,7 +422,7 @@ async fn native_grpc_service_returns_wallet_reads_from_stored_artifacts() -> eyr
     );
     assert_eq!(grpc_responses.latest_tree_state_checkpoint.height, 1);
     assert_eq!(
-        grpc_responses.latest_tree_state_checkpoint.payload_bytes,
+        grpc_responses.latest_tree_state_checkpoint.tree_state_json,
         br#"{"sapling":{"commitments":{"finalState":"000000"}}}"#
     );
     assert!(
@@ -1406,9 +1407,9 @@ async fn native_grpc_service_resolves_a_visible_tip_pin_and_refuses_another_chai
 -> eyre::Result<()> {
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
     let current = visible_chain_epoch(&grpc_adapter).await?;
-    let pinned_tip = |hash| wallet::BlockTip {
+    let pinned_tip = |hash| chain::BlockId {
         height: current.visible_tip_height.value(),
-        hash,
+        block_hash: hash,
     };
     let current_tip = pinned_tip(encode_rpc_block_hash_hex(current.visible_tip_hash));
 
@@ -1594,7 +1595,7 @@ async fn assert_native_retention_case(
         has_capability(&server_info, WALLET_READ_TRANSACTION_BY_ID_V1),
         "{raw_blob_retention} retention must admit typed canonical and live transaction lookup"
     );
-    for live_capability in [WALLET_SNAPSHOT_MEMPOOL_V1, WALLET_EVENTS_MEMPOOL_V1] {
+    for live_capability in [WALLET_MEMPOOL_SNAPSHOT_V1, WALLET_MEMPOOL_EVENTS_V1] {
         assert!(
             has_capability(&server_info, live_capability),
             "{raw_blob_retention} retention omitted admitted live capability {live_capability}"
@@ -1623,7 +1624,7 @@ async fn assert_native_retention_case(
         &grpc_adapter,
         Request::new(wallet::MempoolSnapshotRequest {
             max_entries: 1,
-            from_cursor: Vec::new(),
+            page_cursor: Vec::new(),
         }),
     )
     .await?
@@ -1684,7 +1685,7 @@ async fn assert_native_retention_case(
         mined_location.block_hash,
         encode_rpc_block_hash_hex(block.hash)
     );
-    assert_eq!(mined_location.tx_index_in_block, 0);
+    assert_eq!(mined_location.transaction_index, 0);
     let chain_context = mined
         .chain_context
         .as_ref()
@@ -1694,7 +1695,7 @@ async fn assert_native_retention_case(
         activations.consensus_branch_id_at(block.height).value()
     );
     assert_eq!(
-        chain_context.block_time,
+        chain_context.block_time_unix_seconds,
         i64::from(block.block_time_seconds)
     );
     assert_eq!(chain_context.confirmations, 1);
@@ -1787,10 +1788,10 @@ async fn assert_native_retention_case(
         assert_eq!(full_block.height, block.height.value());
         assert_eq!(full_block.block_hash, encode_rpc_block_hash_hex(block.hash));
         assert_eq!(
-            full_block.parent_block_hash,
+            full_block.previous_block_hash,
             encode_rpc_block_hash_hex(Network::ZcashRegtest.genesis_hash())
         );
-        assert_eq!(full_block.payload_bytes, block.raw_block_bytes);
+        assert_eq!(full_block.raw_block_bytes, block.raw_block_bytes);
     } else {
         let status = full_block_outcome.err().ok_or_else(|| {
             eyre!("{raw_blob_retention} retention served an unretained full block")
@@ -1914,7 +1915,7 @@ async fn stalled_native_mempool_event_stream_establishment_is_bounded() -> eyre:
         .ok_or_else(|| eyre!("establishment timeout omitted ErrorInfo"))?;
     assert_eq!(
         error_info.reason,
-        ops::ErrorReason::UpstreamUnreachable.as_str_name()
+        ops::ErrorReason::FederatedEndpointUnreachable.as_str_name()
     );
 
     cancel.cancel();
@@ -1936,7 +1937,7 @@ async fn native_grpc_service_uses_query_owned_capabilities() -> eyre::Result<()>
     .info
     .ok_or_else(|| eyre!("missing read-only info"))?;
 
-    assert!(has_capability(&read_only_info, WALLET_EVENTS_CHAIN_V1));
+    assert!(has_capability(&read_only_info, WALLET_CHAIN_EVENTS_V1));
     assert!(!has_capability(
         &read_only_info,
         WALLET_BROADCAST_TRANSACTION_V1
@@ -2033,9 +2034,9 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
     let address = wallet::AddressLookup {
         selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x51; 32])),
     };
-    let status = WalletQueryService::transparent_address_balances(
+    let status = WalletQueryService::transparent_address_balance(
         &adapter,
-        Request::new(wallet::TransparentAddressBalancesRequest {
+        Request::new(wallet::TransparentAddressBalanceRequest {
             addresses: vec![address.clone()],
             at_epoch_id: Some(u64::MAX),
             at_visible_tip: None,
@@ -2052,9 +2053,9 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
         vec![address; zinder_core::MAX_TRANSPARENT_ADDRESSES_PER_BATCH + 1],
     ] {
         let count = addresses.len();
-        let status = WalletQueryService::transparent_address_balances(
+        let status = WalletQueryService::transparent_address_balance(
             &adapter,
-            Request::new(wallet::TransparentAddressBalancesRequest {
+            Request::new(wallet::TransparentAddressBalanceRequest {
                 addresses,
                 at_epoch_id: None,
                 at_visible_tip: None,
@@ -2071,7 +2072,7 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
 
 struct WalletGrpcResponses {
     visible_tip_block: wallet::VisibleTipBlockResponse,
-    compact_block_range_header: wallet::ChainView,
+    compact_block_range_header: chain::ChainView,
     compact_block_range: Vec<wallet::CompactBlock>,
     latest_tree_state_checkpoint: wallet::TreeStateResponse,
     subtree_roots: wallet::SubtreeRootsResponse,
@@ -2177,25 +2178,25 @@ fn assert_wallet_grpc_response_epochs(responses: &WalletGrpcResponses, chain_epo
 }
 
 trait HasChainEpoch {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch>;
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch>;
 }
 
 impl HasChainEpoch for wallet::VisibleTipBlockResponse {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch> {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_view
             .as_ref()
             .and_then(|chain_view| chain_view.chain_epoch.as_ref())
     }
 }
 
-impl HasChainEpoch for wallet::ChainView {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch> {
+impl HasChainEpoch for chain::ChainView {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_epoch.as_ref()
     }
 }
 
 impl HasChainEpoch for wallet::TreeStateResponse {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch> {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_view
             .as_ref()
             .and_then(|chain_view| chain_view.chain_epoch.as_ref())
@@ -2203,7 +2204,7 @@ impl HasChainEpoch for wallet::TreeStateResponse {
 }
 
 impl HasChainEpoch for wallet::SubtreeRootsResponse {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch> {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_view
             .as_ref()
             .and_then(|chain_view| chain_view.chain_epoch.as_ref())
@@ -2352,25 +2353,24 @@ impl IngestControl for StaticIngestControl {
         _request: Request<WriterStatusRequest>,
     ) -> Result<Response<WriterStatusResponse>, Status> {
         Ok(Response::new(WriterStatusResponse {
-            chain_view: Some(wallet::ChainView {
-                chain_epoch: Some(wallet::ChainEpoch {
+            chain_view: Some(chain::ChainView {
+                chain_epoch: Some(chain::ChainEpoch {
                     chain_epoch_id: 11,
                     network_name: "zcash-regtest".to_owned(),
                     artifact_schema_version: 1,
-                    created_at_millis: 123,
-                    visible_tip: Some(wallet::BlockTip {
+                    created_at_unix_millis: 123,
+                    visible_tip: Some(chain::BlockId {
                         height: 5,
-                        hash: "05".repeat(32),
+                        block_hash: "05".repeat(32),
                     }),
-                    settled_tip: Some(wallet::BlockTip {
+                    settled_tip: Some(chain::BlockId {
                         height: 4,
-                        hash: "04".repeat(32),
+                        block_hash: "04".repeat(32),
                     }),
                     sapling_commitment_tree_size: 0,
                     orchard_commitment_tree_size: 0,
                     ironwood_commitment_tree_size: 0,
                 }),
-                indexed_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
             }),
@@ -2379,6 +2379,7 @@ impl IngestControl for StaticIngestControl {
             gap_blocks: Some(0),
             upstream_not_ready: None,
             reorg_window_exceeded: None,
+            ..Default::default()
         }))
     }
 
@@ -2401,16 +2402,15 @@ impl IngestControl for StaticIngestControl {
         let chain_epoch = test_chain_epoch();
         Ok(Response::new(wallet::MempoolSnapshotResponse {
             source_tip: chain_epoch.visible_tip.clone(),
-            chain_view: Some(wallet::ChainView {
+            chain_view: Some(chain::ChainView {
                 chain_epoch: Some(chain_epoch),
-                indexed_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
             }),
             events_resume_cursor: Vec::new(),
             snapshot_age_millis: 0,
             entries: Vec::new(),
-            next_cursor: Vec::new(),
+            next_page_cursor: Vec::new(),
         }))
     }
 
@@ -2459,9 +2459,8 @@ fn in_mempool_status_response(
     raw_transaction_bytes: Vec<u8>,
 ) -> wallet::TransactionStatusResponse {
     wallet::TransactionStatusResponse {
-        chain_view: Some(wallet::ChainView {
+        chain_view: Some(chain::ChainView {
             chain_epoch: Some(test_chain_epoch()),
-            indexed_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
@@ -2490,19 +2489,19 @@ fn in_mempool_transaction_id(response: &wallet::TransactionStatusResponse) -> Op
     }
 }
 
-fn test_chain_epoch() -> wallet::ChainEpoch {
-    wallet::ChainEpoch {
+fn test_chain_epoch() -> chain::ChainEpoch {
+    chain::ChainEpoch {
         chain_epoch_id: 11,
         network_name: "zcash-regtest".to_owned(),
         artifact_schema_version: 1,
-        created_at_millis: 123,
-        visible_tip: Some(wallet::BlockTip {
+        created_at_unix_millis: 123,
+        visible_tip: Some(chain::BlockId {
             height: 5,
-            hash: "05".repeat(32),
+            block_hash: "05".repeat(32),
         }),
-        settled_tip: Some(wallet::BlockTip {
+        settled_tip: Some(chain::BlockId {
             height: 4,
-            hash: "04".repeat(32),
+            block_hash: "04".repeat(32),
         }),
         sapling_commitment_tree_size: 0,
         orchard_commitment_tree_size: 0,
@@ -2623,10 +2622,10 @@ async fn served_chain_epochs_report_the_server_info_artifact_schema_version() ->
 
     assert_eq!(
         served_epoch.artifact_schema_version,
-        server_info.schema_version
+        server_info.artifact_schema_version
     );
     assert_eq!(
-        server_info.schema_version,
+        server_info.artifact_schema_version,
         u32::from(zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION.value())
     );
     Ok(())
@@ -2664,7 +2663,7 @@ async fn mempool_snapshot_preserves_oversized_entry_error_reason_over_real_grpc(
     let status = client
         .mempool_snapshot(Request::new(wallet::MempoolSnapshotRequest {
             max_entries: 1_024,
-            from_cursor: Vec::new(),
+            page_cursor: Vec::new(),
         }))
         .await
         .err()
@@ -2725,7 +2724,7 @@ async fn native_balance_batch_deduplicates_selectors_at_a_retained_epoch() -> ey
 
     let old_epoch = slot.capture_ephemeral().chain_epoch();
     let current = client
-        .transparent_address_balances(balance_batch(None))
+        .transparent_address_balance(balance_batch(None))
         .await?
         .into_inner();
     assert_balance_batch(&current, old_epoch, 18);
@@ -2751,12 +2750,12 @@ async fn native_balance_batch_deduplicates_selectors_at_a_retained_epoch() -> ey
     let new_epoch = slot.capture_ephemeral().chain_epoch();
     assert_ne!(new_epoch.id, old_epoch.id);
     let current = client
-        .transparent_address_balances(balance_batch(None))
+        .transparent_address_balance(balance_batch(None))
         .await?
         .into_inner();
     assert_balance_batch(&current, new_epoch, 39);
     let pinned = client
-        .transparent_address_balances(balance_batch(Some(old_epoch.id)))
+        .transparent_address_balance(balance_batch(Some(old_epoch.id)))
         .await?
         .into_inner();
     assert_balance_batch(&pinned, old_epoch, 18);
@@ -2832,8 +2831,8 @@ fn balance_chain() -> eyre::Result<ChainFixture> {
     Ok(chain)
 }
 
-fn balance_batch(at_epoch_id: Option<ChainEpochId>) -> wallet::TransparentAddressBalancesRequest {
-    wallet::TransparentAddressBalancesRequest {
+fn balance_batch(at_epoch_id: Option<ChainEpochId>) -> wallet::TransparentAddressBalanceRequest {
+    wallet::TransparentAddressBalanceRequest {
         addresses: [0x52, 0x51, 0x52]
             .into_iter()
             .map(|address| wallet::AddressLookup {
@@ -2850,7 +2849,7 @@ fn balance_batch(at_epoch_id: Option<ChainEpochId>) -> wallet::TransparentAddres
 }
 
 fn assert_balance_batch(
-    balance: &wallet::TransparentAddressBalancesResponse,
+    balance: &wallet::TransparentAddressBalanceResponse,
     epoch: ChainEpoch,
     confirmed_zat: u64,
 ) {
@@ -2923,20 +2922,18 @@ async fn serve_balance_writer_status(
     store: &zinder_store::RocksDbCanonicalStore,
     cancel: CancellationToken,
 ) -> eyre::Result<(
-    tokio::sync::watch::Sender<ingest::CanonicalWriterStatusResponse>,
+    tokio::sync::watch::Sender<ingest::WriterStatusResponse>,
     String,
     GrpcServerTask,
 )> {
-    use ingest::canonical_control_server::CanonicalControlServer;
-
     let (status, current) = tokio::sync::watch::channel(balance_writer_status(store));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(
         Server::builder()
-            .add_service(CanonicalControlServer::new(BalanceWriterStatus(current)))
             .add_service(IngestControlServer::new(
-                zinder_testkit::IngestControlFixtureService::new(Network::ZcashRegtest),
+                zinder_testkit::IngestControlFixtureService::new(Network::ZcashRegtest)
+                    .with_writer_status(BalanceWriterStatus(current)),
             ))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
@@ -2948,11 +2945,11 @@ async fn serve_balance_writer_status(
 
 fn balance_writer_status(
     store: &zinder_store::RocksDbCanonicalStore,
-) -> ingest::CanonicalWriterStatusResponse {
-    use ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse};
+) -> ingest::WriterStatusResponse {
+    use ingest::{CanonicalWriterFence, WriterStatusResponse};
 
     let fence = store.event_fence();
-    CanonicalWriterStatusResponse {
+    WriterStatusResponse {
         network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
             .to_owned(),
         fence: Some(CanonicalWriterFence {
@@ -2970,61 +2967,19 @@ fn balance_writer_status(
                 schedule.revision(),
             )
         }),
-        ..CanonicalWriterStatusResponse::default()
+        ..WriterStatusResponse::default()
     }
 }
 
-struct BalanceWriterStatus(tokio::sync::watch::Receiver<ingest::CanonicalWriterStatusResponse>);
+struct BalanceWriterStatus(tokio::sync::watch::Receiver<ingest::WriterStatusResponse>);
 
 #[tonic::async_trait]
-impl ingest::canonical_control_server::CanonicalControl for BalanceWriterStatus {
+impl zinder_testkit::FixtureWriterStatus for BalanceWriterStatus {
     async fn writer_status(
         &self,
-        _: Request<ingest::CanonicalWriterStatusRequest>,
-    ) -> Result<Response<ingest::CanonicalWriterStatusResponse>, Status> {
+        _: Request<ingest::WriterStatusRequest>,
+    ) -> Result<Response<ingest::WriterStatusResponse>, Status> {
         Ok(Response::new(self.0.borrow().clone()))
-    }
-
-    async fn event_page(
-        &self,
-        _: Request<ingest::CanonicalEventPageRequest>,
-    ) -> Result<Response<ingest::CanonicalEventPageResponse>, Status> {
-        Err(Status::unimplemented("fixture only serves writer status"))
-    }
-
-    async fn create_owner_checkpoint(
-        &self,
-        _: Request<ingest::CreateCanonicalOwnerCheckpointRequest>,
-    ) -> Result<Response<ingest::CreateCanonicalOwnerCheckpointResponse>, Status> {
-        Err(Status::unimplemented("fixture only serves writer status"))
-    }
-
-    async fn readmit_owner_checkpoint(
-        &self,
-        _: Request<ingest::ReadmitCanonicalOwnerCheckpointRequest>,
-    ) -> Result<Response<ingest::CreateCanonicalOwnerCheckpointResponse>, Status> {
-        Err(Status::unimplemented("fixture only serves writer status"))
-    }
-
-    async fn acquire_projection_build_lease(
-        &self,
-        _: Request<ingest::AcquireCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<Response<ingest::CanonicalProjectionBuildLeaseResponse>, Status> {
-        Err(Status::unimplemented("fixture only serves writer status"))
-    }
-
-    async fn renew_projection_build_lease(
-        &self,
-        _: Request<ingest::RenewCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<Response<ingest::CanonicalProjectionBuildLeaseResponse>, Status> {
-        Err(Status::unimplemented("fixture only serves writer status"))
-    }
-
-    async fn release_projection_build_lease(
-        &self,
-        _: Request<ingest::ReleaseCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<Response<ingest::ReleaseCanonicalProjectionBuildLeaseResponse>, Status> {
-        Err(Status::unimplemented("fixture only serves writer status"))
     }
 }
 

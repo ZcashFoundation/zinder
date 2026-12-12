@@ -977,7 +977,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
     let pending_txid = verify_mempool_waits_for_appended_tip(&mut mp_writer, &reader).await?;
     let resume = old_snap
         .resolve_wallet_chain_event_stream_start(
-            EventStreamStartPosition::LiveTail,
+            EventStreamStartPosition::NewEventsOnly,
             ChainEventStreamFamily::Visible,
         )
         .await?;

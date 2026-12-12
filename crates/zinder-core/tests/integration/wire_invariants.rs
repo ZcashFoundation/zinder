@@ -47,7 +47,7 @@ const TXID_BLOCK_HASH_AS_BYTES_ALLOWLIST: &[&str] = &[
 /// fields (`block_hash`, `previous_block_hash`, ...) so a wire boundary that
 /// names the field one of these ways still routes through `encode_internal_*`.
 /// The chain-view tips (`visible_tip`, `settled_tip`, `indexed_tip`) carry the
-/// hash on their `BlockTip.hash` field, encoded through `encode_rpc_block_hash_hex`.
+/// hash on their `BlockId.hash` field, encoded through `encode_rpc_block_hash_hex`.
 const WIRE_HASH_FIELD_NAMES: &[&str] = &[
     "transaction_id",
     "block_hash",

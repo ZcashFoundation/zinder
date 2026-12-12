@@ -147,8 +147,8 @@ async fn full_block_range_chunk_uses_native_wallet_proto_shape() -> eyre::Result
         full_block: Some(wallet::FullBlock {
             height: response_block_blob.height.value(),
             block_hash: encode_rpc_block_hash_hex(response_block_blob.block_hash),
-            payload_bytes: response_block_blob.raw_block_bytes.clone(),
-            parent_block_hash: encode_rpc_block_hash_hex(response_block_blob.parent_hash),
+            raw_block_bytes: response_block_blob.raw_block_bytes.clone(),
+            previous_block_hash: encode_rpc_block_hash_hex(response_block_blob.parent_hash),
         }),
     };
     let decoded_chunk = wallet::FullBlocksInRangeChunk::decode(chunk.encode_to_vec().as_slice())?;
@@ -169,11 +169,11 @@ async fn full_block_range_chunk_uses_native_wallet_proto_shape() -> eyre::Result
         encode_rpc_block_hash_hex(block_blob.block_hash)
     );
     assert_eq!(
-        response_full_block.parent_block_hash,
+        response_full_block.previous_block_hash,
         encode_rpc_block_hash_hex(block_blob.parent_hash)
     );
     assert_eq!(
-        response_full_block.payload_bytes,
+        response_full_block.raw_block_bytes,
         block_blob.raw_block_bytes
     );
 

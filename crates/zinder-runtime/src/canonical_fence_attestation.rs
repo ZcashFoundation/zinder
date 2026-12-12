@@ -1,4 +1,4 @@
-//! Canonical secondary attestation against `CanonicalControl.WriterStatus`.
+//! Canonical secondary attestation against `IngestControl.WriterStatus`.
 //!
 //! Every runtime that projects or serves from a canonical `RocksDB` secondary
 //! proves that the secondary exposes exactly the fence the canonical writer
@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
 use zinder_proto::{
     v1::{
-        ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse},
+        ingest::{CanonicalWriterFence, WriterStatusResponse},
         ops::ReorgWindowExceededDetail,
     },
     wire::encode_canonical_network_upgrade_schedule,
@@ -92,7 +92,7 @@ pub fn expected_writer_fence(fence: CanonicalEventFence) -> CanonicalWriterFence
 /// field is divergence.
 #[must_use]
 pub fn classify_canonical_writer_fence(
-    status: &CanonicalWriterStatusResponse,
+    status: &WriterStatusResponse,
     network: Network,
     local: &CanonicalWriterFence,
 ) -> CanonicalFenceRelation {
@@ -137,7 +137,7 @@ pub fn compare_canonical_writer_fences(
 /// revision `schedule` carries, including when neither side has admitted one.
 #[must_use]
 pub fn writer_attests_network_upgrade_schedule(
-    status: &CanonicalWriterStatusResponse,
+    status: &WriterStatusResponse,
     schedule: Option<&CanonicalActivationSchedule>,
 ) -> bool {
     status.network_upgrade_schedule
@@ -171,13 +171,13 @@ pub trait CanonicalFenceProbe {
         &mut self,
     ) -> impl Future<Output = Result<Option<CanonicalWriterFence>, Self::Error>> + Send;
 
-    /// Reads `CanonicalControl.WriterStatus` from the canonical writer.
+    /// Reads `IngestControl.WriterStatus` from the canonical writer.
     ///
     /// The returned future is dropped unfinished when the convergence
     /// deadline or cancellation fires, so it must be cancel-safe.
     fn writer_status(
         &mut self,
-    ) -> impl Future<Output = Result<CanonicalWriterStatusResponse, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<WriterStatusResponse, Self::Error>> + Send;
 
     /// Returns whether the caught-up secondary carries the network-upgrade
     /// schedule revision `status` reports.
@@ -186,7 +186,7 @@ pub trait CanonicalFenceProbe {
     /// probe that requires the revision returns `false` until its secondary
     /// catches up to it, and the round is retried like fence lag. The default
     /// accepts any revision.
-    fn attests_writer_schedule(&self, _status: &CanonicalWriterStatusResponse) -> bool {
+    fn attests_writer_schedule(&self, _status: &WriterStatusResponse) -> bool {
         true
     }
 
@@ -199,7 +199,7 @@ pub trait CanonicalFenceProbe {
     /// reports while the candidate still trails refuses traffic at once and
     /// is remembered through a later writer-status outage. The default
     /// ignores it, so the projector keeps converging on such a writer.
-    fn observe_writer_status(&mut self, _status: &CanonicalWriterStatusResponse) {}
+    fn observe_writer_status(&mut self, _status: &WriterStatusResponse) {}
 
     /// Observes one round in which the secondary trailed the writer, `elapsed`
     /// after convergence started.
@@ -226,7 +226,7 @@ pub enum CanonicalFenceConvergence {
     ///
     /// Convergence does not interpret a halt or an unconfirmed tip in that
     /// status; a serving reader passes it to [`WriterAttestation::observe`].
-    Converged(Box<CanonicalWriterStatusResponse>),
+    Converged(Box<WriterStatusResponse>),
     /// The probe accepted a round in which the caught-up secondary trailed
     /// the writer by this lag. The writer has not attested the secondary's
     /// fence.
@@ -472,7 +472,7 @@ impl WriterAttestation {
     /// fence validation.
     pub fn observe(
         &mut self,
-        status: &CanonicalWriterStatusResponse,
+        status: &WriterStatusResponse,
         visible_height: Option<u32>,
     ) -> Option<ReadinessState> {
         let refusal = self.refusal(status, visible_height);
@@ -484,7 +484,7 @@ impl WriterAttestation {
 
     fn refusal(
         &mut self,
-        status: &CanonicalWriterStatusResponse,
+        status: &WriterStatusResponse,
         visible_height: Option<u32>,
     ) -> Option<ReadinessState> {
         if status.network_name != encode_zinder_native_chain_name(self.network) {
@@ -506,7 +506,7 @@ impl WriterAttestation {
 
     fn writer_refusal(
         &mut self,
-        status: &CanonicalWriterStatusResponse,
+        status: &WriterStatusResponse,
         visible_height: Option<u32>,
     ) -> Option<ReadinessState> {
         if let Some(halt) = status.reorg_window_exceeded {
@@ -696,10 +696,7 @@ mod tests {
     };
     use zinder_proto::{
         v1::{
-            ingest::{
-                CanonicalNetworkUpgradeSchedule, CanonicalWriterFence,
-                CanonicalWriterStatusResponse,
-            },
+            ingest::{CanonicalNetworkUpgradeSchedule, CanonicalWriterFence, WriterStatusResponse},
             ops::{ReorgWindowExceededDetail, UpgradeNotDecodableDetail},
         },
         wire::canonical_store_damaged_detail,
@@ -736,12 +733,12 @@ mod tests {
         )
     }
 
-    fn status(writer: CanonicalWriterFence) -> CanonicalWriterStatusResponse {
-        CanonicalWriterStatusResponse {
+    fn status(writer: CanonicalWriterFence) -> WriterStatusResponse {
+        WriterStatusResponse {
             network_name: encode_zinder_native_chain_name(NETWORK).to_owned(),
             fence: Some(writer),
             oldest_retained_event_sequence: 1,
-            ..CanonicalWriterStatusResponse::default()
+            ..WriterStatusResponse::default()
         }
     }
 
@@ -765,7 +762,7 @@ mod tests {
         behind_rounds: Vec<CanonicalFenceLag>,
         accepts_trailing: bool,
         /// Statuses passed to `observe_writer_status`, in order.
-        observed: Vec<CanonicalWriterStatusResponse>,
+        observed: Vec<WriterStatusResponse>,
     }
 
     impl ScriptedProbe {
@@ -796,7 +793,7 @@ mod tests {
 
         fn writer_status(
             &mut self,
-        ) -> impl Future<Output = Result<CanonicalWriterStatusResponse, ProbeFailure>> {
+        ) -> impl Future<Output = Result<WriterStatusResponse, ProbeFailure>> {
             match &mut self.commits_remaining {
                 Some(0) => {}
                 Some(remaining) => {
@@ -808,11 +805,11 @@ mod tests {
             std::future::ready(Ok(status(fence(self.writer_sequence, 7))))
         }
 
-        fn attests_writer_schedule(&self, _status: &CanonicalWriterStatusResponse) -> bool {
+        fn attests_writer_schedule(&self, _status: &WriterStatusResponse) -> bool {
             self.catch_ups > self.schedule_lag_catch_ups
         }
 
-        fn observe_writer_status(&mut self, status: &CanonicalWriterStatusResponse) {
+        fn observe_writer_status(&mut self, status: &WriterStatusResponse) {
             self.observed.push(status.clone());
         }
 
@@ -828,7 +825,7 @@ mod tests {
     /// Probe whose local fence and writer status never change.
     struct FixedProbe {
         local: Option<CanonicalWriterFence>,
-        writer: CanonicalWriterStatusResponse,
+        writer: WriterStatusResponse,
         catch_ups: u32,
     }
 
@@ -844,7 +841,7 @@ mod tests {
 
         fn writer_status(
             &mut self,
-        ) -> impl Future<Output = Result<CanonicalWriterStatusResponse, ProbeFailure>> {
+        ) -> impl Future<Output = Result<WriterStatusResponse, ProbeFailure>> {
             std::future::ready(Ok(self.writer.clone()))
         }
     }
@@ -853,7 +850,7 @@ mod tests {
     /// status it reads passes through the reader's [`WriterAttestation`].
     struct ServingProbe {
         local: CanonicalWriterFence,
-        statuses: std::collections::VecDeque<Result<CanonicalWriterStatusResponse, ProbeFailure>>,
+        statuses: std::collections::VecDeque<Result<WriterStatusResponse, ProbeFailure>>,
         attestation: WriterAttestation,
         refusals: Vec<ReadinessState>,
     }
@@ -869,11 +866,11 @@ mod tests {
 
         fn writer_status(
             &mut self,
-        ) -> impl Future<Output = Result<CanonicalWriterStatusResponse, ProbeFailure>> {
+        ) -> impl Future<Output = Result<WriterStatusResponse, ProbeFailure>> {
             std::future::ready(self.statuses.pop_front().unwrap_or(Err(ProbeFailure)))
         }
 
-        fn observe_writer_status(&mut self, status: &CanonicalWriterStatusResponse) {
+        fn observe_writer_status(&mut self, status: &WriterStatusResponse) {
             if let Some(refusal) = self.attestation.observe(status, Some(7)) {
                 self.refusals.push(refusal);
             }
@@ -892,7 +889,7 @@ mod tests {
             std::future::ready(Ok(Some(fence(5, 1))))
         }
 
-        async fn writer_status(&mut self) -> Result<CanonicalWriterStatusResponse, ProbeFailure> {
+        async fn writer_status(&mut self) -> Result<WriterStatusResponse, ProbeFailure> {
             std::future::pending().await
         }
     }
@@ -969,11 +966,11 @@ mod tests {
     #[test]
     fn missing_fence_and_wrong_network_are_divergence() {
         let local = fence(5, 1);
-        let missing = CanonicalWriterStatusResponse {
+        let missing = WriterStatusResponse {
             fence: None,
             ..status(local.clone())
         };
-        let wrong_network = CanonicalWriterStatusResponse {
+        let wrong_network = WriterStatusResponse {
             network_name: encode_zinder_native_chain_name(Network::ZcashMainnet).to_owned(),
             ..status(local.clone())
         };
@@ -1261,11 +1258,11 @@ mod tests {
     #[tokio::test]
     async fn a_status_that_names_no_fence_on_the_network_is_not_observed() {
         for writer in [
-            CanonicalWriterStatusResponse {
+            WriterStatusResponse {
                 fence: None,
                 ..damaged_store_writer_status()
             },
-            CanonicalWriterStatusResponse {
+            WriterStatusResponse {
                 network_name: encode_zinder_native_chain_name(Network::ZcashMainnet).to_owned(),
                 fence: Some(fence(5, 1)),
                 ..damaged_store_writer_status()
@@ -1300,7 +1297,7 @@ mod tests {
     /// convergence leaves it remembered.
     #[tokio::test]
     async fn damage_reported_while_the_candidate_trails_survives_a_later_outage() {
-        let ahead = |status: CanonicalWriterStatusResponse| CanonicalWriterStatusResponse {
+        let ahead = |status: WriterStatusResponse| WriterStatusResponse {
             fence: Some(fence(8, 2)),
             ..status
         };
@@ -1380,8 +1377,7 @@ mod tests {
 
             fn writer_status(
                 &mut self,
-            ) -> impl Future<Output = Result<CanonicalWriterStatusResponse, ProbeFailure>>
-            {
+            ) -> impl Future<Output = Result<WriterStatusResponse, ProbeFailure>> {
                 std::future::ready(Err(ProbeFailure))
             }
         }
@@ -1448,7 +1444,7 @@ mod tests {
     /// caller; only serving readers refuse it through `WriterAttestation`.
     #[tokio::test]
     async fn convergence_returns_a_halted_or_unconfirmed_attesting_status() {
-        let halted = CanonicalWriterStatusResponse {
+        let halted = WriterStatusResponse {
             reorg_window_exceeded: Some(ReorgWindowExceededDetail {
                 depth: 1_001,
                 configured: 1_000,
@@ -1481,7 +1477,7 @@ mod tests {
     #[test]
     fn schedule_attestation_requires_the_same_revision_on_both_sides() {
         let unadmitted = status(fence(5, 1));
-        let admitted = CanonicalWriterStatusResponse {
+        let admitted = WriterStatusResponse {
             network_upgrade_schedule: Some(CanonicalNetworkUpgradeSchedule::default()),
             ..status(fence(5, 1))
         };
@@ -1494,7 +1490,7 @@ mod tests {
     async fn incoherent_local_view_is_retried_without_reading_writer_status() {
         let mut probe = FixedProbe {
             local: None,
-            writer: CanonicalWriterStatusResponse::default(),
+            writer: WriterStatusResponse::default(),
             catch_ups: 0,
         };
         let policy = CanonicalFenceConvergencePolicy {
@@ -1517,22 +1513,22 @@ mod tests {
         assert_eq!(probe.catch_ups, 2);
     }
 
-    fn following_writer_status() -> CanonicalWriterStatusResponse {
-        CanonicalWriterStatusResponse {
+    fn following_writer_status() -> WriterStatusResponse {
+        WriterStatusResponse {
             network_name: encode_zinder_native_chain_name(NETWORK).to_owned(),
-            ..CanonicalWriterStatusResponse::default()
+            ..WriterStatusResponse::default()
         }
     }
 
-    fn unconfirmed_writer_status() -> CanonicalWriterStatusResponse {
-        CanonicalWriterStatusResponse {
+    fn unconfirmed_writer_status() -> WriterStatusResponse {
+        WriterStatusResponse {
             tip_unconfirmed: true,
             ..following_writer_status()
         }
     }
 
-    fn parked_writer_status() -> CanonicalWriterStatusResponse {
-        CanonicalWriterStatusResponse {
+    fn parked_writer_status() -> WriterStatusResponse {
+        WriterStatusResponse {
             reorg_window_exceeded: Some(ReorgWindowExceededDetail {
                 depth: 1_001,
                 configured: 1_000,
@@ -1543,8 +1539,8 @@ mod tests {
         }
     }
 
-    fn damaged_store_writer_status() -> CanonicalWriterStatusResponse {
-        CanonicalWriterStatusResponse {
+    fn damaged_store_writer_status() -> WriterStatusResponse {
+        WriterStatusResponse {
             canonical_store_damaged: Some(canonical_store_damaged_detail(
                 Some(BlockHeight::new(42)),
                 Some(ShieldedProtocol::Orchard),
@@ -1605,7 +1601,7 @@ mod tests {
             consensus_branch_id: 0xFFFF_FFF0,
             transaction_version: Some(7),
         };
-        let held = CanonicalWriterStatusResponse {
+        let held = WriterStatusResponse {
             upgrade_not_decodable: Some(park),
             ..following_writer_status()
         };
@@ -1614,7 +1610,7 @@ mod tests {
         assert_eq!(runtime.upgrade_not_decodable(), Some(park));
         assert!(runtime.report().is_ready);
 
-        let other_network = CanonicalWriterStatusResponse {
+        let other_network = WriterStatusResponse {
             network_name: encode_zinder_native_chain_name(Network::ZcashTestnet).to_owned(),
             ..following_writer_status()
         };
@@ -1644,7 +1640,7 @@ mod tests {
             consensus_branch_id: 0xFFFF_FFF0,
             transaction_version: None,
         };
-        let held_and_unconfirmed = CanonicalWriterStatusResponse {
+        let held_and_unconfirmed = WriterStatusResponse {
             upgrade_not_decodable: Some(park),
             ..unconfirmed_writer_status()
         };
@@ -1671,7 +1667,7 @@ mod tests {
         admission.publish_admission(ReadinessState::ready(Some(7)));
         let mut attestation = WriterAttestation::new(NETWORK, Duration::from_mins(1))
             .publishing_upgrade_park_to(admission);
-        let held = CanonicalWriterStatusResponse {
+        let held = WriterStatusResponse {
             upgrade_not_decodable: Some(UpgradeNotDecodableDetail {
                 height: 8,
                 consensus_branch_id: 0xFFFF_FFF0,
@@ -1699,7 +1695,7 @@ mod tests {
     #[test]
     fn a_reorg_halt_outranks_store_damage_in_the_same_status() {
         let mut attestation = WriterAttestation::new(NETWORK, Duration::from_mins(1));
-        let both = CanonicalWriterStatusResponse {
+        let both = WriterStatusResponse {
             canonical_store_damaged: damaged_store_writer_status().canonical_store_damaged,
             ..parked_writer_status()
         };
@@ -2013,7 +2009,7 @@ mod tests {
                 .observe(&parked_writer_status(), Some(7))
                 .is_some()
         );
-        let other_network = CanonicalWriterStatusResponse {
+        let other_network = WriterStatusResponse {
             network_name: encode_zinder_native_chain_name(Network::ZcashTestnet).to_owned(),
             ..parked_writer_status()
         };

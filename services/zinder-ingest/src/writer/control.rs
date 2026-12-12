@@ -27,10 +27,10 @@ use zinder_proto::v1::ingest::{
     CanonicalEventPageResponse, CanonicalOwnerCheckpointBuildPlanEvidence,
     CanonicalOwnerCheckpointReadyEvidence, CanonicalProjectionBuildLease,
     CanonicalProjectionBuildLeaseResponse, CanonicalRetainedEvent, CanonicalRetainedEventKind,
-    CanonicalWriterFence, CanonicalWriterStatusRequest, CanonicalWriterStatusResponse,
-    CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
-    ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
-    ReleaseCanonicalProjectionBuildLeaseResponse, RenewCanonicalProjectionBuildLeaseRequest,
+    CanonicalWriterFence, CreateCanonicalOwnerCheckpointRequest,
+    CreateCanonicalOwnerCheckpointResponse, ReadmitCanonicalOwnerCheckpointRequest,
+    ReleaseCanonicalProjectionBuildLeaseRequest, ReleaseCanonicalProjectionBuildLeaseResponse,
+    RenewCanonicalProjectionBuildLeaseRequest, WriterStatusResponse,
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
 };
 use zinder_proto::v1::ops;
@@ -360,14 +360,27 @@ struct CanonicalPhysicalCheckpoint {
 /// Sender side of the canonical writer command channel.
 #[derive(Clone)]
 pub struct CanonicalControlHandle {
+    store_damage: CanonicalStoreDamageSignal,
     sender: mpsc::Sender<CanonicalControlCommand>,
 }
 
 impl CanonicalControlHandle {
+    pub(crate) fn with_store_damage(mut self, damage: CanonicalStoreDamageSignal) -> Self {
+        self.store_damage = damage;
+        self
+    }
+
     /// Enqueues a status read against the follower's current primary handle.
-    pub async fn writer_status(&self) -> Result<CanonicalWriterStatusResponse, Status> {
-        self.request(|reply| CanonicalControlCommand::WriterStatus { reply })
-            .await
+    pub async fn writer_status(&self) -> Result<WriterStatusResponse, Status> {
+        let mut status = self
+            .request(|reply| CanonicalControlCommand::WriterStatus { reply })
+            .await?;
+        // Damage reported before the owner answered must be visible to readers.
+        status.canonical_store_damaged = self
+            .store_damage
+            .current()
+            .map(CanonicalStoreDamage::detail);
+        Ok(status)
     }
 
     /// Reads the exact current epoch from the follower-owned primary.
@@ -597,7 +610,13 @@ pub fn canonical_control_channel() -> (
     mpsc::Receiver<CanonicalControlCommand>,
 ) {
     let (sender, receiver) = mpsc::channel(CANONICAL_CONTROL_COMMAND_CAPACITY);
-    (CanonicalControlHandle { sender }, receiver)
+    (
+        CanonicalControlHandle {
+            sender,
+            store_damage: CanonicalStoreDamageSignal::default(),
+        },
+        receiver,
+    )
 }
 
 /// One request for the follower-owned canonical primary.
@@ -609,7 +628,7 @@ pub enum CanonicalControlCommand {
     /// Return the current authenticated writer fence and retained floor.
     WriterStatus {
         /// One-shot response delivered by the primary-owning follower.
-        reply: oneshot::Sender<Result<CanonicalWriterStatusResponse, Status>>,
+        reply: oneshot::Sender<Result<WriterStatusResponse, Status>>,
     },
     /// Read the exact current epoch without exposing the primary handle.
     ChainEpoch {
@@ -1082,29 +1101,22 @@ pub struct CanonicalControlGrpcAdapter {
     handle: CanonicalControlHandle,
     checkpoint_staging_root: CanonicalCheckpointStagingRoot,
     checkpoint_admission_resource_budget: RocksDbResourceBudget,
-    store_damage: CanonicalStoreDamageSignal,
     bearer_token: Option<BearerToken>,
     checkpoint_bearer_token: Option<BearerToken>,
 }
 
 impl CanonicalControlGrpcAdapter {
     /// Creates an adapter that never opens or owns canonical storage.
-    ///
-    /// Every `WriterStatus` answer carries the damage `store_damage` reports
-    /// in `canonical_store_damaged`, so the store's readers refuse traffic
-    /// on the next status they read instead of attesting their copies of it.
     #[must_use]
     pub fn new(
         handle: CanonicalControlHandle,
         checkpoint_staging_root: CanonicalCheckpointStagingRoot,
         checkpoint_admission_resource_budget: RocksDbResourceBudget,
-        store_damage: CanonicalStoreDamageSignal,
     ) -> Self {
         Self {
             handle,
             checkpoint_staging_root,
             checkpoint_admission_resource_budget,
-            store_damage,
             bearer_token: None,
             checkpoint_bearer_token: None,
         }
@@ -1170,22 +1182,6 @@ impl CanonicalControlGrpcAdapter {
 
 #[tonic::async_trait]
 impl CanonicalControl for CanonicalControlGrpcAdapter {
-    async fn writer_status(
-        &self,
-        request: Request<CanonicalWriterStatusRequest>,
-    ) -> Result<Response<CanonicalWriterStatusResponse>, Status> {
-        let mut status = CanonicalReadDeadline::from_request(&request)
-            .wait(self.handle.writer_status())
-            .await?;
-        // Read after the writer answers, so damage reported before the answer
-        // is never left out of it.
-        status.canonical_store_damaged = self
-            .store_damage
-            .current()
-            .map(CanonicalStoreDamage::detail);
-        Ok(Response::new(status))
-    }
-
     async fn event_page(
         &self,
         request: Request<CanonicalEventPageRequest>,
@@ -1319,12 +1315,17 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
 fn writer_status_response(
     store: &RocksDbCanonicalStore,
     status_context: WriterStatusContext,
-) -> Result<CanonicalWriterStatusResponse, Status> {
+) -> Result<WriterStatusResponse, Status> {
     let retention_floor = store
         .canonical_event_retention_floor()
         .map_err(|error| map_store_error(&error))?;
-    Ok(CanonicalWriterStatusResponse {
+    Ok(WriterStatusResponse {
         network_name: encode_zinder_native_chain_name(store.network()).to_owned(),
+        chain_view: Some(zinder_store::chain_view_message(
+            store
+                .chain_epoch()
+                .map_err(|error| map_store_error(&error))?,
+        )),
         fence: Some(writer_fence_message(store)),
         oldest_retained_event_sequence: retention_floor,
         network_upgrade_schedule: store
@@ -1334,6 +1335,7 @@ fn writer_status_response(
         tip_unconfirmed: status_context.tip_confirmation == TipConfirmation::Unconfirmed,
         canonical_store_damaged: None,
         upgrade_not_decodable: status_context.upgrade_hold,
+        ..Default::default()
     })
 }
 
@@ -1707,15 +1709,15 @@ fn map_store_error(error: &CanonicalStoreError) -> Status {
             ops::ErrorReason::MempoolEventCursorExpired,
             "mempool event cursor has expired",
         ),
-        CanonicalStoreError::MempoolSnapshotCursorExpired { .. } => status_for_reason(
-            ops::ErrorReason::SnapshotPageCursorExpired,
+        CanonicalStoreError::MempoolSnapshotPageCursorExpired { .. } => status_for_reason(
+            ops::ErrorReason::MempoolSnapshotPageCursorExpired,
             "mempool snapshot page cursor has expired",
         ),
         CanonicalStoreError::MempoolEventCursorInvalid { .. } => {
             Status::invalid_argument("mempool event cursor is invalid")
         }
-        CanonicalStoreError::MempoolSnapshotCursorInvalid { .. } => status_for_reason(
-            ops::ErrorReason::SnapshotPageCursorInvalid,
+        CanonicalStoreError::MempoolSnapshotPageCursorInvalid { .. } => status_for_reason(
+            ops::ErrorReason::MempoolSnapshotPageCursorInvalid,
             "mempool snapshot page cursor is invalid",
         ),
         CanonicalStoreError::MempoolEventSequenceOverflow => {
@@ -1766,9 +1768,9 @@ pub(crate) mod test_support {
     };
     use zinder_proto::v1::ingest::{
         AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
-        CanonicalProjectionBuildLease, CanonicalWriterStatusRequest,
-        CreateCanonicalOwnerCheckpointRequest, ReadmitCanonicalOwnerCheckpointRequest,
-        ReleaseCanonicalProjectionBuildLeaseRequest, RenewCanonicalProjectionBuildLeaseRequest,
+        CanonicalProjectionBuildLease, CreateCanonicalOwnerCheckpointRequest,
+        ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
+        RenewCanonicalProjectionBuildLeaseRequest,
         canonical_control_client::CanonicalControlClient,
     };
     use zinder_store::{
@@ -1784,7 +1786,7 @@ pub(crate) mod test_support {
     fn malformed_snapshot_cursor_carries_the_invalid_page_reason() {
         use tonic_types::StatusExt as _;
 
-        let status = map_store_error(&CanonicalStoreError::MempoolSnapshotCursorInvalid {
+        let status = map_store_error(&CanonicalStoreError::MempoolSnapshotPageCursorInvalid {
             reason: "cursor authentication failed",
         });
         let details = status.get_error_details();
@@ -1795,7 +1797,7 @@ pub(crate) mod test_support {
                 .map(|detail| (detail.domain.as_str(), detail.reason.as_str())),
             Some((
                 zinder_proto::ZINDER_ERROR_DOMAIN,
-                ops::ErrorReason::SnapshotPageCursorInvalid.as_str_name()
+                ops::ErrorReason::MempoolSnapshotPageCursorInvalid.as_str_name()
             )),
         );
     }
@@ -1856,14 +1858,13 @@ pub(crate) mod test_support {
             handle,
             CanonicalCheckpointStagingRoot::new(PathBuf::new()),
             RocksDbResourceBudget::for_local_tests(),
-            CanonicalStoreDamageSignal::default(),
         );
         let mut write = Request::new(AcquireCanonicalProjectionBuildLeaseRequest {
             lease: Some(CanonicalProjectionBuildLease::default()),
         });
         write.set_timeout(Duration::from_secs(15));
         let start = tokio::time::Instant::now();
-        let read = adapter.writer_status(Request::new(CanonicalWriterStatusRequest {}));
+        let read = adapter.handle.writer_status();
         let write = adapter.acquire_projection_build_lease(write);
         tokio::pin!(read, write);
         assert!(futures_util::poll!(&mut read).is_pending());
@@ -2003,7 +2004,6 @@ pub(crate) mod test_support {
                 handle,
                 CanonicalCheckpointStagingRoot::new(checkpoint_staging_root),
                 RocksDbResourceBudget::for_local_tests(),
-                CanonicalStoreDamageSignal::default(),
             )
             .with_bearer_token(Some(bearer_token))
             .with_checkpoint_bearer_token(Some(checkpoint_bearer_token));
@@ -2018,16 +2018,15 @@ pub(crate) mod test_support {
         tokio::time::sleep(Duration::from_millis(25)).await;
 
         let mut client = CanonicalControlClient::connect(format!("http://{listen_addr}")).await?;
-        let unauthenticated = client.writer_status(CanonicalWriterStatusRequest {}).await;
+        let unauthenticated = client
+            .event_page(CanonicalEventPageRequest::default())
+            .await;
         assert_eq!(
             unauthenticated.err().map(|status| status.code()),
             Some(tonic::Code::Unauthenticated)
         );
 
-        let status = client
-            .writer_status(authenticated(CanonicalWriterStatusRequest {}))
-            .await?
-            .into_inner();
+        let status = status_handle.writer_status().await?;
         assert_eq!(status.network_name, "zcash-testnet");
         assert_eq!(status.oldest_retained_event_sequence, 1);
         assert_eq!(status.fence.map(|fence| fence.event_sequence), Some(1));
@@ -2056,7 +2055,8 @@ pub(crate) mod test_support {
         )
         .await?;
 
-        assert_owner_checkpoint_control_boundary(&mut client, temporary.path()).await?;
+        assert_owner_checkpoint_control_boundary(&mut client, temporary.path(), &status_handle)
+            .await?;
         assert_cold_admission_does_not_hold_the_owner_queue(status_handle, delayed_target).await?;
 
         cancel.cancel();
@@ -2081,16 +2081,8 @@ pub(crate) mod test_support {
             }
         });
         let store_damage = CanonicalStoreDamageSignal::default();
-        let adapter = CanonicalControlGrpcAdapter::new(
-            handle,
-            CanonicalCheckpointStagingRoot::new(temporary.path().to_path_buf()),
-            RocksDbResourceBudget::for_local_tests(),
-            store_damage.clone(),
-        );
-        let attested = adapter
-            .writer_status(Request::new(CanonicalWriterStatusRequest {}))
-            .await?
-            .into_inner();
+        let handle = handle.with_store_damage(store_damage.clone());
+        let attested = handle.writer_status().await?;
         assert_eq!(attested.canonical_store_damaged, None);
 
         let damage = CanonicalStoreDamage {
@@ -2100,10 +2092,7 @@ pub(crate) mod test_support {
             pool: Some(zinder_core::ShieldedProtocol::Sapling),
         };
         store_damage.report(damage);
-        let damaged = adapter
-            .writer_status(Request::new(CanonicalWriterStatusRequest {}))
-            .await?
-            .into_inner();
+        let damaged = handle.writer_status().await?;
 
         assert_eq!(damaged.canonical_store_damaged, Some(damage.detail()));
         assert_eq!(damaged.fence, attested.fence);
@@ -2149,11 +2138,11 @@ pub(crate) mod test_support {
     async fn assert_owner_checkpoint_control_boundary(
         client: &mut CanonicalControlClient<tonic::transport::Channel>,
         temporary_path: &std::path::Path,
+        handle: &CanonicalControlHandle,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let expected_fence = client
-            .writer_status(authenticated(CanonicalWriterStatusRequest {}))
+        let expected_fence = handle
+            .writer_status()
             .await?
-            .into_inner()
             .fence
             .ok_or("fixture writer status omitted fence")?;
         assert_checkpoint_candidate_ids_are_confined(

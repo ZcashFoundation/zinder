@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package zinder.v1.explorer;
 
+import "zinder/v1/chain/chain.proto";
 import "zinder/v1/ops/server_info.proto";
 import "zinder/v1/wallet/wallet.proto";
 
@@ -21,8 +22,8 @@ message ExplorerServerInfo {
   // canonical tip, catching up, or paused. Lets an operator distinguish a
   // transient catch-up from a stalled materialized-view plane without scraping metrics.
   // Absent until the ingest plane writes its first status record. See
-  // `zinder.v1.wallet.MaterializedViewStatus`.
-  optional zinder.v1.wallet.MaterializedViewStatus materialized_view_status = 3;
+  // `zinder.v1.chain.MaterializedViewStatus`.
+  optional zinder.v1.chain.MaterializedViewStatus materialized_view_status = 3;
 
   // Consumer identities of the admitted Explorer view store. Empty when no
   // view store is admitted. Order is not significant; compare as a set.
@@ -100,15 +101,15 @@ enum UnavailableReason {
 // consumers can read `response.freshness` unconditionally.
 message ExplorerFreshness {
   // Cross-plane chain-state envelope the response was produced from.
-  zinder.v1.wallet.ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Milliseconds since the current mempool source generation was certified;
   // zero for responses that do not touch mempool state.
-  uint64 snapshot_age_millis = 2;
+  uint64 mempool_snapshot_age_millis = 2;
 
   // The capability string that produced this response. Lets clients branch
   // on which `_vN` was used to construct the response shape.
-  string capability_version = 5;
+  string capability = 5;
 
   // Field-path-keyed unavailability entries.
   repeated UnavailableField unavailable = 6;
@@ -662,7 +663,7 @@ message BlockProductionTimeRangeCoverage {
 message BlockProductionTimeRangeReadFence {
   uint64 chain_epoch_id = 1;
   uint64 materialized_view_revision = 2;
-  zinder.v1.wallet.BlockTip materialized_view_tip = 3;
+  zinder.v1.chain.BlockId materialized_view_tip = 3;
 }
 
 // `ExplorerQuery.BlockActivityDistribution` request.
@@ -1178,7 +1179,6 @@ message TransactionVersionCount {
 message MempoolSummaryRequest {
   // Removed epoch pin. No mempool read can honor it.
   reserved 1;
-  reserved "at_epoch_id";
 }
 
 // `ExplorerQuery.MempoolSummary` response.
@@ -2044,7 +2044,7 @@ service ExplorerQuery {
   // [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
   // Shielded receivers, viewing keys, and shielded receivers inside
   // unified addresses route to the typed `NotPubliclyIndexable` arm and
-  // never reach a storage read. Capability: `explorer.search_v1`.
+  // never reach a storage read. Capability: `explorer.query.search_v1`.
   rpc Search(SearchRequest) returns (SearchResponse);
 
   // Finds canonical blocks whose post-block Sapling, Orchard, or Ironwood
@@ -2237,7 +2237,7 @@ message ValuePoolSummaryResponse {
   repeated zinder.v1.wallet.ChainValuePool pools = 2;
 
   // Source tip returned by the same upstream observation as `pools`.
-  zinder.v1.wallet.BlockTip source_tip = 4;
+  zinder.v1.chain.BlockId source_tip = 4;
 }
 
 // Direction of one net flow between the transparent and shielded value pools.
@@ -2276,7 +2276,7 @@ message ValuePoolFlowEvent {
   string transaction_id = 1;
   uint32 block_height = 2;
   int64 block_time_unix_seconds = 3;
-  uint32 transaction_index_in_block = 4;
+  uint32 transaction_index = 4;
   ValuePoolFlowDirection direction = 5;
   ValuePoolFlowPool pool = 6;
   uint64 amount_zat = 7;
@@ -2882,10 +2882,10 @@ message ChainReorgHistoryEvent {
   uint64 chain_epoch_created_at_millis = 4;
 
   // Best visible block after the reorg.
-  zinder.v1.wallet.BlockTip visible_tip = 5;
+  zinder.v1.chain.BlockId visible_tip = 5;
 
   // Highest settled block after the reorg.
-  zinder.v1.wallet.BlockTip settled_tip = 6;
+  zinder.v1.chain.BlockId settled_tip = 6;
 
   // Previously visible range invalidated by this reorg.
   zinder.v1.wallet.ChainRangeReverted reverted = 7;
@@ -3072,7 +3072,7 @@ message OverviewSnapshotResponse {
 
   // Mempool snapshot (counts and freshness extremes) at the bundle's
   // observation instant. Absent when the wallet query structurally lacks
-  // `wallet.snapshot.mempool_v1`; `freshness.unavailable` then contains the
+  // `wallet.mempool.snapshot_v1`; `freshness.unavailable` then contains the
   // field path `mempool`.
   OverviewMempool mempool = 3;
 

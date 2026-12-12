@@ -16,8 +16,8 @@ pub(super) const MAX_COMPACT_RANGE_POOLS: usize = 4;
 pub const WALLET_QUERY_FIELD_LIMITS: &[MethodFieldLimits] = &[
     MethodFieldLimits::new("CompactBlocksInRange", &POOL_TYPES_LIMIT),
     MethodFieldLimits::new("CompactNullifiersInRange", &POOL_TYPES_LIMIT),
-    MethodFieldLimits::new("TransparentAddressBalances", &ADDRESSES_LIMIT),
-    MethodFieldLimits::new("TransparentAddressesUnspentOutputs", &ADDRESSES_LIMIT),
+    MethodFieldLimits::new("TransparentAddressBalance", &ADDRESSES_LIMIT),
+    MethodFieldLimits::new("TransparentBatchUnspentOutputs", &ADDRESSES_LIMIT),
     MethodFieldLimits::new(
         "ChainEvents",
         &[RepeatedFieldLimit::length_delimited(

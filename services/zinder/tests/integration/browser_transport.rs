@@ -1,4 +1,4 @@
-use std::{future::Future, io::Read as _, net::SocketAddr, path::Path, time::Duration};
+use std::{future::Future, io::Read as _, net::SocketAddr, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eyre::{OptionExt as _, Result, WrapErr as _, bail, ensure};
@@ -13,13 +13,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server};
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
 use zinder_explorer::runtime::{ExplorerConfigOverrides, load_explorer_config_with_env};
-use zinder_ingest::{
-    CanonicalCheckpointStagingRoot, CanonicalControlCommand, CanonicalControlGrpcAdapter,
-    CanonicalStoreDamageSignal, canonical_control_channel,
-};
 use zinder_proto::v1::{
     explorer::{self, explorer_query_client::ExplorerQueryClient, explorer_query_server},
-    ingest::{CanonicalWriterStatusResponse, ingest_control_server::IngestControlServer},
+    ingest::{WriterStatusResponse, ingest_control_server::IngestControlServer},
     wallet::{
         self, compact_blocks_in_range_chunk::Body, wallet_query_client::WalletQueryClient,
         wallet_query_server,
@@ -28,7 +24,7 @@ use zinder_proto::v1::{
 use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
 use zinder_query::runtime::{QueryConfigError, QueryConfigOverrides, load_query_config_with_env};
 use zinder_runtime::{Readiness, expected_writer_fence};
-use zinder_store::{RocksDbCanonicalStore, RocksDbResourceBudget};
+use zinder_store::RocksDbCanonicalStore;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixtureService,
     grpc_web::encode_grpc_web_frame, sample_regtest_upgrade_activations,
@@ -367,9 +363,8 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
 
 async fn spawn_control(
     primary: &RocksDbCanonicalStore,
-    staging: &Path,
 ) -> Result<(SocketAddr, JoinHandle<Result<(), tonic::transport::Error>>)> {
-    let status = CanonicalWriterStatusResponse {
+    let status = WriterStatusResponse {
         network_name: encode_zinder_native_chain_name(NETWORK).to_owned(),
         fence: Some(expected_writer_fence(primary.event_fence())),
         oldest_retained_event_sequence: primary.canonical_event_retention_floor()?,
@@ -379,36 +374,17 @@ async fn spawn_control(
                 schedule.revision(),
             )
         }),
-        ..CanonicalWriterStatusResponse::default()
+        ..WriterStatusResponse::default()
     };
-    let (control, mut commands) = canonical_control_channel();
-    let canonical = CanonicalControlGrpcAdapter::new(
-        control,
-        CanonicalCheckpointStagingRoot::new(staging.to_owned()),
-        RocksDbResourceBudget::for_local_tests(),
-        CanonicalStoreDamageSignal::default(),
-    );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let task = tokio::spawn(async move {
-        let requests = async {
-            while let Some(command) = commands.recv().await {
-                if let CanonicalControlCommand::WriterStatus { reply } = command {
-                    let _ = reply.send(Ok(status.clone()));
-                }
-            }
-        };
-        let server = Server::builder()
-            .add_service(canonical.into_server())
-            .add_service(IngestControlServer::new(IngestControlFixtureService::new(
-                NETWORK,
-            )))
-            .serve_with_incoming(TcpListenerStream::new(listener));
-        tokio::select! {
-            outcome = server => outcome,
-            () = requests => Ok(()),
-        }
-    });
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(IngestControlServer::new(
+                IngestControlFixtureService::new(NETWORK).with_writer_status(status),
+            ))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
     Ok((addr, task))
 }
 
@@ -426,8 +402,8 @@ async fn assert_settled_chain_event_headers(
                 "ChainEvents",
                 wallet::ChainEventsRequest {
                     start: Some(wallet::EventStreamStart {
-                        position: Some(wallet::event_stream_start::Position::LiveTail(
-                            wallet::LiveTail {},
+                        position: Some(wallet::event_stream_start::Position::NewEventsOnly(
+                            wallet::NewEventsOnly {},
                         )),
                     }),
                     family: wallet::ChainEventStreamFamily::Settled.into(),
@@ -475,7 +451,7 @@ impl WalletFixture {
             },
         )?;
         drop(wallet_build.store);
-        let (control_addr, control) = spawn_control(primary, storage.path()).await?;
+        let (control_addr, control) = spawn_control(primary).await?;
         Ok(Self {
             storage,
             writer,

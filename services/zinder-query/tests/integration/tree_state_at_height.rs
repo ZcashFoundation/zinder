@@ -338,8 +338,8 @@ async fn native_tree_state_rpcs_emit_the_literal_three_pool_payload_bytes() -> e
     .await?
     .into_inner();
 
-    assert_eq!(at_height.payload_bytes, THREE_POOL_PAYLOAD);
-    assert_eq!(latest.payload_bytes, THREE_POOL_PAYLOAD);
+    assert_eq!(at_height.tree_state_json, THREE_POOL_PAYLOAD);
+    assert_eq!(latest.tree_state_json, THREE_POOL_PAYLOAD);
     served.shutdown().await
 }
 
@@ -566,7 +566,7 @@ fn assert_tree_state_response(
     expected: &CommitmentTreeCheckpoint,
 ) -> eyre::Result<()> {
     let height = expected.block_id.height.value();
-    let payload: Value = serde_json::from_slice(&response.payload_bytes)?;
+    let payload: Value = serde_json::from_slice(&response.tree_state_json)?;
     assert_eq!(response.height, height);
     assert_eq!(
         response.block_hash,
@@ -574,7 +574,7 @@ fn assert_tree_state_response(
         "block hash at height {height}"
     );
     assert_eq!(
-        response.block_time_seconds,
+        response.block_time_unix_seconds,
         Some(expected.block_time_seconds),
         "block time at height {height}"
     );
@@ -586,7 +586,7 @@ fn assert_tree_state_response(
     Ok(())
 }
 
-fn epoch_id_of(chain_view: Option<&wallet::ChainView>) -> eyre::Result<u64> {
+fn epoch_id_of(chain_view: Option<&zinder_proto::v1::chain::ChainView>) -> eyre::Result<u64> {
     chain_view
         .and_then(|chain_view| chain_view.chain_epoch.as_ref())
         .map(|chain_epoch| chain_epoch.chain_epoch_id)

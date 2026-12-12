@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, BlockHeightRange, BlockId, ChainEpoch, NetworkUpgradeActivations};
 use zinder_materialized_views::MaterializedViewRead;
+use zinder_materialized_views::store::MaterializedViewStatusRecord;
 use zinder_materialized_views::{
     BLOCK_PRODUCTION_TIME_CONSUMER_NAME, BLOCK_SUMMARY_COLUMN_FAMILY, BlockCommitContext,
     BlockKeyedConsumer, BlockProductionTimeConsumer, CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
@@ -40,7 +41,7 @@ use zinder_materialized_views::{
     TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME,
     bundled_materialized_view_consumer_definitions,
 };
-use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
+use zinder_proto::v1::chain::MaterializedViewHealth;
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, Readiness, ReadinessCause, RuntimeMemorySnapshot,
 };
@@ -90,7 +91,7 @@ pub const DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL: Duration = Duration::f
 /// Retained canonical transitions read in one event page.
 const MATERIALIZED_VIEW_REPLAY_EVENT_PAGE: NonZeroU32 = nonzero_u32(256);
 
-/// Cadence for refreshing the persisted [`MaterializedViewStatus`] while one
+/// Cadence for refreshing the persisted [`MaterializedViewStatusRecord`] while one
 /// catch-up pass stays inside a long rebuild.
 const MATERIALIZED_VIEW_STATUS_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1579,7 +1580,7 @@ impl MaterializedViewTailer {
         } else {
             MaterializedViewHealth::CatchingUp
         };
-        let status = MaterializedViewStatus {
+        let status = MaterializedViewStatusRecord {
             health: health as i32,
             indexed_height: indexed_height.unwrap_or(0),
             lag_blocks,

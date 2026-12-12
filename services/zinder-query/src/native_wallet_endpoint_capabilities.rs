@@ -163,9 +163,9 @@ impl NativeWalletEndpointCapabilities {
                 || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V1
                     && transaction_lookup_supported
                     && raw_blob_retention.retains_transaction_blobs())
-                || (capability == capabilities::WALLET_SNAPSHOT_MEMPOOL_V1
+                || (capability == capabilities::WALLET_MEMPOOL_SNAPSHOT_V1
                     && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1))
-                || (capability == capabilities::WALLET_EVENTS_MEMPOOL_V1
+                || (capability == capabilities::WALLET_MEMPOOL_EVENTS_V1
                     && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V1))
         })
     }
@@ -192,12 +192,12 @@ impl NativeWalletEndpointCapabilities {
                 | capabilities::WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1
                 | capabilities::WALLET_READ_SERVER_INFO_V1
                 | capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
-                | capabilities::WALLET_EVENTS_CHAIN_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V1
-                | capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1
+                | capabilities::WALLET_CHAIN_EVENTS_V1
+                | capabilities::WALLET_TRANSPARENT_UNSPENT_OUTPUTS_V1
+                | capabilities::WALLET_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1
+                | capabilities::WALLET_TRANSPARENT_ADDRESS_BALANCE_V1
+                | capabilities::WALLET_TRANSPARENT_HISTORY_V1
+                | capabilities::WALLET_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1
         );
         implemented_without_optional_evidence
             || (matches!(

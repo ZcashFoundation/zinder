@@ -74,6 +74,7 @@ anchor against the immutable fixture receipt.
 mkdir -p "$python_proto"
 "$wallet_python" -m grpc_tools.protoc -I crates/zinder-proto/proto \
   --python_out="$python_proto" \
+  crates/zinder-proto/proto/zinder/v1/chain/chain.proto \
   crates/zinder-proto/proto/zinder/v1/ops/server_info.proto \
   crates/zinder-proto/proto/zinder/v1/wallet/wallet.proto
 python3 scripts/wallet-clients/payment-roles.py --engine zally --base 51200 \

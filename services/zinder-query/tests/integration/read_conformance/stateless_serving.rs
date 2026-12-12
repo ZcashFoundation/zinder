@@ -22,6 +22,7 @@ use zinder_core::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
     },
 };
+use zinder_proto::v1::chain;
 use zinder_proto::{
     CONTRACT_REVISION,
     capabilities::{
@@ -404,7 +405,7 @@ impl SharedKeyMempoolHandle {
     ) -> Result<wallet::MempoolSnapshotResponse, Status> {
         let guard = self.state.read();
         let (after_tx_id, events_resume_anchor) =
-            self.resolve_snapshot_start(&guard, req.from_cursor)?;
+            self.resolve_snapshot_start(&guard, req.page_cursor)?;
         let limit = usize::try_from(req.max_entries.max(1)).unwrap_or(1);
         let (page_entries, has_more) = Self::collect_snapshot_page(&guard, after_tx_id, limit);
         let resume_cursor_bytes = events_resume_anchor
@@ -435,9 +436,9 @@ impl SharedKeyMempoolHandle {
             _ => Vec::new(),
         };
         Ok(wallet::MempoolSnapshotResponse {
-            chain_view: Some(wallet::ChainView {
+            chain_view: Some(chain::ChainView {
                 chain_epoch: Some(chain_epoch_message(self.chain_epoch)),
-                ..wallet::ChainView::default()
+                ..chain::ChainView::default()
             }),
             events_resume_cursor: resume_cursor_bytes,
             snapshot_age_millis: 1,
@@ -445,10 +446,10 @@ impl SharedKeyMempoolHandle {
                 .into_iter()
                 .map(mempool_entry_message)
                 .collect(),
-            next_cursor: trailing_cursor,
-            source_tip: Some(wallet::BlockTip {
+            next_page_cursor: trailing_cursor,
+            source_tip: Some(chain::BlockId {
                 height: self.chain_epoch.visible_tip_height.value(),
-                hash: encode_rpc_block_hash_hex(self.chain_epoch.visible_tip_hash),
+                block_hash: encode_rpc_block_hash_hex(self.chain_epoch.visible_tip_hash),
             }),
         })
     }
@@ -489,9 +490,9 @@ impl IngestControl for SharedKeyMempoolIngest {
         _request: Request<ingest::WriterStatusRequest>,
     ) -> Result<Response<ingest::WriterStatusResponse>, Status> {
         Ok(Response::new(ingest::WriterStatusResponse {
-            chain_view: Some(wallet::ChainView {
+            chain_view: Some(chain::ChainView {
                 chain_epoch: Some(chain_epoch_message(self.handle.chain_epoch)),
-                ..wallet::ChainView::default()
+                ..chain::ChainView::default()
             }),
             network_name: encode_zinder_native_chain_name(Network::ZcashRegtest).to_owned(),
             ..ingest::WriterStatusResponse::default()
@@ -534,7 +535,7 @@ impl IngestControl for SharedKeyMempoolIngest {
         let guard = self.handle.state.read();
         let min_sequence = match start {
             EventStreamStartPosition::EarliestRetained => 0,
-            EventStreamStartPosition::LiveTail => {
+            EventStreamStartPosition::NewEventsOnly => {
                 guard.envelopes.last().map_or(0, |env| env.event_sequence)
             }
             EventStreamStartPosition::AfterCursor(cursor) => {
@@ -664,7 +665,7 @@ async fn verify_cross_instance_mempool_paging(
             adapters[step % adapters.len()],
             Request::new(wallet::MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: page_cursor,
+                page_cursor,
             }),
         )
         .await?
@@ -685,10 +686,10 @@ async fn verify_cross_instance_mempool_paging(
         for entry in page.entries {
             snapshot_txids.push(entry.transaction_id);
         }
-        if page.next_cursor.is_empty() {
+        if page.next_page_cursor.is_empty() {
             break;
         }
-        page_cursor = page.next_cursor;
+        page_cursor = page.next_page_cursor;
     }
     ensure!(
         snapshot_txids.len() == 3,
@@ -743,7 +744,7 @@ async fn verify_forged_mempool_cursors_rejected(
             adapter,
             Request::new(wallet::MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: forged_snapshot.as_bytes().to_vec(),
+                page_cursor: forged_snapshot.as_bytes().to_vec(),
             }),
         )
         .await
@@ -1062,7 +1063,7 @@ async fn assert_mempool_rejected_canonical_ok(
     let mempool_err = client
         .mempool_snapshot(wallet::MempoolSnapshotRequest {
             max_entries: 1,
-            from_cursor: Vec::new(),
+            page_cursor: Vec::new(),
         })
         .await
         .err()

@@ -35,7 +35,7 @@ use zinder_ingest::{
     follow_canonical_tip, follow_canonical_tip_with_control, load_fresh_canonical,
     position_canonical_block, prepare_canonical_block,
 };
-use zinder_proto::v1::ingest::{CanonicalEventPageRequest, CanonicalWriterStatusResponse};
+use zinder_proto::v1::ingest::{CanonicalEventPageRequest, WriterStatusResponse};
 use zinder_runtime::{
     ComposedReadiness, FollowWaitReason, NodeUnavailableDetail, Readiness, ReadinessCause,
     ReadinessReport,
@@ -1325,8 +1325,8 @@ async fn statuses_around_first_commit(
     activations: &Arc<NetworkUpgradeActivations>,
 ) -> Result<
     (
-        zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
-        zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
+        zinder_proto::v1::ingest::WriterStatusResponse,
+        zinder_proto::v1::ingest::WriterStatusResponse,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -2256,7 +2256,7 @@ pub(super) fn follower_with_default_request_timeout<'a>(
 /// returns it with the time the follower took to answer.
 async fn timed_writer_status(
     commands: &mpsc::Sender<CanonicalControlCommand>,
-) -> Result<(CanonicalWriterStatusResponse, Duration), Box<dyn std::error::Error>> {
+) -> Result<(WriterStatusResponse, Duration), Box<dyn std::error::Error>> {
     let asked_at = tokio::time::Instant::now();
     let (reply, response) = oneshot::channel();
     commands
@@ -3994,7 +3994,7 @@ pub(super) fn block_id(
 
 async fn read_control_status_and_event_page(
     canonical: &CanonicalControlHandle,
-) -> Result<(CanonicalWriterStatusResponse, Duration), Box<dyn std::error::Error>> {
+) -> Result<(WriterStatusResponse, Duration), Box<dyn std::error::Error>> {
     let started = tokio::time::Instant::now();
     let status = canonical.writer_status().await?;
     let page = canonical

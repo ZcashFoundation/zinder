@@ -531,7 +531,7 @@ metrics stays `canonical_store` or `wallet_store`:
 | `ChainEventCursorExpired` | A chain-event cursor points before retained events | `CHAIN_EVENT_CURSOR_EXPIRED` |
 | `ChainEventCursorInvalid` | A chain-event cursor is malformed or names another stream family | `CHAIN_EVENT_CURSOR_INVALID` |
 | `ReaderInvalidated` | The reader's view of storage was invalidated under it; a reader admitted afresh can answer | `STORAGE_UNAVAILABLE` |
-| `ReadTaskFailed` | The task running the read panicked or was shut down | `BLOCKING_TASK_FAILED` |
+| `ReadTaskFailed` | The task running the read panicked or was shut down | `INTERNAL_TASK_FAILED` |
 | `Unavailable` | Storage failed to answer | `STORAGE_UNAVAILABLE` |
 
 A conformance suite in `services/zinder-query/tests/integration/read_conformance/`

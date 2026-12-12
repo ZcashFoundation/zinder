@@ -159,7 +159,7 @@ fn live_tail_start_skips_prior_events_and_delivers_later_commits()
     let mut secondary = open_secondary(&store_path, &temporary.path().join("secondary"))?;
 
     let resume = secondary.resolve_wallet_chain_event_stream_start(
-        &EventStreamStartPosition::LiveTail,
+        &EventStreamStartPosition::NewEventsOnly,
         ChainEventStreamFamily::Visible,
     )?;
     assert_eq!(resume.family, ChainEventStreamFamily::Visible);
@@ -201,7 +201,7 @@ fn live_tail_start_mints_a_cursor_in_the_requested_family() -> Result<(), Box<dy
     let (_store, secondary) = store_with_two_live_appends(temporary.path())?;
 
     let resume = secondary.resolve_wallet_chain_event_stream_start(
-        &EventStreamStartPosition::LiveTail,
+        &EventStreamStartPosition::NewEventsOnly,
         ChainEventStreamFamily::Settled,
     )?;
     assert_eq!(resume.family, ChainEventStreamFamily::Settled);

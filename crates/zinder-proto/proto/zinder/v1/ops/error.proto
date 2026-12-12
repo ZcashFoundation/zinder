@@ -28,8 +28,6 @@ package zinder.v1.ops;
 // `WalletServerInfo.contract_revision`, reserve any removed name and scalar,
 // and cut controlled consumers over with the server.
 enum ErrorReason {
-  reserved 11;
-  reserved "BROADCAST_DISABLED", "COMPACT_BLOCK_RANGE_TOO_LARGE";
 
   // Default scalar so unset fields do not silently match a real reason.
   ERROR_REASON_UNSPECIFIED = 0;
@@ -45,72 +43,72 @@ enum ErrorReason {
   INVALID_CHAIN_STORE_OPTIONS = 8;
   ARTIFACT_PAYLOAD_TOO_LARGE = 9;
   INVALID_CHAIN_EPOCH_ARTIFACTS = 10;
-  TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED = 43;
-  SNAPSHOT_PAGE_CURSOR_INVALID = 44;
-  BROADCAST_TRANSACTION_TOO_LARGE = 46;
-  SUBTREE_ROOT_RANGE_TOO_LARGE = 49;
+  TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED = 11;
+  MEMPOOL_SNAPSHOT_PAGE_CURSOR_INVALID = 12;
+  BROADCAST_TRANSACTION_TOO_LARGE = 13;
+  SUBTREE_ROOT_RANGE_TOO_LARGE = 14;
 
   // FAILED_PRECONDITION family.
-  CHAIN_EVENT_CURSOR_EXPIRED = 12;
-  MEMPOOL_EVENT_CURSOR_EXPIRED = 13;
-  SNAPSHOT_PAGE_CURSOR_EXPIRED = 45;
-  CHAIN_EPOCH_PIN_UNAVAILABLE = 15;
-  SCHEMA_MISMATCH = 17;
-  SCHEMA_TOO_NEW = 18;
-  REORG_WINDOW_EXCEEDED = 19;
-  CHAIN_EPOCH_CONFLICT = 20;
-  CHAIN_EPOCH_NETWORK_MISMATCH = 21;
+  CHAIN_EVENT_CURSOR_EXPIRED = 15;
+  MEMPOOL_EVENT_CURSOR_EXPIRED = 16;
+  MEMPOOL_SNAPSHOT_PAGE_CURSOR_EXPIRED = 17;
+  CHAIN_EPOCH_PIN_UNAVAILABLE = 18;
+  SCHEMA_MISMATCH = 19;
+  SCHEMA_TOO_NEW = 20;
+  REORG_WINDOW_EXCEEDED = 21;
+  CHAIN_EPOCH_CONFLICT = 22;
+  CHAIN_EPOCH_NETWORK_MISMATCH = 23;
 
   // NOT_FOUND family.
-  ARTIFACT_UNAVAILABLE = 22;
-  CHAIN_EPOCH_MISSING = 23;
-  BLOCK_NOT_IN_BEST_CHAIN = 24;
+  ARTIFACT_UNAVAILABLE = 24;
+  CHAIN_EPOCH_MISSING = 25;
+  BLOCK_NOT_IN_BEST_CHAIN = 26;
 
   // DATA_LOSS family.
-  COMPACT_BLOCK_PAYLOAD_MALFORMED = 25;
-  ARTIFACT_CORRUPT = 26;
+  COMPACT_BLOCK_PAYLOAD_MALFORMED = 27;
+  ARTIFACT_CORRUPT = 28;
 
   // UNAVAILABLE family.
-  UNSUPPORTED_CHAIN_EVENT = 27;
-  UNSUPPORTED_BLOCK_SELECTOR = 28;
-  UNSUPPORTED_TRANSACTION_STATUS = 29;
-  BLOCKING_TASK_FAILED = 30;
-  NODE_UNAVAILABLE = 31;
-  STORAGE_UNAVAILABLE = 32;
-  UNSUPPORTED_WALLET_ENCODING = 47;
+  UNSUPPORTED_CHAIN_EVENT = 29;
+  UNSUPPORTED_BLOCK_SELECTOR = 30;
+  UNSUPPORTED_TRANSACTION_STATUS = 31;
+  INTERNAL_TASK_FAILED = 32;
+  NODE_UNAVAILABLE = 33;
+  STORAGE_UNAVAILABLE = 34;
+  UNSUPPORTED_WALLET_ENCODING = 35;
 
   // INTERNAL family.
-  ENTROPY_UNAVAILABLE = 33;
+  ENTROPY_UNAVAILABLE = 36;
   EXPLORER_INTERNAL = 37;
 
   // FAILED_PRECONDITION family (materialized-view and node-capability gates).
-  MATERIALIZED_VIEW_UNAVAILABLE = 34;
-  NODE_CAPABILITY_MISSING = 36;
+  MATERIALIZED_VIEW_UNAVAILABLE = 38;
+  NODE_CAPABILITY_MISSING = 39;
   EXPLORER_PRECONDITION_UNSATISFIED = 40;
-  ENDPOINT_CAPABILITY_UNAVAILABLE = 48;
+  ENDPOINT_CAPABILITY_UNAVAILABLE = 41;
 
   // UNAVAILABLE family.
-  NO_VISIBLE_CHAIN_EPOCH = 38;
+  NO_VISIBLE_CHAIN_EPOCH = 42;
 
   // UNIMPLEMENTED family.
-  EXPLORER_METHOD_DISABLED = 39;
+  EXPLORER_METHOD_DISABLED = 43;
 
   // FAILED_PRECONDITION family (operator must reconfigure the deployment).
   // A federated dependency the request needs (the canonical store, a
   // materialized view, or a wallet-query endpoint) is not wired on this deployment.
   // Waiting never clears it; the operator must configure the dependency.
-  DEPENDENCY_NOT_CONFIGURED = 41;
+  DEPENDENCY_NOT_CONFIGURED = 44;
 
   // UNAVAILABLE family.
   // A configured federated endpoint is temporarily unreachable (cold start,
   // restart, or transient network fault). Retrying with backoff clears it.
-  UPSTREAM_UNREACHABLE = 42;
+  FEDERATED_ENDPOINT_UNREACHABLE = 45;
 
   // UNAVAILABLE family.
   // The process is alive but its shared readiness gate is closed. ErrorInfo
   // metadata carries the stable `readiness_cause` label; `/readyz` carries
   // any structured cause detail.
-  SERVICE_NOT_READY = 50;
+  SERVICE_NOT_READY = 46;
 
   // NOT_FOUND family.
   // Proven absence answered by `WalletQuery.Transaction`: the transaction is
@@ -120,61 +118,61 @@ enum ErrorReason {
   // `chain_epoch_id`, `first_covered_height`, `visible_tip_height`,
   // `visible_tip_hash`, and `covers_mempool`. No other failure carries this reason; every other
   // NOT_FOUND on that method is a failure, not an absence.
-  TRANSACTION_NOT_FOUND = 51;
+  TRANSACTION_NOT_FOUND = 47;
 
   // FAILED_PRECONDITION family.
   // The store's retained canonical history starts after a checkpoint, so a
   // lookup that must cover earlier heights cannot be answered. ErrorInfo
   // metadata carries `first_available_height`. Waiting never clears it;
   // query a store with complete history.
-  CANONICAL_HISTORY_UNAVAILABLE = 52;
+  CANONICAL_HISTORY_UNAVAILABLE = 48;
 
   // INVALID_ARGUMENT family.
   // A `WalletQuery.TransparentOutpointSpendStatus` request carried no
   // outpoints or more than the 1,024-outpoint per-request cap.
-  TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE = 53;
+  TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE = 49;
 
   // RESOURCE_EXHAUSTED family.
   // `WalletQuery.TreeStateAtHeight` named a height without a stored
   // checkpoint, and the server already reconstructs its limit of tree states
   // from stored compact blocks at once. Retry with backoff; a height with a
   // stored checkpoint is never refused this way.
-  TREE_STATE_REPLAY_LIMIT_REACHED = 54;
+  TREE_STATE_REPLAY_LIMIT_REACHED = 50;
 
   // UNAVAILABLE family.
   // A transaction broadcast was refused because the server is already
   // broadcasting its budget of transaction bytes at once. Retry with
   // backoff; the budget always fits one maximum-size transaction.
-  BROADCAST_BUDGET_EXHAUSTED = 55;
+  BROADCAST_BUDGET_EXHAUSTED = 51;
 
   // RESOURCE_EXHAUSTED family.
   // `WalletQuery.CompactBlocksInRange` was refused because the server already
   // serves its limit of open block-range streams. Retry with backoff; a slot
   // frees when an open stream ends.
-  COMPACT_BLOCK_STREAM_LIMIT_REACHED = 56;
+  COMPACT_BLOCK_STREAM_LIMIT_REACHED = 52;
 
   // UNAVAILABLE family.
   // The upstream node refused a forwarded call with HTTP 429 because it
   // already holds its JSON-RPC connection or request limit. The node is up;
   // retry with backoff.
-  NODE_RATE_LIMITED = 57;
+  NODE_RATE_LIMITED = 53;
 
   // RESOURCE_EXHAUSTED family.
   // A wallet read the server forwards to its node was refused because every
   // node-call or response slot of its kind stayed taken through the wait, or
   // every waiting place was taken. Retry with backoff.
-  FORWARDED_READ_LIMIT_REACHED = 58;
+  FORWARDED_READ_LIMIT_REACHED = 54;
 
   // UNAVAILABLE family.
   // A forwarded transparent UTXO or balance lookup answered at a different
   // tip than the reader's served tip, or consecutive pages disagreed at that
   // tip. The node is up; retry after the `grpc-retry-pushback-ms` delay.
-  SERVED_TIP_MISMATCH = 59;
+  SERVED_TIP_MISMATCH = 55;
 
   // UNAVAILABLE family.
   // The wallet listener refused a native block-range stream at admission.
   // Retry on the existing connection after the grpc-retry-pushback-ms delay.
-  BLOCK_RANGE_ADMISSION_REFUSED = 60;
+  BLOCK_RANGE_ADMISSION_REFUSED = 56;
 
   // UNAVAILABLE family.
   // The canonical store locates the mined transaction, but the validator that
@@ -183,12 +181,12 @@ enum ErrorReason {
   // block. It never reports an absence. Retry with backoff; on a store without
   // transaction bodies that only pruned validators back, a pruned body stays
   // unavailable.
-  TRANSACTION_BODY_UNAVAILABLE = 61;
+  TRANSACTION_BODY_UNAVAILABLE = 57;
 
   // UNAVAILABLE family.
   // The server's served chain view kept changing while it verified its node
   // before a transaction broadcast, so it refused the broadcast before
   // submitting the transaction. Resending it after the grpc-retry-pushback-ms
   // delay is safe.
-  SERVED_VIEW_CHANGED = 62;
+  SERVED_VIEW_CHANGED = 58;
 }

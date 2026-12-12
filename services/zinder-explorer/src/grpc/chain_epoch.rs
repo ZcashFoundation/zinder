@@ -6,6 +6,7 @@ use std::time::Duration;
 use tonic::{Request, Status};
 use zinder_core::wire::decode_rpc_block_hash_hex;
 use zinder_core::{BlockHeight, BlockId};
+use zinder_proto::v1::chain;
 use zinder_proto::v1::wallet::{
     self, BlockSelector, BlockSelectorRequest, SettledTipBlockRequest, VisibleTipBlockRequest,
     block_selector, wallet_query_client::WalletQueryClient,
@@ -32,7 +33,7 @@ use super::error::ExplorerError;
 pub(crate) async fn resolve_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     at_epoch_id: Option<u64>,
-) -> Result<wallet::ChainEpoch, Status> {
+) -> Result<chain::ChainEpoch, Status> {
     match visible_tip_response(wallet_client, at_epoch_id).await {
         Ok(response) => response_chain_epoch(response),
         Err(refusal)
@@ -46,7 +47,7 @@ pub(crate) async fn resolve_chain_epoch(
 
 async fn held_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-) -> Result<wallet::ChainEpoch, Status> {
+) -> Result<chain::ChainEpoch, Status> {
     within_wallet_query_deadline(
         "SettledTipBlock",
         wallet_client.settled_tip_block(Request::new(SettledTipBlockRequest::default())),
@@ -67,7 +68,7 @@ async fn held_chain_epoch(
 /// `upgrade_not_decodable` refusal while the canonical writer holds.
 pub(crate) async fn resolve_visible_tip(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-) -> Result<(wallet::ChainEpoch, u32), Status> {
+) -> Result<(chain::ChainEpoch, u32), Status> {
     let response = visible_tip_response(wallet_client, None).await?;
     let tip_height = response
         .visible_tip_block
@@ -80,7 +81,7 @@ pub(crate) async fn resolve_visible_tip(
 }
 
 /// Returns the height of `chain_epoch`'s visible tip.
-pub(crate) fn visible_tip_height(chain_epoch: &wallet::ChainEpoch) -> Result<u32, Status> {
+pub(crate) fn visible_tip_height(chain_epoch: &chain::ChainEpoch) -> Result<u32, Status> {
     chain_epoch
         .visible_tip
         .as_ref()
@@ -105,7 +106,7 @@ async fn visible_tip_response(
 
 fn response_chain_epoch(
     response: wallet::VisibleTipBlockResponse,
-) -> Result<wallet::ChainEpoch, Status> {
+) -> Result<chain::ChainEpoch, Status> {
     response
         .chain_view
         .and_then(|chain_view| chain_view.chain_epoch)
@@ -118,7 +119,7 @@ fn response_chain_epoch(
 /// through `WalletQuery.BlockIdBySelector`.
 pub(crate) async fn epoch_block(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
     selector: block_selector::Selector,
 ) -> Result<BlockId, Status> {
     let block_id = within_wallet_query_deadline(

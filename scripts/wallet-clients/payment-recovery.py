@@ -84,7 +84,7 @@ HARNESS_SOURCES = (
     NODE_CONFIG,
 )
 PROTO_MODULES = ("compact_formats_pb2", "service_pb2", "zinder.v1.wallet.wallet_pb2",
-                 "zinder.v1.ops.server_info_pb2")
+                 "zinder.v1.chain.chain_pb2", "zinder.v1.ops.server_info_pb2")
 
 
 require = RUNNER["require"]

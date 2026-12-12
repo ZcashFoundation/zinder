@@ -24,15 +24,7 @@ use zinder_proto::compat::lightwalletd::compact_tx_streamer_client::CompactTxStr
 use zinder_proto::compat::lightwalletd::{
     self, EncodedBlockRange as _, compact_tx_streamer_server,
 };
-use zinder_proto::v1::ingest::{
-    AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
-    CanonicalEventPageResponse, CanonicalProjectionBuildLeaseResponse, CanonicalWriterFence,
-    CanonicalWriterStatusRequest, CanonicalWriterStatusResponse,
-    CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
-    ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
-    ReleaseCanonicalProjectionBuildLeaseResponse, RenewCanonicalProjectionBuildLeaseRequest,
-    canonical_control_server::{CanonicalControl, CanonicalControlServer},
-};
+use zinder_proto::v1::ingest::{CanonicalWriterFence, WriterStatusRequest, WriterStatusResponse};
 use zinder_query::{CanonicalReader, RocksDbCanonicalReader};
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessState};
 use zinder_store::{
@@ -65,10 +57,10 @@ fn transaction_requirements() -> CanonicalStoreRequirements {
 
 #[derive(Clone)]
 struct MutableCanonicalControl {
-    writer_status: Arc<Mutex<CanonicalWriterStatusResponse>>,
+    writer_status: Arc<Mutex<WriterStatusResponse>>,
     /// Answers served once each, in order, before `writer_status`; `None`
     /// answers with an outage.
-    queued_statuses: Arc<Mutex<std::collections::VecDeque<Option<CanonicalWriterStatusResponse>>>>,
+    queued_statuses: Arc<Mutex<std::collections::VecDeque<Option<WriterStatusResponse>>>>,
     available: Arc<std::sync::atomic::AtomicBool>,
     /// Leaves writer-status calls pending once all queued answers have been served.
     stalled: Arc<std::sync::atomic::AtomicBool>,
@@ -78,7 +70,7 @@ struct MutableCanonicalControl {
 }
 
 impl MutableCanonicalControl {
-    fn new(writer_status: CanonicalWriterStatusResponse) -> Self {
+    fn new(writer_status: WriterStatusResponse) -> Self {
         Self {
             writer_status: Arc::new(Mutex::new(writer_status)),
             queued_statuses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
@@ -98,7 +90,7 @@ impl MutableCanonicalControl {
         *self.answer_delay.lock() = delay;
     }
 
-    fn queue_writer_status(&self, writer_status: CanonicalWriterStatusResponse) {
+    fn queue_writer_status(&self, writer_status: WriterStatusResponse) {
         self.queued_statuses.lock().push_back(Some(writer_status));
     }
 
@@ -106,7 +98,7 @@ impl MutableCanonicalControl {
         self.queued_statuses.lock().push_back(None);
     }
 
-    fn set_writer_status(&self, writer_status: CanonicalWriterStatusResponse) {
+    fn set_writer_status(&self, writer_status: WriterStatusResponse) {
         *self.writer_status.lock() = writer_status;
     }
 
@@ -117,11 +109,11 @@ impl MutableCanonicalControl {
 }
 
 #[tonic::async_trait]
-impl CanonicalControl for MutableCanonicalControl {
+impl zinder_testkit::FixtureWriterStatus for MutableCanonicalControl {
     async fn writer_status(
         &self,
-        _request: Request<CanonicalWriterStatusRequest>,
-    ) -> Result<tonic::Response<CanonicalWriterStatusResponse>, tonic::Status> {
+        _request: Request<WriterStatusRequest>,
+    ) -> Result<tonic::Response<WriterStatusResponse>, tonic::Status> {
         let answer_delay = *self.answer_delay.lock();
         if !answer_delay.is_zero() {
             tokio::time::sleep(answer_delay).await;
@@ -141,60 +133,6 @@ impl CanonicalControl for MutableCanonicalControl {
             }
             None => Ok(tonic::Response::new(self.writer_status.lock().clone())),
         }
-    }
-
-    async fn event_page(
-        &self,
-        _request: Request<CanonicalEventPageRequest>,
-    ) -> Result<tonic::Response<CanonicalEventPageResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "fixture only serves writer status",
-        ))
-    }
-
-    async fn create_owner_checkpoint(
-        &self,
-        _request: Request<CreateCanonicalOwnerCheckpointRequest>,
-    ) -> Result<tonic::Response<CreateCanonicalOwnerCheckpointResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "fixture only serves writer status",
-        ))
-    }
-
-    async fn readmit_owner_checkpoint(
-        &self,
-        _request: Request<ReadmitCanonicalOwnerCheckpointRequest>,
-    ) -> Result<tonic::Response<CreateCanonicalOwnerCheckpointResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "fixture only serves writer status",
-        ))
-    }
-
-    async fn acquire_projection_build_lease(
-        &self,
-        _request: Request<AcquireCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<tonic::Response<CanonicalProjectionBuildLeaseResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "fixture only serves writer status",
-        ))
-    }
-
-    async fn renew_projection_build_lease(
-        &self,
-        _request: Request<RenewCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<tonic::Response<CanonicalProjectionBuildLeaseResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "fixture only serves writer status",
-        ))
-    }
-
-    async fn release_projection_build_lease(
-        &self,
-        _request: Request<ReleaseCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<tonic::Response<ReleaseCanonicalProjectionBuildLeaseResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "fixture only serves writer status",
-        ))
     }
 }
 
@@ -272,9 +210,9 @@ fn lifecycle_activations() -> NetworkUpgradeActivations {
         .unwrap_or_else(|_| NetworkUpgradeActivations::empty(Network::ZcashRegtest))
 }
 
-fn lifecycle_writer_status(store: &RocksDbCanonicalStore) -> CanonicalWriterStatusResponse {
+fn lifecycle_writer_status(store: &RocksDbCanonicalStore) -> WriterStatusResponse {
     let fence = store.event_fence();
-    CanonicalWriterStatusResponse {
+    WriterStatusResponse {
         network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
             .to_owned(),
         fence: Some(CanonicalWriterFence {
@@ -296,6 +234,7 @@ fn lifecycle_writer_status(store: &RocksDbCanonicalStore) -> CanonicalWriterStat
         tip_unconfirmed: false,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        ..Default::default()
     }
 }
 
@@ -411,7 +350,9 @@ async fn bootstrap_rejects_a_writer_fence_with_a_different_visible_block_count()
     let (shutdown_sender, shutdown_receiver) = oneshot::channel();
     let server = tokio::spawn(async move {
         Server::builder()
-            .add_service(CanonicalControlServer::new(control))
+            .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                control,
+            ))
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                 let _ = shutdown_receiver.await;
             })
@@ -467,7 +408,9 @@ async fn bootstrap_adopts_the_schedule_from_ready_publication()
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -540,7 +483,9 @@ async fn a_writer_that_never_answers_its_status_reaches_the_staleness_ceiling()
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
         }
@@ -620,7 +565,9 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -766,7 +713,9 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -919,7 +868,9 @@ async fn publisher_lifecycle_replaces_and_preserves_readiness_while_leased()
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -1109,7 +1060,7 @@ async fn publisher_refuses_at_once_while_the_writer_reports_store_damage()
     .await?;
     assert!(readiness.report().is_ready);
 
-    control.set_writer_status(CanonicalWriterStatusResponse {
+    control.set_writer_status(WriterStatusResponse {
         canonical_store_damaged: Some(zinder_proto::wire::canonical_store_damaged_detail(
             Some(BlockHeight::new(1)),
             None,
@@ -1177,7 +1128,7 @@ async fn damage_reported_while_a_candidate_trails_survives_a_later_outage()
     fence.event_sequence += 1;
     fence.visible_tip_height += 1;
     control.queue_writer_status(ahead.clone());
-    control.queue_writer_status(CanonicalWriterStatusResponse {
+    control.queue_writer_status(WriterStatusResponse {
         canonical_store_damaged: Some(zinder_proto::wire::canonical_store_damaged_detail(
             Some(BlockHeight::new(1)),
             None,
@@ -1524,7 +1475,9 @@ async fn serve_control(
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -1572,7 +1525,7 @@ async fn publisher_refuses_a_writer_with_an_unconfirmed_tip()
     let activations = lifecycle_activations();
     let (primary, _blocks) =
         lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
-    let unconfirmed_status = CanonicalWriterStatusResponse {
+    let unconfirmed_status = WriterStatusResponse {
         tip_unconfirmed: true,
         ..lifecycle_writer_status(&primary)
     };
@@ -1584,7 +1537,9 @@ async fn publisher_refuses_a_writer_with_an_unconfirmed_tip()
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -1633,7 +1588,7 @@ async fn publisher_refuses_a_writer_with_an_unconfirmed_tip()
 
     // A park, then a restarted writer that has not yet rediscovered it,
     // keeps the remembered halt instead of the unconfirmed cause.
-    control.set_writer_status(CanonicalWriterStatusResponse {
+    control.set_writer_status(WriterStatusResponse {
         reorg_window_exceeded: Some(zinder_proto::v1::ops::ReorgWindowExceededDetail {
             depth: 1_001,
             configured: 1_000,
@@ -1677,7 +1632,7 @@ async fn publisher_refuses_a_parked_writer_with_the_typed_halt()
         configured: 1_000,
         covered: Some(1_000),
     };
-    let parked_status = CanonicalWriterStatusResponse {
+    let parked_status = WriterStatusResponse {
         reorg_window_exceeded: Some(halt),
         ..lifecycle_writer_status(&primary)
     };
@@ -1689,7 +1644,9 @@ async fn publisher_refuses_a_parked_writer_with_the_typed_halt()
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -1770,7 +1727,9 @@ async fn rotation_attested_by_a_parked_writer_refuses_with_the_halt()
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -1814,7 +1773,7 @@ async fn rotation_attested_by_a_parked_writer_refuses_with_the_halt()
     // The refresh's first status is still following; the writer parks
     // before the status that attests the rotated reader.
     control.queue_writer_status(lifecycle_writer_status(&primary));
-    control.set_writer_status(CanonicalWriterStatusResponse {
+    control.set_writer_status(WriterStatusResponse {
         reorg_window_exceeded: Some(zinder_proto::v1::ops::ReorgWindowExceededDetail {
             depth: 1_001,
             configured: 1_000,
@@ -1904,7 +1863,9 @@ async fn publisher_keeps_refreshing_after_the_chain_crosses_a_later_admitted_act
         let control = control.clone();
         async move {
             Server::builder()
-                .add_service(CanonicalControlServer::new(control))
+                .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                    control,
+                ))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_receiver.await;
                 })
@@ -2056,7 +2017,9 @@ impl LongRangeHarness {
             let control = control.clone();
             async move {
                 Server::builder()
-                    .add_service(CanonicalControlServer::new(control))
+                    .add_service(zinder_testkit::IngestControlFixtureService::regtest_writer(
+                        control,
+                    ))
                     .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                         let _ = shutdown_receiver.await;
                     })
@@ -2226,11 +2189,11 @@ async fn light_wallet_probe_halt_requires_a_confirmed_writer_at_the_served_fence
     control.set_reorg_window_exceeded(None);
     let confirmed = lifecycle_writer_status(harness.writer.canonical_primary()?);
     for status in [
-        CanonicalWriterStatusResponse {
+        WriterStatusResponse {
             tip_unconfirmed: true,
             ..confirmed.clone()
         },
-        CanonicalWriterStatusResponse {
+        WriterStatusResponse {
             fence: None,
             ..confirmed
         },
@@ -2378,12 +2341,10 @@ async fn light_wallet_replaces_the_reader_after_a_fixed_fence_schedule_change()
     harness.control.set_available(true);
     let status = lifecycle_writer_status(harness.writer.canonical_primary()?);
     harness.control.queue_writer_status(status.clone());
-    harness
-        .control
-        .set_writer_status(CanonicalWriterStatusResponse {
-            network_upgrade_schedule: None,
-            ..status
-        });
+    harness.control.set_writer_status(WriterStatusResponse {
+        network_upgrade_schedule: None,
+        ..status
+    });
     harness.publisher.refresh().await;
     assert!(
         Arc::ptr_eq(&active, &harness.slot.capture()),

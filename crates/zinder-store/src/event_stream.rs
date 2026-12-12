@@ -21,7 +21,7 @@ const EVENT_STREAM_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 ///
 /// Mirrors the wire `EventStreamStart` oneof. `AfterCursor` resumes strictly
 /// after an opaque cursor previously delivered in an envelope;
-/// `EarliestRetained` replays from the retention floor; `LiveTail` resolves
+/// `EarliestRetained` replays from the retention floor; `NewEventsOnly` resolves
 /// once at subscribe time to the current stream head so only events applied
 /// after subscription are delivered.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,7 +31,7 @@ pub enum EventStreamStartPosition {
     /// Replay from the earliest retained event.
     EarliestRetained,
     /// Start at the stream head resolved at subscribe time.
-    LiveTail,
+    NewEventsOnly,
 }
 
 /// Resolved start of one chain-event subscription.

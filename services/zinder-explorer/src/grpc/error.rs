@@ -123,7 +123,7 @@ impl BoundaryError for ExplorerError {
         match self {
             Self::InvalidRequest(_) => ErrorReason::InvalidAddress,
             Self::DependencyNotConfigured(_) => ErrorReason::DependencyNotConfigured,
-            Self::UpstreamUnreachable(_) => ErrorReason::UpstreamUnreachable,
+            Self::UpstreamUnreachable(_) => ErrorReason::FederatedEndpointUnreachable,
             Self::NotMaterialized(_) => ErrorReason::ArtifactUnavailable,
             Self::UnsatisfiedPrecondition(_) => ErrorReason::ExplorerPreconditionUnsatisfied,
             Self::Unsupported(_) => ErrorReason::ExplorerMethodDisabled,

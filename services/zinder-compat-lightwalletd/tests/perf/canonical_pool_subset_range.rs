@@ -198,14 +198,14 @@ impl WalletQueryApi for CanonicalFallbackQuery {
             .await
     }
 
-    async fn transparent_addresses_unspent_outputs(
+    async fn transparent_batch_unspent_outputs(
         &self,
         addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
         self.inner
-            .transparent_addresses_unspent_outputs(addresses, start_height, at_epoch_id)
+            .transparent_batch_unspent_outputs(addresses, start_height, at_epoch_id)
             .await
     }
 

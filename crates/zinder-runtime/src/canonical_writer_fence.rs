@@ -1,6 +1,6 @@
 //! Canonical writer fence wire mapping.
 //!
-//! `CanonicalControl.WriterStatus` publishes the writer's visible canonical
+//! `IngestControl.WriterStatus` publishes the writer's visible canonical
 //! fence as one [`CanonicalWriterFence`] message. Every party that encodes or
 //! attests a fence builds the message here, so the writer's emission and each
 //! reader's expected fence agree field for field.

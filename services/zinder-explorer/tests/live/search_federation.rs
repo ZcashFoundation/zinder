@@ -15,7 +15,7 @@ use zinder_core::wire::{
 };
 use zinder_core::{BlockHash, BlockHeight, Network, TransactionId};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
-use zinder_proto::capabilities::EXPLORER_SEARCH_V1;
+use zinder_proto::capabilities::EXPLORER_QUERY_SEARCH_V1;
 use zinder_proto::v1::explorer::{
     NotPubliclyIndexableReason, SearchRequest, SearchResponse,
     explorer_query_server::ExplorerQuery as ExplorerQueryService, search_candidate,
@@ -312,7 +312,7 @@ fn assert_freshness(response: &SearchResponse) -> Result<()> {
         .freshness
         .as_ref()
         .ok_or_else(|| eyre!("search response missing freshness"))?;
-    assert_eq!(freshness.capability_version, EXPLORER_SEARCH_V1);
+    assert_eq!(freshness.capability, EXPLORER_QUERY_SEARCH_V1);
     assert!(
         freshness
             .chain_view

@@ -12,6 +12,10 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 
 ## Decision
 
+Each degraded entry in the protobuf report carries `dependency` and
+`dependency_cause`. A reader can distinguish the failing dependency from
+the cause that gates the service.
+
 1. **The serving pair alone admits traffic.** For native query and compatibility wallet serving, admission is the published canonical-and-wallet pair. For light-wallet serving, it is the published canonical generation at a fence the writer attests, with an upgrade schedule the writer attests. Every rule that guards the served chain still refuses traffic; [Readiness](../reference/readiness.md#wallet-serving-readers) lists them.
 2. **Dependency health is separate from writer attestation.** A node or ingest-control dependency failure appears under `degraded`. Loss of writer attestation closes the traffic gate when the staleness ceiling passes (decision 5). A parked writer's halt refuses traffic from any input.
 3. **Each request fails on its own.** An admitted request that needs the node attempts it independently of readiness probes. When no verified node answers, the request fails with `UNAVAILABLE` and `NODE_UNAVAILABLE`. Local overload, a failed endpoint verification, and a node that answers but refuses each have their own errors ([ADR-0003](0003-epoch-bound-reads-and-storage-roles.md) decision 7). A mempool request fails when ingest control does not answer. A probe observation can be up to a poll interval old, and request timeouts already bound each call.
@@ -83,6 +87,8 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 - **Reporting incomplete historical tree-state checkpoint coverage as `degraded` on readiness ([#500](https://github.com/ZcashFoundation/zinder/issues/500)).** Decisions 7 and 10 keep `/readyz` at 200 and gRPC health at `SERVING` even when `degraded` is non-empty, and operators alert on `degraded` for upstream dependency outages (`node_source`, `ingest_control`) under decisions 2 and 7; placing expected local densification warmup on upgraded or sparse stores under `degraded` conflates a dependency outage with restore-latency warmup rather than exposing a dedicated completion signal.
 
 ## Revision history
+
+- 2026-12-12. Named the degraded dependency on the native readiness report.
 
 - 2026-12-06. Decision 11 keeps readers serving below a writer that holds at an undecodable upgrade and refuses only answers that depend on the chain tip, across the wallet, lightwalletd, Explorer, and Cipherscan surfaces. Those answers gain a refusal while readiness admits traffic, and `ReadinessCause` gains `upgrade_not_decodable`, so the change shares `contract_revision` 18 with the other changes of this release window.
 - 2026-12-01. Retired compact-blocks compatibility serving from Context, Decision 1, and Evidence; light-wallet and wallet remain the compatibility serving compositions.

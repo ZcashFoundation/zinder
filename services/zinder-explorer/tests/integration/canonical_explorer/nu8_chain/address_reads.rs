@@ -9,7 +9,7 @@ use eyre::{Result, eyre};
 use zinder_core::wire::encode_rpc_transaction_id_hex;
 use zinder_core::{BlockHeight, TransparentLock, TransparentOutPoint};
 use zinder_proto::v1::wallet::{
-    TransparentAddressBalancesRequest, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressBalanceRequest, TransparentAddressTxIdsInRangeRequest,
     TransparentAddressUnspentOutputsRequest, transparent_address_tx_ids_chunk,
     transparent_unspent_outputs_chunk, wallet_query_client::WalletQueryClient,
 };
@@ -73,7 +73,7 @@ async fn assert_reads_match_the_node(
     tip_height: BlockHeight,
 ) -> Result<()> {
     let balance = client
-        .transparent_address_balances(TransparentAddressBalancesRequest {
+        .transparent_address_balance(TransparentAddressBalanceRequest {
             addresses: vec![lookup(address)],
             at_epoch_id: None,
             at_visible_tip: None,

@@ -211,7 +211,7 @@ async fn assert_standard_fee(
             surface,
             next_block_height = next_block_height.value(),
             nu7_height = nu7_height.value(),
-            fee_zat = fee.fee_zat(),
+            fee_zat = fee.marginal_fee_zat(),
             estimator_version = fee.estimator_version(),
             "GetStandardFee"
         );

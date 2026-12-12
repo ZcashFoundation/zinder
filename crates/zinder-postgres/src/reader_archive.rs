@@ -530,7 +530,7 @@ pub(crate) async fn resolve_wallet_chain_event_stream_start_txn(
             cursor: None,
             family: requested_family,
         }),
-        EventStreamStartPosition::LiveTail => {
+        EventStreamStartPosition::NewEventsOnly => {
             if identity.visible_event_sequence == 0 {
                 return Ok(ChainEventStreamResume {
                     cursor: None,

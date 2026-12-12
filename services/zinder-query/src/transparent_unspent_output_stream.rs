@@ -959,7 +959,7 @@ mod tests {
     }
 
     type NativeBatchStream = <crate::WalletQueryGrpcAdapter<WalletServingQuery<(), crate::AdmittedIngestControl>>
-        as zinder_proto::v1::wallet::wallet_query_server::WalletQuery>::TransparentAddressesUnspentOutputsStream;
+        as zinder_proto::v1::wallet::wallet_query_server::WalletQuery>::TransparentBatchUnspentOutputsStream;
 
     async fn assert_batch_epoch(
         fixture: &CountedPair,
@@ -1106,8 +1106,8 @@ mod tests {
                 })
                 .collect();
             let response = adapter
-                .transparent_addresses_unspent_outputs(tonic::Request::new(
-                    wallet::TransparentAddressesUnspentOutputsRequest {
+                .transparent_batch_unspent_outputs(tonic::Request::new(
+                    wallet::TransparentBatchUnspentOutputsRequest {
                         addresses,
                         start_height: 2,
                         at_epoch_id: Some(self.pair.chain_epoch().id.value()),
@@ -1149,7 +1149,7 @@ mod tests {
             lock_hash: TransparentLockHash,
         ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
             self.query
-                .transparent_addresses_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
+                .transparent_batch_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
                 .await
         }
 

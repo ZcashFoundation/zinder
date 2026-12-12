@@ -604,7 +604,7 @@ pub(crate) async fn chain_event_starts_resolve_to_a_resume_position<H: ReaderHar
 
     let live_tail = reader
         .resolve_wallet_chain_event_stream_start(
-            EventStreamStartPosition::LiveTail,
+            EventStreamStartPosition::NewEventsOnly,
             ChainEventStreamFamily::Visible,
         )
         .await?;
@@ -659,7 +659,7 @@ pub(crate) async fn the_settled_stream_commits_each_newly_settled_range<H: Reade
     let tail = harness
         .canonical_reader()?
         .resolve_wallet_chain_event_stream_start(
-            EventStreamStartPosition::LiveTail,
+            EventStreamStartPosition::NewEventsOnly,
             ChainEventStreamFamily::Settled,
         )
         .await?;

@@ -15,12 +15,12 @@ use crate::{
     TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
 };
 use zinder_core::{
-    BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
-    BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
-    BroadcastUnknown, ChainEpoch, CompactBlockArtifact, MinedTransactionChainContext, Network,
-    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
-    TransactionLocation, TransparentAddressTxIndexArtifact, TransparentLock, TransparentLockHash,
-    TransparentOutPoint, TransparentUnspentOutput, TxStatus,
+    BlockBlobArtifact, BroadcastAccepted, BroadcastDuplicate, BroadcastInvalidEncoding,
+    BroadcastQueued, BroadcastRejected, BroadcastRejectionReason, BroadcastUnknown, ChainEpoch,
+    CompactBlockArtifact, MinedTransactionChainContext, Network, NetworkUpgradeActivations,
+    ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome, TransactionLocation,
+    TransparentAddressTxIndexArtifact, TransparentLock, TransparentLockHash, TransparentOutPoint,
+    TransparentUnspentOutput, TxStatus,
     wire::{
         TransparentAddressError, TransparentAddressTextError, TransparentAddressTextKind,
         encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex,
@@ -33,7 +33,7 @@ use zinder_proto::wire::{
     transparent_unspent_output_message,
 };
 pub(super) use zinder_store::chain_view_message as build_chain_view_message;
-use zinder_store::{ChainEventEncodeError, chain_event_envelope_message};
+use zinder_store::{ChainEventEncodeError, block_id_message, chain_event_envelope_message};
 
 /// Encodes the configured node's advertised network-upgrade schedule.
 pub(super) fn build_network_upgrade_activations_response(
@@ -107,7 +107,7 @@ pub(super) fn build_wallet_server_info(
 
     wallet::WalletServerInfo {
         common: Some(common),
-        schema_version: metadata.schema_version,
+        artifact_schema_version: metadata.schema_version,
         reorg_window_blocks: metadata.reorg_window_blocks,
         node: Some(build_node_capabilities_descriptor(upstream)),
     }
@@ -261,7 +261,7 @@ pub(super) fn build_transparent_address_tx_ids_chunk(
             wallet::TransparentAddressTxId {
                 transaction_id: encode_rpc_transaction_id_hex(artifact.transaction_id),
                 block_height: artifact.block_height.value(),
-                tx_index_in_block: artifact.tx_index_in_block,
+                transaction_index: artifact.tx_index_in_block,
                 block_hash: encode_rpc_block_hash_hex(artifact.block_hash),
                 cursor,
             },
@@ -324,7 +324,7 @@ pub(super) fn build_visible_tip_block_response(
 ) -> wallet::VisibleTipBlockResponse {
     wallet::VisibleTipBlockResponse {
         chain_view: Some(build_chain_view_message(visible_tip_block.chain_epoch)),
-        visible_tip_block: Some(build_block_id_message(
+        visible_tip_block: Some(block_id_message(
             visible_tip_block.height,
             visible_tip_block.block_hash,
         )),
@@ -336,7 +336,7 @@ pub(super) fn build_settled_tip_block_response(
 ) -> wallet::SettledTipBlockResponse {
     wallet::SettledTipBlockResponse {
         chain_view: Some(build_chain_view_message(settled_tip_block.chain_epoch)),
-        settled_tip_block: Some(build_block_id_message(
+        settled_tip_block: Some(block_id_message(
             settled_tip_block.height,
             settled_tip_block.block_hash,
         )),
@@ -346,7 +346,7 @@ pub(super) fn build_settled_tip_block_response(
 pub(super) fn build_block_id_response(response: BlockIdAtEpoch) -> wallet::BlockIdResponse {
     wallet::BlockIdResponse {
         chain_view: Some(build_chain_view_message(response.chain_epoch)),
-        block_id: Some(build_block_id_message(
+        block_id: Some(block_id_message(
             response.block_id.height,
             response.block_id.hash,
         )),
@@ -360,14 +360,14 @@ pub(super) fn build_block_header_response(
     wallet::BlockHeaderResponse {
         chain_view: Some(build_chain_view_message(response.chain_epoch)),
         block_header: Some(wallet::BlockHeader {
-            block_id: Some(build_block_id_message(
+            block_id: Some(block_id_message(
                 header.block_id.height,
                 header.block_id.hash,
             )),
             previous_block_hash: encode_rpc_block_hash_hex(header.previous_block_hash),
             merkle_root_hash: encode_rpc_merkle_root_hex(header.merkle_root_hash),
             commitment_bytes: header.commitment_bytes.to_vec(),
-            block_time: header.block_time,
+            block_time_unix_seconds: header.block_time,
             bits: header.bits,
             nonce: header.nonce.to_vec(),
             version: header.version,
@@ -438,7 +438,7 @@ fn build_mined_transaction_chain_context_message(
 ) -> wallet::MinedTransactionChainContext {
     wallet::MinedTransactionChainContext {
         consensus_branch_id: chain_context.consensus_branch_id.value(),
-        block_time: chain_context.block_time,
+        block_time_unix_seconds: chain_context.block_time,
         confirmations: chain_context.confirmations,
     }
 }
@@ -450,7 +450,7 @@ fn build_mined_block_location_message(
         transaction_id: encode_rpc_transaction_id_hex(transaction.transaction_id),
         block_height: transaction.block_height.value(),
         block_hash: encode_rpc_block_hash_hex(transaction.block_hash),
-        tx_index_in_block: transaction.tx_index_in_block,
+        transaction_index: transaction.tx_index_in_block,
     }
 }
 
@@ -462,8 +462,8 @@ pub(super) fn build_tree_state_response(
         chain_view: Some(build_chain_view_message(tree_state.chain_epoch)),
         height: tree_state.height.value(),
         block_hash: encode_rpc_block_hash_hex(tree_state.block_hash),
-        payload_bytes,
-        block_time_seconds: Some(tree_state.block_time_seconds),
+        tree_state_json: payload_bytes,
+        block_time_unix_seconds: Some(tree_state.block_time_seconds),
     })
 }
 
@@ -622,16 +622,6 @@ fn map_chain_event_encode_error(error: ChainEventEncodeError) -> QueryError {
     }
 }
 
-fn build_block_id_message(
-    height: BlockHeight,
-    block_hash: zinder_core::BlockHash,
-) -> wallet::BlockId {
-    wallet::BlockId {
-        height: height.value(),
-        block_hash: encode_rpc_block_hash_hex(block_hash),
-    }
-}
-
 fn build_compact_block_message(compact_block: &CompactBlockArtifact) -> wallet::CompactBlock {
     compact_block_message(compact_block)
 }
@@ -640,8 +630,8 @@ pub(super) fn build_full_block_message(block_blob: BlockBlobArtifact) -> wallet:
     wallet::FullBlock {
         height: block_blob.height.value(),
         block_hash: encode_rpc_block_hash_hex(block_blob.block_hash),
-        payload_bytes: block_blob.raw_block_bytes,
-        parent_block_hash: encode_rpc_block_hash_hex(block_blob.parent_hash),
+        raw_block_bytes: block_blob.raw_block_bytes,
+        previous_block_hash: encode_rpc_block_hash_hex(block_blob.parent_hash),
     }
 }
 

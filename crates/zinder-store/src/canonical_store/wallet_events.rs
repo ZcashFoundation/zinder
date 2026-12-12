@@ -121,7 +121,7 @@ impl RocksDbCanonicalSecondary {
                 cursor: None,
                 family: requested_family,
             }),
-            EventStreamStartPosition::LiveTail => {
+            EventStreamStartPosition::NewEventsOnly => {
                 let event_sequence = self.ready_evidence.visible_event_sequence;
                 if event_sequence == 0 {
                     return Ok(ChainEventStreamResume {

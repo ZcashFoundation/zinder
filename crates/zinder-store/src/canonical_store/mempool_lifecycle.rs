@@ -499,7 +499,7 @@ impl RocksDbCanonicalStore {
                 )?;
                 (Some(cursor.clone()), next_sequence.saturating_sub(1))
             }
-            EventStreamStartPosition::LiveTail => {
+            EventStreamStartPosition::NewEventsOnly => {
                 if current_event_sequence == 0 {
                     (None, 0)
                 } else {
@@ -536,14 +536,14 @@ impl RocksDbCanonicalStore {
             let cursor = StreamCursorTokenV1::from_bytes(cursor_bytes.to_vec());
             let payload = cursor
                 .decode_snapshot_page(self.network(), self.cursor_auth_key)
-                .map_err(|_| CanonicalStoreError::MempoolSnapshotCursorInvalid {
+                .map_err(|_| CanonicalStoreError::MempoolSnapshotPageCursorInvalid {
                     reason: "cursor token failed validation",
                 })?;
             if payload
                 .events_resume_anchor
                 .is_some_and(|anchor| anchor.event_sequence > current_event_sequence)
             {
-                return Err(CanonicalStoreError::MempoolSnapshotCursorExpired {
+                return Err(CanonicalStoreError::MempoolSnapshotPageCursorExpired {
                     anchor_event_sequence: payload
                         .events_resume_anchor
                         .map_or(0, |anchor| anchor.event_sequence),
@@ -581,7 +581,7 @@ impl RocksDbCanonicalStore {
             },
             self.cursor_auth_key,
         )
-        .map_err(|_| CanonicalStoreError::MempoolSnapshotCursorInvalid {
+        .map_err(|_| CanonicalStoreError::MempoolSnapshotPageCursorInvalid {
             reason: "cursor authentication key could not initialize the MAC",
         })
     }

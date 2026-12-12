@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package zinder.v1.ingest;
 
+import "zinder/v1/chain/chain.proto";
 import "zinder/v1/ops/readiness.proto";
 import "zinder/v1/ops/server_info.proto";
 import "zinder/v1/wallet/wallet.proto";
@@ -47,8 +48,8 @@ enum WriterPhase {
 
 }
 
-// Private ingest control-plane response used by colocated secondary readers
-// to compute RocksDB-secondary replica lag.
+// Writer progress and canonical evidence for readers. When both are present,
+// the epoch and fence identify the same committed chain state.
 message WriterStatusResponse {
   // Cross-plane chain-state envelope. The writer's latest committed chain
   // epoch (with its visible and settled tips) rides on
@@ -62,7 +63,7 @@ message WriterStatusResponse {
   // starts, or before it observes a node tip. Absent when the writer
   // has not committed a chain epoch yet, or while a parked writer can no
   // longer read its epoch.
-  optional zinder.v1.wallet.ChainView chain_view = 1;
+  optional zinder.v1.chain.ChainView chain_view = 1;
 
   // Stable public network name, such as "zcash-regtest". Carried outside
   // `chain_view` because it is known before the first commit.
@@ -90,6 +91,40 @@ message WriterStatusResponse {
   // Carries the same payload `ReadinessReport` surfaces under
   // `cause=reorg_window_exceeded`. ADR-0010.
   optional zinder.v1.ops.ReorgWindowExceededDetail reorg_window_exceeded = 9;
+
+  // Unavailable before the first commit or when a parked store cannot be read.
+  CanonicalWriterFence fence = 10;
+  // First retained sequence available for event replay.
+  uint64 oldest_retained_event_sequence = 11;
+  // Activation schedule the writer admitted for this store. Absent only when
+  // no writer of this release has opened the store. The immutable
+  // construction fingerprint is reported separately in checkpoint evidence.
+  CanonicalNetworkUpgradeSchedule network_upgrade_schedule = 12;
+  // Set while the canonical writer has not confirmed its store's visible tip
+  // against its node since it opened the store: until a source observation
+  // finds that tip on the node's branch, or the writer commits past it. A
+  // parked writer also sets it. `fence` is then the persisted fence, which
+  // may sit on a branch the node abandoned while the writer was down, so
+  // wallet-serving readers must not report ready on it. The projector may
+  // keep converging on it. ADR-0010.
+  bool tip_unconfirmed = 14;
+  // Set while the canonical writer reports damage in its store: a stored row
+  // failed verification, the writer reopened a store it last found damaged
+  // and has not yet checked that row again, or it cannot read the record of
+  // its last verification and has not yet verified the store again. `fence`
+  // stays the writer's current fence and the writer keeps committing, so the
+  // projector may keep converging on it, but wallet-serving readers must
+  // refuse traffic with the typed cause instead of attesting it. A parked
+  // writer can set this beside `reorg_window_exceeded`, whose halt readers
+  // report first.
+  optional zinder.v1.ops.CanonicalStoreDamagedDetail canonical_store_damaged = 15;
+  // Set while the canonical writer holds its store at the last block it
+  // decoded because the next block uses a network upgrade this build cannot
+  // decode. `fence` stays the writer's current fence and the writer still
+  // confirms it against its node, so wallet-serving readers keep serving
+  // ranges below it, but they report the typed cause and refuse calls that
+  // answer with the chain tip.
+  optional zinder.v1.ops.UpgradeNotDecodableDetail upgrade_not_decodable = 16;
 }
 
 // Private point lookup for one transaction in the writer's live mempool
@@ -106,52 +141,6 @@ message CanonicalWriterFence {
   bytes visible_tip_hash = 4;
   bytes canonical_sequence_digest = 5;
   uint64 visible_block_count = 6;
-}
-
-// Status request for the canonical writer.
-message CanonicalWriterStatusRequest {}
-
-// Status used by projectors and secondary readers to authenticate their view.
-message CanonicalWriterStatusResponse {
-  string network_name = 1;
-  CanonicalWriterFence fence = 2;
-  uint64 oldest_retained_event_sequence = 3;
-  // Activation schedule the writer admitted for this store. Absent only when
-  // no writer of this release has opened the store. The immutable
-  // construction fingerprint is reported separately in checkpoint evidence.
-  CanonicalNetworkUpgradeSchedule network_upgrade_schedule = 4;
-  // Set while the canonical writer is parked because a replacement crossed
-  // its reorg window. `fence` is then the frozen fence the parked writer
-  // still serves, so readers stay converged, but they must refuse wallet
-  // traffic with the typed halt instead of reporting ready. Absent from
-  // writers that predate this field. ADR-0010.
-  optional zinder.v1.ops.ReorgWindowExceededDetail reorg_window_exceeded = 5;
-  // Set while the canonical writer has not confirmed its store's visible tip
-  // against its node since it opened the store: until a source observation
-  // finds that tip on the node's branch, or the writer commits past it. A
-  // parked writer also sets it. `fence` is then the persisted fence, which
-  // may sit on a branch the node abandoned while the writer was down, so
-  // wallet-serving readers must not report ready on it. The projector may
-  // keep converging on it. Writers that predate this field never set it, and
-  // readers then attest the fence as before. ADR-0010.
-  bool tip_unconfirmed = 6;
-  // Set while the canonical writer reports damage in its store: a stored row
-  // failed verification, the writer reopened a store it last found damaged
-  // and has not yet checked that row again, or it cannot read the record of
-  // its last verification and has not yet verified the store again. `fence`
-  // stays the writer's current fence and the writer keeps committing, so the
-  // projector may keep converging on it, but wallet-serving readers must
-  // refuse traffic with the typed cause instead of attesting it. A parked
-  // writer can set this beside `reorg_window_exceeded`, whose halt readers
-  // report first. Writers that predate this field never set it.
-  optional zinder.v1.ops.CanonicalStoreDamagedDetail canonical_store_damaged = 7;
-  // Set while the canonical writer holds its store at the last block it
-  // decoded because the next block uses a network upgrade this build cannot
-  // decode. `fence` stays the writer's current fence and the writer still
-  // confirms it against its node, so wallet-serving readers keep serving
-  // ranges below it, but they report the typed cause and refuse calls that
-  // answer with the chain tip. Writers that predate this field never set it.
-  optional zinder.v1.ops.UpgradeNotDecodableDetail upgrade_not_decodable = 8;
 }
 
 // One node-advertised network-upgrade activation in an admitted schedule.
@@ -360,7 +349,6 @@ message ReadmitCanonicalOwnerCheckpointRequest {
 // Every mutation is serialized by the canonical writer; clients never open a
 // second primary handle to acquire leases or change event retention.
 service CanonicalControl {
-  rpc WriterStatus(CanonicalWriterStatusRequest) returns (CanonicalWriterStatusResponse);
   rpc EventPage(CanonicalEventPageRequest) returns (CanonicalEventPageResponse);
   rpc CreateOwnerCheckpoint(CreateCanonicalOwnerCheckpointRequest)
       returns (CreateCanonicalOwnerCheckpointResponse);
@@ -372,40 +360,6 @@ service CanonicalControl {
       returns (CanonicalProjectionBuildLeaseResponse);
   rpc ReleaseProjectionBuildLease(ReleaseCanonicalProjectionBuildLeaseRequest)
       returns (ReleaseCanonicalProjectionBuildLeaseResponse);
-}
-
-// Requests a coherent, capture-only checkpoint bundle from the wallet
-// projection owner. `candidate_id` is opaque: it is never interpreted as a
-// filesystem path by the service.
-message CreateStateBundleCaptureRequest {
-  string candidate_id = 1;
-  // Return the original receipt when this candidate already has a complete
-  // manifest. The default requires a fresh candidate.
-  bool reuse_completed = 2;
-}
-
-// Identifies a state bundle that was fully captured and whose manifest was
-// published last. Archive, restore, and serving-lane activation are outside
-// this RPC's contract.
-message CreateStateBundleCaptureResponse {
-  string candidate_id = 1;
-  string state_bundle_identity = 2;
-  uint32 state_bundle_format_version = 3;
-  string topology = 4;
-  string network_name = 5;
-  uint64 chain_epoch_id = 6;
-  uint64 chain_event_sequence = 7;
-  uint32 visible_tip_height = 8;
-  // SHA-256 of the exact state-bundle.json bytes published by the owner.
-  bytes state_bundle_manifest_sha256 = 9;
-}
-
-// Private, loopback-only owner control plane for the running wallet
-// projector. It is deliberately separate from the public query and ops
-// planes, and must authenticate every request with a bearer token.
-service ProjectorControl {
-  rpc CreateStateBundleCapture(CreateStateBundleCaptureRequest)
-      returns (CreateStateBundleCaptureResponse);
 }
 
 // Private ingest control-plane RPCs for colocated read replicas.

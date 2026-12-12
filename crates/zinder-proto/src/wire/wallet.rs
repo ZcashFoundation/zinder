@@ -103,7 +103,7 @@ impl WalletWireDecodeError {
             | Self::LockHashMismatch { field } => field,
             Self::InconsistentMempoolIndexes => "mempool_entry.transparent_indexes",
             Self::InvalidChainEpoch => "chain_epoch",
-            Self::InvalidCompactTransactionOrder => "compact_block.transactions.index",
+            Self::InvalidCompactTransactionOrder => "compact_block.transactions.transaction_index",
         }
     }
 }
@@ -126,7 +126,7 @@ pub fn compact_block_message_for_pools(
         height: block.height().value(),
         block_hash: encode_rpc_block_hash_hex(block.block_hash()),
         previous_block_hash: encode_rpc_block_hash_hex(block.previous_block_hash()),
-        time: block.time(),
+        block_time_unix_seconds: block.time(),
         transactions: block
             .transactions()
             .iter()
@@ -144,9 +144,11 @@ pub fn compact_block_message_for_pools(
                     return None;
                 }
                 Some(wallet::CompactTransaction {
-                    index: transaction.index,
-                    transaction_id: encode_internal_transaction_id(transaction.transaction_id)
-                        .to_vec(),
+                    transaction_index: transaction.index,
+                    transaction_id_protocol_bytes: encode_internal_transaction_id(
+                        transaction.transaction_id,
+                    )
+                    .to_vec(),
                     data: Some(scan_fields),
                 })
             })
@@ -179,10 +181,10 @@ pub fn compact_block_from_message(
         .into_iter()
         .map(|transaction| {
             Ok(CompactTransaction {
-                index: transaction.index,
+                index: transaction.transaction_index,
                 transaction_id: TransactionId::from_bytes(fixed_bytes(
-                    "compact_transaction.transaction_id",
-                    transaction.transaction_id,
+                    "compact_transaction.transaction_id_protocol_bytes",
+                    transaction.transaction_id_protocol_bytes,
                 )?),
                 data: compact_transaction_data_from_message(transaction.data.ok_or(
                     WalletWireDecodeError::MissingField {
@@ -202,7 +204,7 @@ pub fn compact_block_from_message(
             "compact_block.previous_block_hash",
             &message.previous_block_hash,
         )?,
-        message.time,
+        message.block_time_unix_seconds,
         transactions,
         CompactChainMetadata {
             sapling_commitment_tree_size: metadata.sapling_commitment_tree_size,
@@ -292,7 +294,7 @@ fn compact_transaction_data_message_for_pools(
                 0
             })
             .map(|input| wallet::CompactTransparentInput {
-                previous_transaction_id: encode_internal_transaction_id(
+                previous_transaction_id_protocol_bytes: encode_internal_transaction_id(
                     input.previous_transaction_id,
                 )
                 .to_vec(),
@@ -374,8 +376,8 @@ pub fn compact_transaction_data_from_message(
             .map(|input| {
                 Ok(CompactTransparentInput {
                     previous_transaction_id: TransactionId::from_bytes(fixed_bytes(
-                        "compact_transparent_input.previous_transaction_id",
-                        input.previous_transaction_id,
+                        "compact_transparent_input.previous_transaction_id_protocol_bytes",
+                        input.previous_transaction_id_protocol_bytes,
                     )?),
                     previous_output_index: input.previous_output_index,
                 })
@@ -565,48 +567,48 @@ fn post_quantum_lock_from_message(
 
 /// Encodes a chain epoch for wallet messages.
 #[must_use]
-pub fn chain_epoch_message(epoch: ChainEpoch) -> wallet::ChainEpoch {
-    wallet::ChainEpoch {
+pub fn chain_epoch_message(epoch: ChainEpoch) -> crate::v1::chain::ChainEpoch {
+    crate::v1::chain::ChainEpoch {
         chain_epoch_id: epoch.id.value(),
         network_name: encode_zinder_native_chain_name(epoch.network).to_owned(),
-        visible_tip: Some(wallet::BlockTip {
+        visible_tip: Some(crate::v1::chain::BlockId {
             height: epoch.visible_tip_height.value(),
-            hash: encode_rpc_block_hash_hex(epoch.visible_tip_hash),
+            block_hash: encode_rpc_block_hash_hex(epoch.visible_tip_hash),
         }),
-        settled_tip: Some(wallet::BlockTip {
+        settled_tip: Some(crate::v1::chain::BlockId {
             height: epoch.settled_tip_height.value(),
-            hash: encode_rpc_block_hash_hex(epoch.settled_tip_hash),
+            block_hash: encode_rpc_block_hash_hex(epoch.settled_tip_hash),
         }),
         artifact_schema_version: u32::from(epoch.artifact_schema_version.value()),
         sapling_commitment_tree_size: epoch.tip_metadata.sapling_commitment_tree_size,
         orchard_commitment_tree_size: epoch.tip_metadata.orchard_commitment_tree_size,
         ironwood_commitment_tree_size: epoch.tip_metadata.ironwood_commitment_tree_size,
-        created_at_millis: epoch.created_at.value(),
+        created_at_unix_millis: epoch.created_at.value(),
     }
 }
 
 /// Encodes an epoch pin as the `at_visible_tip` of a wallet request.
 #[must_use]
-pub fn chain_epoch_pin_message(pin: ChainEpochPin) -> wallet::BlockTip {
-    wallet::BlockTip {
+pub fn chain_epoch_pin_message(pin: ChainEpochPin) -> crate::v1::chain::BlockId {
+    crate::v1::chain::BlockId {
         height: pin.visible_tip_height.value(),
-        hash: encode_rpc_block_hash_hex(pin.visible_tip_hash),
+        block_hash: encode_rpc_block_hash_hex(pin.visible_tip_hash),
     }
 }
 
 /// Decodes the `at_visible_tip` of a wallet request.
 pub fn chain_epoch_pin_from_message(
-    message: &wallet::BlockTip,
+    message: &crate::v1::chain::BlockId,
 ) -> Result<ChainEpochPin, WalletWireDecodeError> {
     Ok(ChainEpochPin::new(
         BlockHeight::new(message.height),
-        decode_block_hash("at_visible_tip.hash", &message.hash)?,
+        decode_block_hash("at_visible_tip.block_hash", &message.block_hash)?,
     ))
 }
 
 /// Decodes a chain epoch from a wallet message.
 pub fn chain_epoch_from_message(
-    message: wallet::ChainEpoch,
+    message: crate::v1::chain::ChainEpoch,
 ) -> Result<ChainEpoch, WalletWireDecodeError> {
     let visible = message
         .visible_tip
@@ -618,8 +620,10 @@ pub fn chain_epoch_from_message(
         .ok_or(WalletWireDecodeError::MissingField {
             field: "chain_epoch.settled_tip",
         })?;
-    let visible_tip_hash = decode_block_hash("chain_epoch.visible_tip.hash", &visible.hash)?;
-    let settled_tip_hash = decode_block_hash("chain_epoch.settled_tip.hash", &settled.hash)?;
+    let visible_tip_hash =
+        decode_block_hash("chain_epoch.visible_tip.block_hash", &visible.block_hash)?;
+    let settled_tip_hash =
+        decode_block_hash("chain_epoch.settled_tip.block_hash", &settled.block_hash)?;
     if settled.height > visible.height
         || (settled.height == visible.height && settled_tip_hash != visible_tip_hash)
     {
@@ -650,7 +654,7 @@ pub fn chain_epoch_from_message(
             message.orchard_commitment_tree_size,
             message.ironwood_commitment_tree_size,
         ),
-        created_at: UnixTimestampMillis::new(message.created_at_millis),
+        created_at: UnixTimestampMillis::new(message.created_at_unix_millis),
     })
 }
 
@@ -808,7 +812,7 @@ pub fn transparent_outpoint_spend_status_entry_message(
         } => Status::SpentBy(wallet::TransparentOutpointSpentBy {
             spending_transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             input_index,
-            block: Some(wallet::BlockId {
+            block: Some(crate::v1::chain::BlockId {
                 height: block.height.value(),
                 block_hash: encode_rpc_block_hash_hex(block.hash),
             }),
@@ -1003,7 +1007,7 @@ pub fn compact_pool_from_message(pool: i32) -> Option<CompactPool> {
 #[must_use]
 pub const fn standard_fee_message(fee: StandardFee) -> wallet::StandardFeeResponse {
     wallet::StandardFeeResponse {
-        fee_zat: fee.fee_zat(),
+        marginal_fee_zat: fee.marginal_fee_zat(),
         estimator_version: fee.estimator_version(),
     }
 }
@@ -1013,7 +1017,7 @@ pub const fn standard_fee_message(fee: StandardFee) -> wallet::StandardFeeRespon
 pub const fn standard_fee_from_message(
     message: wallet::StandardFeeResponse,
 ) -> Option<StandardFee> {
-    StandardFee::new(message.fee_zat, message.estimator_version)
+    StandardFee::new(message.marginal_fee_zat, message.estimator_version)
 }
 
 /// Encodes a canonical block's selected shielded nullifiers.
@@ -1025,13 +1029,14 @@ pub fn compact_block_nullifiers_message(
         height: block.height.value(),
         block_hash: encode_rpc_block_hash_hex(block.block_hash),
         previous_block_hash: encode_rpc_block_hash_hex(block.previous_block_hash),
-        time: block.time,
+        block_time_unix_seconds: block.time,
         transactions: block
             .transactions
             .iter()
             .map(|tx| wallet::CompactTransactionNullifiers {
-                index: tx.index,
-                transaction_id: encode_internal_transaction_id(tx.transaction_id).to_vec(),
+                transaction_index: tx.index,
+                transaction_id_protocol_bytes: encode_internal_transaction_id(tx.transaction_id)
+                    .to_vec(),
                 sapling_nullifiers: tx.sapling_nullifiers.iter().map(|nf| nf.to_vec()).collect(),
                 orchard_nullifiers: tx.orchard_nullifiers.iter().map(|nf| nf.to_vec()).collect(),
                 ironwood_nullifiers: tx
@@ -1053,10 +1058,10 @@ pub fn compact_block_nullifiers_from_message(
         .into_iter()
         .map(|tx| {
             Ok(CompactTransactionNullifiers {
-                index: tx.index,
+                index: tx.transaction_index,
                 transaction_id: TransactionId::from_bytes(fixed_bytes(
-                    "nullifiers.transaction_id",
-                    tx.transaction_id,
+                    "nullifiers.transaction_id_protocol_bytes",
+                    tx.transaction_id_protocol_bytes,
                 )?),
                 sapling_nullifiers: decode_nullifiers(
                     "nullifiers.sapling_nullifiers",
@@ -1086,7 +1091,7 @@ pub fn compact_block_nullifiers_from_message(
             "nullifiers.previous_block_hash",
             &block.previous_block_hash,
         )?,
-        time: block.time,
+        time: block.block_time_unix_seconds,
         transactions,
     })
 }
@@ -1127,7 +1132,7 @@ pub fn decode_projected_block_nullifiers(
         transactions.push(CompactTransactionNullifiers {
             index: tx.index,
             transaction_id: TransactionId::from_bytes(fixed_bytes(
-                "nullifiers.transaction_id",
+                "nullifiers.transaction_id_protocol_bytes",
                 tx.txid,
             )?),
             sapling_nullifiers: decode_nullifiers(

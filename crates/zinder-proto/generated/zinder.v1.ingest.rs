@@ -21,8 +21,8 @@ pub struct ServerInfoResponse {
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WriterStatusRequest {}
-/// Private ingest control-plane response used by colocated secondary readers
-/// to compute RocksDB-secondary replica lag.
+/// Writer progress and canonical evidence for readers. When both are present,
+/// the epoch and fence identify the same committed chain state.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WriterStatusResponse {
@@ -39,7 +39,7 @@ pub struct WriterStatusResponse {
     /// has not committed a chain epoch yet, or while a parked writer can no
     /// longer read its epoch.
     #[prost(message, optional, tag = "1")]
-    pub chain_view: ::core::option::Option<super::wallet::ChainView>,
+    pub chain_view: ::core::option::Option<super::chain::ChainView>,
     /// Stable public network name, such as "zcash-regtest". Carried outside
     /// `chain_view` because it is known before the first commit.
     #[prost(string, tag = "2")]
@@ -69,6 +69,51 @@ pub struct WriterStatusResponse {
     pub reorg_window_exceeded: ::core::option::Option<
         super::ops::ReorgWindowExceededDetail,
     >,
+    /// Unavailable before the first commit or when a parked store cannot be read.
+    #[prost(message, optional, tag = "10")]
+    pub fence: ::core::option::Option<CanonicalWriterFence>,
+    /// First retained sequence available for event replay.
+    #[prost(uint64, tag = "11")]
+    pub oldest_retained_event_sequence: u64,
+    /// Activation schedule the writer admitted for this store. Absent only when
+    /// no writer of this release has opened the store. The immutable
+    /// construction fingerprint is reported separately in checkpoint evidence.
+    #[prost(message, optional, tag = "12")]
+    pub network_upgrade_schedule: ::core::option::Option<
+        CanonicalNetworkUpgradeSchedule,
+    >,
+    /// Set while the canonical writer has not confirmed its store's visible tip
+    /// against its node since it opened the store: until a source observation
+    /// finds that tip on the node's branch, or the writer commits past it. A
+    /// parked writer also sets it. `fence` is then the persisted fence, which
+    /// may sit on a branch the node abandoned while the writer was down, so
+    /// wallet-serving readers must not report ready on it. The projector may
+    /// keep converging on it. ADR-0010.
+    #[prost(bool, tag = "14")]
+    pub tip_unconfirmed: bool,
+    /// Set while the canonical writer reports damage in its store: a stored row
+    /// failed verification, the writer reopened a store it last found damaged
+    /// and has not yet checked that row again, or it cannot read the record of
+    /// its last verification and has not yet verified the store again. `fence`
+    /// stays the writer's current fence and the writer keeps committing, so the
+    /// projector may keep converging on it, but wallet-serving readers must
+    /// refuse traffic with the typed cause instead of attesting it. A parked
+    /// writer can set this beside `reorg_window_exceeded`, whose halt readers
+    /// report first.
+    #[prost(message, optional, tag = "15")]
+    pub canonical_store_damaged: ::core::option::Option<
+        super::ops::CanonicalStoreDamagedDetail,
+    >,
+    /// Set while the canonical writer holds its store at the last block it
+    /// decoded because the next block uses a network upgrade this build cannot
+    /// decode. `fence` stays the writer's current fence and the writer still
+    /// confirms it against its node, so wallet-serving readers keep serving
+    /// ranges below it, but they report the typed cause and refuse calls that
+    /// answer with the chain tip.
+    #[prost(message, optional, tag = "16")]
+    pub upgrade_not_decodable: ::core::option::Option<
+        super::ops::UpgradeNotDecodableDetail,
+    >,
 }
 /// Private point lookup for one transaction in the writer's live mempool
 /// index. Transaction ids use canonical RPC byte order.
@@ -94,70 +139,6 @@ pub struct CanonicalWriterFence {
     pub canonical_sequence_digest: ::prost::alloc::vec::Vec<u8>,
     #[prost(uint64, tag = "6")]
     pub visible_block_count: u64,
-}
-/// Status request for the canonical writer.
-#[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CanonicalWriterStatusRequest {}
-/// Status used by projectors and secondary readers to authenticate their view.
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CanonicalWriterStatusResponse {
-    #[prost(string, tag = "1")]
-    pub network_name: ::prost::alloc::string::String,
-    #[prost(message, optional, tag = "2")]
-    pub fence: ::core::option::Option<CanonicalWriterFence>,
-    #[prost(uint64, tag = "3")]
-    pub oldest_retained_event_sequence: u64,
-    /// Activation schedule the writer admitted for this store. Absent only when
-    /// no writer of this release has opened the store. The immutable
-    /// construction fingerprint is reported separately in checkpoint evidence.
-    #[prost(message, optional, tag = "4")]
-    pub network_upgrade_schedule: ::core::option::Option<
-        CanonicalNetworkUpgradeSchedule,
-    >,
-    /// Set while the canonical writer is parked because a replacement crossed
-    /// its reorg window. `fence` is then the frozen fence the parked writer
-    /// still serves, so readers stay converged, but they must refuse wallet
-    /// traffic with the typed halt instead of reporting ready. Absent from
-    /// writers that predate this field. ADR-0010.
-    #[prost(message, optional, tag = "5")]
-    pub reorg_window_exceeded: ::core::option::Option<
-        super::ops::ReorgWindowExceededDetail,
-    >,
-    /// Set while the canonical writer has not confirmed its store's visible tip
-    /// against its node since it opened the store: until a source observation
-    /// finds that tip on the node's branch, or the writer commits past it. A
-    /// parked writer also sets it. `fence` is then the persisted fence, which
-    /// may sit on a branch the node abandoned while the writer was down, so
-    /// wallet-serving readers must not report ready on it. The projector may
-    /// keep converging on it. Writers that predate this field never set it, and
-    /// readers then attest the fence as before. ADR-0010.
-    #[prost(bool, tag = "6")]
-    pub tip_unconfirmed: bool,
-    /// Set while the canonical writer reports damage in its store: a stored row
-    /// failed verification, the writer reopened a store it last found damaged
-    /// and has not yet checked that row again, or it cannot read the record of
-    /// its last verification and has not yet verified the store again. `fence`
-    /// stays the writer's current fence and the writer keeps committing, so the
-    /// projector may keep converging on it, but wallet-serving readers must
-    /// refuse traffic with the typed cause instead of attesting it. A parked
-    /// writer can set this beside `reorg_window_exceeded`, whose halt readers
-    /// report first. Writers that predate this field never set it.
-    #[prost(message, optional, tag = "7")]
-    pub canonical_store_damaged: ::core::option::Option<
-        super::ops::CanonicalStoreDamagedDetail,
-    >,
-    /// Set while the canonical writer holds its store at the last block it
-    /// decoded because the next block uses a network upgrade this build cannot
-    /// decode. `fence` stays the writer's current fence and the writer still
-    /// confirms it against its node, so wallet-serving readers keep serving
-    /// ranges below it, but they report the typed cause and refuse calls that
-    /// answer with the chain tip. Writers that predate this field never set it.
-    #[prost(message, optional, tag = "8")]
-    pub upgrade_not_decodable: ::core::option::Option<
-        super::ops::UpgradeNotDecodableDetail,
-    >,
 }
 /// One node-advertised network-upgrade activation in an admitted schedule.
 #[allow(clippy::all)]
@@ -455,45 +436,6 @@ pub struct ReadmitCanonicalOwnerCheckpointRequest {
     #[prost(bytes = "vec", tag = "4")]
     pub expected_database_identity: ::prost::alloc::vec::Vec<u8>,
 }
-/// Requests a coherent, capture-only checkpoint bundle from the wallet
-/// projection owner. `candidate_id` is opaque: it is never interpreted as a
-/// filesystem path by the service.
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CreateStateBundleCaptureRequest {
-    #[prost(string, tag = "1")]
-    pub candidate_id: ::prost::alloc::string::String,
-    /// Return the original receipt when this candidate already has a complete
-    /// manifest. The default requires a fresh candidate.
-    #[prost(bool, tag = "2")]
-    pub reuse_completed: bool,
-}
-/// Identifies a state bundle that was fully captured and whose manifest was
-/// published last. Archive, restore, and serving-lane activation are outside
-/// this RPC's contract.
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CreateStateBundleCaptureResponse {
-    #[prost(string, tag = "1")]
-    pub candidate_id: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub state_bundle_identity: ::prost::alloc::string::String,
-    #[prost(uint32, tag = "3")]
-    pub state_bundle_format_version: u32,
-    #[prost(string, tag = "4")]
-    pub topology: ::prost::alloc::string::String,
-    #[prost(string, tag = "5")]
-    pub network_name: ::prost::alloc::string::String,
-    #[prost(uint64, tag = "6")]
-    pub chain_epoch_id: u64,
-    #[prost(uint64, tag = "7")]
-    pub chain_event_sequence: u64,
-    #[prost(uint32, tag = "8")]
-    pub visible_tip_height: u32,
-    /// SHA-256 of the exact state-bundle.json bytes published by the owner.
-    #[prost(bytes = "vec", tag = "9")]
-    pub state_bundle_manifest_sha256: ::prost::alloc::vec::Vec<u8>,
-}
 /// Current phase of the phase-driven ingest loop. Orthogonal to readiness
 /// `cause`: a writer in `WRITER_PHASE_BULK_CATCHUP` may report `syncing`
 /// (normal) or `upstream_not_ready` (Zebra itself is behind). See ADR-0009.
@@ -667,32 +609,6 @@ pub mod canonical_control_client {
         pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
-        }
-        pub async fn writer_status(
-            &mut self,
-            request: impl tonic::IntoRequest<super::CanonicalWriterStatusRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CanonicalWriterStatusResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/zinder.v1.ingest.CanonicalControl/WriterStatus",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new("zinder.v1.ingest.CanonicalControl", "WriterStatus"),
-                );
-            self.inner.unary(req, path, codec).await
         }
         pub async fn event_page(
             &mut self,
@@ -891,13 +807,6 @@ pub mod canonical_control_server {
     /// Generated trait containing gRPC methods that should be implemented for use with CanonicalControlServer.
     #[async_trait]
     pub trait CanonicalControl: std::marker::Send + std::marker::Sync + 'static {
-        async fn writer_status(
-            &self,
-            request: tonic::Request<super::CanonicalWriterStatusRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CanonicalWriterStatusResponse>,
-            tonic::Status,
-        >;
         async fn event_page(
             &self,
             request: tonic::Request<super::CanonicalEventPageRequest>,
@@ -1020,52 +929,6 @@ pub mod canonical_control_server {
         }
         fn call(&mut self, req: http::Request<B>) -> Self::Future {
             match req.uri().path() {
-                "/zinder.v1.ingest.CanonicalControl/WriterStatus" => {
-                    #[allow(non_camel_case_types)]
-                    struct WriterStatusSvc<T: CanonicalControl>(pub Arc<T>);
-                    impl<
-                        T: CanonicalControl,
-                    > tonic::server::UnaryService<super::CanonicalWriterStatusRequest>
-                    for WriterStatusSvc<T> {
-                        type Response = super::CanonicalWriterStatusResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::CanonicalWriterStatusRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as CanonicalControl>::writer_status(&inner, request)
-                                    .await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = WriterStatusSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
                 "/zinder.v1.ingest.CanonicalControl/EventPage" => {
                     #[allow(non_camel_case_types)]
                     struct EventPageSvc<T: CanonicalControl>(pub Arc<T>);
@@ -1412,324 +1275,6 @@ pub mod canonical_control_server {
     /// Generated gRPC service name
     pub const SERVICE_NAME: &str = "zinder.v1.ingest.CanonicalControl";
     impl<T> tonic::server::NamedService for CanonicalControlServer<T> {
-        const NAME: &'static str = SERVICE_NAME;
-    }
-}
-/// Generated client implementations.
-#[cfg(feature = "grpc")]
-pub mod projector_control_client {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    use tonic::codegen::http::Uri;
-    /// Private, loopback-only owner control plane for the running wallet
-    /// projector. It is deliberately separate from the public query and ops
-    /// planes, and must authenticate every request with a bearer token.
-    #[derive(Debug, Clone)]
-    pub struct ProjectorControlClient<T> {
-        inner: tonic::client::Grpc<T>,
-    }
-    impl ProjectorControlClient<tonic::transport::Channel> {
-        /// Attempt to create a new client by connecting to a given endpoint.
-        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
-        where
-            D: TryInto<tonic::transport::Endpoint>,
-            D::Error: Into<StdError>,
-        {
-            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
-            Ok(Self::new(conn))
-        }
-    }
-    impl<T> ProjectorControlClient<T>
-    where
-        T: tonic::client::GrpcService<tonic::body::Body>,
-        T::Error: Into<StdError>,
-        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
-        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
-    {
-        pub fn new(inner: T) -> Self {
-            let inner = tonic::client::Grpc::new(inner);
-            Self { inner }
-        }
-        pub fn with_origin(inner: T, origin: Uri) -> Self {
-            let inner = tonic::client::Grpc::with_origin(inner, origin);
-            Self { inner }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> ProjectorControlClient<InterceptedService<T, F>>
-        where
-            F: tonic::service::Interceptor,
-            T::ResponseBody: Default,
-            T: tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-                Response = http::Response<
-                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
-                >,
-            >,
-            <T as tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
-        {
-            ProjectorControlClient::new(InterceptedService::new(inner, interceptor))
-        }
-        /// Compress requests with the given encoding.
-        ///
-        /// This requires the server to support it otherwise it might respond with an
-        /// error.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.send_compressed(encoding);
-            self
-        }
-        /// Enable decompressing responses.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.accept_compressed(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_decoding_message_size(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_encoding_message_size(limit);
-            self
-        }
-        pub async fn create_state_bundle_capture(
-            &mut self,
-            request: impl tonic::IntoRequest<super::CreateStateBundleCaptureRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CreateStateBundleCaptureResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/zinder.v1.ingest.ProjectorControl/CreateStateBundleCapture",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "zinder.v1.ingest.ProjectorControl",
-                        "CreateStateBundleCapture",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
-    }
-}
-/// Generated server implementations.
-#[cfg(feature = "grpc")]
-pub mod projector_control_server {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    /// Generated trait containing gRPC methods that should be implemented for use with ProjectorControlServer.
-    #[async_trait]
-    pub trait ProjectorControl: std::marker::Send + std::marker::Sync + 'static {
-        async fn create_state_bundle_capture(
-            &self,
-            request: tonic::Request<super::CreateStateBundleCaptureRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CreateStateBundleCaptureResponse>,
-            tonic::Status,
-        >;
-    }
-    /// Private, loopback-only owner control plane for the running wallet
-    /// projector. It is deliberately separate from the public query and ops
-    /// planes, and must authenticate every request with a bearer token.
-    #[derive(Debug)]
-    pub struct ProjectorControlServer<T> {
-        inner: Arc<T>,
-        accept_compression_encodings: EnabledCompressionEncodings,
-        send_compression_encodings: EnabledCompressionEncodings,
-        max_decoding_message_size: Option<usize>,
-        max_encoding_message_size: Option<usize>,
-    }
-    impl<T> ProjectorControlServer<T> {
-        pub fn new(inner: T) -> Self {
-            Self::from_arc(Arc::new(inner))
-        }
-        pub fn from_arc(inner: Arc<T>) -> Self {
-            Self {
-                inner,
-                accept_compression_encodings: Default::default(),
-                send_compression_encodings: Default::default(),
-                max_decoding_message_size: None,
-                max_encoding_message_size: None,
-            }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> InterceptedService<Self, F>
-        where
-            F: tonic::service::Interceptor,
-        {
-            InterceptedService::new(Self::new(inner), interceptor)
-        }
-        /// Enable decompressing requests with the given encoding.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.accept_compression_encodings.enable(encoding);
-            self
-        }
-        /// Compress responses with the given encoding, if the client supports it.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.send_compression_encodings.enable(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.max_decoding_message_size = Some(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.max_encoding_message_size = Some(limit);
-            self
-        }
-    }
-    impl<T, B> tonic::codegen::Service<http::Request<B>> for ProjectorControlServer<T>
-    where
-        T: ProjectorControl,
-        B: Body + std::marker::Send + 'static,
-        B::Error: Into<StdError> + std::marker::Send + 'static,
-    {
-        type Response = http::Response<tonic::body::Body>;
-        type Error = std::convert::Infallible;
-        type Future = BoxFuture<Self::Response, Self::Error>;
-        fn poll_ready(
-            &mut self,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::result::Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-        fn call(&mut self, req: http::Request<B>) -> Self::Future {
-            match req.uri().path() {
-                "/zinder.v1.ingest.ProjectorControl/CreateStateBundleCapture" => {
-                    #[allow(non_camel_case_types)]
-                    struct CreateStateBundleCaptureSvc<T: ProjectorControl>(pub Arc<T>);
-                    impl<
-                        T: ProjectorControl,
-                    > tonic::server::UnaryService<super::CreateStateBundleCaptureRequest>
-                    for CreateStateBundleCaptureSvc<T> {
-                        type Response = super::CreateStateBundleCaptureResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<
-                                super::CreateStateBundleCaptureRequest,
-                            >,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as ProjectorControl>::create_state_bundle_capture(
-                                        &inner,
-                                        request,
-                                    )
-                                    .await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = CreateStateBundleCaptureSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                _ => {
-                    Box::pin(async move {
-                        let mut response = http::Response::new(
-                            tonic::body::Body::default(),
-                        );
-                        let headers = response.headers_mut();
-                        headers
-                            .insert(
-                                tonic::Status::GRPC_STATUS,
-                                (tonic::Code::Unimplemented as i32).into(),
-                            );
-                        headers
-                            .insert(
-                                http::header::CONTENT_TYPE,
-                                tonic::metadata::GRPC_CONTENT_TYPE,
-                            );
-                        Ok(response)
-                    })
-                }
-            }
-        }
-    }
-    impl<T> Clone for ProjectorControlServer<T> {
-        fn clone(&self) -> Self {
-            let inner = self.inner.clone();
-            Self {
-                inner,
-                accept_compression_encodings: self.accept_compression_encodings,
-                send_compression_encodings: self.send_compression_encodings,
-                max_decoding_message_size: self.max_decoding_message_size,
-                max_encoding_message_size: self.max_encoding_message_size,
-            }
-        }
-    }
-    /// Generated gRPC service name
-    pub const SERVICE_NAME: &str = "zinder.v1.ingest.ProjectorControl";
-    impl<T> tonic::server::NamedService for ProjectorControlServer<T> {
         const NAME: &'static str = SERVICE_NAME;
     }
 }

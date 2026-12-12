@@ -623,7 +623,6 @@ fn spawn_canonical_control_tasks(
                     .clone(),
             ),
             command_config.runtime_config.canonical_rocksdb_budget,
-            store_damage.clone(),
         )
         .with_bearer_token(command_config.ingest_control_bearer_token.clone())
         .with_checkpoint_bearer_token(
@@ -634,7 +633,7 @@ fn spawn_canonical_control_tasks(
         let node_source: Arc<dyn NodeSource> = Arc::new(nodes.clone());
         let ingest_adapter = CanonicalIngestControlGrpcAdapter::new(
             command_config.runtime_config.node.network,
-            canonical_control_handle,
+            canonical_control_handle.with_store_damage(store_damage.clone()),
             mempool_owner,
             node_source,
             writer_readiness.clone(),

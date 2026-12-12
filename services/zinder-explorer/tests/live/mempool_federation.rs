@@ -167,7 +167,7 @@ fn assert_summary_freshness(response: &MempoolSummaryResponse) -> Result<()> {
         .freshness
         .as_ref()
         .ok_or_else(|| eyre!("MempoolSummary response missing freshness"))?;
-    assert_eq!(freshness.capability_version, EXPLORER_MEMPOOL_SUMMARY_V1);
+    assert_eq!(freshness.capability, EXPLORER_MEMPOOL_SUMMARY_V1);
     assert!(
         freshness
             .chain_view
@@ -192,7 +192,7 @@ fn assert_activity_freshness(response: &MempoolActivityResponse) -> Result<()> {
         .freshness
         .as_ref()
         .ok_or_else(|| eyre!("MempoolActivity response missing freshness"))?;
-    assert_eq!(freshness.capability_version, EXPLORER_MEMPOOL_ACTIVITY_V1);
+    assert_eq!(freshness.capability, EXPLORER_MEMPOOL_ACTIVITY_V1);
     let mut prior_first_seen: Option<u64> = None;
     for entry in &response.entries {
         assert_eq!(
@@ -220,7 +220,7 @@ fn assert_snapshot_freshness(response: &MempoolSnapshotResponse) -> Result<()> {
         .freshness
         .as_ref()
         .ok_or_else(|| eyre!("MempoolSnapshot response missing freshness"))?;
-    assert_eq!(freshness.capability_version, EXPLORER_MEMPOOL_SNAPSHOT_V1);
+    assert_eq!(freshness.capability, EXPLORER_MEMPOOL_SNAPSHOT_V1);
     let summary = response
         .summary
         .as_ref()

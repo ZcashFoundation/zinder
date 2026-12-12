@@ -29,6 +29,7 @@ use zinder_client::{
     RemoteChainIndex, RemoteOpenOptions, RetryPolicy,
 };
 use zinder_core::wire::decode_rpc_block_hash_hex;
+use zinder_proto::v1::chain;
 use zinder_proto::{
     status_with_reason_and_metadata,
     v1::{ops::ErrorReason, wallet},
@@ -81,18 +82,18 @@ fn branch(epoch: u64, heights: std::ops::RangeInclusive<u32>) -> Result<Vec<Bloc
     heights.map(|height| block_id(epoch, height)).collect()
 }
 
-fn chain_view(epoch: u64) -> wallet::ChainView {
-    let tip = |height| wallet::BlockTip {
+fn chain_view(epoch: u64) -> chain::ChainView {
+    let tip = |height| chain::BlockId {
         height,
-        hash: hash_hex(epoch, height),
+        block_hash: hash_hex(epoch, height),
     };
-    wallet::ChainView {
-        chain_epoch: Some(wallet::ChainEpoch {
+    chain::ChainView {
+        chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch,
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
                 .to_owned(),
             artifact_schema_version: 1,
-            created_at_millis: 1_774_670_400_000,
+            created_at_unix_millis: 1_774_670_400_000,
             visible_tip: Some(tip(TIP)),
             settled_tip: Some(tip(if epoch == REORGED_EPOCH {
                 REORGED_SETTLED_TIP
@@ -103,7 +104,6 @@ fn chain_view(epoch: u64) -> wallet::ChainView {
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
         }),
-        indexed_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }
@@ -116,7 +116,7 @@ fn block_chunk(epoch: u64, height: u32) -> wallet::CompactBlocksInRangeChunk {
                 height,
                 block_hash: hash_hex(epoch, height),
                 previous_block_hash: hash_hex(epoch, height.saturating_sub(1)),
-                time: height,
+                block_time_unix_seconds: height,
                 transactions: Vec::new(),
                 chain_metadata: Some(wallet::CompactChainMetadata::default()),
             },
@@ -220,7 +220,7 @@ impl UnaryService<wallet::VisibleTipBlockRequest> for ReorgedTip {
     fn call(&mut self, _: Request<wallet::VisibleTipBlockRequest>) -> Self::Future {
         ready(Ok(Response::new(wallet::VisibleTipBlockResponse {
             chain_view: Some(chain_view(REORGED_EPOCH)),
-            visible_tip_block: Some(wallet::BlockId {
+            visible_tip_block: Some(chain::BlockId {
                 height: TIP,
                 block_hash: hash_hex(REORGED_EPOCH, TIP),
             }),
@@ -240,7 +240,7 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ReorgedEndp
     fn call(&mut self, request: Request<wallet::CompactBlocksInRangeRequest>) -> Self::Future {
         let request = request.into_inner();
         let epoch = match request.at_visible_tip {
-            Some(tip) if tip.hash == hash_hex(REORGED_EPOCH, TIP) => REORGED_EPOCH,
+            Some(tip) if tip.block_hash == hash_hex(REORGED_EPOCH, TIP) => REORGED_EPOCH,
             Some(_) | None => OPENING_EPOCH,
         };
         let last = if epoch == OPENING_EPOCH {

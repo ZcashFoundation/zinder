@@ -25,6 +25,11 @@ describes.
 `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` also report
 readiness on their gRPC listeners, as [gRPC health](#grpc-health) describes.
 
+On gRPC, `ReadinessReport.degraded[].dependency` identifies the dependency.
+The HTTP examples below show the JSON key `input`. The 1.0 `ReadinessCause`
+enum assigns values 1 through 20 in declaration order and uses zero for
+an unspecified cause.
+
 ## Response bodies
 
 `/healthz` returns `status` (`alive`), `service`, `version`, `git_commit`,
@@ -314,7 +319,7 @@ snapshot for up to 30 seconds while it loads the next one.
 | `node_retained_history_insufficient` | At startup, the only configured node prunes past the store's recovery floor or reports no verifiable horizon, and ingest exits. While following, the active node's horizon passes the floor, becomes unverifiable, or stops being reported. Ingest checks it once `[node.health].poll_interval` (30 seconds by default) has passed and work in flight finishes, after every endpoint switch and failed read, and right before every commit. During the hold it commits no chain updates, keeps applying control-plane commands, mempool and maintenance writes included, and resumes when a sample finds the floor covered, as [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) decision 11 records. Its readers keep serving the frozen view; after a restart they refuse traffic with `canonical_tip_unconfirmed` until the follower confirms the fence on a qualifying node. |
 | `reorg_window_exceeded` | A reorg was deeper than the window. Only shutdown replaces it. |
 | `upgrade_not_decodable` | Ingest holds below the first block of a network upgrade this release cannot decode. `/readyz` stays 200 while this is the cause. The held block stays in writer status during a node outage or sync wait. PostgreSQL keeps the record across writer restarts and lease terms. See [Chain ingestion](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode) for when the writer clears it. |
-| `canonical_store_damaged` | The tree-state verification pass found a damaged checkpoint row, logged as `tree_state_verification_mismatch`. Ingest keeps following but stays not ready until it stops. Every `CanonicalControl.WriterStatus` answer reports the damage, so readers refuse traffic on their next refresh. After a restart, writer status reports the recorded damage from its first answer, and ingest reports this cause again once the verification pass confirms it, which it checks as soon as the store is published. A verification record ingest cannot read is damage without a height until a full verification cycle passes. On PostgreSQL, readers learn the damage from the store's verification record instead of writer status. Rebuild the canonical store. See [Chain ingestion](../architecture/chain-ingestion.md#tree-state-verification). |
+| `canonical_store_damaged` | The tree-state verification pass found a damaged checkpoint row, logged as `tree_state_verification_mismatch`. Ingest keeps following but stays not ready until it stops. Every `IngestControl.WriterStatus` answer reports the damage, so readers refuse traffic on their next refresh. After a restart, writer status reports the recorded damage from its first answer, and ingest reports this cause again once the verification pass confirms it, which it checks as soon as the store is published. A verification record ingest cannot read is damage without a height until a full verification cycle passes. On PostgreSQL, readers learn the damage from the store's verification record instead of writer status. Rebuild the canonical store. See [Chain ingestion](../architecture/chain-ingestion.md#tree-state-verification). |
 
 During fresh construction, `/readyz` stays `not_ready` (`503`) with
 `phase: "bulk_catchup"` and `cause: { "syncing": { "lag_blocks": ... } }`:

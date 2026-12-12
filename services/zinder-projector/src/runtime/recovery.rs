@@ -11,7 +11,7 @@ use clap::{Args, Subcommand};
 use hex::FromHex;
 use thiserror::Error;
 use zinder_core::{Network, wire::decode_zinder_native_chain_name};
-use zinder_proto::v1::ingest::{
+use zinder_proto::v1::projector::{
     CreateStateBundleCaptureRequest, projector_control_client::ProjectorControlClient,
 };
 use zinder_runtime::{

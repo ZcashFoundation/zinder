@@ -97,7 +97,9 @@ pub use commitment_tree_fixtures::{
     frontier_from_note_commitments, frontier_of_size, one_leaf_frontier, one_leaf_sapling_frontier,
 };
 pub use http2_frame_tap::{ServerFrameTally, TappedConnection};
-pub use ingest_control_fixture::{IngestControlFixture, IngestControlFixtureService};
+pub use ingest_control_fixture::{
+    FixtureWriterStatus, IngestControlFixture, IngestControlFixtureService,
+};
 pub use json_rpc_test_server::{
     BatchResponseShape, JsonRpcRequest, JsonRpcStub, JsonRpcStubBuilder, JsonRpcTestServer,
     RpcReply, method,

@@ -239,7 +239,7 @@ While it holds, ingest commits nothing at or above the held block, reports
 `upgrade_not_decodable` with the block's height and consensus branch, and logs
 `canonical_upgrade_not_decodable`. A RocksDB writer keeps its control API open
 and applies control commands, including mempool and maintenance writes. Each
-`CanonicalControl.WriterStatus` answer reports the fence, tip confirmation,
+`IngestControl.WriterStatus` answer reports the fence, tip confirmation,
 and hold from the same observation of the writer. A PostgreSQL writer keeps
 renewing its lease and records the held block in the
 `canonical_writer_park` table, in the same transaction as its lease check. The
@@ -493,7 +493,7 @@ A row that fails a check is store damage. The pass then does five things, in
 this order:
 
 1. It reports the damage to the canonical control plane, so every
-   `CanonicalControl.WriterStatus` answer carries it in
+   `IngestControl.WriterStatus` answer carries it in
    `canonical_store_damaged`, with the row's height and, when one pool's
    frontier failed, that pool.
 2. It parks ingest readiness with `canonical_store_damaged`, unless the

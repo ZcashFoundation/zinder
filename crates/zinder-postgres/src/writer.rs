@@ -3559,14 +3559,13 @@ impl PostgresStandardFeePublisher {
                 move |txn| {
                     Box::pin(async move {
                         let elapsed = observation_started_at.elapsed().as_secs_f64();
+                        let marginal_fee =
+                            u64_to_i64(fee.marginal_fee_zat(), "standard_fee_zatoshis")?;
                         let rows = txn
                             .execute_typed(
                                 &sql,
                                 &[
-                                    (
-                                        &u64_to_i64(fee.fee_zat(), "standard_fee_zatoshis")?,
-                                        Type::INT8,
-                                    ),
+                                    (&marginal_fee, Type::INT8),
                                     (&i64::from(fee.estimator_version()), Type::INT8),
                                     (&u64_to_i64(epoch.id.value(), "epoch_id")?, Type::INT8),
                                     (&i64::from(epoch.visible_tip_height.value()), Type::INT8),

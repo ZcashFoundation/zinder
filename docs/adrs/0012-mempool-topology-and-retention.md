@@ -14,13 +14,16 @@ The lightwalletd `GetMempoolStream` contract also requires the stream to close w
 
 ## Decision
 
+A snapshot walk sends `page_cursor` and receives `next_page_cursor`.
+Only `events_resume_cursor` can start replay after the snapshot.
+
 1. **Live state is in memory on `rocksdb` and in `mempool_active_entry` on `postgres`; history is durable on both.** On `rocksdb`, `zinder-ingest` holds the live mempool index in process memory and commits every `Added`, `Invalidated`, and `Mined` event to the canonical store before any consumer sees it, rebuilding from retained events and the node on restart. Under the decided `postgres` topology ([ADR-0004](0004-storage-and-deployment-topologies.md) decision 6), ingest persists certified live mempool entries in `mempool_active_entry` alongside `mempool_event` and a freshness heartbeat so stateless readers query PostgreSQL directly without calling `IngestControl`.
 2. **One mempool per deployment.** Under `rocksdb`, native query and lightwalletd compatibility read the mempool through the writer's `IngestControl` endpoint, which already serves writer status and chain events; under `postgres`, stateless readers read `mempool_active_entry` and `mempool_event` directly from PostgreSQL within the writer heartbeat ceiling. No reader opens its own mempool connection to the node. The compatibility runtime closes `GetMempoolStream` on each tip change, using the writer's chain events.
 3. **Only a certified snapshot serves.** Ingest serves a node snapshot only once it is complete and certified at the canonical tip. When the tip moves, ingest can serve the previous snapshot at its own tip for up to 30 seconds while the next one hydrates. A node endpoint switch withdraws the previous endpoint’s snapshot immediately. A read that would mix tips waits up to five seconds for the replacement, then fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. In the PostgreSQL topology, canonical tip publication wakes an idle JSON-RPC mempool poll. A poll certifies the complete snapshot at a verified source tip. Carrying rows forward from the prior tip cannot account for intervening admissions, evictions, or spends that conflict with the new block.
 4. **Mempool size is admitted, never truncated.** Ingest admits at most `ingest.mempool.max_transaction_count` transactions and `ingest.mempool.max_total_raw_transaction_bytes` raw bytes. The defaults, 8,000 transactions and 80,000,000 bytes, match Zebra's default mempool cost limit. A node mempool above either limit withdraws the snapshot, and mempool reads stay unavailable until it fits or the operator raises the limit.
 5. **Retention has two tiers.** `Mined` events are kept for at least 60 minutes, long enough for a mobile wallet to reconnect and see its transaction mined. `Invalidated` events are kept for at least 24 hours, long enough for a user who returns the next day to learn that a transaction was evicted. An `Added` event is kept as long as its transaction is still live.
 6. **Mempool conditions do not create readiness causes.** Source, hydration, and retention problems are reported through metrics. Ingest reports `syncing` until a snapshot is first certified, and again when a replacement misses its certification bound or the certified snapshot trails the canonical tip for 30 seconds. A normal block arrival changes no readiness state.
-7. **Expired cursors require a fresh snapshot.** A cursor below the retained floor fails with `MEMPOOL_EVENT_CURSOR_EXPIRED`. A snapshot page cursor ahead of the writer’s applied events, or one whose pinned multi-page snapshot is no longer retained after the writer’s applied events moved on, fails with `SNAPSHOT_PAGE_CURSOR_EXPIRED`. In either case the wallet discards partial pages and takes a fresh snapshot. Subscribing from that snapshot’s event cursor keeps the wallet’s starting state and the subsequent updates in sync.
+7. **Expired cursors require a fresh snapshot.** A cursor below the retained floor fails with `MEMPOOL_EVENT_CURSOR_EXPIRED`. A snapshot page cursor ahead of the writer’s applied events, or one whose pinned multi-page snapshot is no longer retained after the writer’s applied events moved on, fails with `MEMPOOL_SNAPSHOT_PAGE_CURSOR_EXPIRED`. In either case the wallet discards partial pages and takes a fresh snapshot. Subscribing from that snapshot’s event cursor keeps the wallet’s starting state and the subsequent updates in sync.
 8. **A pending transaction stays visible without decoded facts.** An
    [opaque mempool entry](../architecture/wallet-data-plane.md#opaque-mempool-entries)
    preserves the node's membership decision and supplies the raw transaction
@@ -60,6 +63,8 @@ The lightwalletd `GetMempoolStream` contract also requires the stream to close w
 - **Let lightwalletd clients cope with streams that do not close on tip changes.** The lightwalletd contract requires the close, even though some clients tolerate its absence.
 
 ## Revision history
+
+- 2026-12-12. Distinguished mempool page cursors from event resume cursors in the error vocabulary.
 
 - 2026-12-09. Decision 3 wakes the PostgreSQL writer's JSON-RPC mempool poll after a canonical tip publication.
 

@@ -11,15 +11,7 @@ use eyre::{Result, eyre};
 use parking_lot::Mutex;
 use tonic::{Request, Response, Status};
 use zinder_core::{Network, NetworkUpgradeActivations};
-use zinder_proto::v1::ingest::{
-    AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
-    CanonicalEventPageResponse, CanonicalProjectionBuildLeaseResponse, CanonicalWriterFence,
-    CanonicalWriterStatusRequest, CanonicalWriterStatusResponse,
-    CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
-    ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
-    ReleaseCanonicalProjectionBuildLeaseResponse, RenewCanonicalProjectionBuildLeaseRequest,
-    canonical_control_server::CanonicalControl,
-};
+use zinder_proto::v1::ingest::{CanonicalWriterFence, WriterStatusRequest, WriterStatusResponse};
 use zinder_source::{NodeSource, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::CanonicalEventFence;
 use zinder_testkit::{
@@ -57,70 +49,16 @@ pub(crate) fn zinder_ingest_command() -> Command {
 
 #[derive(Clone)]
 pub(crate) struct MutableCanonicalControl {
-    pub(crate) status: Arc<Mutex<CanonicalWriterStatusResponse>>,
+    pub(crate) status: Arc<Mutex<WriterStatusResponse>>,
 }
 
 #[tonic::async_trait]
-impl CanonicalControl for MutableCanonicalControl {
+impl zinder_testkit::FixtureWriterStatus for MutableCanonicalControl {
     async fn writer_status(
         &self,
-        _request: Request<CanonicalWriterStatusRequest>,
-    ) -> Result<Response<CanonicalWriterStatusResponse>, Status> {
+        _request: Request<WriterStatusRequest>,
+    ) -> Result<Response<WriterStatusResponse>, Status> {
         Ok(Response::new(self.status.lock().clone()))
-    }
-
-    async fn event_page(
-        &self,
-        _request: Request<CanonicalEventPageRequest>,
-    ) -> Result<Response<CanonicalEventPageResponse>, Status> {
-        Err(Status::unimplemented(
-            "bounded process fixture only serves writer status",
-        ))
-    }
-
-    async fn create_owner_checkpoint(
-        &self,
-        _request: Request<CreateCanonicalOwnerCheckpointRequest>,
-    ) -> Result<Response<CreateCanonicalOwnerCheckpointResponse>, Status> {
-        Err(Status::unimplemented(
-            "bounded process fixture only serves writer status",
-        ))
-    }
-
-    async fn readmit_owner_checkpoint(
-        &self,
-        _request: Request<ReadmitCanonicalOwnerCheckpointRequest>,
-    ) -> Result<Response<CreateCanonicalOwnerCheckpointResponse>, Status> {
-        Err(Status::unimplemented(
-            "bounded process fixture only serves writer status",
-        ))
-    }
-
-    async fn acquire_projection_build_lease(
-        &self,
-        _request: Request<AcquireCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<Response<CanonicalProjectionBuildLeaseResponse>, Status> {
-        Err(Status::unimplemented(
-            "bounded process fixture only serves writer status",
-        ))
-    }
-
-    async fn renew_projection_build_lease(
-        &self,
-        _request: Request<RenewCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<Response<CanonicalProjectionBuildLeaseResponse>, Status> {
-        Err(Status::unimplemented(
-            "bounded process fixture only serves writer status",
-        ))
-    }
-
-    async fn release_projection_build_lease(
-        &self,
-        _request: Request<ReleaseCanonicalProjectionBuildLeaseRequest>,
-    ) -> Result<Response<ReleaseCanonicalProjectionBuildLeaseResponse>, Status> {
-        Err(Status::unimplemented(
-            "bounded process fixture only serves writer status",
-        ))
     }
 }
 
@@ -128,8 +66,8 @@ pub(crate) fn writer_status_for_fence(
     fence: CanonicalEventFence,
     network: Network,
     schedule: Option<&zinder_store::CanonicalActivationSchedule>,
-) -> CanonicalWriterStatusResponse {
-    CanonicalWriterStatusResponse {
+) -> WriterStatusResponse {
+    WriterStatusResponse {
         network_name: zinder_core::wire::encode_zinder_native_chain_name(network).to_owned(),
         fence: Some(CanonicalWriterFence {
             chain_epoch_id: fence.chain_epoch_id().value(),
@@ -150,6 +88,7 @@ pub(crate) fn writer_status_for_fence(
         tip_unconfirmed: false,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        ..Default::default()
     }
 }
 

@@ -14,6 +14,7 @@ use tokio_stream::{Stream, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, transport::Server};
 use zinder_core::{MempoolEntry, Network, wire::encode_zinder_native_chain_name};
+use zinder_proto::v1::chain;
 use zinder_proto::{
     capabilities::{
         INGEST_CONTROL_MEMPOOL_EVENTS_V1, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1,
@@ -139,9 +140,30 @@ impl Drop for IngestControlFixture {
     }
 }
 
+/// Supplies the writer observation for a test endpoint with a live or scripted owner.
+#[tonic::async_trait]
+pub trait FixtureWriterStatus: Send + Sync {
+    /// Answers the authenticated reader's status request.
+    async fn writer_status(
+        &self,
+        request: Request<WriterStatusRequest>,
+    ) -> Result<Response<WriterStatusResponse>, Status>;
+}
+
+#[tonic::async_trait]
+impl FixtureWriterStatus for WriterStatusResponse {
+    async fn writer_status(
+        &self,
+        _: Request<WriterStatusRequest>,
+    ) -> Result<Response<Self>, Status> {
+        Ok(Response::new(self.clone()))
+    }
+}
+
 /// Cloneable tonic service for tests that compose ingest control with another service.
 #[derive(Clone)]
 pub struct IngestControlFixtureService {
+    owner: Option<Arc<dyn FixtureWriterStatus>>,
     network: Network,
     health_available: Arc<AtomicBool>,
     health_stalled: Arc<AtomicBool>,
@@ -159,6 +181,7 @@ impl IngestControlFixtureService {
     #[must_use]
     pub fn new(network: Network) -> Self {
         Self {
+            owner: None,
             network,
             health_available: Arc::new(AtomicBool::new(true)),
             health_stalled: Arc::new(AtomicBool::new(false)),
@@ -170,6 +193,18 @@ impl IngestControlFixtureService {
             upstream_not_ready: Arc::new(Mutex::new(None)),
             writer_phase: Arc::new(Mutex::new(WriterPhase::FollowingTip)),
         }
+    }
+
+    /// Serves a scripted Regtest writer through the ingest control endpoint.
+    pub fn regtest_writer(owner: impl FixtureWriterStatus + 'static) -> IngestControlServer<Self> {
+        IngestControlServer::new(Self::new(Network::ZcashRegtest).with_writer_status(owner))
+    }
+
+    /// Serves writer status from the same owner the test uses for canonical reads.
+    #[must_use]
+    pub fn with_writer_status(mut self, owner: impl FixtureWriterStatus + 'static) -> Self {
+        self.owner = Some(Arc::new(owner));
+        self
     }
 
     /// Sets the phase `WriterStatus` reports.
@@ -257,7 +292,7 @@ impl IngestControl for IngestControlFixtureService {
 
     async fn writer_status(
         &self,
-        _request: Request<WriterStatusRequest>,
+        request: Request<WriterStatusRequest>,
     ) -> Result<Response<WriterStatusResponse>, Status> {
         if self.health_stalled.load(Ordering::SeqCst) {
             return std::future::pending().await;
@@ -268,16 +303,24 @@ impl IngestControl for IngestControlFixtureService {
             ));
         }
         let reorg_window_exceeded = *self.reorg_window_exceeded.lock();
-        Ok(Response::new(WriterStatusResponse {
-            chain_view: reorg_window_exceeded
-                .is_none()
-                .then(|| fixture_chain_view(self.network)),
-            network_name: encode_zinder_native_chain_name(self.network).to_owned(),
-            phase: (*self.writer_phase.lock()).into(),
-            gap_blocks: reorg_window_exceeded.is_none().then_some(0),
-            upstream_not_ready: self.upstream_not_ready.lock().clone(),
-            reorg_window_exceeded,
-        }))
+        let mut status = if let Some(owner) = &self.owner {
+            owner.writer_status(request).await?.into_inner()
+        } else {
+            WriterStatusResponse::default()
+        };
+        status.reorg_window_exceeded = reorg_window_exceeded.or(status.reorg_window_exceeded);
+        status
+            .upstream_not_ready
+            .clone_from(&self.upstream_not_ready.lock());
+        status.phase = (*self.writer_phase.lock()).into();
+        if status.network_name.is_empty() {
+            encode_zinder_native_chain_name(self.network).clone_into(&mut status.network_name);
+        }
+        if status.reorg_window_exceeded.is_none() && status.chain_view.is_none() {
+            status.chain_view = Some(fixture_chain_view(self.network));
+            status.gap_blocks = Some(0);
+        }
+        Ok(Response::new(status))
     }
 
     async fn visible_chain_events(
@@ -310,7 +353,7 @@ impl IngestControl for IngestControlFixtureService {
             events_resume_cursor: Vec::new(),
             snapshot_age_millis: 0,
             entries: self.mempool_entries.lock().clone(),
-            next_cursor: Vec::new(),
+            next_page_cursor: Vec::new(),
             source_tip,
         }))
     }
@@ -360,26 +403,25 @@ impl IngestControl for IngestControlFixtureService {
     }
 }
 
-fn fixture_chain_view(network: Network) -> wallet::ChainView {
-    wallet::ChainView {
-        chain_epoch: Some(wallet::ChainEpoch {
+fn fixture_chain_view(network: Network) -> chain::ChainView {
+    chain::ChainView {
+        chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: 1,
             network_name: encode_zinder_native_chain_name(network).to_owned(),
             artifact_schema_version: 1,
-            created_at_millis: 1,
-            visible_tip: Some(wallet::BlockTip {
+            created_at_unix_millis: 1,
+            visible_tip: Some(chain::BlockId {
                 height: 1,
-                hash: "01".repeat(32),
+                block_hash: "01".repeat(32),
             }),
-            settled_tip: Some(wallet::BlockTip {
+            settled_tip: Some(chain::BlockId {
                 height: 1,
-                hash: "01".repeat(32),
+                block_hash: "01".repeat(32),
             }),
             sapling_commitment_tree_size: 0,
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
         }),
-        indexed_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }
@@ -419,7 +461,7 @@ mod tests {
         let snapshot = client
             .mempool_snapshot(wallet::MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: Vec::new(),
+                page_cursor: Vec::new(),
             })
             .await?
             .into_inner();

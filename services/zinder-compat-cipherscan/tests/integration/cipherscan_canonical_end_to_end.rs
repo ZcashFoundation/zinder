@@ -53,8 +53,8 @@ use zinder_materialized_views::{
     TransparentSpendFacts,
 };
 use zinder_proto::capabilities::{
-    EXPLORER_TRANSACTION_HISTORY_V1, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V1,
-    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_SNAPSHOT_MEMPOOL_V1,
+    EXPLORER_TRANSACTION_HISTORY_V1, WALLET_CHAIN_EVENTS_V1, WALLET_MEMPOOL_EVENTS_V1,
+    WALLET_MEMPOOL_SNAPSHOT_V1, WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
 };
 use zinder_proto::v1::explorer::{ServerInfoRequest, explorer_query_client::ExplorerQueryClient};
 use zinder_proto::v1::wallet::{
@@ -130,7 +130,7 @@ impl TestWalletQuery {
 impl WalletQuery for TestWalletQuery {
     type CompactNullifiersInRangeStream =
         <InnerWalletAdapter as WalletQuery>::CompactNullifiersInRangeStream;
-    type TransparentAddressesUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
+    type TransparentBatchUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
 
     async fn compact_nullifiers_in_range(
         &self,
@@ -146,20 +146,18 @@ impl WalletQuery for TestWalletQuery {
         self.inner.standard_fee(request).await
     }
 
-    async fn transparent_address_balances(
+    async fn transparent_address_balance(
         &self,
-        request: Request<wallet::TransparentAddressBalancesRequest>,
-    ) -> std::result::Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
-        self.inner.transparent_address_balances(request).await
+        request: Request<wallet::TransparentAddressBalanceRequest>,
+    ) -> std::result::Result<Response<wallet::TransparentAddressBalanceResponse>, Status> {
+        self.inner.transparent_address_balance(request).await
     }
 
-    async fn transparent_addresses_unspent_outputs(
+    async fn transparent_batch_unspent_outputs(
         &self,
-        request: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
-    ) -> std::result::Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
-        self.inner
-            .transparent_addresses_unspent_outputs(request)
-            .await
+        request: Request<wallet::TransparentBatchUnspentOutputsRequest>,
+    ) -> std::result::Result<Response<Self::TransparentBatchUnspentOutputsStream>, Status> {
+        self.inner.transparent_batch_unspent_outputs(request).await
     }
 
     type CompactBlocksInRangeStream =
@@ -311,7 +309,7 @@ impl WalletQuery for TestWalletQuery {
         Ok(Response::new(wallet::MempoolSnapshotResponse {
             chain_view: tip.chain_view,
             entries: Vec::new(),
-            next_cursor: Vec::new(),
+            next_page_cursor: Vec::new(),
             snapshot_age_millis: 0,
             events_resume_cursor: Vec::new(),
             source_tip: None,
@@ -361,10 +359,7 @@ impl WalletQuery for TestWalletQuery {
             .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
             .await?
             .into_inner();
-        let source_tip = tip.visible_tip_block.map(|block_id| wallet::BlockTip {
-            height: block_id.height,
-            hash: block_id.block_hash,
-        });
+        let source_tip = tip.visible_tip_block;
         let transparent_chain_value_zat = *self.transparent_chain_value_zat.read();
         let pools = VALUE_POOL_IDS
             .iter()
@@ -393,9 +388,9 @@ impl WalletQuery for TestWalletQuery {
         if let Some(descriptor) = response.info.as_mut().and_then(|srv| srv.common.as_mut()) {
             for extra in [
                 WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-                WALLET_SNAPSHOT_MEMPOOL_V1,
-                WALLET_EVENTS_CHAIN_V1,
-                WALLET_EVENTS_MEMPOOL_V1,
+                WALLET_MEMPOOL_SNAPSHOT_V1,
+                WALLET_CHAIN_EVENTS_V1,
+                WALLET_MEMPOOL_EVENTS_V1,
             ] {
                 if !descriptor.capabilities.iter().any(|cap| cap == extra) {
                     descriptor.capabilities.push(extra.to_owned());

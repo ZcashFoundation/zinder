@@ -90,13 +90,13 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         | ErrorReason::TransparentBalanceAddressCountExceeded
         | ErrorReason::TransparentOutpointCountOutOfRange
         | ErrorReason::BroadcastTransactionTooLarge
-        | ErrorReason::SnapshotPageCursorInvalid => {
+        | ErrorReason::MempoolSnapshotPageCursorInvalid => {
             ReasonPolicy::new(Code::InvalidArgument, NonRetryable)
         }
 
         ErrorReason::ChainEventCursorExpired
         | ErrorReason::MempoolEventCursorExpired
-        | ErrorReason::SnapshotPageCursorExpired
+        | ErrorReason::MempoolSnapshotPageCursorExpired
         | ErrorReason::ChainEpochPinUnavailable
         | ErrorReason::SchemaMismatch
         | ErrorReason::SchemaTooNew
@@ -125,12 +125,12 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         | ErrorReason::UnsupportedBlockSelector
         | ErrorReason::UnsupportedTransactionStatus
         | ErrorReason::UnsupportedWalletEncoding
-        | ErrorReason::BlockingTaskFailed
+        | ErrorReason::InternalTaskFailed
         | ErrorReason::NodeUnavailable
         | ErrorReason::NodeRateLimited
         | ErrorReason::ServedTipMismatch
         | ErrorReason::StorageUnavailable
-        | ErrorReason::UpstreamUnreachable
+        | ErrorReason::FederatedEndpointUnreachable
         | ErrorReason::ServiceNotReady
         | ErrorReason::NoVisibleChainEpoch
         | ErrorReason::BroadcastBudgetExhausted

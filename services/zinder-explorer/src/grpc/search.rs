@@ -27,7 +27,7 @@ use zinder_core::explorer_search::{
     UnifiedAddressReceiverClassification, classify_search_input,
 };
 use zinder_core::wire::{encode_transparent_lock_hash, encode_zinder_native_chain_name};
-use zinder_proto::capabilities::EXPLORER_SEARCH_V1;
+use zinder_proto::capabilities::EXPLORER_QUERY_SEARCH_V1;
 use zinder_proto::v1::explorer::{
     BlockMatch, ExplorerFreshness, NotPubliclyIndexable, NotPubliclyIndexableReason,
     SearchCandidate, SearchRequest, SearchResponse, ShieldedAddressMatch, TexAddressMatch,
@@ -227,7 +227,7 @@ async fn probe_hash_candidate(
 async fn resolve_block_by_hash(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     rpc_hex: &str,
-) -> Result<Option<wallet::BlockId>, Status> {
+) -> Result<Option<zinder_proto::v1::chain::BlockId>, Status> {
     match wallet_client
         .block_id_by_selector(Request::new(wallet::BlockSelectorRequest {
             selector: Some(BlockSelector {
@@ -418,7 +418,7 @@ async fn build_freshness(
     let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     Ok(optional_view_freshness(
         materialized_view_store,
-        EXPLORER_SEARCH_V1,
+        EXPLORER_QUERY_SEARCH_V1,
         Some(chain_epoch),
         0,
     ))

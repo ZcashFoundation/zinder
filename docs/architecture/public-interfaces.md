@@ -24,10 +24,10 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `ChainEpochPin` | Names a chain epoch by its visible tip height and hash, so every reader of the network resolves it to the same chain. Native requests send it as `at_visible_tip`. The numeric epoch id names an epoch only within one canonical store. | `zinder-core` |
 | `visible_tip` | The best block in a chain epoch. | `ChainEpoch` |
 | `settled_tip` | The highest block buried at least `reorg_window_blocks` deep. | `ChainEpoch` |
-| `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `schema_version` in `WalletServerInfo`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |
-| `ChainView` | Response envelope: a `ChainEpoch` plus optional `indexed_tip`, `upstream_tip`, and `materialized_views` status. | `zinder.v1.wallet` |
+| `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `WalletServerInfo.artifact_schema_version`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |
+| `ChainView` | A `ChainEpoch` with optional `upstream_tip` and `materialized_views`. The latter carries replay health and the `MaterializedViewTip` for the answer. | `zinder.v1.chain` |
 | `CanonicalEventFence` | Proof of one writer position: chain epoch, event sequence, visible tip, and sequence digest. A reader compares fences to prove it sees exactly what the writer committed. | `zinder-store` |
-| `CanonicalWriterFence` | The wire form of the writer's fence, returned by `CanonicalControl.WriterStatus`. Writer and readers both encode it with `zinder_runtime::canonical_writer_fence_message`. | `zinder.v1.ingest` |
+| `CanonicalWriterFence` | The wire form of the writer's fence, returned by `IngestControl.WriterStatus`. Writer and readers both encode it with `zinder_runtime::canonical_writer_fence_message`. | `zinder.v1.ingest` |
 | `CanonicalActivationSchedule` | The network-upgrade activation table the writer admitted, with its revision and admission tip. | `zinder-store` |
 | `EdgeSnapshotManifest` | Signed checkpoint inventory and consensus commitments for initializing a canonical writer. [ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md) defines the artifact. | `zinder-store` |
 | `CanonicalBlockFacts` | Everything about one block that replay and materialized views need. | `zinder-canonical` |
@@ -83,7 +83,7 @@ state bundles and recovery archives must be captured again from the rebuilt stor
 | `ChainIndex` | The consumer trait for stored chain reads and for calls that need a live endpoint, such as server info, broadcast, chain events, and mempool reads. | `zinder-client` |
 | `ChainSnapshot` | A view whose canonical reads all use one captured `ChainEpoch`, generic over the handle it reads through. `ChainIndex::snapshot` returns the borrowed, `Copy` form `ChainSnapshot<&I>`. It has no mempool surface. | `zinder-client` |
 | `OwnedChainSnapshot` | The alias for `ChainSnapshot<Arc<I>>`, the cloneable form for callers that keep a `'static` view. | `zinder-client` |
-| `MempoolSnapshotView` | One page of the live pool with a resume cursor, the canonical epoch captured before the read, and a source tip equal to that epoch's visible tip. | `zinder-client` |
+| `MempoolSnapshotPage` | One page of the live pool with a resume cursor, the canonical epoch captured before the read, and a source tip equal to that epoch's visible tip. | `zinder-client` |
 | `ServerInfo`, `Capability`, `CapabilityDescriptor` | Client-owned server identity and capability types. | `zinder-client` |
 | `IndexerError`, `ErrorReason`, `RetryPolicy` | Client-owned error types. | `zinder-client` |
 
@@ -241,11 +241,20 @@ adapter.
 `zinder-proto` owns every protobuf Zinder serves or calls. Domain and storage
 crates use their own types and convert at the service adapter.
 
+A native `BlockId` pairs `height` with `block_hash` in RPC hex order. Copy it
+directly from `chain_view.chain_epoch.visible_tip` into `at_visible_tip` to
+pin another read. Compact transactions carry `transaction_id_protocol_bytes`
+in protocol order. Reverse those bytes before encoding a transaction ID as
+RPC hex. Epoch creation times use `created_at_unix_millis`, while block
+headers use `block_time_unix_seconds`.
+
 | Surface | Rust module | Services | Served by |
 | --- | --- | --- | --- |
 | Native wallet API | `zinder_proto::v1::wallet` | `WalletQuery` | `zinder-query` |
 | Native explorer API | `zinder_proto::v1::explorer` | `ExplorerQuery` | `zinder-explorer` |
-| Private control APIs | `zinder_proto::v1::ingest` | `CanonicalControl`, `ProjectorControl`, `IngestControl` | `zinder-ingest`, `zinder-projector` |
+| Shared chain messages | `zinder_proto::v1::chain` | `BlockId`, `ChainEpoch`, `ChainView`, and view status | Embedded in native responses |
+| Private ingest APIs | `zinder_proto::v1::ingest` | `IngestControl` for reader status and live data, `CanonicalControl` for canonical event pages and owner operations | `zinder-ingest` |
+| Private projector API | `zinder_proto::v1::projector` | `ProjectorControl` | `zinder-projector` |
 | Shared operations messages | `zinder_proto::v1::ops` | `ServerInfo`, `ErrorReason`, readiness messages | Embedded in the surfaces above |
 | Lightwalletd compatibility | `zinder_proto::compat::lightwalletd` | `CompactTxStreamer` | `zinder-compat-lightwalletd` |
 | Darkside test control | `zinder_proto::compat::lightwalletd` | `DarksideStreamer` | Standalone test servers |

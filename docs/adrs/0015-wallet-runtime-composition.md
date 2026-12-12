@@ -16,6 +16,11 @@ A lightwalletd `GetBlockRange` stream has no width limit, and the client sets it
 
 ## Decision
 
+Advertised names follow `domain.subject.capability_v1`. Keep operations
+on a subject together, including `wallet.transparent`, `wallet.mempool`,
+and `wallet.chain`. Each registered wallet capability has one typed
+`zinder-client` variant so callers can check exactly the promise they need.
+
 1. **One composition, one capability set.** The native wallet runtime has one production composition. After composition and admission it derives its capability set from concrete evidence: the pair's persisted raw-blob retention, an installed verified mined-transaction byte source, the methods the query implements, the configured node endpoints, and the admitted ingest-control methods. Every claim is fixed at composition except `wallet.read.transaction_bytes_v1` on a store without transaction bodies, which follows decision 15. A deployment profile, or a serving setting, selects which composition a process runs ([ADR-0023](0023-deployment-profiles.md)), but neither is capability evidence. There are no capability profiles, setters, or support flags. The protocol's capability registry defines identifiers and versions, not which subset a process supports. `WalletQuery.ServerInfo` publishes the current set on every request. The ops endpoint's `/healthz` publishes the set as it stood at startup, after the first byte-source sample. Each protocol adapter derives its own set, because a shared domain method is not a claim that a given adapter supports it.
 2. **Adapters enforce what they advertise.** Every native RPC except `ServerInfo` checks its capability before it touches storage or a dependency. An advertised range method still has enforced limits.
 3. **Support is fixed for the process lifetime, except evidence-bound transaction bytes.** A supported operation stays advertised while a dependency is down. The one exception is `wallet.read.transaction_bytes_v1` for a store without transaction bodies, whose meaning is the byte source's current standing (decision 15). Only requests that call the dependency fail ([ADR-0016](0016-wallet-serving-readiness.md)). Discovery is not a health check.
@@ -80,6 +85,8 @@ A lightwalletd `GetBlockRange` stream has no width limit, and the client sets it
 - **Advertise transaction bytes from any configured validator.** A lean reader backed only by pruned nodes cannot promise historical bodies.
 
 ## Revision history
+
+- 2026-12-12. Grouped capabilities by subject and assigned one SDK variant per wallet capability.
 
 - 2026-12-11. Decision 12 starts wallet-serving readers once the wallet store is READY instead of once the projector reports ready. [#1075](https://github.com/ZcashFoundation/zinder/issues/1075).
 - 2026-12-12. Decisions 1, 3, 14, and 15 use the 1.0 capability set: `wallet.read.transaction_bytes_v1` carries the evidence-bound promise and range capabilities carry no revision numbers.

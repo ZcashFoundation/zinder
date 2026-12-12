@@ -426,7 +426,7 @@ def verify_fixture(ready, args, base=None):
                 "native query returned the wrong block count")
         full = first.full_block
         require(full.height == height and full.block_hash == block_hash and
-                full.payload_bytes == bytes.fromhex(rpc(node, "getblock", block_hash, 0)),
+                full.raw_block_bytes == bytes.fromhex(rpc(node, "getblock", block_hash, 0)),
                 "native full block differs from the node at the anchor")
         visible = call(channel, service, "VisibleTipBlock", native.VisibleTipBlockRequest(),
                        native.VisibleTipBlockResponse).visible_tip_block

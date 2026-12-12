@@ -55,7 +55,7 @@ pub struct ServerInfo {
     /// Full source commit embedded by the release build.
     pub build_git_commit: String,
     /// Canonical artifact schema version.
-    pub schema_version: ArtifactSchemaVersion,
+    pub artifact_schema_version: ArtifactSchemaVersion,
     /// Configured canonical reorg window depth in blocks.
     pub reorg_window_blocks: u32,
     /// Broadcast node metadata, empty until one of the endpoint's nodes
@@ -92,7 +92,7 @@ impl ServerInfo {
             capabilities: Vec::new(),
             contract_revision: zinder_proto::CONTRACT_REVISION,
             build_git_commit: String::new(),
-            schema_version: ArtifactSchemaVersion::new(1),
+            artifact_schema_version: ArtifactSchemaVersion::new(1),
             reorg_window_blocks: 0,
             node: None,
         }

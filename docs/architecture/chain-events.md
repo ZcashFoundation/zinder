@@ -55,7 +55,7 @@ your application's policy, at any depth between those two tips.
 | --- | --- |
 | `after_cursor` | Changes since the saved position. Use it to resume. |
 | `earliest_retained` | Every event still retained, from the oldest. Use it to build state from scratch. |
-| `live_tail` | Only events committed after the subscription opens. |
+| `new_events_only` | Only events committed after the subscription opens. |
 
 `ChainEventsRequest.family` selects which events the stream carries:
 
@@ -153,7 +153,7 @@ are kept. See [Configuration](../reference/configuration.md).
 If the server cannot recover a cursor after pruning, the client gets
 `CHAIN_EVENT_CURSOR_EXPIRED`. It must rebuild its state from Zinder's block and
 address queries and then open a new stream with `earliest_retained` or
-`live_tail`.
+`new_events_only`.
 
 A slow client never delays a commit. The stream reads retained history, so a
 slow client only falls behind, and its cursor can expire.
@@ -163,7 +163,7 @@ slow client only falls behind, and its cursor can expire.
 | Status and reason | Cause | What the client does |
 | --- | --- | --- |
 | `INVALID_ARGUMENT`, `CHAIN_EVENT_CURSOR_INVALID` | The cursor fails authentication, belongs to another network, store, or family, or names a sequence outside the event history | Do not retry with this cursor. Restart from a known position. |
-| `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state, then start with `earliest_retained` or `live_tail`. The error detail names the oldest retained sequence. |
+| `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state, then start with `earliest_retained` or `new_events_only`. The error detail names the oldest retained sequence. |
 | `FAILED_PRECONDITION`, `REORG_WINDOW_EXCEEDED` | Ingest found a reorg deeper than its window and stopped following | The server ends every open stream with this status. Reconnect after an operator resolves it. |
 | `INVALID_ARGUMENT`, `INVALID_ADDRESS` | An address filter entry is invalid, or the filter exceeds 256 addresses | Fix the request. |
 

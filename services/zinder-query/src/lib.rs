@@ -422,14 +422,14 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// failure surfaces as the returned error. Outputs are then read in pages
     /// of at most [`TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE`] as the caller
     /// consumes them.
-    async fn transparent_addresses_unspent_outputs(
+    async fn transparent_batch_unspent_outputs(
         &self,
         addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError>;
 
-    /// Streams the outputs [`Self::transparent_addresses_unspent_outputs`]
+    /// Streams the outputs [`Self::transparent_batch_unspent_outputs`]
     /// streams for one address, in the same order and at the same pinned epoch,
     /// reading storage only on demand.
     ///
@@ -452,7 +452,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
         let _ = first_page_size;
-        self.transparent_addresses_unspent_outputs(
+        self.transparent_batch_unspent_outputs(
             vec![request.lock_hash],
             request.start_height,
             at_epoch_id,
@@ -1594,7 +1594,7 @@ impl zinder_proto::BoundaryError for QueryError {
             Self::TransactionBodyUnavailable { .. } | Self::TransactionBodyReadTimedOut => {
                 ErrorReason::TransactionBodyUnavailable
             }
-            Self::BlockingTaskFailed { .. } => ErrorReason::BlockingTaskFailed,
+            Self::BlockingTaskFailed { .. } => ErrorReason::InternalTaskFailed,
             Self::Node(source_error) if source_error.is_node_capability_missing() => {
                 ErrorReason::NodeCapabilityMissing
             }

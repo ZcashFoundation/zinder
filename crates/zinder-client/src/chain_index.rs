@@ -82,7 +82,7 @@ pub type ChainEventStream = IndexStream<ChainEventEnvelope>;
 /// after an opaque cursor from a previously delivered envelope: it is the
 /// reconnect path once at least one event has been applied. A fresh
 /// subscription chooses `EarliestRetained` to replay the retention window or
-/// `LiveTail` to resolve once at subscribe time to the current stream head,
+/// `NewEventsOnly` to resolve once at subscribe time to the current stream head,
 /// receiving only events applied after subscription.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EventStreamStart<Cursor> {
@@ -92,7 +92,7 @@ pub enum EventStreamStart<Cursor> {
     /// Replay from the earliest retained event.
     EarliestRetained,
     /// Start at the stream head resolved at subscribe time.
-    LiveTail,
+    NewEventsOnly,
 }
 
 define_opaque_cursor!(
@@ -177,7 +177,7 @@ pub struct MempoolSnapshotRequest {
     /// Server-enforced maximum entry count.
     pub max_entries: u32,
     /// Optional next-page cursor returned by a previous paged snapshot.
-    pub from_cursor: Option<MempoolSnapshotCursor>,
+    pub page_cursor: Option<MempoolSnapshotPageCursor>,
 }
 
 define_opaque_cursor!(
@@ -186,13 +186,13 @@ define_opaque_cursor!(
     /// Pass the cursor returned in one snapshot page to the next request. The
     /// cursor binds the durable event-resume anchor and the last transaction id in
     /// that page; callers must treat its bytes as opaque.
-    MempoolSnapshotCursor,
+    MempoolSnapshotPageCursor,
     "Creates a snapshot cursor from bytes returned by Zinder."
 );
 
 /// Snapshot view returned by [`ChainIndex::mempool_snapshot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MempoolSnapshotView {
+pub struct MempoolSnapshotPage {
     /// Chain epoch visible at snapshot time.
     pub chain_epoch: ChainEpoch,
     /// Upstream source tip under which the mempool generation was certified.
@@ -208,7 +208,7 @@ pub struct MempoolSnapshotView {
     /// Hydrated mempool entries.
     pub entries: Vec<MempoolEntry>,
     /// Next-page cursor when the response was truncated.
-    pub next_cursor: Option<MempoolSnapshotCursor>,
+    pub next_page_cursor: Option<MempoolSnapshotPageCursor>,
 }
 
 /// Cursor-bound mempool source-event delivered to resumable consumers.
@@ -651,24 +651,24 @@ where
     }
 
     /// Returns the confirmed balance across the selected addresses.
-    pub async fn transparent_address_balances(
+    pub async fn transparent_address_balance(
         &self,
         addresses: &[TransparentLockHash],
     ) -> Result<TransparentAddressBalance, IndexerError> {
         self.index()
-            .transparent_address_balances(addresses, Some(self.chain_epoch.pin()))
+            .transparent_address_balance(addresses, Some(self.chain_epoch.pin()))
             .await
     }
 
     /// Streams the complete unspent set for the selected addresses.
-    pub async fn transparent_addresses_unspent_outputs(
+    pub async fn transparent_batch_unspent_outputs(
         &self,
         addresses: &[TransparentLockHash],
         start_height: BlockHeight,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
         let outputs = self
             .index()
-            .transparent_addresses_unspent_outputs(
+            .transparent_batch_unspent_outputs(
                 addresses,
                 start_height,
                 Some(self.chain_epoch.pin()),
@@ -1265,10 +1265,10 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # use zinder_client::{ChainIndex, IndexerError, TransparentLockHash};
     /// # async fn balances<T: ChainIndex>(index: &T, addresses: &[TransparentLockHash]) -> Result<(), IndexerError> {
     /// let snapshot = index.snapshot().await?;
-    /// let balance = snapshot.transparent_address_balances(addresses).await?;
+    /// let balance = snapshot.transparent_address_balance(addresses).await?;
     /// # let _ = balance.confirmed_zat; Ok(()) }
     /// ```
-    async fn transparent_address_balances(
+    async fn transparent_address_balance(
         &self,
         addresses: &[TransparentLockHash],
         at_epoch: Option<ChainEpochPin>,
@@ -1286,11 +1286,11 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # async fn outputs<T: ChainIndex>(index: &T, addresses: &[TransparentLockHash]) -> Result<(), IndexerError> {
     /// let snapshot = index.snapshot().await?;
     /// let _outputs = snapshot
-    ///     .transparent_addresses_unspent_outputs(addresses, BlockHeight::new(1))
+    ///     .transparent_batch_unspent_outputs(addresses, BlockHeight::new(1))
     ///     .await?;
     /// # Ok(()) }
     /// ```
-    async fn transparent_addresses_unspent_outputs(
+    async fn transparent_batch_unspent_outputs(
         &self,
         addresses: &[TransparentLockHash],
         start_height: BlockHeight,
@@ -1419,7 +1419,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # use zinder_client::{ChainIndex, IndexerError};
     /// # async fn recommended_fee<T: ChainIndex>(index: &T) -> Result<(), IndexerError> {
     /// let fee = index.standard_fee().await?;
-    /// # let _ = fee.fee_zat(); Ok(()) }
+    /// # let _ = fee.marginal_fee_zat(); Ok(()) }
     /// ```
     async fn standard_fee(&self) -> Result<StandardFee, IndexerError>;
 
@@ -1513,7 +1513,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # };
     /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let stream = client
-    ///     .chain_events_for_family(EventStreamStart::LiveTail, ChainEventStreamFamily::Settled)
+    ///     .chain_events_for_family(EventStreamStart::NewEventsOnly, ChainEventStreamFamily::Settled)
     ///     .await?;
     /// # let _ = stream; Ok(()) }
     /// ```
@@ -1569,15 +1569,21 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```no_run
     /// # use zinder_client::{ChainIndex, IndexerError, MempoolSnapshotRequest};
     /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
-    /// let snapshot = client
-    ///     .mempool_snapshot(MempoolSnapshotRequest::default())
-    ///     .await?;
-    /// # let _ = snapshot; Ok(()) }
+    /// let mut page_cursor = None;
+    /// loop {
+    ///     let page = client
+    ///         .mempool_snapshot(MempoolSnapshotRequest { max_entries: 256, page_cursor })
+    ///         .await?;
+    ///     // Process this page before asking for the next one.
+    ///     let Some(next) = page.next_page_cursor else { break };
+    ///     page_cursor = Some(next);
+    /// }
+    /// # Ok(()) }
     /// ```
     async fn mempool_snapshot(
         &self,
         request: MempoolSnapshotRequest,
-    ) -> Result<MempoolSnapshotView, IndexerError>;
+    ) -> Result<MempoolSnapshotPage, IndexerError>;
 
     /// Streams replayable mempool events.
     ///
@@ -1595,7 +1601,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```no_run
     /// # use zinder_client::{ChainIndex, EventStreamStart, IndexerError};
     /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
-    /// let stream = client.mempool_events(EventStreamStart::LiveTail).await?;
+    /// let stream = client.mempool_events(EventStreamStart::NewEventsOnly).await?;
     /// # let _ = stream; Ok(()) }
     /// ```
     async fn mempool_events(
@@ -1775,7 +1781,7 @@ mod tests {
             Self::unsupported()
         }
 
-        async fn transparent_address_balances(
+        async fn transparent_address_balance(
             &self,
             _addresses: &[TransparentLockHash],
             _at_epoch: Option<ChainEpochPin>,
@@ -1783,7 +1789,7 @@ mod tests {
             Self::unsupported()
         }
 
-        async fn transparent_addresses_unspent_outputs(
+        async fn transparent_batch_unspent_outputs(
             &self,
             _addresses: &[TransparentLockHash],
             _start_height: BlockHeight,
@@ -1859,7 +1865,7 @@ mod tests {
         async fn mempool_snapshot(
             &self,
             _request: MempoolSnapshotRequest,
-        ) -> Result<MempoolSnapshotView, IndexerError> {
+        ) -> Result<MempoolSnapshotPage, IndexerError> {
             Self::unsupported()
         }
 
@@ -1887,7 +1893,7 @@ mod tests {
         assert_eq!(info.service_name, "custom-index");
         assert_eq!(info.service_version, "0.1.0");
         assert_eq!(info.contract_revision, zinder_proto::CONTRACT_REVISION);
-        assert_eq!(info.schema_version, ArtifactSchemaVersion::new(1));
+        assert_eq!(info.artifact_schema_version, ArtifactSchemaVersion::new(1));
         assert_eq!(
             info.node,
             Some(NodeServerInfo::new(

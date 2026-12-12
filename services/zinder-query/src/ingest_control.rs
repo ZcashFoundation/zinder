@@ -144,7 +144,7 @@ impl AdmittedIngestControl {
             .mempool_snapshot(wallet_ingest_control_request(
                 wallet::MempoolSnapshotRequest {
                     max_entries: 1,
-                    from_cursor: Vec::new(),
+                    page_cursor: Vec::new(),
                 },
             ))
             .await
@@ -266,7 +266,7 @@ fn validate_snapshot_observation(
         .source_tip
         .as_ref()
         .ok_or(IngestControlHealthError::MempoolSnapshotInvalid)?;
-    let source_tip_hash = decode_rpc_block_hash_hex(&source_tip.hash)
+    let source_tip_hash = decode_rpc_block_hash_hex(&source_tip.block_hash)
         .map_err(|_| IngestControlHealthError::MempoolSnapshotInvalid)?;
     if source_tip.height != snapshot_epoch.visible_tip_height.value()
         || source_tip_hash != snapshot_epoch.visible_tip_hash
@@ -290,7 +290,7 @@ fn validate_snapshot_observation(
 ///
 /// A status the writer built carries a `zinder.dev` `ErrorInfo` and passes
 /// through unchanged. A transport failure, such as a refused connection or an
-/// expired deadline, carries none, so it becomes `UPSTREAM_UNREACHABLE` and a
+/// expired deadline, carries none, so it becomes `FEDERATED_ENDPOINT_UNREACHABLE` and a
 /// wallet client can tell an ingest-control outage from a writer answer.
 pub(crate) fn typed_ingest_control_status(status: tonic::Status) -> tonic::Status {
     let is_transport_code = matches!(
@@ -305,7 +305,7 @@ pub(crate) fn typed_ingest_control_status(status: tonic::Status) -> tonic::Statu
         return status;
     }
     status_for_reason(
-        ErrorReason::UpstreamUnreachable,
+        ErrorReason::FederatedEndpointUnreachable,
         format!("ingest control is unreachable: {}", status.message()),
     )
 }
@@ -446,6 +446,7 @@ pub enum IngestControlAdmissionError {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    use zinder_proto::v1::chain;
 
     use tonic::{Code, Status};
     use tonic_types::{ErrorDetails, StatusExt as _};
@@ -515,7 +516,7 @@ mod tests {
 
         let mut malformed_snapshot = snapshot(1, 1, "01");
         if let Some(source_tip) = malformed_snapshot.source_tip.as_mut() {
-            source_tip.hash.clear();
+            source_tip.block_hash.clear();
         }
         let malformed_snapshot_outcome =
             validate_health_observation(&writer_status(1, 1, "01"), &malformed_snapshot, NETWORK);
@@ -729,7 +730,7 @@ mod tests {
         };
         let unreachable = Some((
             ZINDER_ERROR_DOMAIN.to_owned(),
-            zinder_proto::v1::ops::ErrorReason::UpstreamUnreachable
+            zinder_proto::v1::ops::ErrorReason::FederatedEndpointUnreachable
                 .as_str_name()
                 .to_owned(),
         ));
@@ -833,6 +834,7 @@ mod tests {
             gap_blocks: Some(0),
             upstream_not_ready: None,
             reorg_window_exceeded: None,
+            ..Default::default()
         }
     }
 
@@ -844,24 +846,24 @@ mod tests {
         }
     }
 
-    fn chain_view(epoch_id: u64, height: u32, hash_byte: &str) -> wallet::ChainView {
-        wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch {
+    fn chain_view(epoch_id: u64, height: u32, hash_byte: &str) -> chain::ChainView {
+        chain::ChainView {
+            chain_epoch: Some(chain::ChainEpoch {
                 chain_epoch_id: epoch_id,
                 network_name: NETWORK.to_owned(),
                 artifact_schema_version: 1,
                 visible_tip: Some(block_tip(height, hash_byte)),
                 settled_tip: Some(block_tip(height, hash_byte)),
-                ..wallet::ChainEpoch::default()
+                ..chain::ChainEpoch::default()
             }),
-            ..wallet::ChainView::default()
+            ..chain::ChainView::default()
         }
     }
 
-    fn block_tip(height: u32, hash_byte: &str) -> wallet::BlockTip {
-        wallet::BlockTip {
+    fn block_tip(height: u32, hash_byte: &str) -> chain::BlockId {
+        chain::BlockId {
             height,
-            hash: hash_byte.repeat(32),
+            block_hash: hash_byte.repeat(32),
         }
     }
 }

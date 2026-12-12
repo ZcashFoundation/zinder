@@ -44,6 +44,7 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
         .store,
     );
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    control.set_health_stalled(true);
 
     for (role, section) in [("query", "QUERY"), ("compat-lightwalletd", "COMPAT")] {
         let log_path = files.path().join(format!("{role}.stderr"));

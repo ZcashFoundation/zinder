@@ -136,7 +136,7 @@ async fn wallet_query_mempool_snapshot_serves_an_entry_exceeding_the_page_budget
             let page = client
                 .mempool_snapshot(Request::new(MempoolSnapshotRequest {
                     max_entries: 1_024,
-                    from_cursor: Vec::new(),
+                    page_cursor: Vec::new(),
                 }))
                 .await?
                 .into_inner();
@@ -184,7 +184,7 @@ async fn collect_all_snapshot_pages(
         let response = client
             .mempool_snapshot(Request::new(MempoolSnapshotRequest {
                 max_entries,
-                from_cursor,
+                page_cursor: from_cursor,
             }))
             .await?
             .into_inner();
@@ -209,7 +209,7 @@ async fn collect_all_snapshot_pages(
             transaction_ids.push(decode_rpc_transaction_id_hex(&entry.transaction_id)?);
         }
         page_count = page_count.saturating_add(1);
-        if response.next_cursor.is_empty() {
+        if response.next_page_cursor.is_empty() {
             return Ok(SnapshotWalkSummary {
                 page_count,
                 transaction_ids,
@@ -217,7 +217,7 @@ async fn collect_all_snapshot_pages(
                 largest_raw_tx_bytes,
             });
         }
-        from_cursor = response.next_cursor;
+        from_cursor = response.next_page_cursor;
     }
 }
 

@@ -55,7 +55,7 @@ pub fn classify_regtest_standard_fee(
         ));
     }
     let at_or_above_nu7 = next_block_height >= nu7_activation_height;
-    match (at_or_above_nu7, fee.fee_zat()) {
+    match (at_or_above_nu7, fee.marginal_fee_zat()) {
         (true, ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT)
         | (false, ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT) => {
             Ok(RegtestStandardFee::WalletSchedule)

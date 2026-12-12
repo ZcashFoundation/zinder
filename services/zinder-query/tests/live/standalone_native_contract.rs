@@ -15,9 +15,10 @@ use tonic_reflection::pb::v1::{
     ServerReflectionRequest, server_reflection_client::ServerReflectionClient,
     server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
 };
+use zinder_proto::v1::chain;
 use zinder_proto::{
     capabilities::{
-        WALLET_EVENTS_CHAIN_V1, WALLET_READ_COMPACT_BLOCK_IRONWOOD_V1,
+        WALLET_CHAIN_EVENTS_V1, WALLET_READ_COMPACT_BLOCK_IRONWOOD_V1,
         WALLET_READ_COMPACT_BLOCK_RANGE_V1, WALLET_READ_SERVER_INFO_V1,
         WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
         WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1, WALLET_READ_TREE_STATE_AT_HEIGHT_V1,
@@ -104,7 +105,7 @@ async fn verify_server_info(
         WALLET_READ_TREE_STATE_AT_HEIGHT_V1,
         WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
         WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-        WALLET_EVENTS_CHAIN_V1,
+        WALLET_CHAIN_EVENTS_V1,
     ] {
         assert!(
             common
@@ -120,7 +121,7 @@ async fn verify_server_info(
 async fn resolve_pinned_settled_tip(
     client: &mut WalletQueryClient<tonic::transport::Channel>,
     expected_network: &str,
-) -> Result<(u64, wallet::BlockId)> {
+) -> Result<(u64, chain::BlockId)> {
     let visible_response = client
         .visible_tip_block(wallet::VisibleTipBlockRequest::default())
         .await?
@@ -145,7 +146,7 @@ async fn resolve_pinned_settled_tip(
         .as_ref()
         .ok_or_else(|| eyre!("current chain epoch omitted its visible tip"))?;
     assert_eq!(epoch_visible_tip.height, visible_tip.height);
-    assert_eq!(epoch_visible_tip.hash, visible_tip.block_hash);
+    assert_eq!(epoch_visible_tip.block_hash, visible_tip.block_hash);
     let epoch_settled_tip = current_epoch
         .settled_tip
         .as_ref()
@@ -171,7 +172,7 @@ async fn resolve_pinned_settled_tip(
     assert!(settled_tip.height > 0, "live settled tip must be nonzero");
     assert!(settled_tip.height <= visible_tip.height);
     assert_eq!(settled_tip.height, epoch_settled_tip.height);
-    assert_eq!(settled_tip.block_hash, epoch_settled_tip.hash);
+    assert_eq!(settled_tip.block_hash, epoch_settled_tip.block_hash);
     Ok((current_epoch_id, settled_tip))
 }
 
@@ -179,7 +180,7 @@ async fn verify_compact_tip(
     client: &mut WalletQueryClient<tonic::transport::Channel>,
     current_epoch_id: u64,
     expected_network: &str,
-    settled_tip: &wallet::BlockId,
+    settled_tip: &chain::BlockId,
 ) -> Result<wallet::CompactChainMetadata> {
     let mut compact_tip_stream = client
         .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
@@ -216,7 +217,10 @@ async fn verify_compact_tip(
     assert_eq!(compact_tip.block_hash, settled_tip.block_hash);
     assert_eq!(compact_tip.block_hash.len(), 64);
     assert_eq!(compact_tip.previous_block_hash.len(), 64);
-    assert!(compact_tip.time > 0, "compact tip must carry block time");
+    assert!(
+        compact_tip.block_time_unix_seconds > 0,
+        "compact tip must carry block time"
+    );
     let chain_metadata = compact_tip
         .chain_metadata
         .ok_or_else(|| eyre!("compact tip omitted commitment-tree metadata"))?;
@@ -229,7 +233,7 @@ async fn verify_tree_state(
     client: &mut WalletQueryClient<tonic::transport::Channel>,
     current_epoch_id: u64,
     expected_network: &str,
-    settled_tip: &wallet::BlockId,
+    settled_tip: &chain::BlockId,
     chain_metadata: &wallet::CompactChainMetadata,
 ) -> Result<()> {
     let tree_state = client
@@ -247,9 +251,9 @@ async fn verify_tree_state(
     )?;
     assert_eq!(tree_state.height, settled_tip.height);
     assert_eq!(tree_state.block_hash, settled_tip.block_hash);
-    assert_ne!(tree_state.payload_bytes, [] as [u8; 0]);
-    assert!(tree_state.block_time_seconds.is_some());
-    let tree_state_json: serde_json::Value = serde_json::from_slice(&tree_state.payload_bytes)
+    assert_ne!(tree_state.tree_state_json, [] as [u8; 0]);
+    assert!(tree_state.block_time_unix_seconds.is_some());
+    let tree_state_json: serde_json::Value = serde_json::from_slice(&tree_state.tree_state_json)
         .wrap_err("pinned tree-state payload is not JSON")?;
     for (pool, tree_size) in [
         ("sapling", chain_metadata.sapling_commitment_tree_size),
@@ -279,8 +283,8 @@ async fn verify_chain_event_stream(
 ) -> Result<()> {
     let request = wallet::ChainEventsRequest {
         start: Some(wallet::EventStreamStart {
-            position: Some(wallet::event_stream_start::Position::LiveTail(
-                wallet::LiveTail {},
+            position: Some(wallet::event_stream_start::Position::NewEventsOnly(
+                wallet::NewEventsOnly {},
             )),
         }),
         family: wallet::ChainEventStreamFamily::Visible as i32,
@@ -335,7 +339,7 @@ fn normalize_endpoint(configured: &str) -> String {
 }
 
 fn assert_chain_view_epoch(
-    chain_view: Option<&wallet::ChainView>,
+    chain_view: Option<&chain::ChainView>,
     expected_epoch_id: u64,
     expected_network: &str,
 ) -> Result<()> {

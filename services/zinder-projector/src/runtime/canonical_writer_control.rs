@@ -7,10 +7,10 @@ use zinder_core::UnixTimestampMillis;
 use zinder_proto::v1::ingest::{
     AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
     CanonicalEventPageResponse, CanonicalProjectionBuildLease,
-    CanonicalProjectionBuildLeaseResponse, CanonicalWriterStatusResponse,
-    CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
-    ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
-    RenewCanonicalProjectionBuildLeaseRequest, canonical_control_client::CanonicalControlClient,
+    CanonicalProjectionBuildLeaseResponse, CreateCanonicalOwnerCheckpointRequest,
+    CreateCanonicalOwnerCheckpointResponse, ReadmitCanonicalOwnerCheckpointRequest,
+    ReleaseCanonicalProjectionBuildLeaseRequest, RenewCanonicalProjectionBuildLeaseRequest,
+    WriterStatusResponse, canonical_control_client::CanonicalControlClient,
 };
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, BearerTokenConnectError, CanonicalWriterStatusClient,
@@ -201,7 +201,7 @@ impl CanonicalWriterControlClient {
     /// Reads the writer fence used to authenticate the canonical secondary.
     pub(crate) async fn writer_status(
         &mut self,
-    ) -> Result<CanonicalWriterStatusResponse, CanonicalWriterControlError> {
+    ) -> Result<WriterStatusResponse, CanonicalWriterControlError> {
         self.writer_status
             .fetch()
             .await

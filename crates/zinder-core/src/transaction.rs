@@ -102,19 +102,19 @@ impl RawTransactionBytes {
 /// never zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StandardFee {
-    fee_zat: NonZeroU64,
+    marginal_fee_zat: NonZeroU64,
     estimator_version: u32,
 }
 
 impl StandardFee {
-    /// Creates a recommended fee, or returns `None` when `fee_zat` is zero.
+    /// Creates a recommended fee, or returns `None` when `marginal_fee_zat` is zero.
     ///
     /// `estimator_version` `0` is the static ZIP 317 marginal fee.
     #[must_use]
-    pub const fn new(fee_zat: u64, estimator_version: u32) -> Option<Self> {
-        match NonZeroU64::new(fee_zat) {
-            Some(fee_zat) => Some(Self {
-                fee_zat,
+    pub const fn new(marginal_fee_zat: u64, estimator_version: u32) -> Option<Self> {
+        match NonZeroU64::new(marginal_fee_zat) {
+            Some(marginal_fee_zat) => Some(Self {
+                marginal_fee_zat,
                 estimator_version,
             }),
             None => None,
@@ -123,8 +123,8 @@ impl StandardFee {
 
     /// Returns the recommended fee per logical action, in zatoshis.
     #[must_use]
-    pub const fn fee_zat(self) -> u64 {
-        self.fee_zat.get()
+    pub const fn marginal_fee_zat(self) -> u64 {
+        self.marginal_fee_zat.get()
     }
 
     /// Returns the version of the node's fee estimator.

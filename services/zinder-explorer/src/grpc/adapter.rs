@@ -1,6 +1,6 @@
 //! `ExplorerQuery` gRPC adapter.
 //!
-//! Serves [`ExplorerQuery::ServerInfo`] (advertising [`EXPLORER_SERVER_INFO_V1`])
+//! Serves [`ExplorerQuery::ServerInfo`] (advertising [`EXPLORER_QUERY_SERVER_INFO_V1`])
 //! and the materialized-view-backed explorer surfaces. Handlers that need canonical
 //! wallet-plane reads (transaction detail, block views, search, mempool
 //! activity, value pools) compose them through a `WalletQuery` channel.
@@ -27,7 +27,7 @@ use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
 use zinder_proto::capabilities::{
     CapabilitySurface, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_REORG_HISTORY_V1,
     EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
-    EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1,
+    EXPLORER_QUERY_SERVER_INFO_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1,
     EXPLORER_TRANSACTION_HISTORY_V1, EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1,
     EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1, EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
     EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
@@ -102,9 +102,8 @@ use super::error::ExplorerError;
 use super::fee_summary::query_fee_summary;
 use super::freshness::{
     UpstreamObservationCache, ViewAdmission, attach_upstream_observation, build_explorer_freshness,
-    read_indexed_tip, read_materialized_view_status, set_view_status,
-    spawn_upstream_observation_probe_task, view_admission, vouched_view_status,
-    withhold_view_freshness,
+    read_indexed_tip, read_materialized_view_status, spawn_upstream_observation_probe_task,
+    view_admission, vouched_view_status, withhold_view_freshness,
 };
 use super::mempool::{query_mempool_activity, query_mempool_snapshot, query_mempool_summary};
 use super::mempool_event_counts::query_mempool_event_counts;
@@ -774,7 +773,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         } else {
             Ok(None)
         };
-        let materialized_view_status = match status {
+        let mut materialized_view_status = match status {
             Ok(status) if self.views_unchanged_since(watch) => status.map(|status| {
                 vouched_view_status(
                     status,
@@ -792,7 +791,11 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 None
             }
         };
-        set_view_status(&mut freshness, materialized_view_status);
+        if let Some(status) = materialized_view_status.as_mut() {
+            let view = freshness.chain_view.get_or_insert_default();
+            status.tip = view.materialized_views.take().and_then(|views| views.tip);
+            view.materialized_views = Some(status.clone());
+        }
         Ok(Response::new(ServerInfoResponse {
             freshness: Some(freshness),
             info: Some(ExplorerServerInfo {
@@ -1748,7 +1751,7 @@ impl ExplorerQueryGrpcAdapter {
         // no snapshot-consistency claim, so `chain_epoch` stays unset.
         let freshness = attach_upstream_observation(
             &self.upstream_observation_cache,
-            build_explorer_freshness(readable, EXPLORER_SERVER_INFO_V1, None, 0)?,
+            build_explorer_freshness(readable, EXPLORER_QUERY_SERVER_INFO_V1, None, 0)?,
         )
         .await;
         let admission = match current {
@@ -1813,7 +1816,7 @@ impl ExplorerQueryGrpcAdapter {
         let at_reported_tip = read_indexed_tip(store)
             .ok()
             .flatten()
-            .and_then(|indexed| indexed.tip)
+            .and_then(|indexed| indexed.block)
             .as_ref()
             == chain_epoch.visible_tip.as_ref();
         ServerInfoAdmission {
@@ -2142,7 +2145,7 @@ mod tests {
             .info
             .ok_or("missing Explorer server info")?;
         assert!(!offline.has(EXPLORER_VALUE_POOL_SUMMARY_V1));
-        assert!(offline.has(EXPLORER_SERVER_INFO_V1));
+        assert!(offline.has(EXPLORER_QUERY_SERVER_INFO_V1));
         Ok(())
     }
 

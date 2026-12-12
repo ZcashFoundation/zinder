@@ -58,8 +58,8 @@ fn epoch_settled_at(settled: u32) -> Result<ChainEpoch> {
     Ok(epoch)
 }
 
-fn chain_view(epoch: ChainEpoch) -> wallet::ChainView {
-    wallet::ChainView {
+fn chain_view(epoch: ChainEpoch) -> zinder_proto::v1::chain::ChainView {
+    zinder_proto::v1::chain::ChainView {
         chain_epoch: Some(chain_epoch_message(epoch)),
         ..Default::default()
     }
@@ -187,7 +187,7 @@ impl UnaryService<wallet::VisibleTipBlockRequest> for SameTipReplica {
     fn call(&mut self, _: Request<wallet::VisibleTipBlockRequest>) -> Self::Future {
         ready(Ok(Response::new(wallet::VisibleTipBlockResponse {
             chain_view: Some(chain_view(self.snapshot)),
-            visible_tip_block: Some(wallet::BlockId {
+            visible_tip_block: Some(zinder_proto::v1::chain::BlockId {
                 height: self.snapshot.visible_tip_height.value(),
                 block_hash: encode_rpc_block_hash_hex(self.snapshot.visible_tip_hash),
             }),

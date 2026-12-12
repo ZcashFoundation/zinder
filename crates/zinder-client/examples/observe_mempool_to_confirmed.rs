@@ -142,7 +142,7 @@ async fn snapshot_mempool(
     let mut watched = HashSet::new();
     let mut request = MempoolSnapshotRequest {
         max_entries: MEMPOOL_SNAPSHOT_PAGE_SIZE,
-        from_cursor: None,
+        page_cursor: None,
     };
     loop {
         let page = chain_index.mempool_snapshot(request).await?;
@@ -160,13 +160,13 @@ async fn snapshot_mempool(
                 );
             }
         }
-        let Some(next_cursor) = page.next_cursor else {
+        let Some(next_cursor) = page.next_page_cursor else {
             println!("snapshot complete: tracked={}", watched.len());
             return Ok((watched, page.events_resume_cursor));
         };
         request = MempoolSnapshotRequest {
             max_entries: MEMPOOL_SNAPSHOT_PAGE_SIZE,
-            from_cursor: Some(next_cursor),
+            page_cursor: Some(next_cursor),
         };
     }
 }

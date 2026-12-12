@@ -13,6 +13,7 @@ use zinder_core::{
     CompactTransactionData, MempoolEntry, MempoolEvictionReason, TransactionId,
     TransparentOutPoint, TransparentSpendEntry, UnixTimestampMillis,
 };
+use zinder_proto::v1::chain;
 use zinder_proto::v1::wallet;
 
 use crate::{
@@ -104,7 +105,7 @@ pub fn compact_block_message(block: &CompactBlockArtifact) -> wallet::CompactBlo
         height: block.height().value(),
         block_hash: encode_rpc_block_hash_hex(block.block_hash()),
         previous_block_hash: encode_rpc_block_hash_hex(block.previous_block_hash()),
-        time: block.time(),
+        block_time_unix_seconds: block.time(),
         transactions: block
             .transactions()
             .iter()
@@ -220,8 +221,9 @@ fn compact_chain_metadata_message(metadata: CompactChainMetadata) -> wallet::Com
 
 fn compact_transaction_message(transaction: &CompactTransaction) -> wallet::CompactTransaction {
     wallet::CompactTransaction {
-        index: transaction.index,
-        transaction_id: encode_internal_transaction_id(transaction.transaction_id).to_vec(),
+        transaction_index: transaction.index,
+        transaction_id_protocol_bytes: encode_internal_transaction_id(transaction.transaction_id)
+            .to_vec(),
         data: Some(compact_transaction_data_message(&transaction.data)),
     }
 }
@@ -263,7 +265,7 @@ pub(crate) fn compact_transaction_data_message(
             .transparent_inputs
             .iter()
             .map(|input| wallet::CompactTransparentInput {
-                previous_transaction_id: encode_internal_transaction_id(
+                previous_transaction_id_protocol_bytes: encode_internal_transaction_id(
                     input.previous_transaction_id,
                 )
                 .to_vec(),
@@ -360,7 +362,7 @@ pub fn transparent_spend_message(entry: &TransparentSpendEntry) -> wallet::Trans
         spent_outpoint: Some(outpoint_message(&entry.spent_outpoint)),
         spending_transaction_id: encode_rpc_transaction_id_hex(entry.spending_transaction_id),
         input_index: entry.input_index,
-        spending_block: Some(block_tip_message(
+        spending_block: Some(block_id_message(
             entry.spending_block_height,
             entry.spending_block_hash,
         )),
@@ -412,8 +414,8 @@ pub fn event_stream_start_from_message(
         wallet::event_stream_start::Position::EarliestRetained(_) => {
             Some(EventStreamStartPosition::EarliestRetained)
         }
-        wallet::event_stream_start::Position::LiveTail(_) => {
-            Some(EventStreamStartPosition::LiveTail)
+        wallet::event_stream_start::Position::NewEventsOnly(_) => {
+            Some(EventStreamStartPosition::NewEventsOnly)
         }
     }
 }
@@ -428,8 +430,8 @@ pub fn event_stream_start_message(start: &EventStreamStartPosition) -> wallet::E
         EventStreamStartPosition::EarliestRetained => {
             wallet::event_stream_start::Position::EarliestRetained(wallet::EarliestRetained {})
         }
-        EventStreamStartPosition::LiveTail => {
-            wallet::event_stream_start::Position::LiveTail(wallet::LiveTail {})
+        EventStreamStartPosition::NewEventsOnly => {
+            wallet::event_stream_start::Position::NewEventsOnly(wallet::NewEventsOnly {})
         }
     };
     wallet::EventStreamStart {
@@ -454,29 +456,28 @@ fn mempool_eviction_reason_message(
     }
 }
 
-/// Encodes one named chain tip (height plus RPC-form block hash) into the
-/// wallet protocol message.
+/// Encodes a height and RPC-form block hash as a shared chain identifier.
 #[must_use]
-pub fn block_tip_message(height: BlockHeight, hash: BlockHash) -> wallet::BlockTip {
-    wallet::BlockTip {
+pub fn block_id_message(height: BlockHeight, hash: BlockHash) -> chain::BlockId {
+    chain::BlockId {
         height: height.value(),
-        hash: encode_rpc_block_hash_hex(hash),
+        block_hash: encode_rpc_block_hash_hex(hash),
     }
 }
 
-/// Encodes chain-epoch metadata into the wallet protocol message.
+/// Encodes chain-epoch metadata into the shared chain message.
 #[must_use]
-pub fn chain_epoch_message(chain_epoch: ChainEpoch) -> wallet::ChainEpoch {
-    wallet::ChainEpoch {
+pub fn chain_epoch_message(chain_epoch: ChainEpoch) -> chain::ChainEpoch {
+    chain::ChainEpoch {
         chain_epoch_id: chain_epoch.id.value(),
         network_name: encode_zinder_native_chain_name(chain_epoch.network).to_owned(),
         artifact_schema_version: u32::from(chain_epoch.artifact_schema_version.value()),
-        created_at_millis: chain_epoch.created_at.value(),
-        visible_tip: Some(block_tip_message(
+        created_at_unix_millis: chain_epoch.created_at.value(),
+        visible_tip: Some(block_id_message(
             chain_epoch.visible_tip_height,
             chain_epoch.visible_tip_hash,
         )),
-        settled_tip: Some(block_tip_message(
+        settled_tip: Some(block_id_message(
             chain_epoch.settled_tip_height,
             chain_epoch.settled_tip_hash,
         )),
@@ -486,16 +487,15 @@ pub fn chain_epoch_message(chain_epoch: ChainEpoch) -> wallet::ChainEpoch {
     }
 }
 
-/// Wraps chain-epoch metadata in the cross-plane [`wallet::ChainView`] envelope.
+/// Wraps chain-epoch metadata in the cross-plane [`chain::ChainView`] envelope.
 ///
 /// Leaves the materialized-view axes (`indexed_tip`, `upstream_tip`, `materialized_views`)
 /// absent. The wallet plane owns the epoch; the explorer and ingest planes fill
 /// the remaining axes from their own state.
 #[must_use]
-pub fn chain_view_message(chain_epoch: ChainEpoch) -> wallet::ChainView {
-    wallet::ChainView {
+pub fn chain_view_message(chain_epoch: ChainEpoch) -> chain::ChainView {
+    chain::ChainView {
         chain_epoch: Some(chain_epoch_message(chain_epoch)),
-        indexed_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }
@@ -582,13 +582,13 @@ impl MempoolDecodeError {
     }
 }
 
-/// Decodes a wallet-protocol [`wallet::ChainEpoch`] into the canonical type.
+/// Decodes a wallet-protocol [`chain::ChainEpoch`] into the canonical type.
 #[allow(
     clippy::needless_pass_by_value,
     reason = "ChainEpoch fields are all small POD; taking by value keeps caller ergonomics symmetric with the message constructor and avoids a borrow-vs-clone choice at every callsite."
 )]
 pub fn chain_epoch_from_message(
-    message: wallet::ChainEpoch,
+    message: chain::ChainEpoch,
 ) -> Result<ChainEpoch, MempoolDecodeError> {
     let network = decode_zinder_native_chain_name(&message.network_name)
         .ok()
@@ -617,13 +617,13 @@ pub fn chain_epoch_from_message(
         network,
         visible_tip_height: BlockHeight::new(visible_tip.height),
         visible_tip_hash: block_hash_from_rpc_hex(
-            "chain_epoch.visible_tip.hash",
-            &visible_tip.hash,
+            "chain_epoch.visible_tip.block_hash",
+            &visible_tip.block_hash,
         )?,
         settled_tip_height: BlockHeight::new(settled_tip.height),
         settled_tip_hash: block_hash_from_rpc_hex(
-            "chain_epoch.settled_tip.hash",
-            &settled_tip.hash,
+            "chain_epoch.settled_tip.block_hash",
+            &settled_tip.block_hash,
         )?,
         artifact_schema_version: ArtifactSchemaVersion::new(artifact_schema_version),
         tip_metadata: ChainTipMetadata::new(
@@ -631,7 +631,7 @@ pub fn chain_epoch_from_message(
             message.orchard_commitment_tree_size,
             message.ironwood_commitment_tree_size,
         ),
-        created_at: UnixTimestampMillis::new(message.created_at_millis),
+        created_at: UnixTimestampMillis::new(message.created_at_unix_millis),
     })
 }
 

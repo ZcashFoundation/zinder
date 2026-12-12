@@ -21,7 +21,9 @@ use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, UnixTimestampMillis,
     wire::encode_zinder_native_chain_name,
 };
-use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
+use zinder_proto::v1::projector::{
+    CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse,
+};
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
     CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityStage,
@@ -1201,7 +1203,7 @@ async fn attest_reopened_secondary(
 }
 
 fn classify_reopened_writer_status(
-    status: &zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
+    status: &zinder_proto::v1::ingest::WriterStatusResponse,
     network: zinder_core::Network,
     fence: &zinder_proto::v1::ingest::CanonicalWriterFence,
     schedule: Option<&CanonicalActivationSchedule>,
@@ -1629,7 +1631,7 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_, '_> {
 
     async fn writer_status(
         &mut self,
-    ) -> Result<zinder_proto::v1::ingest::CanonicalWriterStatusResponse, ProjectorError> {
+    ) -> Result<zinder_proto::v1::ingest::WriterStatusResponse, ProjectorError> {
         Ok(self.control.writer_status().await?)
     }
 
@@ -1639,7 +1641,7 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_, '_> {
     /// fence, so the projector keeps following instead of failing.
     fn attests_writer_schedule(
         &self,
-        status: &zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
+        status: &zinder_proto::v1::ingest::WriterStatusResponse,
     ) -> bool {
         self.canonical.get().is_ok_and(|canonical| {
             writer_attests_network_upgrade_schedule(status, canonical.network_upgrade_schedule())
@@ -2211,7 +2213,7 @@ mod tests {
     };
     use zinder_proto::v1::ingest::{
         CanonicalEventBlockRange, CanonicalEventPageResponse, CanonicalRetainedEventKind,
-        CanonicalWriterFence, CanonicalWriterStatusResponse,
+        CanonicalWriterFence, WriterStatusResponse,
     };
     use zinder_store::{
         CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalEventFence,
@@ -2824,9 +2826,8 @@ mod tests {
 
         fn writer_status(
             &mut self,
-        ) -> impl std::future::Future<
-            Output = Result<CanonicalWriterStatusResponse, ProjectorError>,
-        > + Send {
+        ) -> impl std::future::Future<Output = Result<WriterStatusResponse, ProjectorError>> + Send
+        {
             if self.burst_commits_remaining > 0 {
                 self.burst_commits_remaining -= 1;
                 self.writer_sequence += 1;
@@ -2834,12 +2835,12 @@ mod tests {
             let writer_sequence = self
                 .writer_sequence_override
                 .unwrap_or(self.writer_sequence);
-            std::future::ready(Ok(CanonicalWriterStatusResponse {
+            std::future::ready(Ok(WriterStatusResponse {
                 network_name: encode_zinder_native_chain_name(test_network()).to_owned(),
                 fence: Some(scripted_writer_fence(writer_sequence)),
                 oldest_retained_event_sequence: 1,
                 canonical_store_damaged: self.store_damage.clone(),
-                ..CanonicalWriterStatusResponse::default()
+                ..WriterStatusResponse::default()
             }))
         }
 
@@ -3151,9 +3152,9 @@ mod tests {
         )
     }
 
-    fn writer_status(identity: WalletCanonicalSourceIdentity) -> CanonicalWriterStatusResponse {
+    fn writer_status(identity: WalletCanonicalSourceIdentity) -> WriterStatusResponse {
         let position = identity.source_position();
-        CanonicalWriterStatusResponse {
+        WriterStatusResponse {
             network_name: encode_zinder_native_chain_name(test_network()).to_owned(),
             fence: Some(CanonicalWriterFence {
                 chain_epoch_id: position.chain_epoch_id.value(),
@@ -3169,6 +3170,7 @@ mod tests {
             tip_unconfirmed: false,
             canonical_store_damaged: None,
             upgrade_not_decodable: None,
+            ..Default::default()
         }
     }
 

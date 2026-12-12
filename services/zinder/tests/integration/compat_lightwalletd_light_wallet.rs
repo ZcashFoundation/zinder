@@ -186,8 +186,7 @@ async fn light_wallet_profile_serves_canonical_and_forwarded_reads_from_the_bina
     let files = tempfile::tempdir()?;
     let cancel = CancellationToken::new();
     let _cancel_on_exit = cancel.clone().drop_guard();
-    let control =
-        spawn_binary_ingest_control(primary, files.path().join("checkpoints"), cancel).await?;
+    let control = spawn_binary_ingest_control(primary, cancel).await?;
     let log_path = files.path().join("compat.stderr");
     let reservation = TcpListener::bind("127.0.0.1:0")?;
     let addr = reservation.local_addr()?;
@@ -250,8 +249,7 @@ async fn every_light_wallet_selection_refuses_the_same_checkpointed_history() ->
     let files = tempfile::tempdir()?;
     let cancel = CancellationToken::new();
     let _cancel_on_exit = cancel.clone().drop_guard();
-    let control =
-        spawn_binary_ingest_control(primary, files.path().join("checkpoints"), cancel).await?;
+    let control = spawn_binary_ingest_control(primary, cancel).await?;
 
     let mut refusal = None;
     for (label, selection) in [
@@ -326,8 +324,7 @@ async fn wallet_pair_bootstraps_and_serves_with_a_missing_early_root() -> Result
     drop(projection.store);
     let cancel = CancellationToken::new();
     let _cancel_on_exit = cancel.clone().drop_guard();
-    let control =
-        spawn_binary_ingest_control(primary, files.path().join("checkpoints"), cancel).await?;
+    let control = spawn_binary_ingest_control(primary, cancel).await?;
     let reservation = TcpListener::bind("127.0.0.1:0")?;
     let addr = reservation.local_addr()?;
     drop(reservation);
@@ -458,16 +455,12 @@ async fn wait_for_compat(
 
 async fn spawn_binary_ingest_control(
     store: &zinder_store::RocksDbCanonicalStore,
-    checkpoint_path: std::path::PathBuf,
     cancel: CancellationToken,
 ) -> Result<String> {
     use tokio_stream::wrappers::TcpListenerStream;
-    use zinder_ingest::{
-        CanonicalCheckpointStagingRoot, CanonicalControlCommand, CanonicalControlGrpcAdapter,
-        canonical_control_channel,
-    };
+
     use zinder_proto::{
-        v1::ingest::{CanonicalWriterStatusResponse, ingest_control_server::IngestControlServer},
+        v1::ingest::{WriterStatusResponse, ingest_control_server::IngestControlServer},
         wire::encode_canonical_network_upgrade_schedule,
     };
     use zinder_runtime::canonical_writer_fence_message;
@@ -476,7 +469,7 @@ async fn spawn_binary_ingest_control(
     let schedule = store
         .network_upgrade_schedule()
         .ok_or_else(|| eyre!("missing schedule"))?;
-    let status = CanonicalWriterStatusResponse {
+    let status = WriterStatusResponse {
         network_name: zinder_core::wire::encode_zinder_native_chain_name(store.network())
             .to_owned(),
         fence: Some(canonical_writer_fence_message(
@@ -490,28 +483,14 @@ async fn spawn_binary_ingest_control(
             schedule.activations(),
             schedule.revision(),
         )),
-        ..CanonicalWriterStatusResponse::default()
+        ..WriterStatusResponse::default()
     };
-    let (handle, mut commands) = canonical_control_channel();
-    tokio::spawn(async move {
-        while let Some(command) = commands.recv().await {
-            if let CanonicalControlCommand::WriterStatus { reply } = command {
-                let _ = reply.send(Ok(status.clone()));
-            }
-        }
-    });
-    let canonical = CanonicalControlGrpcAdapter::new(
-        handle,
-        CanonicalCheckpointStagingRoot::new(checkpoint_path),
-        zinder_store::RocksDbResourceBudget::for_local_tests(),
-        zinder_ingest::CanonicalStoreDamageSignal::default(),
-    );
-    let ingest = zinder_testkit::IngestControlFixtureService::new(store.network());
+    let ingest = zinder_testkit::IngestControlFixtureService::new(store.network())
+        .with_writer_status(status);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(canonical.into_server())
             .add_service(IngestControlServer::new(ingest))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),

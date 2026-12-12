@@ -40,8 +40,8 @@ use zinder_source::{
 use zinder_store::{
     CanonicalMempoolEventStreamStart, EventStreamStartPosition, MempoolEvent, MempoolEventPosition,
     MempoolEventRetentionConfig, MempoolEventRetentionStepBudget, MempoolEventRetentionStepOutcome,
-    MempoolEventRetentionStepStop, SNAPSHOT_PAGE_CURSOR_LEN, StreamCursorTokenV1,
-    block_tip_message, chain_view_message, mempool_entry_message, mempool_event_envelope_message,
+    MempoolEventRetentionStepStop, SNAPSHOT_PAGE_CURSOR_LEN, StreamCursorTokenV1, block_id_message,
+    chain_view_message, mempool_entry_message, mempool_event_envelope_message,
 };
 
 use crate::source_recovery::default_recovery_backoff;
@@ -639,7 +639,7 @@ impl LiveMempoolOwner {
         if let Some(after_transaction_id) = after_transaction_id {
             if self.index.last_applied_event() != events_resume_anchor {
                 return Err(status_for_reason(
-                    ErrorReason::SnapshotPageCursorExpired,
+                    ErrorReason::MempoolSnapshotPageCursorExpired,
                     "mempool snapshot page cursor expired after concurrent mempool updates",
                 ));
             }
@@ -1626,8 +1626,8 @@ fn snapshot_envelope_encoded_len(
         events_resume_cursor: events_resume_cursor.to_vec(),
         snapshot_age_millis,
         entries: Vec::new(),
-        next_cursor: vec![0_u8; SNAPSHOT_PAGE_CURSOR_LEN],
-        source_tip: Some(block_tip_message(source_tip.height, source_tip.hash)),
+        next_page_cursor: vec![0_u8; SNAPSHOT_PAGE_CURSOR_LEN],
+        source_tip: Some(block_id_message(source_tip.height, source_tip.hash)),
     }
     .encoded_len()
 }
@@ -2863,7 +2863,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         use tokio_stream::StreamExt as _;
         use zinder_proto::v1::{ingest::ingest_control_server::IngestControl as _, wallet};
-        use zinder_store::EventStreamStartPosition::{EarliestRetained, LiveTail};
+        use zinder_store::EventStreamStartPosition::{EarliestRetained, NewEventsOnly};
         let temporary = tempfile::TempDir::new()?;
         let store = published_fixture_store(&temporary.path().join("canonical"))?;
         let StalledAppendCanonicalControl {
@@ -2895,7 +2895,7 @@ mod tests {
                 start: Some(zinder_store::event_stream_start_message(&position)),
             }))
         };
-        let mut tail = subscribe(LiveTail).await?.into_inner();
+        let mut tail = subscribe(NewEventsOnly).await?.into_inner();
         let mut replay = subscribe(EarliestRetained).await?.into_inner();
         let first = replay.next().await.ok_or("missing retained event")??;
         let cursor = zinder_store::StreamCursorTokenV1::from_bytes(first.cursor);
@@ -2943,7 +2943,7 @@ mod tests {
             let gate = owner.mutation_gate.lock().await;
             let mut request = tonic::Request::new(wallet::MempoolEventsRequest {
                 start: Some(zinder_store::event_stream_start_message(
-                    &zinder_store::EventStreamStartPosition::LiveTail,
+                    &zinder_store::EventStreamStartPosition::NewEventsOnly,
                 )),
             });
             request.set_timeout(Duration::from_secs(10));
@@ -5162,8 +5162,8 @@ mod tests {
             events_resume_cursor: resume_cursor,
             snapshot_age_millis: age_millis,
             entries: selected,
-            next_cursor: vec![0xCD; zinder_store::SNAPSHOT_PAGE_CURSOR_LEN],
-            source_tip: Some(super::block_tip_message(source_tip.height, source_tip.hash)),
+            next_page_cursor: vec![0xCD; zinder_store::SNAPSHOT_PAGE_CURSOR_LEN],
+            source_tip: Some(super::block_id_message(source_tip.height, source_tip.hash)),
         };
         assert_eq!(full_response.encoded_len(), exact_single_entry_budget);
 

@@ -29,6 +29,7 @@ use zinder_client::{
     CompactBlockSyncCheckpoint, CompactRangeQuery, IndexerError, Network, RemoteChainIndex,
     RemoteOpenOptions, RetryPolicy, SyncedCompactBlock,
 };
+use zinder_proto::v1::chain;
 use zinder_proto::{
     capabilities::{
         WALLET_READ_COMPACT_BLOCK_RANGE_V1, WALLET_READ_VISIBLE_TIP_PIN_V1,
@@ -121,19 +122,19 @@ impl TestChain {
 
     /// Returns the epoch whose visible tip `tip` names, preferring the
     /// current one, or `u64::MAX` for a tip no epoch has.
-    fn pinned_epoch(&self, tip: &wallet::BlockTip) -> u64 {
+    fn pinned_epoch(&self, tip: &chain::BlockId) -> u64 {
         [self.epoch(), EPOCH_ID]
             .into_iter()
             .find(|&epoch| {
                 let visible = self.tips(epoch).visible;
-                tip.height == visible && tip.hash == self.hash(visible, epoch)
+                tip.height == visible && tip.block_hash == self.hash(visible, epoch)
             })
             .unwrap_or(u64::MAX)
     }
 
     fn check_pin(
         &self,
-        at_visible_tip: Option<&wallet::BlockTip>,
+        at_visible_tip: Option<&chain::BlockId>,
     ) -> std::result::Result<u64, Status> {
         let epoch = self.epoch();
         if at_visible_tip.is_some_and(|tip| self.pinned_epoch(tip) != epoch) {
@@ -251,7 +252,7 @@ impl RangeEndpoint {
     }
 }
 
-fn chain_view(chain: &TestChain, epoch: u64) -> wallet::ChainView {
+fn chain_view(chain: &TestChain, epoch: u64) -> chain::ChainView {
     chain_view_reporting(chain, epoch, chain.tips(epoch))
 }
 
@@ -262,7 +263,7 @@ fn settled_tip_view(
     epoch: u64,
     settled: u32,
     contradicts: bool,
-) -> wallet::ChainView {
+) -> chain::ChainView {
     let tips = TestTips {
         settled,
         ..chain.tips(epoch)
@@ -274,32 +275,31 @@ fn settled_tip_view(
             .as_mut()
             .and_then(|chain_epoch| chain_epoch.settled_tip.as_mut())
     {
-        settled_tip.hash = "ee".repeat(32);
+        settled_tip.block_hash = "ee".repeat(32);
     }
     header
 }
 
-fn chain_view_reporting(chain: &TestChain, epoch: u64, tips: TestTips) -> wallet::ChainView {
-    wallet::ChainView {
-        chain_epoch: Some(wallet::ChainEpoch {
+fn chain_view_reporting(chain: &TestChain, epoch: u64, tips: TestTips) -> chain::ChainView {
+    chain::ChainView {
+        chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch,
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
                 .to_owned(),
             artifact_schema_version: 1,
-            created_at_millis: 1_774_670_400_000,
-            visible_tip: Some(wallet::BlockTip {
+            created_at_unix_millis: 1_774_670_400_000,
+            visible_tip: Some(chain::BlockId {
                 height: tips.visible,
-                hash: chain.hash(tips.visible, epoch),
+                block_hash: chain.hash(tips.visible, epoch),
             }),
-            settled_tip: Some(wallet::BlockTip {
+            settled_tip: Some(chain::BlockId {
                 height: tips.settled,
-                hash: chain.hash(tips.settled, epoch),
+                block_hash: chain.hash(tips.settled, epoch),
             }),
             sapling_commitment_tree_size: 0,
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
         }),
-        indexed_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }
@@ -333,7 +333,7 @@ fn block_chunk(chain: &TestChain, epoch: u64, height: u32) -> wallet::CompactBlo
                 } else {
                     chain.hash(height.saturating_sub(1), epoch)
                 },
-                time: height,
+                block_time_unix_seconds: height,
                 transactions: Vec::new(),
                 chain_metadata: Some(wallet::CompactChainMetadata::default()),
             },
@@ -424,7 +424,7 @@ impl UnaryService<wallet::VisibleTipBlockRequest> for VisibleTip {
         let tip = self.0.tips(epoch).visible;
         ready(Ok(Response::new(wallet::VisibleTipBlockResponse {
             chain_view: Some(chain_view(&self.0, epoch)),
-            visible_tip_block: Some(wallet::BlockId {
+            visible_tip_block: Some(chain::BlockId {
                 height: tip,
                 block_hash: self.0.hash(tip, epoch),
             }),
@@ -446,7 +446,7 @@ impl UnaryService<wallet::SettledTipBlockRequest> for SettledTip {
                     let tip = self.0.tips(epoch).settled;
                     Response::new(wallet::SettledTipBlockResponse {
                         chain_view: Some(chain_view(&self.0, epoch)),
-                        settled_tip_block: Some(wallet::BlockId {
+                        settled_tip_block: Some(chain::BlockId {
                             height: tip,
                             block_hash: self.0.hash(tip, epoch),
                         }),
@@ -475,7 +475,7 @@ impl UnaryService<wallet::BlockSelectorRequest> for BlockIdentity {
                 .map(|epoch| {
                     Response::new(wallet::BlockIdResponse {
                         chain_view: Some(chain_view(&self.0, epoch)),
-                        block_id: Some(wallet::BlockId {
+                        block_id: Some(chain::BlockId {
                             height,
                             block_hash: self.0.hash(height, epoch),
                         }),
@@ -612,7 +612,7 @@ impl RangeEndpoint {
         &self,
         (start, end): (u32, u32),
         epoch: u64,
-        header_view: wallet::ChainView,
+        header_view: chain::ChainView,
     ) -> RangeChunks {
         let retirement = self
             .chain

@@ -17,10 +17,7 @@ use tonic_health::pb::{
 use zinder_core::Network;
 use zinder_proto::{
     compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
-    v1::ingest::{
-        canonical_control_server::CanonicalControlServer,
-        ingest_control_server::IngestControlServer,
-    },
+    v1::ingest::ingest_control_server::IngestControlServer,
 };
 use zinder_store::{RawBlobRetention, RocksDbCanonicalStore};
 use zinder_testkit::{
@@ -440,10 +437,9 @@ impl CompatProcess {
         };
         let control = tokio::spawn(async move {
             Server::builder()
-                .add_service(IngestControlServer::new(IngestControlFixtureService::new(
-                    network,
-                )))
-                .add_service(CanonicalControlServer::new(control_service))
+                .add_service(IngestControlServer::new(
+                    IngestControlFixtureService::new(network).with_writer_status(control_service),
+                ))
                 .serve_with_incoming(TcpListenerStream::new(control_listener))
                 .await
         });

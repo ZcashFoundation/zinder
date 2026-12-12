@@ -69,7 +69,8 @@ the extracted archive.
 mkdir -p gen/grpc-python
 python -m grpc_tools.protoc -I proto \
   --python_out=gen/grpc-python --grpc_python_out=gen/grpc-python \
-  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/wallet/wallet.proto
+  proto/zinder/v1/chain/chain.proto proto/zinder/v1/ops/server_info.proto \
+  proto/zinder/v1/wallet/wallet.proto
 ```
 
 For other languages, pin the Protobuf and gRPC plugins in your own template
@@ -207,7 +208,7 @@ To generate a client, vendor the `.proto` files from `crates/zinder-proto/proto/
 
 | If you call | Vendor |
 | --- | --- |
-| `WalletQuery` | `zinder/v1/wallet/wallet.proto`, `zinder/v1/ops/server_info.proto` |
+| `WalletQuery` | `zinder/v1/wallet/wallet.proto`, `zinder/v1/chain/chain.proto`, `zinder/v1/ops/server_info.proto` |
 | `ExplorerQuery` | the wallet set, plus `zinder/v1/explorer/explorer.proto` |
 | any service | `zinder/v1/ops/error.proto`, which defines the `ErrorReason` names that `ErrorInfo` carries |
 
@@ -356,7 +357,7 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 - Use `RemoteChainIndex::sync_compact_blocks(range, saved_checkpoint)` for a resumable compact-block download. Keep the original start height. The SDK verifies the last applied hash after reopening and provides a checkpoint for any verified rewind. On a broken call, it provides the checkpoint to restore and the failure to surface. Visibility or settlement lag leaves saved progress pending and can be retried with backoff. A displaced applied settlement block returns `CompactBlockSyncBasisChanged`. The first call passes `None` as the checkpoint. Each `SyncedCompactBlock` carries the `block`, the `checkpoint` to save, and the opening `chain_epoch`. Save every `CompactBlockSyncCheckpoint` field (`range_start`, `block`, `settled_tip`, `previous_block`, and `range_parent`) in the same wallet transaction that applies the block, because the SDK stores nothing for you.
 - A snapshot also scans and batches at its epoch:
   - `scan_compact_blocks` and `scan_compact_nullifiers` take a `CompactRangeQuery` with an optional pool filter. A start height above the end height scans in descending order. A descending or pool-filtered block scan needs `wallet.read.compact_block_range_v1`, and a nullifier scan needs `wallet.read.compact_nullifier_range_v1` and shielded pools only. `scan_compact_nullifiers` and `full_blocks_in_range` stay bounded at 1,000 blocks per call.
-  - `transparent_address_balances` and `transparent_addresses_unspent_outputs` take 1 to 256 addresses.
+  - `transparent_address_balance` and `transparent_batch_unspent_outputs` take 1 to 256 addresses.
   - `transparent_outpoint_spend_status` takes any number of outpoints and sends them in requests of at most 1,024, all pinned to the first response's epoch.
 - `ServerInfo::compact_block_range_limit()` returns `BOUNDED_RANGE_MAX_BLOCKS` for bounded endpoints and `None` for wide ranges within retained history and through the visible tip.
 - Check a capability with `ServerInfo::supports`, a `CapabilityDescriptor` trait method, so import the trait first.
@@ -396,7 +397,7 @@ let start = EventStreamStart::AfterCursor(ChainEventCursor::from_bytes(saved));
 let mut events = index.chain_events(start).await?;
 ```
 
-To read the mempool, call `mempool_snapshot` with a `MempoolSnapshotRequest` and pass each page's `next_cursor` as `from_cursor` in the next request until it is `None`. Every page of one walk carries the same `events_resume_cursor`. Pass it to `mempool_events` as `EventStreamStart::AfterCursor` to receive `MempoolEvent::Added`, `Invalidated`, and `Mined`. When it is `None`, subscribe from `EventStreamStart::EarliestRetained`. Mempool events can arrive more than once, so apply them idempotently. An expired cursor returns `RetryPolicy::RefreshMempoolSnapshot`: discard partial pages and start again from a new snapshot.
+To read the mempool, call `mempool_snapshot` with a `MempoolSnapshotRequest` and pass each page's `next_page_cursor` as `page_cursor` in the next request until it is `None`. Every page of one walk carries the same `events_resume_cursor`. Pass it to `mempool_events` as `EventStreamStart::AfterCursor` to receive `MempoolEvent::Added`, `Invalidated`, and `Mined`. When it is `None`, subscribe from `EventStreamStart::EarliestRetained`. Mempool events can arrive more than once, so apply them idempotently. An expired cursor returns `RetryPolicy::RefreshMempoolSnapshot`: discard partial pages and start again from a new snapshot.
 
 The crate's examples in `crates/zinder-client/examples/`, `observe_transparent_address.rs` and `observe_mempool_to_confirmed.rs`, show the snapshot, subscribe, and reconnect pattern end to end. They reconnect with backoff but keep no cursor, so every reconnect or restart starts again from a new snapshot. Run one from a Zinder checkout against a running query endpoint. It takes the endpoint, the network as `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, and a transparent address to watch: a P2PKH or P2SH address, or a post-quantum lookup string. This command uses the Compose Regtest port. Set `ADDRESS` to your own address first:
 

@@ -1100,7 +1100,7 @@ async fn standard_fee_returns_both_reported_fields() -> eyre::Result<()> {
     let fee = source.standard_fee().await?;
     let requests = server.requests_for("getstandardfee")?;
 
-    assert_eq!(fee.fee_zat(), 7_000);
+    assert_eq!(fee.marginal_fee_zat(), 7_000);
     assert_eq!(fee.estimator_version(), 3);
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].params, Value::Null);
@@ -1220,7 +1220,7 @@ async fn standard_fee_defaults_an_omitted_version_to_zero() -> eyre::Result<()> 
 
     let fee = source.standard_fee().await?;
 
-    assert_eq!(fee.fee_zat(), 5_000);
+    assert_eq!(fee.marginal_fee_zat(), 5_000);
     assert_eq!(fee.estimator_version(), 0);
     Ok(())
 }

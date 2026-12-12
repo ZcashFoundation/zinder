@@ -11,7 +11,7 @@ use zebra_chain::{
     serialization::{ZcashDeserializeInto as _, ZcashSerialize as _},
 };
 use zinder_client::{
-    ChainIndex, ErrorReason, EventStreamStart, MempoolEventCursor, MempoolSnapshotCursor,
+    ChainIndex, ErrorReason, EventStreamStart, MempoolEventCursor, MempoolSnapshotPageCursor,
     MempoolSnapshotRequest, RemoteChainIndex, RemoteOpenOptions, RetryPolicy,
 };
 use zinder_core::{
@@ -109,7 +109,7 @@ async fn expired_writer_cursors_recover_with_a_fresh_wallet_snapshot() -> TestRe
 
 async fn read_wallet_cursors(
     client: RemoteChainIndex,
-) -> TestResult<(MempoolEventCursor, MempoolSnapshotCursor)> {
+) -> TestResult<(MempoolEventCursor, MempoolSnapshotPageCursor)> {
     let mut events = client
         .mempool_events(EventStreamStart::EarliestRetained)
         .await?;
@@ -118,19 +118,19 @@ async fn read_wallet_cursors(
     let page = client
         .mempool_snapshot(MempoolSnapshotRequest {
             max_entries: 1,
-            from_cursor: None,
+            page_cursor: None,
         })
         .await?;
     assert_eq!(page.entries.len(), 1);
-    let cursor = page.next_cursor.ok_or("missing second page")?;
+    let cursor = page.next_page_cursor.ok_or("missing second page")?;
     let last_page = client
         .mempool_snapshot(MempoolSnapshotRequest {
             max_entries: 1,
-            from_cursor: Some(cursor.clone()),
+            page_cursor: Some(cursor.clone()),
         })
         .await?;
     assert_eq!(last_page.entries.len(), 1);
-    assert!(last_page.next_cursor.is_none());
+    assert!(last_page.next_page_cursor.is_none());
     assert_eq!(last_page.events_resume_cursor, page.events_resume_cursor);
     Ok((first.cursor, cursor))
 }
@@ -138,7 +138,7 @@ async fn read_wallet_cursors(
 async fn assert_wallet_recovery(
     client: RemoteChainIndex,
     event_cursor: MempoolEventCursor,
-    page_cursor: MempoolSnapshotCursor,
+    page_cursor: MempoolSnapshotPageCursor,
     expected_anchor: &[u8],
 ) -> TestResult<()> {
     let event_error = client
@@ -158,14 +158,14 @@ async fn assert_wallet_recovery(
     let page_error = client
         .mempool_snapshot(MempoolSnapshotRequest {
             max_entries: 1,
-            from_cursor: Some(page_cursor),
+            page_cursor: Some(page_cursor),
         })
         .await
         .err()
         .ok_or("writer served a page anchored ahead of its event head")?;
     assert_eq!(
         page_error.reason(),
-        Some(ErrorReason::SnapshotPageCursorExpired)
+        Some(ErrorReason::MempoolSnapshotPageCursorExpired)
     );
     assert_eq!(
         page_error.retry_policy(),

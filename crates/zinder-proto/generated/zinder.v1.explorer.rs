@@ -17,10 +17,10 @@ pub struct ExplorerServerInfo {
     /// canonical tip, catching up, or paused. Lets an operator distinguish a
     /// transient catch-up from a stalled materialized-view plane without scraping metrics.
     /// Absent until the ingest plane writes its first status record. See
-    /// `zinder.v1.wallet.MaterializedViewStatus`.
+    /// `zinder.v1.chain.MaterializedViewStatus`.
     #[prost(message, optional, tag = "3")]
     pub materialized_view_status: ::core::option::Option<
-        super::wallet::MaterializedViewStatus,
+        super::chain::MaterializedViewStatus,
     >,
     /// Consumer identities of the admitted Explorer view store. Empty when no
     /// view store is admitted. Order is not significant; compare as a set.
@@ -86,15 +86,15 @@ pub struct UnavailableField {
 pub struct ExplorerFreshness {
     /// Cross-plane chain-state envelope the response was produced from.
     #[prost(message, optional, tag = "1")]
-    pub chain_view: ::core::option::Option<super::wallet::ChainView>,
+    pub chain_view: ::core::option::Option<super::chain::ChainView>,
     /// Milliseconds since the current mempool source generation was certified;
     /// zero for responses that do not touch mempool state.
     #[prost(uint64, tag = "2")]
-    pub snapshot_age_millis: u64,
+    pub mempool_snapshot_age_millis: u64,
     /// The capability string that produced this response. Lets clients branch
     /// on which `_vN` was used to construct the response shape.
     #[prost(string, tag = "5")]
-    pub capability_version: ::prost::alloc::string::String,
+    pub capability: ::prost::alloc::string::String,
     /// Field-path-keyed unavailability entries.
     #[prost(message, repeated, tag = "6")]
     pub unavailable: ::prost::alloc::vec::Vec<UnavailableField>,
@@ -702,7 +702,7 @@ pub struct BlockProductionTimeRangeReadFence {
     #[prost(uint64, tag = "2")]
     pub materialized_view_revision: u64,
     #[prost(message, optional, tag = "3")]
-    pub materialized_view_tip: ::core::option::Option<super::wallet::BlockTip>,
+    pub materialized_view_tip: ::core::option::Option<super::chain::BlockId>,
 }
 /// `ExplorerQuery.BlockActivityDistribution` request.
 ///
@@ -2284,7 +2284,7 @@ pub struct ValuePoolSummaryResponse {
     pub pools: ::prost::alloc::vec::Vec<super::wallet::ChainValuePool>,
     /// Source tip returned by the same upstream observation as `pools`.
     #[prost(message, optional, tag = "4")]
-    pub source_tip: ::core::option::Option<super::wallet::BlockTip>,
+    pub source_tip: ::core::option::Option<super::chain::BlockId>,
 }
 /// Typed filters applied to a value-pool flow history page.
 #[allow(clippy::all)]
@@ -2312,7 +2312,7 @@ pub struct ValuePoolFlowEvent {
     #[prost(int64, tag = "3")]
     pub block_time_unix_seconds: i64,
     #[prost(uint32, tag = "4")]
-    pub transaction_index_in_block: u32,
+    pub transaction_index: u32,
     #[prost(enumeration = "ValuePoolFlowDirection", tag = "5")]
     pub direction: i32,
     #[prost(enumeration = "ValuePoolFlowPool", tag = "6")]
@@ -3108,10 +3108,10 @@ pub struct ChainReorgHistoryEvent {
     pub chain_epoch_created_at_millis: u64,
     /// Best visible block after the reorg.
     #[prost(message, optional, tag = "5")]
-    pub visible_tip: ::core::option::Option<super::wallet::BlockTip>,
+    pub visible_tip: ::core::option::Option<super::chain::BlockId>,
     /// Highest settled block after the reorg.
     #[prost(message, optional, tag = "6")]
-    pub settled_tip: ::core::option::Option<super::wallet::BlockTip>,
+    pub settled_tip: ::core::option::Option<super::chain::BlockId>,
     /// Previously visible range invalidated by this reorg.
     #[prost(message, optional, tag = "7")]
     pub reverted: ::core::option::Option<super::wallet::ChainRangeReverted>,
@@ -3367,7 +3367,7 @@ pub struct OverviewSnapshotResponse {
     pub tip_block_time_unix_seconds: i64,
     /// Mempool snapshot (counts and freshness extremes) at the bundle's
     /// observation instant. Absent when the wallet query structurally lacks
-    /// `wallet.snapshot.mempool_v1`; `freshness.unavailable` then contains the
+    /// `wallet.mempool.snapshot_v1`; `freshness.unavailable` then contains the
     /// field path `mempool`.
     #[prost(message, optional, tag = "3")]
     pub mempool: ::core::option::Option<OverviewMempool>,
@@ -4494,7 +4494,7 @@ pub mod explorer_query_client {
         /// [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
         /// Shielded receivers, viewing keys, and shielded receivers inside
         /// unified addresses route to the typed `NotPubliclyIndexable` arm and
-        /// never reach a storage read. Capability: `explorer.search_v1`.
+        /// never reach a storage read. Capability: `explorer.query.search_v1`.
         pub async fn search(
             &mut self,
             request: impl tonic::IntoRequest<super::SearchRequest>,
@@ -5508,7 +5508,7 @@ pub mod explorer_query_server {
         /// [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
         /// Shielded receivers, viewing keys, and shielded receivers inside
         /// unified addresses route to the typed `NotPubliclyIndexable` arm and
-        /// never reach a storage read. Capability: `explorer.search_v1`.
+        /// never reach a storage read. Capability: `explorer.query.search_v1`.
         async fn search(
             &self,
             request: tonic::Request<super::SearchRequest>,

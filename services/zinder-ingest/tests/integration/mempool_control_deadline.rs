@@ -87,7 +87,7 @@ async fn stalled_owner_returns_storage_unavailable_through_native_wallet_query()
         })),
         query.mempool_events(Request::new(wallet::MempoolEventsRequest {
             start: Some(event_stream_start_message(
-                &EventStreamStartPosition::LiveTail
+                &EventStreamStartPosition::NewEventsOnly
             ))
         })),
     );

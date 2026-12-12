@@ -236,7 +236,7 @@ async fn assert_balances_and_utxos(
     assert_eq!(unary.len(), answer.unspent_outputs.len());
 
     let mut native = query
-        .transparent_addresses_unspent_outputs(vec![lock_hash], BlockHeight::new(0), Some(epoch))
+        .transparent_batch_unspent_outputs(vec![lock_hash], BlockHeight::new(0), Some(epoch))
         .await?;
     for (reply, fact) in unary.iter().zip(&answer.unspent_outputs) {
         let (_, native) = native

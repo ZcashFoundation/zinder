@@ -113,6 +113,7 @@ runs:
         .wallet-venv/bin/python -m grpc_tools.protoc \
           -I crates/zinder-proto/proto \
           --python_out=python-proto \
+          crates/zinder-proto/proto/zinder/v1/chain/chain.proto \
           crates/zinder-proto/proto/zinder/v1/ops/server_info.proto \
           crates/zinder-proto/proto/zinder/v1/wallet/wallet.proto
 

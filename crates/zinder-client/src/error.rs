@@ -710,9 +710,9 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::InvalidChainEpochArtifacts
         | ErrorReason::TransparentBalanceAddressCountExceeded
         | ErrorReason::TransparentOutpointCountOutOfRange
-        | ErrorReason::SnapshotPageCursorInvalid
+        | ErrorReason::MempoolSnapshotPageCursorInvalid
         | ErrorReason::BroadcastTransactionTooLarge => RetryPolicy::ClientError,
-        ErrorReason::MempoolEventCursorExpired | ErrorReason::SnapshotPageCursorExpired => {
+        ErrorReason::MempoolEventCursorExpired | ErrorReason::MempoolSnapshotPageCursorExpired => {
             RetryPolicy::RefreshMempoolSnapshot
         }
         ErrorReason::SchemaMismatch
@@ -738,7 +738,7 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::UnsupportedChainEvent
         | ErrorReason::UnsupportedBlockSelector
         | ErrorReason::UnsupportedTransactionStatus
-        | ErrorReason::BlockingTaskFailed
+        | ErrorReason::InternalTaskFailed
         | ErrorReason::NodeUnavailable
         | ErrorReason::NodeRateLimited
         | ErrorReason::ServedTipMismatch
@@ -746,7 +746,7 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::StorageUnavailable
         | ErrorReason::UnsupportedWalletEncoding
         | ErrorReason::NoVisibleChainEpoch
-        | ErrorReason::UpstreamUnreachable
+        | ErrorReason::FederatedEndpointUnreachable
         | ErrorReason::ServiceNotReady
         | ErrorReason::TransactionNotFound
         | ErrorReason::TreeStateReplayLimitReached

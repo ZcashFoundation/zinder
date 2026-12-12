@@ -9,11 +9,13 @@ fi
 proto_root="$1/proto"
 expected="$({
   printf '%s\n' \
+    'zinder/v1/chain/chain.proto' \
     'zinder/v1/explorer/explorer.proto' \
     'zinder/v1/ingest/ingest.proto' \
     'zinder/v1/ops/error.proto' \
     'zinder/v1/ops/readiness.proto' \
     'zinder/v1/ops/server_info.proto' \
+    'zinder/v1/projector/projector.proto' \
     'zinder/v1/wallet/wallet.proto'
 })"
 actual="$({

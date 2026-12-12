@@ -2445,7 +2445,7 @@ mod tests {
                 Duration::from_secs(2),
             )?);
             let observed = observe_standard_fee(&endpoint, tip).await?;
-            assert_eq!(observed.map(|(fee, _)| fee.fee_zat()), expected);
+            assert_eq!(observed.map(|(fee, _)| fee.marginal_fee_zat()), expected);
             assert_eq!(server.requests_for("getstandardfee")?.len(), fee_calls);
         }
         Ok(())
