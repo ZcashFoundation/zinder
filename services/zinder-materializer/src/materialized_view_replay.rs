@@ -2089,14 +2089,16 @@ pub async fn wait_for_view_work_admission(
 ///
 /// Canonical commits have already succeeded before the tailer sees a
 /// transition, so a materialized-view failure is exposed through lag and error
-/// metrics and never blocks new chain facts from being indexed.
+/// metrics and never blocks new chain facts from being indexed. A permanent
+/// canonical admission failure closes the backfill gate, cancels the shared
+/// workers, and returns the failure through the join handle.
 #[must_use = "drop the handle to detach the materialized-view tailer or await it for symmetric shutdown"]
 pub fn spawn_materialized_view_tailer_task(
     tailer: MaterializedViewTailer,
     poll_interval: Duration,
     backfill_gate: ViewBackfillGate,
     cancel: CancellationToken,
-) -> JoinHandle<()> {
+) -> JoinHandle<Result<(), MaterializerError>> {
     tokio::spawn(run_materialized_view_tailer(
         Arc::new(tailer),
         poll_interval,
@@ -2110,7 +2112,7 @@ async fn run_materialized_view_tailer(
     poll_interval: Duration,
     backfill_gate: ViewBackfillGate,
     cancel: CancellationToken,
-) {
+) -> Result<(), MaterializerError> {
     if !tailer
         .materialized_view_store
         .has_consumer_column_families()
@@ -2121,7 +2123,7 @@ async fn run_materialized_view_tailer(
             event = "materialized_view_tailer_disabled",
             "materialized-view tailer disabled because the materialized-view store has no chain-event consumers"
         );
-        return;
+        return Ok(());
     }
     tracing::info!(
         target: "zinder::materializer",
@@ -2147,36 +2149,43 @@ async fn run_materialized_view_tailer(
             backfill_gate.readiness().runtime_readiness(),
             cancel.clone(),
         );
-    loop {
+    let replay = loop {
         let effective_limits = budget.evaluate_current();
-        tailer.refresh_replay_status(&backfill_gate, effective_limits, poll_interval);
         if effective_limits.state.is_paused() {
             tailer.prevout_caches.release_replay();
         } else {
-            budget =
-                run_materialized_view_tailer_pass(&tailer, budget, &ranking_build, &backfill_gate)
-                    .await;
+            match run_materialized_view_tailer_pass(&tailer, budget, &ranking_build, &backfill_gate)
+                .await
+            {
+                Ok(next) => budget = next,
+                Err(error) => {
+                    cancel.cancel();
+                    break Err(error);
+                }
+            }
         }
+        tailer.refresh_replay_status(&backfill_gate, effective_limits, poll_interval);
         if let Some(cursor_risk) = cursor_risk.as_mut() {
             cursor_risk.observe(&tailer.materialized_view_store);
         }
         if sleep_or_cancel(poll_interval, &cancel).await {
-            if let Err(join_error) = ranking_builder.await {
-                tracing::warn!(
-                    target: "zinder::materializer",
-                    event = "transparent_address_ranking_build_failed",
-                    error = %join_error,
-                    "transparent-address ranking build worker stopped abnormally"
-                );
-            }
-            tracing::info!(
-                target: "zinder::materializer",
-                event = "materialized_view_tailer_cancelled",
-                "materialized-view canonical tailer cancelled"
-            );
-            return;
+            break Ok(());
         }
+    };
+    if let Err(join_error) = ranking_builder.await {
+        tracing::warn!(
+            target: "zinder::materializer",
+            event = "transparent_address_ranking_build_failed",
+            error = %join_error,
+            "transparent-address ranking build worker stopped abnormally"
+        );
     }
+    tracing::info!(
+        target: "zinder::materializer",
+        event = "materialized_view_tailer_cancelled",
+        "materialized-view canonical tailer cancelled"
+    );
+    replay
 }
 
 async fn run_materialized_view_tailer_pass(
@@ -2184,7 +2193,7 @@ async fn run_materialized_view_tailer_pass(
     budget: MaterializedViewReplayBudget,
     ranking_build: &Arc<RankingBuildProgress>,
     backfill_gate: &ViewBackfillGate,
-) -> MaterializedViewReplayBudget {
+) -> Result<MaterializedViewReplayBudget, MaterializerError> {
     let started_at = Instant::now();
     let pass_tailer = Arc::clone(tailer);
     let ranking_build = Arc::clone(ranking_build);
@@ -2206,9 +2215,14 @@ async fn run_materialized_view_tailer_pass(
             }),
         ),
     };
-    publish_canonical_catchup(backfill_gate, &outcome);
     record_materialized_view_tailer_tick(started_at, &outcome);
+    publish_canonical_catchup(backfill_gate, &outcome);
     if let Err(error) = outcome {
+        if let MaterializerError::CanonicalStore(canonical) = &error
+            && fatal_canonical_refusal(canonical)
+        {
+            return Err(error);
+        }
         tracing::warn!(
             target: "zinder::materializer",
             event = "materialized_view_tailer_replay_failed",
@@ -2216,7 +2230,12 @@ async fn run_materialized_view_tailer_pass(
             "materialized-view tailer failed to replay canonical transitions; retrying"
         );
     }
-    budget.unwrap_or(fallback_budget)
+    Ok(budget.unwrap_or(fallback_budget))
+}
+
+pub(crate) fn fatal_canonical_refusal(error: &CanonicalStoreError) -> bool {
+    matches!(error, CanonicalStoreError::PathUnavailable { .. })
+        || matches!(error, CanonicalStoreError::Header(refusal) if !refusal.is_retryable())
 }
 
 // An old generation can still match every view checkpoint. Keep backfills

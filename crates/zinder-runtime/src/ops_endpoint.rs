@@ -314,6 +314,7 @@ fn build_router(
         metrics,
     };
     let status = PublicStatus::new(readiness.clone(), server.clone());
+    let service = server.service_name;
     let healthz_readiness = readiness.clone();
     let healthz_body = HealthzBody {
         status: "alive",
@@ -339,11 +340,7 @@ fn build_router(
             "/healthz",
             get(move || {
                 let mut body = healthz_body.clone();
-                body.reason = healthz_readiness
-                    .report()
-                    .cause
-                    .store_admission_reason()
-                    .map(|reason| reason.as_str_name());
+                body.reason = storage_reason(service, &healthz_readiness.report().cause);
                 body.capabilities = capabilities.get().cloned().unwrap_or_default();
                 async move { (StatusCode::OK, Json(body)) }
             }),
@@ -352,7 +349,7 @@ fn build_router(
             "/readyz",
             get(move || {
                 let readiness = readiness.clone();
-                async move { readyz_handler(&readiness) }
+                async move { readyz_handler(service, &readiness) }
             }),
         )
         .route(
@@ -489,7 +486,21 @@ struct ReadinessResponseBody {
     upgrade_hold: Option<zinder_proto::v1::ops::UpgradeNotDecodableDetail>,
 }
 
-fn readyz_handler(readiness: &Readiness) -> (StatusCode, Json<ReadinessResponseBody>) {
+fn storage_reason(service: &str, cause: &crate::ReadinessCause) -> Option<&'static str> {
+    if service == RuntimeService::Materializer.binary_name()
+        && *cause == crate::ReadinessCause::StorageUnavailable
+    {
+        return Some(zinder_proto::v1::ops::ErrorReason::StorageUnavailable.as_str_name());
+    }
+    cause
+        .store_admission_reason()
+        .map(|reason| reason.as_str_name())
+}
+
+fn readyz_handler(
+    service: &str,
+    readiness: &Readiness,
+) -> (StatusCode, Json<ReadinessResponseBody>) {
     let report = readiness.report();
     let status_code = if report.is_ready {
         StatusCode::OK
@@ -502,10 +513,7 @@ fn readyz_handler(readiness: &Readiness) -> (StatusCode, Json<ReadinessResponseB
         } else {
             "not_ready"
         },
-        reason: report
-            .cause
-            .store_admission_reason()
-            .map(|reason| reason.as_str_name()),
+        reason: storage_reason(service, &report.cause),
         phase: report.phase,
         cause: report.cause,
         current_height: report.current_height,
@@ -702,12 +710,12 @@ mod tests {
     #[test]
     fn readyz_names_the_active_node_only_once_it_is_set() -> Result<(), serde_json::Error> {
         let readiness = Readiness::new(ReadinessState::ready(Some(7)));
-        let (_, single_endpoint) = readyz_handler(&readiness);
+        let (_, single_endpoint) = readyz_handler("zinder-test", &readiness);
         let single_endpoint = serde_json::to_value(&single_endpoint.0)?;
         assert!(single_endpoint.get("active_node").is_none());
 
         readiness.set_active_node(Some(ActiveNodeEndpoint { position: 1 }));
-        let (_, with_fallbacks) = readyz_handler(&readiness);
+        let (_, with_fallbacks) = readyz_handler("zinder-test", &readiness);
         let with_fallbacks = serde_json::to_value(&with_fallbacks.0)?;
         assert_eq!(
             with_fallbacks["active_node"],
