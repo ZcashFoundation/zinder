@@ -1,0 +1,7 @@
+kind: changed
+body: Live and settled reads now agree on fees, burns, and pool changes. Explorer identifies conventional fee totals that cover only known fees and omits incomplete paid totals. Rebuild the RocksDB or PostgreSQL canonical store and dependent projections on fresh paths before serving traffic. Allow downtime for the rebuild and keep the previous stores for rollback with the previous release.
+time: 2026-12-12T06:41:47.131629659Z
+custom:
+    Bump: major
+    PR: "1127"
+    Upgrade: canonical-rebuild
