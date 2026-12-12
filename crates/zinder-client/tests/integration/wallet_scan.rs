@@ -46,7 +46,7 @@ async fn compact_scans_select_pools_across_settled_and_live_blocks() -> Result<(
         network: NETWORK,
     })?;
     let descriptor = index.server_info().await?;
-    assert!(descriptor.supports(Capability::CompactBlockScan));
+    assert!(descriptor.supports(Capability::CompactBlockRange));
     assert!(descriptor.supports(Capability::CompactNullifierRange));
     let snapshot = index.snapshot().await?;
     assert_eq!(

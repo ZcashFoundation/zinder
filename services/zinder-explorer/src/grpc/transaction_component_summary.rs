@@ -13,7 +13,7 @@ use zinder_materialized_views::{
     TransactionComponentSummaryConsumer,
     TransactionComponentTotals as ProjectedTransactionComponentTotals,
 };
-use zinder_proto::capabilities::EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2;
+use zinder_proto::capabilities::EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1;
 use zinder_proto::v1::explorer::{
     TransactionComponentCoverage, TransactionComponentDay, TransactionComponentSummaryRequest,
     TransactionComponentSummaryResponse, TransactionComponentTotals,
@@ -55,7 +55,7 @@ pub(crate) async fn query_transaction_component_summary(
         upstream_observation_cache,
         admitted_view_freshness(
             materialized_view_store,
-            EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
+            EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1,
             chain_epoch,
             wallet_client,
         )

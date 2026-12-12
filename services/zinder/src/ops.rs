@@ -758,7 +758,9 @@ async fn http_get_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zinder_proto::capabilities::WALLET_READ_FULL_BLOCK_AT_V1;
+    use zinder_proto::capabilities::{
+        WALLET_READ_BLOCK_ID_BY_SELECTOR_V1, WALLET_READ_FULL_BLOCK_AT_V1,
+    };
 
     #[test]
     fn aggregated_metrics_inject_service_labels_without_clobbering_existing_ones() {
@@ -839,7 +841,7 @@ mod tests {
         query.target_height = Some(151);
         query.capabilities = vec![
             WALLET_READ_FULL_BLOCK_AT_V1.to_owned(),
-            "wallet.read.address_txids_v1".to_owned(),
+            WALLET_READ_BLOCK_ID_BY_SELECTOR_V1.to_owned(),
         ];
 
         let mut compat = RoleOpsSnapshot::starting(ServiceRole::CompatLightwalletd, true, None);
@@ -871,7 +873,7 @@ mod tests {
             shared.capabilities_snapshot(),
             vec![
                 "lightwalletd.compat.v1".to_owned(),
-                "wallet.read.address_txids_v1".to_owned(),
+                WALLET_READ_BLOCK_ID_BY_SELECTOR_V1.to_owned(),
                 WALLET_READ_FULL_BLOCK_AT_V1.to_owned(),
             ]
         );

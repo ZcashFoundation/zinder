@@ -20,8 +20,8 @@ use zinder_core::BlockHeight;
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_proto::capabilities::{
-    EXPLORER_BLOCK_TRANSACTIONS_V2, EXPLORER_MIGRATION_OVERVIEW_V1,
-    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
+    EXPLORER_BLOCK_TRANSACTIONS_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
+    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1,
 };
 use zinder_proto::v1::explorer::{
     BlockActivityDistributionRequest, BlockDetailRequest, ExplorerFreshness, FeeSummaryRequest,
@@ -190,8 +190,8 @@ async fn methods_with_their_own_fence_are_advertised_and_serve_ahead_views() -> 
     wallet.shutdown().await?;
 
     for capability in [
-        EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
-        EXPLORER_BLOCK_TRANSACTIONS_V2,
+        EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1,
+        EXPLORER_BLOCK_TRANSACTIONS_V1,
     ] {
         assert!(
             capabilities

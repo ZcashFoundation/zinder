@@ -31,8 +31,8 @@ use zinder_client::{
 };
 use zinder_proto::{
     capabilities::{
-        WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-        WALLET_READ_VISIBLE_TIP_PIN_V1, WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+        WALLET_READ_COMPACT_BLOCK_RANGE_V1, WALLET_READ_VISIBLE_TIP_PIN_V1,
+        WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
     },
     v1::wallet,
 };
@@ -234,8 +234,7 @@ impl RangeEndpoint {
             WalletRevision::WithCapabilities(
                 zinder_proto::CONTRACT_REVISION,
                 &[
-                    WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-                    WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+                    WALLET_READ_COMPACT_BLOCK_RANGE_V1,
                     WALLET_READ_VISIBLE_TIP_PIN_V1,
                     WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
                 ],
@@ -244,8 +243,7 @@ impl RangeEndpoint {
             WalletRevision::WithCapabilities(
                 zinder_proto::CONTRACT_REVISION,
                 &[
-                    WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-                    WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+                    WALLET_READ_COMPACT_BLOCK_RANGE_V1,
                     WALLET_READ_VISIBLE_TIP_PIN_V1,
                 ],
             )
@@ -642,12 +640,7 @@ impl RangeEndpoint {
             self.chain.publish();
         }
         if retirement.is_some_and(|height| height < end) {
-            let error = if self.wide {
-                self.chain.tail_changed(epoch)
-            } else {
-                expired_pin()
-            };
-            chunks.push(Err(error));
+            chunks.push(Err(self.chain.tail_changed(epoch)));
         }
         futures_util::stream::iter(chunks)
     }

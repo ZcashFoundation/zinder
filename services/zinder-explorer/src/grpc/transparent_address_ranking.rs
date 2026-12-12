@@ -11,7 +11,7 @@ use zinder_materialized_views::{
     TransparentAddressRankingEntry as ProjectedTransparentAddressRankingEntry,
     TransparentAddressRankingPage,
 };
-use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2;
+use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1;
 use zinder_proto::v1::explorer::{
     TransparentAddressRankingCoverage, TransparentAddressRankingEntry,
     TransparentAddressRankingRequest, TransparentAddressRankingResponse,
@@ -57,7 +57,7 @@ pub(crate) async fn query_transparent_address_ranking(
         upstream_observation_cache,
         admitted_view_freshness(
             materialized_view_store,
-            EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
+            EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
             chain_epoch,
             wallet_client,
         )
@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn ranking_page_mapping_preserves_order_aggregates_and_coverage() -> Result<(), Status> {
         let freshness = zinder_proto::v1::explorer::ExplorerFreshness {
-            capability_version: EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2.to_owned(),
+            capability_version: EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1.to_owned(),
             ..Default::default()
         };
         let response = map_page(ranking_page_fixture(), freshness)?;

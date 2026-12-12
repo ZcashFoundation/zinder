@@ -445,7 +445,7 @@ where
         &self,
         request: Request<wallet::TransparentAddressBalancesRequest>,
     ) -> Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V1)?;
         let request = request.into_inner();
         let addresses = self.decode_address_batch(request.addresses)?;
         let balance = self
@@ -468,7 +468,7 @@ where
         request: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
     ) -> Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
+            capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
         )?;
         let request = request.into_inner();
         let addresses = self.decode_address_batch(request.addresses)?;
@@ -528,7 +528,7 @@ where
         &self,
         request: Request<wallet::CompactBlockRequest>,
     ) -> Result<Response<wallet::CompactBlockResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_AT_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_AT_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
@@ -590,7 +590,7 @@ where
         &self,
         request: Request<wallet::TransactionRequest>,
     ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_TRANSACTION_BY_ID_V3)?;
+        self.require_endpoint_capability(capabilities::WALLET_READ_TRANSACTION_BY_ID_V1)?;
         let request = request.into_inner();
         let transaction_id = transaction_id_from_request(&request.transaction_id)?;
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
@@ -649,12 +649,9 @@ where
         &self,
         request: Request<wallet::CompactBlocksInRangeRequest>,
     ) -> Result<Response<Self::CompactBlocksInRangeStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V1)?;
         let request = request.into_inner();
         let (block_range, order) = ordered_block_range(request.start_height, request.end_height);
-        if order == HeightOrder::Descending || !request.pool_types.is_empty() {
-            self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3)?;
-        }
         let pools = decode_compact_pools(request.pool_types)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         let wide = self
@@ -747,7 +744,7 @@ where
         &self,
         request: Request<wallet::TreeStateAtHeightRequest>,
     ) -> Result<Response<wallet::TreeStateResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
@@ -763,7 +760,7 @@ where
         request: Request<wallet::LatestTreeStateCheckpointRequest>,
     ) -> Result<Response<wallet::TreeStateResponse>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
+            capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V1,
         )?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
@@ -863,7 +860,7 @@ where
         &self,
         request: Request<wallet::MempoolSnapshotRequest>,
     ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_SNAPSHOT_MEMPOOL_V4)?;
+        self.require_endpoint_capability(capabilities::WALLET_SNAPSHOT_MEMPOOL_V1)?;
         let started_at = Instant::now();
         let outcome = async {
             let mut client = self.ingest_control_client()?;
@@ -881,7 +878,7 @@ where
         &self,
         request: Request<wallet::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_EVENTS_MEMPOOL_V3)?;
+        self.require_endpoint_capability(capabilities::WALLET_EVENTS_MEMPOOL_V1)?;
         let started_at = Instant::now();
         let outcome: Result<Response<MempoolEventsStream>, Status> = async {
             let mut client = self.ingest_control_client()?;
@@ -930,7 +927,7 @@ where
         request: Request<wallet::TransparentAddressUnspentOutputsRequest>,
     ) -> Result<Response<Self::TransparentAddressUnspentOutputsStream>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+            capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
         )?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
@@ -952,7 +949,7 @@ where
         &self,
         request: Request<wallet::TransparentAddressTxIdsInRangeRequest>,
     ) -> Result<Response<Self::TransparentAddressTxIdsInRangeStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V1)?;
         let request = request.into_inner();
         let typed_request = transparent_address_tx_ids_in_range_request_from_message(
             request,
@@ -991,7 +988,7 @@ where
         request: Request<wallet::TransparentOutpointSpendStatusRequest>,
     ) -> Result<Response<wallet::TransparentOutpointSpendStatusResponse>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
+            capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
         )?;
         let request = request.into_inner();
         let outpoints = request

@@ -280,7 +280,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     ) -> Result<CompactBlockStream, QueryError> {
         let _ = (block_range, order, at_epoch_id);
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: zinder_proto::capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+            capability: zinder_proto::capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V1,
         })
     }
 

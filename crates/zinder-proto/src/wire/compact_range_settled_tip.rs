@@ -61,7 +61,7 @@ pub fn encode_compact_range_settled_tip(settled_tip: BlockId) -> [(String, Strin
 /// `ErrorInfo.metadata`.
 ///
 /// Returns `Ok(None)` when neither key is present, as on a refused pin
-/// before any block or on a server older than contract revision 17.
+/// before the range header.
 ///
 /// # Errors
 ///

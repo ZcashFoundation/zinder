@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, ensure, eyre};
 use zinder_proto::CAPABILITIES;
 
-const CAPABILITIES_SOURCE_PATH: &str = "crates/zinder-proto/src/capabilities.rs";
+const CAPABILITIES_SOURCE_PATH: &str = "crates/zinder-proto/src/wire/capabilities.rs";
 const SCANNED_DIRECTORIES: &[&str] = &["crates", "services"];
 
 /// Floor for the Rust sources one scan root must yield. The tree holds several
@@ -24,6 +24,18 @@ const MINIMUM_SCANNED_FILES_PER_DIRECTORY: usize = 50;
 /// directly; they never embed the literal strings themselves, so they are
 /// not allow-listed.
 const LITERAL_ALLOWLIST: &[&str] = &[CAPABILITIES_SOURCE_PATH];
+
+#[test]
+fn every_capability_has_one_v1_identity() {
+    let names: BTreeSet<_> = CAPABILITIES.iter().map(|spec| spec.string).collect();
+    assert_eq!(names.len(), CAPABILITIES.len());
+    for name in names {
+        assert!(
+            name.ends_with("_v1"),
+            "unexpected capability version: {name}"
+        );
+    }
+}
 
 #[test]
 fn capability_literals_are_imported_not_duplicated() -> Result<()> {

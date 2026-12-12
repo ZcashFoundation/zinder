@@ -14,7 +14,7 @@ use zinder_core::wire::{
     encode_transparent_lock_hash,
 };
 use zinder_core::{Network, TransparentLockHash};
-use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2;
+use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1;
 use zinder_proto::v1::explorer::{
     TransparentAddressDeltasEntry, TransparentAddressDeltasRecord, TransparentAddressDeltasRequest,
     TransparentAddressDeltasResponse,
@@ -72,7 +72,7 @@ pub(crate) async fn query_transparent_address_deltas(
     let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let fenced = view_freshness_through(
         materialized_view_store,
-        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
+        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
         chain_epoch,
         wallet_client,
         inner.end_height,

@@ -27,10 +27,10 @@ use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
 use zinder_proto::capabilities::{
     CapabilitySurface, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_REORG_HISTORY_V1,
     EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
-    EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
-    EXPLORER_TRANSACTION_HISTORY_V1, EXPLORER_TRANSACTION_HISTORY_V2,
-    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3, EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
-    EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
+    EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1,
+    EXPLORER_TRANSACTION_HISTORY_V1, EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1,
+    EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1, EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
+    EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
     EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1, EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
     EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1, EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
     ExplorerReadiness, capabilities_for_surface,
@@ -451,8 +451,6 @@ impl ExplorerQueryGrpcAdapter {
             prevout_resolution_online: self.prevout_resolution_online
                 && wallet_query_online
                 && views.is_some(),
-            transaction_history_available: transaction_history_readiness
-                .is_some_and(TransactionHistoryMaterializedViewReadiness::is_available),
             transaction_history_complete,
         }
     }
@@ -531,8 +529,8 @@ impl ExplorerQueryGrpcAdapter {
             .filter(|spec| {
                 !matches!(
                     spec.string,
-                    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3
-                        | EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2
+                    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1
+                        | EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1
                 ) || ranking_active
             })
             .filter(|spec| {
@@ -594,10 +592,9 @@ const EVENT_DERIVED_VIEW_CAPABILITIES: &[&str] = &[EXPLORER_CHAIN_REORG_HISTORY_
 const UNFENCED_VIEW_CAPABILITIES: &[&str] = &[
     EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1,
     EXPLORER_MIGRATION_OVERVIEW_V1,
-    EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
+    EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1,
     EXPLORER_TRANSACTION_HISTORY_V1,
-    EXPLORER_TRANSACTION_HISTORY_V2,
-    EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
+    EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
     EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
     EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1,
@@ -2066,13 +2063,12 @@ mod tests {
         TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
     };
     use zinder_proto::capabilities::{
-        EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
-        EXPLORER_BLOCK_SUMMARY_V1, EXPLORER_BLOCK_TRANSACTIONS_V2,
+        EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V1,
+        EXPLORER_BLOCK_SUMMARY_V1, EXPLORER_BLOCK_TRANSACTIONS_V1,
         EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1, EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1,
         EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1, EXPLORER_COMMITMENT_ROOT_SEARCH_V1,
-        EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_DETAIL_V5,
-        EXPLORER_TRANSACTION_HISTORY_V1, EXPLORER_TRANSACTION_HISTORY_V2,
-        EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
+        EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_DETAIL_V1,
+        EXPLORER_TRANSACTION_HISTORY_V1, EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
     };
     use zinder_proto::v1::ops::ErrorReason;
     use zinder_store::RocksDbResourceBudget;
@@ -2246,9 +2242,9 @@ mod tests {
 
         let capabilities = adapter.advertised_capabilities();
         for capability in [
-            EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
+            EXPLORER_BLOCK_PRODUCTION_SERIES_V1,
             EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1,
-            EXPLORER_BLOCK_TRANSACTIONS_V2,
+            EXPLORER_BLOCK_TRANSACTIONS_V1,
             EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1,
             EXPLORER_COMMITMENT_ROOT_SEARCH_V1,
             EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1,
@@ -2292,27 +2288,15 @@ mod tests {
         Ok((tempdir, adapter))
     }
 
-    fn assert_transaction_history_capabilities(
-        adapter: &ExplorerQueryGrpcAdapter,
-        v1_available: bool,
-        v2_available: bool,
-    ) {
-        let capabilities = adapter.advertised_capabilities();
-        assert_eq!(
-            capabilities.contains(&EXPLORER_TRANSACTION_HISTORY_V1),
-            v1_available
-        );
-        assert_eq!(
-            capabilities.contains(&EXPLORER_TRANSACTION_HISTORY_V2),
-            v2_available
-        );
-    }
-
     #[test]
-    fn transaction_history_capabilities_follow_materialized_view_state_and_dependencies()
+    fn transaction_history_requires_coverage_at_the_canonical_tip()
     -> Result<(), Box<dyn std::error::Error>> {
         let (_tempdir, adapter) = adapter_with_transaction_history_state(None, true)?;
-        assert_transaction_history_capabilities(&adapter, false, false);
+        assert!(
+            !adapter
+                .advertised_capabilities()
+                .contains(&EXPLORER_TRANSACTION_HISTORY_V1)
+        );
 
         let partial_state = MaterializedViewState {
             chain_epoch_id: ChainEpochId::new(7),
@@ -2323,7 +2307,11 @@ mod tests {
         };
         let (_tempdir, adapter) =
             adapter_with_transaction_history_state(Some(partial_state), true)?;
-        assert_transaction_history_capabilities(&adapter, true, false);
+        assert!(
+            !adapter
+                .advertised_capabilities()
+                .contains(&EXPLORER_TRANSACTION_HISTORY_V1)
+        );
 
         // Full coverage alone does not prove completeness: the explorer has no
         // canonical tip to match the materialized-view position against.
@@ -2338,11 +2326,19 @@ mod tests {
         };
         let (_tempdir, adapter) =
             adapter_with_transaction_history_state(Some(complete_state), true)?;
-        assert_transaction_history_capabilities(&adapter, true, false);
+        assert!(
+            !adapter
+                .advertised_capabilities()
+                .contains(&EXPLORER_TRANSACTION_HISTORY_V1)
+        );
 
         let (_tempdir, adapter) =
             adapter_with_transaction_history_state(Some(complete_state), false)?;
-        assert_transaction_history_capabilities(&adapter, false, false);
+        assert!(
+            !adapter
+                .advertised_capabilities()
+                .contains(&EXPLORER_TRANSACTION_HISTORY_V1)
+        );
         Ok(())
     }
 
@@ -2354,7 +2350,7 @@ mod tests {
         assert!(
             !wallet_only
                 .advertised_capabilities()
-                .contains(&EXPLORER_TRANSACTION_DETAIL_V5)
+                .contains(&EXPLORER_TRANSACTION_DETAIL_V1)
         );
 
         let tempdir = tempdir()?;
@@ -2371,13 +2367,13 @@ mod tests {
         assert!(
             !materialized_views_only
                 .advertised_capabilities()
-                .contains(&EXPLORER_TRANSACTION_DETAIL_V5)
+                .contains(&EXPLORER_TRANSACTION_DETAIL_V1)
         );
 
         let adapter =
             materialized_views_only.with_wallet_query_endpoint(String::from("http://127.0.0.1:1"));
         let capabilities = adapter.advertised_capabilities();
-        assert!(capabilities.contains(&EXPLORER_TRANSACTION_DETAIL_V5));
+        assert!(capabilities.contains(&EXPLORER_TRANSACTION_DETAIL_V1));
         Ok(())
     }
 
@@ -2434,7 +2430,6 @@ mod tests {
         let capabilities = adapter.advertised_capabilities();
         assert!(!capabilities.contains(&EXPLORER_BLOCK_SUMMARY_V1));
         assert!(!capabilities.contains(&EXPLORER_TRANSACTION_HISTORY_V1));
-        assert!(!capabilities.contains(&EXPLORER_TRANSACTION_HISTORY_V2));
         let server_info = adapter
             .server_info(Request::new(ServerInfoRequest {}))
             .await?
@@ -2544,8 +2539,8 @@ mod tests {
             .with_materialized_view_store(materialized_view_store.clone())
             .with_wallet_query_endpoint(String::from("http://127.0.0.1:1"));
         let ranking_capabilities = [
-            EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
-            EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
+            EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1,
+            EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
         ];
         for capability in &ranking_capabilities {
             assert!(!adapter.advertised_capabilities().contains(capability));

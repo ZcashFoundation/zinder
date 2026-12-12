@@ -44,7 +44,6 @@ pub enum ChainEventStreamFamily {
     /// Every visible chain transition, including reorgs.
     Visible,
     /// Newly settled ranges, each ending at the settled tip of its full chain epoch.
-    /// The remote endpoint must support wallet contract revision 12 or later.
     Settled,
 }
 
@@ -1475,8 +1474,7 @@ pub trait ChainIndex: Send + Sync + 'static {
 
     /// Opens a visible chain-event stream, or resumes the family of a supplied cursor.
     ///
-    /// [`crate::RemoteChainIndex`] verifies native wallet contract revision `17`
-    /// or later via `ServerInfo` before opening the stream.
+    /// [`crate::RemoteChainIndex`] verifies the wallet contract revision via `ServerInfo` before opening the stream.
     ///
     /// The stream fails with [`IndexerError::MalformedResponse`] instead of
     /// yielding an event whose `event_sequence` does not strictly increase or
@@ -1819,7 +1817,7 @@ mod tests {
 
         async fn server_info(&self) -> Result<ServerInfo, IndexerError> {
             let mut info = ServerInfo::new(Network::ZcashRegtest, "custom-index", "0.1.0");
-            info.capabilities = vec![Capability::CompactBlockScan];
+            info.capabilities = vec![Capability::CompactBlockRange];
             info.node = Some(NodeServerInfo::new(
                 Some("1.0.0".to_owned()),
                 vec!["jsonrpc".to_owned()],

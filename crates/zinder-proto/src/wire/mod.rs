@@ -17,6 +17,7 @@ pub const CHAIN_EVENT_FAMILY_HEADER: &str = "zinder-chain-event-family";
 mod activation_schedule;
 mod canonical_store_damaged;
 mod canonical_writer_fence;
+pub mod capabilities;
 mod compact_range_settled_tip;
 mod explorer_field_path;
 mod lightwalletd;

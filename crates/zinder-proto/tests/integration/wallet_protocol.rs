@@ -1044,7 +1044,7 @@ fn compact_blocks_in_range_chunk_item_round_trips_through_prost() -> eyre::Resul
     Ok(())
 }
 
-/// A revision 17 wide range request names heights beyond the bounded width
+/// A wide range request names heights beyond the bounded width
 /// with the same message, so a wide request round-trips unchanged and stays
 /// readable by earlier servers that refuse it by width.
 #[test]
@@ -1060,7 +1060,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 18);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 1);
     assert_eq!(bounded, 1_000);
     Ok(())
 }

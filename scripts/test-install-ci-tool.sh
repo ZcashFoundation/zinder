@@ -69,7 +69,7 @@ expect_failure "protocol outside the allowed list" "Protocol" \
   CI_TOOL_ALLOWED_PROTOCOLS='=https' "$installer" fake-tool
 
 # The committed lock must stay well formed and cover every tool the workflows install.
-for tool in cargo-nextest cargo-deny cargo-machete cargo-llvm-cov cargo-mutants; do
+for tool in cargo-nextest cargo-deny cargo-machete cargo-llvm-cov cargo-mutants cargo-semver-checks; do
   [[ "$(grep -cE "^${tool}[[:space:]]+[0-9.]+[[:space:]]+https://[^[:space:]]+[[:space:]]+[0-9a-f]{64}\$" \
     "${repo_root}/.github/ci-tools.lock")" -eq 1 ]] \
     || { echo >&2 "FAIL: .github/ci-tools.lock needs exactly one well-formed ${tool} entry"; exit 1; }

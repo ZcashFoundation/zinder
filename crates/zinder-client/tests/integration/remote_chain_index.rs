@@ -647,14 +647,14 @@ async fn an_unmarked_stream_rejects_settled_subscriptions_and_enforces_visible_r
 }
 
 #[tokio::test]
-async fn chain_events_rejects_pre_revision_17_or_missing_server_info_before_opening_stream()
+async fn chain_events_rejects_revision_zero_or_missing_server_info_before_opening_stream()
 -> eyre::Result<()> {
     let cursor = zinder_client::ChainEventCursor::from_bytes([1]);
-    for revision in [8, 9, 16] {
+    for revision in [WalletRevision::Reported(0), WalletRevision::Unavailable] {
         let stream_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let endpoint = spawn_counting_chain_event_service(
             vec![reorg_event(2, 1, 4)?],
-            WalletRevision::Reported(revision),
+            revision,
             Arc::clone(&stream_calls),
         )
         .await?;
@@ -662,33 +662,21 @@ async fn chain_events_rejects_pre_revision_17_or_missing_server_info_before_open
             endpoint,
             network: Network::ZcashRegtest,
         })?;
+        let response = index
+            .chain_events(EventStreamStart::AfterCursor(cursor.clone()))
+            .await;
         assert!(matches!(
-            index
-                .chain_events(EventStreamStart::AfterCursor(cursor.clone()))
-                .await,
-            Err(IndexerError::FailedPrecondition { .. })
+            (revision, response),
+            (
+                WalletRevision::Reported(0),
+                Err(IndexerError::FailedPrecondition { .. })
+            ) | (
+                WalletRevision::Unavailable,
+                Err(IndexerError::ServiceUnavailable { .. })
+            )
         ));
         assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
-
-    let stream_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let endpoint = spawn_counting_chain_event_service(
-        vec![reorg_event(2, 1, 4)?],
-        WalletRevision::Unavailable,
-        Arc::clone(&stream_calls),
-    )
-    .await?;
-    let index = RemoteChainIndex::connect(RemoteOpenOptions {
-        endpoint,
-        network: Network::ZcashRegtest,
-    })?;
-    assert!(matches!(
-        index
-            .chain_events(EventStreamStart::AfterCursor(cursor))
-            .await,
-        Err(IndexerError::ServiceUnavailable { .. })
-    ));
-    assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -1293,7 +1281,7 @@ async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()>
     let failures = [
         (
             index.scan_compact_blocks(descending.clone()).await.err(),
-            Capability::CompactBlockScan,
+            Capability::CompactBlockRange,
         ),
         (
             index.scan_compact_blocks(wide).await.err(),
@@ -1751,10 +1739,10 @@ async fn rejected_live_server_info_invalidates_cached_chain_event_admission() ->
         network: Network::ZcashRegtest,
     })?;
 
-    // Explicit rev 17 -> live rev 16 -> chain_events must fail closed without opening the stream.
+    // Explicit rev 1 -> live rev 0 -> chain_events must fail closed without opening the stream.
     let seeded = index.server_info().await?;
     assert_eq!(seeded.contract_revision, zinder_proto::CONTRACT_REVISION);
-    contract_revision.store(16, std::sync::atomic::Ordering::SeqCst);
+    contract_revision.store(0, std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(
         index.server_info().await,
         Err(IndexerError::FailedPrecondition { .. })
@@ -1765,13 +1753,13 @@ async fn rejected_live_server_info_invalidates_cached_chain_event_admission() ->
     ));
     assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Live refresh triggered by an unadvertised capability also invalidates prior rev 17 admission.
+    // Live refresh triggered by an unadvertised capability also invalidates prior rev 1 admission.
     contract_revision.store(
         zinder_proto::CONTRACT_REVISION,
         std::sync::atomic::Ordering::SeqCst,
     );
     let _ = index.server_info().await?;
-    contract_revision.store(16, std::sync::atomic::Ordering::SeqCst);
+    contract_revision.store(0, std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(
         index.standard_fee().await,
         Err(IndexerError::FailedPrecondition { .. })
@@ -1782,7 +1770,7 @@ async fn rejected_live_server_info_invalidates_cached_chain_event_admission() ->
     ));
     assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Live RPC failure (Unimplemented) also clears cached rev 17 admission.
+    // Live RPC failure (Unimplemented) also clears cached rev 1 admission.
     contract_revision.store(
         zinder_proto::CONTRACT_REVISION,
         std::sync::atomic::Ordering::SeqCst,
@@ -1799,7 +1787,7 @@ async fn rejected_live_server_info_invalidates_cached_chain_event_admission() ->
     ));
     assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Recovery back to rev 17 admits and opens ChainEvents once.
+    // Recovery back to rev 1 admits and opens ChainEvents once.
     server_info_unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut stream = index
         .chain_events(EventStreamStart::EarliestRetained)
@@ -2057,7 +2045,7 @@ async fn setup_replacement_test_client(
     peer_one
         .hold_first_server_info
         .store(hold_first_server_info, std::sync::atomic::Ordering::SeqCst);
-    let (peer_two, peer2_info_calls, peer2_stream_calls) = ReplacementHoldPeer::unheld(16);
+    let (peer_two, peer2_info_calls, peer2_stream_calls) = ReplacementHoldPeer::unheld(0);
     let (endpoint, shutdown) = spawn_per_connection_replacement_server(peer_one, peer_two).await?;
     let index = RemoteChainIndex::connect(RemoteOpenOptions {
         endpoint,
@@ -2077,8 +2065,8 @@ async fn setup_replacement_test_client(
 #[tokio::test]
 async fn channel_replacement_holds_old_metadata_without_admitting_unsupported_replacement()
 -> eyre::Result<()> {
-    // Subcase A: An in-flight explicit server_info() response on Peer 1 (rev 17)
-    // held across channel replacement to Peer 2 (rev 16) cannot populate the
+    // Subcase A: An in-flight explicit server_info() response on Peer 1 (rev 1)
+    // held across channel replacement to Peer 2 (rev 0) cannot populate the
     // replacement cache or admit ChainEvents on Peer 2.
     {
         let (index, mut arrived_rx, release_tx, peer1_streams, peer2_infos, peer2_streams, stop) =
@@ -2110,8 +2098,8 @@ async fn channel_replacement_holds_old_metadata_without_admitting_unsupported_re
         let _ = stop.send(true);
     }
 
-    // Subcase B: An in-flight chain_events() preflight whose Peer 1 (rev 17)
-    // response finishes after a concurrent clone rebuilds onto Peer 2 (rev 16)
+    // Subcase B: An in-flight chain_events() preflight whose Peer 1 (rev 1)
+    // response finishes after a concurrent clone rebuilds onto Peer 2 (rev 0)
     // must re-probe Peer 2 and open zero streams on either peer.
     {
         let (index, mut arrived_rx, release_tx, peer1_streams, peer2_infos, peer2_streams, stop) =
@@ -2139,8 +2127,8 @@ async fn channel_replacement_holds_old_metadata_without_admitting_unsupported_re
         let _ = stop.send(true);
     }
 
-    // Subcase C: Warm-cached rev 17 on Peer 1 is cleared when current_epoch()
-    // rebuilds onto Peer 2 (rev 16), so subsequent chain_events() fails closed
+    // Subcase C: Warm-cached rev 1 on Peer 1 is cleared when current_epoch()
+    // rebuilds onto Peer 2 (rev 0), so subsequent chain_events() fails closed
     // without opening a stream on Peer 2.
     {
         let (index, _, _, peer1_streams, peer2_infos, peer2_streams, stop) =
@@ -2332,7 +2320,7 @@ async fn open_scripted_unspent_stream(
     let revision = WalletRevision::WithCapabilities(
         zinder_proto::CONTRACT_REVISION,
         &[
-            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
+            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
             zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1,
         ],
     );

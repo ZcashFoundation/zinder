@@ -303,7 +303,7 @@ const HTTP2_INITIAL_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
 /// Oldest native wallet contract revision this client can safely consume.
-pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 18;
+pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 1;
 
 /// Builds the tonic [`Endpoint`] for a native `WalletQuery` endpoint, with the
 /// WAN HTTP/2 flow-control and framing settings the remote index relies on.
@@ -1207,10 +1207,10 @@ impl ChainIndex for RemoteChainIndex {
         let wide = compact_range_needs_wide(query.start_height, query.end_height);
         let required: &'static [Capability] = match (scan, wide) {
             (true, true) => &[
-                Capability::CompactBlockScan,
+                Capability::CompactBlockRange,
                 Capability::WideCompactBlockRange,
             ],
-            (true, false) => &[Capability::CompactBlockScan],
+            (true, false) => &[Capability::CompactBlockRange],
             (false, true) => &[Capability::WideCompactBlockRange],
             (false, false) => &[],
         };
@@ -2148,9 +2148,10 @@ mod network_upgrade_activation_tests {
         );
 
         let error = ensure_advertised_capability(
-            &StubDescriptor(vec![
-                "wallet.read.network_upgrade_activations_v2".to_owned(),
-            ]),
+            &StubDescriptor(vec![format!(
+                "{}_extra",
+                Capability::NetworkUpgradeActivations.as_str()
+            )]),
             Capability::NetworkUpgradeActivations,
         );
         assert!(matches!(
@@ -2258,18 +2259,18 @@ mod server_info_conversion_tests {
         common.capabilities = vec![
             Capability::FullBlock.as_str().to_owned(),
             Capability::VisibleTipBlock.as_str().to_owned(),
-            "wallet.read.future_v7".to_owned(),
+            "future_capability".to_owned(),
         ];
 
         let server_info = server_info_from_message(Network::ZcashRegtest, message)?;
 
         assert!(server_info.supports(Capability::FullBlock));
         assert!(server_info.supports(Capability::VisibleTipBlock));
-        assert!(server_info.has("wallet.read.future_v7"));
+        assert!(server_info.has("future_capability"));
         assert!(
             server_info
                 .capabilities
-                .contains(&Capability::Unknown("wallet.read.future_v7".to_owned()))
+                .contains(&Capability::Unknown("future_capability".to_owned()))
         );
         Ok(())
     }
@@ -2972,16 +2973,15 @@ where
 /// compact range after its header, and checks the settled tip a server
 /// reports.
 ///
-/// The header epoch's settled tip is the range's settlement cutoff: a server
-/// that reports another block breaks the contract. A server older than
-/// contract revision 17 reports none, and its pinned range ends only when
-/// its epoch leaves retention, after blocks of that epoch, so the same
-/// cutoff applies. Any other failure, such as a dropped connection, keeps
-/// its cause inside [`IndexerError::CompactRangeInterrupted`]. A contract
-/// violation is left as it is, because the stream it ended is not trusted.
+/// After the header, a pin failure must report the header epoch's settled
+/// tip. A missing or mismatched cutoff makes the stream untrustworthy.
+/// Other failures retain their cause in [`IndexerError::CompactRangeInterrupted`].
 pub(super) fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
     if matches!(error, IndexerError::ChainEpochPinUnavailable) {
-        return IndexerError::CompactRangeEpochUnavailable { settled_tip };
+        return IndexerError::malformed(
+            "error_info.metadata.settled_tip",
+            "missing settlement cutoff after the range header",
+        );
     }
     if let Some(reported) = error.compact_range_settled_tip()
         && reported != settled_tip
@@ -3166,8 +3166,7 @@ fn resolved_chain_event_family(
     match metadata.get(CHAIN_EVENT_FAMILY_HEADER) {
         None if requested == ChainEventStreamFamily::Settled => {
             Err(IndexerError::FailedPrecondition {
-                reason: "settled chain events require wallet contract revision 12 or later"
-                    .to_owned(),
+                reason: "the server omitted the settled chain-event family header".to_owned(),
             })
         }
         None => Ok(ChainEventStreamFamily::Visible),
@@ -4398,14 +4397,14 @@ mod tests {
     }
 
     #[test]
-    fn contract_revision_eighteen_is_the_minimum() {
-        for revision in 0..18 {
-            assert!(matches!(
-                ensure_supported_contract_revision(revision),
-                Err(IndexerError::FailedPrecondition { .. })
-            ));
-        }
-        assert!(ensure_supported_contract_revision(18).is_ok());
+    fn contract_revision_one_is_the_minimum() {
+        assert_eq!(MIN_SUPPORTED_CONTRACT_REVISION, 1);
+        assert_eq!(zinder_proto::CONTRACT_REVISION, 1);
+        assert!(matches!(
+            ensure_supported_contract_revision(0),
+            Err(IndexerError::FailedPrecondition { .. })
+        ));
+        assert!(ensure_supported_contract_revision(1).is_ok());
     }
 
     #[test]

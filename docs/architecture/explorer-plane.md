@@ -165,7 +165,7 @@ The answer is pinned to the epoch of `WalletQuery.VisibleTipBlock`. The views us
 
 `TransparentAddressDeltas` returns one row per received output and per resolved spend, oldest first, with a signed `value_zat` and a `RECEIVED` or `SPENT` kind. An address's net activity over a range equals the sum of its deltas. A spend whose previous output did not resolve produces no delta rather than a wrong value.
 
-`TransparentAddressRanking` returns positive-balance addresses ordered by balance, then by lock hash, in pages of up to 500. Each entry carries its lock: the raw `script_pub_key` of a standard P2PKH or P2SH script, or the `post_quantum` lock of a post-quantum key. It includes totals, top-10 and top-100 sums, P2PKH, P2SH, and post-quantum aggregates, and coverage. Check for `explorer.transparent_address.ranking_v2` before calling the method. The materializer builds and activates the ranking without an operator step.
+`TransparentAddressRanking` returns positive-balance addresses ordered by balance, then by lock hash, in pages of up to 500. Each entry carries its lock: the raw `script_pub_key` of a standard P2PKH or P2SH script, or the `post_quantum` lock of a post-quantum key. It includes totals, top-10 and top-100 sums, P2PKH, P2SH, and post-quantum aggregates, and coverage. Check for `explorer.transparent_address.ranking_v1` before calling the method. The materializer builds and activates the ranking without an operator step.
 
 ## Freshness envelope
 

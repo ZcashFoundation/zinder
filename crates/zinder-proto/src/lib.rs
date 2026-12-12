@@ -5,7 +5,7 @@
 
 use std::num::NonZeroU32;
 
-pub mod capabilities;
+pub use wire::capabilities;
 mod encoded_block_range;
 pub mod error_policy;
 pub mod wire;
@@ -26,16 +26,14 @@ pub use error_policy::{
 /// existing wire surface are revised in place. Consumers require the minimum
 /// revision they implement and may accept newer revisions when the server's
 /// advertised capabilities satisfy their requirements.
-pub const CONTRACT_REVISION: u32 = 18;
+pub const CONTRACT_REVISION: u32 = 1;
 
 /// Most heights one bounded `WalletQuery` range request may name.
 ///
-/// From [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and
-/// `FullBlocksInRange` are always bounded, and `CompactBlocksInRange` is
-/// bounded only on a server that does not advertise
-/// [`capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1`]. Earlier
-/// revisions bound every native range method. A bounded server refuses a wider
-/// range with `BLOCK_RANGE_TOO_LARGE`.
+/// `CompactNullifiersInRange` and `FullBlocksInRange` are always bounded.
+/// `CompactBlocksInRange` is bounded only on a server that does not advertise
+/// [`capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1`]. A bounded server
+/// refuses a wider range with `BLOCK_RANGE_TOO_LARGE`.
 pub const BOUNDED_RANGE_MAX_BLOCKS: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
 
 /// Byte limit for an encoded Explorer transaction detail, including spend records.
