@@ -262,6 +262,23 @@ fn read_construction_manifest(
 }
 
 #[cfg(test)]
+pub(super) fn replace_fixture_family_evidence(
+    path: &Path,
+    family: CanonicalConstructionFamilyEvidence,
+) -> eyre::Result<CanonicalConstructionManifestBinding> {
+    let (mut manifest, _) = read_construction_manifest(path)?;
+    let entry = manifest
+        .family_evidence
+        .iter_mut()
+        .find(|entry| entry.family == family.family)
+        .ok_or_else(|| eyre::eyre!("missing fixture family {}", family.family))?;
+    *entry = PersistedFamilyEvidence::from_evidence(family);
+    manifest.validate()?;
+    fs::remove_file(manifest_path(path))?;
+    Ok(persist_manifest(path, &manifest)?)
+}
+
+#[cfg(test)]
 pub(super) fn golden_ready_evidence(
     rebuilt: &Path,
     fixture: &Path,

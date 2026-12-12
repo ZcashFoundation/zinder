@@ -121,22 +121,33 @@ and migration file, and a digest over the sorted paths and hashes. CI also
 compares the lock with the pull request base. Updating the hashes alone
 cannot approve a format change.
 
-The `ci` profile opens the canonical, wallet, and view checkpoints, verifies
-the state bundle and recovery archive, and bootstraps the signed edge
-snapshot. The snapshot retains heights 4,059 through 4,096 to reach a
-settled snapshot boundary. The canonical test applies production migrations
-to the v1 checkpoint and compares the result with a fresh build that uses
-the fixture's cursor key. It checks the sequence digest, row counts, and
-ordered key and value digests for every family.
+The `ci` profile applies production migrations to the v1 canonical checkpoint
+and compares the result with a fresh build that uses the fixture's cursor key.
+It checks the sequence digest, row counts, and ordered key and value digests
+for every family. The migrated store must retain the original construction
+manifest. When the schema changes, the fresh build can have different
+construction evidence because it wrote the new encoding directly.
 
 A separate test restores two copies of the v1 checkpoint. It runs the
 test-only v1-to-v2 no-op step on one copy and changes only the schema
 version in the other copy's header. The test verifies that the migration
 switches generations and that both copies have identical digests and counts.
 
-RocksDB embeds the hostname in staged SST files. The canonical and edge
-snapshot tests verify the original construction manifest digest, then
-use the fixture's physical SST lengths for the byte comparison.
+RocksDB embeds the hostname in staged SST files. When the layout is
+unchanged, the canonical and edge snapshot tests verify the original
+construction manifest digest, then use the fixture's physical SST lengths
+for the byte comparison.
+
+The state bundle and recovery archive tests open checkpoints at the current
+canonical and wallet schema versions. The manifest vectors use the original
+payload to keep physical database identities and file hashes stable across
+store upgrades. A separate test checks that an older wallet requires a rebuild.
+
+The signed edge snapshot retains heights 4,059 through 4,096 to reach a
+settled snapshot boundary. The test verifies its signature and inventory,
+checks store admission, and migrates a staged copy before comparing the
+signed anchors and replay digest. It uses the test-only step until the first
+production migration ships. Bootstrap runs on a separate current-schema snapshot.
 
 Every column family in the canonical, wallet, and view fixtures must
 contain a row. An empty family cannot detect changes to its key or value
