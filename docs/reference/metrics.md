@@ -784,7 +784,7 @@ cold verification of a checkpoint.
 | Phase | Work |
 | --- | --- |
 | `open` | Opening RocksDB. The writer first checks the store through a read-only probe, then opens the primary. A secondary also catches up with the primary once. |
-| `control` | Checking the control record, mempool lifecycle, construction manifest, and activation schedule. |
+| `control` | Checking the control record, mempool lifecycle, construction manifest, and activation schedule. The writer also admits the node's activation schedule and raises the reorg window. |
 | `settled_segments` | Reading the settled segment index and admitting its files. For the writer, this includes the payload scans its [verification record](../architecture/storage-backend.md#external-settled-segments-and-cache) calls for. |
 | `ready_publication` | Checking the READY publication against the stored live history, reorg archive, and projection lifecycle. |
 

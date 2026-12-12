@@ -425,7 +425,10 @@ impl RocksDbCanonicalStore {
             StoredDataAdmission::Exact(expected_raw_blob_retention),
             expected_reorg_policy,
         );
-        Self::open_ready_with_expectation(path, &expectation, resource_budget)
+        let (store, admission) =
+            Self::open_ready_with_expectation(path, &expectation, resource_budget)?;
+        admission.record(StoreRole::CanonicalPrimary, store.sealed_segments.len());
+        Ok(store)
     }
 
     /// Opens the primary as the canonical writer, admits the node's current
@@ -449,10 +452,12 @@ impl RocksDbCanonicalStore {
         )
         .allowing_schedule_update()
         .allowing_reorg_policy_raise();
-        let mut store =
+        let (mut store, mut admission) =
             Self::open_ready_with_expectation(path.as_ref(), &expectation, resource_budget)?;
         store.admit_network_upgrade_schedule(observed_activations)?;
         store.raise_reorg_policy(reorg_policy)?;
+        admission.mark(AdmissionPhase::Control);
+        admission.record(StoreRole::CanonicalPrimary, store.sealed_segments.len());
         Ok(store)
     }
 
@@ -649,18 +654,17 @@ impl RocksDbCanonicalStore {
         path: &Path,
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
-    ) -> Result<Self, CanonicalStoreError> {
+    ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
         let (store, admission) = Self::open_ready_with_mode(
             path,
             expectation,
             resource_budget,
             PrimarySegmentOpenMode::HealPrimary,
         )?;
-        admission.record(StoreRole::CanonicalPrimary, store.sealed_segments.len());
         store
             .segment_cache
             .record_corpus_admission(StoreRole::CanonicalPrimary);
-        Ok(store)
+        Ok((store, admission))
     }
 
     fn open_ready_with_mode(

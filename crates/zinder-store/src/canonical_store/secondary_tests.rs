@@ -1516,6 +1516,62 @@ fn canonical_admissions_record_each_phase_under_their_store_role()
 }
 
 #[test]
+fn a_writer_reopen_records_its_admission_only_after_revising_the_schedule()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let store = published_store(
+        &path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?;
+    let admitted = store
+        .network_upgrade_schedule()
+        .ok_or("missing admitted schedule")?
+        .clone();
+    drop(store);
+    let mut historical = admitted.activations().activations().to_vec();
+    historical[0].name = "Changed historical upgrade".to_owned();
+    let historical =
+        zinder_core::NetworkUpgradeActivations::new(Network::ZcashTestnet, historical)?;
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW)?;
+    let open_writer = |activations| {
+        RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+            &path,
+            activations,
+            RawBlobRetention::All,
+            reorg_policy,
+            RocksDbResourceBudget::for_local_tests(),
+        )
+    };
+
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let timed = || {
+        capture
+            .events()
+            .into_iter()
+            .filter(|event| event.field("event") == Some("canonical_store_admission_timed"))
+            .count()
+    };
+    let refused = open_writer(&historical)
+        .err()
+        .ok_or("a historical schedule change must be refused")?;
+    assert!(refused.to_string().contains("at or below canonical tip"));
+    assert_eq!(timed(), 0);
+
+    let writer = open_writer(&extend_with_future_activation(admitted.activations())?)?;
+    assert_eq!(
+        writer
+            .network_upgrade_schedule()
+            .map(super::CanonicalActivationSchedule::revision),
+        Some(admitted.revision() + 1)
+    );
+    assert_eq!(timed(), 1);
+    Ok(())
+}
+
+#[test]
 fn secondary_refuses_a_required_height_below_the_checkpointed_floor()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
