@@ -641,22 +641,24 @@ async fn flush_certification_prefix(
     event_sender: &mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
 ) -> GenerationOutcome {
     loop {
-        match validate_pending_tip_notifications(source_tip, chain_tip_stream) {
-            Ok(TipCoherence::Stable) => {}
-            Ok(TipCoherence::Changed {
-                observed_source_tip,
-            }) => {
-                let _ =
-                    forward_source_tip_changed(source_tip, observed_source_tip, event_sender).await;
-                return GenerationOutcome::Ended;
-            }
-            Err(source_error) => {
-                let _ = forward_error(source_error, event_sender).await;
-                return GenerationOutcome::Ended;
-            }
-        }
         let event = tokio::select! {
+            biased;
             () = event_sender.closed() => return GenerationOutcome::Ended,
+            notification = chain_tip_stream.next() => {
+                let coherence = notification.ok_or_else(|| SourceError::MempoolStreamUnavailable {
+                    reason: "indexer chain-tip monitor ended before the mempool generation was certified".to_owned(),
+                }).and_then(|tip| coherent_tip_notification(source_tip, tip));
+                match coherence {
+                    Ok(TipCoherence::Stable) => continue,
+                    Ok(TipCoherence::Changed { observed_source_tip }) => {
+                        let _ = forward_source_tip_changed(source_tip, observed_source_tip, event_sender).await;
+                    }
+                    Err(error) => {
+                        let _ = forward_error(error, event_sender).await;
+                    }
+                }
+                return GenerationOutcome::Ended;
+            }
             event = wire_receiver.recv() => event,
         };
         match event {
@@ -756,6 +758,7 @@ async fn forward_certified_generation(
             // before its tip notification remains an upstream ordering limit;
             // owner reads still fail closed when the canonical tip advances.
             biased;
+            () = event_sender.closed() => return,
             chain_tip_result = chain_tip_stream.next() => {
                 match chain_tip_result {
                     Some(chain_tip_result) => match coherent_tip_notification(
@@ -2067,16 +2070,20 @@ mod tests {
             Ok(())
         }
 
-        #[tokio::test]
-        async fn the_pump_enables_retries_only_after_the_public_snapshot_marker() -> eyre::Result<()>
-        {
+        async fn certified_pump(
+            retry: RpcReply,
+        ) -> eyre::Result<(
+            JsonRpcTestServer,
+            mpsc::Sender<WireItem>,
+            mpsc::Receiver<EventItem>,
+        )> {
             let tip = serde_json::json!({"height": 7, "hash": vec![0x07; 32]});
             let server = JsonRpcTestServer::start([
                 method("getbestblockheightandhash").reply(RpcReply::result(tip.clone())),
                 method("getrawmempool").reply(RpcReply::result(serde_json::json!([]))),
                 method("getbestblockheightandhash").reply(RpcReply::result(tip)),
                 method("getrawtransaction").reply(not_found()),
-                method("getrawtransaction").reply(RpcReply::result(serde_json::json!("deadbeef"))),
+                method("getrawtransaction").reply(retry),
             ])?;
             let (wire, input) = mpsc::channel(1);
             let (output, buffered) = mpsc::channel(1);
@@ -2101,12 +2108,84 @@ mod tests {
                 next_event(&mut events).await??,
                 MempoolSourceEvent::InitialSnapshotComplete { .. }
             ));
+            Ok((server, wire, events))
+        }
+
+        #[tokio::test]
+        async fn the_pump_enables_retries_only_after_the_public_snapshot_marker() -> eyre::Result<()>
+        {
+            let (server, wire, mut events) =
+                certified_pump(RpcReply::result(serde_json::json!("deadbeef"))).await?;
             wire.send(Ok(change(ChangeType::Added, 0x11))).await?;
             assert!(matches!(
                 next_event(&mut events).await??,
                 MempoolSourceEvent::Added(_)
             ));
             assert_eq!(server.requests_for("getrawtransaction")?.len(), 2);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn dropping_the_public_stream_stops_an_outstanding_retry() -> eyre::Result<()> {
+            let (server, wire, events) =
+                certified_pump(RpcReply::delayed(Duration::from_secs(3), not_found())).await?;
+            wire.send(Ok(change(ChangeType::Added, 0x11))).await?;
+            wait_for_requests(&server, 2).await?;
+            drop(events);
+            tokio::time::timeout(Duration::from_secs(1), wire.closed()).await?;
+            assert_eq!(server.requests_for("getrawtransaction")?.len(), 2);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_tip_change_interrupts_a_stalled_prefix_lookup() -> eyre::Result<()> {
+            use super::super::{
+                ChainTipNotification, MempoolSourceAdmission, MempoolSourceAdmissionLimits,
+                flush_certification_prefix,
+            };
+            let server = JsonRpcTestServer::start([method("getrawtransaction")
+                .reply(RpcReply::delayed(Duration::from_secs(3), not_found()))])?;
+            let (wire, input) = mpsc::channel(1);
+            let (output, mut buffered) = mpsc::channel(1);
+            let (_finish, boundary) = tokio::sync::oneshot::channel();
+            let (public, mut events) = mpsc::channel(1);
+            let (tips, changes) = mpsc::channel(1);
+            let mut stream: crate::ChainTipNotificationStream =
+                Box::pin(ReceiverStream::new(changes));
+            spawn_wire_event_pump(
+                ReceiverStream::new(input),
+                hydration_source(&server)?,
+                fast_policy(Duration::ZERO),
+                output,
+                Some(boundary),
+            );
+            wire.send(Ok(change(ChangeType::Added, 0x11))).await?;
+            wait_for_requests(&server, 1).await?;
+            let tip = |n| {
+                zinder_core::BlockId::new(
+                    zinder_core::BlockHeight::new(u32::from(n)),
+                    zinder_core::BlockHash::from_bytes([n; 32]),
+                )
+            };
+            let mut admission =
+                MempoolSourceAdmission::new(MempoolSourceAdmissionLimits::default());
+            {
+                let mut flush = std::pin::pin!(flush_certification_prefix(
+                    tip(7),
+                    &mut admission,
+                    &mut stream,
+                    &mut buffered,
+                    &public
+                ));
+                assert!(futures_util::poll!(&mut flush).is_pending());
+                tips.send(Ok(ChainTipNotification { tip_id: tip(8) }))
+                    .await?;
+                tokio::time::timeout(Duration::from_secs(1), flush).await?;
+            }
+            drop(buffered);
+            tokio::time::timeout(Duration::from_secs(1), wire.closed()).await?;
+            assert!(matches!(next_event(&mut events).await??,
+                MempoolSourceEvent::SourceTipChanged { observed_source_tip, .. } if observed_source_tip == tip(8)));
             Ok(())
         }
 
