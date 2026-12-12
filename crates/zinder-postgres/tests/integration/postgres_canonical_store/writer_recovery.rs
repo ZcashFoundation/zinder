@@ -1,12 +1,13 @@
-use super::{fee_commit_proxy::CommitProxy, *};
+use zinder_testkit::postgres::CommitProxy;
+
+use super::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn proxied_writer(env: &PostgresTestEnv) -> Result<(CommitProxy, PostgresWriterConfig)> {
-    let upstream = url::Url::parse(env.write_url.expose_secret())?;
-    let proxy = CommitProxy::start(&upstream).await?;
+    let proxy = CommitProxy::start(&env.write_url).await?;
     let mut config = env.writer_config("fee-test", 2, Duration::from_secs(60));
-    config.pool.database_url = proxy.writer_url(upstream)?;
+    config.pool.database_url = proxy.writer_url();
     config.pool.ssl_mode = PostgresSslMode::Disable;
     config.pool.statement_timeout = Duration::from_secs(1);
     Ok((proxy, config))
