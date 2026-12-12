@@ -667,7 +667,7 @@ jobs:
             -p zinder-core -p zinder-proto -p zinder-client || status=$?
           # Only a completed check with breaking changes returns 100.
           if [[ "$status" == 100 ]] && git diff --diff-filter=A "$base" HEAD -- '.changes/unreleased/*.yaml' \
-              | grep -Ex '\+  Bump: major' >/dev/null; then
+              | grep -Ex '\+[[:space:]]+Bump: major' >/dev/null; then
             echo "::warning::Public Rust API break declared by a major release note."
           else
             exit "$status"
