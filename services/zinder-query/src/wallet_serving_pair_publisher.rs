@@ -78,7 +78,7 @@ use zinder_store::{
     CanonicalActivationSchedule, CanonicalReorgPolicy, CanonicalStoreError,
     CanonicalStoreRequirements, CanonicalStoredSet, ResourceGaugeThrottle,
     RocksDbCanonicalSecondary, RocksDbInstanceMemory, RocksDbOpenResources, RocksDbResourceBudget,
-    SharedSecondaryResources, StoreRole, record_instance_memory_gauges,
+    SharedSecondaryResources, StoreAdmissionError, StoreRole, record_instance_memory_gauges,
 };
 use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
@@ -784,17 +784,22 @@ fn upstream_not_ready_detail(snapshot: UpstreamHealthSnapshot) -> UpstreamNotRea
     }
 }
 
-/// The wallet-serving publisher's final teardown, which closes its
-/// secondaries on a blocking thread, panicked or was cancelled.
+/// An error that stops the wallet-serving publisher.
 #[derive(Debug, Error)]
-#[error("wallet-serving publisher teardown failed: {0}")]
-pub struct WalletServingPairTeardownError(#[source] tokio::task::JoinError);
+pub enum WalletServingPairPublisherError {
+    /// An incompatible canonical or wallet header invalidates the reader.
+    #[error(transparent)]
+    Header(#[from] StoreAdmissionError),
+    /// The task closing the secondaries panicked or was cancelled.
+    #[error("wallet-serving publisher teardown failed: {0}")]
+    Teardown(#[source] tokio::task::JoinError),
+}
 
 /// Drops `publisher` on a blocking thread, because the last owner of a
 /// secondary pays its close, and records how long the teardown took.
 async fn tear_down_on_blocking_thread<T: Send + 'static>(
     publisher: T,
-) -> Result<(), WalletServingPairTeardownError> {
+) -> Result<(), WalletServingPairPublisherError> {
     let started_at = Instant::now();
     let teardown = tokio::task::spawn_blocking(move || drop(publisher)).await;
     metrics::histogram!(
@@ -802,7 +807,7 @@ async fn tear_down_on_blocking_thread<T: Send + 'static>(
         "status" => if teardown.is_ok() { "ok" } else { "error" }
     )
     .record(started_at.elapsed());
-    teardown.map_err(WalletServingPairTeardownError)
+    teardown.map_err(WalletServingPairPublisherError::Teardown)
 }
 
 /// Errors that stop bootstrap or make a refresh generation ineligible.
@@ -856,6 +861,18 @@ pub enum WalletServingPairError {
     /// Pair construction changed after pre-publication validation.
     #[error("wallet-serving read pair changed during publication: {0}")]
     PairPublication(crate::QueryError),
+}
+
+impl WalletServingPairError {
+    fn header_refusal(&self) -> Option<StoreAdmissionError> {
+        if let Self::Canonical(CanonicalStoreError::Header(refusal))
+        | Self::Wallet(RocksDbWalletError::Header(refusal)) = self
+        {
+            Some(*refusal)
+        } else {
+            None
+        }
+    }
 }
 
 /// Typed candidate outcome used for readiness and metrics classification.
@@ -997,15 +1014,14 @@ impl WalletServingPairPublisher {
     /// and updates readiness with its typed cause; it never falls back to a
     /// primary store.
     ///
-    /// The task closes the publisher's secondaries on a blocking thread once
-    /// `serving_runtime_drained` is cancelled, and fails when that teardown
-    /// fails.
+    /// An incompatible header fails the task immediately. During normal shutdown,
+    /// the task closes its secondaries after `serving_runtime_drained` is cancelled.
     #[must_use = "await the publisher on shutdown so secondary handles close before process exit"]
     pub fn spawn(
         mut self,
         cancel: CancellationToken,
         serving_runtime_drained: CancellationToken,
-    ) -> JoinHandle<Result<(), WalletServingPairTeardownError>> {
+    ) -> JoinHandle<Result<(), WalletServingPairPublisherError>> {
         tokio::spawn(async move {
             let signals = self
                 .serving_pair_slot
@@ -1021,7 +1037,10 @@ impl WalletServingPairPublisher {
                     () = missing_table_file_reported(signals.as_deref()) => {}
                     () = self.writer_attestation.stale_deadline().passed() => {}
                 }
-                self.refresh_within_staleness_ceiling().await;
+                if let Err(refusal) = self.refresh_within_staleness_ceiling().await {
+                    tear_down_on_blocking_thread(self).await?;
+                    return Err(refusal.into());
+                }
             }
             self.end_generation_wait("interrupted");
             serving_runtime_drained.cancelled().await;
@@ -1031,14 +1050,15 @@ impl WalletServingPairPublisher {
 
     /// Refreshes, ending admission on the published pair once the staleness
     /// ceiling of the last attestation passes before the refresh completes.
-    async fn refresh_within_staleness_ceiling(&mut self) {
+    async fn refresh_within_staleness_ceiling(&mut self) -> Result<(), StoreAdmissionError> {
         let deadline = self.writer_attestation.stale_deadline();
         let admission = self.readiness.composed.clone();
-        refresh_within_stale_deadline(deadline, &admission, self.refresh_and_record()).await;
+        refresh_within_stale_deadline(deadline, &admission, self.refresh_and_record()).await?;
         self.writer_attestation.end_lapsed_allowance();
+        Ok(())
     }
 
-    async fn refresh_and_record(&mut self) {
+    async fn refresh_and_record(&mut self) -> Result<(), StoreAdmissionError> {
         let refreshed = self.refresh_once().await;
         if refreshed.is_err() {
             self.end_generation_wait("interrupted");
@@ -1051,9 +1071,14 @@ impl WalletServingPairPublisher {
                 "error_class" => "none"
             )
             .increment(1);
-            return;
+            return Ok(());
         };
         let still_admitted = self.record_refresh_failure(&error);
+        if let Some(refusal) = error.header_refusal()
+            && !refusal.is_retryable()
+        {
+            return Err(refusal);
+        }
         if refresh_failure_is_routine_lag(
             &error,
             self.observed_lag_chain_epochs,
@@ -1076,6 +1101,7 @@ impl WalletServingPairPublisher {
                 "inactive wallet-serving pair refresh failed; retaining the prior pair"
             );
         }
+        Ok(())
     }
 
     async fn refresh_once(&mut self) -> Result<(), WalletServingPairError> {
@@ -1579,10 +1605,18 @@ impl WalletServingPairPublisher {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            if !self.bootstrap_waits_out(&error).await {
-                return Err(error);
+            if let Some(refusal) = error.header_refusal() {
+                self.readiness
+                    .publish_pair_state(ReadinessState::not_ready(refusal.into()));
+                if !refusal.is_retryable() {
+                    return Err(error);
+                }
+            } else {
+                if !self.bootstrap_waits_out(&error).await {
+                    return Err(error);
+                }
+                self.publish_failure_readiness(&error);
             }
-            self.publish_failure_readiness(&error);
             let error_class = wallet_serving_pair_error_class(&error);
             if waiting_on == Some(error_class) {
                 tracing::debug!(
@@ -4426,6 +4460,40 @@ mod tests {
         primaries.shutdown().await
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pair_bootstrap_waits_for_a_journal_then_refuses_a_missing_header()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let config = primaries.pair_config()?;
+        let path = primaries.close_canonical_primary()?;
+        let (db, _) = open_raw_primary(&path)?;
+        db.put(zinder_store::MIGRATION_JOURNAL_KEY, b"")?;
+        let readiness = zinder_runtime::Readiness::default();
+        let bootstrap = primaries.spawn_single_attempt_bootstrap(readiness.clone(), config);
+        wait_for_readiness_cause(&readiness, |cause| {
+            matches!(cause, zinder_runtime::ReadinessCause::MigrationInProgress)
+        })
+        .await?;
+        assert!(!bootstrap.is_finished());
+        db.delete(zinder_store::STORE_HEADER_KEY)?;
+        db.delete(zinder_store::MIGRATION_JOURNAL_KEY)?;
+        drop(db);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), bootstrap).await??;
+        assert!(matches!(
+            outcome,
+            Err(WalletServingPairError::Canonical(
+                zinder_store::CanonicalStoreError::Header(
+                    zinder_store::StoreAdmissionError::RebuildRequired
+                )
+            ))
+        ));
+        assert_eq!(
+            readiness.report().cause,
+            zinder_runtime::ReadinessCause::RebuildRequired
+        );
+        primaries.shutdown().await
+    }
+
     /// A refusal the writer cannot resolve ends bootstrap at once.
     ///
     /// Only a reorg window the writer has yet to raise waits for its first
@@ -7012,7 +7080,7 @@ mod tests {
         publisher.config.canonical_primary_path = replacement.canonical_primary_path().to_owned();
         publisher.config.wallet_primary_path = replacement_wallet;
         control.set_writer_status(writer_status_for_store(replacement_primary));
-        publisher.refresh_and_record().await;
+        assert!(publisher.refresh_and_record().await.is_ok());
         assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
         assert!(Arc::ptr_eq(&original, &slot.capture()));
         assert_eq!(publisher.candidate_preparations.cold, 2);
@@ -7033,14 +7101,14 @@ mod tests {
 
         let cold = publisher.candidate_preparations.cold;
         for _ in 0..3 {
-            publisher.refresh_and_record().await;
+            assert!(publisher.refresh_and_record().await.is_ok());
             assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
             assert_eq!(publisher.candidate_preparations.cold, cold);
         }
         tokio::time::pause();
         tokio::time::advance(super::STORED_SET_RETRY_DELAY).await;
         tokio::time::resume();
-        publisher.refresh_and_record().await;
+        assert!(publisher.refresh_and_record().await.is_ok());
         assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
         assert_eq!(publisher.candidate_preparations.cold, cold + 1);
     }
@@ -7114,7 +7182,7 @@ mod tests {
         );
 
         primaries.control.set_available(false);
-        publisher.refresh_and_record().await;
+        assert!(publisher.refresh_and_record().await.is_ok());
         assert!(publisher.generation_wait.is_none());
         primaries.control.set_available(true);
         publisher.refresh_once().await?;
@@ -7214,7 +7282,7 @@ mod tests {
         assert!(canonical_cache.usage_bytes() > before_first_read);
 
         primaries.append_block()?;
-        publisher.refresh_and_record().await;
+        assert!(publisher.refresh_and_record().await.is_ok());
         let second = slot.capture();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(
@@ -7242,7 +7310,7 @@ mod tests {
 
         for _ in 2..SECONDARY_GENERATION_COUNT {
             primaries.append_block()?;
-            publisher.refresh_and_record().await;
+            assert!(publisher.refresh_and_record().await.is_ok());
         }
         assert_eq!(
             publisher.candidate_preparations.cold,
@@ -7348,7 +7416,7 @@ mod tests {
         primaries.append_block()?;
         flush_serving_pair_primaries_for_distinct_sst_sizes(&mut primaries)?;
         publisher.instance_memory_throttle = ResourceGaugeThrottle::new(Duration::ZERO);
-        publisher.refresh_and_record().await;
+        assert!(publisher.refresh_and_record().await.is_ok());
         let second = slot.capture();
         assert!(!Arc::ptr_eq(&first, &second));
         let newest_generation = publisher
@@ -7500,9 +7568,9 @@ mod tests {
         let (mut publisher, _slot) = primaries
             .bootstrap_publisher(zinder_runtime::Readiness::default())
             .await?;
-        publisher.refresh_and_record().await;
+        assert!(publisher.refresh_and_record().await.is_ok());
         primaries.control.set_available(false);
-        publisher.refresh_and_record().await;
+        assert!(publisher.refresh_and_record().await.is_ok());
         let exposition = rendered_metrics.render();
         for (status, class) in [("ok", "none"), ("error", "writer_status_rpc")] {
             let series = format!(
@@ -10404,7 +10472,7 @@ mod retention_tests {
 
 #[cfg(test)]
 mod teardown_tests {
-    use super::{WalletServingPairTeardownError, tear_down_on_blocking_thread};
+    use super::{WalletServingPairPublisherError, tear_down_on_blocking_thread};
 
     /// Stands in for a publisher whose secondaries panic while closing.
     struct PanicsWhenDropped;
@@ -10427,7 +10495,7 @@ mod teardown_tests {
     }
 
     #[tokio::test]
-    async fn a_clean_teardown_succeeds() -> Result<(), WalletServingPairTeardownError> {
+    async fn a_clean_teardown_succeeds() -> Result<(), WalletServingPairPublisherError> {
         tear_down_on_blocking_thread(()).await
     }
 }

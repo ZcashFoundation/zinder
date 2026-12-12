@@ -211,7 +211,10 @@ fn spawn_secondary_refresh(
     view_attachment: ViewAttachment,
     composed_readiness: &ComposedReadiness,
     stopping: CancellationToken,
-) -> (JoinHandle<()>, CatchUpWorkerThreads) {
+) -> (
+    JoinHandle<Result<(), zinder_store::StoreAdmissionError>>,
+    CatchUpWorkerThreads,
+) {
     let readiness = composed_readiness.runtime_readiness();
     let canonical = canonical_secondary.map(|store| {
         move || {
@@ -274,11 +277,39 @@ async fn serve_explorer(
         return Err(error.into());
     }
 
-    let canonical_secondary = match open_canonical_secondary(&explorer_config) {
-        Ok(canonical_secondary) => canonical_secondary,
-        Err(error) => {
-            start_api_phase.fail(&error);
-            return Err(error);
+    let mut ops_handle = spawn_ops_endpoint_for(
+        RuntimeService::Explorer,
+        explorer_config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(explorer_config.network),
+        readiness.clone(),
+        Arc::from([]),
+    )
+    .await?;
+    let startup_cancel = runtime.shutdown_requested();
+    let canonical_secondary = loop {
+        match open_canonical_secondary(&explorer_config) {
+            Ok(secondary) => break secondary,
+            Err(error) => {
+                if let ExplorerConfigError::Store(
+                    MaterializedViewStoreError::CanonicalSecondary {
+                        source: CanonicalStoreError::Header(refusal),
+                        ..
+                    },
+                ) = &error
+                {
+                    readiness.set(ReadinessState::not_ready((*refusal).into()));
+                    if refusal.is_retryable() {
+                        tokio::select! {
+                            error = OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
+                            () = startup_cancel.cancelled() => return Ok(()),
+                            () = tokio::time::sleep(explorer_config.storage.secondary_catchup_interval) => continue,
+                        }
+                    }
+                }
+                start_api_phase.fail(&error);
+                return Err(error);
+            }
         }
     };
     publish_served_epoch(&readiness, canonical_secondary.as_ref());
@@ -327,15 +358,9 @@ async fn serve_explorer(
                 )
         },
     )?;
-    let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Explorer,
-        explorer_config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(explorer_config.network),
-        readiness.clone(),
-        Arc::from(advertised_capabilities),
-    )
-    .await?;
+    if let Some(ops) = &ops_handle {
+        ops.publish_startup_capabilities(&advertised_capabilities);
+    }
     describe_request_metrics();
     let upstream_observation =
         spawn_upstream_observation_probe(&explorer_config, &grpc_adapter, runtime.stopping())?;
@@ -417,7 +442,7 @@ fn publish_served_epoch(
 fn supervised_tasks(
     operations: Option<OpsEndpointHandle>,
     upstream_observation: Option<JoinHandle<()>>,
-    secondary_refresh: Option<JoinHandle<()>>,
+    secondary_refresh: Option<JoinHandle<Result<(), zinder_store::StoreAdmissionError>>>,
     wallet_upgrade_hold: Option<JoinHandle<()>>,
 ) -> SupervisedTasks {
     let mut tasks = SupervisedTasks::new().with_operations_endpoint(operations);
@@ -425,7 +450,7 @@ fn supervised_tasks(
         tasks = tasks.with("upstream-observation probe", handle);
     }
     if let Some(handle) = secondary_refresh {
-        tasks = tasks.with("secondary catch-up", handle);
+        tasks = tasks.with_fallible("secondary catch-up", handle);
     }
     if let Some(handle) = wallet_upgrade_hold {
         tasks = tasks.with("wallet upgrade-hold follower", handle);
@@ -723,7 +748,7 @@ mod tests {
         wait_for(&readiness, |readiness| degraded_views(readiness).is_none()).await;
         let recovered = degraded_views(&readiness);
         cancel.cancel();
-        handle.await?;
+        assert!(handle.await?.is_ok());
         workers.join();
 
         assert!(
@@ -735,6 +760,54 @@ mod tests {
             && dependency.cause == ReadinessCause::RebuildRequired));
         assert_eq!(recovered, None);
         assert!(readiness.report().is_ready);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canonical_catch_up_retries_a_journal_and_exits_on_an_incompatible_header()
+    -> eyre::Result<()> {
+        use zinder_store::{CanonicalStoreError, StoreAdmissionError};
+        let (readiness, composed) = explorer_readiness();
+        let migrating = Arc::new(AtomicBool::new(true));
+        let (handle, workers) = spawn_secondary_catchup_task(
+            Some({
+                let migrating = Arc::clone(&migrating);
+                move || {
+                    let refusal = if migrating.load(Ordering::SeqCst) {
+                        StoreAdmissionError::MigrationInProgress
+                    } else {
+                        StoreAdmissionError::RebuildRequired
+                    };
+                    Err(MaterializedViewStoreError::CanonicalSecondary {
+                        operation: "catch up canonical secondary",
+                        source: CanonicalStoreError::Header(refusal),
+                    })
+                }
+            }),
+            ViewRefresh {
+                catch_up: || None,
+                attached: || false,
+            },
+            composed,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+        );
+        wait_for(&readiness, |status| {
+            status.report().cause == ReadinessCause::MigrationInProgress
+        })
+        .await;
+        assert_eq!(
+            readiness.report().cause,
+            ReadinessCause::MigrationInProgress
+        );
+        assert!(!handle.is_finished());
+        migrating.store(false, Ordering::SeqCst);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), handle).await??,
+            Err(StoreAdmissionError::RebuildRequired)
+        );
+        assert_eq!(readiness.report().cause, ReadinessCause::RebuildRequired);
+        workers.join();
         Ok(())
     }
 
@@ -772,7 +845,7 @@ mod tests {
         failing.store(false, Ordering::SeqCst);
         wait_for(&readiness, |readiness| readiness.report().is_ready).await;
         cancel.cancel();
-        handle.await?;
+        assert!(handle.await?.is_ok());
         workers.join();
 
         assert!(!faulted.is_ready);
@@ -851,7 +924,7 @@ mod tests {
         );
         wait_for(&readiness, |readiness| degraded_views(readiness).is_some()).await;
         cancel.cancel();
-        handle.await?;
+        assert!(handle.await?.is_ok());
         workers.join();
 
         assert!(readiness.report().is_ready);
@@ -911,7 +984,7 @@ mod tests {
         release.store(true, Ordering::SeqCst);
         workers.join();
         assert!(
-            matches!(stopped, Ok(Ok(()))),
+            matches!(stopped, Ok(Ok(Ok(())))),
             "shutdown must not wait for the stalled view open"
         );
         Ok(())
@@ -955,7 +1028,7 @@ mod tests {
         wait_for(&readiness, |readiness| degraded_views(readiness).is_none()).await;
         let recovered = degraded_views(&readiness);
         cancel.cancel();
-        handle.await?;
+        assert!(handle.await?.is_ok());
         workers.join();
 
         assert!(
