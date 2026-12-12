@@ -825,7 +825,7 @@ where
             )));
         }
         // A captured view holds its epoch until the read below ends.
-        let (at_epoch_id, _captured) = match read.view {
+        let (at_epoch_id, captured) = match read.view {
             ChunkView::Captured(view) => (Some(view.id), Some(view)),
             ChunkView::Current => {
                 let view = match self.capture_ephemeral_view().await {
@@ -846,6 +846,7 @@ where
         let compact_block_range = self
             .compact_blocks_in_range_up_to(read.chunk, read.order, read.max_bytes, at_epoch_id)
             .await;
+        drop(captured);
         // The read stage ends when the query returns, so it leaves out the
         // conversion's wait for a blocking thread.
         let read_duration = Some(started_at.elapsed());
