@@ -27,6 +27,17 @@ pub enum StoreAdmissionError {
     MigrationInProgress,
 }
 
+impl StoreAdmissionError {
+    /// Whether a reader should remain unready and retry admission in this process.
+    #[must_use]
+    pub const fn is_retryable(self) -> bool {
+        match self {
+            Self::MigrationInProgress => true,
+            Self::MigrationRequired | Self::RebuildRequired | Self::StoreNewerThanBinary => false,
+        }
+    }
+}
+
 /// The immutable prefix of every storage layout. The `RocksDB` representation is
 /// the identity bytes followed by two big-endian u16s, independent of row codecs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,6 +118,18 @@ impl StoreHeader {
 #[cfg(test)]
 mod tests {
     use super::{StoreAdmissionError, StoreHeader};
+
+    #[test]
+    fn only_an_active_migration_can_clear_without_restarting_the_reader() {
+        for (refusal, retry) in [
+            (StoreAdmissionError::MigrationRequired, false),
+            (StoreAdmissionError::RebuildRequired, false),
+            (StoreAdmissionError::StoreNewerThanBinary, false),
+            (StoreAdmissionError::MigrationInProgress, true),
+        ] {
+            assert_eq!(refusal.is_retryable(), retry, "{refusal}");
+        }
+    }
 
     #[test]
     fn only_a_matching_identity_and_inclusive_compatibility_window_admit() {

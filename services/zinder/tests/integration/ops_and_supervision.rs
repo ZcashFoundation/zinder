@@ -244,24 +244,43 @@ async fn stop_supervisor(child: &mut std::process::Child) -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn readiness_and_healthcheck_report_a_pre_header_store() -> eyre::Result<()> {
+async fn readiness_waits_for_a_journal_then_exits_on_a_pre_header_store() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let ops_addr = allocate_free_port()?;
     let path = sandbox.path().join("canonical");
-    rust_rocksdb::DB::open_default(&path)?.put(b"store_control", b"canonical")?;
+    let db = rust_rocksdb::DB::open_default(&path)?;
+    db.put(b"store_control", b"canonical")?;
+    db.put(zinder_store::MIGRATION_JOURNAL_KEY, b"")?;
     let mut child = start_readers_only(sandbox.path(), &path, "light-wallet", ops_addr)?;
     let outcome = async {
         poll_until(&mut child, "store refusal", || async {
             matches!(http_get(ops_addr, "/readyz").await,
-                Ok((503, body)) if body.contains("REBUILD_REQUIRED"))
+                Ok((503, body)) if body.contains("MIGRATION_IN_PROGRESS"))
         })
         .await?;
         let check =
             clean_zinder_command(&["healthcheck", "--ready", "--addr", &ops_addr.to_string()])
                 .output()?;
         assert!(!check.status.success());
-        assert!(String::from_utf8(check.stderr)?.contains("REBUILD_REQUIRED"));
-        stop_supervisor(&mut child).await
+        assert!(String::from_utf8(check.stderr)?.contains("MIGRATION_IN_PROGRESS"));
+        db.delete(zinder_store::MIGRATION_JOURNAL_KEY)?;
+        drop(db);
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok::<_, std::io::Error>(status);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await??;
+        assert!(!status.success());
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            pipe.read_to_string(&mut stderr)?;
+        }
+        assert!(stderr.contains("REBUILD_REQUIRED"), "{stderr}");
+        Ok(())
     }
     .await;
     if outcome.is_err() {

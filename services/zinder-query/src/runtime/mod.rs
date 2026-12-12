@@ -4,7 +4,7 @@ pub mod config;
 mod grpc_healthcheck;
 mod listener;
 
-use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
@@ -238,6 +238,15 @@ async fn serve_query(
     let node_broadcast =
         build_node_broadcast(query_config.node.as_ref(), &query_config.node_fallbacks)?;
 
+    let mut ops_handle = spawn_ops_endpoint_for(
+        RuntimeService::Query,
+        query_config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(query_config.network),
+        readiness.clone(),
+        Arc::from([]),
+    )
+    .await?;
     let open_storage_phase = StartupPhase::OpenStorage.start();
     let pair_config = WalletServingPairConfig {
         canonical_primary_path: query_config.storage.path.clone(),
@@ -259,6 +268,7 @@ async fn serve_query(
         epoch_pin_retention: query_config.epoch_pin_retention,
     };
     let (pair_publisher, pair_slot) = tokio::select! {
+        error = zinder_runtime::OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
         outcome = WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
             pair_config,
             serving_readiness.clone(),
@@ -302,15 +312,9 @@ async fn serve_query(
     let native_endpoint_capabilities = query.native_endpoint_capabilities().clone();
     let advertised_capabilities = native_endpoint_capabilities.shared_identifiers();
     let start_api_phase = StartupPhase::StartApi.start();
-    let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Query,
-        query_config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(query_config.network),
-        readiness.clone(),
-        advertised_capabilities,
-    )
-    .await?;
+    if let Some(ops) = &ops_handle {
+        ops.publish_startup_capabilities(&advertised_capabilities);
+    }
     let cancel = runtime.stopping();
     let node_readiness_handle = query.spawn_node_readiness_probe(
         serving_readiness.clone(),

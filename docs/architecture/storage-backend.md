@@ -619,8 +619,12 @@ Opening that store leaves its header at schema 2.
 | `STORE_NEWER_THAN_BINARY` | Use a binary that meets the compatibility floor. |
 | `MIGRATION_REQUIRED` | Migrate the older canonical store before starting the newer binary. |
 
-A refused open leaves the store unchanged. The supervisor reports the reason
-on `/readyz` and through `zinder healthcheck --ready`. The
+A refused open leaves the store unchanged. When a required store has a
+migration journal, the supervisor and readers keep the operational endpoint
+up and retry admission. Both `/readyz` and `zinder healthcheck --ready`
+report `MIGRATION_IN_PROGRESS` until the journal clears. Any other header
+refusal at startup or refresh stops the process with a nonzero exit status
+and the stable reason. The
 [error vocabulary](../reference/error-vocabulary.md#failed_precondition)
 lists the corresponding client errors.
 
@@ -734,9 +738,9 @@ ranges strictly below the newest cached segment plan from that catalog.
 
 Each PostgreSQL refresh admits the header in the same transaction before
 reading the segment catalog, writer fence, or readiness and generation fields.
-During a migration, Explorer withdraws its snapshot and keeps reporting
-`MIGRATION_IN_PROGRESS` on `/readyz`. Reads can resume after the journal
-clears and a refresh admits the store again.
+During a migration, Explorer withdraws its snapshot, and both Explorer and
+lightwalletd report `MIGRATION_IN_PROGRESS` on `/readyz`. Reads can resume
+after the journal clears and a refresh admits the store again.
 
 An incompatible header permanently revokes the reader and all its snapshots.
 A confirmed ready replacement generation or cursor key rotation also revokes

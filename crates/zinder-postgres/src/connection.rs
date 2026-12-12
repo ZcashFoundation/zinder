@@ -630,7 +630,7 @@ impl PostgresClientPool {
                 .admission_refusal
                 .set(ReaderRefusal::Admission(reason.clone()));
         } else if let PostgresStoreError::Header(refusal) = error {
-            if *refusal == StoreAdmissionError::MigrationInProgress {
+            if refusal.is_retryable() {
                 self.inner
                     .migration_in_progress
                     .store(true, Ordering::Release);

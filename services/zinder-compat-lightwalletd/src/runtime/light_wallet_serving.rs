@@ -126,6 +126,18 @@ impl LightWalletServingReadiness {
         self.inputs.canonical_admission().publish_admission(storage);
     }
 
+    pub(crate) fn report_header_refusal(
+        &self,
+        refusal: zinder_store::StoreAdmissionError,
+    ) -> Result<(), zinder_store::StoreAdmissionError> {
+        self.publish_storage(ReadinessState::not_ready(refusal.into()));
+        if refusal.is_retryable() {
+            Ok(())
+        } else {
+            Err(refusal)
+        }
+    }
+
     fn begin_refresh(&self, attestation: &mut WriterAttestation, reader: &RocksDbCanonicalReader) {
         self.inputs.begin_canonical_refresh(
             attestation,
@@ -226,6 +238,32 @@ impl LightWalletPublisher {
         writer_status_endpoint: &str,
         bearer_token: Option<&BearerToken>,
     ) -> Result<(Self, CanonicalReaderSlot), LightWalletServingError> {
+        loop {
+            match Self::open(
+                config.clone(),
+                readiness.clone(),
+                writer_status_endpoint,
+                bearer_token,
+            )
+            .await
+            {
+                Err(LightWalletServingError::Storage(CanonicalStoreError::Header(refusal))) => {
+                    readiness
+                        .report_header_refusal(refusal)
+                        .map_err(CanonicalStoreError::Header)?;
+                    tokio::time::sleep(config.catchup_interval).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    async fn open(
+        config: LightWalletServingConfig,
+        readiness: LightWalletServingReadiness,
+        writer_status_endpoint: &str,
+        bearer_token: Option<&BearerToken>,
+    ) -> Result<(Self, CanonicalReaderSlot), LightWalletServingError> {
         let mut writer_status =
             CanonicalWriterStatusClient::connect(writer_status_endpoint, bearer_token)
                 .await
@@ -316,12 +354,16 @@ impl LightWalletPublisher {
                 }
                 let deadline = self.writer_attestation.stale_deadline();
                 let admission = self.readiness.inputs.canonical_admission().clone();
-                refresh_within_stale_deadline(
+                if let Err(error) = refresh_within_stale_deadline(
                     deadline,
                     &admission,
                     Box::pin(self.refresh_once(&cancel)),
                 )
-                .await;
+                .await
+                {
+                    tear_down_on_blocking_thread(self).await?;
+                    return Err(error);
+                }
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -337,13 +379,16 @@ impl LightWalletPublisher {
         clippy::too_many_lines,
         reason = "Replacement admission keeps writer attestation, generation leasing, and readiness transitions together."
     )]
-    async fn refresh_once(&mut self, shutdown: &CancellationToken) {
+    async fn refresh_once(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<(), LightWalletServingError> {
         let active = Arc::clone(&self.active);
         self.readiness
             .begin_refresh(&mut self.writer_attestation, &active);
         let status = tokio::select! {
             biased;
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => return Ok(()),
             status = self.writer_status.fetch() => status,
         };
         let status = match status {
@@ -358,7 +403,7 @@ impl LightWalletPublisher {
                         active.event_fence().visible_tip().height.value(),
                     );
                 }
-                return;
+                return Ok(());
             }
         };
         // A parked writer keeps attesting its frozen fence; the reader stays
@@ -368,7 +413,7 @@ impl LightWalletPublisher {
             Some(active.event_fence().visible_tip().height.value()),
         ) {
             self.readiness.publish_storage(refusal);
-            return;
+            return Ok(());
         }
         let behind = match classify_canonical_writer_fence(
             &status,
@@ -380,7 +425,7 @@ impl LightWalletPublisher {
                     ReadinessCause::SchemaMismatch,
                     active.event_fence().visible_tip().height.value(),
                 );
-                return;
+                return Ok(());
             }
             CanonicalFenceRelation::Matches => None,
             CanonicalFenceRelation::SecondaryBehind(behind) => Some(behind),
@@ -396,13 +441,13 @@ impl LightWalletPublisher {
             self.readiness.confirm_attestation();
             self.readiness
                 .publish_storage(ReadinessState::ready(visible_height));
-            return;
+            return Ok(());
         }
         if let Some(retry_at) = self.stored_set_retry_at {
             self.readiness
                 .publish_storage(ReadinessState::not_ready(ReadinessCause::SchemaMismatch));
             if Instant::now() < retry_at {
-                return;
+                return Ok(());
             }
         } else if let Some(behind) = behind.filter(|_| accepts_active_schedule) {
             if lag <= self.config.lag_threshold {
@@ -435,11 +480,11 @@ impl LightWalletPublisher {
                 Ok(Ok(secondary)) => secondary,
                 Ok(Err(reader)) => {
                     self.retired = Some(Arc::new(reader));
-                    return;
+                    return Ok(());
                 }
                 Err(retired) => {
                     self.retired = Some(retired);
-                    return;
+                    return Ok(());
                 }
             };
             if let Err(error) = tokio::task::spawn_blocking(move || drop(retired)).await {
@@ -467,15 +512,26 @@ impl LightWalletPublisher {
             shutdown,
         )
         .await;
+        if let Err(ConvergenceFailure::Storage(LightWalletServingError::Storage(
+            CanonicalStoreError::Header(refusal),
+        ))) = &converged
+        {
+            return self
+                .readiness
+                .report_header_refusal(*refusal)
+                .map_err(|error| {
+                    LightWalletServingError::Storage(CanonicalStoreError::Header(error))
+                });
+        }
         // A halt or store damage a status read during convergence reported
         // outlasts the failure that ended it.
         if let (Err(_), Some(halt)) = (&converged, self.writer_attestation.remembered_halt()) {
             self.readiness.publish_storage(halt);
-            return;
+            return Ok(());
         }
         let (candidate, attesting_status) = match converged {
             Ok(Some(converged)) => converged,
-            Ok(None) => return,
+            Ok(None) => return Ok(()),
             Err(ConvergenceFailure::WriterStatusTransport(_)) => {
                 let cause = self.writer_attestation.stale_allowance().map_or(
                     ReadinessCause::WriterStatusUnavailable,
@@ -485,7 +541,7 @@ impl LightWalletPublisher {
                     },
                 );
                 self.record_failure(cause, active.event_fence().visible_tip().height.value());
-                return;
+                return Ok(());
             }
             Err(ConvergenceFailure::WriterAhead) => {
                 let cause = self.writer_attestation.stale_allowance().map_or(
@@ -498,28 +554,21 @@ impl LightWalletPublisher {
                     },
                 );
                 self.record_failure(cause, active.event_fence().visible_tip().height.value());
-                return;
+                return Ok(());
             }
             Err(ConvergenceFailure::WriterFenceDiverged) => {
                 self.record_failure(
                     ReadinessCause::SchemaMismatch,
                     active.event_fence().visible_tip().height.value(),
                 );
-                return;
+                return Ok(());
             }
-            Err(ConvergenceFailure::Storage(error)) => {
-                let cause = match error {
-                    LightWalletServingError::Storage(CanonicalStoreError::Header(refusal)) => {
-                        refusal.into()
-                    }
-                    LightWalletServingError::Storage(_)
-                    | LightWalletServingError::Admission(_)
-                    | LightWalletServingError::WriterStatus(_)
-                    | LightWalletServingError::Runtime(_)
-                    | LightWalletServingError::Teardown(_) => ReadinessCause::StorageUnavailable,
-                };
-                self.record_failure(cause, active.event_fence().visible_tip().height.value());
-                return;
+            Err(ConvergenceFailure::Storage(_)) => {
+                self.record_failure(
+                    ReadinessCause::StorageUnavailable,
+                    active.event_fence().visible_tip().height.value(),
+                );
+                return Ok(());
             }
         };
         let stored_set = active.secondary().stored_set();
@@ -527,28 +576,29 @@ impl LightWalletPublisher {
         let admitted = admit_generation(candidate, Some(stored_set)).await;
         if shutdown.is_cancelled() {
             close_unpublished_generation(admitted.ok()).await;
-            return;
+            return Ok(());
         }
         let reader = match admitted {
             Ok(reader) => reader,
+            Err(LightWalletServingError::Storage(CanonicalStoreError::Header(refusal))) => {
+                self.readiness
+                    .report_header_refusal(refusal)
+                    .map_err(CanonicalStoreError::Header)?;
+                return Ok(());
+            }
             Err(error) => {
                 if stored_set_changed {
                     self.writer_attestation.withdraw_allowance();
                     self.stored_set_retry_at = Some(Instant::now() + STORED_SET_RETRY_DELAY);
                 }
-                let cause =
-                    if let LightWalletServingError::Storage(CanonicalStoreError::Header(refusal)) =
-                        &error
-                    {
-                        (*refusal).into()
-                    } else if matches!(error, LightWalletServingError::Storage(_)) {
-                        ReadinessCause::SchemaMismatch
-                    } else {
-                        ReadinessCause::StorageUnavailable
-                    };
+                let cause = if matches!(error, LightWalletServingError::Storage(_)) {
+                    ReadinessCause::SchemaMismatch
+                } else {
+                    ReadinessCause::StorageUnavailable
+                };
                 tracing::warn!(%error, "refusing light-wallet replacement generation");
                 self.record_failure(cause, active.event_fence().visible_tip().height.value());
-                return;
+                return Ok(());
             }
         };
         self.stored_set_retry_at = None;
@@ -573,6 +623,7 @@ impl LightWalletPublisher {
         self.readiness.publish_storage(
             refusal.unwrap_or_else(|| ReadinessState::ready(Some(visible_height))),
         );
+        Ok(())
     }
 
     /// Publishes shared cache usage, cumulative tickers, and once per throttle
