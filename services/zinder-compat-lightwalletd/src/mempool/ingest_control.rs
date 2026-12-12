@@ -536,7 +536,7 @@ async fn run_ingest_control_tip_change_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use tokio::net::TcpListener;
@@ -831,6 +831,23 @@ mod tests {
         Ok(())
     }
 
+    pub(crate) async fn announced_chain_event_wake()
+    -> Result<ChainEventWake, Box<dyn std::error::Error>> {
+        let control = IdleIngestControl::spawn().await?;
+        let channel = connect_zinder_grpc(&control.endpoint, None).await?;
+        let cancel = CancellationToken::new();
+        let (watcher, wake, task) = spawn_tip_change_feed_on(channel, cancel.clone());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            watcher.await_tip_change_after(ChainEpochId::new(0)),
+        )
+        .await??;
+        cancel.cancel();
+        task.await?;
+        control.shutdown().await;
+        Ok(wake)
+    }
+
     // Regression: the wake was built from the feed's receiver after the feed
     // task started, and building it marked every sequence received so far as
     // seen. A commit announced between the two was lost, so the publisher
@@ -838,28 +855,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sequence_received_before_the_publisher_starts_still_wakes_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let control = IdleIngestControl::spawn().await?;
-        let channel = connect_zinder_grpc(&control.endpoint, None).await?;
-        let cancel = CancellationToken::new();
-        let (watcher, mut chain_event_wake, feed) =
-            spawn_tip_change_feed_on(channel, cancel.clone());
-
-        // The feed receives the control's one event before the publisher
-        // polls its wake.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            watcher.await_tip_change_after(ChainEpochId::new(0)),
-        )
-        .await??;
-        let woke = tokio::time::timeout(Duration::from_secs(5), chain_event_wake.announced()).await;
-
-        cancel.cancel();
-        let _ = feed.await;
-        control.shutdown().await;
-        assert!(
-            woke.is_ok(),
-            "the publisher missed a sequence its feed received"
-        );
+        let mut wake = announced_chain_event_wake().await?;
+        tokio::time::timeout(Duration::from_secs(5), wake.announced()).await?;
         Ok(())
     }
 
