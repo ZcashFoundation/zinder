@@ -26,6 +26,10 @@ SELECT EXISTS (
        )
        OR EXISTS (SELECT FROM relations c WHERE pg_has_role(r.oid, c.relowner, 'MEMBER'))
 ) AS can_administer, EXISTS (
+    SELECT FROM runtime_roles r CROSS JOIN pg_roles elevated
+    WHERE elevated.rolname IN ('pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
+      AND pg_has_role(r.oid, elevated.oid, 'USAGE')
+) AS can_access_host, EXISTS (
     SELECT FROM runtime_roles r CROSS JOIN relations c
     WHERE CASE
         WHEN c.relkind = 'S' THEN has_sequence_privilege(r.oid, c.oid, 'SELECT,USAGE,UPDATE')

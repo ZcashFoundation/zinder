@@ -421,6 +421,11 @@ pub async fn check_runtime_role(
             "runtime role can create objects or assume ownership rights. Remove CREATE, TEMP, role administration, and membership in database, schema, or relation owner roles",
         ));
     }
+    if privileges.get::<_, bool>("can_access_host") {
+        return Err(PostgresStoreError::admission(
+            "runtime role can access server files or execute programs on the PostgreSQL host. Remove server file and program role memberships",
+        ));
+    }
     if privileges.get::<_, bool>("excess_data_privileges") {
         return Err(PostgresStoreError::admission(
             "runtime role exceeds the permitted PostgreSQL data grants. Check the runtime URL and restore the migration grants",
