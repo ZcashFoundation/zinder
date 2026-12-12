@@ -15,13 +15,15 @@ use crate::{
     ChainEventBlockJoin, MaterializedViewDispatch, MaterializedViewRead,
     bundled_materialized_view_consumer_definitions,
 };
-use rust_rocksdb::WriteBatch;
+use prost::Message as _;
+use rust_rocksdb::{IteratorMode, WriteBatch};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use zinder_core::BlockId;
-use zinder_store::{MIGRATION_JOURNAL_KEY, StoreAdmissionError, StoreHeader};
+use zinder_core::{BlockHeight, BlockId, wire::decode_rpc_block_hash_hex};
+use zinder_proto::v1::explorer::RecentTransactionEntry;
+use zinder_store::{CanonicalEventCursor, MIGRATION_JOURNAL_KEY, StoreAdmissionError, StoreHeader};
 
 const REPAIR_V1: &[u8] = b"explorer_view_repair\x01";
 pub(super) const REPAIR_TRANSITION: &[u8] = b"\x00\x0arepair_transition";
@@ -64,7 +66,7 @@ pub(super) fn journal_header(journal: &[u8]) -> Option<StoreHeader> {
 }
 
 impl MaterializedViewStore {
-    /// Resets only missing or incompatible bundled views under the primary lock.
+    /// Resets missing, incompatible, or out-of-sync bundled views under the primary lock.
     /// Unknown identities and incompatible container headers remain refusals.
     pub fn repair_explorer_views(
         path: impl AsRef<Path>,
@@ -85,7 +87,7 @@ impl MaterializedViewStore {
             schema_version,
             ..VIEWS_HEADER
         });
-        let changed = self
+        let mut changed = self
             .consumers
             .iter()
             .filter(|schema| {
@@ -102,7 +104,7 @@ impl MaterializedViewStore {
         let mempool = self.column_family(MaterializedViewStoreTable::MempoolEventCursor)?;
         let mut batch = WriteBatch::default();
         if self.replay_head()?.is_none()
-            && let Some(head) = self.matching_head(&changed)?
+            && let Some(head) = self.recover_shared_head(&mut changed)?
         {
             batch.put_cf(&metadata, SHARED_HEAD, encode_head(head.height, head.hash));
         }
@@ -140,28 +142,102 @@ impl MaterializedViewStore {
         self.validate_consumer_schemas()
     }
 
-    // A partial manifest can predate the shared checkpoint. Only surviving
-    // block consumers can attest the position that shared replay must resume.
-    fn matching_head(
+    // The SDK's chunk writes can advance a subset of consumers without a
+    // shared page checkpoint. Never replay an earlier event over later rows.
+    fn recover_shared_head(
         &self,
-        changed: &[MaterializedViewConsumerSchema],
+        changed: &mut Vec<MaterializedViewConsumerSchema>,
     ) -> Result<Option<BlockId>, MaterializedViewStoreError> {
-        let mut head = None;
+        let mut positions = Vec::new();
         for schema in self.consumers {
             if changed.contains(schema) || !follows_blocks(schema.name) {
                 continue;
             }
-            if let Some(state) = self.consumer_state(schema.name)? {
-                let tip = BlockId::new(state.tip_height, state.tip_hash);
+            let sequence = self
+                .get_chain_event_cursor(schema.name)?
+                .as_deref()
+                .map(CanonicalEventCursor::from_persisted)
+                .transpose()
+                .map_err(|_| materialized_view_state_decode_error("invalid surviving view cursor"))?
+                .map(CanonicalEventCursor::event_sequence);
+            positions.push((*schema, sequence));
+        }
+        let Some(earliest) = positions.iter().map(|(_, sequence)| *sequence).min() else {
+            return Ok(None);
+        };
+        let mut head = None;
+        for &(schema, sequence) in &positions {
+            if sequence != earliest {
+                continue;
+            }
+            if let Some(tip) = self.consumer_tip(schema.name)? {
                 if head.is_some_and(|previous| previous != tip) {
-                    return Err(materialized_view_state_decode_error(
-                        "surviving block views disagree on the replay head",
-                    ));
+                    changed.extend(positions.iter().map(|(schema, _)| *schema));
+                    return Ok(None);
                 }
                 head = Some(tip);
             }
         }
+        // A fresh view has neither a cursor nor a tip. An advanced cursor
+        // without any corresponding tip cannot attest a replay position.
+        let cursor_without_tip = matches!((earliest, head), (Some(_), None));
+        for (schema, sequence) in positions {
+            if sequence != earliest || cursor_without_tip {
+                changed.push(schema);
+            }
+        }
         Ok(head)
+    }
+
+    fn consumer_tip(
+        &self,
+        name: MaterializedViewConsumerName,
+    ) -> Result<Option<BlockId>, MaterializedViewStoreError> {
+        if let Some(state) = self.consumer_state(name)? {
+            return Ok(Some(BlockId::new(state.tip_height, state.tip_hash)));
+        }
+        // Summaries sort oldest first. Recent transactions sort newest first,
+        // with the coinbase at position zero of every materialized block.
+        let invalid = || materialized_view_state_decode_error("invalid block view tip row");
+        let (height, hash) = match name {
+            crate::BLOCK_SUMMARY_CONSUMER_NAME => {
+                let Some((key, bytes)) =
+                    self.last_consumer_entry(crate::BLOCK_SUMMARY_COLUMN_FAMILY)?
+                else {
+                    return Ok(None);
+                };
+                let summary = crate::decode_stored_record(&bytes)
+                    .map_err(|_| invalid())?
+                    .summary
+                    .ok_or_else(invalid)?;
+                let height = BlockHeight::new(summary.block_height);
+                if key != crate::BlockSummaryConsumer::key_for_height(height) {
+                    return Err(invalid());
+                }
+                (height, summary.block_hash)
+            }
+            crate::RECENT_TRANSACTIONS_CONSUMER_NAME => {
+                let (_settled, reader) = self.reader()?;
+                let Some((key, bytes)) = reader.consumer_edge_entry(
+                    crate::RECENT_TRANSACTIONS_COLUMN_FAMILY,
+                    IteratorMode::Start,
+                    "first_entry",
+                )?
+                else {
+                    return Ok(None);
+                };
+                let entry =
+                    RecentTransactionEntry::decode(bytes.as_slice()).map_err(|_| invalid())?;
+                let height = BlockHeight::new(entry.block_height);
+                if key != crate::RecentTransactionsConsumer::key_for_row(height, 0) {
+                    return Err(invalid());
+                }
+                (height, entry.block_hash)
+            }
+            _ => return Ok(None),
+        };
+        let hash = decode_rpc_block_hash_hex(&hash).map_err(|_| invalid())?;
+        Ok(Some(BlockId::new(height, hash)))
     }
 
     /// Resets a displaced repair page without touching shared replay or its readers.

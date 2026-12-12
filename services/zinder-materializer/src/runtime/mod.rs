@@ -745,10 +745,13 @@ mod tests {
     #[test]
     fn a_single_mismatched_entry_in_a_complete_manifest_is_replaced()
     -> Result<(), Box<dyn std::error::Error>> {
+        use prost::Message as _;
+        use zinder_core::{BlockHash, BlockHeight, BlockId, wire::encode_rpc_block_hash_hex};
         use zinder_materialized_views::{
-            MaterializedViewConsumerSchema, MaterializedViewRead, MaterializedViewStore,
-            MaterializedViewStoreOptions,
+            BLOCK_SUMMARY_COLUMN_FAMILY, BlockSummaryConsumer, MaterializedViewConsumerSchema,
+            MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreOptions,
         };
+        use zinder_proto::v1::explorer::{BlockSummary, BlockSummaryRecord};
         const BUNDLED: &[MaterializedViewConsumerSchema] =
             MaterializedViewStore::bundled_consumers();
         const OLD: [MaterializedViewConsumerSchema; BUNDLED.len()] = {
@@ -774,16 +777,27 @@ mod tests {
             },
         )?;
         let stale = OLD[0].column_families[0];
-        let current = OLD[1].column_families[0];
+        let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([7; 32]));
+        let key = BlockSummaryConsumer::key_for_height(tip.height);
+        let row = BlockSummaryRecord {
+            summary: Some(BlockSummary {
+                block_height: tip.height.value(),
+                block_hash: encode_rpc_block_hash_hex(tip.hash),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
         old.put_consumer(stale, b"old", b"data")?;
-        old.put_consumer(current, b"kept", b"data")?;
+        old.put_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &key, &row)?;
         drop(old);
         let (writer, rebuild) = super::prepare_view_store(temporary.path(), budget, policy)?;
         assert!(rebuild.is_none());
         assert_eq!(writer.get_consumer(stale, b"old")?, None);
+        assert_eq!(writer.replay_head()?, Some(tip));
         assert_eq!(
-            writer.get_consumer(current, b"kept")?.as_deref(),
-            Some(b"data".as_slice())
+            writer.get_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &key)?,
+            Some(row)
         );
         Ok(())
     }
