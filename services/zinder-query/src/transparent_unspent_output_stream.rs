@@ -1112,6 +1112,7 @@ mod tests {
                         addresses,
                         start_height: 2,
                         at_epoch_id: Some(self.pair.chain_epoch().id.value()),
+                        at_visible_tip: None,
                     },
                 ))
                 .await?;

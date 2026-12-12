@@ -140,6 +140,13 @@ completes a shielded subtree, ingest also compares the derived root with the
 node's. A contradiction stops the writer with `SourceCheckpointMismatch` or
 `SourceSubtreeRootMismatch`, and nothing is committed for that block.
 
+A committed tip reaches wallets along independent paths: the chain-event
+stream, the wallet projector, and the readers that publish it.
+[`zinder_chain_tip_visibility_delay_seconds`](../reference/metrics.md#chain-tip-visibility)
+times each stage, from the node tip poll that found the block to a reader
+serving it, so a slow tip can be traced to the stage that held it. Only the
+RocksDB storage engine records these stages today.
+
 Ingest is ready when the store is within `ingest.follow.lag_threshold_blocks`
 (1 by default) of the node's tip and the mempool owner, when it runs, has
 loaded its snapshot. See [Readiness](../reference/readiness.md).
@@ -414,9 +421,10 @@ existing store preserves its checkpoint rows.
 ### Tree-state verification
 
 A stored tree-state read serves its row after checking only the row's
-framing, so a row rests on the checks made when it was written and on
-RocksDB block checksums. A second background pass checks every settled row
-again, as a writer checks a row it stores:
+framing, so a row rests on the checks made when it was written and on the
+storage engine's own checksums. A second background pass checks every settled
+row again, as a writer checks a row it stores, on RocksDB and PostgreSQL
+alike:
 
 - Each frontier parses with the official Zcash codec and is its canonical
   encoding.
@@ -538,6 +546,38 @@ confirmed at the row the cycle finds damaged. A missing file only starts a
 new cycle. With the pass disabled, recorded damage, and damage behind an
 unreadable file, stays reported. Rebuild the canonical store, as
 [Recovery](service-operations.md#recovery) describes.
+
+#### On PostgreSQL
+
+The same pass runs against a PostgreSQL canonical store, with the same checks,
+cycles, rate, damage order, and recheck rules. It differs in how it reads and
+where it records:
+
+- It reads through one database connection of its own, one bounded range
+  query per step, joined to the stored block header of each row. It decodes
+  the header bytes as readers do, and each row must also name the decoded
+  block hash.
+- Every read and record write runs under the pool's statement timeout and a
+  client deadline just past it, so a connection that stops answering fails
+  the call, which the pass retries. Shutdown abandons a call in flight.
+- A step that PostgreSQL refuses with a data-corruption error, SQLSTATE
+  `XX001` or `XX002`, is damage at the step's first height.
+- It records its progress and damage in the `tree_state_verification` table
+  of the store's schema instead of a file. Each write is fenced by the
+  writer's lease and renews it, so a writer that lost its lease cannot record
+  or clear damage. A canonical rebuild empties the table.
+- PostgreSQL has no `WriterStatus`. The lightwalletd compatibility shim and
+  the Explorer read the record together with the writer fence on every
+  refresh, and refuse traffic with `canonical_store_damaged` while it names
+  damage, without the staleness allowance. A record they cannot decode is
+  damage at an unknown height. Every record write raises the record's
+  revision. A reader keeps the newest revision it has read, and only a
+  strictly newer record clears damage it has seen. It also refuses while the
+  endpoint it is reading names damage, or holds a record older than the one
+  that cleared damage the reader saw, because an endpoint that has not
+  replayed a repair, such as a lagging standby, still serves the damaged row.
+  A record PostgreSQL refuses to read as corrupt is damage at an unknown
+  height.
 
 The pass checks each row on its own and does not replay blocks. It cannot see
 two kinds of damage:

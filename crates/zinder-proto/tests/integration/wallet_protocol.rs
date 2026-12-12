@@ -1055,6 +1055,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
             start_height,
             end_height,
             at_epoch_id: Some(7),
+            at_visible_tip: None,
             pool_types: vec![wallet::CompactPool::Orchard as i32],
         };
         assert_eq!(round_trip(&request)?, request);
@@ -1284,6 +1285,7 @@ fn transparent_address_unspent_outputs_request_round_trips_at_epoch_id() -> eyre
         }),
         start_height: 7,
         at_epoch_id: Some(42),
+        at_visible_tip: None,
     };
     assert_eq!(round_trip(&pinned)?.at_epoch_id, Some(42));
 
@@ -1649,6 +1651,7 @@ fn transaction_id_wire_field_carries_rpc_form_hex() -> eyre::Result<()> {
     let request = wallet::TransactionRequest {
         transaction_id: encode_rpc_transaction_id_hex(internal_txid),
         at_epoch_id: None,
+        at_visible_tip: None,
     };
     let decoded_request = round_trip(&request)?;
     assert_eq!(decoded_request.transaction_id, canonical_rpc_form);
@@ -1775,6 +1778,7 @@ fn transparent_outpoint_spend_status_request_round_trips_outpoints_and_pin() -> 
     let request = wallet::TransparentOutpointSpendStatusRequest {
         outpoints: outpoints.iter().map(outpoint_message).collect(),
         at_epoch_id: Some(42),
+        at_visible_tip: None,
     };
 
     let decoded = round_trip(&request)?;
@@ -2564,6 +2568,40 @@ fn served_tip_mismatch_refusal_is_unavailable_and_retryable() -> eyre::Result<()
     Ok(())
 }
 
+#[cfg(feature = "grpc")]
+#[test]
+fn served_view_changed_refusal_is_unavailable_and_retryable_without_backoff() -> eyre::Result<()> {
+    use tonic_types::StatusExt as _;
+
+    let reason = ops::ErrorReason::ServedViewChanged;
+    assert_eq!(reason.as_str_name(), "SERVED_VIEW_CHANGED");
+    assert_eq!(
+        ops::ErrorReason::from_str_name("SERVED_VIEW_CHANGED"),
+        Some(reason)
+    );
+    assert_eq!(ops::ErrorReason::try_from(62)?, reason);
+    let policy = zinder_proto::reason_policy(reason);
+    assert_eq!(policy.code, tonic::Code::Unavailable);
+    assert_eq!(policy.retry, zinder_proto::RetryDisposition::Retryable);
+
+    let status = zinder_proto::status_for_reason(
+        reason,
+        "the served chain view changed during node verification; the transaction was not sent",
+    );
+    let received = tonic::Status::with_details(
+        status.code(),
+        status.message().to_owned(),
+        status.details().to_vec().into(),
+    );
+    assert_eq!(received.code(), tonic::Code::Unavailable);
+    let error_info = received
+        .get_details_error_info()
+        .ok_or_else(|| eyre!("the status carries no google.rpc.ErrorInfo"))?;
+    assert_eq!(error_info.domain, zinder_proto::ZINDER_ERROR_DOMAIN);
+    assert_eq!(error_info.reason, "SERVED_VIEW_CHANGED");
+    Ok(())
+}
+
 #[test]
 fn transaction_lookup_reasons_round_trip_by_name_and_scalar() -> eyre::Result<()> {
     for (reason, name, scalar) in [
@@ -2593,13 +2631,14 @@ fn transaction_lookup_reasons_round_trip_by_name_and_scalar() -> eyre::Result<()
 #[cfg(feature = "grpc")]
 #[test]
 fn transaction_absence_survives_status_detail_bytes() -> eyre::Result<()> {
-    use zinder_core::{BlockHeight, ChainEpochId};
+    use zinder_core::ChainEpochId;
     use zinder_proto::wire::TransactionAbsence;
 
     let absence = TransactionAbsence {
         chain_epoch_id: ChainEpochId::new(7),
         first_covered_height: BlockHeight::new(1),
         visible_tip_height: BlockHeight::new(42),
+        visible_tip_hash: BlockHash::from_bytes([0x42; 32]),
         covers_mempool: false,
     };
     let status = absence.into_status("transaction not found");
@@ -2617,6 +2656,41 @@ fn transaction_absence_survives_status_detail_bytes() -> eyre::Result<()> {
 }
 
 #[test]
+fn visible_tip_pins_round_trip_through_prost() -> eyre::Result<()> {
+    use zinder_core::ChainEpochPin;
+    use zinder_proto::wire::{chain_epoch_pin_from_message, chain_epoch_pin_message};
+
+    let pin = ChainEpochPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x42; 32]));
+    let request = wallet::TransparentOutpointSpendStatusRequest {
+        outpoints: Vec::new(),
+        at_epoch_id: None,
+        at_visible_tip: Some(chain_epoch_pin_message(pin)),
+    };
+    let decoded = round_trip(&request)?;
+    assert_eq!(decoded, request);
+    let visible_tip = decoded
+        .at_visible_tip
+        .ok_or_else(|| eyre!("at_visible_tip missing"))?;
+    assert_eq!(chain_epoch_pin_from_message(&visible_tip)?, pin);
+
+    let request = wallet::SubtreeRootsRequest {
+        shielded_protocol: wallet::ShieldedProtocol::Orchard as i32,
+        start_index: 3,
+        max_entries: 8,
+        at_epoch_id: Some(7),
+        at_visible_tip: Some(chain_epoch_pin_message(pin)),
+    };
+    assert_eq!(round_trip(&request)?, request);
+
+    let malformed = wallet::BlockTip {
+        height: 42,
+        hash: "not hex".to_owned(),
+    };
+    assert!(chain_epoch_pin_from_message(&malformed).is_err());
+    Ok(())
+}
+
+#[test]
 fn compact_scan_and_transparent_batches_round_trip_through_prost() -> eyre::Result<()> {
     let pools = [
         zinder_core::CompactPool::Sapling,
@@ -2628,6 +2702,7 @@ fn compact_scan_and_transparent_batches_round_trip_through_prost() -> eyre::Resu
         start_height: 42,
         end_height: 40,
         at_epoch_id: Some(7),
+        at_visible_tip: None,
         pool_types: pools.clone(),
     };
     assert_eq!(round_trip(&request)?, request);
@@ -2635,6 +2710,7 @@ fn compact_scan_and_transparent_batches_round_trip_through_prost() -> eyre::Resu
         start_height: 42,
         end_height: 40,
         at_epoch_id: Some(7),
+        at_visible_tip: None,
         pool_types: pools,
     };
     assert_eq!(round_trip(&request)?, request);
@@ -2674,11 +2750,13 @@ fn compact_scan_and_transparent_batches_round_trip_through_prost() -> eyre::Resu
     let request = wallet::TransparentAddressBalancesRequest {
         addresses: addresses.clone(),
         at_epoch_id: Some(7),
+        at_visible_tip: None,
     };
     assert_eq!(round_trip(&request)?, request);
     let request = wallet::TransparentAddressesUnspentOutputsRequest {
         addresses,
         at_epoch_id: Some(7),
+        at_visible_tip: None,
         start_height: 40,
     };
     assert_eq!(round_trip(&request)?, request);

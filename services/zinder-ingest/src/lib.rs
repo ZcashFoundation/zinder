@@ -73,7 +73,8 @@ pub use writer::construction::{
 };
 pub use writer::control::{
     CANONICAL_CONTROL_COMMAND_CAPACITY, CanonicalCheckpointStagingRoot, CanonicalControlCommand,
-    CanonicalControlGrpcAdapter, CanonicalControlHandle, canonical_control_channel,
+    CanonicalControlGrpcAdapter, CanonicalControlHandle, CanonicalProbeReply,
+    canonical_control_channel,
 };
 pub use writer::follow::{
     CanonicalFollowConfig, CanonicalFollowError, CanonicalFollower, CanonicalReorgWindowExceeded,

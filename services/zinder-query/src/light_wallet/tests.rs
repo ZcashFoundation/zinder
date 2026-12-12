@@ -9,8 +9,14 @@ use zinder_testkit::{
     ChainFixture, LogCapture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
 };
 
-use super::{LightWalletNodeQuery, TreeStateReplayLimit};
-use crate::{CanonicalReader as _, IntoArcServedReader as _, QueryError, RocksDbCanonicalReader};
+use super::{
+    LightWalletNodeQuery, TreeStateReplayLimit, canonical_latest_tree_state_checkpoint,
+    tree_state_response,
+};
+use crate::{
+    CanonicalReader as _, IntoArcServedReader as _, QueryError, RocksDbCanonicalReader,
+    ServedTreeStateHex,
+};
 
 fn reader(
     chain: &ChainFixture,
@@ -120,6 +126,68 @@ async fn a_cached_reader_recaptures_once_and_rejects_a_replacement_fork() -> Res
 }
 
 #[tokio::test]
+async fn latest_tree_state_reads_storage_once_per_reader_generation() -> Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+    let tip = BlockHeight::new(4);
+    let (_old_store, original) = reader(&chain)?;
+    let (_new_store, replacement) = reader(&chain.fork_at(tip)?.extend_blocks(1))?;
+    let slot = Arc::new(ArcSwap::from(Arc::clone(&original)));
+    let query = query(&slot)?;
+
+    let first = query.tree_state(Arc::clone(&original), None).await?;
+    let first_hex = query.tree_state_hex(Arc::clone(&original), None).await?;
+    assert_eq!(query.tree_state(Arc::clone(&original), None).await?, first);
+    assert_eq!(
+        query.tree_state_hex(Arc::clone(&original), None).await?,
+        first_hex
+    );
+    assert_eq!(first.height, tip);
+    assert_eq!(
+        original.storage_reads_for_test(),
+        1,
+        "one reader generation reads its latest checkpoint once"
+    );
+
+    slot.store(Arc::clone(&replacement));
+    let forked_hex = query.tree_state_hex(Arc::clone(&replacement), None).await?;
+    let forked = query.tree_state(Arc::clone(&replacement), None).await?;
+    assert_eq!(replacement.storage_reads_for_test(), 1);
+    assert_eq!(forked_hex, ServedTreeStateHex::from_tree_state(&forked));
+    assert_eq!(forked.height, tip);
+    assert_ne!(forked.block_hash, first.block_hash);
+
+    assert_eq!(
+        query.tree_state_hex(Arc::clone(&original), None).await?,
+        first_hex,
+        "a request holding the replaced generation answers for its captured epoch"
+    );
+    assert_eq!(original.storage_reads_for_test(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_latest_tree_state_matches_the_uncached_computation() -> Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+    let (_store, reader) = reader(&chain)?;
+    let epoch = reader.chain_epoch();
+    let uncached = tree_state_response(
+        epoch,
+        canonical_latest_tree_state_checkpoint(reader.as_ref(), epoch.visible_tip_height).await?,
+    );
+    let slot = Arc::new(ArcSwap::from(Arc::clone(&reader)));
+    let query = query(&slot)?;
+
+    for _ in 0..2 {
+        assert_eq!(
+            query.tree_state_hex(Arc::clone(&reader), None).await?,
+            ServedTreeStateHex::from_tree_state(&uncached)
+        );
+        assert_eq!(query.tree_state(Arc::clone(&reader), None).await?, uncached);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> Result<()> {
     use zinder_core::UnixTimestampMillis;
@@ -170,6 +238,19 @@ async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> 
             .replays
             .cached_for_generation_addr(settled_height, tip_height, captured.generation_addr(),)
             .is_some()
+    );
+
+    let uncached = tree_state_response(
+        epoch,
+        canonical_latest_tree_state_checkpoint(captured.as_ref(), tip_height).await?,
+    );
+    assert_eq!(
+        query.tree_state_hex(Arc::clone(&captured), None).await?,
+        ServedTreeStateHex::from_tree_state(&uncached)
+    );
+    assert_eq!(
+        query.tree_state(Arc::clone(&captured), None).await?,
+        uncached
     );
 
     let fork = chain.fork_at(tip_height)?.extend_blocks(1);
@@ -562,10 +643,282 @@ async fn a_node_only_upgrade_above_the_served_tip_keeps_reads_and_refuses_new_tr
     query.verified_node(&reads).await?;
     let refused = query.verified_node(&new_transactions).await.map(|_| ());
     assert!(schedule_mismatch(&refused), "{refused:?}");
-    let refused = query.verified_current_node().await.map(|_| ());
+    let refused =
+        query
+            .verified_current_node()
+            .await
+            .map(|_| ())
+            .map_err(|refusal| match refusal {
+                super::CurrentVerificationError::Node(error) => error,
+                changing @ super::CurrentVerificationError::ServedViewChanging { .. } => {
+                    zinder_source::SourceError::NodeUnavailable {
+                        reason: changing.to_string(),
+                    }
+                }
+            });
     assert!(schedule_mismatch(&refused), "{refused:?}");
     // The refused checks keep the node's table, so reads still pass.
     query.schedule_verified_node(&reads).await?;
     assert!(query.upstream_node_identity().is_none());
+    Ok(())
+}
+
+/// Readers that a node double publishes, one before it answers each
+/// `getblockhash` call, so the served view changes during verification.
+type Publications =
+    Arc<parking_lot::Mutex<std::collections::VecDeque<Arc<RocksDbCanonicalReader>>>>;
+
+/// A light-wallet query whose served reader the node double moves.
+struct MovingView {
+    node: zinder_testkit::JsonRpcTestServer,
+    query: LightWalletNodeQuery,
+    publications: Publications,
+    /// Keeps every reader's store open.
+    _stores: Vec<WalletServingStoreFixture>,
+    readers: Vec<Arc<RocksDbCanonicalReader>>,
+}
+
+/// How the node double answers `getblockhash`.
+#[derive(Clone, Copy)]
+enum TipReply {
+    /// The hash `node_chain` holds at the height.
+    Chain,
+    /// The error a node that has not reached the height returns.
+    OutOfRange,
+}
+
+impl MovingView {
+    /// Serves the first of `chains`, with a node double whose best chain is
+    /// `node_chain`.
+    fn start(chains: &[ChainFixture], node_chain: &ChainFixture, tip: TipReply) -> Result<Self> {
+        use serde_json::json;
+        use zinder_testkit::{RpcReply, method};
+
+        let schedule = one_upgrade_per_height()?;
+        let mut stores = Vec::new();
+        let mut readers = Vec::new();
+        for chain in chains {
+            let mut store = WalletServingStoreFixture::from_chain(chain, &schedule)?;
+            readers.push(Arc::new(RocksDbCanonicalReader::new(
+                store.take_readers()?.0,
+            )?));
+            stores.push(store);
+        }
+        let first = readers.first().ok_or_else(|| eyre!("no served chain"))?;
+        let slot = Arc::new(ArcSwap::from(Arc::clone(first)));
+        let publications = Publications::default();
+        let hashes: std::collections::HashMap<u64, zinder_core::BlockHash> = node_chain
+            .blocks()
+            .iter()
+            .map(|block| (u64::from(block.height.value()), block.hash))
+            .collect();
+        let upgrades: serde_json::Map<String, serde_json::Value> = schedule
+            .activations()
+            .iter()
+            .map(|activation| {
+                (
+                    zinder_core::wire::encode_branch_id_hex(activation.branch_id),
+                    json!({"name": activation.name, "status": "active",
+                        "activationheight": activation.activation_height.value()}),
+                )
+            })
+            .collect();
+        let (published, served) = (Arc::clone(&publications), Arc::clone(&slot));
+        let node = zinder_testkit::JsonRpcTestServer::start([
+            method("rpc.discover").reply_with(|_| {
+                RpcReply::result(json!({"methods": [{"name": "sendrawtransaction"}]}))
+            }),
+            method("getblockchaininfo")
+                .reply_with(move |_| RpcReply::result(json!({ "upgrades": upgrades }))),
+            method("getblockhash").reply_with(move |params| {
+                let next = published.lock().pop_front();
+                if let Some(next) = next {
+                    served.store(next);
+                }
+                let hash = params
+                    .get(0)
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|height| hashes.get(&height));
+                match (tip, hash) {
+                    (TipReply::Chain, Some(hash)) => {
+                        RpcReply::result(json!(zinder_core::wire::encode_rpc_block_hash_hex(*hash)))
+                    }
+                    (TipReply::Chain | TipReply::OutOfRange, _) => {
+                        RpcReply::error("Block height out of range")
+                    }
+                }
+            }),
+            method("sendrawtransaction").reply_with(|_| RpcReply::result(json!("ab".repeat(32)))),
+        ])?;
+        let capture = Arc::clone(&slot);
+        let query = LightWalletNodeQuery::new(
+            move || capture.load_full(),
+            ZebraJsonRpcSource::new(
+                Network::ZcashRegtest,
+                node.url(),
+                NodeAuth::None,
+                Duration::from_secs(2),
+            )?,
+            Duration::from_secs(1),
+            NonZeroU32::MIN,
+        );
+        Ok(Self {
+            node,
+            query,
+            publications,
+            _stores: stores,
+            readers,
+        })
+    }
+
+    /// Publishes the readers at `positions`, one per later `getblockhash` call.
+    fn publish_during_tip_checks(&self, positions: impl IntoIterator<Item = usize>) -> Result<()> {
+        for position in positions {
+            let reader = self
+                .readers
+                .get(position)
+                .ok_or_else(|| eyre!("no reader at {position}"))?;
+            self.publications.lock().push_back(Arc::clone(reader));
+        }
+        Ok(())
+    }
+
+    fn calls(&self, method: &str) -> Result<usize> {
+        Ok(self.node.requests_for(method)?.len())
+    }
+}
+
+/// `count` chains, each one block longer than the last, from 12 blocks.
+fn growing_chains(count: u32) -> Vec<ChainFixture> {
+    let first = ChainFixture::new(Network::ZcashRegtest).extend_blocks(12);
+    (0..count)
+        .map(|extra| first.clone().extend_blocks(extra))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_block_served_during_verification_verifies_the_new_tip_and_sends_once() -> Result<()> {
+    let chains = growing_chains(2);
+    let node_chain = chains.last().ok_or_else(|| eyre!("no chain"))?.clone();
+    let view = MovingView::start(&chains, &node_chain, TipReply::Chain)?;
+    view.publish_during_tip_checks([1])?;
+
+    let outcome = view
+        .query
+        .broadcast(zinder_core::RawTransactionBytes::new(vec![0; 16]))
+        .await?;
+
+    assert!(
+        matches!(
+            outcome,
+            zinder_core::TransactionBroadcastOutcome::Accepted(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(view.calls("getblockhash")?, 2);
+    assert_eq!(view.calls("sendrawtransaction")?, 1);
+    Ok(())
+}
+
+/// A reorg that replaces the served tip at the same height during
+/// verification fails the check of the displaced tip, and the replacement
+/// passes.
+#[tokio::test]
+async fn a_tip_replaced_at_its_height_during_verification_verifies_the_replacement() -> Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(12);
+    let replacement = chain.fork_at(BlockHeight::new(12))?.extend_blocks(1);
+    let view = MovingView::start(&[chain, replacement.clone()], &replacement, TipReply::Chain)?;
+    view.publish_during_tip_checks([1])?;
+
+    view.query.verified_current_node().await.map(|_| ())?;
+
+    assert_eq!(view.calls("getblockhash")?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_served_view_that_changes_during_every_verification_sends_nothing() -> Result<()> {
+    let chains = growing_chains(7);
+    let node_chain = chains.last().ok_or_else(|| eyre!("no chain"))?.clone();
+    let view = MovingView::start(&chains, &node_chain, TipReply::Chain)?;
+    let logs = LogCapture::install_for_target("zinder::wallet_serving");
+    view.publish_during_tip_checks(1..=3)?;
+
+    let refused = view.query.verified_current_node().await.map(|_| ());
+
+    assert!(
+        matches!(
+            refused,
+            Err(super::CurrentVerificationError::ServedViewChanging { attempts: 3 })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(view.calls("getblockhash")?, 3);
+
+    view.publish_during_tip_checks(4..=6)?;
+    let refused = view
+        .query
+        .broadcast(zinder_core::RawTransactionBytes::new(vec![0; 16]))
+        .await;
+
+    assert!(
+        matches!(refused, Err(QueryError::ServedViewChanged)),
+        "{refused:?}"
+    );
+    assert_eq!(view.calls("getblockhash")?, 6);
+    assert_eq!(view.calls("sendrawtransaction")?, 0);
+    let churn_logs = logs
+        .events()
+        .iter()
+        .filter(|event| {
+            event.field("event") == Some("served_view_changed_during_each_node_verification")
+        })
+        .count();
+    assert_eq!(
+        churn_logs, 1,
+        "a second refusal within the interval logged again"
+    );
+    assert!(
+        !logs.any(|event| { event.field("event") == Some("broadcast_endpoint_failed") }),
+        "a changing served view was logged as a node failure"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_error_fails_without_another_attempt_even_when_the_view_changed() -> Result<()> {
+    let chains = growing_chains(2);
+    let node_chain = chains.last().ok_or_else(|| eyre!("no chain"))?.clone();
+    let view = MovingView::start(&chains, &node_chain, TipReply::OutOfRange)?;
+    view.publish_during_tip_checks([1])?;
+
+    let refused = view.query.verified_current_node().await.map(|_| ());
+
+    assert!(
+        matches!(refused, Err(super::CurrentVerificationError::Node(_))),
+        "{refused:?}"
+    );
+    assert_eq!(view.calls("getblockhash")?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_on_another_tip_fails_once_while_the_view_holds_still() -> Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(12);
+    let other = chain.fork_at(BlockHeight::new(12))?.extend_blocks(1);
+    let view = MovingView::start(&[chain], &other, TipReply::Chain)?;
+
+    let refused = view.query.verified_current_node().await.map(|_| ());
+
+    assert!(
+        matches!(
+            refused,
+            Err(super::CurrentVerificationError::Node(
+                zinder_source::SourceError::SourceProtocolMismatch { .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(view.calls("getblockhash")?, 1);
     Ok(())
 }

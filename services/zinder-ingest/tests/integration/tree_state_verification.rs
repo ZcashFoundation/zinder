@@ -51,8 +51,13 @@ fn damaged_row_record(store: &PublishedStore) -> serde_json::Value {
     })
 }
 
+/// The readiness cause ingest parks on for `damage`.
+const fn readiness_cause(damage: CanonicalStoreDamage) -> ReadinessCause {
+    ReadinessCause::canonical_store_damaged(damage.height(), damage.pool)
+}
+
 fn damaged_cause() -> ReadinessCause {
-    damaged_row().readiness_cause()
+    readiness_cause(damaged_row())
 }
 
 /// Damage at the damaged row that fails outside any pool, such as a block
@@ -231,7 +236,7 @@ async fn a_row_whose_block_time_differs_from_its_block_is_reported_without_a_poo
     );
     eyre::ensure!(
         gate.readiness().runtime_readiness().report().cause
-            == damaged_without_a_pool().readiness_cause()
+            == readiness_cause(damaged_without_a_pool())
     );
     eyre::ensure!(store.watermark()? == damaged_without_a_pool_record(&store));
     Ok(())
@@ -259,7 +264,7 @@ async fn recorded_damage_at_a_row_whose_block_time_still_differs_stays_reported(
     );
     eyre::ensure!(
         closed_gate.readiness().admission_state().cause
-            == damaged_without_a_pool().readiness_cause()
+            == readiness_cause(damaged_without_a_pool())
     );
     eyre::ensure!(store.watermark()? == damaged_without_a_pool_record(&store));
     Ok(())

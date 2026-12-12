@@ -156,6 +156,14 @@ message VisibleTipBlockRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 1;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 2;
 }
 
 // Settled-tip block metadata response bound to one chain epoch. Returns the
@@ -173,6 +181,14 @@ message SettledTipBlockRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 1;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 2;
 }
 
 // Typed selector for a block in the canonical best chain.
@@ -201,6 +217,14 @@ message BlockSelectorRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 2;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 3;
 }
 
 // Block-identity resolver response bound to one chain epoch.
@@ -408,6 +432,14 @@ message CompactBlocksInRangeRequest {
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 3;
 
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 5;
+
   // Pools to include. Empty includes every pool. Ascending requests without
   // this field work on endpoints that advertise only the v2 capability.
   repeated CompactPool pool_types = 4;
@@ -421,6 +453,14 @@ message CompactBlockRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 2;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 3;
 }
 
 // Single compact block response bound to one chain epoch.
@@ -463,6 +503,14 @@ message FullBlockRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 2;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 3;
 }
 
 // Single full block response bound to one chain epoch.
@@ -485,6 +533,14 @@ message FullBlocksInRangeRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 3;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 4;
 }
 
 // Streamed full block range chunk bound to one chain epoch.
@@ -505,6 +561,14 @@ message TransactionRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 2;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 3;
 }
 
 // Block coordinates of a mined transaction.
@@ -636,6 +700,14 @@ message CompactNullifiersInRangeRequest {
   uint32 end_height = 2;
   // Optional chain epoch pin.
   optional uint64 at_epoch_id = 3;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 5;
   // Shielded pools to include. Empty includes every shielded pool.
   repeated CompactPool pool_types = 4;
 }
@@ -705,6 +777,14 @@ message TreeStateAtHeightRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 2;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 3;
 }
 
 // Latest checkpoint tree-state request.
@@ -712,6 +792,14 @@ message LatestTreeStateCheckpointRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 1;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 2;
 }
 
 // Checkpoint tree-state response bound to one chain epoch.
@@ -794,6 +882,14 @@ message SubtreeRootsRequest {
   // Optional chain-epoch id that must be used to answer the request. When
   // absent, the server uses the visible epoch at request time.
   optional uint64 at_epoch_id = 4;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 5;
 }
 
 // A complete shielded subtree root.
@@ -1390,6 +1486,14 @@ message TransparentAddressUnspentOutputsRequest {
   // Optional chain-epoch id that pins the read to a specific `ChainEpoch`.
   // Absent resolves against the live visible tip.
   optional uint64 at_epoch_id = 3;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 4;
 }
 
 // Request the confirmed total balance across a set of transparent addresses.
@@ -1398,6 +1502,14 @@ message TransparentAddressBalancesRequest {
   repeated AddressLookup addresses = 1;
   // Optional chain epoch pin.
   optional uint64 at_epoch_id = 2;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 3;
 }
 
 // Confirmed balance across the requested addresses at one chain epoch.
@@ -1418,6 +1530,14 @@ message TransparentAddressesUnspentOutputsRequest {
   uint32 start_height = 2;
   // Optional chain epoch pin.
   optional uint64 at_epoch_id = 3;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 4;
 }
 
 // What spending a post-quantum output of a version 7 transaction must
@@ -1503,6 +1623,14 @@ message TransparentOutpointSpendStatusRequest {
   // Optional chain-epoch id that pins the read to a specific `ChainEpoch`.
   // Absent resolves against the live visible tip.
   optional uint64 at_epoch_id = 2;
+
+  // Optional pin by the visible tip of a chain epoch: copy
+  // `chain_view.chain_epoch.visible_tip` from an earlier response. Any reader
+  // that serves or still retains an epoch with this exact height and hash
+  // answers from it; otherwise the request fails with
+  // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
+  // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
+  optional BlockTip at_visible_tip = 3;
 }
 
 // Spend status of every requested outpoint, read at one chain epoch.
@@ -1713,13 +1841,13 @@ service WalletQuery {
   // Return the typed status of one transaction by transaction id. Mempool
   // and mined states are typed in the response location oneof. A proven
   // absence is gRPC NOT_FOUND with ErrorInfo reason TRANSACTION_NOT_FOUND,
-  // whose metadata names the epoch it covers. With `at_epoch_id` the answer
-  // covers that epoch's canonical chain only; without it, the visible
+  // whose metadata names the epoch it covers. With an epoch pin the answer
+  // covers that epoch's canonical chain only; without one, the visible
   // epoch's canonical chain and the writer's live mempool at that same
   // epoch. Every other NOT_FOUND reason is a failure, not an absence. A
   // store whose history starts after a checkpoint returns
-  // CANONICAL_HISTORY_UNAVAILABLE instead of an absence; without
-  // `at_epoch_id`, it still reports a transaction pending in the writer's
+  // CANONICAL_HISTORY_UNAVAILABLE instead of an absence; without an epoch
+  // pin, it still reports a transaction pending in the writer's
   // live mempool as `in_mempool`.
   rpc Transaction(TransactionRequest) returns (TransactionStatusResponse);
 

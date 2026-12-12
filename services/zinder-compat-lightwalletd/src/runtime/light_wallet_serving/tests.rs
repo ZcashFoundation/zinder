@@ -740,7 +740,8 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
 /// retained and active generations report distinct sizes, propagates a
 /// fixture-scoped recorder into the blocking sampler so parallel `cargo test`
 /// runs never cross-contaminate, and verifies no per-file estimates are
-/// emitted.
+/// emitted. Publishing the replacement records the commit's delay as the
+/// `reader_published` chain-tip visibility stage.
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
@@ -809,7 +810,7 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
             lifecycle_build_block(&second, &activations)?,
             Vec::new(),
             expected_fence.visible_tip(),
-            UnixTimestampMillis::new(2_000),
+            UnixTimestampMillis::now(),
         ),
         &activations,
     )?;
@@ -827,6 +828,15 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
     publisher.refresh().await;
     let active = slot.capture();
     assert!(!Arc::ptr_eq(&initial, &active));
+    assert_eq!(
+        rendered_metrics.render().lines().find_map(|line| line
+            .strip_prefix(
+                "zinder_chain_tip_visibility_delay_seconds_count{stage=\"reader_published\"} "
+            )
+            .map(str::to_owned)),
+        Some("1".to_owned()),
+        "publishing the replacement must record its commit's visibility delay"
+    );
 
     let active_live_tail_sst_bytes = active
         .as_rocksdb()
@@ -1234,6 +1244,143 @@ async fn the_staleness_ceiling_holds_with_a_longer_catch_up_interval()
     let _ = shutdown_sender.send(());
     server.await??;
     Ok(())
+}
+
+/// The feed receives the commit after bootstrap but before the publisher starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_received_before_publisher_start_triggers_catch_up()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let activations = lifecycle_activations();
+    let (primary, blocks) =
+        lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
+    let (publisher, slot) = LightWalletPublisher::bootstrap(
+        light_wallet_serving_config(&temporary, Duration::from_hours(1), Duration::from_mins(5))?,
+        LightWalletServingReadiness::new(Readiness::default()),
+        &endpoint,
+        None,
+    )
+    .await?;
+    let cancel = CancellationToken::new();
+    let drained = CancellationToken::new();
+    let second = blocks
+        .get(1)
+        .cloned()
+        .ok_or("lifecycle fixture has no append block")?;
+    let expected_fence = primary.event_fence();
+    let (primary, fence) = primary.commit_live_append(
+        CanonicalLiveAppend::new(
+            expected_fence,
+            lifecycle_build_block(&second, &activations)?,
+            Vec::new(),
+            expected_fence.visible_tip(),
+            UnixTimestampMillis::new(2_000),
+        ),
+        &activations,
+    )?;
+    control.set_writer_status(lifecycle_writer_status(&primary));
+    let wake = crate::mempool::announced_chain_event_wake().await?;
+    let publisher_task = publisher
+        .with_chain_event_wake(wake)
+        .spawn(cancel.clone(), drained.clone());
+    let published_after_event = served_within(&slot, fence, Duration::from_secs(10)).await;
+    cancel.cancel();
+    drained.cancel();
+    publisher_task.await??;
+
+    assert!(
+        published_after_event,
+        "the announced commit must be published"
+    );
+    drop(slot);
+    drop(primary);
+    let _ = shutdown_sender.send(());
+    server.await??;
+    Ok(())
+}
+
+/// A commit the writer announces is published at once, instead of on the
+/// next catch-up interval.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_announced_commit_is_published_before_the_next_catch_up_interval()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let activations = lifecycle_activations();
+    let (primary, blocks) =
+        lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
+    let (publisher, slot) = LightWalletPublisher::bootstrap(
+        light_wallet_serving_config(&temporary, Duration::from_hours(1), Duration::from_mins(5))?,
+        LightWalletServingReadiness::new(Readiness::default()),
+        &endpoint,
+        None,
+    )
+    .await?;
+    let (event_sequences, received) = tokio::sync::watch::channel(0_u64);
+    let cancel = CancellationToken::new();
+    let drained = CancellationToken::new();
+    let publisher_task = publisher
+        .with_chain_event_wake(zinder_runtime::ChainEventWake::from_event_sequences(
+            received,
+        ))
+        .spawn(cancel.clone(), drained.clone());
+
+    let second = blocks
+        .get(1)
+        .cloned()
+        .ok_or("lifecycle fixture has no append block")?;
+    let expected_fence = primary.event_fence();
+    let (primary, fence) = primary.commit_live_append(
+        CanonicalLiveAppend::new(
+            expected_fence,
+            lifecycle_build_block(&second, &activations)?,
+            Vec::new(),
+            expected_fence.visible_tip(),
+            UnixTimestampMillis::new(2_000),
+        ),
+        &activations,
+    )?;
+    control.set_writer_status(lifecycle_writer_status(&primary));
+    let published_without_event = served_within(&slot, fence, Duration::from_millis(300)).await;
+    event_sequences.send_replace(fence.chain_event_sequence());
+    let published_after_event = served_within(&slot, fence, Duration::from_secs(10)).await;
+    cancel.cancel();
+    drained.cancel();
+    publisher_task.await??;
+
+    assert!(
+        !published_without_event,
+        "without an event the commit waits for the catch-up interval"
+    );
+    assert!(
+        published_after_event,
+        "the announced commit must be published"
+    );
+    drop(slot);
+    drop(primary);
+    let _ = shutdown_sender.send(());
+    server.await??;
+    Ok(())
+}
+
+/// Polls `slot` until it serves `fence`, for at most `limit`, and returns
+/// whether it did.
+async fn served_within(
+    slot: &CanonicalReaderSlot,
+    fence: zinder_store::CanonicalEventFence,
+    limit: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tokio::time::Instant::now() < deadline {
+        if slot.capture().event_fence() == fence {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
 }
 
 #[tokio::test]

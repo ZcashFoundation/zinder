@@ -6,6 +6,7 @@
 mod compact_block_ranges;
 mod range_admission;
 mod range_rewind;
+mod snapshot_settlement_ceiling;
 
 use std::{
     convert::Infallible,
@@ -322,7 +323,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
             end_height: BlockHeight::new(3),
             max_entries: Some(NonZeroU32::new(2).ok_or_else(|| eyre!("two is non-zero"))?),
             from_cursor: None,
-            at_epoch_id: None,
+            at_epoch: None,
         })
         .await?;
     let first = first_page
@@ -352,7 +353,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
             end_height: BlockHeight::new(3),
             max_entries: Some(NonZeroU32::new(2).ok_or_else(|| eyre!("two is non-zero"))?),
             from_cursor: Some(cursor),
-            at_epoch_id: None,
+            at_epoch: None,
         })
         .await?;
     let third = second_page
@@ -371,7 +372,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
             end_height: BlockHeight::new(3),
             max_entries: None,
             from_cursor: None,
-            at_epoch_id: None,
+            at_epoch: None,
         })
         .await?;
     assert!(empty_page.next().await.is_none());
@@ -383,9 +384,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
             end_height: BlockHeight::new(3),
             max_entries: None,
             from_cursor: None,
-            at_epoch_id: Some(zinder_client::ChainEpochId::new(
-                snapshot.chain_epoch().id.value() + 1,
-            )),
+            at_epoch: Some(foreign_pin(snapshot.chain_epoch())),
         })
         .await?;
     assert!(matches!(
@@ -530,9 +529,8 @@ async fn outpoint_spend_status_splits_large_batches_at_one_snapshot_epoch() -> e
         Err(IndexerError::InvalidRequest { .. })
     ));
 
-    let retired_epoch = zinder_client::ChainEpochId::new(snapshot.chain_epoch().id.value() + 1);
     let refused = chain_index
-        .transparent_outpoint_spend_status(&[unspent], Some(retired_epoch))
+        .transparent_outpoint_spend_status(&[unspent], Some(foreign_pin(snapshot.chain_epoch())))
         .await;
     assert!(matches!(
         refused,
@@ -2412,7 +2410,10 @@ async fn open_scripted_unspent_stream(
 ) -> eyre::Result<zinder_client::TransparentAddressUnspentOutputsStream> {
     let revision = WalletRevision::WithCapabilities(
         zinder_proto::CONTRACT_REVISION,
-        &[zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2],
+        &[
+            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
+            zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1,
+        ],
     );
     let endpoint = if batch {
         spawn_scripted_wallet_stream::<wallet::TransparentAddressesUnspentOutputsRequest, _>(
@@ -2434,10 +2435,10 @@ async fn open_scripted_unspent_stream(
         network: epoch.network,
     })?;
     let start_height = BlockHeight::new(2);
-    let at_epoch_id = Some(epoch.id);
+    let at_epoch = Some(epoch.pin());
     Ok(if batch {
         index
-            .transparent_addresses_unspent_outputs(&[address], start_height, at_epoch_id)
+            .transparent_addresses_unspent_outputs(&[address], start_height, at_epoch)
             .await?
     } else {
         index
@@ -2445,9 +2446,17 @@ async fn open_scripted_unspent_stream(
                 zinder_client::TransparentAddressUnspentOutputsQuery {
                     lock_hash: address,
                     start_height,
-                    at_epoch_id,
+                    at_epoch,
                 },
             )
             .await?
     })
+}
+
+/// Pin of another chain at `chain_epoch`'s visible tip height.
+fn foreign_pin(chain_epoch: zinder_client::ChainEpoch) -> zinder_client::ChainEpochPin {
+    zinder_client::ChainEpochPin::new(
+        chain_epoch.visible_tip_height,
+        zinder_client::BlockHash::from_bytes([0xee; 32]),
+    )
 }

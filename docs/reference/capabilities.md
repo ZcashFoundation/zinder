@@ -121,6 +121,7 @@ wallet.read.compact_block_at_v2
 wallet.read.compact_block_range_v2
 wallet.read.compact_block_range_v3
 wallet.read.wide_compact_block_range_v1
+wallet.read.visible_tip_pin_v1
 wallet.read.compact_nullifier_range_v1
 wallet.read.standard_fee_v1
 wallet.address.transparent_balances_v2
@@ -219,6 +220,7 @@ does not advertise `wallet.read.compact_block_range_v3`.
 | `wallet.read.compact_block_range_v2` | `CompactBlocksInRange` | Always |
 | `wallet.read.compact_block_range_v3` | Descending ranges and pool filters on `CompactBlocksInRange` | Always |
 | `wallet.read.wide_compact_block_range_v1` | Ranges wider than 1,000 blocks on `CompactBlocksInRange` | Always |
+| `wallet.read.visible_tip_pin_v1` | `at_visible_tip` epoch pins on every pinnable method ([How reads stay consistent](../architecture/wallet-data-plane.md#how-reads-stay-consistent)) | Always |
 | `wallet.read.compact_nullifier_range_v1` | `CompactNullifiersInRange` | Always |
 | `wallet.read.standard_fee_v1` | `StandardFee` | With a configured upstream node; reads require verification |
 | `wallet.address.transparent_balances_v2` | `TransparentAddressBalances` | Always |

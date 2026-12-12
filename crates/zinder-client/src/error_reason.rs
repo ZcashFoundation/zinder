@@ -98,6 +98,7 @@ define_error_reasons! {
     ForwardedReadLimitReached => "FORWARDED_READ_LIMIT_REACHED",
     ServedTipMismatch => "SERVED_TIP_MISMATCH",
     TransactionBodyUnavailable => "TRANSACTION_BODY_UNAVAILABLE",
+    ServedViewChanged => "SERVED_VIEW_CHANGED",
 }
 
 #[cfg(all(test, feature = "remote"))]
@@ -167,6 +168,7 @@ mod tests {
             WireErrorReason::ForwardedReadLimitReached,
             WireErrorReason::ServedTipMismatch,
             WireErrorReason::TransactionBodyUnavailable,
+            WireErrorReason::ServedViewChanged,
         ];
 
         for generated in generated_reasons {

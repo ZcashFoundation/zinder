@@ -154,6 +154,16 @@ impl SupervisedRuntime {
         ShutdownRequest(self.shutdown_requested.clone())
     }
 
+    /// The token cancelled once shutdown is requested, by a terminating
+    /// signal or a [`ShutdownRequest`].
+    ///
+    /// Startup work that runs before [`Self::supervise`] watches it, because
+    /// [`Self::stopping`] is cancelled only inside the supervisor.
+    #[must_use]
+    pub fn shutdown_requested(&self) -> CancellationToken {
+        self.shutdown_requested.clone()
+    }
+
     /// The token cancelled once the runtime starts stopping.
     ///
     /// Background tasks run until it is cancelled. Only the supervisor

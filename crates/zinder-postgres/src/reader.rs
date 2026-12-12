@@ -52,6 +52,7 @@ use crate::reader_segments::{
     read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
+use crate::tree_state_verification::ObservedVerification;
 use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
 
 const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = usize::MAX;
@@ -116,6 +117,9 @@ pub struct PostgresWriterFenceStatus {
     /// The first block the canonical writer's build cannot decode, as the
     /// writer last recorded it, whatever lease term recorded it.
     pub upgrade_not_decodable: Option<PostgresWriterUpgradePark>,
+    /// Damage the tree-state verification pass recorded in the store, which
+    /// readers refuse traffic over until a pass finds the damaged row intact.
+    pub canonical_store_damaged: Option<zinder_store::CanonicalStoreDamage>,
 }
 
 /// The first block a PostgreSQL canonical writer's build cannot decode.
@@ -290,6 +294,8 @@ struct PostgresCanonicalShared {
     min_reorg_window_blocks: u32,
     cursor_auth_key: [u8; 32],
     admission: Arc<StoreAdmission>,
+    /// Newest tree-state verification record this reader has observed.
+    verification: parking_lot::Mutex<ObservedVerification>,
 }
 
 /// Admitted PostgreSQL + object-storage canonical reader issuing pinned [`PostgresCanonicalSnapshot`]s.
@@ -364,6 +370,7 @@ impl PostgresCanonicalReader {
             admission: init.admission.ok_or_else(|| {
                 PostgresStoreError::admission("READY store has no admission state")
             })?,
+            verification: parking_lot::Mutex::new(init.verification),
         });
         let snapshot = PostgresCanonicalSnapshot {
             catalog: init.catalog,
@@ -402,7 +409,7 @@ impl PostgresCanonicalReader {
         let schema = self.shared.pool.schema_name().to_owned();
         let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.shared.network);
         let mut catalog = self.shared.catalog.lock().await;
-        let state = load_admitted_state(
+        let mut state = load_admitted_state(
             &self.shared.pool,
             &schema,
             self.shared.network,
@@ -413,6 +420,12 @@ impl PostgresCanonicalReader {
         if !state.ready {
             return Err(PostgresStoreError::StoreNotReady { schema });
         }
+        let damage = {
+            let mut newest = self.shared.verification.lock();
+            *newest = newest.newer(state.verification);
+            newest.damage_with(state.verification)
+        };
+        state.fence_status.canonical_store_damaged = damage;
         if self.shared.require_raw_blobs && state.raw_blob_retention == RawBlobRetention::None {
             return Err(PostgresStoreError::admission(
                 "raw block retention is disabled in store_metadata while require_raw_blobs is set",
@@ -2389,6 +2402,7 @@ struct AdmittedStoreState {
     cursor_auth_key: [u8; 32],
     oldest_retained_event_sequence: u64,
     fence_status: PostgresWriterFenceStatus,
+    verification: ObservedVerification,
 }
 
 #[derive(Clone)]
@@ -2444,7 +2458,11 @@ async fn load_admitted_state(
                     CatalogRead::Skip | CatalogRead::Open => None,
                 };
                 let meta_sql = admission_metadata_sql(&schema_owned);
-                let (row_opt, fence, upgrade_park) = tokio::try_join!(
+                // Responses arrive in statement order, and a failed statement
+                // fails every later one in the transaction. Polling in order
+                // reports the statement that failed first.
+                let (row_opt, fence, upgrade_park, verification) = tokio::try_join!(
+                    biased;
                     async {
                         txn.query_typed_opt(&meta_sql, &[(&admission_lsn, Type::TEXT)])
                             .await
@@ -2457,6 +2475,7 @@ async fn load_admitted_state(
                     },
                     read_writer_fence_row(&txn, &schema_owned),
                     read_writer_upgrade_park_row(&txn, &schema_owned),
+                    crate::tree_state_verification::read_observed_verification(&txn, &schema_owned),
                 )?;
                 let row = row_opt.ok_or_else(|| PostgresStoreError::StoreNotReady {
                     schema: schema_owned.clone(),
@@ -2484,8 +2503,12 @@ async fn load_admitted_state(
                 let decoded =
                     decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
                 let sealed_tip = row.get("sealed_tip");
-                let mut state =
-                    build_admitted_store_state(decoded, fence, upgrade_park, sealed_tip);
+                let mut state = build_admitted_store_state(
+                    decoded,
+                    fence,
+                    (upgrade_park, verification),
+                    sealed_tip,
+                );
                 load_ready_catalog(&txn, &schema_owned, &row, catalog_read, &mut state).await?;
                 Ok((txn, Some(state)))
             })
@@ -2890,7 +2913,10 @@ async fn read_writer_fence_row(
 fn build_admitted_store_state(
     meta: DecodedAdmittedMetadata,
     fence_tuple: (Option<String>, Option<u64>, bool, i64),
-    upgrade_not_decodable: Option<PostgresWriterUpgradePark>,
+    (upgrade_not_decodable, verification): (
+        Option<PostgresWriterUpgradePark>,
+        ObservedVerification,
+    ),
     sealed_tip: i64,
 ) -> AdmittedStoreState {
     let (owner_id, lease_term, lease_active, lease_expires_in_ms) = fence_tuple;
@@ -2922,7 +2948,9 @@ fn build_admitted_store_state(
             metadata_updated_age_ms: meta.metadata_updated_age_ms,
             activation_schedule: meta.activation_schedule,
             upgrade_not_decodable,
+            canonical_store_damaged: verification.damage,
         },
+        verification,
     }
 }
 

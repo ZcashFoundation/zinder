@@ -43,11 +43,11 @@ pub use shielded::{
     SEGMENT_FLAG_RESERVED_SHIFTED_EPK, SETTLED_SHIELDED_SEGMENT_MAGIC,
     SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES, SettledShieldedSegmentError,
     SettledShieldedSegmentIndex, ShieldedBatchReadRequest, ShieldedBoundedBatchReadRequest,
-    ShieldedFetchedSlab, ShieldedIndexSlice, ShieldedPlanExecution, ShieldedProjectionSelection,
-    ShieldedRangeByteBudget, ShieldedRangePlan, ShieldedReadScratch, ShieldedReadStep,
-    ShieldedSegmentHeader, ShieldedSegmentIdentity, ShieldedSlabDecodeRequest,
-    VerifiedShieldedIndexSlice, is_passthrough_shielded_block_wire, project_shielded_block_wire,
-    project_shielded_block_wire_with_scratch,
+    ShieldedFetchedSlab, ShieldedFrameCheck, ShieldedFrameCheckTimer, ShieldedIndexSlice,
+    ShieldedPlanExecution, ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedRangePlan,
+    ShieldedReadScratch, ShieldedReadStep, ShieldedSegmentHeader, ShieldedSegmentIdentity,
+    ShieldedSlabDecodeRequest, VerifiedShieldedIndexSlice, is_passthrough_shielded_block_wire,
+    project_shielded_block_wire, project_shielded_block_wire_with_scratch,
 };
 pub use supplement::{
     BlockSupplementRecord, CanonicalBlockSupplement, CanonicalTransactionSupplement,

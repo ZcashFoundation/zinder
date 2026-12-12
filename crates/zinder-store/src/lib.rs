@@ -25,6 +25,7 @@ mod raw_blob_retention;
 mod rocksdb_resource_budget;
 mod segment_verity;
 mod settled_raw_block_segment;
+mod settled_segment_metrics;
 mod settled_shielded_segment;
 mod settled_supplement_segment;
 mod store_error;
@@ -40,19 +41,20 @@ pub use canonical_store::{
     CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CURRENT_ARTIFACT_SCHEMA_VERSION,
     CanonicalActivationSchedule, CanonicalAppendAnchor, CanonicalBaselinePublication,
     CanonicalBlockLoadEvidence, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
-    CanonicalConstructionManifestBinding, CanonicalEventCursor, CanonicalEventFence,
-    CanonicalEventHistoryRequest, CanonicalEventKind, CanonicalEventRetentionReport,
-    CanonicalEventRetentionStepBudget, CanonicalEventRetentionStepOutcome,
-    CanonicalEventRetentionStepStop, CanonicalLiveAppend, CanonicalLiveReplacement,
-    CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart,
+    CanonicalCheckpointBlock, CanonicalConstructionManifestBinding, CanonicalEventCursor,
+    CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalEventKind,
+    CanonicalEventRetentionReport, CanonicalEventRetentionStepBudget,
+    CanonicalEventRetentionStepOutcome, CanonicalEventRetentionStepStop, CanonicalLiveAppend,
+    CanonicalLiveReplacement, CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart,
     CanonicalOwnerCheckpointAdmission, CanonicalOwnerCheckpointEvidence,
     CanonicalReadyStoreSummary, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalReplayRangeScan, CanonicalReplayScan, CanonicalReplaySliceScan,
     CanonicalReplaySliceSource, CanonicalRetainedEvent, CanonicalSecondaryCatchupOutcome,
     CanonicalSequenceCheckpoint, CanonicalStoreBuildError, CanonicalStoreBuildPlan,
-    CanonicalStoreBuildPlanError, CanonicalStoreBuildState, CanonicalStoreError,
-    CanonicalStoreReadyEvidence, CanonicalStoreRequirements, CanonicalStoredData,
-    CanonicalStoredSet, CanonicalSubtreeRootLoadCoverage, CanonicalSubtreeRootLoadEvidence,
+    CanonicalStoreBuildPlanError, CanonicalStoreBuildState, CanonicalStoreDamage,
+    CanonicalStoreDamageSite, CanonicalStoreError, CanonicalStoreReadyEvidence,
+    CanonicalStoreRequirements, CanonicalStoredData, CanonicalStoredSet,
+    CanonicalSubtreeRootLoadCoverage, CanonicalSubtreeRootLoadEvidence,
     ConstructionTreeStateCheckpointPolicy, DEFAULT_CANONICAL_EVENT_RETENTION_MAX_DELETED_EVENTS,
     DEFAULT_CANONICAL_EVENT_RETENTION_MAX_INSPECTED_EVENTS, DEFAULT_REORG_WINDOW_BLOCKS,
     DEFAULT_SETTLED_SEGMENT_BLOCKS, DensifiedTreeStateStride, DisplacedBlockCursor,
@@ -64,12 +66,13 @@ pub use canonical_store::{
     MempoolEventHeadSubscription, MempoolEventReadCounts, ObservedCanonicalReplaySequence,
     PreparedCanonicalBaselinePublication, ProjectionBuildAnchor, ProjectionBuildLease,
     ProjectionBuildLeaseId, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary,
-    RocksDbCanonicalStore, RocksDbTreeStateVerifier, ServedTreeState, TREE_STATE_CHECKPOINT_STRIDE,
-    TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
-    TreeStateCheckpointRowVerification, TreeStateCheckpointSelection,
-    TreeStateCheckpointVerification, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
-    TreeStateStride, TreeStateStrideCommit, TreeStateStrideScan, TreeStateVerificationError,
-    ValidatedRocksDbCanonicalBuild,
+    RocksDbCanonicalStore, RocksDbTreeStateVerifier, ServedTreeState, StoredCheckpointFrontier,
+    StoredTreeStateCheckpoint, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointMismatch,
+    TreeStateCheckpointMismatchKind, TreeStateCheckpointRowVerification,
+    TreeStateCheckpointSelection, TreeStateCheckpointVerification, TreeStateLookup,
+    TreeStateReplay, TreeStateReplayOutcome, TreeStateStride, TreeStateStrideCommit,
+    TreeStateStrideScan, TreeStateVerificationError, ValidatedRocksDbCanonicalBuild,
+    verify_stored_tree_state_checkpoint,
 };
 pub use cgroup_memory::{
     CgroupMemorySnapshot, container_memory_budget_bytes, container_memory_snapshot,
@@ -123,6 +126,7 @@ pub use settled_raw_block_segment::{
     RawBlockSegmentIdentity, SettledRawBlockSegmentError, SettledRawBlockSegmentIndex,
     SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader, SettledRawBlockSegmentWriter,
 };
+pub use settled_segment_metrics::{SettledSegmentIntegrity, SettledShieldedFrameCheckMetrics};
 pub use settled_shielded_segment::{
     SettledShieldedSegmentError, SettledShieldedSegmentIndex, SettledShieldedSegmentOpenOptions,
     SettledShieldedSegmentReader, SettledShieldedSegmentWriter, ShieldedProjectionSelection,

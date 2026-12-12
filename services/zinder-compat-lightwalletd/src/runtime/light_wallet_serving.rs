@@ -21,7 +21,8 @@ use zinder_query::{
 use zinder_runtime::{
     BearerToken, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
     CanonicalFenceConvergencePolicy, CanonicalFenceProbe, CanonicalFenceRelation,
-    CanonicalWriterStatusClient, Readiness, ReadinessCause, ReadinessState, WriterAttestation,
+    CanonicalWriterStatusClient, ChainEventWake, ChainTipVisibilityObserver,
+    ChainTipVisibilityStage, Readiness, ReadinessCause, ReadinessState, WriterAttestation,
     classify_canonical_writer_fence, converge_on_canonical_writer_fence, expected_writer_fence,
     refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
@@ -212,6 +213,10 @@ pub(crate) struct LightWalletPublisher {
     /// confirmed tip, and the halt the writer last reported, which
     /// writer-status failures republish.
     writer_attestation: WriterAttestation,
+    /// Records how long each commit took to reach a published generation.
+    visibility: ChainTipVisibilityObserver,
+    /// Refreshes as soon as the writer announces a commit.
+    chain_event_wake: ChainEventWake,
     #[cfg(test)]
     metrics_recorder: Option<Arc<metrics_exporter_prometheus::PrometheusRecorder>>,
 }
@@ -279,6 +284,8 @@ impl LightWalletPublisher {
             resources,
             instance_memory_throttle: ResourceGaugeThrottle::for_instance_memory(),
             writer_attestation,
+            visibility: ChainTipVisibilityStage::ReaderPublished.observe_from_now(),
+            chain_event_wake: ChainEventWake::none(),
             #[cfg(test)]
             metrics_recorder: None,
         };
@@ -286,10 +293,22 @@ impl LightWalletPublisher {
         Ok((publisher, slot))
     }
 
+    /// Refreshes the served generation as soon as `wake` reports that the
+    /// writer committed, as well as on every catch-up interval.
+    #[must_use]
+    pub(crate) fn with_chain_event_wake(mut self, wake: ChainEventWake) -> Self {
+        self.chain_event_wake = wake;
+        self
+    }
+
     /// Refreshes the served generation until `cancel` is cancelled, then
     /// closes the publisher's secondaries on a blocking thread once
     /// `serving_drained` is cancelled. The task fails when that teardown
     /// fails.
+    ///
+    /// A refresh runs every catch-up interval, but at least every half
+    /// staleness ceiling, when the chain-event wake reports a commit, and
+    /// when the staleness ceiling passes.
     pub(crate) fn spawn(
         mut self,
         cancel: CancellationToken,
@@ -308,6 +327,7 @@ impl LightWalletPublisher {
                     biased;
                     () = cancel.cancelled() => break,
                     () = tokio::time::sleep(refresh_interval) => {}
+                    () = self.chain_event_wake.announced() => {}
                     () = self.writer_attestation.stale_deadline().passed() => {}
                 }
                 let deadline = self.writer_attestation.stale_deadline();
@@ -541,6 +561,9 @@ impl LightWalletPublisher {
         self.retired = Some(std::mem::replace(&mut self.active, Arc::clone(&reader)));
         self.active_generation = candidate_generation;
         self.readiness.publish_served_epoch(&reader);
+        let served_epoch = reader.chain_epoch();
+        self.visibility
+            .observe_commit(served_epoch.id, served_epoch.created_at);
         // The writer can park between the first fetch and the one that
         // attested the candidate; the attesting status decides, as at bootstrap.
         let visible_height = reader.event_fence().visible_tip().height.value();
