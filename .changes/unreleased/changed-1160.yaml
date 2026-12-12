@@ -1,7 +1,0 @@
-kind: changed
-body: On Unix, wallet and light-wallet readers can reuse open settled segment readers and decoded supplement chunks across serving generations. This reduces file opens and index authentication work for GetBlock requests after a new block arrives. The open reader and index heap gauges count each shared reader once.
-time: 2026-12-12T16:40:25.522673815Z
-custom:
-    Bump: patch
-    PR: "1160"
-    Upgrade: compatible
