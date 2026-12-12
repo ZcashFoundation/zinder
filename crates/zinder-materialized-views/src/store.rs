@@ -630,7 +630,7 @@ pub struct ChainEventDispatchConsumers<
 #[derive(Clone)]
 pub struct MaterializedViewStore {
     db: Arc<DB>,
-    pending: Arc<RwLock<Vec<MaterializedViewConsumerName>>>,
+    pending: Arc<RwLock<repair::PendingViews>>,
     repair: bool,
     generation: Option<Arc<zinder_store::SecondaryGeneration>>,
     sync_writes: bool,
@@ -1363,7 +1363,21 @@ impl MaterializedViewStore {
         self.consumers
             .iter()
             .any(|schema| schema.name == consumer_name)
-            && self.pending.read().contains(&consumer_name) == self.repair
+            && self.pending.read().names.contains(&consumer_name) == self.repair
+    }
+
+    /// Checks whether a reader may serve this view, with the last observed
+    /// replay progress if the materializer is still rebuilding it.
+    pub fn check_consumer_ready(
+        &self,
+        name: MaterializedViewConsumerName,
+    ) -> Result<(), MaterializedViewStoreError> {
+        if !self.consumers.iter().any(|schema| schema.name == name) {
+            return Err(MaterializedViewStoreError::ConsumerNotSelected {
+                consumer: name.as_str(),
+            });
+        }
+        self.pending.read().check_ready(name)
     }
 
     /// Iterates all declared identities, including views still catching up.
@@ -2275,12 +2289,13 @@ impl MaterializedViewStore {
         crash_point("materialized_view.chain_event_chunk.before_write");
         self.write_batch(batch)?;
         if self.repair
-            && matches!(
-                progress,
-                ChainEventBatchProgress::Page(ChainEventWriteProgress::Complete)
-            )
+            && let ChainEventBatchProgress::Page(page) = progress
         {
-            self.pending.write().clear();
+            let mut pending = self.pending.write();
+            match page {
+                ChainEventWriteProgress::Complete => *pending = repair::PendingViews::default(),
+                ChainEventWriteProgress::Partial(transition) => pending.record_progress(transition),
+            }
         }
         crash_point("materialized_view.chain_event_chunk.after_write");
         Ok(())
@@ -2778,10 +2793,8 @@ impl MaterializedViewStore {
             .db
             .cf_handle(name)
             .ok_or(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name })?;
-        if self.is_secondary && self.pending.read().contains(&schema.name) {
-            return Err(MaterializedViewStoreError::ConsumerRebuilding {
-                consumer: schema.name.as_str(),
-            });
+        if self.is_secondary {
+            self.pending.read().check_ready(schema.name)?;
         }
         Ok(handle)
     }

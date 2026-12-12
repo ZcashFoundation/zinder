@@ -2290,6 +2290,19 @@ fn check_previous_reader(
     Ok(())
 }
 
+fn assert_first_repair_page(store: &MaterializedViewStore) {
+    assert!(matches!(
+        store.check_consumer_ready(BLOCK_SUMMARY_CONSUMER_NAME),
+        Err(
+            zinder_materialized_views::MaterializedViewStoreError::ConsumerRebuilding {
+                consumer: "block_summary",
+                applied_height: Some(1),
+                target_height: Some(BASELINE_TIP_HEIGHT),
+            }
+        )
+    ));
+}
+
 #[tokio::test]
 async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
 -> Result<(), Box<dyn Error>> {
@@ -2321,6 +2334,7 @@ async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
     let repair = writer.rebuilding_views().ok_or("no scoped replay")?;
     harness.write_first_page_of_synthetic_rebuild(&repair, BlockHeight::new(1))?;
     assert!(writer.chain_event_transition()?.is_none());
+    assert_first_repair_page(&writer);
     drop(repair);
     drop(writer);
     check_previous_reader(
@@ -2335,12 +2349,15 @@ async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
     )?;
     assert!(reader.has_consumer(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME));
     assert!(!reader.has_consumer(BLOCK_SUMMARY_CONSUMER_NAME));
+    assert_first_repair_page(&reader);
+    reader.check_consumer_ready(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?;
     assert_eq!(
         reader.consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
         Some(spend)
     );
     harness.tailer(&writer).catch_up()?;
     reader.try_catch_up()?;
+    reader.check_consumer_ready(BLOCK_SUMMARY_CONSUMER_NAME)?;
     assert_eq!(
         reader.consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
         Some(spend)

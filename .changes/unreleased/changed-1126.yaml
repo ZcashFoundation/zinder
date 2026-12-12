@@ -1,5 +1,5 @@
 kind: changed
-body: The projector and materializer rebuild incompatible stores beside the active generation. Mount the persistent parent directory. Startup refuses wallet and view paths at mount roots. Missing or changed Explorer views rebuild individually. Event responses flag gaps in retained history. Wallet construction pauses below 10 GiB free by default. After verification and backup, stop all roles and run `zinder migrate prune` to reclaim old generations.
+body: The projector and materializer rebuild incompatible stores beside the active generation. Mount the persistent parent directory. Startup refuses wallet and view paths at mount roots. Missing or changed Explorer views rebuild individually. Calls that need them return `SERVICE_NOT_READY` with cause `materialized_view_rebuilding` and a retry delay. Event responses flag gaps in retained history. Wallet construction pauses below 10 GiB free by default. After verification and backup, stop all roles and run `zinder migrate prune` to reclaim old generations.
 time: 2026-12-12T06:38:04.168689515Z
 custom:
     Bump: minor

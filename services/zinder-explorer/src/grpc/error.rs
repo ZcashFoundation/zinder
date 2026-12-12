@@ -10,7 +10,7 @@
 use thiserror::Error;
 use tonic::Status;
 use zinder_materialized_views::{MaterializedViewRead, MaterializedViewStoreError};
-use zinder_proto::v1::ops::ErrorReason;
+use zinder_proto::v1::ops::{ErrorReason, MaterializedViewRebuildingDetail};
 use zinder_proto::{BoundaryError, status_for_reason};
 use zinder_runtime::RetryPushback;
 
@@ -19,7 +19,7 @@ use zinder_runtime::RetryPushback;
 /// Each variant maps to one [`ErrorReason`] (and thus one gRPC code) through
 /// the shared reason policy: `InvalidRequest` to `INVALID_ARGUMENT`,
 /// `DependencyNotConfigured` to `FAILED_PRECONDITION`, `UpstreamUnreachable`
-/// to `UNAVAILABLE`, `NotMaterialized` to `NOT_FOUND`,
+/// and `MaterializedViewRebuilding` to `UNAVAILABLE`, `NotMaterialized` to `NOT_FOUND`,
 /// `UnsatisfiedPrecondition` to `FAILED_PRECONDITION`, `Unsupported` to
 /// `UNIMPLEMENTED`, and `Internal` to `INTERNAL`.
 #[derive(Debug, Error)]
@@ -38,6 +38,10 @@ pub(crate) enum ExplorerError {
     /// retry with backoff may succeed once the endpoint recovers.
     #[error("{0}")]
     UpstreamUnreachable(String),
+
+    /// A local view this request needs is being replayed.
+    #[error("materialized view `{}` is being rebuilt", .0.consumer)]
+    MaterializedViewRebuilding(MaterializedViewRebuildingDetail),
 
     /// The requested resource is not materialized in the explorer's materialized view.
     #[error("{0}")]
@@ -120,8 +124,17 @@ pub(crate) fn require_current_views(
 
 impl From<MaterializedViewStoreError> for ExplorerError {
     fn from(error: MaterializedViewStoreError) -> Self {
-        if matches!(error, MaterializedViewStoreError::ConsumerRebuilding { .. }) {
-            Self::upstream_unreachable(error.to_string())
+        if let MaterializedViewStoreError::ConsumerRebuilding {
+            consumer,
+            applied_height,
+            target_height,
+        } = error
+        {
+            Self::MaterializedViewRebuilding(MaterializedViewRebuildingDetail {
+                consumer: consumer.to_owned(),
+                applied_height,
+                target_height,
+            })
         } else {
             Self::internal(error.to_string())
         }
@@ -134,6 +147,7 @@ impl BoundaryError for ExplorerError {
             Self::InvalidRequest(_) => ErrorReason::InvalidAddress,
             Self::DependencyNotConfigured(_) => ErrorReason::DependencyNotConfigured,
             Self::UpstreamUnreachable(_) => ErrorReason::UpstreamUnreachable,
+            Self::MaterializedViewRebuilding(_) => ErrorReason::ServiceNotReady,
             Self::NotMaterialized(_) => ErrorReason::ArtifactUnavailable,
             Self::UnsatisfiedPrecondition(_) => ErrorReason::ExplorerPreconditionUnsatisfied,
             Self::Unsupported(_) => ErrorReason::ExplorerMethodDisabled,
@@ -144,6 +158,11 @@ impl BoundaryError for ExplorerError {
 
 impl From<ExplorerError> for Status {
     fn from(error: ExplorerError) -> Self {
+        if let ExplorerError::MaterializedViewRebuilding(detail) = error {
+            return zinder_runtime::not_ready_status(
+                &zinder_runtime::ReadinessCause::MaterializedViewRebuilding { detail },
+            );
+        }
         let status = status_for_reason(error.error_reason(), error.to_string());
         if matches!(error, ExplorerError::UpstreamUnreachable(_)) {
             RetryPushback::Backoff.apply(status)
@@ -165,8 +184,56 @@ pub(crate) fn validate_time_range(start: i64, end: i64) -> Result<(), Status> {
 }
 
 #[cfg(test)]
+pub(super) fn assert_view_rebuilding(
+    status: &Status,
+    consumer: &str,
+    heights: Option<(&str, &str)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tonic_types::StatusExt as _;
+
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    let details = status.get_error_details();
+    let info = details.error_info().ok_or("missing ErrorInfo")?;
+    assert_eq!(info.reason, ErrorReason::ServiceNotReady.as_str_name());
+    assert_eq!(
+        info.metadata["readiness_cause"],
+        "materialized_view_rebuilding"
+    );
+    assert_eq!(info.metadata["consumer"], consumer);
+    assert_eq!(
+        info.metadata.get("applied_height").map(String::as_str),
+        heights.map(|(applied, _)| applied)
+    );
+    assert_eq!(
+        info.metadata.get("target_height").map(String::as_str),
+        heights.map(|(_, target)| target)
+    );
+    assert!(status.message().contains(consumer));
+    assert!(status.message().contains("being rebuilt"));
+    let delay = status
+        .metadata()
+        .get("grpc-retry-pushback-ms")
+        .ok_or("missing retry pushback")?
+        .to_str()?
+        .parse::<i32>()?;
+    assert!((500..=1500).contains(&delay));
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilding_view_reports_the_last_committed_page() -> Result<(), Box<dyn std::error::Error>> {
+        let error = MaterializedViewStoreError::ConsumerRebuilding {
+            consumer: "recent_transactions",
+            applied_height: Some(12),
+            target_height: Some(30),
+        };
+        let status = Status::from(ExplorerError::from(error));
+        assert_view_rebuilding(&status, "recent_transactions", Some(("12", "30")))
+    }
 
     /// One representative of every [`ExplorerError`] variant.
     ///
@@ -178,6 +245,10 @@ mod tests {
             ExplorerError::invalid_request("probe"),
             ExplorerError::dependency_not_configured("probe"),
             ExplorerError::upstream_unreachable("probe"),
+            ExplorerError::MaterializedViewRebuilding(MaterializedViewRebuildingDetail {
+                consumer: "block_summary".to_owned(),
+                ..Default::default()
+            }),
             ExplorerError::not_materialized("probe"),
             ExplorerError::unsatisfied_precondition("probe"),
             ExplorerError::unsupported("probe"),
