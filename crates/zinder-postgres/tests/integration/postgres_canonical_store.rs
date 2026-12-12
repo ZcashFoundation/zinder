@@ -3941,6 +3941,118 @@ async fn refresh_admits_the_header_before_readiness_and_application_tables() -> 
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migration_refuses_schemas_containing_only_non_relational_objects() -> Result<()> {
+    let env = PostgresTestEnv::empty("objects").await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let schema = &env.schema_name;
+    for ddl in [
+        format!(r#"CREATE COLLATION {schema}.custom FROM "C""#),
+        format!(
+            "CREATE OPERATOR {schema}.=== (FUNCTION=pg_catalog.int4eq, LEFTARG=integer, RIGHTARG=integer)"
+        ),
+        format!("CREATE OPERATOR FAMILY {schema}.custom USING btree"),
+        format!("CREATE TEXT SEARCH CONFIGURATION {schema}.custom (COPY=pg_catalog.simple)"),
+        format!("CREATE TEXT SEARCH DICTIONARY {schema}.custom (TEMPLATE=pg_catalog.simple)"),
+        format!(
+            "CREATE CONVERSION {schema}.custom FOR 'LATIN1' TO 'UTF8' FROM pg_catalog.iso8859_1_to_utf8"
+        ),
+        format!("CREATE TYPE {schema}.custom AS ENUM ('value')"),
+        format!("CREATE FUNCTION {schema}.custom() RETURNS integer AS 'SELECT 1' LANGUAGE sql"),
+    ] {
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await?;
+        client.batch_execute(&ddl).await?;
+        assert!(
+            matches!(
+                probe_ready_store(&env.read_pool_config(), Network::ZcashRegtest).await,
+                Err(PostgresStoreError::Header(
+                    zinder_store::StoreAdmissionError::RebuildRequired
+                ))
+            ),
+            "accepted {ddl}"
+        );
+        assert!(
+            matches!(
+                zinder_postgres::apply_migrations(env.write_pool_config(), Network::ZcashRegtest)
+                    .await,
+                Err(PostgresStoreError::Header(
+                    zinder_store::StoreAdmissionError::RebuildRequired
+                ))
+            ),
+            "migrated {ddl}"
+        );
+        assert_eq!(
+            env.count_query(&format!(
+                "SELECT COUNT(*) FROM pg_class WHERE relnamespace = '{schema}'::regnamespace"
+            ))
+            .await?,
+            0
+        );
+        zinder_testkit::postgres::drop_test_schema(&client, schema).await?;
+    }
+    drop(client);
+    driver.await??;
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn permanent_connection_refusals_end_runtime_startup() -> Result<()> {
+    check_runtime_database("login_refusal", async |env, db| {
+        let login = db.login("zinder_reader").await?;
+        let mut bad_password = login.clone();
+        bad_password
+            .set_password(Some("invalid-fixture-password"))
+            .map_err(|()| eyre!("invalid test URL"))?;
+        let mut absent_db = login.clone();
+        absent_db.set_path(login.username());
+        let disabled = db.login("zinder_reader").await?;
+        db.admin
+            .batch_execute(&format!("ALTER ROLE {} NOLOGIN", disabled.username()))
+            .await?;
+        for (url, reason) in [
+            (bad_password, "POSTGRES_AUTHENTICATION_FAILED"),
+            (disabled, "POSTGRES_AUTHENTICATION_FAILED"),
+            (absent_db, "POSTGRES_DATABASE_NOT_FOUND"),
+        ] {
+            let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), &env.schema_name);
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                zinder_postgres::wait_for_runtime_role(&pool),
+            )
+            .await?
+            .err()
+            .ok_or_else(|| eyre!("expected {reason}"))?;
+            assert!(error.is_fatal_for_reader() && error.is_fatal_for_writer());
+            assert!(matches!(
+                error,
+                PostgresStoreError::AdmissionRefused { reason: actual } if actual == reason
+            ));
+        }
+        let mut offline = login;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        offline.set_host(Some("127.0.0.1"))?;
+        offline
+            .set_port(Some(listener.local_addr()?.port()))
+            .map_err(|()| eyre!("invalid test port"))?;
+        drop(listener);
+        let pool = PostgresPoolConfig::new(offline.as_str().to_owned().into(), &env.schema_name);
+        let error = zinder_postgres::check_runtime_role(pool)
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected connection failure"))?;
+        assert!(!error.is_fatal_for_reader() && !error.is_fatal_for_writer());
+        assert!(matches!(error, PostgresStoreError::Connect { .. }));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn pre_header_metadata_is_refused_before_any_application_table_is_read() -> Result<()> {
     let env = PostgresTestEnv::empty("pre_header").await?;
     let (client, connection) =

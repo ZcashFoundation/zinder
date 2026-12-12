@@ -357,7 +357,8 @@ pub(crate) fn prepare_view_store(
                 // Initial creation can stop between RocksDB's CURRENT and the
                 // header batch. Only this unpublished generation is disposable.
                 Err(MaterializedViewStoreError::Header(StoreAdmissionError::RebuildRequired)) => {
-                    std::fs::remove_dir_all(staging)
+                    rebuild
+                        .discard_staging()
                         .map_err(MaterializedViewStoreError::Generation)?;
                     open_view_generation(staging, budget, policy)?
                 }

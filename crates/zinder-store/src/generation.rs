@@ -193,9 +193,15 @@ impl DerivedStoreRebuild {
             selected.persist(root)?;
             id
         };
+        let staging = path(root, id)?;
+        // A crash during recursive deletion must never expose a half-deleted DB to admission.
+        let discarded = sibling(&staging, ".discarding")?;
+        if discarded.try_exists()? {
+            fs::remove_dir_all(discarded)?;
+        }
         Ok(Self {
             root: root.to_owned(),
-            staging: path(root, id)?,
+            staging,
             selected,
             _lock: lock,
         })
@@ -259,6 +265,20 @@ impl DerivedStoreRebuild {
         &self.staging
     }
 
+    /// Discards an incompatible, unpublished store while retaining its exclusive reservation.
+    pub fn discard_staging(&self) -> io::Result<()> {
+        if ActiveSet::read(&self.root)? != self.selected {
+            return Err(io::Error::other(
+                "derived generation changed during rebuild",
+            ));
+        }
+        let _directory = lock_retired(&self.staging)?;
+        let discarded = sibling(&self.staging, ".discarding")?;
+        fs::rename(&self.staging, &discarded)?;
+        File::open(parent(&self.staging))?.sync_all()?;
+        fs::remove_dir_all(discarded)
+    }
+
     /// Switches readers to the new generation after the writer has durably published READY.
     pub fn publish(mut self) -> io::Result<()> {
         if !self.staging.join("CURRENT").is_file() || ActiveSet::read(&self.root)? != self.selected
@@ -278,6 +298,31 @@ impl DerivedStoreRebuild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_staging_discard_resumes_without_touching_the_selected_store() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("wallet");
+        fs::create_dir(&root)?;
+        fs::write(root.join("CURRENT"), "old")?;
+        let pending = DerivedStoreRebuild::begin(&root, &root)?;
+        let staging = pending.staging_path().to_owned();
+        fs::create_dir(&staging)?;
+        fs::write(staging.join("CURRENT"), "obsolete")?;
+        let reader = pin(&staging)?;
+        assert!(pending.discard_staging().is_err());
+        assert_eq!(fs::read(staging.join("CURRENT"))?, b"obsolete");
+        drop(reader);
+        let discarded = sibling(&staging, ".discarding")?;
+        fs::rename(&staging, &discarded)?;
+        drop(pending);
+        let resumed = DerivedStoreRebuild::begin(&root, &root)?;
+        assert_eq!(resumed.staging_path(), staging);
+        assert!(!discarded.try_exists()?);
+        assert!(!staging.try_exists()?);
+        assert_eq!(fs::read(root.join("CURRENT"))?, b"old");
+        Ok(())
+    }
 
     #[test]
     fn derived_cutover_keeps_one_staging_path_and_fences_competing_writers() -> io::Result<()> {
