@@ -153,12 +153,16 @@ The `ci-postgres` profile applies the embedded migrations in an empty schema,
 checks the ledger, and compares `pg_dump --schema-only` with the golden SQL.
 The fixture settles two blocks, appends and replaces a live tip, and
 publishes a mempool snapshot. Every table must contain a row, so extend
-the fixture through the writer when adding a table. The test restores the
-schema and rows in isolation, then copies and verifies every blob the
-restored segment catalog references. After reapplying migrations, it reads
-compact blocks, raw blocks, and transactions from both settled history and
-the live tail. It also checks the displaced summary and detail, commitment
-roots, and mempool transaction and event.
+the fixture through the writer when adding a table.
+
+The test restores each saved PostgreSQL version in isolation, including
+its original migration ledger and every blob its segment catalog references.
+It checks the source version, runs production migrations, and compares each
+table's row count and SHA-256 digest with a fresh build. The digest ignores
+row order and the time each migration ran. The readers then verify compact
+blocks, raw blocks, and transactions from settled history and the live tail.
+They also check displaced blocks, commitment roots, and mempool data.
+
 Both local and container dumps set the session time zone to UTC. The test
 uses a non-UTC default to catch changes to timestamp output.
 The comparison excludes dump comments, random restriction tokens, owners,
@@ -178,10 +182,11 @@ For an intended change, follow [ADR-0004, decision 9](../adrs/0004-storage-and-d
    equivalence case under `golden_format_` and capture its inputs under
    `crates/zinder-testkit/tests/fixtures/v<N>/`. The compressed `.zst`
    checkpoints are one-time inputs because RocksDB assigns database IDs
-   and Zinder generates cursor keys. Never replace a released checkpoint.
+   and Zinder generates cursor keys. PostgreSQL SQL dumps and segment blobs
+   are also captured only when missing. Never replace a released checkpoint.
 3. Run `python3 scripts/check-formats.py --write` with the disposable database
    configured. The script reuses the physical inputs and regenerates the
-   vectors, manifests, signature, SQL, and pins. Review the diff, then run
+   vectors, manifests, signature, and pins. Review the diff, then run
    the checks above. A second generation must produce identical bytes.
 
 ### PostgreSQL gate

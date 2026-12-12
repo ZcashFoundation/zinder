@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::{collections::BTreeMap, process::Command};
 
 use eyre::{WrapErr as _, ensure};
 use tokio_postgres::{Client, config::Host};
@@ -183,40 +183,50 @@ async fn seed_writer_state(writer: &PostgresCanonicalWriter) -> Result<()> {
     Ok(())
 }
 
-async fn assert_populated_tables(client: &Client, schema: &str) -> Result<()> {
+type TableDigests = BTreeMap<String, (i64, String)>;
+
+async fn table_digests(client: &Client, schema: &str) -> Result<TableDigests> {
+    let mut digests = TableDigests::new();
     let tables = client
         .query(
-            "SELECT format('%I.%I', schemaname, tablename) FROM pg_catalog.pg_tables
+            "SELECT tablename, format('%I.%I', schemaname, tablename) FROM pg_catalog.pg_tables
              WHERE schemaname = $1 ORDER BY tablename",
             &[&schema],
         )
         .await?;
     ensure!(!tables.is_empty(), "postgres: no tables in {schema}");
     for row in tables {
-        let table: &str = row.get(0);
-        let count: i64 = client
-            .query_one(&format!("SELECT count(*) FROM {table}"), &[])
-            .await?
-            .get(0);
+        let name: &str = row.get(0);
+        let table: &str = row.get(1);
+        // Backfills may change heap order. Only the time of applying a step is run-specific.
+        let fields = if name == "schema_migrations" {
+            "to_jsonb(t) - 'applied_at'"
+        } else {
+            "to_jsonb(t)"
+        };
+        let sql = format!(
+            "SELECT count(*), encode(sha256(convert_to(jsonb_agg(r ORDER BY r)::text, 'UTF8')), 'hex')
+             FROM (SELECT {fields} AS r FROM {table} AS t) AS rows"
+        );
+        let summary = client.query_one(&sql, &[]).await?;
+        let count: i64 = summary.get(0);
         ensure!(
             count > 0,
             "postgres: empty table {table}, add a fixture row through its writer"
         );
+        digests.insert(name.to_owned(), (count, summary.get(1)));
     }
-    Ok(())
+    Ok(digests)
 }
 
-async fn restore_segment_blobs(
+async fn segment_blobs(
     client: &Client,
-    fresh: &PostgresTestEnv,
-    restored: &PostgresTestEnv,
-) -> Result<()> {
+    schema: &str,
+) -> Result<Vec<(String, SegmentBlobKey, u64)>> {
+    let mut blobs = Vec::new();
     let catalog = client
         .query(
-            &format!(
-                "SELECT * FROM {}.settled_segment_catalog ORDER BY start_height",
-                restored.schema_name
-            ),
+            &format!("SELECT * FROM {schema}.settled_segment_catalog ORDER BY start_height"),
             &[],
         )
         .await?;
@@ -231,31 +241,16 @@ async fn restore_segment_blobs(
             };
             let key = SegmentBlobKey::from_sha256(digest.try_into()?);
             let len = u64::try_from(row.try_get::<_, i64>(format!("{module}_byte_len").as_str())?)?;
-            let bytes = fresh
-                .blob_store
-                .read_range(key, len, 0, usize::try_from(len)?)
-                .await?;
             let module = module.replace('_', "-");
             let file = if catalog.len() == 1 {
                 format!("postgres-{module}.zseg")
             } else {
                 format!("postgres-{module}-{start}.zseg")
             };
-            let golden =
-                formats::vector("postgres", CANONICAL_SCHEMA_FORMAT_VERSION, &file, &bytes)
-                    .wrap_err_with(|| {
-                        format!("postgres: restoring {file} for catalog key {key}")
-                    })?;
-            restored.blob_store.put(key, golden.into()).await?;
-            restored.blob_store.verify(key, len).await?;
+            blobs.push((file, key, len));
         }
     }
-    assert_eq!(
-        restored.blob_store.usage().await?,
-        fresh.blob_store.usage().await?,
-        "postgres: segment catalog did not restore every fixture blob"
-    );
-    Ok(())
+    Ok(blobs)
 }
 
 async fn verify_restored_rows(env: &PostgresTestEnv, epoch: ChainEpoch) -> Result<()> {
@@ -330,15 +325,18 @@ async fn verify_restored_rows(env: &PostgresTestEnv, epoch: ChainEpoch) -> Resul
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL and pg_dump"]
-async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
-    let fresh = PostgresTestEnv::setup("golden").await?;
-    let version = CANONICAL_SCHEMA_FORMAT_VERSION;
-    let (client, connection) =
-        tokio_postgres::connect(fresh.write_url.expose_secret(), NoTls).await?;
-    let driver = tokio::spawn(connection);
-    let schema = &fresh.schema_name;
+async fn assert_checkpoint_version(client: &Client, schema: &str, version: u16) -> Result<()> {
+    let header = client
+        .query_one(
+            &format!("SELECT schema_version FROM {schema}.store_metadata WHERE id = 1"),
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        header.get::<_, i32>(0),
+        i32::from(version),
+        "postgres: {schema} header"
+    );
     let steps = client
         .query(
             &format!("SELECT version FROM {schema}.schema_migrations ORDER BY version"),
@@ -351,17 +349,14 @@ async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
             .map(|row| row.get::<_, i32>(0))
             .collect::<Vec<_>>(),
         (1..=i32::from(version)).collect::<Vec<_>>(),
-        "postgres: register all adjacent migrations through the current version"
+        "postgres: {schema} must contain every ledger entry through v{version}"
     );
-    let writer = seed_chain(&fresh).await?;
-    seed_writer_state(&writer).await?;
-    let epoch = writer.visible_epoch();
-    // Releasing the lease withdraws tip certification from the mempool snapshot.
-    drop(writer);
-    assert_populated_tables(&client, schema).await?;
-    let ddl = pg_dump(&fresh, &["--schema-only"])?;
-    let golden = formats::vector("postgres", version, "postgres.sql", ddl.as_bytes())?;
+    Ok(())
+}
 
+async fn check_current_writer(client: &Client, fresh: &PostgresTestEnv) -> Result<TableDigests> {
+    let schema = &fresh.schema_name;
+    let version = CANONICAL_SCHEMA_FORMAT_VERSION;
     client.batch_execute(&format!("
         UPDATE {schema}.store_metadata SET canonical_identity = 'canonical:00000000-0000-0000-0000-000000000001',
             visible_tip_published_at = 'epoch', updated_at = 'epoch';
@@ -374,33 +369,94 @@ async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
         UPDATE {schema}.canonical_standard_fee SET observed_at = 'epoch';
         UPDATE {schema}.schema_migrations SET applied_at = 'epoch';
     ")).await?;
-    let rows = pg_dump(&fresh, &["--data-only", "--column-inserts"])?;
+    let digests = table_digests(client, schema).await?;
+    assert_checkpoint_version(client, schema, version).await?;
+    let ddl = pg_dump(fresh, &["--schema-only"])?;
+    formats::vector("postgres", version, "postgres.sql", ddl.as_bytes())?;
+    let rows = pg_dump(fresh, &["--data-only", "--column-inserts"])?;
     ensure!(
         rows.contains("'1970-01-01 00:00:00+00'"),
         "postgres: pg_dump must render epoch timestamps in UTC"
     );
-    let seed = formats::vector("postgres", version, "postgres-rows.sql", rows.as_bytes())?;
+    formats::vector("postgres", version, "postgres-rows.sql", rows.as_bytes())?;
+    for (file, key, len) in segment_blobs(client, schema).await? {
+        let bytes = fresh
+            .blob_store
+            .read_range(key, len, 0, usize::try_from(len)?)
+            .await?;
+        formats::vector("postgres", version, &file, &bytes)
+            .wrap_err_with(|| format!("postgres: checking {file} for catalog key {key}"))?;
+    }
+    Ok(digests)
+}
 
-    let restored = PostgresTestEnv::empty("restored").await?;
-    for bytes in [golden, seed] {
+async fn restore_checkpoint(client: &Client, version: u16) -> Result<PostgresTestEnv> {
+    let restored = PostgresTestEnv::empty(&format!("restored_v{version}")).await?;
+    let schema = &restored.schema_name;
+    for file in ["postgres.sql", "postgres-rows.sql"] {
+        let sql = String::from_utf8(formats::read_fixture(version, file)?)?;
         client
-            .batch_execute(&String::from_utf8(bytes)?.replace("@schema@", &restored.schema_name))
+            .batch_execute(&sql.replace("@schema@", schema))
             .await?;
     }
-    restore_segment_blobs(&client, &fresh, &restored).await?;
-    apply_migrations(restored.write_pool_config(), Network::ZcashRegtest).await?;
-    assert_eq!(
-        migration_status(restored.write_pool_config(), Network::ZcashRegtest).await?,
-        Some(version)
-    );
-    assert_populated_tables(&client, &restored.schema_name).await?;
-    // The public mempool reader requires a live heartbeat even for a certified tip.
-    client.batch_execute(&format!(
-        "UPDATE {}.mempool_writer_state SET heartbeat_expires_at = clock_timestamp() + interval '1 minute'",
-        restored.schema_name
-    )).await?;
-    verify_restored_rows(&restored, epoch).await?;
+    assert_checkpoint_version(client, schema, version).await?;
+    for (file, key, len) in segment_blobs(client, schema).await? {
+        let bytes = formats::read_fixture(version, &file)
+            .wrap_err_with(|| format!("postgres: restoring {file} for catalog key {key}"))?;
+        restored.blob_store.put(key, bytes.into()).await?;
+        restored.blob_store.verify(key, len).await?;
+    }
+    Ok(restored)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL and pg_dump"]
+async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
+    let fresh = PostgresTestEnv::setup("golden").await?;
+    let (client, connection) =
+        tokio_postgres::connect(fresh.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let writer = seed_chain(&fresh).await?;
+    seed_writer_state(&writer).await?;
+    let epoch = writer.visible_epoch();
+    // Releasing the lease withdraws tip certification from the mempool snapshot.
+    drop(writer);
+    let expected = check_current_writer(&client, &fresh).await?;
+    let current = CANONICAL_SCHEMA_FORMAT_VERSION;
+    for version in 1..=current {
+        let restored = restore_checkpoint(&client, version).await?;
+        apply_migrations(restored.write_pool_config(), Network::ZcashRegtest).await?;
+        assert_eq!(
+            migration_status(restored.write_pool_config(), Network::ZcashRegtest).await?,
+            Some(current)
+        );
+        let schema = &restored.schema_name;
+        assert_checkpoint_version(&client, schema, current).await?;
+        let migrated = table_digests(&client, schema).await?;
+        assert_eq!(
+            migrated.len(),
+            expected.len(),
+            "postgres: v{version} table count"
+        );
+        for (table, digest) in &expected {
+            assert_eq!(
+                migrated.get(table),
+                Some(digest),
+                "postgres: v{version} migrated {table} differs from rebuilt"
+            );
+        }
+        assert_eq!(
+            restored.blob_store.usage().await?,
+            fresh.blob_store.usage().await?,
+            "postgres: v{version} segment catalog did not restore every fixture blob"
+        );
+        // The public mempool reader requires a live heartbeat even for a certified tip.
+        client.batch_execute(&format!(
+            "UPDATE {schema}.mempool_writer_state SET heartbeat_expires_at = clock_timestamp() + interval '1 minute'"
+        )).await?;
+        verify_restored_rows(&restored, epoch).await?;
+        restored.cleanup().await?;
+    }
     driver.abort();
-    restored.cleanup().await?;
     fresh.cleanup().await
 }
