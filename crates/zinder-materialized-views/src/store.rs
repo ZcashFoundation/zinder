@@ -1889,6 +1889,30 @@ impl MaterializedViewStore {
         !watch.stopped && current == watch
     }
 
+    /// Publishes a replayed sibling only while its terminal stop marker is absent.
+    pub fn publish_rebuild(
+        &self,
+        rebuild: zinder_store::DerivedStoreRebuild,
+    ) -> Result<(), MaterializedViewStoreError> {
+        if self.is_secondary || self.storage_path != rebuild.staging_path() {
+            return Err(MaterializedViewStoreError::InvalidOptions {
+                reason: "only the staged view primary can publish its rebuild",
+            });
+        }
+        // Every stop marker is committed under this lock. Keep it through the
+        // pointer switch so a stale gate notification cannot publish a stopped view.
+        let _revision = self.view_data_revision.lock();
+        if self.replay_stop_under_guard()?.is_some() {
+            return Err(MaterializedViewStoreError::Generation(
+                std::io::Error::other("replay stopped before view publication"),
+            ));
+        }
+        self.flush_wal_to_disk()?;
+        rebuild
+            .publish()
+            .map_err(MaterializedViewStoreError::Generation)
+    }
+
     /// Flushes the write-ahead log to disk so every prior write is durable.
     ///
     /// The materialized-view store opens with `sync_writes: false` by default,

@@ -359,16 +359,11 @@ async fn publish_rebuilt_views(
         () = gate.wait_for_replay() => {}
     }
     let store = views.clone();
-    tokio::task::spawn_blocking(move || {
-        store.flush_wal_to_disk()?;
-        rebuild
-            .publish()
-            .map_err(zinder_materialized_views::MaterializedViewStoreError::Generation)
-    })
-    .await
-    .map_err(|error| MaterializerError::BlockingTaskFailed {
-        reason: error.to_string(),
-    })??;
+    tokio::task::spawn_blocking(move || store.publish_rebuild(rebuild))
+        .await
+        .map_err(|error| MaterializerError::BlockingTaskFailed {
+            reason: error.to_string(),
+        })??;
     let composed = gate.readiness();
     publish_admitted(&composed.runtime_readiness(), &composed, views);
     Ok(())
@@ -693,6 +688,108 @@ mod tests {
         Ok(())
     }
 
+    fn legacy_view_root(canonical: &std::path::Path) -> eyre::Result<std::path::PathBuf> {
+        let root = zinder_materialized_views::MaterializedViewStore::path_for_canonical(canonical);
+        let old = zinder_store::open_bounded_rocksdb(
+            zinder_store::RocksDbOpenRole::Primary { path: &root },
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?;
+        old.db.put(b"legacy", b"unmodified")?;
+        Ok(root)
+    }
+
+    #[test]
+    fn interrupted_view_staging_restarts_only_on_rebuild_required() -> eyre::Result<()> {
+        use zinder_materialized_views::{
+            MATERIALIZED_VIEW_STORE_SUBDIR, MaterializedViewStoreError,
+        };
+        use zinder_store::{
+            CanonicalReorgPolicy, DerivedStoreRebuild, RocksDbOpenRole, RocksDbResourceBudget,
+            StoreAdmissionError, StoreHeader, open_bounded_rocksdb,
+        };
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let budget = RocksDbResourceBudget::for_local_tests();
+        for refusal in [
+            StoreAdmissionError::MigrationInProgress,
+            StoreAdmissionError::StoreNewerThanBinary,
+            StoreAdmissionError::RebuildRequired,
+        ] {
+            let temporary = tempfile::tempdir()?;
+            let root = legacy_view_root(temporary.path())?;
+            let pending = DerivedStoreRebuild::begin(&root, &root)?;
+            let staging = pending.staging_path().to_owned();
+            let interrupted = open_bounded_rocksdb(
+                RocksDbOpenRole::Primary { path: &staging },
+                budget,
+                |_, _| Vec::new(),
+            )?;
+            if refusal == StoreAdmissionError::MigrationInProgress {
+                interrupted
+                    .db
+                    .put(zinder_store::MIGRATION_JOURNAL_KEY, b"pending")?;
+            } else if refusal == StoreAdmissionError::StoreNewerThanBinary {
+                let mut writes = rust_rocksdb::WriteBatch::default();
+                StoreHeader {
+                    identity: MATERIALIZED_VIEW_STORE_SUBDIR.as_bytes(),
+                    schema_version: 2,
+                    compat_floor: 2,
+                }
+                .initialize(&mut writes);
+                interrupted.db.write(&writes)?;
+            }
+            drop(interrupted);
+            drop(pending);
+            let opened = super::prepare_view_store(temporary.path(), budget, policy);
+            if refusal == StoreAdmissionError::RebuildRequired {
+                let (store, rebuild) = opened?;
+                assert!(store.has_explorer_view_manifest());
+                assert_eq!(
+                    rebuild
+                        .ok_or_else(|| eyre::eyre!("missing rebuild"))?
+                        .staging_path(),
+                    staging
+                );
+            } else {
+                assert!(
+                    matches!(opened, Err(MaterializedViewStoreError::Header(error)) if error == refusal)
+                );
+                assert!(staging.join("CURRENT").exists());
+            }
+            assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_gate_notification_prevents_view_publication() -> eyre::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = legacy_view_root(temporary.path())?;
+        let (store, rebuild) = super::prepare_view_store(
+            temporary.path(),
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            zinder_store::CanonicalReorgPolicy::new(3)?,
+        )?;
+        let gate = super::ViewBackfillGate::new(super::ComposedReadiness::new(
+            super::Readiness::default(),
+            &[],
+        ));
+        gate.set_materialized_views_caught_up(true);
+        store.record_replay_stop(
+            zinder_materialized_views::MaterializedViewReplayStop::TransitionReplaced,
+        )?;
+        let result = super::publish_rebuilt_views(
+            rebuild.ok_or_else(|| eyre::eyre!("missing rebuild"))?,
+            &store,
+            &gate,
+            &super::CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(zinder_store::DerivedStoreRebuild::active_path(&root)?, root);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn incompatible_views_wait_for_replay_before_readers_switch()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -703,15 +800,9 @@ mod tests {
         };
 
         let temporary = tempfile::tempdir()?;
-        let root = MaterializedViewStore::path_for_canonical(temporary.path());
+        let root = legacy_view_root(temporary.path())?;
         let policy = CanonicalReorgPolicy::new(3)?;
         let budget = RocksDbResourceBudget::for_local_tests();
-        let old =
-            open_bounded_rocksdb(RocksDbOpenRole::Primary { path: &root }, budget, |_, _| {
-                Vec::new()
-            })?;
-        old.db.put(b"legacy", b"unmodified")?;
-        drop(old);
         let (store, rebuild) = super::prepare_view_store(temporary.path(), budget, policy)?;
         let rebuild = rebuild.ok_or("no rebuild")?;
         let staging = rebuild.staging_path().to_owned();
