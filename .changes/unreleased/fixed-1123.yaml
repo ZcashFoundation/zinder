@@ -1,0 +1,7 @@
+kind: fixed
+body: Wallets can rely on 52-byte Sapling, Orchard, and Ironwood ciphertext prefixes in compact lightwalletd responses from both settled history and the live tail. Compact nullifiers, note commitments, and ephemeral keys remain 32 bytes.
+time: 2026-12-12T06:24:48.310088643Z
+custom:
+    Bump: patch
+    PR: "1123"
+    Upgrade: compatible
