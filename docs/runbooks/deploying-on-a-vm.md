@@ -226,12 +226,32 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
 
 ## Upgrade, restart, and roll back
 
-Stop the old writers and readers before switching images. Keep a backup and
-allow space beside the store for changed column families. The Compose unit
-waits for `state-init` and then `zinder-migrate` to complete successfully
-before it launches the writer. With a native binary, run the target
-release's commands against the writer's data directory while it is offline.
-Set `ZINDER_NETWORK__NAME` to match the writer. This example uses mainnet.
+RocksDB restarts never run migrations. The Compose writer waits for
+`state-init` to prepare the volumes. A fresh installation and a compatible
+upgrade need no conversion. If release notes require a migration or a
+runtime reports `MIGRATION_REQUIRED`, stop the entire stack, including
+standalone readers and the materializer. Keep a backup and reserve space
+beside the store for changed column families.
+
+With the target image pulled and the Compose stack stopped, run the
+migration on the writer's volume. Keep the same environment and project
+name so the job selects the writer's network and paths.
+
+```bash
+(
+  set -e
+  cd /opt/zinder
+  for action in plan apply verify; do
+    docker compose --env-file /etc/zinder/deploy.env -f deploy/docker-compose.yml \
+      run --rm --no-deps zinder-index migrate "$action"
+  done
+)
+```
+
+With a native installation, stop `zinder-native.target` and use the target
+binary as the store owner. Match the writer's network and data directory.
+For example, on Mainnet with the default paths, run the following commands
+and check each exit status before continuing.
 
 ```bash
 export ZINDER_NETWORK__NAME=zcash-mainnet
@@ -241,12 +261,12 @@ zinder migrate apply --data-dir /var/lib/zinder
 zinder migrate verify --data-dir /var/lib/zinder
 ```
 
-Skip verification until first publication on a fresh installation. If
-interrupted, rerun `apply` or use `abort` before publication. After
-publication, keep the active pointer and its sibling directories together.
-For rollback across a raised compatibility floor, restore the pre-upgrade
-backup with the matching binary. Run `prune` offline only after accepting
-the new generation. [Migration commands](../reference/configuration.md#storage-migrations)
+Restart only after verification succeeds. If interrupted, rerun `apply` or
+use `abort` before publication. Keep the active pointer and its sibling
+directories together. For rollback across a raised compatibility floor,
+restore the pre-upgrade backup with the matching binary. Run `prune` offline
+after accepting the new generation. If a reader holds a retired generation,
+stop that reader and retry. [Migration commands](../reference/configuration.md#storage-migrations)
 describe each operation.
 
 Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the notes of every release up to and including the target, and complete the upgrade steps of each one in release order: a skipped release can require a migration or a rebuild that a later release does not repeat. The [upgrade classes](../../.changes/README.md#upgrade-classes) define each class and its rollback contract.
@@ -271,7 +291,9 @@ Releases up to v0.38.0 use the earlier classes `projection-layout` and `canonica
    docker compose --env-file /etc/zinder/deploy.env -f deploy/docker-compose.yml pull
    ```
 
-3. If the checked-out unit changed, reinstall `/opt/zinder/deploy/systemd/zinder.service` and reload systemd (`sudo cp /opt/zinder/deploy/systemd/zinder.service /etc/systemd/system/zinder.service && sudo systemctl daemon-reload`), keeping any `/etc/systemd/system/zinder.service.d/` drop-in aligned with your `/etc/zinder/docker-compose.override.yml`. Then restart `sudo systemctl restart zinder` (or restart `zinder-index` then `zinder-serve` cleanly; readers stop serving 5 minutes after `zinder-index` stops).
+3. If the release requires a migration, stop the stack and complete the offline procedure above.
+
+4. If the checked-out unit changed, reinstall `/opt/zinder/deploy/systemd/zinder.service` and reload systemd (`sudo cp /opt/zinder/deploy/systemd/zinder.service /etc/systemd/system/zinder.service && sudo systemctl daemon-reload`), keeping any `/etc/systemd/system/zinder.service.d/` drop-in aligned with your `/etc/zinder/docker-compose.override.yml`. Then restart `sudo systemctl restart zinder` (or restart `zinder-index` then `zinder-serve` cleanly; readers stop serving 5 minutes after `zinder-index` stops).
 
 To roll back across releases on `rocksdb`, check every release you step back over. If all of them are `compatible`, redeploy the earlier release against the existing store. Otherwise follow the rollback steps in each release's notes, newest first, or start the earlier release against a store path you kept, restore a matching backup or snapshot, or rebuild the affected stores from empty in clean paths.
 

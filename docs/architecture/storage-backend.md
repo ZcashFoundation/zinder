@@ -626,9 +626,17 @@ Allow time to read the entire history.
 
 To publish, the runner syncs and renames one pointer file and syncs its
 directory. Generation zero is the original directory. Runtime opens resolve
-the logical path through that pointer. The previous generation remains
-until `zinder migrate prune`. If pruning stops early, run it again to finish
-removing the superseded files.
+the logical path through that pointer. Secondary catch-up checks the
+selection before and after the read. A switch returns
+`STORE_GENERATION_CHANGED` and withdraws readiness. On retry the secondary
+opens the selected store, checks the header and store identity, and
+requires continuity with the last authenticated fence. The materializer
+defers backfills until replay catches up again.
+
+The previous generation remains until `zinder migrate prune`. Every
+secondary holds a shared lock on its generation directory. Pruning needs
+an exclusive lock on each retired directory. Stop any remaining readers
+and retry after an interruption or a busy directory.
 Only a contiguous chain of registered adjacent steps permits a migration.
 A gap requires a rebuild. The baseline has an empty RocksDB registry.
 

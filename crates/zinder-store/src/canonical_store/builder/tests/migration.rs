@@ -80,12 +80,21 @@ fn migration_abort_preserves_the_original_until_cutover() -> TestResult {
         let temp = TempDir::new()?;
         let root = temp.path().join("canonical");
         drop(published_loaded_store(&root, BlockHeight::new(2))?);
+        let mut reader = open_migration_reader(&root, &temp.path().join("reader"))?;
+        let before = reader.event_fence();
         process_crash::run_crash_child(
             "canonical_store::builder::tests::migration::migration_crash_child",
             &root,
             point,
         )?;
+        assert!(matches!(
+            reader.try_catch_up(),
+            Err(CanonicalStoreError::Header(
+                crate::StoreAdmissionError::MigrationInProgress
+            ))
+        ));
         let status = test_migration(&root, RocksDbMigration::Abort)?;
+        assert_eq!(reader.try_catch_up()?.after(), before);
         assert_eq!(status.schema_version, Some(1));
         assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
         assert!(RocksDbCanonicalStore::read_ready_summary(&root)?.is_some());
@@ -240,5 +249,92 @@ fn migration_resumes_after_the_batch_that_raises_the_floor_and_clears_the_cursor
             crate::StoreAdmissionError::StoreNewerThanBinary
         ))
     ));
+    Ok(())
+}
+
+fn open_migration_reader(
+    root: &std::path::Path,
+    secondary: &std::path::Path,
+) -> Result<crate::RocksDbCanonicalSecondary, Box<dyn std::error::Error>> {
+    Ok(
+        crate::RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+            root,
+            secondary,
+            Network::ZcashTestnet,
+            crate::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+            CanonicalReorgPolicy::new(100)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?,
+    )
+}
+
+#[test]
+fn migration_fences_open_secondaries_and_reopens_the_selected_generation() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    let mut reader = open_migration_reader(&root, &temp.path().join("reader"))?;
+    let before = reader.event_fence();
+    test_migration(&root, RocksDbMigration::Apply)?;
+    assert!(matches!(
+        reader.try_catch_up(),
+        Err(CanonicalStoreError::GenerationChanged)
+    ));
+    let outcome = reader.try_catch_up_following()?;
+    assert_eq!(outcome.before(), before);
+    assert_eq!(outcome.after(), before);
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Prune)?.retained_generations,
+        0
+    );
+    assert!(!root.join("CURRENT").exists());
+    assert_eq!(reader.try_catch_up()?.after(), before);
+    Ok(())
+}
+
+#[test]
+fn migration_refuses_to_prune_a_generation_held_by_a_secondary() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    let reader = open_migration_reader(&root, &temp.path().join("reader"))?;
+    test_migration(&root, RocksDbMigration::Apply)?;
+    assert!(test_migration(&root, RocksDbMigration::Prune).is_err());
+    assert!(root.join("CURRENT").exists());
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Status)?.retained_generations,
+        1
+    );
+    drop(reader);
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Prune)?.retained_generations,
+        0
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_retry_never_accepts_the_old_generation_after_a_floor_raise() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    let mut reader = open_migration_reader(&root, &temp.path().join("reader"))?;
+    crate::canonical_store::migration::test_migration_raising_floor(
+        &root,
+        RocksDbMigration::Apply,
+    )?;
+    assert!(matches!(
+        reader.try_catch_up_following(),
+        Err(CanonicalStoreError::GenerationChanged)
+    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            reader.try_catch_up(),
+            Err(CanonicalStoreError::Header(
+                crate::StoreAdmissionError::StoreNewerThanBinary
+            ))
+        ));
+    }
     Ok(())
 }

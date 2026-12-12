@@ -130,11 +130,15 @@ fn header(db: &DB) -> Result<StoreHeader, Error> {
 impl RocksDbCanonicalStore {
     /// Resolves the selected physical generation. An unpublished migration fences runtime opens.
     pub fn active_path(root: &Path) -> Result<PathBuf, Error> {
+        generation::path(root, Self::active_generation(root)?).map_err(io_at(root))
+    }
+
+    pub(super) fn active_generation(root: &Path) -> Result<u64, Error> {
         let set = ActiveSet::read(root).map_err(io_at(root))?;
         if set.migration.is_some() {
             return Err(StoreAdmissionError::MigrationInProgress.into());
         }
-        generation::path(root, set.current).map_err(io_at(root))
+        Ok(set.current)
     }
 
     /// Runs one offline migration operation. A fresh directory is left for the writer to build.
@@ -474,9 +478,11 @@ fn remove_tree(path: &Path) -> Result<(), Error> {
 fn prune(path: &Path) -> Result<(), Error> {
     // The logical root can also contain independently owned materialized views.
     // A previous destroy may have removed CURRENT before the last table or WAL.
-    if path.try_exists().map_err(io_at(path))? {
-        DB::destroy(&Options::default(), path).map_err(rocks)?;
+    if !path.try_exists().map_err(io_at(path))? {
+        return Ok(());
     }
+    let _retired = generation::lock_retired(path).map_err(io_at(path))?;
+    DB::destroy(&Options::default(), path).map_err(rocks)?;
     remove_tree(&path.join(crate::SEGMENTS_DIR_NAME))?;
     for name in [
         CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,

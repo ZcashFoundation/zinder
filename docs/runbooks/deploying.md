@@ -43,6 +43,11 @@ First sync time depends on writer cores, node throughput, and disk speed; see [I
 
 A `rocksdb` deployment cannot spread readers across hosts. The shipped [deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) runs `replicas: 1` against a single `ReadWriteOnce` PVC mounted at `/var/lib/zinder` with `fsGroup: 10001`, because writer primaries and RocksDB secondaries share one local POSIX filesystem. To run readers on several hosts, in a multi-replica Kubernetes `Deployment`, or on a diskless platform such as Google Cloud Run, use the `postgres` topology ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
 
+RocksDB deployments start without a migration job. If the release requires
+an offline conversion or startup reports `MIGRATION_REQUIRED`, stop every
+role and follow the [VM](deploying-on-a-vm.md#upgrade-restart-and-roll-back)
+or [single-volume](deploying-single-volume.md#migrate-the-volume) procedure.
+
 <a id="stateless-readers-on-postgresql"></a>
 
 ### Stateless readers on PostgreSQL
@@ -84,6 +89,20 @@ across the cluster, so use them only within one trust boundary.
    Keep a database backup and matching segment objects for rollback.
    [Migration commands](../reference/configuration.md#storage-migrations)
    describe the checks.
+
+For Docker Compose, the [PostgreSQL overlay](../../deploy/docker-compose.postgres.yml)
+runs `zinder migrate apply` in a separate container before starting the
+writer. Use it for the initial schema and online expand steps. Set
+`DEPLOY_MIGRATE_ENV` to a private file containing only the owner URL setting,
+`DEPLOY_INDEX_ENV` to the writer settings, and `DEPLOY_ZINDER_ENV` to the
+shared `light-wallet` settings with the reader URL, schema, and TLS policy.
+Prepare the login grants above before bringing up the stack. Use both files
+for all Compose operations.
+
+```bash
+docker compose --env-file /etc/zinder/deploy.env \
+  -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml up -d
+```
 
 With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace, scale, and upgrade them one at a time. A `postgres` deployment has these parts:
 

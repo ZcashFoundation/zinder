@@ -35,7 +35,8 @@ For RocksDB, supply the writer's `network.name` (`ZINDER_NETWORK__NAME`).
 Every action checks the stored network before changing a generation or
 removing a rollback copy. Use the writer's logical `storage.path` or the canonical path under
 `--data-dir` or `storage.data_dir`. Keep the logical path unchanged after
-cutover. Stop writers and readers before applying a change.
+cutover. RocksDB startup never runs a conversion. On `MIGRATION_REQUIRED`,
+stop writers and readers before applying the change explicitly.
 
 | Action | RocksDB behavior |
 | --- | --- |
