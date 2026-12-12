@@ -12,9 +12,9 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 
 ## Decision
 
-Each degraded entry in the protobuf report carries `dependency` and
-`dependency_cause`. A reader can distinguish the failing dependency from
-the cause that gates the service.
+In the protobuf report, each `ReadinessDependency` identifies the affected
+`dependency` and its `cause`. The top-level `ReadinessReport.cause` determines
+whether the service admits traffic.
 
 1. **The serving pair alone admits traffic.** For native query and compatibility wallet serving, admission is the published canonical-and-wallet pair. For light-wallet serving, it is the published canonical generation at a fence the writer attests, with an upgrade schedule the writer attests. Every rule that guards the served chain still refuses traffic; [Readiness](../reference/readiness.md#wallet-serving-readers) lists them.
 2. **Dependency health is separate from writer attestation.** A node or ingest-control dependency failure appears under `degraded`. Loss of writer attestation closes the traffic gate when the staleness ceiling passes (decision 5). A parked writer's halt refuses traffic from any input.
@@ -88,7 +88,7 @@ the cause that gates the service.
 
 ## Revision history
 
-- 2026-12-12. Named the degraded dependency on the native readiness report.
+- 2026-12-12. Documented the native `ReadinessDependency.dependency` and `ReadinessDependency.cause` fields.
 
 - 2026-12-06. Decision 11 keeps readers serving below a writer that holds at an undecodable upgrade and refuses only answers that depend on the chain tip, across the wallet, lightwalletd, Explorer, and Cipherscan surfaces. Those answers gain a refusal while readiness admits traffic, and `ReadinessCause` gains `upgrade_not_decodable`, so the change shares `contract_revision` 18 with the other changes of this release window.
 - 2026-12-01. Retired compact-blocks compatibility serving from Context, Decision 1, and Evidence; light-wallet and wallet remain the compatibility serving compositions.
