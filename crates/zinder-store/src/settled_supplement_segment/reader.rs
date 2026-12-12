@@ -249,6 +249,12 @@ impl ChunkCache {
         Some(bytes)
     }
 
+    fn contains(&self, reader_id: &Arc<()>, chunk_idx: usize) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| Arc::ptr_eq(&entry.reader_id, reader_id) && entry.chunk_idx == chunk_idx)
+    }
+
     fn insert(&mut self, entry: CachedChunk) {
         if self.get(&entry.reader_id, entry.chunk_idx).is_some() {
             return;
@@ -679,6 +685,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         mut drop_behind: Option<ScanDropBehind<'_, S>>,
     ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
         let plan = self.index.plan_block_range(start_height, end_height)?;
+        if let Some(first_chunk) = plan.chunks().first() {
+            self.prefetch_chunk(first_chunk);
+        }
         let row_range = plan.row_index_range();
         let raw_row_index = read_range_or_latch(&self.source, row_range, || {
             mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
@@ -703,6 +712,37 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             records.extend(self.read_chunk_rows(step, verified_rows, drop_behind.as_mut())?);
         }
         Ok(records)
+    }
+
+    /// Starts fetching `step`'s compressed chunk unless the shared chunk
+    /// cache already holds it decoded.
+    fn prefetch_chunk(&self, step: &SupplementChunkReadStep) {
+        if !CHUNK_CACHE
+            .lock()
+            .contains(&self.cache_id, step.chunk_idx())
+        {
+            self.source.prefetch(step.compressed_range());
+        }
+    }
+
+    /// Starts fetching the row index slice and compressed chunk that splicing
+    /// `height` for `selection` needs, without waiting for either.
+    ///
+    /// A height the splice would refuse is ignored here; the splice reports it.
+    pub(crate) fn prefetch_splice(
+        &self,
+        height: BlockHeight,
+        selection: CompactBlockSpliceSelection,
+    ) {
+        let Ok(plan) = self.index.plan_splice_range(height, height, selection) else {
+            return;
+        };
+        self.source.prefetch(plan.row_index_range());
+        for step in plan.chunks() {
+            if step.compressed_range().is_some() {
+                self.prefetch_chunk(step.decode_step());
+            }
+        }
     }
 
     fn read_chunk_rows(
@@ -981,6 +1021,17 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     ) -> Result<bool, SettledSupplementSegmentError> {
         for row_idx in plan.first_row()..=plan.last_row() {
             self.index.ensure_row_not_invalid(row_idx)?;
+        }
+        let mut needed_chunks = plan
+            .chunks()
+            .iter()
+            .filter(|step| step.compressed_range().is_some());
+        let first_chunk = match request.order {
+            HeightOrder::Ascending => needed_chunks.next(),
+            HeightOrder::Descending => needed_chunks.next_back(),
+        };
+        if let Some(step) = first_chunk {
+            self.prefetch_chunk(step.decode_step());
         }
         let row_range = plan.row_index_range();
         let raw_row_index = read_range_or_latch(&self.source, row_range, || {

@@ -644,7 +644,6 @@ impl SettledSegmentReaderCache {
     }
 
     /// Returns `true` when `kind` for `start_height` is currently cached open.
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn contains_module(
         &self,

@@ -3,7 +3,10 @@
 
 use std::{
     borrow::Cow,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -14,13 +17,13 @@ use crate::{
     ArtifactFamily, HeightOrder,
     settled_segment_metrics::{UnaryReadPhase, UnaryReadPhaseMetrics},
     settled_shielded_segment::{
-        BoundedShieldedRangePlan, ShieldedPlanExecution, ShieldedProjectionSelection,
-        ShieldedRangeByteBudget, ShieldedReadScratch, project_shielded_block_wire_with_scratch,
-        synthesize_empty_nullifier_payload,
+        BoundedShieldedRangePlan, SettledShieldedSegmentReader, ShieldedPlanExecution,
+        ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedReadScratch,
+        project_shielded_block_wire_with_scratch, synthesize_empty_nullifier_payload,
     },
     settled_supplement_segment::{
-        CompactBlockSpliceSelection, SupplementSplicePlan, SupplementSpliceRequest,
-        splice_compact_block_wire,
+        CompactBlockSpliceSelection, SettledSupplementSegmentReader, SupplementSplicePlan,
+        SupplementSpliceRequest, splice_compact_block_wire,
     },
 };
 
@@ -33,7 +36,7 @@ use super::{
         require_retained_compact_blocks, retained_compact_block_span,
     },
     settled_segments::{
-        layout::SettledSegmentIndexEntry,
+        layout::{SettledSegmentIndexEntry, SettledSegmentKind},
         store_access::{
             SegmentStoreContext, fetch_live_tail_batch_pinned, map_settled_segments_read_error,
             map_shielded_read_error, map_supplement_read_error, open_shielded_segment_reader,
@@ -169,17 +172,8 @@ fn read_settled_unary_compact_block(
         || Cow::Owned(UnaryReadPhaseMetrics::new()),
         |cache| Cow::Borrowed(cache.unary_read_phases()),
     );
-    let shielded = phases.time(UnaryReadPhase::ShieldedReader, || {
-        open_shielded_segment_reader(ctx, entry)
-    })?;
     let may_need_supplement = selection.include_transparent || selection.retain_all_transactions;
-    let sup_reader = if may_need_supplement {
-        phases.time(UnaryReadPhase::SupplementReader, || {
-            open_supplement_segment_reader(ctx, entry)
-        })?
-    } else {
-        None
-    };
+    let (shielded, sup_reader) = acquire_unary_readers(ctx, entry, &phases, height, selection)?;
     let has_tag1 = if let Some(sup) = &sup_reader {
         let (has_wide_fee, has_transparent) = sup
             .unary_splice_flags_at(height)
@@ -229,6 +223,75 @@ fn read_settled_unary_compact_block(
             sup.splice_block_wire(height, &shielded_block.payload(), selection)
         })
         .map_err(map_supplement_read_error)
+}
+
+type UnaryReaders = (
+    Arc<SettledShieldedSegmentReader>,
+    Option<Arc<SettledSupplementSegmentReader>>,
+);
+
+/// Gets the readers a settled single-block read needs and starts fetching
+/// the bytes the read will take from each.
+///
+/// When neither reader is resident, the supplement reader opens on a scoped
+/// thread while this thread opens the shielded reader, so the two cold opens
+/// and the reads they start overlap instead of waiting on each other. The
+/// cache's singleflight and identity checks apply to both opens unchanged.
+/// Each read adds at most one thread, for one open; if the thread cannot
+/// start, the opens run in turn.
+fn acquire_unary_readers(
+    ctx: SegmentStoreContext<'_>,
+    entry: &SettledSegmentIndexEntry,
+    phases: &UnaryReadPhaseMetrics,
+    height: BlockHeight,
+    selection: CompactBlockSpliceSelection,
+) -> Result<UnaryReaders, CanonicalStoreError> {
+    let may_need_supplement = selection.include_transparent || selection.retain_all_transactions;
+    let open_shielded = || -> Result<_, CanonicalStoreError> {
+        let reader = phases.time(UnaryReadPhase::ShieldedReader, || {
+            open_shielded_segment_reader(ctx, entry)
+        })?;
+        reader.prefetch_block(height);
+        Ok(reader)
+    };
+    let open_supplement = || -> Result<_, CanonicalStoreError> {
+        if !may_need_supplement {
+            return Ok(None);
+        }
+        let reader = phases.time(UnaryReadPhase::SupplementReader, || {
+            open_supplement_segment_reader(ctx, entry)
+        })?;
+        if let Some(reader) = &reader {
+            reader.prefetch_splice(height, selection);
+        }
+        Ok(reader)
+    };
+    if !(may_need_supplement && neither_reader_resident(ctx, entry)) {
+        return Ok((open_shielded()?, open_supplement()?));
+    }
+    std::thread::scope(|scope| {
+        let supplement = std::thread::Builder::new()
+            .name("zinder-settled-supplement".to_owned())
+            .spawn_scoped(scope, open_supplement);
+        let shielded = open_shielded();
+        let supplement = match supplement {
+            Ok(handle) => handle
+                .join()
+                .map_err(|_| CanonicalStoreError::SettledSegment {
+                    reason: "settled supplement reader thread panicked".to_owned(),
+                })?,
+            Err(_) => open_supplement(),
+        };
+        Ok((shielded?, supplement?))
+    })
+}
+
+fn neither_reader_resident(ctx: SegmentStoreContext<'_>, entry: &SettledSegmentIndexEntry) -> bool {
+    entry.modules.supplement
+        && ctx.segment_cache.is_some_and(|cache| {
+            !cache.contains_module(entry.start_height, SettledSegmentKind::Shielded)
+                && !cache.contains_module(entry.start_height, SettledSegmentKind::Supplement)
+        })
 }
 
 pub(super) fn encoded_compact_block_range_up_to(
@@ -2903,6 +2966,45 @@ mod tests {
             )?;
             assert_eq!(encoded.payload().as_ref(), expected.as_slice());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cold_unary_read_opens_both_readers_once_and_surfaces_a_failed_open() -> TestOutcome {
+        use crate::canonical_store::settled_segments::{
+            cache::SettledSegmentReaderCache,
+            layout::{SettledSegmentFilePaths, SettledSegmentKind},
+        };
+
+        let dir = TempDir::new()?;
+        let (db, artifacts, entry) = seed_spliced_settled_and_live_store(dir.path(), None)?;
+        let cache = SettledSegmentReaderCache::with_default_capacity(dir.path(), false)?;
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: None,
+        };
+        assert_unary_parity_at(ctx, BlockHeight::new(16), &artifacts[15])?;
+        assert_eq!(cache.open_count(SettledSegmentKind::Shielded), 1);
+        assert_eq!(cache.open_count(SettledSegmentKind::Supplement), 1);
+
+        let supplement = SettledSegmentFilePaths::for_entry(dir.path(), &entry)?
+            .supplement
+            .ok_or("missing supplement path")?;
+        std::fs::remove_file(supplement)?;
+        let cold_cache = SettledSegmentReaderCache::with_default_capacity(dir.path(), false)?;
+        let cold_ctx = SegmentStoreContext {
+            segment_cache: Some(&cold_cache),
+            ..ctx
+        };
+        assert!(matches!(
+            encoded_compact_block_at_for_context(
+                cold_ctx,
+                BlockHeight::new(16),
+                CompactBlockSpliceSelection::FULL_BLOCK,
+            ),
+            Err(CanonicalStoreError::SettledSegment { .. })
+        ));
         Ok(())
     }
 
