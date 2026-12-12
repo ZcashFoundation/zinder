@@ -278,17 +278,14 @@ impl VerifiedDir {
         &self.display_path
     }
 
-    /// Returns whether `path` is this handle's path and still names the
-    /// directory the handle opened, rather than one that replaced it.
-    pub(super) fn still_opens(&self, path: &Path) -> bool {
-        if self.display_path != path {
+    /// True only when both handles prove the same directory identity at
+    /// the same path. Non-Unix handles cannot establish that identity.
+    pub(super) fn still_opens(&self, current: &Self) -> bool {
+        if self.display_path != current.display_path {
             return false;
         }
         #[cfg(unix)]
         {
-            let Ok(current) = Self::open_root_existing(path) else {
-                return false;
-            };
             matches!(
                 (rustix::fs::fstat(&self.fd), rustix::fs::fstat(&current.fd)),
                 (Ok(opened), Ok(now)) if opened.st_dev == now.st_dev && opened.st_ino == now.st_ino
@@ -296,7 +293,7 @@ impl VerifiedDir {
         }
         #[cfg(not(unix))]
         {
-            true
+            false
         }
     }
 

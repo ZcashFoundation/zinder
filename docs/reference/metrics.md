@@ -808,8 +808,9 @@ admission under the `zinder::store` target: `open_ms`, `control_ms`,
 
 The `kind` label is `shielded` for `ZSHRNG02`, `supplement` for `ZSTSUP01`,
 and `block_blob` for `ZSBLKB01`. Cache metrics sum across the process's
-canonical settled-segment reader caches. The serving generations of one store
-share one cache, so they count each resident reader once.
+canonical settled-segment reader caches. Each resident reader counts once,
+even when several generations share it. Older caches contribute until their
+last generation closes.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |

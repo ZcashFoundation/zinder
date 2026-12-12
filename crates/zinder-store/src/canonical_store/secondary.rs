@@ -154,7 +154,7 @@ impl RocksDbCanonicalSecondary {
         expected_reorg_policy: super::CanonicalReorgPolicy,
         resources: impl Into<RocksDbOpenResources>,
     ) -> Result<Self, CanonicalStoreError> {
-        let (secondary, admission) = Self::open_ready_with_expectation(
+        let (mut secondary, admission) = Self::open_ready_with_expectation(
             primary_path.as_ref(),
             secondary_path.as_ref(),
             &CanonicalStoreAdmissionExpectation::from_activations(
@@ -165,7 +165,7 @@ impl RocksDbCanonicalSecondary {
             resources.into(),
             canonical_column_family_descriptors,
         )?;
-        secondary.record_admission(StoreRole::CanonicalSecondary, &admission);
+        secondary.commit_admission(StoreRole::CanonicalSecondary, &admission, true);
         Ok(secondary)
     }
 
@@ -185,7 +185,7 @@ impl RocksDbCanonicalSecondary {
         expected_reorg_policy: super::CanonicalReorgPolicy,
         resources: impl Into<RocksDbOpenResources>,
     ) -> Result<Self, CanonicalStoreError> {
-        let (secondary, admission) = Self::open_ready_with_expectation(
+        let (mut secondary, admission) = Self::open_ready_with_expectation(
             primary_path.as_ref(),
             secondary_path.as_ref(),
             &CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
@@ -196,7 +196,7 @@ impl RocksDbCanonicalSecondary {
             resources.into(),
             canonical_column_family_descriptors,
         )?;
-        secondary.record_admission(StoreRole::CanonicalSecondary, &admission);
+        secondary.commit_admission(StoreRole::CanonicalSecondary, &admission, true);
         Ok(secondary)
     }
 
@@ -280,16 +280,8 @@ impl RocksDbCanonicalSecondary {
                 });
             }
         }
-        let segment_cache = match resources.settled_segment_readers() {
-            Some(shared) => shared.admit(
-                &primary_path,
-                &opened_control.cursor_auth_key,
-                &sealed_segments,
-            )?,
-            None => {
-                SettledSegmentReaderCache::with_admitted_corpus(&primary_path, &sealed_segments)?
-            }
-        };
+        let segment_cache =
+            SettledSegmentReaderCache::with_admitted_corpus(&primary_path, &sealed_segments)?;
         segment_cache.replace_payload_vouchers(recorded_payload_vouchers(&primary_path));
         admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
@@ -413,11 +405,7 @@ impl RocksDbCanonicalSecondary {
             .secondary_path
             .clone_from(&self.open_settings.secondary_path);
         fresh.open_settings.recovery_directory = Some(directory);
-        admission.record(role, fresh.sealed_segments.len());
-        fresh
-            .read_caches
-            .settled
-            .record_corpus_admission_transition(role, !self.read_caches.settled.constrained());
+        fresh.commit_admission(role, &admission, !self.read_caches.settled.constrained());
         Ok(fresh)
     }
 
@@ -859,9 +847,25 @@ impl RocksDbCanonicalSecondary {
         Ok(())
     }
 
-    pub(super) fn record_admission(&self, role: StoreRole, admission: &AdmissionPhaseTimer) {
+    pub(super) fn commit_admission(
+        &mut self,
+        role: StoreRole,
+        admission: &AdmissionPhaseTimer,
+        warn_if_constrained: bool,
+    ) {
+        if let Some(shared) = self.open_settings.resources.settled_segment_readers() {
+            shared.commit(
+                &self.cursor_auth_key,
+                &mut self.read_caches.settled,
+                role,
+                warn_if_constrained,
+            );
+        } else {
+            self.read_caches
+                .settled
+                .record_corpus_admission_transition(role, warn_if_constrained);
+        }
         admission.record(role, self.sealed_segments.len());
-        self.read_caches.settled.record_corpus_admission(role);
     }
 
     #[cfg(test)]

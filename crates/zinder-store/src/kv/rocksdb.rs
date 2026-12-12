@@ -185,8 +185,8 @@ impl std::fmt::Debug for SharedBlockCache {
 
 /// The caches and cumulative statistics shared by secondary generations of one store.
 ///
-/// Canonical secondaries opened with these resources also share one settled
-/// segment reader cache.
+/// On Unix, canonical secondaries can reuse settled segment readers when
+/// the store, measured prefix, and memory budget still match.
 #[derive(Clone)]
 pub struct SharedSecondaryResources {
     budget: RocksDbResourceBudget,

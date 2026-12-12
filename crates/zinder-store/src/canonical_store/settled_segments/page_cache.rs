@@ -1,6 +1,6 @@
 //! Page-cache policy for the settled corpus admitted by one canonical open.
 
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, sync::Arc};
 
 use zinder_core::BlockHeight;
 
@@ -13,12 +13,12 @@ use super::{
     },
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(in crate::canonical_store) struct SettledSegmentPageCache {
     corpus_bytes: u64,
     memory_budget: Option<NonZeroU64>,
-    /// Last height of the strides `corpus_bytes` counts.
-    measured_through: Option<BlockHeight>,
+    /// A stride stays pinned even when none of its readers are resident.
+    measured: Arc<[SettledSegmentIndexEntry]>,
 }
 
 impl SettledSegmentPageCache {
@@ -30,7 +30,7 @@ impl SettledSegmentPageCache {
         Ok(Self {
             corpus_bytes: corpus_bytes(root, entries)?,
             memory_budget,
-            measured_through: last_height(entries),
+            measured: entries.into(),
         })
     }
 
@@ -41,24 +41,38 @@ impl SettledSegmentPageCache {
         root: &VerifiedDir,
         entries: &[SettledSegmentIndexEntry],
     ) -> Result<Self, SettledSegmentsError> {
+        let through = self.measured_through();
         let unmeasured = entries.partition_point(|entry| {
-            self.measured_through
-                .is_some_and(|through| entry.end_block.height <= through)
+            through.is_some_and(|height| entry.end_block.height <= height)
         });
         let entries = &entries[unmeasured..];
+        if entries.is_empty() {
+            return Ok(self);
+        }
         let added = corpus_bytes(root, entries)?;
         Ok(Self {
             corpus_bytes: add_bytes(self.corpus_bytes, added)?,
-            measured_through: last_height(entries).or(self.measured_through),
+            measured: self.measured.iter().chain(entries).cloned().collect(),
             ..self
         })
     }
 
-    pub(super) const fn measured_through(self) -> Option<BlockHeight> {
-        self.measured_through
+    pub(super) fn measured_through(&self) -> Option<BlockHeight> {
+        self.measured.last().map(|entry| entry.end_block.height)
     }
 
-    fn constrained_budget(self) -> Option<NonZeroU64> {
+    pub(super) fn extends(&self, previous: &Self) -> bool {
+        self.memory_budget == previous.memory_budget
+            && self.measured.starts_with(&previous.measured)
+    }
+
+    pub(super) fn contains(&self, pin: &SettledSegmentIndexEntry) -> bool {
+        self.measured
+            .binary_search_by_key(&pin.start_height, |entry| entry.start_height)
+            .is_ok_and(|position| self.measured[position] == *pin)
+    }
+
+    fn constrained_budget(&self) -> Option<NonZeroU64> {
         self.memory_budget
             .filter(|budget| budget.get() < self.corpus_bytes)
     }
@@ -67,7 +81,7 @@ impl SettledSegmentPageCache {
         clippy::cast_precision_loss,
         reason = "Prometheus gauges use f64 samples"
     )]
-    pub(super) fn record_admission(self, role: StoreRole, warn_if_constrained: bool) {
+    pub(super) fn record_admission(&self, role: StoreRole, warn_if_constrained: bool) {
         let store_role = role.as_str();
         let corpus_bytes = self.corpus_bytes;
         let budget_bytes = self
@@ -91,13 +105,9 @@ impl SettledSegmentPageCache {
         }
     }
 
-    pub(super) fn constrained(self) -> bool {
+    pub(super) fn constrained(&self) -> bool {
         self.constrained_budget().is_some()
     }
-}
-
-fn last_height(entries: &[SettledSegmentIndexEntry]) -> Option<BlockHeight> {
-    entries.last().map(|entry| entry.end_block.height)
 }
 
 fn corpus_bytes(
@@ -158,7 +168,7 @@ fn scan_cache_is_constrained_only_when_the_corpus_exceeds_a_finite_budget() {
         let page_cache = SettledSegmentPageCache {
             corpus_bytes: 1024,
             memory_budget: budget,
-            measured_through: None,
+            measured: Arc::default(),
         };
         assert_eq!(page_cache.constrained(), expected);
     }

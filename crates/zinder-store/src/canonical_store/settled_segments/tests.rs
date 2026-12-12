@@ -1433,6 +1433,81 @@ fn reader_cache_enforces_lru_eviction_and_identity_checks() -> TestResult {
 }
 
 #[test]
+fn shared_readers_pin_even_unopened_strides() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 2, 4, SettledSegmentModules::default())?;
+    let shared = SharedSettledSegmentReaders::default();
+    let key = [1; 32];
+    let first = shared.admit(dir.path(), &key, &entries)?;
+    let mut changed = entries.clone();
+    let checkpoint = entries[0].end_sequence_checkpoint;
+    changed[0].end_sequence_checkpoint = CanonicalSequenceCheckpoint::from_admitted_parts(
+        checkpoint.through(),
+        checkpoint.retained_block_count(),
+        checkpoint.sequence_digest(),
+        checkpoint.logical_replay_bytes() + 1,
+    );
+    let second = shared.admit(dir.path(), &key, &changed)?;
+    assert!(!Arc::ptr_eq(&first, &second));
+    for (cache, entry) in [(&first, &entries[0]), (&second, &changed[0])] {
+        let reader = cache.get_or_open_shielded(entry)?;
+        let range = BlockHeightRange::inclusive(entry.start_height, entry.end_block.height);
+        assert_eq!(
+            reader
+                .read_default_range(range, HeightOrder::Ascending)?
+                .len(),
+            4
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shorter_unread_corpus_keeps_the_longer_cache_in_the_shared_slot() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 2, 4, SettledSegmentModules::default())?;
+    let shared = SharedSettledSegmentReaders::default();
+    let key = [1; 32];
+    let first = shared.admit(dir.path(), &key, &entries)?;
+    let shorter = shared.admit(dir.path(), &key, &entries[..1])?;
+    assert!(!Arc::ptr_eq(&first, &shorter));
+    assert!(Arc::ptr_eq(
+        &first,
+        &shared.admit(dir.path(), &key, &entries)?
+    ));
+    Ok(())
+}
+
+#[test]
+fn shared_readers_resample_the_budget_in_both_directions() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 1, 4, SettledSegmentModules::default())?;
+    let shared = SharedSettledSegmentReaders::default();
+    let admit = |budget| -> Result<_, SettledSegmentsError> {
+        let mut cache =
+            SettledSegmentReaderCache::with_corpus_budget(dir.path(), &entries, budget)?;
+        shared.commit(
+            &[1; 32],
+            &mut cache,
+            crate::StoreRole::CanonicalSecondary,
+            true,
+        );
+        Ok(cache)
+    };
+    let initial = admit(None)?;
+    let constrained = admit(NonZeroU64::new(1))?;
+    let restored = admit(None)?;
+    assert!(!initial.constrained());
+    assert!(constrained.constrained());
+    assert!(!restored.constrained());
+    assert!(!Arc::ptr_eq(&initial, &constrained));
+    assert!(!Arc::ptr_eq(&constrained, &restored));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn shared_readers_serve_a_generation_only_the_strides_it_admits() -> TestResult {
     let dir = TempDir::new()?;
     let modules = SettledSegmentModules {

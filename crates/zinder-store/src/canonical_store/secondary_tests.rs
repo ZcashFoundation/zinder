@@ -4337,6 +4337,112 @@ fn open_boundary_generation(
 }
 
 #[test]
+fn shared_admission_rechecks_missing_and_symlinked_files_even_with_a_resident_reader()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settled_segments::layout::{SettledSegmentFilePaths, SettledSegmentKind};
+
+    let directory = TempDir::new()?;
+    let primary = directory.path().join("canonical");
+    let (_store, _) = published_4096_boundary_store(&primary)?;
+    let shared = SharedSecondaryResources::new(RocksDbResourceBudget::for_local_tests());
+    let first = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
+    let cache = first
+        .segment_context()
+        .segment_cache
+        .ok_or("missing cache")?;
+    let entry = &first.sealed_segments[0];
+    let path = SettledSegmentFilePaths::for_entry(&primary, entry)?.shielded;
+    let moved = path.with_extension("moved");
+    let check_inventory = || -> Result<(), Box<dyn std::error::Error>> {
+        let next = TempDir::new_in(directory.path())?;
+        let error = open_boundary_generation(&primary, next.path(), &shared)
+            .err()
+            .ok_or("admitted a missing or symlinked segment")?;
+        assert!(
+            error
+                .to_string()
+                .contains("expected admitted regular segment file")
+        );
+        Ok(())
+    };
+    for resident in [false, true] {
+        if resident {
+            cache.get_or_open_shielded(entry)?;
+        }
+        assert_eq!(
+            cache.contains_module(entry.start_height, SettledSegmentKind::Shielded),
+            resident
+        );
+        std::fs::rename(&path, &moved)?;
+        check_inventory()?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&moved, &path)?;
+            check_inventory()?;
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::rename(&moved, &path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_recovery_leaves_the_shared_corpus_and_slot_unchanged()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDir::new()?;
+    let primary = directory.path().join("canonical");
+    let next = 2 * crate::DEFAULT_SETTLED_SEGMENT_BLOCKS + 8;
+    let (store, activations) = published_boundary_store(&primary, next - 1)?;
+    let shared = SharedSecondaryResources::new(RocksDbResourceBudget::for_local_tests());
+    let mut first = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
+    let observer = open_boundary_generation(&primary, &directory.path().join("gen-1"), &shared)?;
+    let cache = observer
+        .segment_context()
+        .segment_cache
+        .ok_or("missing cache")?;
+    let through = observer.sealed_segments[0].end_block.height;
+    assert_eq!(cache.measured_through(), Some(through));
+
+    let fence = store.event_fence();
+    let (_store, _) = store.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            boundary_build_block(next, boundary_det_hash(next - 1), &activations, true)?,
+            Vec::new(),
+            BlockId::new(
+                BlockHeight::new(next - 8),
+                BlockHash::from_bytes(boundary_det_hash(next - 8)),
+            ),
+            UnixTimestampMillis::new(1_750_000_000_001),
+        ),
+        &activations,
+    )?;
+    first.ready_evidence.visible_event_sequence += 2;
+    let error = first
+        .reopen_after_missing_live_tail(first.ready_evidence.visible_tip.height)
+        .err()
+        .ok_or("reopen accepted a regressed fence")?;
+    assert!(
+        error
+            .to_string()
+            .contains("canonical fence regressed or diverged")
+    );
+    assert_eq!(cache.measured_through(), Some(through));
+
+    let admitted = open_boundary_generation(&primary, &directory.path().join("gen-2"), &shared)?;
+    assert!(std::ptr::eq(
+        cache,
+        admitted
+            .segment_context()
+            .segment_cache
+            .ok_or("missing cache")?
+    ));
+    assert_eq!(cache.measured_through(), Some(BlockHeight::new(next - 8)));
+    Ok(())
+}
+
+#[test]
 fn a_new_generation_reads_settled_blocks_through_its_predecessors_readers()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::settled_segments::layout::SettledSegmentKind::{Shielded, Supplement};
@@ -4371,6 +4477,10 @@ fn a_new_generation_reads_settled_blocks_through_its_predecessors_readers()
         .segment_context()
         .segment_cache
         .ok_or("missing settled cache")?;
+    if !cfg!(unix) {
+        assert!(!std::ptr::eq(cache, second_cache));
+        return Ok(());
+    }
     assert!(std::ptr::eq(cache, second_cache));
     assert!(
         second
