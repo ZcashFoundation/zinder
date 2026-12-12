@@ -34,10 +34,15 @@ pub(crate) enum Phase {
 
 // RocksDB keys its in-process lock registry by path. All aliases must select
 // the same pointer and use the same physical LOCK name, including generation zero.
-fn logical_root(root: &Path) -> io::Result<PathBuf> {
+// Resolve once at the entry point so a retargeted alias cannot redirect a held lock.
+pub(crate) fn logical_root(root: &Path) -> io::Result<PathBuf> {
     match root.canonicalize() {
         Ok(resolved) => Ok(resolved),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && root.file_name().is_some() => {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && root.file_name().is_some()
+                && !root.is_symlink() =>
+        {
             Ok(root.to_owned())
         }
         Err(error) => Err(error),
@@ -45,7 +50,6 @@ fn logical_root(root: &Path) -> io::Result<PathBuf> {
 }
 
 fn sibling(root: &Path, suffix: &str) -> io::Result<PathBuf> {
-    let root = logical_root(root)?;
     let mut name = root
         .file_name()
         .ok_or_else(|| io::Error::other("store has no directory name"))?
@@ -62,7 +66,7 @@ fn parent(root: &Path) -> &Path {
 
 pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
     if id == 0 {
-        return logical_root(root);
+        return Ok(root.to_owned());
     }
     sibling(root, &format!(".generation-{id:016x}"))
 }

@@ -213,37 +213,39 @@ impl RocksDbCanonicalSecondary {
         resources
             .validate()
             .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
-        let root = primary_path;
-        super::RocksDbCanonicalStore::open_selected(root, |generations, primary_path, pin| {
-            if generations
-                .contains_directory(root, secondary_path)
-                .map_err(|source| CanonicalStoreError::PathUnavailable {
-                    path: secondary_path.to_owned(),
-                    source,
-                })?
-            {
-                return Err(CanonicalStoreError::admission(
-                    &primary_path,
-                    "secondary metadata path must differ from the logical primary and stay outside active or retained siblings",
-                ));
-            }
-            let settings = SecondaryOpenSettings {
-                root: root.to_owned(),
-                generation: generations.current,
-                _pin: pin,
-                reopen_pending: false,
-                primary_path,
-                secondary_path: secondary_path.to_path_buf(),
-                resources: resources.clone(),
-                column_families,
-                recovery_directory: None,
-            };
-            let mut admission = AdmissionPhaseTimer::start();
-            let reader = Self::attach(settings, expectation, &mut admission)?;
-            #[cfg(test)]
-            super::migration::during_open(root)?;
-            Ok((reader, admission))
-        })
+        super::RocksDbCanonicalStore::open_selected(
+            primary_path,
+            |root, generations, primary_path, pin| {
+                if generations
+                    .contains_directory(root, secondary_path)
+                    .map_err(|source| CanonicalStoreError::PathUnavailable {
+                        path: secondary_path.to_owned(),
+                        source,
+                    })?
+                {
+                    return Err(CanonicalStoreError::admission(
+                        &primary_path,
+                        "secondary metadata path must differ from the logical primary and stay outside active or retained siblings",
+                    ));
+                }
+                let settings = SecondaryOpenSettings {
+                    root: root.to_owned(),
+                    generation: generations.current,
+                    _pin: pin,
+                    reopen_pending: false,
+                    primary_path,
+                    secondary_path: secondary_path.to_path_buf(),
+                    resources: resources.clone(),
+                    column_families,
+                    recovery_directory: None,
+                };
+                let mut admission = AdmissionPhaseTimer::start();
+                let reader = Self::attach(settings, expectation, &mut admission)?;
+                #[cfg(test)]
+                super::migration::during_open(root)?;
+                Ok((reader, admission))
+            },
+        )
     }
 
     #[allow(

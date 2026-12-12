@@ -758,6 +758,36 @@ fn migration_named_symlink_follows_cutover_through_verification_and_pruning() ->
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn migration_reader_follows_the_original_root_after_alias_retargeting() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    let other = temp.path().join("other");
+    let alias = temp.path().join("alias");
+    for path in [&root, &other] {
+        drop(published_loaded_store(path, BlockHeight::new(3))?);
+    }
+    symlink(&root, &alias)?;
+    let mut reader = open_migration_reader(&alias, &temp.path().join("secondary"))?;
+    std::fs::remove_file(&alias)?;
+    symlink(&other, &alias)?;
+    test_migration(&root, RocksDbMigration::Apply)?;
+    assert!(matches!(
+        reader.try_catch_up(),
+        Err(CanonicalStoreError::GenerationChanged)
+    ));
+    reader.try_catch_up()?;
+    assert_eq!(
+        reader.bounded_open.db.path(),
+        RocksDbCanonicalStore::active_path(&root)?
+    );
+    assert_eq!(RocksDbCanonicalStore::active_path(&alias)?, other);
+    Ok(())
+}
+
 #[test]
 fn migration_missing_pointer_cannot_resurrect_a_superseded_source() -> TestResult {
     let temp = TempDir::new()?;

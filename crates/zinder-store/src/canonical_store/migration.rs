@@ -160,7 +160,8 @@ fn clear_superseded(path: &Path) -> Result<(), Error> {
 impl RocksDbCanonicalStore {
     /// Resolves the selected physical generation. An unpublished migration fences runtime opens.
     pub fn active_path(root: &Path) -> Result<PathBuf, Error> {
-        generation::path(root, Self::active_generation(root)?).map_err(io_at(root))
+        let root = generation::logical_root(root).map_err(io_at(root))?;
+        generation::path(&root, Self::active_generation(&root)?).map_err(io_at(&root))
     }
 
     pub(super) fn active_generation(root: &Path) -> Result<u64, Error> {
@@ -187,14 +188,15 @@ impl RocksDbCanonicalStore {
     // the primary lock or secondary attachment has been acquired.
     pub(super) fn open_selected<T>(
         root: &Path,
-        mut attach: impl FnMut(&ActiveSet, PathBuf, File) -> Result<T, Error>,
+        mut attach: impl FnMut(&Path, &ActiveSet, PathBuf, File) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        let root = &generation::logical_root(root).map_err(io_at(root))?;
         loop {
             let set = Self::admitted_generations(root)?;
             let path = generation::path(root, set.current).map_err(io_at(root))?;
             let opened = generation::pin(&path)
                 .map_err(io_at(&path))
-                .and_then(|pin| attach(&set, path, pin));
+                .and_then(|pin| attach(root, &set, path, pin));
             if Self::active_generation(root)? == set.current {
                 return opened;
             }
@@ -286,6 +288,15 @@ impl Runner<'_> {
     }
 
     fn run(&self, action: RocksDbMigration) -> Result<MigrationStatus, Error> {
+        let root = generation::logical_root(self.root).map_err(io_at(self.root))?;
+        Runner {
+            root: &root,
+            ..*self
+        }
+        .run_selected(action)
+    }
+
+    fn run_selected(&self, action: RocksDbMigration) -> Result<MigrationStatus, Error> {
         let root = self.root;
         let set = ActiveSet::read(root).map_err(io_at(root))?;
         let source = generation::path(root, set.current).map_err(io_at(root))?;
@@ -348,7 +359,7 @@ impl Runner<'_> {
         let sequence = db.latest_sequence_number();
         drop(opened);
         self.change(action, set, &source, sequence)?;
-        self.run(RocksDbMigration::Status)
+        self.run_selected(RocksDbMigration::Status)
     }
 
     fn change(
