@@ -658,12 +658,14 @@ Allow time to read the entire history.
 
 To publish, the runner syncs and renames one pointer file and syncs its
 directory. Generation zero is the original directory. Runtime opens resolve
-the logical path through that pointer. Secondary catch-up checks the
-selection before and after the read. A switch returns
-`STORE_GENERATION_CHANGED` and withdraws readiness. On retry the secondary
-opens the selected store, checks the header and store identity, and
-requires continuity with the last authenticated fence. The materializer
-defers backfills until replay catches up again.
+the logical path through that pointer. Give each secondary its own metadata
+directory. A path that resolves to the logical primary, active generation,
+or a retained generation is refused before RocksDB writes metadata.
+Secondary catch-up checks the selection before and after the read.
+A switch returns `STORE_GENERATION_CHANGED` and withdraws readiness. On
+retry the secondary opens the selected store, checks the header and store
+identity, and requires continuity with the last authenticated fence. The
+materializer defers backfills until replay catches up again.
 
 The previous generation remains until `zinder migrate prune`. Every
 secondary holds a shared lock on its generation directory. Pruning needs
@@ -671,9 +673,11 @@ an exclusive lock on each retired directory. It removes generated sibling
 directories recursively, even if an earlier attempt already removed
 `CURRENT`. It keeps the original directory for ingest progress records,
 removing only canonical store files so independent views survive. It
-syncs the parent directory before dropping
-retired IDs from the pointer. Stop any remaining readers and retry after
-an interruption or a busy directory.
+syncs the preserved directory after deleting its canonical files, then
+syncs the parent directory before dropping retired IDs from the pointer.
+If pruning stops or a directory is busy, stop any remaining readers and
+retry.
+
 Only a contiguous chain of registered adjacent steps permits a migration.
 A gap requires a rebuild. The baseline has an empty RocksDB registry.
 

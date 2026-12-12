@@ -8,7 +8,12 @@ fn migration_crash_child() -> TestResult {
     let Some(child) = process_crash::crash_child() else {
         return Ok(());
     };
-    test_migration(child.store_path(), RocksDbMigration::Apply)?;
+    let action = if child.crash_point() == "migration.prune_root_synced" {
+        RocksDbMigration::Prune
+    } else {
+        RocksDbMigration::Apply
+    };
+    test_migration(child.store_path(), action)?;
     Err("expected the migration to abort the process".into())
 }
 
@@ -209,6 +214,35 @@ fn migration_prune_removes_a_partially_destroyed_sibling_before_forgetting_it() 
 
 #[cfg(unix)]
 #[test]
+fn migration_prune_keeps_the_retained_id_until_the_preserved_root_is_synced() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    let selected = crate::generation::ActiveSet::read(&root)?;
+    assert_eq!(selected.retained, [0]);
+    let views = root.join("views");
+    std::fs::create_dir(&views)?;
+    let marker = views.join("preserve");
+    std::fs::write(&marker, b"independent")?;
+    process_crash::run_crash_child(
+        "canonical_store::builder::tests::migration::migration_crash_child",
+        &root,
+        "migration.prune_root_synced",
+    )?;
+    assert!(std::fs::read_dir(&root)?.all(|entry| entry.is_ok_and(|entry| entry.path() == views)));
+    assert!(crate::generation::ActiveSet::read(&root)? == selected);
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Prune)?.retained_generations,
+        0
+    );
+    assert_eq!(std::fs::read(marker)?, b"independent");
+    test_migration(&root, RocksDbMigration::Verify)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn migration_keeps_the_original_when_a_sibling_fails_resumed_verification() -> TestResult {
     use crate::{RocksDbOpenRole, generation, open_bounded_rocksdb};
     let temp = TempDir::new()?;
@@ -344,6 +378,62 @@ fn migration_fences_open_secondaries_and_reopens_the_selected_generation() -> Te
     );
     assert!(!root.join("CURRENT").exists());
     assert_eq!(reader.try_catch_up()?.after(), before);
+    Ok(())
+}
+
+#[test]
+fn migration_protects_every_generation_from_secondary_metadata() -> TestResult {
+    use crate::generation;
+
+    fn assert_protected(root: &Path, candidate: &Path) -> TestResult {
+        let error = open_migration_reader(root, candidate)
+            .err()
+            .ok_or_else(|| format!("accepted secondary metadata in {}", candidate.display()))?;
+        assert!(
+            matches!(error.downcast_ref::<CanonicalStoreError>(),
+                Some(CanonicalStoreError::AdmissionRefused { reason, .. })
+                    if reason.contains("secondary metadata path")),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    let mut selected = generation::ActiveSet::read(&root)?;
+    let active = generation::path(&root, selected.current)?;
+    assert_protected(&root, &root)?;
+    assert_protected(&root, &active)?;
+
+    let id = generation::new_id(&root)?;
+    let retired = generation::path(&root, id)?;
+    std::fs::rename(&root, &retired)?;
+    std::fs::create_dir(&root)?;
+    selected.retained = vec![id];
+    selected.persist(&root)?;
+    for path in [&root, &active, &retired] {
+        assert_protected(&root, path)?;
+        assert_protected(
+            &root,
+            &root
+                .join("..")
+                .join(path.file_name().ok_or("missing name")?),
+        )?;
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(path, &alias)?;
+            assert_protected(&root, &alias)?;
+            std::fs::remove_file(alias)?;
+        }
+    }
+    assert!(std::fs::read_dir(&root)?.next().is_none());
+    std::fs::remove_dir_all(&retired)?;
+    assert_protected(&root, &retired)?;
+    assert!(!retired.try_exists()?);
+    open_migration_reader(&root, &temp.path().join("reader"))?.try_catch_up()?;
     Ok(())
 }
 
